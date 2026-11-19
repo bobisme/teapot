@@ -1,0 +1,20 @@
+[package]
+name = "teapot-spike-s1"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "Spike 1: TLS interception end to end on asupersync (throwaway)"
+
+# Own workspace: this spike must not join the root teapot workspace.
+[workspace]
+
+[dependencies]
+asupersync = { version = "=0.6.2", features = ["tls", "tls-native-roots"] }
+rustls = { version = "0.23.39", default-features = false, features = ["std", "tls12", "ring"] }
+rcgen = "0.14"
+httparse = "1.10"
+time = "0.3"
+
+[profile.release]
+debug = false
