@@ -1,0 +1,8 @@
+---
+source: crates/teapot/tests/cli/front_end.rs
+expression: "stdout(&teapot(&[\"debug\", \"echo\", \"GET\", \"--one\"]))"
+---
+id     1
+bytes  3
+text   GET
+Next: teapot debug echo again

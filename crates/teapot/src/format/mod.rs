@@ -1,7 +1,172 @@
 //! Output formats: `--format text|pretty|json`, `--json`, `--fields`.
 //!
 //! Owner: bn-1qi.
+//!
+//! Results go to stdout, errors to stderr, in every format. In JSON a result is
+//! the envelope on one line; a streaming command prints each item on its own
+//! line first (JSON Lines); an error is the error envelope
+//! (`{"error": {...}, "advice": []}`) on one line of stderr, and stdout stays
+//! empty. The exit code says which happened. `--fields` and `--raw` change
+//! text and pretty output only: JSON is always the whole envelope, made safe by
+//! JSON escaping.
 
 pub mod escape;
 pub mod json;
 pub mod text;
+
+use std::io::{self, Write};
+
+use serde_json::Value;
+use teapot_api::registry::{CommandError, Envelope, ItemSink, StreamClosed};
+
+/// An output format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    /// Token-efficient text; the default off a terminal.
+    Text,
+    /// Text with a header row and colour; the default at a terminal.
+    Pretty,
+    /// The JSON envelope.
+    Json,
+}
+
+impl Format {
+    /// Parses `text`, `pretty` or `json`.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "text" => Some(Self::Text),
+            "pretty" => Some(Self::Pretty),
+            "json" => Some(Self::Json),
+            _ => None,
+        }
+    }
+}
+
+/// How to print: the format and the output switches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Style {
+    /// The format.
+    pub format: Format,
+    /// Colour (pretty only).
+    pub color: bool,
+    /// `--quiet`: no info-level advice lines.
+    pub quiet: bool,
+    /// `--raw`: print data unescaped.
+    pub raw: bool,
+    /// `--fields`: the columns to show, in order.
+    pub fields: Vec<String>,
+}
+
+/// Writes a finished result.
+///
+/// # Errors
+///
+/// An I/O error from `out` (a closed pipe).
+pub fn write_envelope(out: &mut dyn Write, env: &Envelope, style: &Style) -> io::Result<()> {
+    let text = match style.format {
+        Format::Json => line(env)?,
+        Format::Text | Format::Pretty => text::envelope(env, style),
+    };
+    out.write_all(text.as_bytes())?;
+    out.flush()
+}
+
+/// Writes one streamed item.
+///
+/// # Errors
+///
+/// An I/O error from `out`.
+pub fn write_item(out: &mut dyn Write, item: &Value, style: &Style) -> io::Result<()> {
+    let text = match style.format {
+        Format::Json => line(item)?,
+        Format::Text | Format::Pretty => text::item(item, style),
+    };
+    out.write_all(text.as_bytes())?;
+    out.flush()
+}
+
+/// Writes an error (to stderr).
+///
+/// # Errors
+///
+/// An I/O error from `out`.
+pub fn write_error(out: &mut dyn Write, err: &CommandError, style: &Style) -> io::Result<()> {
+    let text = match style.format {
+        Format::Json => line(&err.to_envelope())?,
+        Format::Text | Format::Pretty => text::error(err, style),
+    };
+    out.write_all(text.as_bytes())?;
+    out.flush()
+}
+
+fn line<T: serde::Serialize + ?Sized>(value: &T) -> io::Result<String> {
+    let mut text = json::to_line(value).map_err(io::Error::other)?;
+    text.push('\n');
+    Ok(text)
+}
+
+/// An [`ItemSink`] that prints each item as it arrives. A failed write (the
+/// reader went away) closes the stream so the handler stops.
+pub struct PrintItems<'a> {
+    out: &'a mut (dyn Write + Send),
+    style: &'a Style,
+}
+
+impl<'a> PrintItems<'a> {
+    /// Prints to `out` in `style`.
+    pub fn new(out: &'a mut (dyn Write + Send), style: &'a Style) -> Self {
+        Self { out, style }
+    }
+}
+
+impl ItemSink for PrintItems<'_> {
+    fn send(&mut self, item: Value) -> Result<(), StreamClosed> {
+        write_item(self.out, &item, self.style).map_err(|_| StreamClosed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use serde_json::json;
+    use teapot_api::registry::{Advice, Exit};
+
+    use super::*;
+
+    fn style(format: Format) -> Style {
+        Style {
+            format,
+            color: false,
+            quiet: false,
+            raw: false,
+            fields: vec!["id".into()],
+        }
+    }
+
+    #[test]
+    fn json_is_the_envelope_exactly() {
+        let env = Envelope {
+            key: Cow::Borrowed("flow"),
+            value: json!({"id": 431, "status": 500}),
+            advice: vec![Advice::next("teapot flows diff 412 431")],
+            exit: Exit::Success,
+        };
+        let mut out = Vec::new();
+        write_envelope(&mut out, &env, &style(Format::Json)).expect("writes");
+        let printed: Value = serde_json::from_slice(&out).expect("one JSON value");
+        assert_eq!(printed, env.to_value());
+        assert_eq!(out.last(), Some(&b'\n'));
+        assert!(!out[..out.len() - 1].contains(&b'\n'));
+    }
+
+    #[test]
+    fn json_error_is_the_error_envelope() {
+        let err = CommandError::usage("bad", "no").with_fix("teapot x");
+        let mut out = Vec::new();
+        write_error(&mut out, &err, &style(Format::Json)).expect("writes");
+        let printed: Value = serde_json::from_slice(&out).expect("JSON");
+        assert_eq!(printed, err.to_envelope().to_value());
+    }
+}

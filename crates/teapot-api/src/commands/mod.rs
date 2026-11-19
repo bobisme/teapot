@@ -1,9 +1,15 @@
 //! Argument and result types of each M1 command, one file per noun. Handlers are
 //! in `teapot-engine::commands`.
+//!
+//! [`all`] is the list of command declarations the `teapot` binary builds its
+//! clap tree from, with no engine running (bn-1qi). Each command bone adds one
+//! line per command to [`ALL`], in the block that names its bone, so merges do
+//! not touch the same hunk (layout rule 7).
 
 pub mod browser;
 pub mod ca;
 pub mod config;
+pub mod debug;
 pub mod doctor;
 pub mod flows;
 pub mod guide;
@@ -14,3 +20,57 @@ pub mod proxy;
 pub mod run;
 pub mod schema;
 pub mod version;
+
+use crate::registry::{CommandInfo, RegistryError};
+
+/// Describes one command: `CommandInfo::of::<K>` or
+/// `CommandInfo::of_streaming::<K>`.
+pub type Describe = fn() -> Result<CommandInfo, RegistryError>;
+
+/// Every public command, in no particular order (the CLI sorts them).
+///
+/// Add a line such as `CommandInfo::of::<flows::FlowsList>,` (or
+/// `CommandInfo::of_streaming::<flows::FlowsTail>,`) in your bone's block.
+pub const ALL: &[Describe] = &[
+    // bn-6vy: proxy start|stop|status, version.
+
+    // bn-2sh: pass attach|show|detach|check, hosts add|remove|list|suggest.
+
+    // bn-p77: ca show|export|install|regenerate.
+
+    // bn-30v: flows list|show|tail|export.
+
+    // bn-lxs: config list|get|set|unset|path|reload, projects init|list|show|remove|backup|verify.
+
+    // bn-1a5: browser, run.
+
+    // bn-2sw: doctor.
+
+    // bn-2nv: guide, schema.
+];
+
+/// The descriptions of every public command.
+///
+/// # Errors
+///
+/// [`RegistryError`] if a declaration breaks a registry rule. The tests below
+/// check every declaration, so this is a programming error.
+pub fn all() -> Result<Vec<CommandInfo>, RegistryError> {
+    ALL.iter().map(|describe| describe()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_declaration_is_valid_and_names_are_unique() {
+        let mut infos = all().expect("declarations are valid");
+        infos.extend(debug::all().expect("debug declarations are valid"));
+        let mut names: Vec<&str> = infos.iter().map(CommandInfo::name).collect();
+        names.sort_unstable();
+        let before = names.len();
+        names.dedup();
+        assert_eq!(before, names.len(), "duplicate command names");
+    }
+}

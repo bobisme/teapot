@@ -1,0 +1,6 @@
+---
+source: crates/teapot/tests/cli/front_end.rs
+expression: stderr(&out)
+---
+Error: refused: x (debug-refused)
+Fix: teapot debug echo hello

@@ -1,3 +1,351 @@
 //! Text: ID first, two-space columns, a `Next:` line.
 //!
 //! Owner: bn-1qi.
+//!
+//! The renderer knows nothing about any command: it lays out whatever value is
+//! under the envelope's collection key.
+//!
+//! - A list of objects is a table, one record per line: the `id` column first,
+//!   then the other keys in name order (or the `--fields` columns in the order
+//!   given), columns separated by at least two spaces and padded to line up.
+//! - One object is one `key  value` line per field, `id` first.
+//! - A scalar is printed alone; `null` and missing cells are `-`.
+//! - Nested lists and objects in a cell are compact JSON.
+//! - Advice follows: `Next: <command>` for `next`, `Warn: <message>` and the
+//!   like for the rest. `--quiet` drops the info-level lines.
+//!
+//! `pretty` is the same layout with a header row and colour when colour is on.
+//! Every data string is escaped ([`super::escape`], line mode) unless `--raw`.
+
+use std::borrow::Cow;
+use std::fmt::Write as _;
+
+use serde_json::{Map, Value};
+use teapot_api::registry::{Advice, AdviceLevel, CommandError, Envelope};
+
+use super::escape::{Mode, escape_str};
+use super::{Format, Style};
+
+const BOLD: &str = "\u{1b}[1m";
+const DIM: &str = "\u{1b}[2m";
+const RED: &str = "\u{1b}[31m";
+const YELLOW: &str = "\u{1b}[33m";
+const RESET: &str = "\u{1b}[0m";
+
+/// Renders a finished envelope; every line ends with a newline.
+#[must_use]
+pub fn envelope(env: &Envelope, style: &Style) -> String {
+    let mut out = String::new();
+    match &env.value {
+        Value::Array(items) => table(&mut out, items, style),
+        Value::Object(map) => record(&mut out, map, style),
+        Value::Null => {}
+        scalar => {
+            out.push_str(&cell(scalar, style));
+            out.push('\n');
+        }
+    }
+    for advice in &env.advice {
+        advice_line(&mut out, advice, style);
+    }
+    out
+}
+
+/// Renders one streamed item as one line (no padding: later widths are not
+/// known yet).
+#[must_use]
+pub fn item(value: &Value, style: &Style) -> String {
+    let mut line = match value {
+        Value::Object(map) => {
+            let columns = columns(std::slice::from_ref(value), style);
+            columns
+                .iter()
+                .map(|c| cell(map.get(c.as_str()).unwrap_or(&Value::Null), style))
+                .collect::<Vec<_>>()
+                .join("  ")
+        }
+        other => cell(other, style).into_owned(),
+    };
+    line.push('\n');
+    line
+}
+
+/// Renders an error for stderr: the message, then the fixing command.
+#[must_use]
+pub fn error(err: &CommandError, style: &Style) -> String {
+    let (on, off) = paint(style, RED);
+    let mut out = format!(
+        "{on}Error:{off} {} ({})\n",
+        text(err.message(), style),
+        err.reason()
+    );
+    if let Some(fix) = err.fix() {
+        let _ = writeln!(out, "Fix: {}", text(fix, style));
+    }
+    out
+}
+
+fn paint(style: &Style, color: &'static str) -> (&'static str, &'static str) {
+    if style.format == Format::Pretty && style.color {
+        (color, RESET)
+    } else {
+        ("", "")
+    }
+}
+
+fn text<'a>(s: &'a str, style: &Style) -> Cow<'a, str> {
+    if style.raw {
+        Cow::Borrowed(s)
+    } else {
+        escape_str(s, Mode::Line)
+    }
+}
+
+fn cell<'a>(value: &'a Value, style: &Style) -> Cow<'a, str> {
+    match value {
+        Value::Null => Cow::Borrowed("-"),
+        Value::String(s) if s.is_empty() => Cow::Borrowed("\"\""),
+        Value::String(s) => text(s, style),
+        Value::Bool(b) => Cow::Borrowed(if *b { "true" } else { "false" }),
+        Value::Number(n) => Cow::Owned(n.to_string()),
+        nested => {
+            let json = nested.to_string();
+            Cow::Owned(text(&json, style).into_owned())
+        }
+    }
+}
+
+/// The columns of a table: `--fields` if given, otherwise `id` and then every
+/// other key in name order.
+fn columns(rows: &[Value], style: &Style) -> Vec<String> {
+    if !style.fields.is_empty() {
+        return style.fields.clone();
+    }
+    let mut keys: Vec<String> = Vec::new();
+    for row in rows {
+        if let Value::Object(map) = row {
+            for key in map.keys() {
+                if !keys.contains(key) {
+                    keys.push(key.clone());
+                }
+            }
+        }
+    }
+    keys.sort_unstable();
+    if let Some(pos) = keys.iter().position(|k| k == "id") {
+        let id = keys.remove(pos);
+        keys.insert(0, id);
+    }
+    keys
+}
+
+fn table(out: &mut String, items: &[Value], style: &Style) {
+    if !items.iter().all(Value::is_object) {
+        for value in items {
+            out.push_str(&cell(value, style));
+            out.push('\n');
+        }
+        return;
+    }
+    let columns = columns(items, style);
+    let mut rows: Vec<Vec<Cow<'_, str>>> = Vec::with_capacity(items.len() + 1);
+    let header = style.format == Format::Pretty;
+    if header {
+        rows.push(
+            columns
+                .iter()
+                .map(|c| Cow::Owned(c.to_ascii_uppercase()))
+                .collect(),
+        );
+    }
+    for value in items {
+        if let Value::Object(map) = value {
+            rows.push(
+                columns
+                    .iter()
+                    .map(|c| cell(map.get(c.as_str()).unwrap_or(&Value::Null), style))
+                    .collect(),
+            );
+        }
+    }
+    let widths: Vec<usize> = (0..columns.len())
+        .map(|i| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0))
+        .collect();
+    for (n, row) in rows.iter().enumerate() {
+        let (on, off) = if header && n == 0 {
+            paint(style, BOLD)
+        } else {
+            ("", "")
+        };
+        out.push_str(on);
+        push_row(out, row, &widths);
+        out.push_str(off);
+        out.push('\n');
+    }
+}
+
+fn push_row(out: &mut String, row: &[Cow<'_, str>], widths: &[usize]) {
+    let last = row.len().saturating_sub(1);
+    for (i, value) in row.iter().enumerate() {
+        out.push_str(value);
+        if i < last {
+            let pad = widths[i].saturating_sub(value.chars().count()) + 2;
+            out.extend(std::iter::repeat_n(' ', pad));
+        }
+    }
+}
+
+fn record(out: &mut String, map: &Map<String, Value>, style: &Style) {
+    let keys = if style.fields.is_empty() {
+        columns(&[Value::Object(map.clone())], style)
+    } else {
+        style.fields.clone()
+    };
+    let width = keys.iter().map(|k| k.chars().count()).max().unwrap_or(0);
+    for key in &keys {
+        let value = cell(map.get(key.as_str()).unwrap_or(&Value::Null), style);
+        let pad = width - key.chars().count() + 2;
+        let _ = writeln!(out, "{key}{}{value}", " ".repeat(pad));
+    }
+}
+
+fn advice_line(out: &mut String, advice: &Advice, style: &Style) {
+    let (label, color) = match (advice.kind.as_ref(), advice.level) {
+        ("next", _) => ("Next", DIM),
+        (_, AdviceLevel::Info) => ("Note", DIM),
+        (_, AdviceLevel::Warn) => ("Warn", YELLOW),
+        (_, AdviceLevel::Error) => ("Error", RED),
+    };
+    if style.quiet && advice.level == AdviceLevel::Info {
+        return;
+    }
+    let (on, off) = paint(style, color);
+    let _ = write!(out, "{on}{label}:{off} {}", text(&advice.message, style));
+    if let Some(command) = advice.command.as_deref().filter(|c| *c != advice.message) {
+        let _ = write!(out, "  {}", text(command, style));
+    }
+    out.push('\n');
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use serde_json::json;
+    use teapot_api::registry::Exit;
+
+    use super::*;
+
+    fn style(format: Format) -> Style {
+        Style {
+            format,
+            color: false,
+            quiet: false,
+            raw: false,
+            fields: Vec::new(),
+        }
+    }
+
+    fn env(value: Value, advice: Vec<Advice>) -> Envelope {
+        Envelope {
+            key: Cow::Borrowed("flows"),
+            value,
+            advice,
+            exit: Exit::Success,
+        }
+    }
+
+    #[test]
+    fn list_is_id_first_two_space_columns_with_next() {
+        let e = env(
+            json!([
+                {"status": 500, "id": 412, "host": "api.example.com", "method": "POST"},
+                {"status": 502, "id": 398, "host": "api.example.com", "method": "GET", "x": null},
+            ]),
+            vec![Advice::next("teapot flows show 412")],
+        );
+        insta::assert_snapshot!(envelope(&e, &style(Format::Text)), @r"
+        412  api.example.com  POST  500  -
+        398  api.example.com  GET   502  -
+        Next: teapot flows show 412
+        ");
+    }
+
+    #[test]
+    fn fields_choose_and_order_columns() {
+        let e = env(json!([{"id": 1, "a": "x", "b": "y"}]), vec![]);
+        let mut s = style(Format::Text);
+        s.fields = vec!["b".into(), "id".into(), "zz".into()];
+        assert_eq!(envelope(&e, &s), "y  1  -\n");
+    }
+
+    #[test]
+    fn pretty_has_a_header_and_colour_when_on() {
+        let e = env(json!([{"id": 1, "a": "x"}]), vec![]);
+        let mut s = style(Format::Pretty);
+        assert_eq!(envelope(&e, &s), "ID  A\n1   x\n");
+        s.color = true;
+        assert_eq!(envelope(&e, &s), "\u{1b}[1mID  A\u{1b}[0m\n1   x\n");
+    }
+
+    #[test]
+    fn one_object_is_key_value_lines() {
+        let e = env(json!({"status": 200, "id": 7, "tags": ["a"]}), vec![]);
+        assert_eq!(
+            envelope(&e, &style(Format::Text)),
+            "id      7\nstatus  200\ntags    [\"a\"]\n"
+        );
+    }
+
+    #[test]
+    fn data_is_escaped_unless_raw() {
+        let e = env(
+            json!([{"id": 1, "body": "\u{1b}]0;x\u{7}\nline"}]),
+            vec![Advice::next("teapot x \u{1b}[2J")],
+        );
+        let out = envelope(&e, &style(Format::Text));
+        assert!(!out.contains('\u{1b}'));
+        assert_eq!(out, "1  \\x1b]0;x\\x07\\x0aline\nNext: teapot x \\x1b[2J\n");
+        let mut raw = style(Format::Text);
+        raw.raw = true;
+        assert!(envelope(&e, &raw).contains('\u{1b}'));
+    }
+
+    #[test]
+    fn quiet_drops_info_advice_only() {
+        let e = env(
+            json!([]),
+            vec![
+                Advice::next("teapot a"),
+                Advice::new(AdviceLevel::Warn, "guessed-scope", "scope was guessed")
+                    .with_command("teapot scope add x"),
+            ],
+        );
+        let mut s = style(Format::Text);
+        assert_eq!(
+            envelope(&e, &s),
+            "Next: teapot a\nWarn: scope was guessed  teapot scope add x\n"
+        );
+        s.quiet = true;
+        assert_eq!(
+            envelope(&e, &s),
+            "Warn: scope was guessed  teapot scope add x\n"
+        );
+    }
+
+    #[test]
+    fn error_has_message_reason_and_fix() {
+        let err = CommandError::refused("out-of-scope", "evil.test is not in scope")
+            .with_fix("teapot scope add evil.test");
+        assert_eq!(
+            error(&err, &style(Format::Text)),
+            "Error: evil.test is not in scope (out-of-scope)\nFix: teapot scope add evil.test\n"
+        );
+    }
+
+    #[test]
+    fn streamed_item_is_one_unpadded_line() {
+        let s = style(Format::Text);
+        assert_eq!(item(&json!({"text": "a b", "id": 3}), &s), "3  a b\n");
+    }
+}

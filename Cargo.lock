@@ -2735,6 +2735,8 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "insta",
+ "proptest",
+ "schemars",
  "serde",
  "serde_json",
  "teapot-api",
@@ -2743,6 +2745,7 @@ dependencies = [
  "teapot-store",
  "tempfile",
  "thiserror",
+ "time",
 ]
 
 [[package]]

@@ -1,0 +1,5 @@
+---
+source: crates/teapot/tests/cli/front_end.rs
+expression: stderr(&out)
+---
+{"error":{"code":4,"fix":"teapot debug echo hello","message":"refused: x","reason":"debug-refused"},"advice":[]}
