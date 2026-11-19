@@ -15,10 +15,14 @@ base64.workspace = true
 getrandom.workspace = true
 hallpass.workspace = true
 lru.workspace = true
-rcgen.workspace = true
+# x509-parser: load the stored root (Issuer::from_ca_cert_der) and read its
+# validity and key on load (bn-2t4). Both already in the tree through asupersync.
+rcgen = { workspace = true, features = ["x509-parser"] }
 rustls.workspace = true
 rustls-native-certs.workspace = true
 rustls-pki-types.workspace = true
+# getuid() for the CA owner check (bn-2t4); same version as teapot-store.
+rustix = { version = "1.1.6", default-features = false, features = ["std", "process"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -29,6 +33,7 @@ thiserror.workspace = true
 time.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+x509-parser.workspace = true
 
 # teapot-lab depends on this crate, so this is a dev-dependency cycle. Cargo
 # allows it, but only integration tests (tests/) see one copy of the engine;
