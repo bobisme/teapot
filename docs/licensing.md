@@ -8,6 +8,18 @@ workspace). The decision and its reasons are in `notes/plan.md` section 1.1.
 MIT plus a rider. The rider stays out of teapot's own licence and travels only in
 `THIRD-PARTY-NOTICES`, which ships with every binary.
 
+## Vendored hallpass
+
+`vendor/hallpass` is a read-only snapshot of the owner's own `hallpass` project
+(`MIT OR Apache-2.0`), kept until it has a git remote (`vendor/README.md`). It
+is outside the workspace members. `cargo deny check` and `cargo about` still see
+it as a normal path dependency, so no `deny.toml` entry is needed: its licence is
+on the allow-list and path sources are not "unknown registry" or "unknown git".
+It is listed in `THIRD-PARTY-NOTICES`: it is a separate project from this
+package, and listing it is the safe choice. The snapshot has no licence file of
+its own, so the notices use the standard MIT text for it. Ask the hallpass
+project to add `LICENSE-MIT` and `LICENSE-APACHE` before it is published.
+
 ## Checks
 
 `cargo deny check` (config: `deny.toml`) fails if any crate has a licence that is

@@ -1,0 +1,53 @@
+[package]
+name = "hallpass"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "A written permission slip for authorized testing: who approved what, to which literal addresses, until when, and how much"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+unnecessary_wraps = "allow"
+
+[[bin]]
+name = "hallpass"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "cli"
+path = "tests/cli.rs"
+required-features = ["cli"]
+
+[dependencies]
+# Only the command-line tool needs clap; library users can turn it off with
+# `default-features = false`.
+clap = { version = "4.6.8", features = ["derive"], optional = true }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.1"
+thiserror = "2.0.21"
+time = { version = "0.3.55", features = ["parsing", "formatting", "macros"] }
+toml = "1.2.1"
+
+[dev-dependencies]
+proptest = "1.12.0"
+tempfile = "3.27.0"
+
+[features]
+default = ["cli"]
+# The `hallpass` binary. On by default; a program that only uses the library
+# can depend on hallpass with `default-features = false` and skip clap.
+cli = ["dep:clap"]
+# Honour HALLPASS_UNSAFE_TEST_CLOCK in release builds too (debug builds always do).
+# Only for running the integration tests with --release; never for operators.
+test-clock = []
+
+# teapot: make hallpass its own workspace root so a surrounding workspace (a maw
+# workspace under another teapot checkout) cannot claim it. See vendor/README.md.
+[workspace]

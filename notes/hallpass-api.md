@@ -2,9 +2,9 @@
 
 Pinned revision: `df90119121e13205e2a3b69426b4221ae9ef043c` ("a destination can list the only host names it is approved for"), version 0.1.0, `MIT OR Apache-2.0`, Unix only. Read on 2026-11-19 from `~/src/hallpass` (`src/`, `docs/spec.md`, `docs/PASS-FORMAT.md`). `spikes/hallpass-pin` builds against it on Rust 1.100.0 and has ten tests for the points below. hallpass declares no `rust-version`; edition 2024.
 
-Dependency: `hallpass = { path = ..., default-features = false }`. The `cli` feature (default) is only clap and the binary, so turning it off drops clap. Library dependencies: `serde`, `serde_json`, `sha2`, `thiserror`, `time`, `toml`. hallpass re-exports `time`; the `time::macros` need `time` as a direct dependency of the caller, so teapot should depend on `time` itself.
+Dependency: `hallpass = { path = "vendor/hallpass", default-features = false }` in the root `[workspace.dependencies]`; `crates/teapot-engine` uses `hallpass.workspace = true`. `vendor/hallpass` is a read-only snapshot of the pinned revision (`vendor/README.md`; one appended `[workspace]` table in its `Cargo.toml`, checked by `vendor/verify-hallpass.sh`), excluded from the workspace members, so `just check` does not format or lint it. The `cli` feature (default) is only clap and the binary, so turning it off drops clap. Library dependencies: `serde`, `serde_json`, `sha2`, `thiserror`, `time`, `toml`. hallpass re-exports `time`; the `time::macros` need `time` as a direct dependency of the caller, so teapot should depend on `time` itself.
 
-No git remote and not on crates.io. Decided 2026-11-19: teapot vendors a read-only snapshot at this revision under `vendor/hallpass` and depends on it by path with `default-features = false` until a remote or a release exists (open question 1).
+hallpass has no git remote and is not on crates.io, hence the snapshot (decided 2026-11-19). When it has a remote, bone bn-2pp "Replace vendored hallpass with a pinned git or crates.io dependency" swaps the path for a pinned git dependency and removes `vendor/`. `tests/hallpass_vendored.rs` in the engine proves the dependency links.
 
 ## Surface
 
@@ -44,7 +44,7 @@ In `permits_named`, first refusal wins: the window (`revoked`, `not-yet-valid`, 
 
 ## Open questions for the hallpass project
 
-1. Publish hallpass to a git remote or crates.io, so a dependency can be declared without a machine-specific path. Decided for teapot on 2026-11-19: until then teapot vendors a read-only snapshot at `df90119` under `vendor/hallpass` (with a README giving the revision, source, licence and how to refresh) and depends on it by path. A follow-up replaces it with a git dependency pinned by revision, or a crates.io release, when one exists. The question to the hallpass project stays open.
+1. Publish hallpass to a git remote or crates.io, so teapot can drop the vendored snapshot (decided for teapot on 2026-11-19: vendored at `df90119` until then; bn-2pp does the swap). Add licence files (`LICENSE-MIT`, `LICENSE-APACHE`): the snapshot has none.
 2. Move playpen's pass-watch edit judgement (`pass::PassWatch`: what a re-read pass permits, changed `id` or owner, changed destination in use) into the hallpass library, so teapot and playpen apply one rule. teapot re-reads every second and playpen every two.
 3. Exit codes: hallpass and playpen use 2 for "refused" and 1 for any other error. teapot uses 1 usage, 2 system error, 3 gate failed, 4 refused. Decided 2026-11-19: teapot keeps its five codes, and where it wraps hallpass or playpen it translates their 2 into 4. hallpass and playpen do not change. Closed.
 4. Optional, not needed for M1: a `HostName` constructor that accepts a Unicode name and converts it to `xn--` form, or a statement that this stays the caller's job. Wildcards are not asked for; the plan lives with their absence.
