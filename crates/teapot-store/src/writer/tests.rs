@@ -1,0 +1,1018 @@
+//! Writer tests at the database boundary: rows read back through
+//! `open_read` while the writer runs, a stalled and a failing writer, stop
+//! with a full queue, crash mid-batch in a child process, shutdown drain, and
+//! a throughput figure (`throughput`, ignored; run it in release mode).
+
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+use std::time::{Duration, Instant};
+
+use rusqlite::Connection;
+use teapot_core::flow::{
+    Anomaly, AnomalyKind, Completeness, Delivery, Destination, FlowId, FlowState, Headers,
+    HttpVersion, Origin, Provenance, RequestLine, Scheme, StatusLine, TunnelSummary, WireBytes,
+    WsDirection, WsOpcode,
+};
+use time::OffsetDateTime;
+
+use super::*;
+use crate::blob::BlobConfig;
+use crate::open::open_read;
+use crate::project::{Acquired, ProjectDir};
+use crate::queue::{SendError, TrySendError};
+use crate::record::{
+    Annotation, AnnotationChange, AuditEvent, BodyChunk, BodyContent, BodyEnd, FlowEnd, FlowStart,
+    FlowUpdate, MessageHead, MessageKind, Record, StartLine, WsRecord,
+};
+
+fn project() -> (tempfile::TempDir, ProjectDir, Acquired) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = ProjectDir::new(tmp.path());
+    let acquired = dir.acquire("test").expect("acquire");
+    (tmp, dir, acquired)
+}
+
+fn store_blobs(dir: &ProjectDir) -> StoreBlobs {
+    StoreBlobs::new(crate::blob::BlobStore::open(dir, BlobConfig::default()).expect("blobs"))
+}
+
+fn config() -> WriterConfig {
+    WriterConfig {
+        batch_window: Duration::from_millis(5),
+        checkpoint_interval: Duration::from_millis(20),
+        stall_limit: Duration::from_secs(10),
+        ..WriterConfig::default()
+    }
+}
+
+fn at(ms: i64) -> OffsetDateTime {
+    OffsetDateTime::UNIX_EPOCH + time::Duration::milliseconds(1_763_500_000_000 + ms)
+}
+
+fn start() -> FlowStart {
+    FlowStart {
+        origin: Origin::Proxy,
+        provenance: Provenance::Relayed,
+        parent: None,
+        started_at: at(0),
+        destination: Some(Destination {
+            scheme: Scheme::Https,
+            host: "example.com".to_owned(),
+            port: 443,
+        }),
+        connection: Box::default(),
+    }
+}
+
+/// A realistic small request head (about 450 bytes).
+pub(super) fn request_head(flow: FlowId) -> Record {
+    let mut headers = Headers::default();
+    for (name, value) in [
+        ("Host", "example.com"),
+        (
+            "User-Agent",
+            "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0",
+        ),
+        (
+            "Accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        ),
+        ("Accept-Language", "en-GB,en;q=0.5"),
+        ("Accept-Encoding", "gzip, deflate, br, zstd"),
+        (
+            "Cookie",
+            "session=4f2a9c0e1b7d43a8b5e6f9a2c3d4e5f6; theme=dark",
+        ),
+        ("Connection", "keep-alive"),
+    ] {
+        headers.push(name, value);
+    }
+    let mut raw_head = b"GET /search?q=teapot HTTP/1.1\r\n".to_vec();
+    for header in &headers {
+        raw_head.extend_from_slice(header.name());
+        raw_head.extend_from_slice(b": ");
+        raw_head.extend_from_slice(header.value());
+        raw_head.extend_from_slice(b"\r\n");
+    }
+    raw_head.extend_from_slice(b"\r\n");
+    Record::Head(Box::new(MessageHead {
+        flow,
+        kind: MessageKind::Request,
+        line: StartLine::Request(RequestLine {
+            method: WireBytes::from("GET"),
+            target: WireBytes::from("/search?q=teapot"),
+            version: HttpVersion::Http11,
+        }),
+        headers,
+        raw_head,
+        anomalies: Vec::new(),
+        started_at: at(0),
+        headers_done_at: Some(at(1)),
+    }))
+}
+
+fn response_head(flow: FlowId, status: u16) -> Record {
+    let mut headers = Headers::default();
+    headers.push("Content-Type", "Text/HTML; charset=utf-8");
+    headers.push("Content-Length", "2048");
+    headers.push("Cache-Control", "no-store");
+    Record::Head(Box::new(MessageHead {
+        flow,
+        kind: MessageKind::Response,
+        line: StartLine::Status(StatusLine {
+            version: HttpVersion::Http11,
+            status,
+            reason: WireBytes::from("OK"),
+        }),
+        headers,
+        raw_head: b"HTTP/1.1 200 OK\r\nContent-Type: Text/HTML; charset=utf-8\r\nContent-Length: 2048\r\nCache-Control: no-store\r\n\r\n".to_vec(),
+        anomalies: vec![Anomaly {
+            kind: AnomalyKind::BareLf,
+            offset: Some(3),
+            header: None,
+        }],
+        started_at: at(10),
+        headers_done_at: Some(at(11)),
+    }))
+}
+
+fn body(flow: FlowId, kind: MessageKind, bytes: Vec<u8>) -> Record {
+    let len = bytes.len() as u64;
+    Record::Body(Box::new(BodyEnd {
+        flow,
+        kind,
+        content: BodyContent::Bytes(bytes),
+        observed_len: Some(len),
+        completeness: Completeness::Complete,
+        delivery: Delivery::Buffered,
+        done_at: Some(at(20)),
+        trailers: None,
+    }))
+}
+
+fn end(flow: FlowId, state: FlowState) -> Record {
+    Record::FlowEnd(FlowEnd {
+        flow,
+        state,
+        ended_at: at(25),
+        error: None,
+        tunnel: None,
+    })
+}
+
+/// A whole small flow: start, request head, response head, a 2 KiB body
+/// unique to the flow, end. Five records.
+fn send_flow(tx: &Sender) -> FlowId {
+    let id = tx.start_flow_blocking(start()).expect("start");
+    tx.send_blocking(request_head(id)).expect("head");
+    tx.send_blocking(response_head(id, 200)).expect("head");
+    let mut bytes = format!("<html>{id}</html>").into_bytes();
+    bytes.resize(2048, b' ');
+    tx.send_blocking(body(id, MessageKind::Response, bytes))
+        .expect("body");
+    tx.send_blocking(end(id, FlowState::Complete)).expect("end");
+    id
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn count(conn: &Connection, sql: &str) -> i64 {
+    conn.query_row(sql, [], |r| r.get(0)).expect(sql)
+}
+
+/// Holds the database's write lock from another connection, as a stalled
+/// disk or another writer would.
+fn hold_write_lock(dir: &ProjectDir) -> Connection {
+    let conn = Connection::open(dir.db_path()).expect("raw open");
+    conn.execute_batch("BEGIN IMMEDIATE").expect("lock");
+    conn
+}
+
+#[test]
+fn a_live_flow_is_visible_before_its_response_and_fills_the_filter_columns() {
+    let (_tmp, dir, acquired) = project();
+    let writer =
+        Writer::start(&dir, &acquired.lock, config(), BlobConfig::default()).expect("start");
+    let tx = writer.sender();
+    let id = tx.start_flow_blocking(start()).expect("start");
+    tx.send_blocking(request_head(id)).expect("head");
+
+    let reader = open_read(&dir).expect("reader");
+    wait_until("the live flow", || {
+        count(&reader, "SELECT count(*) FROM messages") == 1
+    });
+    let row: (String, String, String, String, Option<i64>, String) = reader
+        .query_row(
+            "SELECT state, method, path, query, status, host FROM flows WHERE id = ?1",
+            [id.to_rowid().expect("rowid")],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .expect("row");
+    assert_eq!(
+        row,
+        (
+            "live".to_owned(),
+            "GET".to_owned(),
+            "/search".to_owned(),
+            "q=teapot".to_owned(),
+            None,
+            "example.com".to_owned()
+        )
+    );
+
+    tx.send_blocking(response_head(id, 200)).expect("head");
+    tx.send_blocking(body(id, MessageKind::Response, b"<p>hi</p>".to_vec()))
+        .expect("body");
+    tx.send_blocking(end(id, FlowState::Complete)).expect("end");
+    wait_until("the end", || {
+        count(
+            &reader,
+            "SELECT count(*) FROM flows WHERE state = 'complete'",
+        ) == 1
+    });
+    let row: (i64, String, i64, i64, Vec<u8>, String) = reader
+        .query_row(
+            "SELECT f.status, f.res_content_type, f.res_size, f.duration_ns, b.inline, \
+             m.anomalies FROM flows f JOIN messages m ON m.flow_id = f.id \
+             AND m.kind = 'response' JOIN blobs b ON b.hash = m.body_hash",
+            [],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .expect("row");
+    assert_eq!(row.0, 200);
+    assert_eq!(row.1, "text/html");
+    assert_eq!(row.2, 9);
+    assert_eq!(row.3, 25_000_000);
+    assert_eq!(row.4, b"<p>hi</p>");
+    assert!(row.5.contains("bare_lf"), "{}", row.5);
+    // Headers read back exactly through the header blob.
+    let headers: crate::header_blob::HeaderBlob = reader
+        .query_row(
+            "SELECT headers FROM messages WHERE kind = 'request'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("headers");
+    assert_eq!(headers.0.get(b"cookie").map(<[u8]>::len), Some(52));
+
+    let report = writer.shutdown().expect("shutdown");
+    assert_eq!(report.committed_records, 5);
+}
+
+#[test]
+fn a_stalled_writer_stops_intake_at_the_bound_and_stop_is_acted_on_while_full() {
+    let (_tmp, dir, acquired) = project();
+    let config = WriterConfig {
+        queue_records: 20,
+        ..config()
+    };
+    let writer = Writer::start(&dir, &acquired.lock, config, BlobConfig::default()).expect("start");
+    let tx = writer.sender();
+    send_flow(&tx);
+    wait_until("the first flow", || writer.stats().committed_records == 5);
+
+    let lock = hold_write_lock(&dir);
+    for _ in 0..20 {
+        tx.try_start_flow(start()).expect("room up to the bound");
+    }
+    let refused = tx.try_start_flow(start()).expect_err("full");
+    assert!(refused.is_full());
+    // Still full a moment later: the stalled writer took nothing.
+    std::thread::sleep(Duration::from_millis(150));
+    let stats = writer.stats();
+    assert_eq!(stats.queued_records, 20);
+    assert!(stats.queued_bytes > 0);
+    assert!(stats.full_events >= 1);
+    assert!(stats.busy_retries >= 1);
+    assert!(
+        stats
+            .oldest_uncommitted
+            .is_some_and(|age| age >= Duration::from_millis(100))
+    );
+    assert!(
+        tx.try_send(end(FlowId(1), FlowState::Complete))
+            .expect_err("full")
+            .is_full()
+    );
+
+    // Readers are not blocked by the stalled writer.
+    let reader = open_read(&dir).expect("reader");
+    assert_eq!(count(&reader, "SELECT count(*) FROM flows"), 1);
+
+    // A sender waiting for room is released by stop at once.
+    let waiting = {
+        let tx = tx.clone();
+        std::thread::spawn(move || tx.start_flow_blocking(start()))
+    };
+    std::thread::sleep(Duration::from_millis(30));
+    let stopped_at = Instant::now();
+    writer.stop();
+    let result = waiting.join().expect("join");
+    assert!(matches!(result, Err(SendError::Stopped(_))), "{result:?}");
+    assert!(stopped_at.elapsed() < Duration::from_millis(500));
+    assert!(matches!(
+        tx.try_send(end(FlowId(1), FlowState::Complete)),
+        Err(TrySendError::Stopped(_))
+    ));
+    assert_eq!(writer.stats().state.as_str(), "stopping");
+
+    // What was accepted is still written once the stall ends.
+    drop(lock);
+    let report = writer.shutdown().expect("drained");
+    assert_eq!(report.committed_records, 25);
+    assert_eq!(count(&reader, "SELECT count(*) FROM flows"), 21);
+    assert_eq!(count(&reader, "SELECT max(id) FROM flows"), 21);
+}
+
+#[test]
+fn a_writer_locked_out_past_the_stall_limit_fails_and_releases_everyone() {
+    let (_tmp, dir, acquired) = project();
+    let config = WriterConfig {
+        queue_records: 5,
+        stall_limit: Duration::from_millis(300),
+        ..config()
+    };
+    let writer = Writer::start(&dir, &acquired.lock, config, BlobConfig::default()).expect("start");
+    let tx = writer.sender();
+    let lock = hold_write_lock(&dir);
+    for _ in 0..5 {
+        tx.try_start_flow(start()).expect("room");
+    }
+    let waiting = {
+        let tx = tx.clone();
+        std::thread::spawn(move || tx.start_flow_blocking(start()))
+    };
+    let result = waiting.join().expect("join");
+    assert!(matches!(result, Err(SendError::Failed(..))), "{result:?}");
+    let stats = writer.stats();
+    assert!(
+        matches!(&stats.state, WriterState::Failed(err) if matches!(**err, WriteError::Stalled(_))),
+        "{:?}",
+        stats.state
+    );
+    assert_eq!(stats.discarded_records, 5);
+    assert_eq!(stats.queued_records, 0);
+    // Later sends are refused at once, not queued and not blocked.
+    let refused = tx.try_start_flow(start()).expect_err("failed");
+    assert!(matches!(refused, TrySendError::Failed(..)));
+    let err = writer.shutdown().expect_err("failed");
+    assert!(matches!(*err, WriteError::Stalled(_)), "{err}");
+    drop(lock);
+}
+
+#[test]
+fn a_full_disk_fails_the_writer_visibly_and_leaves_a_consistent_project() {
+    let (_tmp, dir, acquired) = project();
+    let conn = crate::open::open_write(&dir, &acquired.lock).expect("open");
+    let pages: i64 = count(&conn, "PRAGMA page_count");
+    // A real SQLITE_FULL: the database may grow by a few pages only.
+    conn.pragma_update(None, "max_page_count", pages + 40)
+        .expect("limit");
+    let checkpoint = crate::open::open_write(&dir, &acquired.lock).expect("open");
+    let writer = Writer::spawn(conn, checkpoint, config(), store_blobs(&dir)).expect("start");
+    let tx = writer.sender();
+    send_flow(&tx);
+    wait_until("the first flow", || writer.stats().committed_records == 5);
+    let mut sent = 0_u64;
+    loop {
+        assert!(sent < 10_000, "the disk never filled");
+        let Ok(id) = tx.start_flow_blocking(start()) else {
+            break;
+        };
+        if tx.send_blocking(request_head(id)).is_err() {
+            break;
+        }
+        let mut bytes = vec![0u8; 16 * 1024];
+        bytes[..8].copy_from_slice(&sent.to_le_bytes());
+        if tx
+            .send_blocking(body(id, MessageKind::Request, bytes))
+            .is_err()
+        {
+            break;
+        }
+        sent += 1;
+    }
+    let stats = writer.stats();
+    assert!(
+        matches!(&stats.state, WriterState::Failed(err) if matches!(**err, WriteError::DiskFull(_))),
+        "{:?}",
+        stats.state
+    );
+    assert!(matches!(
+        tx.try_start_flow(start()),
+        Err(TrySendError::Failed(..))
+    ));
+    let err = writer.shutdown().expect_err("failed");
+    assert!(matches!(*err, WriteError::DiskFull(_)), "{err}");
+
+    // Every committed flow is whole; nothing half-written.
+    let reader = open_read(&dir).expect("reader");
+    let ok: String = reader
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .expect("check");
+    assert_eq!(ok, "ok");
+    assert!(
+        count(
+            &reader,
+            "SELECT count(*) FROM flows WHERE state = 'complete'"
+        ) >= 1
+    );
+    assert_eq!(
+        count(
+            &reader,
+            "SELECT count(*) FROM messages m LEFT JOIN blobs b ON b.hash = m.body_hash \
+             WHERE m.body_hash IS NOT NULL AND b.hash IS NULL"
+        ),
+        0
+    );
+}
+
+#[test]
+fn a_record_that_does_not_fit_is_rejected_alone() {
+    let (_tmp, dir, acquired) = project();
+    let writer =
+        Writer::start(&dir, &acquired.lock, config(), BlobConfig::default()).expect("start");
+    let tx = writer.sender();
+    let id = tx.start_flow_blocking(start()).expect("start");
+    tx.send_blocking(request_head(FlowId(999))).expect("queued");
+    tx.send_blocking(end(id, FlowState::Live)).expect("queued");
+    tx.send_blocking(body(id, MessageKind::Response, b"no head".to_vec()))
+        .expect("queued");
+    tx.send_blocking(request_head(id)).expect("queued");
+    tx.send_blocking(end(id, FlowState::Complete))
+        .expect("queued");
+    let report = writer.shutdown().expect("shutdown");
+    // Three applied (start, head, end); three rejected.
+    assert_eq!(report.committed_records, 3);
+    let reader = open_read(&dir).expect("reader");
+    assert_eq!(
+        count(
+            &reader,
+            "SELECT count(*) FROM flows WHERE state = 'complete'"
+        ),
+        1
+    );
+    assert_eq!(count(&reader, "SELECT count(*) FROM messages"), 1);
+    // Count of rejections is on the writer's stats; it is gone with the
+    // writer, so check through a second writer run below.
+    let writer =
+        Writer::start(&dir, &acquired.lock, config(), BlobConfig::default()).expect("start");
+    let tx = writer.sender();
+    tx.send_blocking(response_head(FlowId(12345), 200))
+        .expect("queued");
+    wait_until("the rejection", || writer.stats().rejected_records == 1);
+    let reason = writer.stats().last_rejection.expect("reason");
+    assert!(reason.contains("FOREIGN KEY"), "{reason}");
+    drop(writer);
+}
+
+#[test]
+fn records_of_each_flow_apply_in_order_across_many_senders() {
+    let (_tmp, dir, acquired) = project();
+    let writer = Writer::start(
+        &dir,
+        &acquired.lock,
+        WriterConfig {
+            queue_records: 64,
+            ..config()
+        },
+        BlobConfig::default(),
+    )
+    .expect("start");
+    let threads: Vec<_> = (0..8)
+        .map(|t| {
+            let tx = writer.sender();
+            std::thread::spawn(move || {
+                let mut ids = Vec::new();
+                for i in 0..100 {
+                    let id = tx.start_flow_blocking(start()).expect("start");
+                    // The same head twice: the second wins.
+                    tx.send_blocking(request_head(id)).expect("head");
+                    let Record::Head(mut head) = request_head(id) else {
+                        unreachable!()
+                    };
+                    head.raw_head = format!("second {t} {i}").into_bytes();
+                    tx.send_blocking(Record::Head(head)).expect("head");
+                    let mut update = FlowUpdate::new(id);
+                    update.state = Some(FlowState::Intercepted);
+                    tx.send_blocking(Record::FlowUpdate(Box::new(update)))
+                        .expect("update");
+                    tx.send_blocking(response_head(id, 200)).expect("head");
+                    for part in 0..3 {
+                        tx.send_blocking(Record::BodyChunk(BodyChunk {
+                            flow: id,
+                            kind: MessageKind::Response,
+                            bytes: format!("[{id}:{part}]").into_bytes(),
+                        }))
+                        .expect("chunk");
+                    }
+                    tx.send_blocking(Record::Body(Box::new(BodyEnd {
+                        flow: id,
+                        kind: MessageKind::Response,
+                        content: BodyContent::Chunks,
+                        observed_len: None,
+                        completeness: Completeness::Complete,
+                        delivery: Delivery::Streamed { from: 0 },
+                        done_at: Some(at(20)),
+                        trailers: None,
+                    })))
+                    .expect("end");
+                    tx.send_blocking(end(id, FlowState::Complete)).expect("end");
+                    ids.push(id);
+                }
+                ids
+            })
+        })
+        .collect();
+    let mut all = Vec::new();
+    for thread in threads {
+        let ids = thread.join().expect("join");
+        assert!(ids.windows(2).all(|w| w[0] < w[1]), "IDs in send order");
+        all.extend(ids);
+    }
+    all.sort_unstable();
+    assert_eq!(all, (1..=800).map(FlowId).collect::<Vec<_>>());
+    writer.shutdown().expect("shutdown");
+
+    let reader = open_read(&dir).expect("reader");
+    assert_eq!(
+        count(
+            &reader,
+            "SELECT count(*) FROM flows WHERE state = 'complete'"
+        ),
+        800
+    );
+    let mut stmt = reader
+        .prepare(
+            "SELECT f.id, b.inline, m.body_captured, rq.raw_head FROM flows f \
+             JOIN messages m ON m.flow_id = f.id AND m.kind = 'response' \
+             JOIN messages rq ON rq.flow_id = f.id AND rq.kind = 'request' \
+             JOIN blobs b ON b.hash = m.body_hash",
+        )
+        .expect("prepare");
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, Vec<u8>>(3)?,
+            ))
+        })
+        .expect("query");
+    let mut n = 0;
+    for row in rows {
+        let (id, bytes, captured, raw) = row.expect("row");
+        assert_eq!(bytes, format!("[{id}:0][{id}:1][{id}:2]").into_bytes());
+        assert_eq!(captured, i64::try_from(bytes.len()).expect("len"));
+        assert!(raw.starts_with(b"second "));
+        n += 1;
+    }
+    assert_eq!(n, 800);
+}
+
+#[test]
+fn an_open_streamed_body_is_kept_as_interrupted() {
+    let (_tmp, dir, acquired) = project();
+    let writer =
+        Writer::start(&dir, &acquired.lock, config(), BlobConfig::default()).expect("start");
+    let tx = writer.sender();
+    let ended = tx.start_flow_blocking(start()).expect("start");
+    let open = tx.start_flow_blocking(start()).expect("start");
+    for id in [ended, open] {
+        tx.send_blocking(request_head(id)).expect("head");
+        tx.send_blocking(response_head(id, 200)).expect("head");
+        tx.send_blocking(Record::BodyChunk(BodyChunk {
+            flow: id,
+            kind: MessageKind::Response,
+            bytes: b"partial".to_vec(),
+        }))
+        .expect("chunk");
+    }
+    // One flow ends without its body end; the other is still open at
+    // shutdown.
+    tx.send_blocking(end(ended, FlowState::Interrupted))
+        .expect("end");
+    writer.shutdown().expect("shutdown");
+    let reader = open_read(&dir).expect("reader");
+    let mut stmt = reader
+        .prepare(
+            "SELECT m.body_completeness, m.body_captured, m.body_observed, b.inline \
+             FROM messages m JOIN blobs b ON b.hash = m.body_hash ORDER BY m.flow_id",
+        )
+        .expect("prepare");
+    let rows: Vec<(String, i64, Option<i64>, Vec<u8>)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .expect("query")
+        .map(|r| r.expect("row"))
+        .collect();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(
+            row,
+            ("interrupted".to_owned(), 7, Some(7), b"partial".to_vec())
+        );
+    }
+}
+
+#[test]
+fn a_stored_body_may_refer_to_a_hash_staged_in_the_same_batch() {
+    let (_tmp, dir, acquired) = project();
+    let config = WriterConfig {
+        batch_window: Duration::from_secs(1),
+        ..config()
+    };
+    let writer = Writer::start(&dir, &acquired.lock, config, BlobConfig::default()).expect("start");
+    let tx = writer.sender();
+    let bytes = b"shared body".to_vec();
+    let hash = teapot_core::flow::BodyHash(*blake3::hash(&bytes).as_bytes());
+    let first = tx.start_flow_blocking(start()).expect("start");
+    let second = tx.start_flow_blocking(start()).expect("start");
+    for id in [first, second] {
+        tx.send_blocking(response_head(id, 200)).expect("head");
+    }
+    tx.send_blocking(body(first, MessageKind::Response, bytes.clone()))
+        .expect("body");
+    let stored = |hash, len| {
+        Record::Body(Box::new(BodyEnd {
+            flow: second,
+            kind: MessageKind::Response,
+            content: BodyContent::Stored { hash, len },
+            observed_len: Some(len),
+            completeness: Completeness::Complete,
+            delivery: Delivery::Buffered,
+            done_at: Some(at(20)),
+            trailers: None,
+        }))
+    };
+    tx.send_blocking(stored(hash, bytes.len() as u64))
+        .expect("stored");
+    // A hash nobody staged or stored is still refused.
+    tx.send_blocking(stored(teapot_core::flow::BodyHash([9; 32]), 3))
+        .expect("queued");
+    let stats = writer.stats();
+    assert_eq!(stats.committed_batches, 0, "all in one batch");
+    writer.shutdown().expect("shutdown");
+    let reader = open_read(&dir).expect("reader");
+    assert_eq!(
+        count(
+            &reader,
+            "SELECT count(DISTINCT flow_id) FROM messages WHERE body_hash IS NOT NULL"
+        ),
+        2
+    );
+    assert_eq!(count(&reader, "SELECT count(*) FROM blobs"), 1);
+}
+
+#[test]
+fn websocket_messages_annotations_tunnels_and_audit_rows() {
+    let (_tmp, dir, acquired) = project();
+    let writer =
+        Writer::start(&dir, &acquired.lock, config(), BlobConfig::default()).expect("start");
+    let tx = writer.sender();
+    let id = tx.start_flow_blocking(start()).expect("start");
+    for seq in 0..3 {
+        tx.send_blocking(Record::WebSocket(Box::new(WsRecord {
+            flow: id,
+            seq,
+            direction: WsDirection::ClientToServer,
+            opcode: WsOpcode::Text,
+            at: at(30),
+            payload: BodyContent::Bytes(format!("msg {seq}").into_bytes()),
+            observed_len: Some(5),
+            completeness: Completeness::Complete,
+            delivery: Delivery::Buffered,
+        })))
+        .expect("ws");
+    }
+    for change in [
+        AnnotationChange::AddTag("todo".to_owned()),
+        AnnotationChange::AddTag("idor".to_owned()),
+        AnnotationChange::AddTag("todo".to_owned()),
+        AnnotationChange::RemoveTag("idor".to_owned()),
+        AnnotationChange::Note(Some("look here".to_owned())),
+        AnnotationChange::Session(Some("admin".to_owned())),
+    ] {
+        tx.send_blocking(Record::Annotate(Annotation { flow: id, change }))
+            .expect("note");
+    }
+    tx.send_blocking(Record::FlowEnd(FlowEnd {
+        flow: id,
+        state: FlowState::Passthrough,
+        ended_at: at(40),
+        error: None,
+        tunnel: Some(TunnelSummary {
+            client_to_server: 10,
+            server_to_client: 20,
+        }),
+    }))
+    .expect("end");
+    tx.send_blocking(Record::Audit(Box::new(AuditEvent {
+        at: at(50),
+        command: "flows.tag".to_owned(),
+        client: "cli".to_owned(),
+        client_id: None,
+        args: "{}".to_owned(),
+        destructive: 1,
+        confirmation: "none".to_owned(),
+        pass: Some(("p1".to_owned(), "d1".to_owned())),
+        exit_code: 0,
+        reason: None,
+    })))
+    .expect("audit");
+    writer.shutdown().expect("shutdown");
+    let reader = open_read(&dir).expect("reader");
+    assert_eq!(count(&reader, "SELECT count(*) FROM ws_messages"), 3);
+    assert_eq!(count(&reader, "SELECT websocket FROM flows"), 1);
+    assert_eq!(count(&reader, "SELECT tunnel_down FROM flows"), 20);
+    let tags: String = reader
+        .query_row("SELECT group_concat(tag) FROM flow_tags", [], |r| r.get(0))
+        .expect("tags");
+    assert_eq!(tags, "todo");
+    let (note, session): (String, String) = reader
+        .query_row("SELECT note, session FROM flows", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .expect("note");
+    assert_eq!((note.as_str(), session.as_str()), ("look here", "admin"));
+    assert_eq!(
+        count(&reader, "SELECT count(*) FROM events WHERE pass_id = 'p1'"),
+        1
+    );
+}
+
+#[test]
+fn shutdown_drains_commits_and_truncates_the_wal() {
+    let (_tmp, dir, acquired) = project();
+    let writer = Writer::start(
+        &dir,
+        &acquired.lock,
+        WriterConfig {
+            batch_window: Duration::from_secs(5),
+            batch_records: 50,
+            ..config()
+        },
+        BlobConfig::default(),
+    )
+    .expect("start");
+    let tx = writer.sender();
+    for _ in 0..40 {
+        send_flow(&tx);
+    }
+    let started = Instant::now();
+    let report = writer.shutdown().expect("shutdown");
+    // Stop cuts the 5 s batch window short.
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(report.committed_records, 200);
+    assert!(report.wal_truncated);
+    let wal = crate::open::side_files(&dir.db_path())[0].clone();
+    assert_eq!(std::fs::metadata(&wal).map_or(0, |m| m.len()), 0);
+    let reader = open_read(&dir).expect("reader");
+    assert_eq!(
+        count(
+            &reader,
+            "SELECT count(*) FROM flows WHERE state = 'complete'"
+        ),
+        40
+    );
+    // Flow IDs continue after a restart.
+    drop(reader);
+    let writer =
+        Writer::start(&dir, &acquired.lock, config(), BlobConfig::default()).expect("restart");
+    assert_eq!(
+        writer.sender().start_flow_blocking(start()).expect("id"),
+        FlowId(41)
+    );
+}
+
+#[test]
+fn dropping_the_writer_releases_blocked_senders_and_does_not_hang() {
+    let (_tmp, dir, acquired) = project();
+    let config = WriterConfig {
+        queue_records: 3,
+        stall_limit: Duration::from_millis(400),
+        ..config()
+    };
+    let writer = Writer::start(&dir, &acquired.lock, config, BlobConfig::default()).expect("start");
+    let tx = writer.sender();
+    let lock = hold_write_lock(&dir);
+    for _ in 0..3 {
+        tx.try_start_flow(start()).expect("room");
+    }
+    let waiting = {
+        let tx = tx.clone();
+        std::thread::spawn(move || tx.start_flow_blocking(start()))
+    };
+    std::thread::sleep(Duration::from_millis(30));
+    let started = Instant::now();
+    drop(writer);
+    // Bounded by the stall limit, since the writer cannot drain.
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(waiting.join().expect("join").is_err());
+    assert!(tx.try_start_flow(start()).is_err());
+    drop(lock);
+}
+
+#[test]
+fn checkpoints_run_off_the_commit_path() {
+    let (_tmp, dir, acquired) = project();
+    let writer =
+        Writer::start(&dir, &acquired.lock, config(), BlobConfig::default()).expect("start");
+    let tx = writer.sender();
+    for _ in 0..50 {
+        send_flow(&tx);
+    }
+    wait_until("a checkpoint", || writer.stats().checkpoints >= 1);
+    writer.shutdown().expect("shutdown");
+}
+
+/// Environment variable naming the project the crash child writes to.
+const CRASH_CHILD: &str = "TEAPOT_WRITER_CRASH_CHILD";
+
+/// Aborts the process in `commit_rows` of the third batch: after the batch
+/// is applied inside its transaction, before `COMMIT`.
+struct AbortOnThirdCommit {
+    inner: StoreBlobs,
+    commits: AtomicU32,
+}
+
+impl BlobSink for AbortOnThirdCommit {
+    fn append(&mut self, key: BodyKey, bytes: &[u8]) -> Result<(), SinkError> {
+        self.inner.append(key, bytes)
+    }
+    fn finish(&mut self, key: BodyKey, interrupted: bool) -> Result<StoredBlob, SinkError> {
+        self.inner.finish(key, interrupted)
+    }
+    fn put(&mut self, bytes: &[u8]) -> Result<StoredBlob, SinkError> {
+        self.inner.put(bytes)
+    }
+    fn discard(&mut self, key: BodyKey) {
+        self.inner.discard(key);
+    }
+    fn staged(&self) -> usize {
+        self.inner.staged()
+    }
+    fn unstage(&mut self, keep: usize) {
+        self.inner.unstage(keep);
+    }
+    fn staged_len(&self, hash: &teapot_core::flow::BodyHash) -> Option<u64> {
+        self.inner.staged_len(hash)
+    }
+    fn commit_rows(&mut self, conn: &Connection, created_at: i64) -> Result<(), SinkError> {
+        // After the blob rows are inserted: the whole batch is applied in the
+        // open transaction, and COMMIT never comes.
+        self.inner.commit_rows(conn, created_at)?;
+        if self.commits.fetch_add(1, AtomicOrdering::SeqCst) == 2 {
+            std::process::abort();
+        }
+        Ok(())
+    }
+}
+
+/// Not a test on its own: the child process of
+/// `a_crash_mid_batch_loses_that_batch_only`. Does nothing unless
+/// [`CRASH_CHILD`] is set.
+#[test]
+fn crash_child() {
+    let Some(path) = std::env::var_os(CRASH_CHILD) else {
+        return;
+    };
+    let dir = ProjectDir::new(path);
+    let acquired = dir.acquire("child").expect("acquire");
+    let sink = AbortOnThirdCommit {
+        inner: store_blobs(&dir),
+        commits: AtomicU32::new(0),
+    };
+    let writer = Writer::start_with(&dir, &acquired.lock, config(), sink).expect("start");
+    let tx = writer.sender();
+    for batch in 1..=3_u64 {
+        for _ in 0..10 {
+            send_flow(&tx);
+        }
+        wait_until("the batch", || {
+            let stats = writer.stats();
+            stats.committed_records == batch * 50 && stats.oldest_uncommitted.is_none()
+        });
+    }
+    unreachable!("the third commit aborts the process");
+}
+
+#[test]
+fn a_crash_mid_batch_loses_that_batch_only() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let exe = std::env::current_exe().expect("test binary");
+    let status = Command::new(exe)
+        .args(["writer::tests::crash_child", "--exact", "--test-threads=1"])
+        .env(CRASH_CHILD, tmp.path())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("child");
+    assert!(!status.success(), "the child should have aborted");
+
+    // The kernel released the child's lock; recovery-free reopen.
+    let dir = ProjectDir::new(tmp.path());
+    let reader = open_read(&dir).expect("reader");
+    let ok: String = reader
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .expect("check");
+    assert_eq!(ok, "ok");
+    // Two batches of ten whole flows committed; the third is absent, not
+    // half there.
+    assert_eq!(count(&reader, "SELECT count(*) FROM flows"), 20);
+    assert_eq!(
+        count(
+            &reader,
+            "SELECT count(*) FROM flows WHERE state = 'complete'"
+        ),
+        20
+    );
+    assert_eq!(count(&reader, "SELECT count(*) FROM messages"), 40);
+    drop(reader);
+    let acquired = dir.acquire("after").expect("reacquire");
+    let writer =
+        Writer::start(&dir, &acquired.lock, config(), BlobConfig::default()).expect("restart");
+    assert_eq!(
+        writer.sender().start_flow_blocking(start()).expect("id"),
+        FlowId(21),
+        "the lost batch's IDs are given out again (crate::record, Flow IDs)"
+    );
+}
+
+/// Flows per second through the whole writer, with realistic small messages
+/// (five records per flow: start, two heads of about 450 and 130 bytes, a 2 KiB
+/// body unique per flow, end), from 8 sender threads. Run in release mode:
+/// `cargo test -p teapot-store --release --lib -- --ignored throughput --nocapture`.
+#[test]
+#[ignore = "measurement; run in release mode"]
+fn throughput() {
+    let (_tmp, dir, acquired) = project();
+    let writer = Writer::start(
+        &dir,
+        &acquired.lock,
+        WriterConfig::default(),
+        BlobConfig::default(),
+    )
+    .expect("start");
+    let flows_per_thread = 12_500;
+    let threads = 8;
+    let started = Instant::now();
+    let handles: Vec<_> = (0..threads)
+        .map(|_| {
+            let tx = writer.sender();
+            std::thread::spawn(move || {
+                for _ in 0..flows_per_thread {
+                    send_flow(&tx);
+                }
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().expect("join");
+    }
+    let stats = writer.stats();
+    let report = writer.shutdown().expect("shutdown");
+    let elapsed = started.elapsed();
+    let flows = threads * flows_per_thread;
+    #[allow(clippy::cast_precision_loss)] // reason: a printed rate
+    let rate = f64::from(flows) / elapsed.as_secs_f64();
+    println!(
+        "writer throughput: {flows} flows ({} records) in {:.2}s = {rate:.0} flows/s; \
+         {} commits, max commit {:?}, {} full events, {} checkpoints",
+        report.committed_records,
+        elapsed.as_secs_f64(),
+        stats.committed_batches,
+        stats.max_commit,
+        stats.full_events,
+        stats.checkpoints,
+    );
+    let reader = open_read(&dir).expect("reader");
+    assert_eq!(
+        count(&reader, "SELECT count(*) FROM flows"),
+        i64::from(flows)
+    );
+}
