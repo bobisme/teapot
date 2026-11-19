@@ -1294,6 +1294,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "hallpass"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "thiserror",
+ "time",
+ "toml",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2776,6 +2788,7 @@ dependencies = [
  "asupersync",
  "base64",
  "getrandom 0.4.3",
+ "hallpass",
  "lru",
  "proptest",
  "rcgen",

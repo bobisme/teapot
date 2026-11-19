@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 # The fuzz crate has its own [workspace] and is built on its own; see
 # notes/m1-layout.md ("Fuzzing").
-exclude = ["crates/teapot-core/fuzz"]
+exclude = ["crates/teapot-core/fuzz", "vendor/hallpass"]
 
 [workspace.package]
 version = "0.1.0"
@@ -32,6 +32,10 @@ teapot-api = { path = "crates/teapot-api" }
 teapot-engine = { path = "crates/teapot-engine" }
 teapot-lab = { path = "crates/teapot-lab" }
 teapot-testbed = { path = "crates/teapot-testbed" }
+
+# Engagement rules. Vendored snapshot (vendor/README.md) until hallpass has a remote;
+# default-features = false drops clap and the hallpass binary.
+hallpass = { path = "vendor/hallpass", default-features = false }
 
 # Approved versions (plan section 1.1): a change needs a new licence review.
 asupersync = { version = "=0.6.2", default-features = true, features = ["tls", "tls-native-roots", "compression"] }
