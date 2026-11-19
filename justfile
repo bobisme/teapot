@@ -8,6 +8,14 @@ check:
     cargo clippy --workspace --all-targets --locked -- -D warnings
     cargo test --workspace --locked
 
+# Licence, advisory, ban and source policy from deny.toml; see docs/licensing.md.
+deny:
+    cargo deny check
+
+# Regenerate THIRD-PARTY-NOTICES after any dependency change and commit the result.
+notices:
+    cargo about generate about.hbs -o THIRD-PARTY-NOTICES
+
 # Rewrite files in place to the canonical rustfmt style.
 fmt:
     cargo fmt --all

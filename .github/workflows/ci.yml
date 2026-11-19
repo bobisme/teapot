@@ -21,8 +21,10 @@ jobs:
 
       - uses: taiki-e/install-action@v2
         with:
-          tool: just
+          tool: just,cargo-deny
 
       - uses: Swatinem/rust-cache@v2
 
       - run: just check
+
+      - run: just deny
