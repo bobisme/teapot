@@ -70,6 +70,25 @@ name_enum! {
         InvalidReasonByte = "invalid_reason_byte",
         /// The start line was longer than the configured limit (bn-136).
         StartLineTooLong = "start_line_too_long",
+        /// `Transfer-Encoding` in an HTTP/1.0 message, which RFC 9112 6.1
+        /// says must be treated as faulty framing (bn-3gj).
+        TransferEncodingInHttp10 = "transfer_encoding_in_http10",
+        /// A `CONNECT` request that declares content: bytes after its head
+        /// could be read as body or as tunnel data (bn-3gj).
+        ConnectWithContent = "connect_with_content",
+        /// A chunk-size line carried extensions; tolerated and noted once
+        /// per body (bn-3gj).
+        ChunkExtension = "chunk_extension",
+        /// A chunk extension that does not follow the RFC 9112 grammar
+        /// (bn-3gj).
+        InvalidChunkExtension = "invalid_chunk_extension",
+        /// Chunk extensions longer than the configured limit (bn-3gj).
+        ChunkExtensionTooLong = "chunk_extension_too_long",
+        /// Chunk data, or a trailer line, not followed by exactly CRLF
+        /// (bn-3gj).
+        MissingChunkCrlf = "missing_chunk_crlf",
+        /// A trailer section over the head limits (bn-3gj).
+        TrailersTooLarge = "trailers_too_large",
     }
 }
 
@@ -91,7 +110,33 @@ impl AnomalyKind {
                 | Self::HeadTooLarge
                 | Self::TooManyHeaders
                 | Self::StartLineTooLong
+                | Self::TransferEncodingInHttp10
+                | Self::ConnectWithContent
+                | Self::InvalidChunkExtension
+                | Self::ChunkExtensionTooLong
+                | Self::MissingChunkCrlf
+                | Self::TrailersTooLarge
         )
+    }
+
+    /// [`Self::breaks_framing`] for a request head. A request also refuses
+    /// forwarding on header-line oddities that a server must reject (RFC
+    /// 9112 sections 2.2 and 5): whitespace before the colon
+    /// (`Transfer-Encoding : chunked` is a classic smuggling vector), a line
+    /// with no colon, obsolete folding, a bare LF, and an empty or invalid
+    /// header name. In a response these are recorded and tolerated (bn-3gj).
+    #[must_use]
+    pub const fn breaks_request_framing(self) -> bool {
+        self.breaks_framing()
+            || matches!(
+                self,
+                Self::WhitespaceBeforeColon
+                    | Self::MissingColon
+                    | Self::ObsoleteLineFolding
+                    | Self::BareLf
+                    | Self::EmptyHeaderName
+                    | Self::InvalidHeaderNameByte
+            )
     }
 }
 

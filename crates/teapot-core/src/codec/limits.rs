@@ -1,5 +1,6 @@
 //! Configurable limits: 64 KB of headers, 256 header lines, a start-line
-//! length, and (bn-3gj) bounded read-ahead for pipelining.
+//! length, and (bn-3gj) bounded read-ahead for pipelining and a chunk
+//! extension length.
 //!
 //! A head over a limit is an error event, never a panic or an unbounded buffer:
 //! the head parser stops buffering at the limit and reports what it captured
@@ -20,6 +21,14 @@ pub const DEFAULT_MAX_HEADER_LINES: usize = 256;
 /// still fit.
 pub const DEFAULT_MAX_START_LINE_BYTES: usize = 16 * 1024;
 
+/// Default for [`Limits::max_read_ahead`]: 64 KiB, room for one more full
+/// head (a pipelined request) or a large TLS `ClientHello` after a `CONNECT`.
+pub const DEFAULT_MAX_READ_AHEAD: usize = 64 * 1024;
+
+/// Default for [`Limits::max_chunk_extension_bytes`]: 4 KiB per chunk-size
+/// line. Real senders use none; the limit only bounds the line buffer.
+pub const DEFAULT_MAX_CHUNK_EXTENSION_BYTES: usize = 4 * 1024;
+
 /// Limits on what one message may make the codec buffer.
 ///
 /// Construct with [`Limits::default`] and change fields; the struct is
@@ -35,7 +44,15 @@ pub struct Limits {
     pub max_header_lines: usize,
     /// Most bytes the start line may have, its line ending included.
     pub max_start_line_bytes: usize,
-    // bn-3gj: read-ahead limit for pipelining.
+    /// Most bytes the message reader holds past the end of a message while
+    /// it waits for the caller to start the next one (pipelined requests,
+    /// tunnel bytes after a `CONNECT`). Bytes over it stay with the caller,
+    /// which should stop reading the socket until they fit (bn-3gj).
+    pub max_read_ahead: usize,
+    /// Most bytes of chunk extensions (everything after the chunk size, up
+    /// to the CRLF) on one chunk-size line. Over it the body is malformed
+    /// (bn-3gj). Trailers are bounded by the head limits above.
+    pub max_chunk_extension_bytes: usize,
 }
 
 impl Default for Limits {
@@ -44,6 +61,8 @@ impl Default for Limits {
             max_head_bytes: DEFAULT_MAX_HEAD_BYTES,
             max_header_lines: DEFAULT_MAX_HEADER_LINES,
             max_start_line_bytes: DEFAULT_MAX_START_LINE_BYTES,
+            max_read_ahead: DEFAULT_MAX_READ_AHEAD,
+            max_chunk_extension_bytes: DEFAULT_MAX_CHUNK_EXTENSION_BYTES,
         }
     }
 }
@@ -67,6 +86,20 @@ impl Limits {
     #[must_use]
     pub const fn with_max_start_line_bytes(mut self, value: usize) -> Self {
         self.max_start_line_bytes = value;
+        self
+    }
+
+    /// These limits with `max_read_ahead` replaced.
+    #[must_use]
+    pub const fn with_max_read_ahead(mut self, value: usize) -> Self {
+        self.max_read_ahead = value;
+        self
+    }
+
+    /// These limits with `max_chunk_extension_bytes` replaced.
+    #[must_use]
+    pub const fn with_max_chunk_extension_bytes(mut self, value: usize) -> Self {
+        self.max_chunk_extension_bytes = value;
         self
     }
 }
@@ -116,6 +149,8 @@ mod tests {
         assert_eq!(limits.max_head_bytes, 65_536);
         assert_eq!(limits.max_header_lines, 256);
         assert_eq!(limits.max_start_line_bytes, 16_384);
+        assert_eq!(limits.max_read_ahead, 65_536);
+        assert_eq!(limits.max_chunk_extension_bytes, 4_096);
         let small = limits.with_max_head_bytes(10).with_max_header_lines(2);
         assert_eq!((small.max_head_bytes, small.max_header_lines), (10, 2));
     }

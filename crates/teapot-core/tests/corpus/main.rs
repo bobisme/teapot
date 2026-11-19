@@ -10,6 +10,8 @@
 //! the file, the bytes after it come back as leftover, and feeding it one
 //! byte at a time gives the same result.
 
+mod bodies;
+
 use teapot_core::codec::event::Event;
 use teapot_core::codec::head::{
     Feed, Head, HeadParser, MessageKind, ParsedBy, Refusal, StartLine, TargetForm,
