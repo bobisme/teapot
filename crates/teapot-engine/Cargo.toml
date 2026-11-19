@@ -39,6 +39,7 @@ x509-parser.workspace = true
 # allows it, but only integration tests (tests/) see one copy of the engine;
 # lab-runtime tests therefore live in tests/lab/, never in #[cfg(test)] modules.
 [dev-dependencies]
+insta.workspace = true
 proptest.workspace = true
 teapot-lab.workspace = true
 teapot-testbed.workspace = true

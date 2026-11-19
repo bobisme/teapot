@@ -1,0 +1,23 @@
+---
+source: crates/teapot-engine/src/commands/ca/tests.rs
+expression: "scrub(&envelope, host.dir.path())"
+---
+{
+  "advice": [
+    {
+      "command": "teapot ca regenerate --yes",
+      "level": "info",
+      "message": "teapot ca regenerate --yes",
+      "type": "next"
+    }
+  ],
+  "regenerated": {
+    "consequence": "every browser profile, device and tool that trusted the old root stops trusting teapot's certificates until it trusts the new one, and the old key is deleted",
+    "dry_run": true,
+    "engine_updated": false,
+    "previous": {
+      "fingerprint_sha256": "[varies]",
+      "not_after": "2033-03-03T05:06:07Z"
+    }
+  }
+}

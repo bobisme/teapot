@@ -1,0 +1,23 @@
+---
+source: crates/teapot-engine/src/commands/ca/tests.rs
+expression: "scrub(&envelope, host.dir.path())"
+---
+{
+  "advice": [
+    {
+      "level": "warn",
+      "message": "<tmp>/out/ca.key holds the CA private key: anyone with it can intercept your TLS wherever the root is trusted. Delete it when you are done, and run `teapot ca regenerate` if it may have leaked",
+      "type": "ca-key-exported"
+    }
+  ],
+  "export": {
+    "fingerprint_sha256": "[varies]",
+    "format": "pem",
+    "key": {
+      "bytes": "[varies]",
+      "mode": "0600",
+      "path": "<tmp>/out/ca.key"
+    },
+    "pem": "[varies]"
+  }
+}

@@ -1,0 +1,19 @@
+---
+source: crates/teapot-engine/src/commands/ca/tests.rs
+expression: "scrub(&envelope, host.dir.path())"
+---
+{
+  "advice": [
+    {
+      "command": "teapot ca install",
+      "level": "info",
+      "message": "teapot ca install",
+      "type": "next"
+    }
+  ],
+  "export": {
+    "certificate_path": "<tmp>/out/ca.pem",
+    "fingerprint_sha256": "[varies]",
+    "format": "pem"
+  }
+}
