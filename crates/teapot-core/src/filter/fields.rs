@@ -54,7 +54,7 @@ pub enum FieldKind {
 
 /// How a text field compares a pattern with the flow's value.
 ///
-/// A pattern with wildcards (`*`, `?`; see
+/// A pattern with wildcards (`*`; see
 /// [`Pattern::has_wildcards`](super::ast::Pattern::has_wildcards)) is always a
 /// glob over the whole value, whatever the variant. The variants say what a
 /// pattern with no wildcards means. [`TextMatch::plain_matches`] is that
@@ -106,6 +106,21 @@ impl TextMatch {
         }
     }
 }
+
+/// Matching rules the field table did not carry (added by bn-3nu; bn-55p must
+/// follow them too). `tag:` and `session:` are whole-value globs without case.
+pub const NAME_RULES: TextRules = TextRules {
+    matching: TextMatch::Whole,
+    ignore_case: true,
+};
+
+/// Plain text in `header:name=text` is a substring of the value, compared
+/// without ASCII case.
+pub const HEADER_VALUE_IGNORE_CASE: bool = true;
+
+/// Plain text in `body:`, and bare words anywhere, is a substring compared
+/// without ASCII case. Regular expressions use their own `i` flag.
+pub const BODY_IGNORE_CASE: bool = true;
 
 /// Matching rules for a text field. Case rules apply to globs, regular
 /// expressions use the `i` flag.
