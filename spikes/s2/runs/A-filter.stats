@@ -1,0 +1,1 @@
+frames=1790 avg_view_us=189 view_len=93136 gaps=0 hit_grid_in_runtime_frame=Some(false) produced=332977 committed=332977 dirty_sent=1790 dirty_acked=1789 producer_blocked_ms=0

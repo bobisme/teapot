@@ -1,0 +1,48 @@
+[Flows]  Sitemap   Leads   Findings   Jobs   Sessions   Scripts                                                                                                 
+  195191 DELETE  auth13.example.org       /v1/js/7476/users?q=11             403  187433   869ms  │┌detail─────────────────────────────────────────────────────┐
+  195192 PUT     cdn13.static-assets.net  /v1/users/529/items?q=31           301  141513   797ms  ││                                                           │
+  195193 POST    cdn0.static-assets.net   /v2/orders/6466/orders?q=64        200  161787   388ms  ││ [Request]  Response   Timing                              │
+  195194 POST    cdn8.static-assets.net   /v3/img/481/search?q=13            403   98420   184ms  ││ POST /v1/me/2367/search?q=42 HTTP/1.1                     │
+  195195 PATCH   www6.shop.test           /v1/search/5263/img?q=18           400   40773   691ms  ││ Host: api0.example.com                                    │
+  195196 PUT     cdn1.static-assets.net   /v2/users/7149/img?q=47            403   31965   293ms  ││ User-Agent: teapot-spike/0.0                              │
+  195197 POST    api1.example.com         /v3/cart/6206/me?q=81              204  117134   660ms  ││ Accept: application/json                                  │
+  195198 OPTIONS cdn10.static-assets.net  /v3/search/9420/img?q=53           403   63604   105ms  ││                                                           │
+  195199 PUT     cdn10.static-assets.net  /v2/cart/356/me?q=19               500  168249   657ms  ││ HTTP/1.1 301 X                                            │
+  195200 DELETE  api13.example.com        /v1/search/5263/img?q=18           200  194170   214ms  ││ Content-Type: application/json                            │
+  195201 DELETE  api10.example.com        /v3/cart/5898/img?q=80             200  141040   670ms  ││ Content-Length: 93164                                     │
+  195202 DELETE  cdn8.static-assets.net   /v3/orders/1847/me?q=76            200   59970   102ms  ││                                                           │
+  195203 POST    cdn7.static-assets.net   /v2/orders/6543/search?q=40        204  164208   778ms  ││                                                           │
+  195204 PUT     api3.example.com         /v1/search/5340/cart?q=91          200   23164   719ms  ││ {"id": 195234, "items": [{"sku": "A-234", "qty": 4}, {    │
+  195205 OPTIONS www7.shop.test           /v3/js/1087/img?q=20               500  197595   779ms  ││ "sku": "B", "qty": -1}], "note": "a long value that       │
+  195206 PUT     auth10.example.org       /v3/me/4368/users?q=70             301   99648   645ms  ││ should wrap in the detail pane because it is much wider   │
+  195207 GET     cdn11.static-assets.net  /v1/items/4811/js?q=60             403  195248   248ms  ││ than the pane itself", "ok": true}                        │
+  195208 PATCH   api3.example.com         /v2/me/8987/js?q=58                200  114637   556ms  ││                                                           │
+  195209 GET     www1.shop.test           /v1/orders/9776/users?q=72         403   77387    97ms  ││                                                           │
+  195210 OPTIONS cdn1.static-assets.net   /v2/search/1414/me?q=81            403  136948   184ms  ││                                                           │
+  195211 GET     www1.shop.test           /v2/orders/5542/items?q=61         204  106331   470ms  ││                                                           │
+  195212 POST    auth11.example.org       /v3/search/9189/js?q=28            304   55625   485ms  ││                                                           │
+  195213 POST    auth10.example.org       /v1/js/8246/cart?q=62              403  195815   626ms  ││                                                           │
+  195214 OPTIONS auth3.example.org        /v1/js/7168/search?q=10            200  123432   378ms  ││                                                           │
+  195215 PUT     cdn11.static-assets.net  /v2/search/1953/search?q=10        204  136963   290ms  ││                                                           │
+  195216 GET     auth8.example.org        /v3/items/8044/cart?q=92           200     224   480ms  ││                                                           │
+  195217 POST    api15.example.com        /v2/search/2723/js?q=61            204   93072   704ms  ││                                                           │
+  195218 POST    www1.shop.test           /v2/me/8910/me?q=82                200   40744   233ms  ││                                                           │
+  195219 POST    api9.example.com         /v1/cart/3666/cart?q=27            403  140665   735ms  ││                                                           │
+  195220 PUT     cdn0.static-assets.net   /v2/users/7072/users?q=71          403  162954   256ms  ││                                                           │
+  195221 POST    api0.example.com         /v2/js/5398/orders?q=7             200  155784   144ms  ││                                                           │
+  195222 PATCH   www5.shop.test           /v3/cart/6591/cart?q=58            304  114966   525ms  ││                                                           │
+  195223 GET     cdn10.static-assets.net  /v3/orders/2309/orders?q=29        200   87823   302ms  ││                                                           │
+  195224 PUT     www2.shop.test           /v3/orders/3002/search?q=7         403   96471   704ms  ││                                                           │
+  195225 DELETE  auth9.example.org        /v2/users/6610/cart?q=21           404   21177   649ms  ││                                                           │
+  195226 GET     www13.shop.test          /v2/me/8679/cart?q=57              200   69102   827ms  ││                                                           │
+  195227 OPTIONS www13.shop.test          /v3/orders/3156/js?q=56            200  155418   355ms  ││                                                           │
+  195228 DELETE  www15.shop.test          /v1/me/981/cart?q=86               204  140945   409ms  ││                                                           │
+  195229 GET     cdn0.static-assets.net   /v3/img/9795/orders?q=35           403   41099    11ms  ││                                                           │
+  195230 PATCH   api11.example.com        /v2/users/7842/cart?q=25           403   30648   824ms  ││                                                           │
+  195231 GET     www4.shop.test           /v3/orders/2540/js?q=54            200  155422   280ms  ││                                                           │
+  195232 GET     cdn0.static-assets.net   /v3/orders/2771/img?q=79           404   60568   696ms  ││                                                           │
+  195233 OPTIONS auth5.example.org        /v1/orders/8852/search?q=69        204   21205    25ms  ││                                                           │
+  195234 POST    api0.example.com         /v1/me/2367/search?q=42            301   93164   720ms  █└───────────────────────────────────────────────────────────┘
+filter: host or path substring                                                                                                                                  
+K:198                                                flows 195235 shown 24458 follow dirty 956/955 lag 0ms gaps 1                                               
+/ filter : palette ? help f follow t toast q quit                                                                                                               

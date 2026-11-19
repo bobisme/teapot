@@ -1,0 +1,11 @@
+cmd: ./target/release/s2 --rate 5000 --tick-ms 33 --naive --prefill 0 --stats runs/C-naive-stall-ui.stats
+terminal: 160x48  window: 5.0s..35.0s  stall: ui
+key-to-paint all: n=197 p50=0.36ms p95=0.57ms p99=0.67ms max=17.15ms  (timeouts>3s: 0)
+  key-to-paint pre-stall: n=99 p50=0.38ms p95=0.57ms p99=0.67ms max=0.68ms
+  key-to-paint post-stall: n=98 p50=0.34ms p95=0.56ms p99=0.62ms max=17.15ms
+cpu whole process over 30.0s: 2.7% of one core
+cpu per thread: ftui-tty-term-s=0.0% s2-bridge=0.2% s2-producer=0.2% s2-ui=2.1% s2-writer=0.2%
+cpu excluding synthetic engine threads (s2-producer, s2-writer): 2.3% of one core
+rss MiB series: 0s:0 1s:5 2s:6 3s:7 4s:7 5s:8 6s:10 7s:13 8s:13 9s:13 10s:13 11s:13 12s:13 13s:13 14s:13 15s:13 16s:13 17s:14 18s:14 19s:14 20s:14 21s:14 22s:15 23s:15 24s:15 25s:15 26s:16 27s:16 28s:16 29s:16 30s:16 31s:16 32s:16 33s:16 34s:16 35s:16 36s:16
+rss MiB: before=Some(13) during_max=Some(15) end_of_stall=Some(15) after(+5s)=Some(16)
+bytes read from pty: 5474655  DEC-2026 frames seen: 1004

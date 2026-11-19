@@ -1,0 +1,12 @@
+cmd: ./target/release/s2 --rate 5000 --tick-ms 33 --stats runs/B-stall-writer.stats
+terminal: 160x48  window: 5.0s..35.0s  stall: writer
+key-to-paint all: n=294 p50=0.35ms p95=0.56ms p99=0.60ms max=0.68ms  (timeouts>3s: 0)
+  key-to-paint pre-stall: n=99 p50=0.37ms p95=0.56ms p99=0.57ms max=0.58ms
+  key-to-paint stall: n=97 p50=0.27ms p95=0.40ms p99=0.42ms max=0.44ms
+  key-to-paint post-stall: n=98 p50=0.39ms p95=0.59ms p99=0.64ms max=0.68ms
+cpu whole process over 30.0s: 3.4% of one core
+cpu per thread: ftui-tty-term-s=0.0% s2-bridge=0.2% s2-producer=0.1% s2-ui=3.0% s2-writer=0.2%
+cpu excluding synthetic engine threads (s2-producer, s2-writer): 3.2% of one core
+rss MiB series: 0s:1 1s:11 2s:12 3s:12 4s:13 5s:13 6s:13 7s:14 8s:14 9s:14 10s:14 11s:14 12s:14 13s:14 14s:14 15s:14 16s:14 17s:14 18s:14 19s:14 20s:14 21s:14 22s:14 23s:14 24s:14 25s:14 26s:14 27s:14 28s:14 29s:14 30s:14 31s:14 32s:14 33s:14 34s:14 35s:14 36s:14
+rss MiB: before=Some(14) during_max=Some(14) end_of_stall=Some(14) after(+5s)=Some(14)
+bytes read from pty: 5514607  DEC-2026 frames seen: 1406

@@ -1,0 +1,8 @@
+cmd: ./target/release/s2 --rate 5000 --tick-ms 33 --stats runs/A-cursor.stats
+terminal: 160x48  window: 5.0s..45.0s  stall: none
+key-to-paint all: n=392 p50=0.38ms p95=0.59ms p99=0.64ms max=0.85ms  (timeouts>3s: 0)
+cpu whole process over 40.0s: 3.7% of one core
+cpu per thread: ftui-tty-term-s=0.0% s2-bridge=0.2% s2-producer=0.2% s2-ui=3.0% s2-writer=0.3%
+cpu excluding synthetic engine threads (s2-producer, s2-writer): 3.2% of one core
+rss MiB series: 0s:0 1s:11 2s:12 3s:12 4s:13 5s:13 6s:13 7s:14 8s:14 9s:14 10s:14 11s:14 12s:14 13s:14 14s:14 15s:14 16s:14 17s:14 18s:14 19s:14 20s:14 21s:14 22s:14 23s:14 24s:14 25s:14 26s:14 27s:14 28s:14 29s:14 30s:14 31s:14 32s:14 33s:14 34s:14 35s:14 36s:14 37s:14 38s:14 39s:14 40s:14 41s:14 42s:14 43s:14 44s:14 45s:14 46s:14
+bytes read from pty: 9711535  DEC-2026 frames seen: 1805

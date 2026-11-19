@@ -1,0 +1,42 @@
+[package]
+name = "teapot-spike-s2"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "Spike 2 (bn-1lr): frankentui 0.7.0 widgets and the engine bridge under load"
+
+# Its own workspace: nothing here touches the teapot workspace or its lockfile.
+[workspace]
+
+[[bin]]
+name = "s2"
+path = "src/main.rs"
+
+[[bin]]
+name = "harness"
+path = "src/bin/harness.rs"
+
+[dependencies]
+# Every ftui-* crate pinned exactly to 0.7.0 (0.9+ needs nightly).
+ftui-core = { version = "=0.7.0", features = ["serde"] }
+ftui-render = "=0.7.0"
+ftui-style = "=0.7.0"
+ftui-text = "=0.7.0"
+ftui-layout = "=0.7.0"
+ftui-widgets = "=0.7.0"
+ftui-runtime = { version = "=0.7.0", features = ["native-backend"] }
+ftui-extras = { version = "=0.7.0", features = ["syntax", "clipboard"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+# Harness only: an independent terminal emulator, so the measurement does not
+# trust the library under test to interpret its own output.
+vt100 = "0.16"
+
+[profile.release]
+debug = 1
+
+[dev-dependencies]
+toml = "0.9"
+# Snapshot harness: a separate crate, not pulled in by the ftui facade.
+ftui-harness = "=0.7.0"

@@ -1,0 +1,8 @@
+cmd: ./target/release/s2 --sparse --prefill 50 --tick-ms 0 --winch-wake --trace runs/E-wake-tick0-winch.trace --stats runs/E-wake-tick0-winch.stats
+terminal: 160x48  window: 2.0s..32.1s  stall: none
+cpu whole process over 30.0s: 0.9% of one core
+cpu per thread: ftui-tty-term-s=0.0% s2-bridge=0.0% s2-producer=0.0% s2-ui=0.9% s2-writer=0.0%
+cpu excluding synthetic engine threads (s2-producer, s2-writer): 0.9% of one core
+rss MiB series: 0s:1 1s:5 2s:5 3s:5 4s:5 5s:5 6s:5 7s:5 8s:5 9s:5 10s:5 11s:5 12s:5 13s:5 14s:5 15s:5 16s:5 17s:5 18s:5 19s:5 20s:5 21s:5 22s:5 23s:5 24s:5 25s:5 26s:5 27s:5 28s:5 29s:5 30s:5 31s:5 32s:5 33s:5
+bytes read from pty: 355081  DEC-2026 frames seen: 68
+produce-to-paint (no input): n=65 p50=58.61ms p95=95.20ms p99=99.91ms max=100.41ms

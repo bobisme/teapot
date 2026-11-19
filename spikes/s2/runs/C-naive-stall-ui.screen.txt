@@ -1,0 +1,48 @@
+[Flows]  Sitemap   Leads   Findings   Jobs   Sessions   Scripts                                                                                                 
+  175238 DELETE  api2.example.com         /v1/img/7024/me?q=53               204  164407   412ms  │┌detail─────────────────────────────────────────────────────┐
+  175239 PATCH   api9.example.com         /v2/cart/9670/search?q=41          200  174097   773ms  ││                                                           │
+  175240 PATCH   auth13.example.org       /v3/img/9641/img?q=83              204  132166   403ms  ││ [Request]  Response   Timing                              │
+  175241 DELETE  auth1.example.org        /v1/cart/2973/img?q=49             301  147147   750ms  ││ DELETE /v3/users/3608/img?q=14 HTTP/1.1                   │
+  175242 PATCH   auth10.example.org       /v2/me/9064/items?q=34             200   53570     4ms  ││ Host: cdn11.static-assets.net                             │
+  175243 GET     cdn6.static-assets.net   /v1/js/7630/cart?q=60              200   79808    16ms  ││ User-Agent: teapot-spike/0.0                              │
+  175244 PUT     www6.shop.test           /v2/orders/5157/cart?q=84          204  137647   363ms  ││ Accept: application/json                                  │
+  175245 PUT     api12.example.com        /v3/users/4301/cart?q=89           404   74099   681ms  ││                                                           │
+  175246 GET     www9.shop.test           /v2/orders/5850/orders?q=62        403  144395   574ms  ││ HTTP/1.1 200 X                                            │
+  175247 OPTIONS auth10.example.org       /v1/me/904/img?q=13                500  126318    46ms  ││ Content-Type: application/json                            │
+  175248 POST    www10.shop.test          /v1/js/8631/items?q=39             500  103214    15ms  ││ Content-Length: 52579                                     │
+  175249 DELETE  www10.shop.test          /v1/js/7938/js?q=61                204    3304   808ms  ││                                                           │
+  175250 POST    auth6.example.org        /v3/me/4753/me?q=47                204  103482   289ms  ││                                                           │
+  175251 DELETE  auth9.example.org        /v2/me/9141/users?q=10             304   96783   290ms  ││ {"id": 175281, "items": [{"sku": "A-281", "qty": 1}, {    │
+  175252 PATCH   auth4.example.org        /v1/me/2367/search?q=42            200  144943   677ms  ││ "sku": "B", "qty": -1}], "note": "a long value that       │
+  175253 DELETE  api0.example.com         /v3/js/1241/orders?q=69            200  198912   585ms  ││ should wrap in the detail pane because it is much wider   │
+  175254 DELETE  www10.shop.test          /v3/cart/6129/search?q=8           400   78483   878ms  ││ than the pane itself", "ok": true}                        │
+  175255 PUT     cdn14.static-assets.net  /v1/items/4734/me?q=84             200  116710   413ms  ││                                                           │
+  175256 PUT     www12.shop.test          /v3/search/9035/search?q=76        200    6512   552ms  ││                                                           │
+  175257 GET     www15.shop.test          /v1/js/7861/me?q=85                200  195891   164ms  ││                                                           │
+  175258 DELETE  api8.example.com         /v3/users/3454/items?q=62          200   22118   271ms  ││                                                           │
+  175259 GET     auth0.example.org        /v2/users/7226/cart?q=23           204  194229   749ms  ││                                                           │
+  175260 PATCH   api9.example.com         /v2/img/2867/me?q=18               304  147481   580ms  ││                                                           │
+  175261 OPTIONS www5.shop.test           /v1/items/4503/cart?q=59           200   58563   293ms  ││                                                           │
+  175262 GET     auth2.example.org        /v3/search/8727/users?q=75         304     896   225ms  ││                                                           │
+  175263 DELETE  auth6.example.org        /v3/cart/5590/me?q=79              301  146532   498ms  ││                                                           │
+  175264 DELETE  cdn15.static-assets.net  /v2/js/4551/users?q=77             403  103892   596ms  ││                                                           │
+  175265 DELETE  cdn3.static-assets.net   /v3/me/4599/orders?q=95            404   25668   467ms  ││                                                           │
+  175266 POST    api14.example.com        /v3/js/2011/me?q=23                403   73562   323ms  ││                                                           │
+  175267 DELETE  auth13.example.org       /v2/items/1193/me?q=51             403  195905   297ms  ││                                                           │
+  175268 OPTIONS cdn10.static-assets.net  /v3/items/8275/me?q=20             200   83195    50ms  ││                                                           │
+  175269 DELETE  auth10.example.org       /v3/users/3993/js?q=88             500   92274   801ms  ││                                                           │
+  175270 GET     www15.shop.test          /v3/orders/2925/orders?q=31        301  163055   295ms  ││                                                           │
+  175271 PUT     auth5.example.org        /v3/me/4522/cart?q=22              301  138538   431ms  ││                                                           │
+  175272 PUT     auth5.example.org        /v1/orders/9314/cart?q=22          403  188536   362ms  ││                                                           │
+  175273 OPTIONS cdn12.static-assets.net  /v3/me/5292/search?q=73            403   15588   459ms  ││                                                           │
+  175274 OPTIONS api2.example.com         /v2/users/7226/cart?q=23           200  105995   248ms  ││                                                           │
+  175275 PUT     auth15.example.org       /v2/js/4474/items?q=4              200   31316   307ms  ││                                                           │
+  175276 PATCH   api15.example.com        /v1/items/3887/cart?q=57           301   74985   754ms  ││                                                           │
+  175277 DELETE  auth1.example.org        /v2/items/885/img?q=50             200  107074   545ms  ││                                                           │
+  175278 POST    auth14.example.org       /v1/cart/2203/items?q=95           304   61478   824ms  ││                                                           │
+  175279 OPTIONS api2.example.com         /v3/search/8342/orders?q=1         500  189313    91ms  ││                                                           │
+  175280 PATCH   cdn13.static-assets.net  /v1/cart/3589/img?q=51             400  169368   751ms  ││                                                           │
+  175281 DELETE  cdn11.static-assets.net  /v3/users/3608/img?q=14            200   52579   421ms  █└───────────────────────────────────────────────────────────┘
+filter: host or path substring                                                                                                                                  
+K:198                                               flows 175282 shown 100279 follow dirty 175282/0 lag 0ms gaps 0                                              
+/ filter : palette ? help f follow t toast q quit                                                                                                               
