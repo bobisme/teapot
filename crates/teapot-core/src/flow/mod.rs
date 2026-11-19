@@ -6,13 +6,205 @@
 //!
 //! Owner: bn-2at (Flow model types). Read by nearly every other bone; the codec
 //! (bn-136, bn-3gj, bn-2u3), names (bn-2mk), filter (bn-3nu), store and engine.
+//!
+//! # JSON conventions
+//!
+//! - Raw wire bytes (header names and values, methods, targets, reason
+//!   phrases, raw heads) are [`WireBytes`]: a string when valid UTF-8,
+//!   otherwise `{"base64": "..."}`. Lossless either way.
+//! - Headers are an array of `[name, value]` pairs, in order, casing kept.
+//! - Names of states, origins, anomaly kinds and the like are snake-case
+//!   strings; the same text is the store column value (`as_str`).
+//! - Timestamps are RFC 3339 strings in UTC.
+//! - Absent things are `null`, never left out, so every object has one shape.
+//!
+//! Enums marked `#[non_exhaustive]` will grow; consumers must accept values
+//! they do not know.
+
+/// Defines a fieldless enum whose serde, schema, text and store form is one
+/// snake-case name per variant, from a single list.
+macro_rules! name_enum {
+    (
+        $(#[$meta:meta])*
+        $vis:vis enum $name:ident {
+            $( $(#[$vmeta:meta])* $variant:ident = $text:literal, )+
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        $vis enum $name {
+            $( $(#[$vmeta])* $variant, )+
+        }
+
+        impl $name {
+            /// Every value, in declaration order.
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+
+            /// The name: the JSON, text and store form.
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $text,)+
+                }
+            }
+        }
+
+        impl ::std::fmt::Display for $name {
+            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl ::std::str::FromStr for $name {
+            type Err = $crate::flow::UnknownName;
+
+            fn from_str(text: &str) -> Result<Self, Self::Err> {
+                match text {
+                    $($text => Ok(Self::$variant),)+
+                    _ => Err($crate::flow::UnknownName::new(stringify!($name), text)),
+                }
+            }
+        }
+
+        impl ::serde::Serialize for $name {
+            fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(self.as_str())
+            }
+        }
+
+        impl<'de> ::serde::Deserialize<'de> for $name {
+            fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let text = <::std::borrow::Cow<'de, str>>::deserialize(deserializer)?;
+                text.parse().map_err(::serde::de::Error::custom)
+            }
+        }
+
+        impl ::schemars::JsonSchema for $name {
+            fn schema_name() -> ::std::borrow::Cow<'static, str> {
+                ::std::borrow::Cow::Borrowed(stringify!($name))
+            }
+
+            fn json_schema(_: &mut ::schemars::SchemaGenerator) -> ::schemars::Schema {
+                let mut map = ::serde_json::Map::new();
+                map.insert("type".to_owned(), "string".into());
+                map.insert("enum".to_owned(), ::serde_json::Value::from(vec![$($text),+]));
+                ::schemars::Schema::from(map)
+            }
+        }
+    };
+}
 
 pub mod annotations;
 pub mod anomaly;
 pub mod body;
+pub mod bytes;
 pub mod connection;
 pub mod headers;
 pub mod id;
 pub mod message;
 pub mod state;
 pub mod websocket;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+pub use annotations::Annotations;
+pub use anomaly::{Anomaly, AnomalyKind};
+pub use body::{Body, BodyHash, BodyRef, Completeness, Delivery, IncompleteBody};
+pub use bytes::WireBytes;
+pub use connection::{
+    CertificateDer, ConnectionFacts, Destination, Scheme, ServerTls, TlsFacts, Verification,
+};
+pub use headers::{Header, HeaderBlobError, Headers};
+pub use id::{ConnectionId, FlowId};
+pub use message::{HttpVersion, Request, RequestLine, Response, StatusLine, Timing};
+pub use state::{FlowState, Origin, Provenance};
+pub use websocket::{WsDirection, WsMessage, WsOpcode};
+
+/// A name that is not one of an enum's values (a state, origin, anomaly kind).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unknown {kind} {name:?}")]
+pub struct UnknownName {
+    /// The enum's name.
+    pub kind: &'static str,
+    /// The text given, cut to 64 characters.
+    pub name: String,
+}
+
+impl UnknownName {
+    fn new(kind: &'static str, name: &str) -> Self {
+        Self {
+            kind,
+            name: name.chars().take(64).collect(),
+        }
+    }
+}
+
+/// One request and its response, with everything needed to reproduce it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Flow {
+    /// Id, per project, increasing.
+    pub id: FlowId,
+    /// Where it is in its life.
+    pub state: FlowState,
+    /// What produced it.
+    pub origin: Origin,
+    /// The flow this one was derived from (a replay's original, a fuzz
+    /// case's base request).
+    pub parent: Option<FlowId>,
+    /// Which policy the request falls under.
+    pub provenance: Provenance,
+    /// Scheme, host and port of the upstream. Null when never determined (a
+    /// head too malformed to name a destination).
+    pub destination: Option<Destination>,
+    /// Addresses and TLS.
+    pub connection: ConnectionFacts,
+    /// The request as received from the client (for an originated flow, as
+    /// teapot built it).
+    pub request: Request,
+    /// The request as written upstream, after the next-hop rewrite and any
+    /// edits. Null when nothing was written.
+    pub request_sent: Option<Request>,
+    /// The response as received from the server. Null when none arrived.
+    pub response: Option<Response>,
+    /// The response as written to the client, after any edits. Null when
+    /// nothing was written, or the flow had no client.
+    pub response_sent: Option<Response>,
+    /// Byte counts of a relayed tunnel (pass-through, raw `CONNECT` tunnel).
+    pub tunnel: Option<TunnelSummary>,
+    /// Messages of a WebSocket flow, in order; null for other flows.
+    pub websocket: Option<Vec<WsMessage>>,
+    /// Why the flow ended in `error` or `malformed`, for people. Null otherwise.
+    pub error: Option<String>,
+    /// Tags, note and session.
+    pub annotations: Annotations,
+}
+
+impl Flow {
+    /// Every anomaly on the flow's messages, in message order: request
+    /// received, request sent, response received, response sent.
+    pub fn anomalies(&self) -> impl Iterator<Item = &Anomaly> {
+        let requests = std::iter::once(&self.request)
+            .chain(self.request_sent.as_ref())
+            .flat_map(|m| &m.anomalies);
+        let responses = self
+            .response
+            .iter()
+            .chain(self.response_sent.as_ref())
+            .flat_map(|m| &m.anomalies);
+        requests.chain(responses)
+    }
+}
+
+/// What a tunnel relayed without interception: a TCP flow summary
+/// (plan 6.3). Filled by bn-1v0.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TunnelSummary {
+    /// Bytes from the client to the server.
+    pub client_to_server: u64,
+    /// Bytes from the server to the client.
+    pub server_to_client: u64,
+}
+
+#[cfg(test)]
+mod tests;
