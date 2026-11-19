@@ -19,7 +19,9 @@
 //! directory may come from someone else (plan 13).
 //!
 //! Garbage collection of rows nothing refers to is not done here
-//! (`BlobStore::collect_garbage`, scheduled by bn-ndu).
+//! (`BlobStore::collect_garbage`, scheduled by `crate::budget`). The capture
+//! supervisor also runs [`recover`] when it resumes a failed capture, after
+//! the failed writer is joined and before the new one starts.
 //!
 //! The engine calls [`recover`] after `ProjectDir::acquire` and before
 //! starting the writer thread (seam in `teapot-engine/src/engine.rs`, bn-1kw).

@@ -55,17 +55,39 @@
 //! | `SQLITE_BUSY` / `SQLITE_LOCKED` at `BEGIN` or `COMMIT` (another connection holds the write lock) | Retried with backoff. Nothing has been applied, so retrying is safe. After [`WriterConfig::stall_limit`] without success: [`WriteError::Stalled`], below |
 //! | A record that does not fit (constraint, unknown flow, bad state) | That record is rejected (see above); the batch goes on |
 //! | Disk full (`SQLITE_FULL`, `ENOSPC`), I/O error, corruption, anything else | The batch is rolled back and the writer fails |
+//! | The budget guard refuses the batch before `COMMIT` (bn-ndu) | The batch is rolled back and the writer fails with [`WriteError::Budget`] |
 //!
 //! A failed writer is a state, not a dead thread nobody noticed: the error is
 //! kept in [`WriterState::Failed`], every queued record is discarded and
 //! counted ([`WriterStats::discarded_records`]), every waiting sender is woken
 //! and gets its record back with the error, every later send is refused at
 //! once, and [`Writer::shutdown`] returns the error. The proxy keeps relaying
-//! without capture. Making that persistent in status, the disk budget, and
-//! clearing the failure belong to bn-ndu; a failed writer does not resume
-//! (`// bn-ndu`: start a new [`Writer`] once the cause is dealt with).
+//! without capture. A failed writer does not resume: the persistent
+//! capture-failed state, the disk budget and resuming with a new [`Writer`]
+//! are `crate::budget::CaptureSupervisor`'s (bn-ndu).
 //!
 //! A panic on the writer thread is turned into the same failure.
+//!
+//! # Supervision (bn-ndu)
+//!
+//! `crate::budget::CaptureSupervisor` owns the writer in the engine. It gives
+//! the writer a budget guard, checked before every `COMMIT` with the batch's
+//! bytes: a batch that would take the project past its disk budget is rolled
+//! back and the writer fails with [`WriteError::Budget`], before SQLite meets
+//! a full disk. The supervisor can also fail the writer from outside
+//! (its timer saw the budget reached), which refuses and discards like any
+//! other failure. A new writer it starts continues the flow IDs of the old
+//! one.
+//!
+//! # Control calls (bn-ndu)
+//!
+//! [`Writer::request_gc`] leaves a blob garbage collection for the writer
+//! thread, which owns the blob store and the write connection. It runs
+//! between batches, never inside one: a waiting call is taken before the next
+//! batch begins, so it waits for at most the batch being written, and a
+//! record waits for at most one collection (bounded by its row limit) on top
+//! of the batch window. It goes through `crate::backup::GcGate`, so it does
+//! nothing while a backup holds the gate.
 //!
 //! # Shutdown
 //!
@@ -100,7 +122,9 @@ use rusqlite::{Connection, ErrorCode};
 
 pub use self::blob_store::StoreBlobs;
 pub use self::sink::{BlobSink, BodyKey, SinkError, StoredBlob};
+use crate::backup::GcGate;
 use crate::blob::{BlobConfig, BlobStore};
+use crate::budget::{BudgetGuard, BudgetLimit, GcError, GcOutcome, GcReply};
 use crate::config::writer::BadWriterConfig;
 pub use crate::config::writer::WriterConfig;
 use crate::lock::EngineLock;
@@ -138,6 +162,10 @@ pub enum WriteError {
     /// The writer thread panicked.
     #[error("the store writer thread panicked")]
     Panicked,
+    /// The project reached its disk budget (bn-ndu): capture stopped before
+    /// the disk filled.
+    #[error("the disk budget is exhausted: {0}")]
+    Budget(BudgetLimit),
 }
 
 /// The writer could not start.
@@ -304,8 +332,28 @@ impl Writer {
         config: WriterConfig,
         blobs: BlobConfig,
     ) -> Result<Self, StartError> {
+        Self::start_supervised(dir, lock, config, blobs, Supervision::default())
+    }
+
+    /// As [`Writer::start`], under a supervisor (bn-ndu).
+    pub(crate) fn start_supervised(
+        dir: &ProjectDir,
+        lock: &EngineLock,
+        config: WriterConfig,
+        blobs: BlobConfig,
+        supervision: Supervision,
+    ) -> Result<Self, StartError> {
         let store = BlobStore::open(dir, blobs).map_err(StartError::Blob)?;
-        Self::start_with(dir, lock, config, StoreBlobs::new(store))
+        config.validate()?;
+        let conn = open::open_write(dir, lock)?;
+        let checkpoint = open::open_write(dir, lock)?;
+        Self::spawn_supervised(
+            conn,
+            checkpoint,
+            config,
+            StoreBlobs::new(store),
+            supervision,
+        )
     }
 
     /// As [`Writer::start`], with another [`BlobSink`] (tests inject faults
@@ -333,12 +381,23 @@ impl Writer {
         config: WriterConfig,
         sink: S,
     ) -> Result<Self, StartError> {
+        Self::spawn_supervised(conn, checkpoint, config, sink, Supervision::default())
+    }
+
+    /// As [`Writer::spawn`], under a supervisor (bn-ndu).
+    pub(crate) fn spawn_supervised<S: BlobSink>(
+        conn: Connection,
+        checkpoint: Connection,
+        config: WriterConfig,
+        sink: S,
+        supervision: Supervision,
+    ) -> Result<Self, StartError> {
         config.validate()?;
         conn.busy_timeout(WRITER_BUSY_TIMEOUT)?;
         conn.pragma_update(None, "wal_autocheckpoint", 0)?;
         conn.set_prepared_statement_cache_capacity(64);
         checkpoint.pragma_update(None, "wal_autocheckpoint", 0)?;
-        let last_flow = last_flow_id(&conn)?;
+        let last_flow = last_flow_id(&conn)?.max(supervision.flow_floor);
         let shared = Arc::new(Shared::new(
             config.queue_records,
             config.queue_bytes,
@@ -352,6 +411,8 @@ impl Writer {
             config,
             pending: BTreeSet::new(),
             uncommitted: 0,
+            uncommitted_bytes: 0,
+            guard: supervision.guard,
         };
         let guard_shared = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
@@ -387,6 +448,41 @@ impl Writer {
     /// waiting senders woken at once; what was accepted is still written.
     pub fn stop(&self) {
         self.shared.stop();
+    }
+
+    /// Asks the writer thread to collect up to `max` unreferenced blobs
+    /// through `gate`, between batches (see "Control calls" in the module
+    /// docs). The reply arrives on the returned receiver; it is dropped
+    /// without a reply when the writer stops or fails first.
+    ///
+    /// # Errors
+    ///
+    /// [`GcError::Busy`] when a collection is already waiting, and
+    /// [`GcError::WriterGone`] when the writer is not accepting records.
+    pub fn request_gc(
+        &self,
+        gate: GcGate,
+        max: u32,
+    ) -> Result<std::sync::mpsc::Receiver<GcReply>, GcError> {
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        match self.shared.request(Control::Gc { gate, max, reply }) {
+            Ok(()) => Ok(rx),
+            Err(_) if matches!(self.shared.intake(), Intake::Open) => Err(GcError::Busy),
+            Err(_) => Err(GcError::WriterGone),
+        }
+    }
+
+    /// Fails the writer from outside (bn-ndu: the budget was reached on the
+    /// supervisor's timer): new records are refused, queued ones discarded
+    /// and counted, waiting senders released, as for any failure. A batch
+    /// being written still commits. No effect on a writer already failed.
+    pub(crate) fn fail_capture(&self, err: WriteError) {
+        if matches!(self.shared.intake(), Intake::Failed(_)) {
+            return;
+        }
+        let err = Arc::new(err);
+        let discarded = self.shared.fail(Arc::clone(&err));
+        tracing::error!(error = %err, discarded, "capture stopped");
     }
 
     /// Stops the writer and waits for it: drain, final commit, checkpoint
@@ -448,6 +544,27 @@ fn last_flow_id(conn: &Connection) -> rusqlite::Result<u64> {
         |r| r.get(0),
     )?;
     Ok(u64::try_from(last).unwrap_or(0))
+}
+
+/// What a supervisor (`crate::budget`) gives a writer it starts.
+#[derive(Debug, Default)]
+pub(crate) struct Supervision {
+    /// Flow IDs start after this one (the last ID a previous writer gave
+    /// out), so a resumed capture never reuses an ID.
+    pub(crate) flow_floor: u64,
+    /// Checked before every `COMMIT`.
+    pub(crate) guard: Option<Arc<BudgetGuard>>,
+}
+
+/// A call the writer thread runs between batches.
+#[derive(Debug)]
+pub(crate) enum Control {
+    /// Collect up to `max` unreferenced blobs through `gate`.
+    Gc {
+        gate: GcGate,
+        max: u32,
+        reply: std::sync::mpsc::SyncSender<GcReply>,
+    },
 }
 
 /// How a failure is handled.
@@ -515,6 +632,10 @@ struct Run<S> {
     pending: BTreeSet<BodyKey>,
     /// Records applied in the open transaction.
     uncommitted: u64,
+    /// Their queue cost in bytes, for the budget guard.
+    uncommitted_bytes: u64,
+    /// The budget guard (bn-ndu), when supervised.
+    guard: Option<Arc<BudgetGuard>>,
 }
 
 impl<S: BlobSink> Run<S> {
@@ -537,8 +658,34 @@ impl<S: BlobSink> Run<S> {
         loop {
             match self.shared.wait_for_work(None) {
                 Wait::Work => self.batch()?,
+                Wait::Control => self.control(),
                 Wait::Stopped => return Ok(()),
                 Wait::Timeout => {}
+            }
+        }
+    }
+
+    /// Runs the waiting control call, between batches. A failed collection
+    /// is reported to its caller and does not fail the writer: nothing it
+    /// did is half-done (its rows are deleted in their own transaction).
+    fn control(&mut self) {
+        let Some(control) = self.shared.take_control() else {
+            return;
+        };
+        match control {
+            Control::Gc { gate, max, reply } => {
+                let started = Instant::now();
+                let result = match self.sink.blob_store() {
+                    None => Ok(GcOutcome::Unsupported),
+                    Some(store) => gate
+                        .collect_garbage(store, &mut self.conn, max)
+                        .map(|report| report.map_or(GcOutcome::Paused, GcOutcome::Collected)),
+                };
+                // The caller may have given up waiting; that is fine.
+                let _ = reply.try_send(GcReply {
+                    result,
+                    took: started.elapsed(),
+                });
             }
         }
     }
@@ -591,7 +738,8 @@ impl<S: BlobSink> Run<S> {
                 }
                 match run.shared.wait_for_work(deadline) {
                     Wait::Work => {}
-                    Wait::Timeout | Wait::Stopped => break,
+                    // Control is reported only without a deadline.
+                    Wait::Timeout | Wait::Stopped | Wait::Control => break,
                 }
             }
             Ok(applied)
@@ -607,6 +755,10 @@ impl<S: BlobSink> Run<S> {
     ) -> Result<T, WriteError> {
         self.retry_busy("BEGIN IMMEDIATE")?;
         let out = body(self).and_then(|out| {
+            let bytes = std::mem::take(&mut self.uncommitted_bytes);
+            if let Some(guard) = &self.guard {
+                guard.admit(bytes).map_err(WriteError::Budget)?;
+            }
             let started = Instant::now();
             self.sink
                 .commit_rows(&self.conn, apply::wall_now())
@@ -617,6 +769,7 @@ impl<S: BlobSink> Run<S> {
         });
         if out.is_err() {
             self.uncommitted = 0;
+            self.uncommitted_bytes = 0;
             self.sink.unstage(0);
         }
         if out.is_err() && !self.conn.is_autocommit() {
@@ -706,6 +859,7 @@ impl<S: BlobSink> Run<S> {
     }
 
     fn apply_queued(&mut self, queued: Queued) -> Result<(), WriteError> {
+        self.uncommitted_bytes = self.uncommitted_bytes.saturating_add(queued.cost as u64);
         let item = queued.item;
         if self.savepoint(|run| run.apply(item))? {
             self.uncommitted += 1;

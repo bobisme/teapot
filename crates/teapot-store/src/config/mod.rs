@@ -134,7 +134,7 @@ pub static SECTIONS: &[SectionEntry] = &[
     // entry::<pass::Pass>(),          bn-3e1
     // entry::<ignore::IgnoreHosts>(), bn-1v0
     // entry::<browser::Browser>(),    bn-1a5
-    // entry::<budget::Budget>(),      bn-ndu
+    entry::<budget::Budget>(), // bn-ndu
     entry::<writer::Writer>(), // bn-2m6
 ];
 

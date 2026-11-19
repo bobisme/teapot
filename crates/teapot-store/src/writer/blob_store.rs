@@ -114,6 +114,10 @@ impl BlobSink for StoreBlobs {
         let batch = self.store.make_durable(staged).map_err(sink_error)?;
         batch.insert(conn, created_at).map_err(sink_error)
     }
+
+    fn blob_store(&mut self) -> Option<&mut BlobStore> {
+        Some(&mut self.store)
+    }
 }
 
 #[cfg(test)]
