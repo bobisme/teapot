@@ -17,3 +17,8 @@ pedantic = { level = "deny", priority = -1 }
 nursery = { level = "deny", priority = -1 }
 unwrap_used = "deny"
 unnecessary_wraps = "allow"
+
+[workspace.dependencies]
+# Approved versions (plan section 1.1): a change needs a new licence review.
+asupersync = { version = "=0.6.2", default-features = true, features = ["tls", "tls-native-roots", "compression"] }
+ftui = "=0.7.0"

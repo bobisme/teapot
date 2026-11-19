@@ -1,0 +1,25 @@
+# cargo-about config for THIRD-PARTY-NOTICES. See docs/licensing.md.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "LicenseRef-MIT-OpenAI-Anthropic-Rider",
+]
+# teapot's own crates are not third-party; they are licensed in LICENSE-MIT and LICENSE-APACHE.
+private = { ignore = true }
+ignore-dev-dependencies = true
+ignore-build-dependencies = false
+ignore-transitive-dependencies = false
+# Linux is the only supported build target for now (add targets as they appear).
+targets = ["x86_64-unknown-linux-gnu"]
+
+# The rider crates are accepted above, but cargo-about cannot bundle the text of
+# a LicenseRef-* licence (it has no text to match against). about.hbs therefore
+# carries the rider text itself and lists the crates that declare it. The text
+# is the LICENSE file of the asupersync 0.6.2 package, which is byte-identical
+# to the LICENSE of the frankentui repository (checked 2026-11-19).

@@ -1,0 +1,110 @@
+# cargo-deny policy. Run with `cargo deny check`.
+# Licence decision: notes/plan.md section 1.1. Background: docs/licensing.md.
+
+[graph]
+all-features = false
+
+[licenses]
+confidence-threshold = 0.9
+# Ordinary permissive licences present in the tree. Anything else fails.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+]
+
+# The OpenAI/Anthropic rider is allowed for these crates only (plan 1.1).
+# asupersync, its macro crate and the franken-* support crates it pulls in,
+# and every ftui crate. Any other crate with this licence still fails.
+[[licenses.exceptions]]
+crate = "asupersync"
+allow = ["LicenseRef-MIT-OpenAI-Anthropic-Rider"]
+
+[[licenses.exceptions]]
+crate = "asupersync-macros"
+allow = ["LicenseRef-MIT-OpenAI-Anthropic-Rider"]
+
+[[licenses.exceptions]]
+crate = "franken-decision"
+allow = ["LicenseRef-MIT-OpenAI-Anthropic-Rider"]
+
+[[licenses.exceptions]]
+crate = "franken-evidence"
+allow = ["LicenseRef-MIT-OpenAI-Anthropic-Rider"]
+
+[[licenses.exceptions]]
+crate = "franken-kernel"
+allow = ["LicenseRef-MIT-OpenAI-Anthropic-Rider"]
+
+[[licenses.exceptions]]
+crate = "ftui"
+allow = ["LicenseRef-MIT-OpenAI-Anthropic-Rider"]
+
+[[licenses.exceptions]]
+crate = "ftui-a11y"
+allow = ["LicenseRef-MIT-OpenAI-Anthropic-Rider"]
+
+[[licenses.exceptions]]
+crate = "ftui-backend"
+allow = ["LicenseRef-MIT-OpenAI-Anthropic-Rider"]
+
+[[licenses.exceptions]]
+crate = "ftui-core"
+allow = ["LicenseRef-MIT-OpenAI-Anthropic-Rider"]
+
+[[licenses.exceptions]]
+crate = "ftui-extras"
+allow = ["LicenseRef-MIT-OpenAI-Anthropic-Rider"]
+
+[[licenses.exceptions]]
+crate = "ftui-i18n"
+allow = ["LicenseRef-MIT-OpenAI-Anthropic-Rider"]
+
+[[licenses.exceptions]]
+crate = "ftui-layout"
+allow = ["LicenseRef-MIT-OpenAI-Anthropic-Rider"]
+
+[[licenses.exceptions]]
+crate = "ftui-render"
+allow = ["LicenseRef-MIT-OpenAI-Anthropic-Rider"]
+
+[[licenses.exceptions]]
+crate = "ftui-runtime"
+allow = ["LicenseRef-MIT-OpenAI-Anthropic-Rider"]
+
+[[licenses.exceptions]]
+crate = "ftui-style"
+allow = ["LicenseRef-MIT-OpenAI-Anthropic-Rider"]
+
+[[licenses.exceptions]]
+crate = "ftui-text"
+allow = ["LicenseRef-MIT-OpenAI-Anthropic-Rider"]
+
+[[licenses.exceptions]]
+crate = "ftui-tty"
+allow = ["LicenseRef-MIT-OpenAI-Anthropic-Rider"]
+
+[[licenses.exceptions]]
+crate = "ftui-widgets"
+allow = ["LicenseRef-MIT-OpenAI-Anthropic-Rider"]
+
+[advisories]
+# Defaults: fail on vulnerabilities, unmaintained and unsound crates in the
+# dependency tree, and on yanked crates.
+yanked = "deny"
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true   # path dependencies between workspace crates
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
