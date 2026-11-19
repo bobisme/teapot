@@ -1,4 +1,628 @@
-//! Command descriptor: dotted name, help text with real examples and an "agent
-//! workflow" block, read-only or mutating, destructive level.
+//! Command declaration: dotted name, argument and result types, help text with
+//! real examples and an "agent workflow" block, read-only or mutating, and
+//! destructive level.
 //!
-//! Owner: bn-3je.
+//! A command is declared once, in `teapot-api::commands::<noun>`, as a unit
+//! struct implementing [`Command`] (or [`Streaming`] as well). Its handler is
+//! written in `teapot-engine::commands::<noun>` by implementing [`Handler`] (or
+//! [`StreamHandler`]) for the same struct with the engine's context type, and is
+//! registered with [`Registry::register`](super::Registry::register).
+//!
+//! ```
+//! use schemars::JsonSchema;
+//! use serde::{Deserialize, Serialize};
+//! use teapot_api::registry::{ArgHint, Command, CommandSpec, Example};
+//!
+//! /// Arguments of `teapot hosts list`.
+//! #[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
+//! pub struct HostsListArgs {
+//!     /// Only names matching this glob.
+//!     #[serde(default)]
+//!     pub name: Option<String>,
+//! }
+//!
+//! /// One pinned name.
+//! #[derive(Debug, Serialize, Deserialize, JsonSchema)]
+//! pub struct Host {
+//!     pub name: String,
+//!     pub addresses: Vec<String>,
+//! }
+//!
+//! pub struct HostsList;
+//!
+//! impl Command for HostsList {
+//!     type Args = HostsListArgs;
+//!     type Output = Vec<Host>;
+//!     const SPEC: CommandSpec = CommandSpec::new("hosts.list", "List pinned names", "hosts")
+//!         .args(&[ArgHint::positional("name")])
+//!         .examples(&[Example::new("Every pinned name", "teapot hosts list")])
+//!         .workflow(&[
+//!             Example::new("See what is pinned", "teapot hosts list --json"),
+//!             Example::new("Pin a missing name", "teapot hosts add api.example.com 10.0.0.5"),
+//!         ]);
+//! }
+//! ```
+
+use std::borrow::Cow;
+use std::fmt;
+use std::future::Future;
+use std::marker::PhantomData;
+
+use schemars::{JsonSchema, Schema, SchemaGenerator};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
+
+use super::envelope::Reply;
+use super::error::CommandError;
+
+/// A named command: its argument type, its result type and its declaration.
+///
+/// Implemented in `teapot-api::commands` on a unit struct. The registry derives
+/// the argument list (for clap and `--help`) and the JSON schemas (for
+/// `teapot schema`) from `Args`, `Output` and [`Command::SPEC`].
+pub trait Command: Sized + 'static {
+    /// Arguments. Must be a struct with named fields whose values are scalars
+    /// (string, integer, number, boolean, unit-variant enum) or arrays of
+    /// scalars, because every field is a CLI flag or positional argument. Use
+    /// `#[serde(default)]` for optional arguments with a default, `Option<T>`
+    /// for optional arguments without one, and [`Secret`] for any value that
+    /// must never be logged. Doc comments on fields become the flag help.
+    type Args: Serialize + DeserializeOwned + JsonSchema + Send + 'static;
+
+    /// The value placed under [`CommandSpec::collection`] in the result
+    /// envelope.
+    type Output: Serialize + JsonSchema;
+
+    /// The declaration: name, help, effect, destructive level and CLI hints.
+    const SPEC: CommandSpec;
+
+    /// The destructive level of one invocation. Defaults to
+    /// [`CommandSpec::destructive`], which is the highest level the command can
+    /// reach. Override it when the level depends on the arguments, for example
+    /// `ca export` is level 3 only with `--with-key`, and every command with a
+    /// `dry_run` argument is level 1 when it is set.
+    fn destructive(args: &Self::Args) -> Destructive {
+        let _ = args;
+        Self::SPEC.destructive
+    }
+}
+
+/// A command that yields a stream of items before its final envelope.
+///
+/// Such as `flows tail`. Each item is sent through [`Items`] as it is produced;
+/// the transport decides the framing (one JSON object per line on the socket).
+pub trait Streaming: Command {
+    /// One streamed item. Should serialize to a JSON object.
+    type Item: Serialize + JsonSchema;
+}
+
+/// The handler of a [`Command`] for a context type `C` (the engine, or a
+/// read-only store when no engine runs). Implemented in `teapot-engine`.
+///
+/// Implementations may be written as `async fn run(...)`; the future must be
+/// `Send`.
+pub trait Handler<C>: Command {
+    /// Runs the command.
+    ///
+    /// # Errors
+    ///
+    /// A [`CommandError`] with its exit code and stable reason. Any error type
+    /// that implements [`Failure`](super::Failure) converts with `?`.
+    fn run(
+        ctx: &C,
+        args: Self::Args,
+    ) -> impl Future<Output = Result<Reply<Self::Output>, CommandError>> + Send;
+}
+
+/// The handler of a [`Streaming`] command for a context type `C`.
+pub trait StreamHandler<C>: Streaming {
+    /// Runs the command, sending items through `items` as they are produced,
+    /// and returns the final envelope once the stream ends.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Handler::run`]. When [`Items::send`] reports that the receiver
+    /// has gone, stop and return; the result is then discarded.
+    fn run(
+        ctx: &C,
+        args: Self::Args,
+        items: Items<'_, Self::Item>,
+    ) -> impl Future<Output = Result<Reply<Self::Output>, CommandError>> + Send;
+}
+
+/// Where a streaming command's items go. The socket server implements it by
+/// writing one line per item; the CLI by printing; tests by collecting.
+///
+/// A receiver that cannot keep up must not buffer without limit: it may drop
+/// items and tell its client there was a gap (plan 5.1), or return
+/// [`StreamClosed`].
+pub trait ItemSink: Send {
+    /// Delivers one item.
+    ///
+    /// # Errors
+    ///
+    /// [`StreamClosed`] when the receiver has gone; the handler should stop.
+    fn send(&mut self, item: Value) -> Result<(), StreamClosed>;
+}
+
+/// The receiver of a stream has gone (client disconnected, sink closed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the receiver of the stream has gone")]
+pub struct StreamClosed;
+
+/// A sink that keeps every item, for tests and in-process callers.
+#[derive(Debug, Default, Clone)]
+pub struct CollectItems(pub Vec<Value>);
+
+impl ItemSink for CollectItems {
+    fn send(&mut self, item: Value) -> Result<(), StreamClosed> {
+        self.0.push(item);
+        Ok(())
+    }
+}
+
+/// A sink for commands that do not stream: any item sent to it is refused.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoItems;
+
+impl ItemSink for NoItems {
+    fn send(&mut self, _item: Value) -> Result<(), StreamClosed> {
+        Err(StreamClosed)
+    }
+}
+
+/// Typed sender handed to a [`StreamHandler`].
+pub struct Items<'a, T> {
+    sink: &'a mut (dyn ItemSink + Send),
+    item: PhantomData<fn(&T)>,
+}
+
+impl<'a, T: Serialize> Items<'a, T> {
+    pub(crate) fn new(sink: &'a mut (dyn ItemSink + Send)) -> Self {
+        Self {
+            sink,
+            item: PhantomData,
+        }
+    }
+
+    /// Sends one item.
+    ///
+    /// # Errors
+    ///
+    /// [`StreamClosed`] when the receiver has gone (stop and return), or when
+    /// the item cannot be serialized (a bug; also reported as closed so the
+    /// handler stops).
+    pub fn send(&mut self, item: &T) -> Result<(), StreamClosed> {
+        let value = serde_json::to_value(item).map_err(|_| StreamClosed)?;
+        self.sink.send(value)
+    }
+}
+
+impl<T> fmt::Debug for Items<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Items")
+    }
+}
+
+/// Whether a command changes state. Sending traffic counts as changing state.
+///
+/// Read-only commands may run against a read-only store when no engine runs
+/// (plan 5.1). Mutating commands are written to the audit log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Effect {
+    /// Reads only.
+    ReadOnly,
+    /// Changes project state, engine state or the outside world.
+    Mutating,
+}
+
+/// Destructive level, from the CLI conventions ("Destructive Operations").
+///
+/// Serialized as the integer 1, 2 or 3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Destructive {
+    /// Level 1: reversible; no confirmation.
+    Reversible,
+    /// Level 2: destructive but scriptable; needs `--yes` when not interactive,
+    /// otherwise a prompt.
+    Confirm,
+    /// Level 3: human only; needs a typed confirmation at a terminal. No flag
+    /// skips it.
+    HumanOnly,
+}
+
+impl Destructive {
+    /// The level number, 1 to 3.
+    #[must_use]
+    pub const fn level(self) -> u8 {
+        match self {
+            Self::Reversible => 1,
+            Self::Confirm => 2,
+            Self::HumanOnly => 3,
+        }
+    }
+
+    /// The level for a number, 1 to 3.
+    #[must_use]
+    pub const fn from_level(level: u8) -> Option<Self> {
+        match level {
+            1 => Some(Self::Reversible),
+            2 => Some(Self::Confirm),
+            3 => Some(Self::HumanOnly),
+            _ => None,
+        }
+    }
+
+    /// Whether `given` is enough confirmation for this level.
+    #[must_use]
+    pub const fn is_confirmed_by(self, given: Confirmation) -> bool {
+        match self {
+            Self::Reversible => true,
+            Self::Confirm => matches!(given, Confirmation::Yes | Confirmation::Typed),
+            Self::HumanOnly => matches!(given, Confirmation::Typed),
+        }
+    }
+}
+
+impl Serialize for Destructive {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u8(self.level())
+    }
+}
+
+impl<'de> Deserialize<'de> for Destructive {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let level = u8::deserialize(deserializer)?;
+        Self::from_level(level)
+            .ok_or_else(|| serde::de::Error::custom("destructive level must be 1, 2 or 3"))
+    }
+}
+
+impl JsonSchema for Destructive {
+    fn schema_name() -> Cow<'static, str> {
+        "Destructive".into()
+    }
+
+    fn json_schema(_generator: &mut SchemaGenerator) -> Schema {
+        schemars::json_schema!({
+            "description": "Destructive level: 1 reversible, 2 needs --yes, 3 human only.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3
+        })
+    }
+}
+
+/// The confirmation a caller gives with an invocation.
+///
+/// The CLI sets it: `Yes` from `--yes` or an answered prompt, `Typed` only from
+/// a typed phrase at a real terminal. The registry refuses a command whose
+/// destructive level is not met (exit 1 for level 2, exit 4 for level 3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Confirmation {
+    /// None given.
+    #[default]
+    None,
+    /// `--yes`, or a yes/no prompt answered yes.
+    Yes,
+    /// A typed confirmation phrase at a terminal.
+    Typed,
+}
+
+/// One help example or one step of an agent workflow: a comment, a command
+/// line that really works, and optionally what it prints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Example {
+    /// What the example does, one line.
+    pub comment: &'static str,
+    /// The full command line, starting with `teapot `.
+    pub command: &'static str,
+    /// Sample output, if worth showing (usually `--json` output in workflows).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<&'static str>,
+}
+
+impl Example {
+    /// An example without sample output.
+    #[must_use]
+    pub const fn new(comment: &'static str, command: &'static str) -> Self {
+        Self {
+            comment,
+            command,
+            output: None,
+        }
+    }
+
+    /// Adds sample output.
+    #[must_use]
+    pub const fn output(mut self, output: &'static str) -> Self {
+        self.output = Some(output);
+        self
+    }
+}
+
+/// What kind of value a CLI argument takes, for shell completion. Mirrors the
+/// part of clap's `ValueHint` teapot uses, so this crate does not depend on
+/// clap.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ValueHint {
+    /// No hint.
+    #[default]
+    Unknown,
+    /// A file path.
+    FilePath,
+    /// A directory path.
+    DirPath,
+    /// A URL.
+    Url,
+    /// A host name.
+    Hostname,
+    /// A program name, for `run -- <cmd…>`.
+    CommandName,
+}
+
+/// CLI-only facts about one argument that cannot be derived from its type:
+/// whether it is positional, its short flag, its value name and value hint.
+///
+/// Everything else (long flag, help, required, default, repeated, choices,
+/// secret) is derived from the argument struct's schema. The long flag is the
+/// field name in kebab case (`max_requests` is `--max-requests`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ArgHint {
+    /// The field name in the argument struct (as serialized).
+    pub name: &'static str,
+    /// Positional rather than a flag. Positional arguments take their order
+    /// from the order of hints in [`CommandSpec::args`].
+    pub positional: bool,
+    /// Takes every remaining word, including ones starting with `-`, after
+    /// `--` (for `run -- <cmd…>`). Implies positional; must be last.
+    pub trailing: bool,
+    /// Short flag, such as `n` for `-n`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short: Option<char>,
+    /// Placeholder in usage, such as `FILTER`. Default: the name in capitals.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value_name: Option<&'static str>,
+    /// Completion hint.
+    pub hint: ValueHint,
+}
+
+impl ArgHint {
+    /// A flag (`--name value`) with extra hints to add.
+    #[must_use]
+    pub const fn flag(name: &'static str) -> Self {
+        Self {
+            name,
+            positional: false,
+            trailing: false,
+            short: None,
+            value_name: None,
+            hint: ValueHint::Unknown,
+        }
+    }
+
+    /// A positional argument.
+    #[must_use]
+    pub const fn positional(name: &'static str) -> Self {
+        Self {
+            positional: true,
+            ..Self::flag(name)
+        }
+    }
+
+    /// A trailing positional argument taking every remaining word after `--`.
+    #[must_use]
+    pub const fn trailing(name: &'static str) -> Self {
+        Self {
+            positional: true,
+            trailing: true,
+            hint: ValueHint::CommandName,
+            ..Self::flag(name)
+        }
+    }
+
+    /// Sets the short flag.
+    #[must_use]
+    pub const fn short(mut self, short: char) -> Self {
+        self.short = Some(short);
+        self
+    }
+
+    /// Sets the value placeholder.
+    #[must_use]
+    pub const fn value_name(mut self, value_name: &'static str) -> Self {
+        self.value_name = Some(value_name);
+        self
+    }
+
+    /// Sets the completion hint.
+    #[must_use]
+    pub const fn hint(mut self, hint: ValueHint) -> Self {
+        self.hint = hint;
+        self
+    }
+}
+
+/// The declaration of a command. Built in a `const` with [`CommandSpec::new`]
+/// and the builder methods; checked when the command is registered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct CommandSpec {
+    /// Dotted name, noun then verb: `flows.list`, `pass.attach`; one segment
+    /// for meta commands (`version`, `doctor`). Lowercase ASCII letters, digits
+    /// and `-` in each segment.
+    pub name: &'static str,
+    /// One-line summary for `--help` and command lists. No trailing period.
+    pub summary: &'static str,
+    /// Longer description for `--help`, if any.
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pub about: &'static str,
+    /// The named collection key of the result envelope: `flows`, `flow`,
+    /// `hosts`. Never `advice`, `error` or `data`.
+    pub collection: &'static str,
+    /// Read-only or mutating.
+    pub effect: Effect,
+    /// The highest destructive level the command can reach; see
+    /// [`Command::destructive`].
+    pub destructive: Destructive,
+    /// Real examples for `--help`. At least one, each starting with this
+    /// command's words (`teapot flows list`).
+    pub examples: &'static [Example],
+    /// The "agent workflow" block: the calls before and after this one, with
+    /// `--json` output where it shows what to read next. At least one step uses
+    /// this command.
+    pub workflow: &'static [Example],
+    /// CLI hints for arguments that need them; see [`ArgHint`].
+    pub args: &'static [ArgHint],
+}
+
+impl CommandSpec {
+    /// A read-only, level-1 command with no examples yet.
+    #[must_use]
+    pub const fn new(name: &'static str, summary: &'static str, collection: &'static str) -> Self {
+        Self {
+            name,
+            summary,
+            about: "",
+            collection,
+            effect: Effect::ReadOnly,
+            destructive: Destructive::Reversible,
+            examples: &[],
+            workflow: &[],
+            args: &[],
+        }
+    }
+
+    /// Sets the longer description.
+    #[must_use]
+    pub const fn about(mut self, about: &'static str) -> Self {
+        self.about = about;
+        self
+    }
+
+    /// Marks the command as mutating.
+    #[must_use]
+    pub const fn mutating(mut self) -> Self {
+        self.effect = Effect::Mutating;
+        self
+    }
+
+    /// Sets the highest destructive level.
+    #[must_use]
+    pub const fn destructive(mut self, level: Destructive) -> Self {
+        self.destructive = level;
+        self
+    }
+
+    /// Sets the help examples.
+    #[must_use]
+    pub const fn examples(mut self, examples: &'static [Example]) -> Self {
+        self.examples = examples;
+        self
+    }
+
+    /// Sets the agent workflow block.
+    #[must_use]
+    pub const fn workflow(mut self, workflow: &'static [Example]) -> Self {
+        self.workflow = workflow;
+        self
+    }
+
+    /// Sets the CLI hints.
+    #[must_use]
+    pub const fn args(mut self, args: &'static [ArgHint]) -> Self {
+        self.args = args;
+        self
+    }
+
+    /// The command's words on the command line: `flows.list` is `flows list`.
+    #[must_use]
+    pub fn words(&self) -> String {
+        self.name.replace('.', " ")
+    }
+}
+
+/// Arguments of a command that takes none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NoArgs {}
+
+// Written by hand: serde's derive for a struct with no fields makes an empty
+// enum, which clippy denies.
+impl<'de> Deserialize<'de> for NoArgs {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let map =
+            std::collections::BTreeMap::<String, serde::de::IgnoredAny>::deserialize(deserializer)?;
+        map.keys().next().map_or(Ok(Self {}), |key| {
+            Err(serde::de::Error::custom(format!(
+                "unknown argument `{key}`: this command takes none"
+            )))
+        })
+    }
+}
+
+/// The schema extension key that marks a secret argument.
+pub const SECRET_MARK: &str = "x-teapot-secret";
+
+/// A secret argument value: a password, token, cookie or key.
+///
+/// Using this type is how an argument is declared secret. Its schema carries
+/// `"writeOnly": true` and [`SECRET_MARK`], from which the registry marks the
+/// argument secret, so the audit log records a reference instead of the value.
+/// `Debug` never prints the value. Serialization is transparent so that typed
+/// in-process callers can build requests; never log a serialized argument
+/// struct, use [`Invocation::redacted_args`](super::Invocation::redacted_args).
+///
+/// The registry refuses to register an argument whose name looks secret
+/// (`password`, `token`, `cookie`, …) unless it has this type.
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Secret<T>(T);
+
+impl<T> Secret<T> {
+    /// Wraps a secret value.
+    pub const fn new(value: T) -> Self {
+        Self(value)
+    }
+
+    /// The value. Name the use at the call site; never log it.
+    pub const fn expose(&self) -> &T {
+        &self.0
+    }
+
+    /// Unwraps the value.
+    pub fn into_inner(self) -> T {
+        self.0
+    }
+}
+
+impl<T> fmt::Debug for Secret<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(<redacted>)")
+    }
+}
+
+impl<T: JsonSchema> JsonSchema for Secret<T> {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        format!("Secret_{}", T::schema_name()).into()
+    }
+
+    fn schema_id() -> Cow<'static, str> {
+        format!("teapot_api::Secret<{}>", T::schema_id()).into()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let mut schema = generator.subschema_for::<T>();
+        schema.insert("writeOnly".to_owned(), Value::Bool(true));
+        schema.insert(SECRET_MARK.to_owned(), Value::Bool(true));
+        schema
+    }
+}

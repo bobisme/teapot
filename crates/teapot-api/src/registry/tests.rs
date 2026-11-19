@@ -1,0 +1,958 @@
+//! Registry tests: sample commands round-trip through the registry with schema
+//! output, errors map to the five exit codes, and mutating commands are
+//! audited with secrets as references.
+
+#![allow(
+    clippy::unused_async_trait_impl,
+    reason = "sample handlers stand in for the engine's async handlers"
+)]
+
+use std::future::Future;
+use std::pin::pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll, Waker};
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use time::macros::datetime;
+
+use super::*;
+
+/// Polls a future that never waits (the sample handlers do no I/O).
+fn block_on<F: Future>(future: F) -> F::Output {
+    let mut future = pin!(future);
+    let mut cx = Context::from_waker(Waker::noop());
+    match future.as_mut().poll(&mut cx) {
+        Poll::Ready(out) => out,
+        Poll::Pending => panic!("sample handler waited"),
+    }
+}
+
+/// The context the sample handlers get: counts handler runs.
+#[derive(Default)]
+struct Ctx {
+    runs: AtomicUsize,
+}
+
+// ---- Sample commands ----------------------------------------------------
+
+/// How a session is checked.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+enum CheckMode {
+    #[default]
+    Status,
+    Body,
+}
+
+/// Arguments of `teapot sessions create`.
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
+struct SessionsCreateArgs {
+    /// Session name.
+    name: String,
+    /// Cookie header value for the session.
+    #[serde(default)]
+    cookie: Option<Secret<String>>,
+    /// Extra header, `Name: value`; repeat for more.
+    #[serde(default)]
+    header: Vec<String>,
+    /// How to check the session is still valid.
+    #[serde(default)]
+    check: CheckMode,
+    /// Maximum requests per second.
+    #[serde(default = "default_rate")]
+    rate: u32,
+    /// Show what would change and change nothing.
+    #[serde(default)]
+    dry_run: bool,
+}
+
+const fn default_rate() -> u32 {
+    10
+}
+
+/// A created session.
+#[derive(Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+struct Session {
+    name: String,
+    headers: usize,
+    has_cookie: bool,
+}
+
+struct SessionsCreate;
+
+impl Command for SessionsCreate {
+    type Args = SessionsCreateArgs;
+    type Output = Session;
+    const SPEC: CommandSpec = CommandSpec::new(
+        "sessions.create",
+        "Create a session from a cookie or headers",
+        "session",
+    )
+    .mutating()
+    .args(&[
+        ArgHint::positional("name").value_name("NAME"),
+        ArgHint::flag("header").short('H'),
+    ])
+    .examples(&[Example::new(
+        "Session from a cookie",
+        "teapot sessions create admin --cookie 'sid=abc'",
+    )])
+    .workflow(&[
+        Example::new(
+            "Create it",
+            "teapot sessions create admin --cookie 'sid=abc' --json",
+        )
+        .output(r#"{"session":{"name":"admin","headers":0,"has_cookie":true},"advice":[]}"#),
+        Example::new("Check it", "teapot sessions check admin"),
+    ]);
+}
+
+impl Handler<Ctx> for SessionsCreate {
+    async fn run(ctx: &Ctx, args: SessionsCreateArgs) -> Result<Reply<Session>, CommandError> {
+        ctx.runs.fetch_add(1, Ordering::SeqCst);
+        if args.name == "fail" {
+            return Err(SampleError::Disk.into());
+        }
+        let session = Session {
+            has_cookie: args.cookie.as_ref().is_some_and(|c| !c.expose().is_empty()),
+            headers: args.header.len(),
+            name: args.name,
+        };
+        Ok(Reply::new(session).next("teapot sessions check admin"))
+    }
+}
+
+/// A module error type, converted with `?`.
+#[derive(Debug, thiserror::Error)]
+enum SampleError {
+    #[error("disk full")]
+    Disk,
+}
+
+impl Failure for SampleError {
+    fn class(&self) -> ErrorClass {
+        ErrorClass::System
+    }
+    fn reason(&self) -> &'static str {
+        "disk-full"
+    }
+    fn fix(&self) -> Option<String> {
+        Some("teapot doctor".to_owned())
+    }
+}
+
+/// Arguments of `teapot items delete`.
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
+struct DeleteArgs {
+    /// Item IDs.
+    ids: Vec<u64>,
+    /// Show what would be deleted.
+    #[serde(default)]
+    dry_run: bool,
+}
+
+struct ItemsDelete;
+
+impl Command for ItemsDelete {
+    type Args = DeleteArgs;
+    type Output = Vec<u64>;
+    const SPEC: CommandSpec = CommandSpec::new("items.delete", "Delete items", "deleted")
+        .mutating()
+        .destructive(Destructive::Confirm)
+        .args(&[ArgHint::positional("ids")])
+        .examples(&[Example::new("Delete two", "teapot items delete 1 2 --yes")])
+        .workflow(&[Example::new("Preview", "teapot items delete 1 2 --dry-run")]);
+
+    fn destructive(args: &DeleteArgs) -> Destructive {
+        if args.dry_run {
+            Destructive::Reversible
+        } else {
+            Self::SPEC.destructive
+        }
+    }
+}
+
+impl Handler<Ctx> for ItemsDelete {
+    async fn run(ctx: &Ctx, args: DeleteArgs) -> Result<Reply<Vec<u64>>, CommandError> {
+        ctx.runs.fetch_add(1, Ordering::SeqCst);
+        Ok(args.ids.into())
+    }
+}
+
+/// Arguments of `teapot ca export`.
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
+struct ExportArgs {
+    /// Include the private key.
+    #[serde(default)]
+    with_key: bool,
+}
+
+struct CaExport;
+
+impl Command for CaExport {
+    type Args = ExportArgs;
+    type Output = String;
+    const SPEC: CommandSpec = CommandSpec::new("ca.export", "Export the CA certificate", "ca")
+        .destructive(Destructive::HumanOnly)
+        .examples(&[Example::new("Certificate only", "teapot ca export")])
+        .workflow(&[Example::new("Export", "teapot ca export --json")]);
+
+    fn destructive(args: &ExportArgs) -> Destructive {
+        if args.with_key {
+            Destructive::HumanOnly
+        } else {
+            Destructive::Reversible
+        }
+    }
+}
+
+impl Handler<Ctx> for CaExport {
+    async fn run(_ctx: &Ctx, _args: ExportArgs) -> Result<Reply<String>, CommandError> {
+        Ok(Reply::new("PEM".to_owned()))
+    }
+}
+
+/// `teapot flows tail`: streams flows, then a summary.
+struct FlowsTail;
+
+/// Arguments of `teapot flows tail`.
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
+struct TailArgs {
+    /// Stop after this many.
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
+/// One streamed flow.
+#[derive(Debug, Serialize, JsonSchema)]
+struct FlowItem {
+    id: u64,
+}
+
+/// What a finished tail reports.
+#[derive(Debug, Serialize, JsonSchema)]
+struct TailSummary {
+    sent: u32,
+}
+
+impl Command for FlowsTail {
+    type Args = TailArgs;
+    type Output = TailSummary;
+    const SPEC: CommandSpec = CommandSpec::new("flows.tail", "Stream new flows", "tail")
+        .args(&[ArgHint::flag("limit").short('n')])
+        .examples(&[Example::new("Five flows", "teapot flows tail -n 5")])
+        .workflow(&[Example::new("Follow", "teapot flows tail --json")]);
+}
+
+impl Streaming for FlowsTail {
+    type Item = FlowItem;
+}
+
+impl StreamHandler<Ctx> for FlowsTail {
+    async fn run(
+        _ctx: &Ctx,
+        args: TailArgs,
+        mut items: Items<'_, FlowItem>,
+    ) -> Result<Reply<TailSummary>, CommandError> {
+        let mut sent = 0;
+        for id in 0..args.limit.unwrap_or(3) {
+            if items.send(&FlowItem { id: u64::from(id) }).is_err() {
+                break;
+            }
+            sent += 1;
+        }
+        Ok(Reply::new(TailSummary { sent }))
+    }
+}
+
+/// `teapot scan start --wait`: a gate.
+struct ScanStart;
+
+impl Command for ScanStart {
+    type Args = NoArgs;
+    type Output = Vec<String>;
+    const SPEC: CommandSpec = CommandSpec::new("scan.start", "Start a scan", "findings")
+        .mutating()
+        .examples(&[Example::new("Scan", "teapot scan start")])
+        .workflow(&[Example::new("Scan", "teapot scan start --json")]);
+}
+
+impl Handler<Ctx> for ScanStart {
+    async fn run(_ctx: &Ctx, _args: NoArgs) -> Result<Reply<Vec<String>>, CommandError> {
+        Ok(Reply::new(vec!["sqli".to_owned()])
+            .fail_gate("findings-at-or-above-threshold", "1 finding at high"))
+    }
+}
+
+// ---- Helpers ----------------------------------------------------------------
+
+/// A lock-like middleware: refuses the listed commands with exit 4.
+struct Lock(&'static [&'static str]);
+
+impl Middleware for Lock {
+    fn before(&self, invocation: &Invocation<'_>) -> Result<(), CommandError> {
+        if self.0.contains(&invocation.name()) {
+            return Err(CommandError::refused(
+                "policy-locked",
+                format!(
+                    "{} is refused while the policy is locked",
+                    invocation.name()
+                ),
+            )
+            .with_fix("teapot proxy stop"));
+        }
+        Ok(())
+    }
+}
+
+fn registry() -> Registry<Ctx> {
+    let mut r = Registry::new();
+    r.register::<SessionsCreate>().expect("sessions.create");
+    r.register::<ItemsDelete>().expect("items.delete");
+    r.register::<CaExport>().expect("ca.export");
+    r.register_streaming::<FlowsTail>().expect("flows.tail");
+    r.register::<ScanStart>().expect("scan.start");
+    r
+}
+
+fn request(command: &str, args: Value) -> Request {
+    Request::new(
+        command,
+        args,
+        Client::new(ClientKind::Cli),
+        datetime!(2026-11-19 12:00 UTC),
+    )
+}
+
+fn invoke(r: &Registry<Ctx>, req: &Request) -> Result<Envelope, CommandError> {
+    block_on(r.invoke(&Ctx::default(), req, &mut NoItems))
+}
+
+fn exit_of(r: &Registry<Ctx>, req: &Request) -> u8 {
+    match invoke(r, req) {
+        Ok(envelope) => envelope.exit.code(),
+        Err(error) => error.exit().code(),
+    }
+}
+
+// ---- Round trip and schema ------------------------------------------------
+
+#[test]
+fn sample_command_round_trips_with_schema() {
+    let r = registry();
+    let req = request(
+        "sessions.create",
+        json!({"name": "admin", "cookie": "sid=abc", "header": ["X-A: 1", "X-B: 2"]}),
+    );
+    let envelope = invoke(&r, &req).expect("runs");
+    assert_eq!(envelope.exit, Exit::Success);
+    let body = serde_json::to_value(&envelope).expect("serializes");
+    assert_eq!(
+        body,
+        json!({
+            "session": {"name": "admin", "headers": 2, "has_cookie": true},
+            "advice": [{"level": "info", "type": "next",
+                        "message": "teapot sessions check admin",
+                        "command": "teapot sessions check admin"}]
+        })
+    );
+    assert_eq!(envelope.to_value(), body);
+    // A socket client parses the body back into the same envelope.
+    assert_eq!(Envelope::from_value(body).expect("parses"), envelope);
+
+    let info = r.get("sessions.create").expect("registered");
+    insta::assert_json_snapshot!("sessions_create_schema", info.schema());
+    insta::assert_json_snapshot!("sessions_create_args", info.args());
+}
+
+#[test]
+fn typed_request_round_trips() {
+    let r = registry();
+    let args = SessionsCreateArgs {
+        name: "user".to_owned(),
+        cookie: Some(Secret::new("sid=1".to_owned())),
+        ..SessionsCreateArgs::default()
+    };
+    let req = Request::typed::<SessionsCreate>(
+        &args,
+        Client::new(ClientKind::Tui),
+        datetime!(2026-11-19 12:00 UTC),
+    )
+    .expect("serializes");
+    let envelope = invoke(&r, &req).expect("runs");
+    assert_eq!(
+        envelope.value,
+        json!({"name": "user", "headers": 0, "has_cookie": true})
+    );
+}
+
+#[test]
+fn derived_args_carry_what_clap_needs() {
+    let r = registry();
+    let info = r.get("sessions.create").expect("registered");
+    let names: Vec<&str> = info.args().iter().map(|a| a.name.as_str()).collect();
+    // Positional first, then flags.
+    assert_eq!(names[0], "name");
+    let name = info.arg("name").expect("name");
+    assert_eq!(
+        (name.position, name.required, name.kind),
+        (Some(0), true, ArgKind::Single)
+    );
+    assert_eq!(name.value_name, "NAME");
+    let header = info.arg("header").expect("header");
+    assert_eq!(
+        (header.kind, header.short, header.required),
+        (ArgKind::Repeated, Some('H'), false)
+    );
+    let check = info.arg("check").expect("check");
+    assert_eq!(
+        check.value,
+        ValueType::Choice(vec!["status".to_owned(), "body".to_owned()])
+    );
+    assert_eq!(check.default, Some(json!("status")));
+    let rate = info.arg("rate").expect("rate");
+    assert_eq!(
+        (rate.value.clone(), rate.default.clone()),
+        (ValueType::Integer, Some(json!(10)))
+    );
+    let dry = info.arg("dry_run").expect("dry_run");
+    assert_eq!((dry.kind, dry.long.as_str()), (ArgKind::Switch, "dry-run"));
+    assert!(info.arg("cookie").expect("cookie").secret);
+    assert!(!name.secret);
+    assert_eq!(
+        info.arg("cookie").and_then(|a| a.help.as_deref()),
+        Some("Cookie header value for the session.")
+    );
+
+    let tail = r.get("flows.tail").expect("registered");
+    assert!(tail.is_streaming());
+    assert!(tail.schema().item.is_some());
+    let ids = r
+        .get("items.delete")
+        .and_then(|i| i.arg("ids"))
+        .expect("ids");
+    assert_eq!(
+        (ids.kind, ids.value.clone(), ids.required),
+        (ArgKind::Repeated, ValueType::Integer, true)
+    );
+}
+
+#[test]
+fn streaming_command_yields_items_then_envelope() {
+    let r = registry();
+    let mut items = CollectItems::default();
+    let req = request("flows.tail", json!({"limit": 2}));
+    let envelope = block_on(r.invoke(&Ctx::default(), &req, &mut items)).expect("runs");
+    assert_eq!(items.0, vec![json!({"id": 0}), json!({"id": 1})]);
+    assert_eq!(
+        envelope.to_value(),
+        json!({"tail": {"sent": 2}, "advice": []})
+    );
+
+    // A receiver that has gone stops the stream.
+    let envelope = block_on(r.invoke(&Ctx::default(), &req, &mut NoItems)).expect("runs");
+    assert_eq!(envelope.value, json!({"sent": 0}));
+}
+
+// ---- Exit codes -------------------------------------------------------------
+
+#[test]
+fn errors_map_to_the_five_exit_codes() {
+    let mut r = registry();
+    r.add_middleware(Lock(&["ca.export"]));
+
+    // 0
+    assert_eq!(
+        exit_of(&r, &request("sessions.create", json!({"name": "a"}))),
+        0
+    );
+    // 1: unknown command, unknown argument, bad type, missing required.
+    let unknown = invoke(&r, &request("nope.list", json!({}))).expect_err("unknown");
+    assert_eq!(
+        (unknown.exit(), unknown.reason()),
+        (Exit::Usage, reason::UNKNOWN_COMMAND)
+    );
+    let bad = invoke(
+        &r,
+        &request("sessions.create", json!({"name": "a", "nmae": 1})),
+    )
+    .expect_err("unknown arg");
+    assert_eq!(
+        (bad.exit().code(), bad.reason()),
+        (1, reason::UNKNOWN_ARGUMENT)
+    );
+    assert_eq!(bad.fix(), Some("teapot sessions create --help"));
+    let bad = invoke(&r, &request("sessions.create", json!({"name": 5}))).expect_err("type");
+    assert_eq!(
+        (bad.exit().code(), bad.reason()),
+        (1, reason::INVALID_ARGUMENTS)
+    );
+    let bad = invoke(&r, &request("sessions.create", json!({}))).expect_err("missing");
+    assert_eq!(bad.exit().code(), 1);
+    let bad = invoke(&r, &request("sessions.create", json!([1]))).expect_err("not object");
+    assert_eq!(bad.exit().code(), 1);
+    // 2: the handler's own error, converted with `?`.
+    let sys = invoke(&r, &request("sessions.create", json!({"name": "fail"}))).expect_err("2");
+    assert_eq!(
+        (sys.exit().code(), sys.reason(), sys.fix()),
+        (2, "disk-full", Some("teapot doctor"))
+    );
+    // 3: a gate failed; the result is still there.
+    let gate = invoke(&r, &request("scan.start", Value::Null)).expect("result");
+    assert_eq!(gate.exit.code(), 3);
+    assert_eq!(gate.value, json!(["sqli"]));
+    assert_eq!(gate.advice[0].kind, "gate-failed");
+    assert_eq!(
+        Envelope::from_value(gate.to_value()).expect("parses").exit,
+        Exit::GateFailed
+    );
+    // 4: refused by middleware.
+    let refused = invoke(&r, &request("ca.export", json!({}))).expect_err("locked");
+    assert_eq!(
+        (refused.exit().code(), refused.reason()),
+        (4, "policy-locked")
+    );
+
+    // Every code converts to a process exit code and back.
+    for code in 0..=4 {
+        assert_eq!(Exit::from_code(code).map(Exit::code), Some(code));
+    }
+    assert_eq!(Exit::from_code(5), None);
+}
+
+#[test]
+fn destructive_levels_need_their_confirmation() {
+    let r = registry();
+    let ctx = Ctx::default();
+    // Level 2 without --yes: exit 1, nothing run, with the fix.
+    let req = request("items.delete", json!({"ids": [1]}));
+    let err = block_on(r.invoke(&ctx, &req, &mut NoItems)).expect_err("needs --yes");
+    assert_eq!(
+        (err.exit().code(), err.reason()),
+        (1, reason::CONFIRMATION_REQUIRED)
+    );
+    assert_eq!(err.fix(), Some("teapot items delete --yes"));
+    assert_eq!(ctx.runs.load(Ordering::SeqCst), 0);
+    // --dry-run lowers the level; --yes satisfies level 2.
+    let dry = request("items.delete", json!({"ids": [1], "dry_run": true}));
+    assert!(block_on(r.invoke(&ctx, &dry, &mut NoItems)).is_ok());
+    let yes = req.confirmed(Confirmation::Yes);
+    assert!(block_on(r.invoke(&ctx, &yes, &mut NoItems)).is_ok());
+    // Level 3 depends on the arguments, and --yes is not enough for it.
+    assert_eq!(exit_of(&r, &request("ca.export", json!({}))), 0);
+    let key = request("ca.export", json!({"with_key": true}));
+    let err = invoke(&r, &key.clone().confirmed(Confirmation::Yes)).expect_err("human only");
+    assert_eq!(
+        (err.exit().code(), err.reason()),
+        (4, reason::HUMAN_CONFIRMATION_REQUIRED)
+    );
+    assert!(invoke(&r, &key.confirmed(Confirmation::Typed)).is_ok());
+}
+
+#[test]
+fn sibling_exit_codes_translate() {
+    assert_eq!(Exit::from_sibling_tool(Some(0)), Exit::Success);
+    assert_eq!(Exit::from_sibling_tool(Some(2)), Exit::Refused);
+    assert_eq!(Exit::from_sibling_tool(Some(2)).code(), 4);
+    assert_eq!(Exit::from_sibling_tool(Some(1)), Exit::System);
+    assert_eq!(Exit::from_sibling_tool(Some(137)), Exit::System);
+    assert_eq!(Exit::from_sibling_tool(None), Exit::System);
+}
+
+#[test]
+fn error_envelope_round_trips() {
+    let error = CommandError::refused("out-of-scope", "evil.example is not in scope")
+        .with_fix("teapot scope add evil.example");
+    let body = error.to_envelope().to_value();
+    assert_eq!(
+        body,
+        json!({"error": {"code": 4, "reason": "out-of-scope",
+                         "message": "evil.example is not in scope",
+                         "fix": "teapot scope add evil.example"},
+               "advice": []})
+    );
+    let parsed = Envelope::from_value(body).expect("envelope");
+    assert_eq!(CommandError::from_envelope(&parsed), Some(error));
+    insta::assert_json_snapshot!("error_schema", error_schema());
+}
+
+#[test]
+fn envelope_shape_is_enforced_on_parse() {
+    assert_eq!(
+        Envelope::from_value(json!([])),
+        Err(EnvelopeError::NotAnObject)
+    );
+    assert_eq!(
+        Envelope::from_value(json!({"items": []})),
+        Err(EnvelopeError::NoAdvice)
+    );
+    assert_eq!(
+        Envelope::from_value(json!({"a": 1, "b": 2, "advice": []})),
+        Err(EnvelopeError::CollectionKeys(2))
+    );
+}
+
+// ---- Audit ------------------------------------------------------------------
+
+#[test]
+fn mutating_command_writes_an_audit_entry_with_secret_as_reference() {
+    let sink = Arc::new(MemorySink::new());
+    let mut r = registry();
+    r.add_middleware(AuditLog::new(sink.clone()).with_pass(|| {
+        Some(PassInForce {
+            id: "pass-1".to_owned(),
+            digest: "sha256:00".to_owned(),
+        })
+    }));
+    let req = request(
+        "sessions.create",
+        json!({"name": "admin", "cookie": "sid=TOPSECRET", "header": ["X: 1"]}),
+    );
+    invoke(&r, &req).expect("runs");
+
+    let records = sink.records();
+    assert_eq!(records.len(), 1);
+    let record = &records[0];
+    assert_eq!(record.command, "sessions.create");
+    assert_eq!(record.exit, Exit::Success);
+    assert_eq!(record.reason, None);
+    assert_eq!(record.at, datetime!(2026-11-19 12:00 UTC));
+    assert_eq!(record.pass.as_ref().map(|p| p.id.as_str()), Some("pass-1"));
+    assert_eq!(
+        record.args,
+        json!({"name": "admin", "cookie": {"secret": "cookie"}, "header": ["X: 1"]})
+    );
+    // The value appears nowhere in what the sink would store.
+    let stored = serde_json::to_string(record).expect("serializes");
+    assert!(!stored.contains("TOPSECRET"), "{stored}");
+    assert!(
+        stored.contains(r#""at":"2026-11-19T12:00:00Z""#),
+        "{stored}"
+    );
+}
+
+#[test]
+fn audit_skips_read_only_and_records_failures_and_refusals() {
+    let sink = Arc::new(MemorySink::new());
+    let mut r = registry();
+    // Audit added before the lock: it still sees the lock's refusal.
+    r.add_middleware(AuditLog::new(sink.clone()));
+    r.add_middleware(Lock(&["items.delete"]));
+
+    invoke(&r, &request("flows.tail", json!({"limit": 0}))).expect("read-only runs");
+    invoke(&r, &request("ca.export", json!({}))).expect("read-only, level 1");
+    assert_eq!(sink.records().len(), 0);
+
+    let _ = invoke(&r, &request("items.delete", json!({"ids": [1]})));
+    let _ = invoke(&r, &request("sessions.create", json!({"name": "fail"})));
+    // Read-only but level 3 with these arguments: audited.
+    let _ = invoke(&r, &request("ca.export", json!({"with_key": true})));
+    // Arguments that do not parse were never attempted: not audited.
+    let _ = invoke(&r, &request("sessions.create", json!({"name": 1})));
+
+    let got: Vec<(String, u8, Option<String>)> = sink
+        .records()
+        .into_iter()
+        .map(|r| (r.command, r.exit.code(), r.reason))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (
+                "items.delete".to_owned(),
+                4,
+                Some("policy-locked".to_owned())
+            ),
+            (
+                "sessions.create".to_owned(),
+                2,
+                Some("disk-full".to_owned())
+            ),
+            (
+                "ca.export".to_owned(),
+                4,
+                Some(reason::HUMAN_CONFIRMATION_REQUIRED.to_owned())
+            ),
+        ]
+    );
+}
+
+#[test]
+fn refused_command_does_not_run() {
+    let mut r = registry();
+    r.add_middleware(Lock(&["sessions.create"]));
+    let ctx = Ctx::default();
+    let req = request("sessions.create", json!({"name": "a"}));
+    let err = block_on(r.invoke(&ctx, &req, &mut NoItems)).expect_err("refused");
+    assert_eq!(err.exit(), Exit::Refused);
+    assert_eq!(ctx.runs.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn secret_debug_is_redacted() {
+    let s = Secret::new("hunter2".to_owned());
+    assert_eq!(format!("{s:?}"), "Secret(<redacted>)");
+}
+
+// ---- Declaration checks -------------------------------------------------
+
+macro_rules! sample {
+    ($ty:ident, $args:ty, $spec:expr) => {
+        struct $ty;
+        impl Command for $ty {
+            type Args = $args;
+            type Output = ();
+            const SPEC: CommandSpec = $spec;
+        }
+    };
+}
+
+const EX: &[Example] = &[Example::new("x", "teapot x y")];
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct TokenArgs {
+    token: String,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct NestedArgs {
+    inner: TailArgs,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct FlagArgs {
+    force: bool,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct TwoArgs {
+    #[serde(default)]
+    first: Option<String>,
+    second: String,
+}
+
+sample!(
+    BadName,
+    NoArgs,
+    CommandSpec::new("X.y", "x", "xs").examples(EX).workflow(EX)
+);
+sample!(
+    BadSummary,
+    NoArgs,
+    CommandSpec::new("x.y", "Does x.", "xs")
+        .examples(EX)
+        .workflow(EX)
+);
+sample!(
+    Reserved,
+    NoArgs,
+    CommandSpec::new("x.y", "x", "advice")
+        .examples(EX)
+        .workflow(EX)
+);
+sample!(
+    NoExamples,
+    NoArgs,
+    CommandSpec::new("x.y", "x", "xs").workflow(EX)
+);
+sample!(
+    WrongExample,
+    NoArgs,
+    CommandSpec::new("x.y", "x", "xs")
+        .examples(&[Example::new("x", "teapot x yz")])
+        .workflow(EX)
+);
+sample!(
+    NoWorkflow,
+    NoArgs,
+    CommandSpec::new("x.y", "x", "xs").examples(EX)
+);
+sample!(
+    Unmarked,
+    TokenArgs,
+    CommandSpec::new("x.y", "x", "xs").examples(EX).workflow(EX)
+);
+sample!(
+    Nested,
+    NestedArgs,
+    CommandSpec::new("x.y", "x", "xs").examples(EX).workflow(EX)
+);
+sample!(
+    Required,
+    FlagArgs,
+    CommandSpec::new("x.y", "x", "xs").examples(EX).workflow(EX)
+);
+sample!(
+    BadHint,
+    NoArgs,
+    CommandSpec::new("x.y", "x", "xs")
+        .args(&[ArgHint::flag("nope")])
+        .examples(EX)
+        .workflow(EX)
+);
+sample!(
+    BadOrder,
+    TwoArgs,
+    CommandSpec::new("x.y", "x", "xs")
+        .args(&[ArgHint::positional("first"), ArgHint::positional("second")])
+        .examples(EX)
+        .workflow(EX)
+);
+sample!(
+    NotStruct,
+    String,
+    CommandSpec::new("x.y", "x", "xs").examples(EX).workflow(EX)
+);
+
+#[test]
+fn broken_declarations_are_refused() {
+    use RegistryError as E;
+    assert!(matches!(CommandInfo::of::<BadName>(), Err(E::BadName(_))));
+    assert!(matches!(
+        CommandInfo::of::<BadSummary>(),
+        Err(E::BadSummary(_))
+    ));
+    assert!(matches!(
+        CommandInfo::of::<Reserved>(),
+        Err(E::BadCollection(..))
+    ));
+    assert!(matches!(
+        CommandInfo::of::<NoExamples>(),
+        Err(E::BadExamples(..))
+    ));
+    assert!(matches!(
+        CommandInfo::of::<WrongExample>(),
+        Err(E::BadExamples(..))
+    ));
+    assert!(matches!(
+        CommandInfo::of::<NoWorkflow>(),
+        Err(E::BadWorkflow(..))
+    ));
+    assert!(matches!(
+        CommandInfo::of::<Unmarked>(),
+        Err(E::UnmarkedSecret(..))
+    ));
+    assert!(matches!(
+        CommandInfo::of::<Nested>(),
+        Err(E::UnsupportedArgument(..))
+    ));
+    assert!(matches!(
+        CommandInfo::of::<Required>(),
+        Err(E::RequiredFlag(..))
+    ));
+    assert!(matches!(
+        CommandInfo::of::<BadHint>(),
+        Err(E::UnknownHint(..))
+    ));
+    assert!(matches!(
+        CommandInfo::of::<BadOrder>(),
+        Err(E::BadPositional(..))
+    ));
+    assert!(matches!(
+        CommandInfo::of::<NotStruct>(),
+        Err(E::ArgsNotObject(_))
+    ));
+
+    let mut r = registry();
+    assert_eq!(
+        r.register::<SessionsCreate>(),
+        Err(E::Duplicate("sessions.create"))
+    );
+}
+
+#[test]
+fn registry_lists_commands_by_name() {
+    let names: Vec<&str> = registry().commands().map(CommandInfo::name).collect();
+    assert_eq!(
+        names,
+        [
+            "ca.export",
+            "flows.tail",
+            "items.delete",
+            "scan.start",
+            "sessions.create"
+        ]
+    );
+}
+
+impl Handler<Ctx> for BadName {
+    async fn run(_ctx: &Ctx, _args: NoArgs) -> Result<Reply<()>, CommandError> {
+        Ok(().into())
+    }
+}
+
+#[test]
+fn register_refuses_a_broken_declaration() {
+    let mut r: Registry<Ctx> = Registry::new();
+    assert_eq!(r.register::<BadName>(), Err(RegistryError::BadName("X.y")));
+    assert_eq!(r.commands().count(), 0);
+}
+
+/// Arguments of `teapot run -- <cmd…>` with a repeated secret.
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct RunArgs {
+    /// Values to inject; secret.
+    #[serde(default)]
+    env_secret: Vec<Secret<String>>,
+    /// The command and its arguments.
+    command: Vec<String>,
+}
+
+sample!(
+    RunCmd,
+    RunArgs,
+    CommandSpec::new("run", "Run a command through the proxy", "run")
+        .mutating()
+        .args(&[ArgHint::trailing("command")])
+        .examples(&[Example::new(
+            "curl",
+            "teapot run -- curl -k https://example.com"
+        )])
+        .workflow(&[Example::new(
+            "curl",
+            "teapot run -- curl https://example.com"
+        )])
+);
+
+#[test]
+fn trailing_argument_and_repeated_secret() {
+    let info = CommandInfo::of::<RunCmd>().expect("valid");
+    let command = info.arg("command").expect("command");
+    assert_eq!(
+        (
+            command.position,
+            command.trailing,
+            command.kind,
+            command.hint
+        ),
+        (Some(0), true, ArgKind::Repeated, ValueHint::CommandName)
+    );
+    assert!(info.arg("env_secret").expect("env_secret").secret);
+    let redacted = info.redact(&json!({
+        "env_secret": ["A=1", "B=2"],
+        "command": ["curl", "-k"],
+        "stray": "dropped"
+    }));
+    assert_eq!(
+        redacted,
+        json!({"env_secret": {"secret": "env_secret"}, "command": ["curl", "-k"]})
+    );
+}
+
+const fn assert_send<T: Send>(_: &T) {}
+
+/// The socket server awaits `invoke` on asupersync's multi-thread runtime, so
+/// its future must be `Send`.
+#[test]
+fn invoke_future_is_send() {
+    let r = registry();
+    let ctx = Ctx::default();
+    let req = request("flows.tail", json!({}));
+    let mut sink = NoItems;
+    let future = r.invoke(&ctx, &req, &mut sink);
+    assert_send(&future);
+    drop(future);
+}

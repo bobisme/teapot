@@ -1,4 +1,126 @@
 //! Middleware hook around every command: used by the policy lock (bn-3p1) and
-//! the audit log.
+//! the audit log ([`AuditLog`](super::AuditLog)).
 //!
-//! Owner: bn-3je.
+//! Order of one invocation in [`Registry::invoke`](super::Registry::invoke):
+//!
+//! 1. Look the command up and parse its arguments. Unknown commands, unknown
+//!    argument names and arguments that do not parse fail here with exit 1,
+//!    and no middleware runs (nothing was attempted).
+//! 2. Each middleware's [`Middleware::before`], in the order added. The first
+//!    that returns an error refuses the command; later `before` hooks do not
+//!    run. The policy lock refuses here with exit 4.
+//! 3. The destructive-level check against the request's
+//!    [`Confirmation`](super::Confirmation).
+//! 4. The handler.
+//! 5. Every middleware's [`Middleware::after`], in reverse order, with the
+//!    outcome of steps 2 to 4, including a refusal by an earlier hook. The
+//!    audit log records here, so refused attempts are recorded too, whatever
+//!    the order the middleware was added in.
+//!
+//! Hooks are synchronous and must not block for long: they run on the caller's
+//! task. They see the raw arguments, secrets included, for checks such as the
+//! policy lock's `config set pass.*`; anything a hook stores or logs must come
+//! from [`Invocation::redacted_args`].
+
+use serde_json::Value;
+
+use super::Request;
+use super::command::Destructive;
+use super::envelope::Envelope;
+use super::error::{CommandError, Exit};
+use super::schema::CommandInfo;
+
+/// A hook around every command.
+pub trait Middleware: Send + Sync {
+    /// Runs before the handler. Return an error to refuse the command; for a
+    /// refusal use [`CommandError::refused`] (exit 4) with a stable reason and,
+    /// where one exists, the fixing command.
+    ///
+    /// # Errors
+    ///
+    /// The refusal.
+    fn before(&self, invocation: &Invocation<'_>) -> Result<(), CommandError> {
+        let _ = invocation;
+        Ok(())
+    }
+
+    /// Runs after the command finished, failed or was refused.
+    fn after(&self, invocation: &Invocation<'_>, outcome: Outcome<'_>) {
+        let _ = (invocation, outcome);
+    }
+}
+
+/// One invocation as middleware sees it.
+#[derive(Debug, Clone, Copy)]
+pub struct Invocation<'a> {
+    /// The command.
+    pub command: &'a CommandInfo,
+    /// The request: raw arguments, client, confirmation and time.
+    pub request: &'a Request,
+    /// The destructive level of these arguments.
+    pub destructive: Destructive,
+}
+
+impl Invocation<'_> {
+    /// The dotted command name.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        self.command.name()
+    }
+
+    /// The raw arguments, as a JSON object (secrets included).
+    #[must_use]
+    pub const fn args(&self) -> &Value {
+        &self.request.args
+    }
+
+    /// The arguments with secrets replaced by references; the only form that
+    /// may be stored or logged.
+    #[must_use]
+    pub fn redacted_args(&self) -> Value {
+        self.command.redact(&self.request.args)
+    }
+
+    /// Whether this invocation is audited: the command is mutating, or these
+    /// arguments make it destructive level 2 or 3 (such as `ca export
+    /// --with-key`, which changes nothing but hands out the CA key).
+    #[must_use]
+    pub fn is_audited(&self) -> bool {
+        self.command.spec().effect == super::Effect::Mutating
+            || self.destructive > Destructive::Reversible
+    }
+}
+
+/// How an invocation ended.
+#[derive(Debug, Clone, Copy)]
+pub enum Outcome<'a> {
+    /// The handler returned a result (exit 0, or 3 if a gate failed).
+    Done(&'a Envelope),
+    /// Refused by middleware or the confirmation check, or failed in the
+    /// handler.
+    Failed(&'a CommandError),
+}
+
+impl Outcome<'_> {
+    /// The exit code.
+    #[must_use]
+    pub const fn exit(&self) -> Exit {
+        match self {
+            Self::Done(envelope) => envelope.exit,
+            Self::Failed(error) => error.exit(),
+        }
+    }
+
+    /// The stable reason, for failures and failed gates.
+    #[must_use]
+    pub fn reason(&self) -> Option<String> {
+        match self {
+            Self::Done(envelope) => envelope
+                .advice
+                .iter()
+                .find(|a| a.kind == "gate-failed")
+                .map(|_| "gate-failed".to_owned()),
+            Self::Failed(error) => Some(error.reason().to_owned()),
+        }
+    }
+}

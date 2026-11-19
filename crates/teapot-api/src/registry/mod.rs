@@ -2,6 +2,26 @@
 //! and result types, help text and a handler.
 //!
 //! Owner: bn-3je.
+//!
+//! Every action in teapot is a named command. The CLI, the control socket, the
+//! TUI and Lua all call the same [`Registry`], so `--json`, `teapot schema` and
+//! help fall out of one declaration.
+//!
+//! - **Declare** a command in `teapot-api::commands::<noun>`: a unit struct
+//!   implementing [`Command`] (and [`Streaming`] for commands such as
+//!   `flows tail`), with a [`CommandSpec`] in a `const`. See [`command`].
+//! - **Handle** it in `teapot-engine::commands::<noun>` by implementing
+//!   [`Handler<C>`] (or [`StreamHandler<C>`]) for the same struct, where `C` is
+//!   the engine's context type. This crate knows nothing of the engine.
+//! - **Register** with [`Registry::register`] (or
+//!   [`Registry::register_streaming`]). Registration checks the declaration
+//!   and fails with a [`RegistryError`] on a broken rule.
+//! - **Wrap** every invocation with [`Middleware`]: the policy lock (bn-3p1)
+//!   and the [`AuditLog`].
+//! - **Invoke** by name with JSON arguments: [`Registry::invoke`] returns an
+//!   [`Envelope`] or a [`CommandError`] carrying one of the five exit codes.
+//! - **Describe** for clap and `teapot schema`: [`CommandInfo`] has the derived
+//!   [`ArgSpec`] list and the JSON schemas.
 
 pub mod audit;
 pub mod command;
@@ -9,3 +29,372 @@ pub mod envelope;
 pub mod error;
 pub mod middleware;
 pub mod schema;
+
+#[cfg(test)]
+mod tests;
+
+use std::any::Any;
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use time::OffsetDateTime;
+
+pub use audit::{AuditError, AuditLog, AuditRecord, AuditSink, MemorySink, PassInForce};
+pub use command::{
+    ArgHint, CollectItems, Command, CommandSpec, Confirmation, Destructive, Effect, Example,
+    Handler, ItemSink, Items, NoArgs, NoItems, Secret, StreamClosed, StreamHandler, Streaming,
+    ValueHint,
+};
+pub use envelope::{Advice, AdviceLevel, Envelope, EnvelopeError, GateFailed, Reply};
+pub use error::{CommandError, ErrorBody, ErrorClass, Exit, Failure, RegistryError, reason};
+pub use middleware::{Invocation, Middleware, Outcome};
+pub use schema::{ArgKind, ArgSpec, CommandInfo, CommandSchema, ValueType, error_schema};
+
+/// Which front end a request came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClientKind {
+    /// A `teapot` CLI process (over the socket, or in-process with no engine).
+    Cli,
+    /// The TUI.
+    Tui,
+    /// A Lua script (`teapot.cmd`).
+    Lua,
+    /// Another program speaking the socket protocol.
+    Socket,
+    /// The engine itself (start-up, jobs).
+    Engine,
+}
+
+/// Who sent a request.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Client {
+    /// The front end.
+    pub kind: ClientKind,
+    /// An identifier the transport assigns (socket connection, TUI client).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
+impl Client {
+    /// A client of the given kind with no identifier.
+    #[must_use]
+    pub const fn new(kind: ClientKind) -> Self {
+        Self { kind, id: None }
+    }
+}
+
+/// One request: command name, JSON arguments and the facts the transport
+/// knows about the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    /// Dotted command name.
+    pub command: String,
+    /// The arguments: a JSON object keyed by field name (`null` is taken as
+    /// `{}`).
+    pub args: Value,
+    /// Who sent it.
+    pub client: Client,
+    /// The confirmation given for destructive commands.
+    pub confirmation: Confirmation,
+    /// When it was accepted, from the engine's clock.
+    pub at: OffsetDateTime,
+}
+
+impl Request {
+    /// A request with no confirmation.
+    pub fn new(
+        command: impl Into<String>,
+        args: Value,
+        client: Client,
+        at: OffsetDateTime,
+    ) -> Self {
+        Self {
+            command: command.into(),
+            args,
+            client,
+            confirmation: Confirmation::None,
+            at,
+        }
+    }
+
+    /// A request for command `K` from typed arguments (TUI, tests).
+    ///
+    /// # Errors
+    ///
+    /// Exit 2 (`internal`) if the arguments do not serialize.
+    pub fn typed<K: Command>(
+        args: &K::Args,
+        client: Client,
+        at: OffsetDateTime,
+    ) -> Result<Self, CommandError> {
+        let args = serde_json::to_value(args)
+            .map_err(|e| CommandError::system(reason::INTERNAL, e.to_string()))?;
+        Ok(Self::new(K::SPEC.name, args, client, at))
+    }
+
+    /// Sets the confirmation.
+    #[must_use]
+    pub const fn confirmed(mut self, confirmation: Confirmation) -> Self {
+        self.confirmation = confirmation;
+        self
+    }
+}
+
+type Parsed = Box<dyn Any + Send>;
+type RunFuture<'a> = Pin<Box<dyn Future<Output = Result<Envelope, CommandError>> + Send + 'a>>;
+type ParseFn = fn(Value) -> Result<(Parsed, Destructive), serde_json::Error>;
+type RunFn<C> = for<'a> fn(&'a C, Parsed, &'a mut (dyn ItemSink + Send)) -> RunFuture<'a>;
+
+struct Entry<C> {
+    info: CommandInfo,
+    parse: ParseFn,
+    run: RunFn<C>,
+}
+
+/// The command registry for handlers with context `C`.
+pub struct Registry<C> {
+    commands: BTreeMap<&'static str, Entry<C>>,
+    middleware: Vec<Box<dyn Middleware>>,
+}
+
+impl<C> Default for Registry<C> {
+    fn default() -> Self {
+        Self {
+            commands: BTreeMap::new(),
+            middleware: Vec::new(),
+        }
+    }
+}
+
+impl<C> std::fmt::Debug for Registry<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Registry")
+            .field("commands", &self.commands.keys().collect::<Vec<_>>())
+            .field("middleware", &self.middleware.len())
+            .finish()
+    }
+}
+
+impl<C: Sync + 'static> Registry<C> {
+    /// An empty registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers command `K` with its handler for `C`.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError`] if the declaration breaks a rule or the name is taken.
+    pub fn register<K: Handler<C>>(&mut self) -> Result<(), RegistryError> {
+        let info = CommandInfo::of::<K>()?;
+        self.insert(Entry {
+            info,
+            parse: parse::<K>,
+            run: run::<C, K>,
+        })
+    }
+
+    /// Registers streaming command `K` with its handler for `C`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Registry::register`].
+    pub fn register_streaming<K: StreamHandler<C>>(&mut self) -> Result<(), RegistryError> {
+        let info = CommandInfo::of_streaming::<K>()?;
+        self.insert(Entry {
+            info,
+            parse: parse::<K>,
+            run: run_streaming::<C, K>,
+        })
+    }
+
+    fn insert(&mut self, entry: Entry<C>) -> Result<(), RegistryError> {
+        let name = entry.info.name();
+        if self.commands.contains_key(name) {
+            return Err(RegistryError::Duplicate(name));
+        }
+        self.commands.insert(name, entry);
+        Ok(())
+    }
+
+    /// Adds middleware. `before` hooks run in the order added, `after` hooks in
+    /// reverse; see [`middleware`].
+    pub fn add_middleware(&mut self, middleware: impl Middleware + 'static) {
+        self.middleware.push(Box::new(middleware));
+    }
+
+    /// One command's description.
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<&CommandInfo> {
+        self.commands.get(name).map(|e| &e.info)
+    }
+
+    /// Every command, by name.
+    pub fn commands(&self) -> impl Iterator<Item = &CommandInfo> {
+        self.commands.values().map(|e| &e.info)
+    }
+
+    /// Runs one request through middleware and the handler.
+    ///
+    /// Items of a streaming command go to `items`; pass [`NoItems`] otherwise.
+    ///
+    /// # Errors
+    ///
+    /// A [`CommandError`]: exit 1 for an unknown command or arguments that do
+    /// not parse, or a missing `--yes`; exit 4 for a refusal by middleware or
+    /// a missing human confirmation; whatever the handler returned otherwise.
+    pub async fn invoke(
+        &self,
+        ctx: &C,
+        request: &Request,
+        items: &mut (dyn ItemSink + Send),
+    ) -> Result<Envelope, CommandError> {
+        let entry = self.commands.get(request.command.as_str()).ok_or_else(|| {
+            CommandError::usage(
+                reason::UNKNOWN_COMMAND,
+                format!("no command named {}", request.command),
+            )
+            .with_fix("teapot --help")
+        })?;
+        let args = check_args(&entry.info, &request.args)?;
+        let help = format!("teapot {} --help", entry.info.spec().words());
+        let (parsed, destructive) = (entry.parse)(args).map_err(|e| {
+            CommandError::usage(reason::INVALID_ARGUMENTS, e.to_string()).with_fix(help.clone())
+        })?;
+        let invocation = Invocation {
+            command: &entry.info,
+            request,
+            destructive,
+        };
+
+        let before = self
+            .middleware
+            .iter()
+            .try_for_each(|m| m.before(&invocation));
+        let result = match before.and_then(|()| confirm(&entry.info, destructive, request)) {
+            Ok(()) => (entry.run)(ctx, parsed, items).await,
+            Err(e) => Err(e),
+        };
+        let outcome = match &result {
+            Ok(envelope) => Outcome::Done(envelope),
+            Err(error) => Outcome::Failed(error),
+        };
+        for m in self.middleware.iter().rev() {
+            m.after(&invocation, outcome);
+        }
+        result
+    }
+}
+
+/// Rejects arguments that are not an object or name an argument the command
+/// does not have; `null` is `{}`.
+fn check_args(info: &CommandInfo, args: &Value) -> Result<Value, CommandError> {
+    let help = format!("teapot {} --help", info.spec().words());
+    let map = match args {
+        Value::Null => return Ok(Value::Object(Map::new())),
+        Value::Object(map) => map,
+        _ => {
+            return Err(CommandError::usage(
+                reason::INVALID_ARGUMENTS,
+                "arguments must be a JSON object",
+            )
+            .with_fix(help));
+        }
+    };
+    if let Some(unknown) = map.keys().find(|k| info.arg(k).is_none()) {
+        let known: Vec<String> = info
+            .args()
+            .iter()
+            .map(|a| format!("--{}", a.long))
+            .collect();
+        let known = if known.is_empty() {
+            "none".to_owned()
+        } else {
+            known.join(", ")
+        };
+        return Err(CommandError::usage(
+            reason::UNKNOWN_ARGUMENT,
+            format!(
+                "{} has no argument {unknown}; it takes: {known}",
+                info.name()
+            ),
+        )
+        .with_fix(help));
+    }
+    Ok(args.clone())
+}
+
+fn confirm(info: &CommandInfo, level: Destructive, request: &Request) -> Result<(), CommandError> {
+    if level.is_confirmed_by(request.confirmation) {
+        return Ok(());
+    }
+    let words = info.spec().words();
+    Err(match level {
+        Destructive::HumanOnly => CommandError::refused(
+            reason::HUMAN_CONFIRMATION_REQUIRED,
+            format!("teapot {words} needs a person to confirm it at a terminal"),
+        ),
+        Destructive::Confirm | Destructive::Reversible => CommandError::usage(
+            reason::CONFIRMATION_REQUIRED,
+            format!("teapot {words} is destructive; confirm it with --yes"),
+        )
+        .with_fix(format!("teapot {words} --yes")),
+    })
+}
+
+fn parse<K: Command>(args: Value) -> Result<(Parsed, Destructive), serde_json::Error> {
+    let args: K::Args = serde_json::from_value(args)?;
+    let level = K::destructive(&args).min(K::SPEC.destructive);
+    Ok((Box::new(args), level))
+}
+
+fn downcast<K: Command>(parsed: Parsed) -> Result<K::Args, CommandError> {
+    parsed
+        .downcast::<K::Args>()
+        .map(|b| *b)
+        .map_err(|_| CommandError::system(reason::INTERNAL, "argument type mismatch"))
+}
+
+fn finish<K: Command>(reply: Reply<K::Output>) -> Result<Envelope, CommandError> {
+    let value = serde_json::to_value(&reply.value).map_err(|e| {
+        CommandError::system(reason::INTERNAL, format!("result did not serialize: {e}"))
+    })?;
+    Ok(Envelope {
+        key: K::SPEC.collection.into(),
+        value,
+        advice: reply.advice,
+        exit: if reply.gate.is_some() {
+            Exit::GateFailed
+        } else {
+            Exit::Success
+        },
+    })
+}
+
+fn run<'a, C: Sync + 'static, K: Handler<C>>(
+    ctx: &'a C,
+    parsed: Parsed,
+    _items: &'a mut (dyn ItemSink + Send),
+) -> RunFuture<'a> {
+    Box::pin(async move {
+        let args = downcast::<K>(parsed)?;
+        finish::<K>(K::run(ctx, args).await?)
+    })
+}
+
+fn run_streaming<'a, C: Sync + 'static, K: StreamHandler<C>>(
+    ctx: &'a C,
+    parsed: Parsed,
+    items: &'a mut (dyn ItemSink + Send),
+) -> RunFuture<'a> {
+    Box::pin(async move {
+        let args = downcast::<K>(parsed)?;
+        finish::<K>(K::run(ctx, args, Items::new(items)).await?)
+    })
+}

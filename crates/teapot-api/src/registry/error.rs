@@ -1,3 +1,415 @@
 //! Typed command errors with exit code (0 to 4) and a stable `reason`.
 //!
-//! Owner: bn-3je.
+//! teapot's five exit codes (plan 7):
+//!
+//! | Code | [`Exit`] | Meaning |
+//! |---|---|---|
+//! | 0 | `Success` | Success |
+//! | 1 | `Usage` | Usage or input error |
+//! | 2 | `System` | System or runtime error (I/O, network, engine unreachable) |
+//! | 3 | `GateFailed` | A gate failed (`--fail-on`, run too incomplete to judge) |
+//! | 4 | `Refused` | Refused by scope, pass, policy lock or a missing human confirmation |
+//!
+//! A module's own error type (a `thiserror` enum) implements [`Failure`] to say
+//! which class each variant is, its stable reason and the fixing command; `?`
+//! then converts it into a [`CommandError`].
+
+use std::borrow::Cow;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+
+use super::envelope::Envelope;
+
+/// A teapot process exit code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Exit {
+    /// 0: success.
+    Success,
+    /// 1: usage or input error.
+    Usage,
+    /// 2: system or runtime error.
+    System,
+    /// 3: a gate failed.
+    GateFailed,
+    /// 4: refused by scope, pass, policy lock or confirmation.
+    Refused,
+}
+
+impl Exit {
+    /// The numeric code, 0 to 4.
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Success => 0,
+            Self::Usage => 1,
+            Self::System => 2,
+            Self::GateFailed => 3,
+            Self::Refused => 4,
+        }
+    }
+
+    /// The exit for a numeric code, 0 to 4.
+    #[must_use]
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Success),
+            1 => Some(Self::Usage),
+            2 => Some(Self::System),
+            3 => Some(Self::GateFailed),
+            4 => Some(Self::Refused),
+            _ => None,
+        }
+    }
+
+    /// Translates the exit status of hallpass or playpen into teapot's codes.
+    ///
+    /// The sibling tools use 0 for ok or allowed, 2 for "refused" and 1 for
+    /// every other error, including usage errors (`notes/hallpass-api.md`).
+    /// Decided 2026-11-19: teapot keeps its five codes and translates.
+    ///
+    /// - 0 is `Success`.
+    /// - 2 ("refused") is `Refused` (4).
+    /// - 1 is `System` (2): the sibling failed for a reason teapot cannot
+    ///   classify from the code alone (a bad pass file and an I/O error look
+    ///   the same), and it is not a mistake in the teapot command line.
+    /// - Anything else, and `None` (killed by a signal), is `System`.
+    ///
+    /// Apply this to the sibling's own verdict only. When playpen runs a child
+    /// and passes the child's status through, that status is the child's.
+    #[must_use]
+    pub const fn from_sibling_tool(status: Option<i32>) -> Self {
+        match status {
+            Some(0) => Self::Success,
+            Some(2) => Self::Refused,
+            _ => Self::System,
+        }
+    }
+}
+
+impl From<Exit> for std::process::ExitCode {
+    fn from(exit: Exit) -> Self {
+        Self::from(exit.code())
+    }
+}
+
+impl Serialize for Exit {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u8(self.code())
+    }
+}
+
+impl<'de> Deserialize<'de> for Exit {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let code = u8::deserialize(deserializer)?;
+        Self::from_code(code).ok_or_else(|| serde::de::Error::custom("exit code must be 0 to 4"))
+    }
+}
+
+impl JsonSchema for Exit {
+    fn schema_name() -> Cow<'static, str> {
+        "Exit".into()
+    }
+
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4
+        })
+    }
+}
+
+/// The class of a failure; each is one non-zero exit code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ErrorClass {
+    /// Exit 1: the request was wrong; fix the command line.
+    Usage,
+    /// Exit 2: something failed at run time.
+    System,
+    /// Exit 3: a gate failed.
+    GateFailed,
+    /// Exit 4: not permitted.
+    Refused,
+}
+
+impl ErrorClass {
+    /// The exit code of this class.
+    #[must_use]
+    pub const fn exit(self) -> Exit {
+        match self {
+            Self::Usage => Exit::Usage,
+            Self::System => Exit::System,
+            Self::GateFailed => Exit::GateFailed,
+            Self::Refused => Exit::Refused,
+        }
+    }
+
+    const fn from_exit(exit: Exit) -> Option<Self> {
+        match exit {
+            Exit::Success => None,
+            Exit::Usage => Some(Self::Usage),
+            Exit::System => Some(Self::System),
+            Exit::GateFailed => Some(Self::GateFailed),
+            Exit::Refused => Some(Self::Refused),
+        }
+    }
+}
+
+/// Implemented by each module's error type so that `?` turns it into a
+/// [`CommandError`].
+///
+/// ```
+/// use teapot_api::registry::{ErrorClass, Failure};
+///
+/// #[derive(Debug, thiserror::Error)]
+/// enum ScopeError {
+///     #[error("{0} is not in scope")]
+///     OutOfScope(String),
+/// }
+///
+/// impl Failure for ScopeError {
+///     fn class(&self) -> ErrorClass {
+///         ErrorClass::Refused
+///     }
+///     fn reason(&self) -> &'static str {
+///         "out-of-scope"
+///     }
+///     fn fix(&self) -> Option<String> {
+///         match self {
+///             Self::OutOfScope(host) => Some(format!("teapot scope add {host}")),
+///         }
+///     }
+/// }
+/// ```
+pub trait Failure: std::error::Error {
+    /// The class, and so the exit code.
+    fn class(&self) -> ErrorClass;
+    /// Stable kebab-case reason for programs to match on.
+    fn reason(&self) -> &'static str;
+    /// The command that fixes it, if there is one.
+    fn fix(&self) -> Option<String> {
+        None
+    }
+}
+
+/// A failed command: class (exit code), stable reason, message and the fixing
+/// command where one exists.
+///
+/// Its JSON form, printed on stderr by the CLI and sent by the socket, is an
+/// envelope with the collection key `error`:
+///
+/// ```json
+/// {"error": {"code": 4, "reason": "policy-locked",
+///            "message": "pass attach is refused while the policy is locked",
+///            "fix": "teapot proxy stop"},
+///  "advice": []}
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{message}")]
+pub struct CommandError {
+    class: ErrorClass,
+    reason: Cow<'static, str>,
+    message: String,
+    fix: Option<String>,
+}
+
+impl CommandError {
+    /// An error of the given class. `reason` should be kebab-case; this is
+    /// checked in debug builds.
+    pub fn new(class: ErrorClass, reason: &'static str, message: impl Into<String>) -> Self {
+        debug_assert!(is_kebab(reason), "reason {reason:?} is not kebab-case");
+        Self {
+            class,
+            reason: Cow::Borrowed(reason),
+            message: message.into(),
+            fix: None,
+        }
+    }
+
+    /// Exit 1.
+    pub fn usage(reason: &'static str, message: impl Into<String>) -> Self {
+        Self::new(ErrorClass::Usage, reason, message)
+    }
+
+    /// Exit 2.
+    pub fn system(reason: &'static str, message: impl Into<String>) -> Self {
+        Self::new(ErrorClass::System, reason, message)
+    }
+
+    /// Exit 4.
+    pub fn refused(reason: &'static str, message: impl Into<String>) -> Self {
+        Self::new(ErrorClass::Refused, reason, message)
+    }
+
+    /// Adds the fixing command.
+    #[must_use]
+    pub fn with_fix(mut self, fix: impl Into<String>) -> Self {
+        self.fix = Some(fix.into());
+        self
+    }
+
+    /// The class.
+    #[must_use]
+    pub const fn class(&self) -> ErrorClass {
+        self.class
+    }
+
+    /// The exit code.
+    #[must_use]
+    pub const fn exit(&self) -> Exit {
+        self.class.exit()
+    }
+
+    /// The stable reason.
+    #[must_use]
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+
+    /// The message.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// The fixing command.
+    #[must_use]
+    pub fn fix(&self) -> Option<&str> {
+        self.fix.as_deref()
+    }
+
+    /// The JSON body: `{"error": {...}, "advice": []}`.
+    #[must_use]
+    pub fn to_envelope(&self) -> Envelope {
+        let body = ErrorBody {
+            code: self.exit(),
+            reason: self.reason.clone(),
+            message: self.message.clone(),
+            fix: self.fix.clone(),
+        };
+        Envelope {
+            key: Cow::Borrowed("error"),
+            value: serde_json::to_value(body).unwrap_or(Value::Null),
+            advice: Vec::new(),
+            exit: self.exit(),
+        }
+    }
+
+    /// Parses the JSON body made by [`CommandError::to_envelope`], as a socket
+    /// client receives it. `None` if it is not an error envelope.
+    #[must_use]
+    pub fn from_envelope(envelope: &Envelope) -> Option<Self> {
+        if envelope.key != "error" {
+            return None;
+        }
+        let body: ErrorBody = serde_json::from_value(envelope.value.clone()).ok()?;
+        Some(Self {
+            class: ErrorClass::from_exit(body.code)?,
+            reason: body.reason,
+            message: body.message,
+            fix: body.fix,
+        })
+    }
+}
+
+impl<E: Failure> From<E> for CommandError {
+    fn from(error: E) -> Self {
+        let mut out = Self::new(error.class(), error.reason(), error.to_string());
+        out.fix = error.fix();
+        out
+    }
+}
+
+/// The value under `error` in an error envelope. Published by `teapot schema`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ErrorBody {
+    /// Exit code, 1 to 4.
+    pub code: Exit,
+    /// Stable kebab-case reason.
+    pub reason: Cow<'static, str>,
+    /// One line for people.
+    pub message: String,
+    /// The command that fixes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<String>,
+}
+
+/// Stable reasons the registry itself produces.
+pub mod reason {
+    /// No command has this name (exit 1).
+    pub const UNKNOWN_COMMAND: &str = "unknown-command";
+    /// An argument name the command does not have (exit 1).
+    pub const UNKNOWN_ARGUMENT: &str = "unknown-argument";
+    /// Arguments that do not parse: wrong type, missing required (exit 1).
+    pub const INVALID_ARGUMENTS: &str = "invalid-arguments";
+    /// A level-2 command without `--yes` (exit 1).
+    pub const CONFIRMATION_REQUIRED: &str = "confirmation-required";
+    /// A level-3 command without a typed confirmation at a terminal (exit 4).
+    pub const HUMAN_CONFIRMATION_REQUIRED: &str = "human-confirmation-required";
+    /// A bug inside the registry or a handler's result (exit 2).
+    pub const INTERNAL: &str = "internal";
+}
+
+/// A command declaration the registry refuses. These are programming errors
+/// found when the command is registered (and so by the registry tests).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum RegistryError {
+    /// Two commands with one name.
+    #[error("command {0} is registered twice")]
+    Duplicate(&'static str),
+    /// A name that is not dotted lowercase segments.
+    #[error("command name {0:?} must be dotted lowercase segments, such as flows.list")]
+    BadName(&'static str),
+    /// A summary that is empty, more than one line or ends with a period.
+    #[error("command {0}: summary must be one line without a trailing period")]
+    BadSummary(&'static str),
+    /// A collection key that is reserved or not `snake_case`.
+    #[error("command {0}: collection key {1:?} is reserved or not snake_case")]
+    BadCollection(&'static str, &'static str),
+    /// No example, or an example that does not run this command.
+    #[error("command {0}: needs at least one example, each starting with {1:?}")]
+    BadExamples(&'static str, String),
+    /// No workflow step that runs this command.
+    #[error("command {0}: the agent workflow must include a step running {1:?}")]
+    BadWorkflow(&'static str, String),
+    /// The argument type is not a struct with named fields.
+    #[error("command {0}: arguments must be a struct with named fields")]
+    ArgsNotObject(&'static str),
+    /// An argument of a type the CLI cannot take.
+    #[error("command {0}: argument {1} must be a scalar or an array of scalars")]
+    UnsupportedArgument(&'static str, String),
+    /// A boolean argument that is required (a flag cannot be required).
+    #[error("command {0}: boolean argument {1} needs #[serde(default)]")]
+    RequiredFlag(&'static str, String),
+    /// A hint for an argument that does not exist.
+    #[error("command {0}: hint for unknown argument {1}")]
+    UnknownHint(&'static str, &'static str),
+    /// Two hints for one argument.
+    #[error("command {0}: two hints for argument {1}")]
+    DuplicateHint(&'static str, &'static str),
+    /// Positional arguments in an order clap cannot parse.
+    #[error("command {0}: positional argument {1}: {2}")]
+    BadPositional(&'static str, String, &'static str),
+    /// Two arguments with one short flag.
+    #[error("command {0}: short flag -{1} used twice")]
+    DuplicateShort(&'static str, char),
+    /// An argument whose name looks secret but whose type is not `Secret`.
+    #[error("command {0}: argument {1} looks secret; declare it as Secret<T>")]
+    UnmarkedSecret(&'static str, String),
+}
+
+/// Whether `s` is non-empty kebab-case ASCII: lowercase letters, digits and
+/// single `-` between them.
+#[must_use]
+pub fn is_kebab(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+        && !s.contains("--")
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}

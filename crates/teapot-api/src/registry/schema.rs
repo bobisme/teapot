@@ -1,3 +1,578 @@
-//! JSON schemas for argument and result types (`schemars`).
+//! JSON schemas for argument and result types (`schemars`), and the argument
+//! list derived from them.
 //!
-//! Owner: bn-3je. Printed by bn-2nv (`teapot schema`).
+//! Owner: bn-3je. Printed by bn-2nv (`teapot schema`). bn-1qi builds the clap
+//! commands from [`CommandInfo::args`]: every fact clap needs (long flag,
+//! short flag, positional order, required, default, repeated, choices, value
+//! name and hint, help) is in [`ArgSpec`], so this crate does not depend on
+//! clap.
+
+use schemars::generate::SchemaSettings;
+use schemars::{JsonSchema, Schema};
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+
+use super::command::{ArgHint, Command, CommandSpec, SECRET_MARK, Streaming, ValueHint};
+use super::envelope::Advice;
+use super::error::{ErrorBody, RegistryError, is_kebab};
+
+/// How an argument appears on the command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ArgKind {
+    /// A boolean switch with no value: `--raw`.
+    Switch,
+    /// One value: `--limit 5`, or one positional word.
+    Single,
+    /// Zero or more values: `--header a --header b`, or the remaining words.
+    Repeated,
+}
+
+/// The type of an argument's value (of each value, for a repeated argument).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case", tag = "type", content = "choices")]
+pub enum ValueType {
+    /// `true` or `false`.
+    Boolean,
+    /// Text.
+    String,
+    /// A whole number.
+    Integer,
+    /// A number.
+    Number,
+    /// One of a fixed set of strings.
+    Choice(Vec<String>),
+}
+
+/// One argument, derived from the argument struct and the command's
+/// [`ArgHint`]s.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct ArgSpec {
+    /// The field name, as it appears in the JSON arguments.
+    pub name: String,
+    /// The long flag without dashes: the name in kebab case.
+    pub long: String,
+    /// Help, from the field's doc comment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub help: Option<String>,
+    /// Switch, single or repeated.
+    pub kind: ArgKind,
+    /// The value type.
+    pub value: ValueType,
+    /// Must be given.
+    pub required: bool,
+    /// The default, when the field has `#[serde(default)]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default: Option<Value>,
+    /// Declared [`Secret`](super::Secret): never logged, recorded in the audit
+    /// log as a reference.
+    pub secret: bool,
+    /// Position among the positional arguments (0 first), `None` for flags.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position: Option<usize>,
+    /// Takes every remaining word after `--`.
+    pub trailing: bool,
+    /// Short flag.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short: Option<char>,
+    /// Placeholder in usage.
+    pub value_name: String,
+    /// Completion hint.
+    pub hint: ValueHint,
+}
+
+/// What `teapot schema <command>` prints for one command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CommandSchema {
+    /// Dotted name.
+    pub command: &'static str,
+    /// One-line summary.
+    pub summary: &'static str,
+    /// `read-only` or `mutating`.
+    pub effect: super::Effect,
+    /// Highest destructive level, 1 to 3.
+    pub destructive: super::Destructive,
+    /// JSON schema of the arguments object.
+    pub arguments: Value,
+    /// JSON schema of the result envelope.
+    pub result: Value,
+    /// JSON schema of each streamed item, for streaming commands.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item: Option<Value>,
+}
+
+/// Everything known about a registered command, without its handler.
+///
+/// Built by [`CommandInfo::of`] (or [`CommandInfo::of_streaming`]), which also
+/// checks the declaration; the CLI can build these for every command without an
+/// engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandInfo {
+    spec: CommandSpec,
+    args: Vec<ArgSpec>,
+    schema: CommandSchema,
+    streaming: bool,
+}
+
+impl CommandInfo {
+    /// Checks and describes a non-streaming command.
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError`] when the declaration breaks a rule: name, summary,
+    /// collection key, examples, workflow, argument types, hints, secrets.
+    pub fn of<K: Command>() -> Result<Self, RegistryError> {
+        Self::build::<K>(None)
+    }
+
+    /// Checks and describes a streaming command.
+    ///
+    /// # Errors
+    ///
+    /// As [`CommandInfo::of`].
+    pub fn of_streaming<K: Streaming>() -> Result<Self, RegistryError> {
+        let item = generate(schemars::SchemaGenerator::subschema_for::<K::Item>);
+        Self::build::<K>(Some(item))
+    }
+
+    fn build<K: Command>(item: Option<Value>) -> Result<Self, RegistryError> {
+        let spec = K::SPEC;
+        check_spec(&spec)?;
+        let inline = SchemaSettings::draft2020_12()
+            .with(|s| s.inline_subschemas = true)
+            .into_generator()
+            .into_root_schema_for::<K::Args>();
+        let args = derive_args(&spec, &inline)?;
+        let arguments = generate(schemars::SchemaGenerator::subschema_for::<K::Args>);
+        let result = result_schema::<K::Output>(spec.collection);
+        let streaming = item.is_some();
+        let schema = CommandSchema {
+            command: spec.name,
+            summary: spec.summary,
+            effect: spec.effect,
+            destructive: spec.destructive,
+            arguments,
+            result,
+            item,
+        };
+        Ok(Self {
+            spec,
+            args,
+            schema,
+            streaming,
+        })
+    }
+
+    /// The declaration.
+    #[must_use]
+    pub const fn spec(&self) -> &CommandSpec {
+        &self.spec
+    }
+
+    /// Dotted name.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        self.spec.name
+    }
+
+    /// The arguments: positional ones first in order, then flags by name.
+    #[must_use]
+    pub fn args(&self) -> &[ArgSpec] {
+        &self.args
+    }
+
+    /// One argument by field name.
+    #[must_use]
+    pub fn arg(&self, name: &str) -> Option<&ArgSpec> {
+        self.args.iter().find(|a| a.name == name)
+    }
+
+    /// The schemas for `teapot schema`.
+    #[must_use]
+    pub const fn schema(&self) -> &CommandSchema {
+        &self.schema
+    }
+
+    /// Whether the command streams items.
+    #[must_use]
+    pub const fn is_streaming(&self) -> bool {
+        self.streaming
+    }
+
+    /// `arguments` with every secret argument replaced by a reference,
+    /// `{"secret": "<name>"}`, and every key the command does not declare
+    /// dropped. This is the only form of arguments that may be logged.
+    #[must_use]
+    pub fn redact(&self, arguments: &Value) -> Value {
+        let mut out = Map::new();
+        if let Value::Object(map) = arguments {
+            for (key, value) in map {
+                match self.arg(key) {
+                    Some(arg) if arg.secret => {
+                        if !value.is_null() {
+                            out.insert(key.clone(), json!({ "secret": key }));
+                        }
+                    }
+                    Some(_) => {
+                        out.insert(key.clone(), value.clone());
+                    }
+                    None => {}
+                }
+            }
+        }
+        Value::Object(out)
+    }
+}
+
+/// The JSON schema of the error envelope (`{"error": {...}, "advice": []}`).
+#[must_use]
+pub fn error_schema() -> Value {
+    result_schema::<ErrorBody>("error")
+}
+
+/// Runs `f` with a draft 2020-12 generator and returns its schema with the
+/// generated `$defs` attached.
+fn generate(f: impl FnOnce(&mut schemars::SchemaGenerator) -> Schema) -> Value {
+    let mut generator = SchemaSettings::draft2020_12().into_generator();
+    let schema = f(&mut generator);
+    let defs = generator.take_definitions(true);
+    let mut value = schema.to_value();
+    if !defs.is_empty() {
+        if let Value::Object(map) = &mut value {
+            map.insert("$defs".to_owned(), Value::Object(defs));
+        } else {
+            value = json!({ "allOf": [value], "$defs": defs });
+        }
+    }
+    value
+}
+
+fn result_schema<T: JsonSchema>(collection: &str) -> Value {
+    generate(|g| {
+        let value = g.subschema_for::<T>();
+        let advice = g.subschema_for::<Vec<Advice>>();
+        let mut properties = Map::new();
+        properties.insert(collection.to_owned(), value.to_value());
+        properties.insert("advice".to_owned(), advice.to_value());
+        let mut schema = Schema::default();
+        schema.insert("type".to_owned(), json!("object"));
+        schema.insert("properties".to_owned(), Value::Object(properties));
+        schema.insert("required".to_owned(), json!([collection, "advice"]));
+        schema.insert("additionalProperties".to_owned(), json!(false));
+        schema
+    })
+}
+
+fn check_spec(spec: &CommandSpec) -> Result<(), RegistryError> {
+    let name = spec.name;
+    if name.is_empty() || !name.split('.').all(is_kebab) {
+        return Err(RegistryError::BadName(name));
+    }
+    let summary = spec.summary;
+    if summary.trim().is_empty() || summary.contains('\n') || summary.ends_with('.') {
+        return Err(RegistryError::BadSummary(name));
+    }
+    let key = spec.collection;
+    let snake = !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && !key.starts_with('_');
+    if !snake || matches!(key, "advice" | "error" | "data") {
+        return Err(RegistryError::BadCollection(name, key));
+    }
+    let prefix = format!("teapot {}", spec.words());
+    let runs_this = |command: &str| {
+        command == prefix
+            || command
+                .strip_prefix(prefix.as_str())
+                .is_some_and(|rest| rest.starts_with(' '))
+    };
+    if spec.examples.is_empty() || !spec.examples.iter().all(|e| runs_this(e.command)) {
+        return Err(RegistryError::BadExamples(name, prefix));
+    }
+    if !spec.workflow.iter().any(|e| runs_this(e.command)) {
+        return Err(RegistryError::BadWorkflow(name, prefix));
+    }
+    Ok(())
+}
+
+/// Words in argument names that mean the value is a credential.
+const SECRET_WORDS: &[&str] = &[
+    "password",
+    "passwd",
+    "passphrase",
+    "secret",
+    "token",
+    "cookie",
+    "cookies",
+    "authorization",
+    "credential",
+    "credentials",
+    "apikey",
+];
+
+fn looks_secret(name: &str) -> bool {
+    let words: Vec<&str> = name.split('_').collect();
+    words.iter().any(|w| SECRET_WORDS.contains(w))
+        || words
+            .windows(2)
+            .any(|p| matches!(p, ["api" | "private" | "secret", "key"]))
+}
+
+fn derive_args(spec: &CommandSpec, root: &Schema) -> Result<Vec<ArgSpec>, RegistryError> {
+    let name = spec.name;
+    let obj = root.as_object().ok_or(RegistryError::ArgsNotObject(name))?;
+    if obj.get("type").and_then(Value::as_str) != Some("object") {
+        return Err(RegistryError::ArgsNotObject(name));
+    }
+    let empty = Map::new();
+    let properties = match obj.get("properties") {
+        Some(Value::Object(p)) => p,
+        None => &empty,
+        Some(_) => return Err(RegistryError::ArgsNotObject(name)),
+    };
+    let required: Vec<&str> = obj
+        .get("required")
+        .and_then(Value::as_array)
+        .map_or_else(Vec::new, |r| r.iter().filter_map(Value::as_str).collect());
+
+    let mut flags = Vec::new();
+    for (field, schema) in properties {
+        flags.push(derive_one(
+            name,
+            field,
+            schema,
+            required.contains(&field.as_str()),
+        )?);
+    }
+
+    // Apply hints, ordering positional arguments by hint order.
+    let mut positional = Vec::new();
+    for (i, hint) in spec.args.iter().enumerate() {
+        if spec.args[..i].iter().any(|h| h.name == hint.name) {
+            return Err(RegistryError::DuplicateHint(name, hint.name));
+        }
+        let idx = flags
+            .iter()
+            .position(|a: &ArgSpec| a.name == hint.name)
+            .ok_or(RegistryError::UnknownHint(name, hint.name))?;
+        apply_hint(&mut flags[idx], hint);
+        if hint.positional || hint.trailing {
+            positional.push(flags.remove(idx));
+        }
+    }
+    check_positionals(name, &mut positional)?;
+
+    let mut shorts = Vec::new();
+    for arg in positional.iter().chain(&flags) {
+        if let Some(c) = arg.short {
+            if shorts.contains(&c) {
+                return Err(RegistryError::DuplicateShort(name, c));
+            }
+            shorts.push(c);
+        }
+    }
+    positional.extend(flags);
+    Ok(positional)
+}
+
+fn apply_hint(arg: &mut ArgSpec, hint: &ArgHint) {
+    arg.trailing = hint.trailing;
+    arg.short = hint.short;
+    arg.hint = hint.hint;
+    if let Some(v) = hint.value_name {
+        v.clone_into(&mut arg.value_name);
+    }
+}
+
+fn check_positionals(name: &'static str, positional: &mut [ArgSpec]) -> Result<(), RegistryError> {
+    let count = positional.len();
+    let mut seen_optional = false;
+    for (i, arg) in positional.iter_mut().enumerate() {
+        let hint_name = || arg.name.clone();
+        let last = i + 1 == count;
+        if arg.kind == ArgKind::Switch {
+            return Err(RegistryError::BadPositional(
+                name,
+                hint_name(),
+                "a switch cannot be positional",
+            ));
+        }
+        if arg.short.is_some() {
+            return Err(RegistryError::BadPositional(
+                name,
+                hint_name(),
+                "a positional argument has no short flag",
+            ));
+        }
+        if arg.kind == ArgKind::Repeated && !last {
+            return Err(RegistryError::BadPositional(
+                name,
+                hint_name(),
+                "a repeated positional argument must be last",
+            ));
+        }
+        if arg.trailing && !(last && arg.kind == ArgKind::Repeated) {
+            return Err(RegistryError::BadPositional(
+                name,
+                hint_name(),
+                "a trailing argument must be last and repeated",
+            ));
+        }
+        if arg.required && seen_optional {
+            return Err(RegistryError::BadPositional(
+                name,
+                hint_name(),
+                "a required positional argument cannot follow an optional one",
+            ));
+        }
+        seen_optional |= !arg.required;
+        arg.position = Some(i);
+    }
+    Ok(())
+}
+
+fn derive_one(
+    command: &'static str,
+    field: &str,
+    schema: &Value,
+    in_required: bool,
+) -> Result<ArgSpec, RegistryError> {
+    let unsupported = || RegistryError::UnsupportedArgument(command, field.to_owned());
+    let secret = has_mark(schema);
+    let help = schema
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let default = schema.get("default").filter(|d| !d.is_null()).cloned();
+    let (core, nullable) = strip_null(schema);
+
+    let (kind, value) = if type_of(core) == Some("array") {
+        let items = core.get("items").ok_or_else(unsupported)?;
+        let (items, _) = strip_null(items);
+        (ArgKind::Repeated, scalar(items).ok_or_else(unsupported)?)
+    } else {
+        let value = scalar(core).ok_or_else(unsupported)?;
+        let kind = if value == ValueType::Boolean {
+            ArgKind::Switch
+        } else {
+            ArgKind::Single
+        };
+        (kind, value)
+    };
+
+    let required = in_required && !nullable && default.is_none();
+    if kind == ArgKind::Switch && required {
+        return Err(RegistryError::RequiredFlag(command, field.to_owned()));
+    }
+    if kind != ArgKind::Switch && !secret && looks_secret(field) {
+        return Err(RegistryError::UnmarkedSecret(command, field.to_owned()));
+    }
+    let long = field.replace('_', "-");
+    Ok(ArgSpec {
+        name: field.to_owned(),
+        value_name: field.to_ascii_uppercase(),
+        long,
+        help,
+        kind,
+        value,
+        required,
+        default,
+        secret,
+        position: None,
+        trailing: false,
+        short: None,
+        hint: ValueHint::Unknown,
+    })
+}
+
+fn has_mark(schema: &Value) -> bool {
+    match schema {
+        Value::Object(map) => {
+            map.get(SECRET_MARK) == Some(&Value::Bool(true))
+                || ["anyOf", "oneOf", "allOf"].iter().any(|k| {
+                    map.get(*k)
+                        .and_then(Value::as_array)
+                        .is_some_and(|v| v.iter().any(has_mark))
+                })
+                || map.get("items").is_some_and(has_mark)
+        }
+        _ => false,
+    }
+}
+
+fn type_of(schema: &Value) -> Option<&str> {
+    match schema.get("type")? {
+        Value::String(s) => Some(s),
+        Value::Array(types) => {
+            let mut non_null = types
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|t| *t != "null");
+            let first = non_null.next()?;
+            non_null.next().is_none().then_some(first)
+        }
+        _ => None,
+    }
+}
+
+/// Removes a `null` alternative (from `Option<T>`): returns the remaining
+/// schema and whether null was allowed.
+fn strip_null(schema: &Value) -> (&Value, bool) {
+    for key in ["anyOf", "oneOf"] {
+        if let Some(alts) = schema.get(key).and_then(Value::as_array) {
+            let non_null: Vec<&Value> = alts
+                .iter()
+                .filter(|a| a.get("type").and_then(Value::as_str) != Some("null"))
+                .collect();
+            if non_null.len() == 1 && alts.len() == 2 {
+                return (non_null[0], true);
+            }
+        }
+    }
+    let nullable = match schema.get("type") {
+        Some(Value::Array(types)) => types.iter().any(|t| t == "null"),
+        _ => false,
+    };
+    (schema, nullable)
+}
+
+fn scalar(schema: &Value) -> Option<ValueType> {
+    if let Some(choices) = choices(schema) {
+        return Some(ValueType::Choice(choices));
+    }
+    match type_of(schema)? {
+        "boolean" => Some(ValueType::Boolean),
+        "string" => Some(ValueType::String),
+        "integer" => Some(ValueType::Integer),
+        "number" => Some(ValueType::Number),
+        _ => None,
+    }
+}
+
+/// The values of a unit-variant enum: `{"enum": [...]}`, or `oneOf` of
+/// `const` (when variants have doc comments).
+fn choices(schema: &Value) -> Option<Vec<String>> {
+    if let Some(values) = schema.get("enum").and_then(Value::as_array) {
+        return values
+            .iter()
+            .filter(|v| !v.is_null())
+            .map(|v| v.as_str().map(str::to_owned))
+            .collect();
+    }
+    let alts = schema
+        .get("oneOf")
+        .or_else(|| schema.get("anyOf"))
+        .and_then(Value::as_array)?;
+    let mut out = Vec::new();
+    for alt in alts {
+        if let Some(c) = alt.get("const").and_then(Value::as_str) {
+            out.push(c.to_owned());
+        } else {
+            out.extend(choices(alt)?);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}

@@ -1,0 +1,164 @@
+---
+source: crates/teapot-api/src/registry/tests.rs
+expression: info.schema()
+---
+{
+  "command": "sessions.create",
+  "summary": "Create a session from a cookie or headers",
+  "effect": "mutating",
+  "destructive": 1,
+  "arguments": {
+    "$defs": {
+      "CheckMode": {
+        "description": "How a session is checked.",
+        "enum": [
+          "status",
+          "body"
+        ],
+        "type": "string"
+      },
+      "SessionsCreateArgs": {
+        "description": "Arguments of `teapot sessions create`.",
+        "properties": {
+          "check": {
+            "$ref": "#/$defs/CheckMode",
+            "default": "status",
+            "description": "How to check the session is still valid."
+          },
+          "cookie": {
+            "default": null,
+            "description": "Cookie header value for the session.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "writeOnly": true,
+            "x-teapot-secret": true
+          },
+          "dry_run": {
+            "default": false,
+            "description": "Show what would change and change nothing.",
+            "type": "boolean"
+          },
+          "header": {
+            "default": [],
+            "description": "Extra header, `Name: value`; repeat for more.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "name": {
+            "description": "Session name.",
+            "type": "string"
+          },
+          "rate": {
+            "default": 10,
+            "description": "Maximum requests per second.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/SessionsCreateArgs"
+  },
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "Session": {
+        "description": "A created session.",
+        "properties": {
+          "has_cookie": {
+            "type": "boolean"
+          },
+          "headers": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "headers",
+          "has_cookie"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "session": {
+        "$ref": "#/$defs/Session"
+      }
+    },
+    "required": [
+      "session",
+      "advice"
+    ],
+    "type": "object"
+  }
+}

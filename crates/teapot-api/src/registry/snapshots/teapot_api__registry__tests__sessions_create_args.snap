@@ -1,0 +1,100 @@
+---
+source: crates/teapot-api/src/registry/tests.rs
+expression: info.args()
+---
+[
+  {
+    "name": "name",
+    "long": "name",
+    "help": "Session name.",
+    "kind": "single",
+    "value": {
+      "type": "string"
+    },
+    "required": true,
+    "secret": false,
+    "position": 0,
+    "trailing": false,
+    "value_name": "NAME",
+    "hint": "unknown"
+  },
+  {
+    "name": "check",
+    "long": "check",
+    "help": "How to check the session is still valid.",
+    "kind": "single",
+    "value": {
+      "type": "choice",
+      "choices": [
+        "status",
+        "body"
+      ]
+    },
+    "required": false,
+    "default": "status",
+    "secret": false,
+    "trailing": false,
+    "value_name": "CHECK",
+    "hint": "unknown"
+  },
+  {
+    "name": "cookie",
+    "long": "cookie",
+    "help": "Cookie header value for the session.",
+    "kind": "single",
+    "value": {
+      "type": "string"
+    },
+    "required": false,
+    "secret": true,
+    "trailing": false,
+    "value_name": "COOKIE",
+    "hint": "unknown"
+  },
+  {
+    "name": "dry_run",
+    "long": "dry-run",
+    "help": "Show what would change and change nothing.",
+    "kind": "switch",
+    "value": {
+      "type": "boolean"
+    },
+    "required": false,
+    "default": false,
+    "secret": false,
+    "trailing": false,
+    "value_name": "DRY_RUN",
+    "hint": "unknown"
+  },
+  {
+    "name": "header",
+    "long": "header",
+    "help": "Extra header, `Name: value`; repeat for more.",
+    "kind": "repeated",
+    "value": {
+      "type": "string"
+    },
+    "required": false,
+    "default": [],
+    "secret": false,
+    "trailing": false,
+    "short": "H",
+    "value_name": "HEADER",
+    "hint": "unknown"
+  },
+  {
+    "name": "rate",
+    "long": "rate",
+    "help": "Maximum requests per second.",
+    "kind": "single",
+    "value": {
+      "type": "integer"
+    },
+    "required": false,
+    "default": 10,
+    "secret": false,
+    "trailing": false,
+    "value_name": "RATE",
+    "hint": "unknown"
+  }
+]
