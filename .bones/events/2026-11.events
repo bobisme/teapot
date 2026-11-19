@@ -757,3 +757,26 @@
 1795127623096779	teapot-gyf0rt	itc:AQ		item.move	bn-1qi	{"state":"doing"}	blake3:gCjqMbLbRsQGz6cKn_VecF6IXfi2jBmv_Slk5-GgQaw
 1795127623103880	teapot-gyf0rt	itc:AQ		item.assign	bn-1qi	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:saXm8PD-1Oii38MLvRp9UxQqpFTzF4ZabryEaKLr938
 1795127734324821	teapot-gyf0rt	itc:AQ		item.move	bn-32n	{"reason":"Merged 0c99785; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:oAXLPRhrS-q-bT7xaKqcgzzqutcgs4VfiMKLNHcXgKc
+1795128090053417	teapot-gyf0rt	itc:AQ		item.move	bn-2fs	{"reason":"Merged 0d64c99; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:lYYU0pf2CWnYLu_T3udMTGTR7BMB8NonMycREyWlSY0
+1795128188395978	teapot-gyf0rt	itc:AQ		item.move	bn-4nt	{"reason":"Merged 1ff316c; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:qnuYK7dbPwza3mqlpFp6YD8jhG0K6WvJfpPXvONc5f0
+1795128347788805	teapot-gyf0rt	itc:AQ		item.move	bn-2mk	{"reason":"Merged 029f457; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:OoBDHKoXxQyASLs5Ch2Vk1ANJM6F76AE7YARdYl2abc
+1795128347810309	teapot-gyf0rt	itc:AQ		item.comment	bn-2mk	{"body":"IDNA decision: idna 1.1.0, non-transitional (ß stays xn--fa-hia), ASCII deny list = everything but letters/digits/-/./_ (underscore allowed as hallpass does), Hyphens::Allow, DnsLength::Ignore with hallpass lengths (253/63) checked after, bidi+joiner checks on, 2048-byte input cap, fixed-point check. Hosts whose last label is numeric or 0x-hex are parsed by inet_aton rules: Address if they parse, NumericHost error otherwise, so no CanonicalName can be read as an address by a resolver. cargo deny passes."}	blake3:XYrLXfJ7RqUQoIF2Uu6LI1r9Uti1LqPYkbUdsd6_ME4
+1795128366969639	teapot-gyf0rt	itc:AQ		item.move	bn-2t4	{"state":"doing"}	blake3:pV3R7qUF3xwwI7zb3eB5eB0BCEJsvCN2c9hU46v8lrQ
+1795128366975513	teapot-gyf0rt	itc:AQ		item.assign	bn-2t4	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:k7dkxZzQtA_SUfum71k2YwSPpdpbnnwBzTH1qOUDxWg
+1795128519640822	teapot-gyf0rt	itc:AQ		item.move	bn-3nu	{"reason":"Merged 925b095; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:h0UWPq1EXTB2xraGsBNpL8-HIeIDbL5s6wc-sc-O8Tw
+1795128571385081	teapot-gyf0rt	itc:AQ		item.move	bn-2my	{"reason":"Merged c7a9a47; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:_ssRcvle7HXlDnAl420S-T-uPubHs0wvKm-6ludREI4
+1795128575329753	teapot-gyf0rt	itc:AQ		item.move	bn-2m6	{"state":"doing"}	blake3:RowuL5Fry3t4gx-nnSEUikOs3Qq0sNxJKeQkDiUESqA
+1795128575338410	teapot-gyf0rt	itc:AQ		item.assign	bn-2m6	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:awmwvQJi7E9DLl1ml-Iea1Xz9Cwpz98SULJylKuUooM
+1795128575571300	teapot-gyf0rt	itc:AQ		item.move	bn-2rt	{"state":"doing"}	blake3:1H9vaYCxJZD9P5lHn4H_ImevLkdSc77pWrMIaZCSCaE
+1795128575576920	teapot-gyf0rt	itc:AQ		item.assign	bn-2rt	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:fQEpMxsKFkG7lY0gR-5ldnlua-nf-JYXOuCXU3FpC_M
+1795128575806828	teapot-gyf0rt	itc:AQ		item.move	bn-2qj	{"state":"doing"}	blake3:OKiUQADBfN_Vh6pCAiZzttk-jbNcob1-41gAjQWKPuA
+1795128575812174	teapot-gyf0rt	itc:AQ		item.assign	bn-2qj	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:GYgkPisPMKRXjznJLRVGhqxOh-n8MJRPrKTfEg2zrxc
+1795128831726840	teapot-gyf0rt	itc:AQ		item.move	bn-136	{"reason":"Merged a5f797c; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:mnT4Aa-QbLVeaU2alpshu4vNSGKosdGnoMEd4F8LypA
+1795128873042412	teapot-gyf0rt	itc:AQ		item.move	bn-3gj	{"state":"doing"}	blake3:LSzX4ai0qiZOnrPY_MmzC9bNYXyn82bR8uG9oOr7GwI
+1795128873050313	teapot-gyf0rt	itc:AQ		item.assign	bn-3gj	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:s7aeSoHQZUCJmhKj-9ubAi5x1tfGcRCgowtu117nUUA
+1795128873284500	teapot-gyf0rt	itc:AQ		item.move	bn-2u3	{"state":"doing"}	blake3:G8x3ZYCniaNE_CXwBqPgpIS6U2C4yoyLb_TeofCyJwQ
+1795128873290051	teapot-gyf0rt	itc:AQ		item.assign	bn-2u3	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:54Cs44BhHPfuSW4NeYKNm1h_CppOVLvdx3oWhoPb658
+1795129754221489	teapot-gyf0rt	itc:AQ		item.move	bn-2qj	{"reason":"Merged cf7b9c0; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:DlWsOy-AkiR1InTUnZcOgur0XmpdNQo_gl3jtaJbLMo
+1795129760123635	teapot-gyf0rt	itc:AQ		item.move	bn-287	{"state":"doing"}	blake3:qScEOP3LjVHzodkoSk9IFPCJVJYB2h-LsSnIpw_eJQk
+1795129760134150	teapot-gyf0rt	itc:AQ		item.assign	bn-287	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:uBZrWGK_W6CO81OV2vxoAg9hHHstqSIb8oPd2FENIfY
+1795130072946735	teapot-gyf0rt	itc:AQ		item.move	bn-1qi	{"reason":"Merged b167dc9; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:dphDIzg_BXEeMRemRTn-7FmvvlGmHFQkZ58qVmoDN-M
