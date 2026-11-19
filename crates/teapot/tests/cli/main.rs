@@ -1,6 +1,7 @@
 //! Tests of the `teapot` binary (`CARGO_BIN_EXE_teapot`). One test binary, one
 //! module per bone.
 
+mod ca;
 mod enforce;
 mod exit_codes;
 mod front_end;

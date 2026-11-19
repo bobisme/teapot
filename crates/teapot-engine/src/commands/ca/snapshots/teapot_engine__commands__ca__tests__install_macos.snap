@@ -1,0 +1,43 @@
+---
+source: crates/teapot-engine/src/commands/ca/tests.rs
+expression: "scrub(&envelope, host.dir.path())"
+---
+{
+  "advice": [
+    {
+      "level": "info",
+      "message": "teapot ran none of these commands; run the ones you want, user level first",
+      "type": "nothing-changed"
+    },
+    {
+      "command": "teapot ca show",
+      "level": "info",
+      "message": "teapot ca show",
+      "type": "next"
+    }
+  ],
+  "install": {
+    "certificate_path": "<tmp>/data/ca/teapot-ca.pem",
+    "fingerprint_sha256": "[varies]",
+    "performed": false,
+    "platform": "macos",
+    "targets": [
+      {
+        "commands": [
+          "security add-trusted-cert -r trustRoot -k \"$HOME/Library/Keychains/login.keychain-db\" '<tmp>/data/ca/teapot-ca.pem'"
+        ],
+        "covers": "Safari and Chrome for your account (Firefox: set security.enterprise_roots.enabled to true in about:config); macOS asks for your password",
+        "name": "login-keychain",
+        "scope": "user"
+      },
+      {
+        "commands": [
+          "sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain '<tmp>/data/ca/teapot-ca.pem'"
+        ],
+        "covers": "every account on this Mac",
+        "name": "system-keychain",
+        "scope": "system"
+      }
+    ]
+  }
+}

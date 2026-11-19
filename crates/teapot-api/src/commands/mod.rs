@@ -37,7 +37,10 @@ pub const ALL: &[Describe] = &[
     // bn-2sh: pass attach|show|detach|check, hosts add|remove|list|suggest.
 
     // bn-p77: ca show|export|install|regenerate.
-
+    CommandInfo::of::<ca::CaShow>,
+    CommandInfo::of::<ca::CaExport>,
+    CommandInfo::of::<ca::CaInstall>,
+    CommandInfo::of::<ca::CaRegenerate>,
     // bn-30v: flows list|show|tail|export.
 
     // bn-lxs: config list|get|set|unset|path|reload, projects init|list|show|remove|backup|verify.

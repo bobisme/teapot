@@ -4,7 +4,7 @@ expression: stderr(&out)
 ---
 error: unrecognized subcommand 'echo'
 
-Usage: teapot [OPTIONS]
+Usage: teapot [OPTIONS] <COMMAND>
 
 For more information, try '--help'.
 Fix: teapot debug echo --help

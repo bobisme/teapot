@@ -64,8 +64,11 @@ pub const OFFLINE: &[Register<Offline>] = &[
 
     // bn-2sh: pass show, pass check, hosts list.
 
-    // bn-p77: ca show.
-
+    // bn-p77: ca show|export|install|regenerate (regenerate is `.offline()`).
+    Registry::register::<teapot_api::commands::ca::CaShow>,
+    Registry::register::<teapot_api::commands::ca::CaExport>,
+    Registry::register::<teapot_api::commands::ca::CaInstall>,
+    Registry::register::<teapot_api::commands::ca::CaRegenerate>,
     // bn-30v: flows list, flows show, flows export.
 
     // bn-lxs: config list|get|path, projects list|show|verify.

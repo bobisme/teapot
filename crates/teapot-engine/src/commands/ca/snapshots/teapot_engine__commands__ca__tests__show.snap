@@ -1,0 +1,59 @@
+---
+source: crates/teapot-engine/src/commands/ca/tests.rs
+expression: "scrub(&envelope, host.dir.path())"
+---
+{
+  "advice": [
+    {
+      "command": "teapot ca install",
+      "level": "info",
+      "message": "teapot ca install",
+      "type": "next"
+    }
+  ],
+  "ca": {
+    "certificate_path": "<tmp>/data/ca/teapot-ca.pem",
+    "days_remaining": 1095,
+    "directory": "<tmp>/data/ca",
+    "expired": false,
+    "files": [
+      {
+        "exists": true,
+        "mode": "0700",
+        "owner_is_you": true,
+        "path": "<tmp>/data/ca",
+        "role": "directory",
+        "safe": true,
+        "symlink": false
+      },
+      {
+        "exists": true,
+        "mode": "0600",
+        "owner_is_you": true,
+        "path": "<tmp>/data/ca/teapot-ca.key",
+        "role": "key",
+        "safe": true,
+        "symlink": false
+      },
+      {
+        "exists": true,
+        "mode": "0644",
+        "owner_is_you": true,
+        "path": "<tmp>/data/ca/teapot-ca.pem",
+        "role": "certificate",
+        "safe": true,
+        "symlink": false
+      }
+    ],
+    "fingerprint_sha256": "[varies]",
+    "key_path": "<tmp>/data/ca/teapot-ca.key",
+    "not_after": "2033-03-03T05:06:07Z",
+    "not_before": "2030-03-03T05:06:07Z",
+    "safe": true,
+    "serial": "[varies]",
+    "spki_pin": "[varies]",
+    "spki_sha256": "[varies]",
+    "subject": "O=teapot local interception CA, CN=teapot interception root for test",
+    "usable": true
+  }
+}

@@ -1,0 +1,72 @@
+---
+source: crates/teapot-engine/src/commands/ca/tests.rs
+expression: "scrub(&envelope, host.dir.path())"
+---
+{
+  "advice": [
+    {
+      "level": "info",
+      "message": "teapot ran none of these commands; run the ones you want, user level first",
+      "type": "nothing-changed"
+    },
+    {
+      "command": "teapot ca show",
+      "level": "info",
+      "message": "teapot ca show",
+      "type": "next"
+    }
+  ],
+  "install": {
+    "certificate_path": "<tmp>/data/ca/teapot-ca.pem",
+    "fingerprint_sha256": "[varies]",
+    "performed": false,
+    "platform": "linux",
+    "targets": [
+      {
+        "commands": [
+          "mkdir -p \"$HOME/.pki/nssdb\"",
+          "[ -f \"$HOME/.pki/nssdb\"/cert9.db ] || certutil -d sql:\"$HOME/.pki/nssdb\" -N --empty-password",
+          "certutil -d sql:\"$HOME/.pki/nssdb\" -D -n 'teapot interception root' 2>/dev/null || true",
+          "certutil -d sql:\"$HOME/.pki/nssdb\" -A -t 'C,,' -n 'teapot interception root' -i '<tmp>/data/ca/teapot-ca.pem'"
+        ],
+        "covers": "Chromium, Chrome, Edge and Brave on Linux (shared NSS database; certutil is in nss-tools or libnss3-tools); restart the browser",
+        "name": "chromium",
+        "scope": "user"
+      },
+      {
+        "commands": [
+          "for db in \"$HOME\"/.mozilla/firefox/*/cert9.db \"$HOME\"/snap/firefox/common/.mozilla/firefox/*/cert9.db; do [ -f \"$db\" ] || continue; d=\"$(dirname \"$db\")\"; certutil -d sql:\"$d\" -D -n 'teapot interception root' 2>/dev/null; certutil -d sql:\"$d\" -A -t 'C,,' -n 'teapot interception root' -i '<tmp>/data/ca/teapot-ca.pem'; done"
+        ],
+        "covers": "every Firefox profile with a certificate database; restart Firefox",
+        "name": "firefox",
+        "scope": "user"
+      },
+      {
+        "commands": [
+          "sudo trust anchor --store '<tmp>/data/ca/teapot-ca.pem'"
+        ],
+        "covers": "the system bundle on Arch Linux and derivatives (curl, wget, Python, Go, most tools)",
+        "name": "system-arch",
+        "scope": "system"
+      },
+      {
+        "commands": [
+          "sudo cp '<tmp>/data/ca/teapot-ca.pem' /usr/local/share/ca-certificates/teapot-ca.crt",
+          "sudo update-ca-certificates"
+        ],
+        "covers": "the system bundle on Debian, Ubuntu and derivatives",
+        "name": "system-debian",
+        "scope": "system"
+      },
+      {
+        "commands": [
+          "sudo cp '<tmp>/data/ca/teapot-ca.pem' /etc/pki/ca-trust/source/anchors/teapot-ca.pem",
+          "sudo update-ca-trust"
+        ],
+        "covers": "the system bundle on Fedora, RHEL and derivatives",
+        "name": "system-fedora",
+        "scope": "system"
+      }
+    ]
+  }
+}
