@@ -1,0 +1,10 @@
+---
+source: crates/teapot/tests/cli/front_end.rs
+expression: stderr(&out)
+---
+error: unrecognized subcommand 'echo'
+
+Usage: teapot [OPTIONS]
+
+For more information, try '--help'.
+Fix: teapot debug echo --help

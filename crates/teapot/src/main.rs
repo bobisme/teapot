@@ -3,6 +3,12 @@
 //! hold proxy, storage or protocol logic of its own.
 //!
 //! Module owners for M1 are listed in `notes/m1-layout.md`.
+//!
+//! One run: build the CLI from the command declarations
+//! (`teapot_api::commands::all`), parse the command line, choose where the
+//! command runs ([`route`]), run it with the confirmation a person gives, and
+//! print the result or the error in the chosen format. No command has code
+//! of its own here.
 
 mod cli;
 mod doctor;
@@ -14,6 +20,172 @@ mod quickstart;
 mod route;
 mod schema;
 
-fn main() {
-    println!("teapot: placeholder, nothing is built yet");
+use std::ffi::OsString;
+use std::io::Write;
+use std::process::ExitCode;
+
+#[cfg(debug_assertions)]
+use teapot_api::commands::debug;
+use teapot_api::registry::{CommandError, Confirmation, Exit};
+use teapot_engine::commands::{Offline, offline_registry};
+
+use crate::cli::Catalog;
+use crate::errors::StartupError;
+use crate::format::PrintItems;
+use crate::globals::Env;
+use crate::route::{Backend, Call, Engines, InProcess, NoEngine, Prompt, TerminalPrompt};
+
+fn main() -> ExitCode {
+    let args: Vec<OsString> = std::env::args_os().collect();
+    let env = Env::from_process();
+    let mut prompt = env
+        .interactive()
+        .then(|| TerminalPrompt::new(std::io::stdin().lock(), std::io::stderr()));
+    let exit = run(
+        &args,
+        &env,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+        &NoEngine,
+        prompt.as_mut().map(|p| p as &mut dyn Prompt),
+    );
+    drop(prompt);
+    ExitCode::from(exit)
+}
+
+/// Every command the CLI shows, plus the hidden `debug` noun in debug builds.
+fn catalog() -> Result<Catalog, StartupError> {
+    // The `debug` noun is test scaffolding and `debug sibling` runs any
+    // program, so release builds leave it out; tests run debug builds.
+    #[cfg(debug_assertions)]
+    let hidden = debug::all()?;
+    #[cfg(not(debug_assertions))]
+    let hidden = Vec::new();
+    Ok(Catalog::new(teapot_api::commands::all()?, hidden)?)
+}
+
+/// The registry run in this process when no engine runs.
+fn offline(project: Option<std::path::PathBuf>) -> Result<Box<dyn Backend>, CommandError> {
+    let registry = offline_registry().map_err(StartupError::from)?;
+    // Debug builds only, as in `catalog`.
+    #[cfg(debug_assertions)]
+    let registry = {
+        let mut registry = registry;
+        debug::register(&mut registry).map_err(StartupError::from)?;
+        registry
+    };
+    Ok(Box::new(InProcess::new(registry, Offline::new(project))))
+}
+
+/// Runs one command line and returns the exit code.
+fn run(
+    args: &[OsString],
+    env: &Env,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut dyn Write,
+    engines: &dyn Engines,
+    prompt: Option<&mut dyn Prompt>,
+) -> Exit {
+    let early = globals::prescan(args, env);
+    let catalog = match catalog() {
+        Ok(c) => c,
+        Err(e) => return errors::report(stderr, &e.into(), &early),
+    };
+    if args.len() <= 1 {
+        let text = if env.stdout_tty {
+            quickstart::TUI_NOTICE.to_owned()
+        } else {
+            quickstart::text(&catalog)
+        };
+        return if stdout.write_all(text.as_bytes()).is_ok() {
+            Exit::Success
+        } else {
+            Exit::System
+        };
+    }
+    let mut parsed = match catalog.parse(args) {
+        Ok(p) => p,
+        Err(e) => {
+            return errors::clap_failure(&e, &catalog, &cli::words(args), &early, stdout, stderr);
+        }
+    };
+    let style = parsed.globals.style(env);
+    if let Err(e) = parsed.apply_globals(&catalog) {
+        return errors::report(stderr, &e, &style);
+    }
+    let info = parsed.info;
+    let project = parsed.globals.project.clone();
+    let mut backend = match route::select(info, project.as_deref(), engines, || {
+        offline(project.clone())
+    }) {
+        Ok(b) => b,
+        Err(e) => return errors::report(stderr, &e, &style),
+    };
+    let call = Call {
+        command: info.name().to_owned(),
+        args: parsed.args,
+        confirmation: if parsed.globals.yes {
+            Confirmation::Yes
+        } else {
+            Confirmation::None
+        },
+    };
+    let words = info.spec().words();
+    let result = {
+        let mut items = PrintItems::new(stdout, &style);
+        route::invoke(&mut *backend, call, &words, prompt, &mut items)
+    };
+    match result {
+        Ok(envelope) => {
+            if format::write_envelope(stdout, &envelope, &style).is_err() {
+                // The reader went away (a closed pipe); nothing to report to.
+                return Exit::System;
+            }
+            envelope.exit
+        }
+        Err(e) => errors::report(stderr, &e, &style),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_args(args: &[&str]) -> (Exit, String, String) {
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let exit = run(&args, &Env::default(), &mut out, &mut err, &NoEngine, None);
+        (
+            exit,
+            String::from_utf8(out).expect("utf-8"),
+            String::from_utf8(err).expect("utf-8"),
+        )
+    }
+
+    #[test]
+    fn the_declarations_build() {
+        catalog().expect("builds");
+    }
+
+    #[test]
+    fn echo_runs_offline() {
+        let (exit, out, err) = run_args(&["teapot", "debug", "echo", "hi"]);
+        assert_eq!((exit, err.as_str()), (Exit::Success, ""));
+        assert_eq!(out, "1  2  hi\nNext: teapot debug echo again\n");
+    }
+
+    #[test]
+    fn streaming_prints_items_then_the_result() {
+        let (exit, out, _) = run_args(&["teapot", "debug", "tail", "a", "b", "--json"]);
+        assert_eq!(exit, Exit::Success);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                r#"{"bytes":1,"id":1,"text":"a"}"#,
+                r#"{"bytes":1,"id":2,"text":"b"}"#,
+                r#"{"tail":{"sent":2},"advice":[]}"#,
+            ]
+        );
+    }
 }

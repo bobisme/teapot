@@ -14,7 +14,8 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
-clap.workspace = true
+# `string`: arguments and help come from the registry at run time (owned strings).
+clap = { workspace = true, features = ["string"] }
 serde.workspace = true
 serde_json.workspace = true
 teapot-api.workspace = true
@@ -22,7 +23,10 @@ teapot-core.workspace = true
 teapot-engine.workspace = true
 teapot-store.workspace = true
 thiserror.workspace = true
+time.workspace = true
 
 [dev-dependencies]
 insta.workspace = true
+proptest.workspace = true
+schemars.workspace = true
 tempfile.workspace = true

@@ -1,0 +1,49 @@
+---
+source: crates/teapot/tests/cli/front_end.rs
+expression: help
+---
+Echo words back as records
+
+Usage: teapot debug echo [OPTIONS] [WORD]...
+
+Arguments:
+  [WORD]...  Words to echo back, one record each.
+
+Options:
+      --fail <FAIL>    Fail with this class of error instead of succeeding. [possible values: usage, system, gate, refused]
+      --level <LEVEL>  Destructive level this call claims, 1 to 3. [default: 1]
+      --one            Return the first word as one object instead of a list.
+  -h, --help           Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+
+Test scaffolding for the CLI front end. Changes nothing.
+
+Examples:
+  # Echo two words
+  teapot debug echo hello world
+
+Agent workflow:
+  # Echo as JSON
+  teapot debug echo hello --json
+  {"echoes":[{"bytes":5,"id":1,"text":"hello"}],"advice":[{"level":"info","type":"next","message":"teapot debug echo again","command":"teapot debug echo again"}]}
+
+  # Echo the suggested words
+  teapot debug echo again
+
+Read-only; runs without an engine when none is running.
+Up to level 3 (human only): some uses need a typed confirmation at a terminal; no flag skips it.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

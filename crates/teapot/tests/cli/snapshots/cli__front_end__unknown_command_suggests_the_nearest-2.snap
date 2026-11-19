@@ -1,0 +1,5 @@
+---
+source: crates/teapot/tests/cli/front_end.rs
+expression: stderr(&out)
+---
+{"error":{"code":1,"fix":"teapot debug echo --help","message":"unrecognized subcommand 'ecko'","reason":"unknown-command"},"advice":[]}

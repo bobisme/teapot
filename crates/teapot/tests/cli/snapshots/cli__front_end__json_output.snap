@@ -1,0 +1,5 @@
+---
+source: crates/teapot/tests/cli/front_end.rs
+expression: "stdout(&teapot(&[\"debug\", \"echo\", \"GET\", \"--json\"]))"
+---
+{"echoes":[{"bytes":3,"id":1,"text":"GET"}],"advice":[{"level":"info","type":"next","message":"teapot debug echo again","command":"teapot debug echo again"}]}

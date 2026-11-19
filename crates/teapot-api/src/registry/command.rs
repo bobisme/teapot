@@ -466,6 +466,12 @@ pub struct CommandSpec {
     pub collection: &'static str,
     /// Read-only or mutating.
     pub effect: Effect,
+    /// A mutating command that can also run in the CLI's own process when no
+    /// engine runs, because it changes project files directly (`projects
+    /// init`, `config set`). Read-only commands always can; mutating ones need
+    /// a running engine unless this is set. See [`CommandSpec::runs_offline`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub offline: bool,
     /// The highest destructive level the command can reach; see
     /// [`Command::destructive`].
     pub destructive: Destructive,
@@ -490,6 +496,7 @@ impl CommandSpec {
             about: "",
             collection,
             effect: Effect::ReadOnly,
+            offline: false,
             destructive: Destructive::Reversible,
             examples: &[],
             workflow: &[],
@@ -509,6 +516,21 @@ impl CommandSpec {
     pub const fn mutating(mut self) -> Self {
         self.effect = Effect::Mutating;
         self
+    }
+
+    /// Lets a mutating command run without an engine; see
+    /// [`CommandSpec::offline`].
+    #[must_use]
+    pub const fn offline(mut self) -> Self {
+        self.offline = true;
+        self
+    }
+
+    /// Whether the command can run with no engine: read-only, or declared
+    /// [`CommandSpec::offline`].
+    #[must_use]
+    pub const fn runs_offline(&self) -> bool {
+        matches!(self.effect, Effect::ReadOnly) || self.offline
     }
 
     /// Sets the highest destructive level.

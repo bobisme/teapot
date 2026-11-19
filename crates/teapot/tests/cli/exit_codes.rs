@@ -1,1 +1,301 @@
 //! Exit codes and terminal escaping (bn-1qi).
+//!
+//! Process tests of the built binary through the hidden `debug` noun, with no
+//! engine running: each exit class, the sibling-tool translation with a stub,
+//! confirmation levels off a terminal, and hostile bytes in text and JSON
+//! output.
+
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+use serde_json::Value;
+
+/// Runs the binary off a terminal with a clean output environment.
+pub fn teapot(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_teapot"))
+        .args(args)
+        .env_remove("TEAPOT_FORMAT")
+        .env_remove("FORMAT")
+        .env_remove("NO_COLOR")
+        .env("TERM", "xterm")
+        .stdin(Stdio::null())
+        .output()
+        .expect("teapot runs")
+}
+
+/// The exit code.
+pub fn code(out: &Output) -> i32 {
+    out.status.code().expect("exited normally")
+}
+
+pub fn stdout(out: &Output) -> String {
+    String::from_utf8(out.stdout.clone()).expect("utf-8 stdout")
+}
+
+pub fn stderr(out: &Output) -> String {
+    String::from_utf8(out.stderr.clone()).expect("utf-8 stderr")
+}
+
+#[test]
+fn success_is_0() {
+    let out = teapot(&["debug", "echo", "hi"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert_eq!(stdout(&out), "1  2  hi\nNext: teapot debug echo again\n");
+    assert_eq!(stderr(&out), "");
+}
+
+#[test]
+fn help_and_version_are_0_on_stdout() {
+    for args in [
+        &["--help"][..],
+        &["debug", "echo", "--help"],
+        &["--version"],
+    ] {
+        let out = teapot(args);
+        assert_eq!(code(&out), 0, "{args:?}");
+        assert_ne!(stdout(&out), "");
+        assert_eq!(stderr(&out), "");
+    }
+}
+
+#[test]
+fn usage_errors_are_1() {
+    for args in [
+        &["nope"][..],
+        &["debug", "ecko"],
+        &["debug", "echo", "--levle", "2"],
+        &["debug", "echo", "--level", "two"],
+        &["debug", "echo", "--fail", "nope"],
+        &["debug"],
+        &["debug", "echo", "--fail", "usage"],
+        &["debug", "echo", "--json", "--format", "text"],
+        &["debug", "echo", "--pass", "p.toml"],
+    ] {
+        let out = teapot(args);
+        assert_eq!(code(&out), 1, "{args:?}: {}", stderr(&out));
+        assert_eq!(stdout(&out), "", "{args:?}");
+        assert!(
+            stderr(&out).contains("Fix: teapot "),
+            "{args:?}: {}",
+            stderr(&out)
+        );
+    }
+}
+
+#[test]
+fn system_errors_are_2() {
+    let out = teapot(&["debug", "echo", "x", "--fail", "system"]);
+    assert_eq!(code(&out), 2);
+    assert_eq!(stderr(&out), "Error: failed on: x (debug-system)\n");
+}
+
+#[test]
+fn a_failed_gate_is_3_and_still_prints_the_result() {
+    let out = teapot(&["debug", "echo", "x", "--fail", "gate"]);
+    assert_eq!(code(&out), 3);
+    assert_eq!(
+        stdout(&out),
+        "1  1  x\nNext: teapot debug echo again\nError: debug-gate: the debug gate failed\n"
+    );
+    let out = teapot(&["debug", "echo", "x", "--fail", "gate", "--json"]);
+    assert_eq!(code(&out), 3);
+    let v: Value = serde_json::from_slice(&out.stdout).expect("JSON");
+    assert_eq!(v["advice"][1]["type"], "gate-failed");
+}
+
+#[test]
+fn refusals_are_4() {
+    let out = teapot(&["debug", "echo", "x", "--fail", "refused"]);
+    assert_eq!(code(&out), 4);
+    assert_eq!(
+        stderr(&out),
+        "Error: refused: x (debug-refused)\nFix: teapot debug echo hello\n"
+    );
+}
+
+#[test]
+fn confirmation_levels_off_a_terminal() {
+    // Level 2 needs --yes.
+    let out = teapot(&["debug", "echo", "x", "--level", "2"]);
+    assert_eq!(code(&out), 1);
+    assert!(
+        stderr(&out).contains("Fix: teapot debug echo --yes"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(
+        code(&teapot(&["debug", "echo", "x", "--level", "2", "--yes"])),
+        0
+    );
+    // Level 3: no flag skips it.
+    let out = teapot(&["debug", "echo", "x", "--level", "3", "--yes"]);
+    assert_eq!(code(&out), 4);
+    assert!(stderr(&out).contains("human-confirmation-required"));
+    // --dry-run maps onto the command's dry_run argument: level 1.
+    assert_eq!(
+        code(&teapot(&[
+            "debug",
+            "echo",
+            "x",
+            "--level",
+            "3",
+            "--dry-run"
+        ])),
+        0
+    );
+}
+
+/// Writes an executable stub standing in for hallpass or playpen.
+fn stub(dir: &Path, name: &str, exit: i32) -> String {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = dir.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\nexit {exit}\n")).expect("write stub");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    path.to_string_lossy().into_owned()
+}
+
+#[test]
+fn a_wrapped_sibling_refusal_is_4() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for (exit, want) in [(0, 0), (1, 2), (2, 4), (7, 2)] {
+        let playpen = stub(dir.path(), &format!("playpen-{exit}"), exit);
+        let out = teapot(&["debug", "sibling", "--", &playpen]);
+        assert_eq!(code(&out), want, "stub exit {exit}: {}", stderr(&out));
+    }
+    let out = teapot(&["debug", "sibling", "--json", "--", "sh", "-c", "exit 2"]);
+    assert_eq!(code(&out), 4);
+    let v: Value = serde_json::from_slice(&out.stderr).expect("JSON error on stderr");
+    assert_eq!(v["error"]["code"], 4);
+    assert_eq!(v["error"]["reason"], "sibling-refused");
+}
+
+/// A body a hostile server might send: window title, clear screen, cursor
+/// home, 8-bit CSI, DEL, right-to-left override, a tag character, a bare
+/// carriage return.
+const HOSTILE: &str =
+    "\u{1b}]0;pwned\u{7}\u{1b}[2J\u{1b}[H\u{9b}31m\u{7f}\u{202e}gpj.exe\u{e0041}\rok";
+
+fn assert_terminal_safe(bytes: &[u8]) {
+    let text = std::str::from_utf8(bytes).expect("utf-8");
+    for c in text.chars() {
+        let code = u32::from(c);
+        assert!(
+            c == '\n' || !(code < 0x20 || (0x7f..0xa0).contains(&code)),
+            "control {c:?} in {text:?}"
+        );
+        assert!(
+            !matches!(code, 0x200b..=0x200f | 0x202a..=0x202e | 0x2066..=0x2069 | 0xe0000..=0xe0fff),
+            "invisible {c:?} in {text:?}"
+        );
+    }
+}
+
+#[test]
+fn escape_sequences_in_captured_data_are_neutralised_in_text() {
+    for format in ["text", "pretty"] {
+        let out = teapot(&["debug", "echo", HOSTILE, "--format", format]);
+        assert_eq!(code(&out), 0);
+        assert_terminal_safe(&out.stdout);
+        assert!(
+            stdout(&out).contains(
+                r"\x1b]0;pwned\x07\x1b[2J\x1b[H\u{9b}31m\x7f\u{202e}gpj.exe\u{e0041}\x0dok"
+            ),
+            "{}",
+            stdout(&out)
+        );
+    }
+    // In one object's fields too, and in error messages on stderr.
+    let out = teapot(&["debug", "echo", HOSTILE, "--one"]);
+    assert_terminal_safe(&out.stdout);
+    let out = teapot(&["debug", "echo", HOSTILE, "--fail", "usage"]);
+    assert_terminal_safe(&out.stderr);
+    // A hostile word in an unknown command is escaped in clap's message too.
+    let out = teapot(&[HOSTILE]);
+    assert_eq!(code(&out), 1);
+    assert_terminal_safe(&out.stderr);
+}
+
+#[test]
+fn raw_opts_out_of_escaping() {
+    let out = teapot(&["debug", "echo", HOSTILE, "--raw"]);
+    assert_eq!(code(&out), 0);
+    assert!(stdout(&out).contains(HOSTILE));
+}
+
+#[test]
+fn json_carries_the_bytes_escaped_by_json() {
+    let out = teapot(&["debug", "echo", HOSTILE, "--json"]);
+    assert_eq!(code(&out), 0);
+    assert_terminal_safe(&out.stdout);
+    let v: Value = serde_json::from_slice(&out.stdout).expect("JSON");
+    assert_eq!(v["echoes"][0]["text"], HOSTILE);
+}
+
+#[test]
+fn json_errors_go_to_stderr_and_stdout_stays_empty() {
+    for args in [
+        &["debug", "echo", "--fail", "usage", "--json"][..],
+        &["nope", "--json"],
+        &["debug", "ecko", "--format=json"],
+    ] {
+        let out = teapot(args);
+        assert_eq!(code(&out), 1, "{args:?}");
+        assert_eq!(stdout(&out), "", "{args:?}");
+        let v: Value = serde_json::from_slice(&out.stderr).expect("one JSON envelope");
+        assert_eq!(v["error"]["code"], 1);
+        assert!(
+            v["error"]["fix"]
+                .as_str()
+                .is_some_and(|f| f.starts_with("teapot "))
+        );
+        assert_eq!(v["advice"], serde_json::json!([]));
+    }
+}
+
+#[test]
+fn format_env_var_and_fields() {
+    let out = Command::new(env!("CARGO_BIN_EXE_teapot"))
+        .args(["debug", "echo", "a"])
+        .env("TEAPOT_FORMAT", "json")
+        .env_remove("FORMAT")
+        .stdin(Stdio::null())
+        .output()
+        .expect("runs");
+    let v: Value = serde_json::from_slice(&out.stdout).expect("TEAPOT_FORMAT=json gives JSON");
+    assert_eq!(v["echoes"][0]["text"], "a");
+    // A bare FORMAT (the conventions' name) is not read.
+    let out = Command::new(env!("CARGO_BIN_EXE_teapot"))
+        .args(["debug", "echo", "a"])
+        .env("FORMAT", "json")
+        .env_remove("TEAPOT_FORMAT")
+        .stdin(Stdio::null())
+        .output()
+        .expect("runs");
+    assert_eq!(stdout(&out), "1  1  a\nNext: teapot debug echo again\n");
+    let out = teapot(&["debug", "echo", "a", "bb", "--fields", "text,id", "--quiet"]);
+    assert_eq!(stdout(&out), "a   1\nbb  2\n");
+}
+
+#[test]
+fn no_arguments_off_a_terminal_prints_the_quick_start() {
+    let out = teapot(&[]);
+    assert_eq!(code(&out), 0);
+    let text = stdout(&out);
+    assert!(text.starts_with("teapot: "), "{text}");
+    assert!(text.contains("--json"));
+    assert!(text.contains("Exit codes: 0 ok"));
+    assert!(!text.contains("debug"));
+}
+
+#[test]
+fn streaming_is_one_item_per_line() {
+    let out = teapot(&["debug", "tail", "a", "b"]);
+    assert_eq!(stdout(&out), "1  1  a\n2  1  b\nsent  2\n");
+    let out = teapot(&["debug", "tail", "a", "b", "--json"]);
+    let lines: Vec<Value> = stdout(&out)
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("JSON line"))
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[2]["tail"]["sent"], 2);
+}
