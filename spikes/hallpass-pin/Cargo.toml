@@ -1,0 +1,17 @@
+# Spike for bn-263. Its own workspace, so it never touches the main one.
+#
+# The absolute path below is a LOCAL STAND-IN until hallpass has a git remote
+# or is on crates.io. It only works on the machine that has the checkout at
+# that revision (df90119121e13205e2a3b69426b4221ae9ef043c). Do not copy it
+# into the main workspace; a relative path breaks inside maw workspaces too.
+[workspace]
+
+[package]
+name = "hallpass-pin"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[dependencies]
+hallpass = { path = "/home/bob/src/hallpass", default-features = false }
