@@ -2807,6 +2807,7 @@ dependencies = [
  "rustls-pki-types",
  "teapot-core",
  "teapot-engine",
+ "thiserror",
  "time",
 ]
 

@@ -18,4 +18,5 @@ rustls.workspace = true
 rustls-pki-types.workspace = true
 teapot-core.workspace = true
 teapot-engine.workspace = true
+thiserror.workspace = true
 time.workspace = true
