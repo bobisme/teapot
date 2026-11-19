@@ -2,13 +2,13 @@
 
 A terminal-native intercepting proxy and web security testing tool. CLI for agents and scripts, TUI for humans, Lua for extension. An alternative to Burp and ZAP that borrows its proxy model from mitmproxy.
 
-Status: M0 (spikes and skeleton) is done; no product code yet. Written 2026-11-18, extended 2026-11-19 (hallpass integration, sections 9.5 to 9.15), then revised the same day after two reviews (`notes/plan.review.1.md`, `notes/plan.review.2.md`); section 16 records what was taken from each. Updated the same day with the M0 results (`notes/m0-spikes.md`). Tracked in bones `bn-2vu` and `bn-353`.
+Status: M0 (spikes and skeleton) is done; no product code yet. Written 2026-11-18, extended 2026-11-19 (hallpass integration, sections 9.5 to 9.15), then revised the same day after two reviews (`notes/plan.review.1.md`, `notes/plan.review.2.md`); section 16 records what was taken from each. Updated the same day with the M0 results (`notes/m0-spikes.md`), and again with the owner's design decisions of 2026-11-19 (listed in 16.4). Tracked in bones `bn-2vu` and `bn-353`.
 
 ---
 
 ## 1. Decisions needed before building
 
-Research turned up five things that need your call (the fifth has five parts). Everything after this section assumes the recommended option for each.
+Research turned up five things that need your call (the fifth has five parts). Everything after this section assumes the recommended option for each. Decisions the owner has taken are marked **Decided** in place and listed in 16.4.
 
 ### 1.1 Both required libraries carry a licence rider naming Anthropic and OpenAI
 
@@ -102,11 +102,13 @@ Three points need your call:
 2. **Traffic teapot only relays.** A browser going through the proxy loads fonts, analytics and CDN scripts from addresses no pass will list. **Recommendation:** the pass always binds traffic teapot originates (replay, crawl, scan, fuzz and the rest). Relayed browser traffic to unlisted addresses is allowed by default and tagged `off-pass`; `pass.relay = "block"` refuses it at the proxy for strict engagements.
 3. **Running with no pass.** hallpass's design says a tool with no pass is "unbound, and should say so itself". **Recommendation:** allowed, shown as `unbound` in the TUI header, in `teapot pass show` and in every job's record; scope is still required for attack traffic. `pass.required = true` in the user config makes every traffic-sending command refuse without one.
 
-4. **Enforcement by playpen.** teapot's own gate is a promise; playpen (`~/src/playpen`) makes the kernel keep it, and also covers what teapot does not control (the browser's own connections, child commands, the `impersonate` backend, teapot's bugs). Running under it has costs: no DNS (names must be pinned), `pass.relay` forced to `block`, nothing outside the sandbox can reach the proxy, Linux only (9.5, "Under playpen"). This recommendation made enforcement the default once the M0 spike showed Chromium and the control socket working inside the sandbox. Spike 5 showed both: Chromium runs headless and headed with its own sandbox on, a host client reaches the engine's control socket through `--expose`, and a clean run drops zero packets (`notes/m0-spikes.md`). **Recommendation, by that rule:** enforcement is the default whenever a pass is attached, `playpen doctor` passes and the platform is Linux, with `--no-enforce` (or `pass.enforce = false`) to opt out. It is the default from the first `--enforce` build in M1, with no opt-in stage. Elsewhere, or when `playpen doctor` fails, teapot runs on its own gate and says so.
+4. **Enforcement by playpen.** teapot's own gate is a promise; playpen (`~/src/playpen`) makes the kernel keep it, and also covers what teapot does not control (the browser's own connections, child commands, the `impersonate` backend, teapot's bugs). Running under it has costs: no DNS (names must be pinned), `pass.relay` forced to `block`, nothing outside the sandbox can reach the proxy, Linux only (9.5, "Under playpen"). This recommendation made enforcement the default once the M0 spike showed Chromium and the control socket working inside the sandbox. Spike 5 showed both: Chromium runs headless and headed with its own sandbox on, a host client reaches the engine's control socket through `--expose`, and a clean run drops zero packets (`notes/m0-spikes.md`). **Recommendation, by that rule:** enforcement is the default whenever a pass is attached, `playpen doctor` passes and the platform is Linux, with `--no-enforce` (or `pass.enforce = false`) to opt out. It is the default from the first `--enforce` build in M1, with no opt-in stage. Elsewhere, or when `playpen doctor` fails, teapot runs on its own gate and says so. **Approved by the owner on 2026-11-19.**
 
 5. **Names on shared addresses.** A pass allows an address, but on a CDN or shared host that address also serves strangers, and teapot can send any `Host` header. hallpass now has an optional per-destination `names` list that only narrows (commit `df90119`, confirmed by reading and by the spike in `spikes/hallpass-pin`). **Decision taken, no longer open:** teapot builds on it, so the owner's whole approval stays in one file. Compared with what teapot asked for: exact names, yes; wildcards, none at all (stricter than the `*.` label asked for, so a tenant with many sub-domains must list each one); address and name in one question with its own refusal codes (`name-required`, `name-not-listed`), yes; an unrestricted destination staying valid, yes. hallpass lower-cases and strips a trailing dot but does not split ports, convert internationalized names or unmap IPv4-mapped addresses, so teapot does that first. Section 9.5 has the details and `notes/hallpass-api.md` the API. The scope-based rule remains for passes whose destination lists no names.
 
-Practical notes: hallpass is version 0.1.0 and `cargo search` does not find it on crates.io, and its repository has no git remote, so teapot cannot yet declare a portable dependency on it. Revision `df90119` is pinned in `spikes/hallpass-pin` with a local absolute path, which builds on 1.100.0; it is proven there only and is not in the main workspace (section 12). Publishing it is a precondition of M1's gate (section 11). `default-features = false` drops clap and is confirmed. It is `MIT OR Apache-2.0` and Unix-only, which matches teapot's Linux and macOS first position.
+Practical notes: hallpass is version 0.1.0 and `cargo search` does not find it on crates.io, and its repository has no git remote. **Decided 2026-11-19:** until hallpass has a git remote or a crates.io release, teapot vendors a read-only snapshot of hallpass at revision `df90119121e13205e2a3b69426b4221ae9ef043c` under `vendor/hallpass` and depends on it by path with `default-features = false`. The snapshot is not edited. A README in `vendor/` records the revision, the source, the licence and how to refresh it. `cargo deny` and the notices file cover its dependencies. A follow-up replaces it with a git dependency pinned by revision (or a crates.io release) once one exists. This removes the block on M1's gate and M2's allocator. `default-features = false` drops clap and is confirmed. It is `MIT OR Apache-2.0` and Unix-only, which matches teapot's Linux and macOS first position.
+
+Where teapot runs hallpass or playpen and reports their result, it translates their exit code 2 ("refused") into its own 4 (section 7). The other tools keep their codes.
 
 ---
 
@@ -260,11 +262,11 @@ Concrete behaviours, each a testable requirement.
 - If port 8080 is taken, teapot uses the next free port and says so.
 - `teapot demo` starts the bundled vulnerable app on loopback and opens the TUI with a checklist tour ("intercept this login", "replay it with `qty=-1`", "scan this form"). Each item ticks off when you do it. This replaces the tutorial video.
 - `teapot proxy qr` (1.1) prints a QR code a phone can scan to reach the setup page (proxy address, CA download, per-platform steps).
-- One stop key, and `teapot stop`, halts every job and all traffic teapot originates.
+- One stop key, and `teapot stop`, halts every job and every send teapot originates. It is one-shot: the browser keeps working, and new commands are accepted at once. A stop by the pass (revoked, window ended, pass unreadable) holds until the pass is valid again and the operator runs `teapot resume` (9.5).
 
 **Intelligent**
 
-- **Scope guess.** The first site you browse is offered as a scope: the exact origin, with including its subdomains as a separate choice. A suggestion colours and filters the view at once, but it does not authorize anything. Attack traffic needs a scope the operator confirmed, with `teapot scope add` or one key in the TUI.
+- **Scope guess.** The first site you browse is offered as a scope: the exact origin, with including its subdomains as a separate choice. A suggestion colours and filters the view at once, but it does not authorize anything. Attack traffic needs a scope the operator confirmed, with `teapot scope add` or one key in the TUI. A send refused for scope, including every send while scope is empty, is one step from working: the TUI asks "Add <host> to scope and send?", and the CLI exits 4 with the exact `teapot scope add <host>` in the error and in `advice`. With a pass attached, `teapot scope add --from-pass` seeds scope from the pass's destination names and `hostname` hints, showing each entry before adding it. Scope is never filled silently.
 - **Noise hiding.** Browser background traffic, telemetry, fonts and static assets are captured but hidden by default. One key toggles them. The status bar shows how many are hidden.
 - **Content understanding.** Bodies are decompressed and pretty-printed by sniffed type, not only by header: JSON, forms, multipart, XML, HTML, JWT, base64-wrapped JSON, GraphQL (operation name shown in the list).
 - **Session detection.** Login requests, session cookies and bearer tokens are recognised and offered as a named session. Expiry is detected from response changes.
@@ -327,6 +329,8 @@ One engine per project, many clients.
 | `teapot-impersonate` | Optional upstream backend with browser TLS and HTTP/2 fingerprints | tokio (private runtime), behind a feature |
 | `teapot-testbed` | A deliberately vulnerable web app for end-to-end tests | asupersync |
 
+`vendor/hallpass` (1.5) is not a workspace crate: it is its own package, excluded from the workspace members, so the workspace's format and lint runs do not touch it. `teapot-engine` depends on it by path.
+
 The split keeps everything that parses hostile input free of async code, so it can be fuzzed and property-tested directly, and keeps frankentui in one crate. asupersync reaches four crates, as the table shows (see 1.1). `teapot-testbed` is built up milestone by milestone (section 11), not at the end.
 
 ### 5.3 Dependencies
@@ -345,7 +349,7 @@ Versions current on crates.io on 2026-11-18. Pin the two pre-1.0 libraries exact
 | HTTP/1 header parsing | `httparse 1.10` with its lenient options, wrapped by our codec | Falls back to our own scanner when it refuses |
 | HTML | `html5ever` (via `scraper`) | Crawler, form extraction, reflection context |
 | Compression | `flate2`, `brotli`, `zstd` | Size-limited decoders |
-| Engagement rules | `hallpass` 0.1.0, `default-features = false` | Not publishable yet: no remote (1.5, 12). Pinned revision `df90119`. Brings `time`, `toml`, `sha2`, `serde`, `serde_json`, `thiserror` |
+| Engagement rules | `hallpass` 0.1.0, `default-features = false` | Vendored at revision `df90119` under `vendor/hallpass` and used by path until hallpass has a remote or a release (1.5, 12). Brings `time`, `toml`, `sha2`, `serde`, `serde_json`, `thiserror` |
 | Misc | `serde`, `serde_json`, `url`, `regex`, `publicsuffix`, `blake3`, `toml` | |
 | Logging | `tracing`, `tracing-subscriber` | Structured, to a size-capped rotating file; credential headers masked |
 | After the first release (M6.5, M7) | A QR encoder; a YAML parser for OpenAPI and Nuclei templates (`serde_yaml` is unmaintained); RSA and ECDSA signing for the JWT workbench (`ring` is already in the tree through rustls) | Chosen and compile-tested at the start of the milestone that needs them |
@@ -365,7 +369,7 @@ Optional `impersonate` feature (decision 1.4): `wreq 6` and `wreq-util 3` (both 
   - A client disconnect is not noticed by the runtime. The connection task must watch the client for the whole upstream wait, head and body, and every upstream read needs an idle timeout from the `Cx` timer. Spike 1's handler watched only during the head; spike 4 found it parked forever on a mid-body stall.
   - A cancelled read or write returns `io::ErrorKind::Interrupted`. It means "stop", never "retry"; a std-style retry loop would hang a cancelled task.
   - A TLS peer that closes without close_notify gives `UnexpectedEof`. Between messages that is a clean end; browsers do it routinely.
-  - One `ChildRegion` for all connections was measured. A region per connection was not; measure it before adopting it.
+  - One `ChildRegion` for all connections was measured. A region per connection was not. **Decided 2026-11-19:** one region per connection is the default design, because it is what makes cancellation of one connection correct. The listener work measures its overhead against one shared region on spike 1's load shape and falls back to a shared region only if the cost is above 5 % of throughput.
 - **Store writer thread**: owns the write connection. Receives batches from the event bus and commits every 50 ms or 500 events. Readers use their own WAL connections and keep read transactions short (never across a UI frame or an idle `tail` wait), so the WAL can be checkpointed; the writer checkpoints periodically and truncates on clean shutdown.
 - **Indexer thread**: full-text indexing, behind the writer and never inside its commit (6.6).
 - **Lua hook thread**: one Lua state for the synchronous proxy hooks only. The engine sends a hook call and awaits a reply with a deadline (section 8).
@@ -500,6 +504,13 @@ A stage may edit the message, answer it locally, drop it, or tag it. Every edit 
 
 The decision is taken on the final request, immediately before it is written, including when the connection comes from the pool.
 
+**Edits to relayed traffic (decided 2026-11-19).** An edited request is teapot's act, so it must pass the scope check and the pass check (address and names), but it does not spend a pass unit. The `requests` ceiling counts requests teapot generates (replay, send, crawl, scan, fuzz), not edits to a request a client was sending anyway.
+
+- A rule with no filter applies to in-scope traffic only, as if its filter were `in:scope`.
+- A rule the operator explicitly aims at an out-of-scope host is refused when it is added, with a message naming the fix (`scope add`).
+- A rule that changes the destination (`map-remote`) makes a new request in every sense: scope, pass, and one unit.
+- An intercept edit follows the same rule as a content edit (scope and pass, no unit), unless it changes the destination; then it is a new request and spends one unit.
+
 ### 6.6 Storage
 
 A project is a directory:
@@ -544,7 +555,7 @@ Follows the repository's CLI conventions (`.agents/edict/design/cli-conventions.
 | 3 | A gate failed: findings at or above `--fail-on`, or a run too incomplete to judge (9.15) |
 | 4 | Refused by scope, pass or policy lock |
 
-JSON output carries a stable `reason` beside the code. One thing to settle with the sibling tools: hallpass and playpen use 2 for "refused" and 1 for every other error, which is neither this table nor the repository convention.
+JSON output carries a stable `reason` beside the code. hallpass and playpen use 2 for "refused" and 1 for every other error. **Decided 2026-11-19:** teapot keeps these five codes. Where teapot wraps hallpass or playpen and reports their result, it translates their 2 ("refused") into 4. The other tools do not change.
 
 **Destructive commands**, by the convention's levels:
 
@@ -561,7 +572,8 @@ teapot guide [topic]                     task-oriented walkthroughs for agents a
 teapot schema [command]                  JSON schema of any command's arguments and output
 
 teapot demo                              vulnerable practice app plus a guided tour
-teapot stop                              halt every job and all traffic teapot originates
+teapot stop                              halt every job and originated send, once; the browser keeps working
+teapot resume                            lift a pass stop once the pass is valid again; exit 4 while it is not
 
 teapot proxy start|stop|status           run the engine headless; --listen, --mode, --detach
 teapot proxy qr                          QR code for phone setup (1.1)
@@ -592,6 +604,7 @@ teapot intercept queue resume|drop <id>  resume with optional --set / --header /
 teapot rules add|list|remove|toggle      block, map-remote, map-local, set-header, replace
 
 teapot scope add|remove|list|clear|suggest
+teapot scope add --from-pass             seed scope from the pass's names and hostname hints, each shown first
 teapot sitemap show [host]               tree, or --json
 teapot params list [filter]              every parameter seen, with locations and sample values
 teapot params discover <id|url>          guess unlisted parameters, headers and cookies
@@ -827,7 +840,7 @@ Limits, stated plainly: this handles fingerprint checks and JavaScript interstit
 
 A hallpass pass is the written approval for a test as a TOML file: who approved it, literal addresses with protocol and ports, a validity window, a `revoked` marker, and named ceilings with a ledger beside the file that counts spends across processes. teapot is a consumer of it through the `hallpass` library. Decisions for you are in 1.5.
 
-**Attaching.** `teapot pass attach engagement.pass.toml` records the path in the project config. `--pass <file>` and `TEAPOT_PASS` do the same for one run. teapot never writes the pass. `teapot pass show` prints what `hallpass status` prints (owner, reference, window, destinations, counters) plus how teapot is applying it.
+**Attaching.** `teapot pass attach engagement.pass.toml` records the path in the project config. `--pass <file>` and `TEAPOT_PASS` do the same for one run. teapot never writes the pass. `teapot pass show` prints what `hallpass status` prints (owner, reference, window, destinations, counters) plus how teapot is applying it. When the pass file has been edited in a way that would widen what the engine allows, `pass show` says a newer pass is waiting and what would change at the next start.
 
 **The gate.** hallpass authorizes addresses, never names, so the check sits where teapot opens a connection:
 
@@ -852,29 +865,40 @@ A hallpass pass is the written approval for a test as a TOML file: who approved 
 
 One gate covers every backend. Through an upstream proxy, teapot resolves the name itself and asks the proxy to `CONNECT` to the permitted address. Some corporate proxies refuse a bare address or have their own view of DNS; then the request fails with that explanation, and teapot does not fall back to asking the proxy by name. The `impersonate` backend has `wreq`'s own redirect following switched off, so every hop comes back through the gate, and is handed the address the same way; whether `wreq` lets us pin the address per request is to be confirmed when that backend is built. If it does not, hosts under a pass use that backend only under playpen (below), where the kernel holds it to the pass, and otherwise stay on the native backend.
 
-**What is bound.** Originated traffic, as defined in 6.5, is always bound: replay, `requests send`, scan, fuzz, race, macros, minimiser, parameter discovery, every M7 probe, everything a job's browser sends (crawl, clearance solving), and any relayed request that teapot edited. Traffic it relays unchanged for your own browser follows `pass.relay` (decision 1.5): allowed and tagged `off-pass` by default, refused with a local 403 that names the address when set to `block`.
+**What is bound.** Originated traffic, as defined in 6.5, is always bound: replay, `requests send`, scan, fuzz, race, macros, minimiser, parameter discovery, every M7 probe, everything a job's browser sends (crawl, clearance solving), and any relayed request that teapot edited (an edit is checked for scope and pass but spends no unit unless it changes the destination, 6.5). Traffic it relays unchanged for your own browser follows `pass.relay` (decision 1.5): allowed and tagged `off-pass` by default, refused with a local 403 that names the address when set to `block`.
 
 **The window and revocation.**
 
 - A job does not start unless `check_window` passes. teapot schedules its own stop of all originated traffic a little before `valid_until` (for example 2 s), not at it: under playpen the window end is a timer, and SIGTERM arrived 38 ms after `valid_until` in spike 5, so a stop at `valid_until` would race it.
 - Each request passes its timeout as the `needed` time, so nothing is sent that could still be running when the window closes.
-- The pass is re-read every second while the engine runs, and edits are judged by playpen's rules so the two tools never disagree:
-  - a pass that permits nothing (revoked, expired, not yet valid, unreadable, invalid) stops every job and all originated traffic, with the reason;
-  - a changed `id` or owner, or a change to any destination in use, does the same;
-  - any other edit is reported once and the engine carries on under the destinations and end time loaded at start. A new destination or a later `valid_until` applies from the next engine start. Ceilings are the exception: hallpass reads them under the ledger lock at each spend, so a raised or lowered total applies at once.
-- One second, against playpen's two, so that under playpen teapot normally stops itself and records why before playpen's SIGTERM arrives. Normally, not always: the two polls are not aligned, so the SIGTERM path (below) must be complete on its own.
+- The pass is re-read every second while the engine runs. Edits are judged as follows (decided 2026-11-19):
+  - a pass that permits nothing (revoked, expired, not yet valid, unreadable, invalid) stops every job and all originated traffic, with the reason. A changed `id` or owner is treated as an invalid pass for this engine, since it is no longer the approval the engine started under;
+  - an edit that narrows (a name removed from a destination's list, a destination removed or changed, a lower ceiling, an earlier `valid_until`) does not stop the engine. It takes effect on the next request: pooled connections for a removed name or address are dropped, and further requests to it are refused;
+  - an edit that widens (a name or destination added, a higher ceiling, a later `valid_until`) is ignored until the next engine start, matching playpen's rule that what is allowed is fixed at start. `pass show` says a newer pass is waiting and what would change;
+  - so from M2 the gate asks two questions per request: the pass loaded at start and the latest valid pass the watch read must both allow it. M1 loads the pass once at start and has no watch;
+  - stops are reserved for revocation, the end of the window, and a pass that is unreadable or invalid.
+- Ceilings: hallpass reads them under the ledger lock at each spend, so a lowered total applies at the next block spend. A raised total is ignored: the allocator never draws past the total loaded at start.
+- One second, against playpen's two, so that under playpen teapot normally stops itself and records why before playpen's SIGTERM arrives. Normally, not always: the two polls are not aligned, so the SIGTERM path (below) must be complete on its own. playpen still stops the engine when a destination in use is changed or removed, where teapot alone would only narrow; that SIGTERM path covers it.
 - This judgement exists today inside playpen (`pass::PassWatch`). Two consumers should not each carry a copy; moving it into the hallpass library is the better home, and is a change to ask for there.
 - So the kill switch for a whole engagement is one line in the pass, `revoked = true`, and it stops every hallpass-aware tool, not only teapot. `teapot stop` is the local one.
 
-**Ceilings.** teapot spends one counter, `requests`: one unit per request it originates. If the pass lists `requests`, it is enforced; if the pass has no such counter, the owner set no request limit and nothing is spent.
+**Stop and resume (decided 2026-11-19).**
+
+- An operator stop (`teapot stop`, the stop key) is one-shot. It halts jobs and originated sends in flight. Relayed traffic is not stopped and follows `pass.relay`, so the browser keeps working. New commands are accepted at once.
+- A pass stop (revoked, window ended, pass unreadable or invalid) latches. It holds until the pass is valid again and the operator runs `teapot resume`. No restart is needed.
+- `teapot resume` is a mutating command. It re-reads and re-checks the pass and is refused with exit 4 while the pass is still invalid. It widens nothing, so the policy lock (section 13) does not refuse it. Since a later `valid_until` is ignored until restart, a stop at the end of the window cannot be resumed; it needs a new engine start.
+
+**Ceilings.** teapot spends one counter, `requests`: one unit per request it generates (replay, `requests send`, crawl, scan, fuzz and the other jobs) and per relayed request whose destination it changed (`map-remote`, or an intercept edit of the destination). An edit to a request a client was sending anyway spends nothing (6.5). If the pass lists `requests`, it is enforced; if the pass has no such counter, the owner set no request limit and nothing is spent.
 
 - A hallpass spend takes a file lock, re-reads the pass, verifies the whole ledger and syncs to disk. That is right for six phone calls and too slow per request for a fuzzer, so the engine keeps one allocator for all jobs: it draws from hallpass in blocks (for example 100, shrinking as the ceiling nears) and hands exact units to whichever job asks, so several small jobs do not each strand most of a block. Single replays spend 1.
 - A command that needs a known number of requests at once reserves them all first: `flows race --times 20` obtains 20 units before it opens a connection, so a race is never half-run when the ceiling arrives.
 - A block that is not used up stays spent. hallpass has no refund, and the count erring high is the safe direction.
 - When the ceiling is reached the job stops with the hallpass refusal message. The TUI header and `jobs list` show what is left.
 - Each block spend also re-checks window and revocation under the lock, which is a second path for revocation to land.
+- The allocator's `expect_digest` is the digest of the pass the watch last accepted, not the one loaded at start, so an edit that narrows or is ignored does not stop spending.
+- Spending under playpen is expected to work: playpen keeps the host's file tree and replaces only the runtime directory, and hallpass writes the ledger beside the pass and its witness under `$XDG_STATE_HOME/hallpass` (default `~/.local/state/hallpass`). It has never been run. The allocator's acceptance tests include a real `spend` inside the sandbox.
 
-**Scope and pass together.** Scope is host and path patterns and says what is interesting. The pass is addresses and says what is permitted. Attack traffic needs both. The pass's `hostname` fields grant nothing but are a good guess, so `teapot scope suggest` offers them. `teapot pass check <url>` explains a refusal in one line: which address the name resolved to and which rule refused it.
+**Scope and pass together.** Scope is host and path patterns and says what is interesting. The pass is addresses and says what is permitted. Attack traffic needs both. The pass's `hostname` fields grant nothing but are a good guess, so `teapot scope suggest` offers them, and `teapot scope add --from-pass` adds them together with the destinations' `names`, showing each entry before it is added. `teapot pass check <url>` explains a refusal in one line: which address the name resolved to and which rule refused it.
 
 **Evidence.** Every job and every audit-log entry records the pass ID and digest in force. Reports (`findings export`) open with the approval: owner, reference, operator, window, digest.
 
@@ -890,7 +914,7 @@ playpen run --pass <attached pass> [--only <labels>]
             -- teapot …
 ```
 
-This launch is the default when a pass is attached, `playpen doctor` passes and the platform is Linux (1.5 point 4). The launcher creates the control socket directory on the host first, since it cannot be created from inside. After the engine exits it reads the report, prints the drop list, and treats exit 137 with `stopped_by_pass` or `stopped_by_until` as a stop by the owner, with the reason.
+This launch is the default when a pass is attached, `playpen doctor` passes and the platform is Linux (1.5 point 4, approved by the owner on 2026-11-19); `--no-enforce` opts out. playpen's exit code 2 ("refused") is reported as teapot's 4 (section 7). The launcher creates the control socket directory on the host first, since it cannot be created from inside. After the engine exits it reads the report, prints the drop list, and treats exit 137 with `stopped_by_pass` or `stopped_by_until` as a stop by the owner, with the reason.
 
 What each tool does for the other:
 
@@ -910,7 +934,7 @@ What changes inside the sandbox, and how teapot handles each:
 | Clients outside only send commands | `teapot run -- cmd` typed outside would run `cmd` outside the sandbox | Under enforcement, `teapot run` from outside is refused and says to start it from a shell inside. `teapot browser` is unaffected because the engine starts it |
 | A headed browser needs the display socket | `teapot browser` shows nothing | The launcher adds `--display`. Headless crawling needs nothing |
 | Loopback destinations in a pass are refused by playpen, and the host's own LAN address is the sandbox's own address inside (pasta copies it) | A local practice target cannot be enforced, on loopback or on the host's LAN address | `--only` leaves the label out, or run without enforcement. `teapot demo` needs no pass and no playpen |
-| Rules and end time are fixed at start | A widened pass does not apply to the running engine | Same rule in teapot (above), so the two always agree |
+| Rules and end time are fixed at start | A widened pass does not apply to the running engine | Same rule in teapot (above). They differ on narrowing: teapot applies it on the next request without stopping, while playpen stops the engine when a destination in use changes. teapot's SIGTERM path handles that stop |
 | Revocation, and the end of the window, bring SIGTERM, then SIGKILL after 3 seconds | The engine may be killed mid-write | Measured: SIGTERM 1.0 s after a revoking edit (up to about 2 s, playpen's poll) and 38 ms after `valid_until`; SIGKILL exactly 3 s later; playpen exits 137. teapot stops itself before `valid_until` (above). On SIGTERM: stop traffic, flush the store, exit, well inside 3 seconds. SQLite's WAL keeps the project consistent even if killed |
 | playpen does not enforce a destination's `names` | Under enforcement, a wrong `Host` to an allowed address still leaves the sandbox | playpen says so at start. The name checks above stay teapot's alone |
 | An upstream proxy is one approved address | playpen sees only the proxy; where it forwards is invisible | teapot's gate still checks the real target. Stated in `pass show` when both are in use |
@@ -1110,7 +1134,7 @@ Design:
 - The bridge thread receives engine events, applies them to the store, and keeps at most one `Dirty` message outstanding: it sends another only after the UI has acknowledged the last, and the UI then looks at the store's current revision. A stalled UI therefore holds one message, not one per frame, and the engine never blocks on the UI. With 0.7.0's unbounded channel this rule is required.
 - The UI acknowledges a Dirty **before** reading the store, so a commit that races the read raises a fresh Dirty instead of being lost.
 - An attached client that falls behind resumes from the last revision it saw, or reloads a snapshot if there is a gap.
-- The TUI runs a 33 ms tick while flows are arriving or a job is live. Each tick redraws, which costs about 3 % of one core at 160x48 on the M0 machine even when nothing changed. When idle it drops to a slow tick, which is then also the worst-case delay before an engine event is shown: 250 to 500 ms would cost well under 1 %. The exact idle period trades latency against CPU and is settled in M2 (16.4).
+- **Adaptive tick (decided 2026-11-19).** The TUI ticks every 33 ms while flows are arriving or within one second of input, and every 250 ms when idle. Each tick redraws, which costs about 3 % of one core at 160x48 on the M0 machine even when nothing changed. The idle tick is also the worst-case delay before an engine event is shown; 250 ms should cost well under 1 %. The M2 measuring task confirms these numbers before they are fixed; it no longer chooses the policy.
 - Flow details and bodies are fetched on demand through `Cmd::task`.
 - All engine logging goes to a size-capped rotating file under the user's state directory and to an in-app log view, as structured events with cookie and authorization values masked. Nothing else may write to the terminal (frankentui's one-writer rule).
 - **Health.** `teapot proxy status --json` reports, from lock-free counters: client connections, pooled upstream connections, writer queue depth and commit lag, indexing backlog, hook latency, active jobs, disk use against budget, what is left of the pass window and ceiling, and the last playpen drop count. The TUI header shows a marker when any of them is unhealthy.
@@ -1146,12 +1170,12 @@ Two names for what ships: M1 and M2 together are the **capture preview** (HTTP/1
 **M1. Capture.** Headless proxy and read-only CLI.
 
 - HTTP/1 codec with fuzz target, including the framing rules and limits of 6.2; it hands back the bytes it read ahead. Regular proxy mode, TLS interception (bare-IP targets included; per-connection server config, own client config, fixed-length serials, 6.3), CA commands, pass-through, WebSocket relay.
-- Connection task to the rules of 5.4: explicit worker count and listener backlog, the client watched for the whole upstream wait, idle timeouts on upstream reads, `Interrupted` as cancellation, `UnexpectedEof` between messages as a clean end. Decide what the client sees when the upstream resets mid-response (a 502 before any byte is relayed, an abort after).
+- Connection task to the rules of 5.4: one region per connection, with its overhead measured against a shared region (fall back only above 5 % of throughput), explicit worker count and listener backlog, the client watched for the whole upstream wait, idle timeouts on upstream reads, `Interrupted` as cancellation, `UnexpectedEof` between messages as a clean end. Decide what the client sees when the upstream resets mid-response (a 502 before any byte is relayed, an abort after).
 - Lab test harness for the engine (section 14), about 3.5 days: a lab driver with a seed guard (asserts the report's seed, so `ASUPERSYNC_LAB_TEST_SEED` and `ASUPERSYNC_WORKERS` cannot silently override a seed loop) and immediate deadlock detection; a virtual resolver behind a `Resolve` trait; a clock adapter (a `Clock` trait giving UTC from `Cx::now()`, used by the pass gate, the minter and a rustls `TimeProvider`); a byte-counting virtual network keyed by address; a fault wrapper (reset, stall, abrupt close, short I/O at seeded or chosen points, an early-ClientHello client); an Ed25519 test PKI with fixed-length serials. The engine is generic over stream, dialer, resolver and clock, and the connector dials a checked `SocketAddr`, never a name.
 - The two-phase pipeline of 6.5, with streaming, from the start: server-sent events, chunked streams, large bodies, `100-continue`.
 - Store and writer: the write order, completeness states, disk budget and bounded queues of 5.4 and 6.6. Background indexer. Storage benchmark.
 - Command registry and control socket, with the engine lock and handshake of 5.1. Exit codes. Logging and `proxy status` health.
-- The upstream connector with the hallpass gate (9.5) built in from the first commit: resolve, ask, connect to the permitted address; name canonicalization, including the choice of a UTS 46 (IDNA) library for wire names. `pass attach|show|detach|check`, relay policy, `off-pass` tagging, the policy lock (section 13). Everything later that sends traffic inherits it. Precondition: hallpass is published to a git remote or crates.io, so the gate crate can declare a portable dependency (16.4).
+- The upstream connector with the hallpass gate (9.5) built in from the first commit: resolve, ask, connect to the permitted address; name canonicalization, including the choice of a UTS 46 (IDNA) library for wire names. `pass attach|show|detach|check`, relay policy, `off-pass` tagging, the policy lock (section 13). Everything later that sends traffic inherits it. hallpass comes from the vendored snapshot at `df90119` under `vendor/hallpass` (1.5); a follow-up replaces it with a pinned git or crates.io dependency when one exists.
 - Pinned names (`hosts`). `--enforce` launcher for playpen, on by default where 1.5 point 4 says: the exposed control socket directory (0700, created by the launcher) and socket (0600), the report read after exit, `egress-blocked` classification of `EHOSTUNREACH`, `ENETUNREACH` and `EPERM`, the "pin it" message on `EAI_NONAME`, teapot's own stop before `valid_until`, clean exit on SIGTERM.
 - `proxy`, `flows list|show|tail|export`, `browser`, `run`, `ca`, `doctor`, `config`, `guide`, `schema`, `projects backup|verify`. `doctor` checks the reactor with `io_reactor_capability_snapshot().backend()` (10.3). `browser` uses the flag list of 9.1, clears the display variables when headless, redirects crashpad (to be tested), and its job listener refuses Chromium's leftover Google `CONNECT`s.
 - Filter language (parser, predicate, SQL compilation).
@@ -1161,11 +1185,12 @@ Two names for what ships: M1 and M2 together are the **capture preview** (HTTP/1
 **M2. Manipulate.** TUI and the mutating commands.
 
 - Scope first: `scope add|remove|list|clear`, confirmation in the TUI, and provenance (6.5). Nothing in this milestone sends or edits before these exist.
-- Pass window, revocation watch and `requests` spending through the shared allocator. `teapot stop`. Pass line in the header.
-- TUI: flow table, message view, filter bar with completion, palette, help, and our own mouse hit testing (10.2). Switch `teapot-tui` from the `ftui` facade, which the M0 skeleton depends on, to the `ftui-*` crates with the native backend (10). Settle the idle tick period against idle CPU (10.3).
-- `flows replay` (and `--raw`), `requests send`, `flows diff`, `intercept`, `rules`, `decode`/`encode`.
+- Scope refusals one step from the fix: the TUI's "Add <host> to scope and send?" dialog, exit 4 with the exact `scope add` command, and `scope add --from-pass` (4).
+- Pass window, revocation watch (narrowing applies, widening waits for restart) and `requests` spending through the shared allocator, including a real spend under playpen. `teapot stop` and `teapot resume` (9.5). Pass line in the header.
+- TUI: flow table, message view, filter bar with completion, palette, help, and our own mouse hit testing (10.2). Switch `teapot-tui` from the `ftui` facade, which the M0 skeleton depends on, to the `ftui-*` crates with the native backend (10). The adaptive tick of 10.3, with its numbers confirmed by measurement.
+- `flows replay` (and `--raw`), `requests send`, `flows diff`, `intercept`, `rules`, `decode`/`encode`. Rules and intercept edits follow 6.5: scope and pass checked, no unit unless the destination changes, and a rule with no filter limited to in-scope traffic.
 - Request editor and intercept editor in the TUI. Attached mode. Quit behaviour (5.1).
-- Exit: a manual test session (intercept, edit, replay, compare) can be done entirely in the TUI or entirely from the CLI; an edited request to an out-of-scope host is refused in both.
+- Exit: a manual test session (intercept, edit, replay, compare) can be done entirely in the TUI or entirely from the CLI; an edited request to an out-of-scope host is refused in both. (This still holds under the 2026-11-19 decision on edits: an edit spends no unit but is still checked for scope.)
 
 **M3. Extend.** Lua.
 
@@ -1201,7 +1226,7 @@ Two names for what ships: M1 and M2 together are the **capture preview** (HTTP/1
 - Performance pass. Packaging (binaries, with the licence rider). Documentation.
 - Exit: the first packaged release. The feature tables in section 3 are checked against the built binary, supported platforms and known limits are written down, and the M2 manual session is repeated on the installed binary.
 
-**M6.5. Release 1.1.** Six features that nothing else depends on, moved out of the first release so that it ships sooner and deeper. Any one can be pulled forward if an engagement needs it.
+**M6.5. Release 1.1.** Six features that nothing else depends on, moved out of the first release so that it ships sooner and deeper. **Decided 2026-11-19:** they stay out of the first release.
 
 - API import, inference and diff (9.11).
 - Hidden parameter discovery (9.13).
@@ -1230,7 +1255,7 @@ Later still: deeper browser-crawl state exploration, server-side replay, automat
 | asupersync's stable support is tested upstream on 1.95 and 1.99; it builds on 1.100 today | A compiler upgrade could break the build | Pin the toolchain in `rust-toolchain.toml`; CI builds on it |
 | asupersync falls back silently to timer-paced polling if its reactor fails to start | Proxy runs, with higher unloaded latency (spike 1: p50 41 µs against 17 µs) | `doctor` and startup check read `io_reactor_capability_snapshot().backend()`; the API tells the two cases apart (spike 1) |
 | asupersync pulls a large dependency tree (crypto, protobuf, actors, RaptorQ) | Long builds, large binary, wide audit surface | Minimal features; `sccache`. Measured in M0: workspace cold build about 1 min 34 s, spike 1's cold release build 113 s, stripped proxy binary 6.3 MiB |
-| One rustc process peaks at 11.5 GB in a cold release build (spike 1) | Hosted CI runners with about 7 GB may fail or swap | Check before relying on hosted runners; limit `-j` or tune `codegen-units` in CI if needed |
+| One rustc process peaks at 11.5 GB in a cold release build (spike 1) | Hosted CI runners with about 7 GB may fail or swap | CI has now run for the first time (pushing `main` after merges is allowed, 16.4); read its result and limit `-j` or tune `codegen-units` if needed |
 | asupersync defaults that do not fit a server: 4 workers whatever the machine, listen backlog 128 | Too few workers on a large machine; SYN retransmits under bursts (p99 about 1 s at 500 connections) | Set both explicitly (5.4) |
 | A client disconnect is not seen by asupersync on its own | A connection task parks on a stalled upstream after its client left (spike 4) | Watch the client for the whole upstream wait, idle timeouts on upstream reads, a lab test for each (5.4, 11) |
 | asupersync idle and light-load CPU | Workers spin and `sched_yield` before parking (spike 3: about 10 M `sched_yield` calls in a busy 47 s run). An idle proxy used 0 CPU (spike 1), but light, bursty load was not measured | Measure in M1 with `proxy status` running and a browser idle on a page |
@@ -1238,7 +1263,7 @@ Later still: deeper browser-crawl state exploration, server-side replay, automat
 | Writing our own HTTP/1 codec | Bugs in a security-critical parser | Sans-io, fuzzed from day one, property tests, corpus from real traffic |
 | HTTP/2 arrives in M6 | Until then the capture preview cannot inspect HTTP/2-only targets (some gRPC) | Stated limitation of the preview; pass-through for those hosts; negotiated protocols checked on the packaged build |
 | rustls has no TLS 1.0/1.1 or legacy ciphers | Cannot intercept very old servers | Stated limitation; pass-through; revisit if it matters in practice |
-| frankentui loop does not wake on external messages (confirmed in 0.7.0, spike 2) | Engine events reach the screen only on the next tick, key or 100 ms poll; the tick that bounds the delay also costs CPU (about 3 % of one core at 33 ms) | 33 ms tick while live, slow tick when idle; the idle period is set in M2 (10.3). The seal approach can wake on a wake fd if this ever matters (1.2) |
+| frankentui loop does not wake on external messages (confirmed in 0.7.0, spike 2) | Engine events reach the screen only on the next tick, key or 100 ms poll; the tick that bounds the delay also costs CPU (about 3 % of one core at 33 ms) | Adaptive tick (decided): 33 ms while flows arrive or within one second of input, 250 ms when idle; M2 confirms the numbers (10.3). The seal approach can wake on a wake fd if this ever matters (1.2) |
 | frankentui 0.7.0's runtime frame has no hit grid | Widget mouse helpers cannot be fed from the runtime | Our own hit testing in `render_backend` (10.2) |
 | frankentui's documentation disagrees with its code in places | Wasted time | Work from source and examples; our own notes in `notes/` |
 | One Lua thread on the hot path | Throughput ceiling when many hooks match; a slow hook delays traffic | Hook filters evaluated in Rust first; hooks may not send or call commands; deadline on every hook; checks run in a second state. Spike 3: p95 round trip 11 to 33 µs, and 50 waiting checks added no measurable delay |
@@ -1248,11 +1273,12 @@ Later still: deeper browser-crawl state exploration, server-side replay, automat
 | Probe-first scanning skips insertion points that show no reaction | A blind-only issue on a silent parameter is missed in `light` and `standard` | `thorough` tests everything; out-of-band checks in M7; the job result counts what was skipped |
 | Active scanning hits the wrong target | Real-world harm | Scope required; hallpass gate on the connected address, window, ceilings and revocation (9.5); rate limits; audit log; `--dry-run` prints the requests |
 | hallpass is 0.1.0, a day old, with open issues on ledger tampering and some IPv6 forms | Its API or format may change; its guarantees are advisory | Same author, so changes are coordinated; one module in `teapot-engine` wraps it; playpen for enforcement |
-| hallpass has no git remote and is not on crates.io | M1's gate cannot declare a portable dependency: a relative path breaks inside maw workspaces and an absolute path is machine-specific | Pinned revision `df90119` is proven in `spikes/hallpass-pin` only; hallpass must be published to a git remote or crates.io before the gate crate depends on it (16.4) |
+| hallpass has no git remote and is not on crates.io | A dependency by path outside the repository breaks inside maw workspaces and on other machines | Decided (1.5): a read-only snapshot at `df90119` under `vendor/hallpass`, used by path, never edited, covered by `cargo deny` and the notices file; replaced by a pinned git or crates.io dependency when one exists. The vendored copy can fall behind hallpass fixes, so it is refreshed deliberately |
 | playpen is also new, and its sandbox changes the ground under teapot (no DNS, no inbound, private runtime directory, Unix sockets denied) | A change in playpen could break the browser or outside clients under enforcement | Spike 5 ran the real binary at `8d659a4`: Chromium with its sandbox, the exposed control socket and pinned names all work, with zero drops. `doctor` runs `playpen doctor`; teapot's own gate works without playpen |
 | playpen's documents lag its code (the Unix-socket default-deny of 2026-11-19 is in the code and commit message, not yet in `docs/spec.md`) | Details in 9.5 may be off | Spike 5 exercised the real binary and 9.5 follows what it did; the launcher is one small module |
 | Chromium's flags change between versions; only Chrome for Testing 147 was tested | A renamed WebRTC switch lets UDP go around the proxy; without playpen nothing would catch it | Flag list in 9.1 tied to a minimum Chromium version and re-checked when it moves; under playpen a drop shows it |
 | hallpass spends are slow by design (lock, full ledger check, sync) | A fuzzer cannot spend per request | One engine-wide allocator drawing in blocks; unused units stay spent |
+| hallpass has never spent inside playpen | Spending under `--enforce` might fail on the ledger or the witness directory | Expected to work (playpen keeps the host's file tree); the allocator's acceptance tests include a real spend in the sandbox (9.5) |
 | A pass lists addresses but most web targets are named and many sit behind CDNs | Legitimate requests refused until the pass lists the right addresses | `pass check` names the refused address; advice to list the origin; relayed traffic not blocked by default |
 | An allowed address is shared with other sites (CDN, shared hosting) | A request with another `Host` reaches someone who approved nothing | Name restriction per destination in hallpass (landed at `df90119`, no wildcards); every wire name checked after teapot's own canonicalization; foreign-`Host` checks skipped there; scope match for destinations without names |
 | The first release still carries a lot | Later delivery; shallow versions of everything | Six self-contained features moved to M6.5; milestone exits are testbed-checked; the testbed is built alongside, not at the end |
@@ -1274,7 +1300,7 @@ Later still: deeper browser-crawl state exploration, server-side replay, automat
 - Listener binds to loopback by default. Binding elsewhere requires an explicit address and prints a warning.
 - Control socket: mode 0600, in a directory of its own (mode 0700, holding nothing else) in the user's runtime directory. Under playpen that directory is exposed to the sandbox, which can then connect to any socket in it (9.5). No TCP control port; remote use goes through SSH (10.4). Clients check the engine's identity before sending anything (5.1).
 - The pass is read-only to teapot. A pass that cannot be read or validated permits nothing, as in hallpass itself.
-- **Policy lock.** An engine started with a pass (`--pass`, `TEAPOT_PASS`, an attached pass, `--enforce`) or with `--lock-policy` fixes its policy for its lifetime: the pass path, `pass.relay`, `pass.required`, enforcement, and script trust. `pass attach`, `pass detach`, `config set pass.*`, `config reload` of those keys, `scripts trust` and `lua eval` are refused with exit 4, from any client. Changing any of them means stopping the engine and starting it again, which is a person's act at a terminal. `--allow-eval` at start-up keeps `lua eval`, with Lua's `os`, `io`, `debug` and native-library loading removed.
+- **Policy lock.** An engine started with a pass (`--pass`, `TEAPOT_PASS`, an attached pass, `--enforce`) or with `--lock-policy` fixes its policy for its lifetime: the pass path, `pass.relay`, `pass.required`, enforcement, and script trust. `pass attach`, `pass detach`, `config set pass.*`, `config reload` of those keys, `scripts trust` and `lua eval` are refused with exit 4, from any client. Changing any of them means stopping the engine and starting it again, which is a person's act at a terminal. `teapot resume` is not refused: it lifts a pass stop only once the pass is valid again and widens nothing (9.5). `--allow-eval` at start-up keeps `lua eval`, with Lua's `os`, `io`, `debug` and native-library loading removed.
 - **What the lock is and is not.** It stops the policy drifting through teapot's own interface, by accident or by an agent's initiative. It is not containment. A process that shares the user's shell can edit files, restart the engine or run another tool. Containing an untrusted agent is playpen's job, or a container's.
 - `teapot demo` binds its vulnerable app to loopback only. `proxy qr` needs the listener on a LAN address; it asks first, serves the setup page under a random path, and the existing non-loopback warning applies.
 - The interaction server (M7) is the one component meant to face the internet. It parses hostile DNS and HTTP, so it gets its own crate, fuzz targets and no access to project data: it stores interactions and nothing else.
@@ -1308,6 +1334,10 @@ Later still: deeper browser-crawl state exploration, server-side replay, automat
   - A name whose answer changes between requests: each request goes to an address that was checked for it.
   - Expiry, `teapot stop` and revocation during a job: bytes already sent are told apart from new sends, and there are no new sends once the engine has seen the stop.
   - Both `pass.relay` settings, each with an untouched relayed request, an edited relayed request, and a request from a job's browser.
+  - Edits (6.5): a content edit to an in-scope request spends no unit; a `map-remote` rule and an intercept edit of the destination spend one; an edit to an out-of-scope request is refused; a rule with no filter does not touch out-of-scope traffic; `rules add` aimed at an out-of-scope host is refused with the fix.
+  - Empty scope: an originated send exits 4 with the exact `scope add` command; `scope add --from-pass` shows each entry before adding it.
+  - Pass edits (9.5): a removed name drops its pooled connections and refuses the next request without a stop; an added name, destination, higher ceiling or later `valid_until` changes nothing until restart and `pass show` reports it waiting.
+  - Stop and resume: an operator stop leaves relayed traffic flowing and accepts new commands at once; a pass stop holds until the pass is valid again and `teapot resume` is run; `resume` exits 4 while the pass is invalid and is not refused by the policy lock.
   - hallpass's injected clock makes the window cases deterministic.
 - **Proxy behaviour:** an event stream delivered chunk by chunk while still open; `HEAD` with a non-zero `Content-Length`; `Expect: 100-continue`; `Proxy-Authorization` absent upstream; a bare-IP HTTPS target; conflicting length headers refused with nothing forwarded and no tunnel opened; a body cut short mid-stream; a decompression bomb; a request aimed at teapot's own listener.
 - **Storage:** kill the writer between blob and row, fill the disk, reopen, back up and restore; `projects verify` passes each time and no row points at a missing blob. A stalled writer and a stalled UI at 5,000 events a second stay inside their memory budgets, and `teapot stop` still acts.
@@ -1347,6 +1377,7 @@ Facts the plan relies on, and how each was established.
 | 18 crates declare the rider; cargo-about cannot emit a `LicenseRef` text | `deny.toml`, `about.hbs` and `docs/licensing.md`, built in M0 |
 | hallpass is not on crates.io | `cargo search hallpass` returned nothing, 2026-11-19 |
 | hallpass has no git remote | `git remote -v` in `~/src/hallpass` is empty, 2026-11-19 |
+| hallpass writes its ledger beside the pass and a witness under `$XDG_STATE_HOME/hallpass` (default `~/.local/state/hallpass`); playpen keeps the host's file tree and replaces only the runtime directory, so a spend inside the sandbox should work | Stated with the decision of 2026-11-19 (16.4). Not run: the M2 allocator's acceptance tests perform a real spend inside the sandbox |
 | hallpass at `df90119`: `permits_named`, `HostName`, `MAX_NAMES`, refusal codes and canonical-name rules as in 9.5; builds on 1.100.0 with `default-features = false` | Read `src/` and `docs/`; `spikes/hallpass-pin` has ten passing tests against it (bn-263) |
 | Nuclei template format, race techniques (last-byte sync, single-packet), smuggling variants, parameter-guessing by batching | From memory, not re-read for this plan; each is re-checked when its milestone starts |
 | asupersync nightly gates limited to `simd-intrinsics` and `nightly-outcome-try` (probe-disabled on stable) | Source read by a research agent; consistent with the spike |
@@ -1412,7 +1443,7 @@ Of 22 changes, 18 were accepted (five of them with a detail noted below) and 4 w
 
 **Change 7.** The structure is taken (headers as one blob, hot fields as columns, body index keyed by hash and built off the commit path, short read transactions). The throughput and size figures in the review are estimates; the M1 benchmark replaces them.
 
-**Change 9, open point.** The five exit codes are taken. They extend this repository's convention (1 usage, 2 system). hallpass and playpen use 2 for "refused" and 1 for every other error, which matches neither. The three tools should agree; which way is the owner's call and is not settled here.
+**Change 9, open point.** The five exit codes are taken. They extend this repository's convention (1 usage, 2 system). hallpass and playpen use 2 for "refused" and 1 for every other error, which matches neither. The three tools should agree; which way is the owner's call and is not settled here. Settled 2026-11-19: teapot keeps its five codes and translates the other tools' 2 into 4 where it wraps them (16.4).
 
 **Change 10.** The pass marks are in M0, stated as budgets. One was changed: "at least twice mitmproxy's throughput" became "no slower than mitmproxy, and at least 1,000 requests a second", because there is no evidence yet for a factor of two and a mark nobody believes is not a gate. The six self-contained features moved to M6.5 as proposed.
 
@@ -1425,18 +1456,26 @@ Of 22 changes, 18 were accepted (five of them with a detail noted below) and 4 w
 | The Lua thread | Forbid waiting calls in hooks; deadline | Split hooks from checks; coroutines | Both; they are the two halves of one fix |
 | Browser traffic provenance | Carry origin through the engine; stricter when unsure | Give each managed browser its own listener | Both; the listener is how the origin is known |
 
-### 16.4 Still open after the reviews
+### 16.4 Still open, and decided on 2026-11-19
 
 These need the owner, and no review could settle them:
 
-- The licence rider (1.1) was decided on 2026-11-19 and is no longer open.
-- The hallpass and playpen decision (1.5). Part 5 (names) is closed: hallpass has the field, without wildcards. The other parts stand.
-- hallpass has no remote and is not on crates.io, so M1's gate cannot declare a portable dependency until it is published to one. This is a precondition of the gate in M1. Pinned revision `df90119` is proven only in `spikes/hallpass-pin`, with a local absolute path. Also for the hallpass project (`notes/hallpass-api.md`): moving playpen's pass-watch edit judgement into the library, and the exit codes.
-- Exit codes across teapot, hallpass and playpen.
-- Whether any of the six M6.5 features should come back into the first release.
-
-Added after M0 (`notes/m0-spikes.md`):
-
-- The enforcement default (1.5 point 4) followed the plan's own rule: spike 5 met the stated condition, so the recommendation is now enforcement on by default when a pass is attached, `playpen doctor` passes and the platform is Linux, with `--no-enforce`. It is still part of the 1.5 recommendations above, which the owner has not approved as a whole.
-- The TUI's idle tick period against idle CPU: a shorter tick shows engine events sooner and costs more CPU (33 ms costs about 3 % of one core). Decide in M2 (10.3).
+- The hallpass and playpen decision (1.5), points 1 to 3 (what a pass covers, relayed traffic, running with no pass). Point 4 (enforcement) was approved and point 5 (names) closed; see below.
+- For the hallpass project (`notes/hallpass-api.md`): moving playpen's pass-watch edit judgement into the library.
 - `cargo deny` does not run locally through the mise shim until a cargo-deny version is set in mise. CI runs `just deny` meanwhile.
+
+**Decided 2026-11-19.** The owner accepted each of these; the sections named carry the detail.
+
+- Licence rider: both libraries accepted, the rider kept out of teapot's own licence (1.1).
+- Edits to relayed traffic: checked for scope and pass, no unit spent; a rule with no filter acts on in-scope traffic only; a rule aimed at an out-of-scope host is refused; `map-remote` and an intercept edit of the destination are new requests and spend one unit (6.5, 9.5).
+- Empty scope: the refusal stays and the fix is one step: a TUI confirm dialog, exit 4 with the exact `scope add` command, and `scope add --from-pass`; scope is never filled silently (4, 7.1).
+- Pass edits while running: narrowing applies on the next request without a stop; widening waits for restart and `pass show` reports it; stops only for revocation, the window ending, and an unreadable or invalid pass (9.5).
+- `teapot stop` is one-shot and leaves relayed traffic alone; a pass stop latches until the pass is valid again and `teapot resume` is run, with no restart (4, 7.1, 9.5, 13).
+- hallpass dependency: a read-only snapshot at `df90119` under `vendor/hallpass`, by path, until a remote or release exists (1.5, 5.2, 5.3, 12).
+- hallpass spending under playpen: expected to work, never run; the allocator's acceptance tests spend inside the sandbox (9.5, 15).
+- TUI tick: adaptive, 33 ms while flows arrive or within one second of input, 250 ms when idle; M2 confirms the numbers (10.3).
+- Enforcement by playpen: on by default on Linux when a pass is attached and `playpen doctor` passes; `--no-enforce` opts out (1.5 point 4).
+- Exit codes: teapot keeps its five; it translates hallpass's and playpen's 2 into 4 where it wraps them; the other tools do not change (7, 16.2).
+- Connection regions: one per connection by default; fall back to a shared region only if its overhead is above 5 % of throughput on spike 1's load shape (5.4, 11).
+- The M6.5 features stay out of the first release (11).
+- Pushing: the lead pushes `main` after merges. CI has now run for the first time; reading its result is tracked in bones (12).

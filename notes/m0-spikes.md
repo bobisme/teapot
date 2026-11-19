@@ -167,11 +167,11 @@ Bones bn-2oc, bn-2re, bn-1xa, bn-33c. Background: `docs/licensing.md`.
 
 ## Open after M0
 
-These need the owner:
+These needed the owner. Items 1 to 5 were decided on 2026-11-19 (plan 16.4):
 
-1. **hallpass publication.** hallpass needs a git remote or a crates.io release before M1's gate crate can depend on it (plan 12, 16.4).
-2. **Enforcement default.** Applied by the plan's own rule in 1.5 point 4: on by default when a pass is attached, `playpen doctor` passes and the platform is Linux, with `--no-enforce`. It remains part of the 1.5 recommendations, which the owner has not yet approved as a whole.
-3. **TUI tick period against idle CPU.** A 33 ms tick bounds engine-to-screen latency at 33 ms and costs about 3 % of one core; a slow idle tick costs less and shows events later. Decide in M2 (plan 10.3).
-4. **Exit codes** across teapot, hallpass and playpen (plan 7, 16.4).
-5. **Whether any M6.5 feature returns** to the first release (plan 11, 16.4).
-6. **Local `cargo deny`.** Set a cargo-deny version in mise so `just deny` runs locally, not only in CI.
+1. **hallpass publication.** Decided: vendor a read-only snapshot of hallpass at `df90119` under `vendor/hallpass`, used by path with `default-features = false`, until a git remote or crates.io release exists (plan 1.5, 12).
+2. **Enforcement default.** Decided: approved as the plan states it; on by default on Linux when a pass is attached and `playpen doctor` passes, with `--no-enforce` (plan 1.5 point 4).
+3. **TUI tick period against idle CPU.** Decided: adaptive, 33 ms while flows arrive or within one second of input, 250 ms when idle; M2 confirms the numbers (plan 10.3).
+4. **Exit codes** across teapot, hallpass and playpen. Decided: teapot keeps its five codes and translates the others' 2 ("refused") into 4 where it wraps them; hallpass and playpen do not change (plan 7).
+5. **Whether any M6.5 feature returns** to the first release. Decided: none returns (plan 11).
+6. **Local `cargo deny`.** Still open: set a cargo-deny version in mise so `just deny` runs locally, not only in CI.
