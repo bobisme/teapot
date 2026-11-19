@@ -1,0 +1,5 @@
+# The pin is deliberate. asupersync only tests stable-Rust support upstream on
+# specific versions, so do not bump this without checking that first.
+[toolchain]
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]
