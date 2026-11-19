@@ -1,6 +1,353 @@
-//! Opening connections: read-write for the writer, short-lived readers, read-only
-//! with no engine.
+//! Opening connections: read-write for the engine (the writer, the indexer),
+//! read-only with or without an engine.
 //!
-//! Pragmas: WAL, synchronous NORMAL, foreign keys, busy timeout.
+//! | Function | Needs | Used by |
+//! |---|---|---|
+//! | [`open_write`] | the held [`EngineLock`] | the writer thread (bn-2m6), the indexer (bn-2r0), recovery (bn-2qj) |
+//! | [`open_read`] | nothing | queries in the engine and CLI commands with no engine (bn-55p), export, verify |
+//!
+//! Neither creates or migrates anything: [`crate::project::ProjectDir::acquire`]
+//! does that once under the lock. Both check that the schema is exactly this
+//! build's ([`crate::schema::check`]).
+//!
+//! Pragmas, on every connection:
+//!
+//! - `busy_timeout` 5 s, so a reader waits out a checkpoint rather than
+//!   failing.
+//! - `foreign_keys = ON`.
+//! - Hostile-file hardening, because a project directory may come from someone
+//!   else (plan 13): `trusted_schema = OFF` (functions with side effects cannot
+//!   run from the schema), `SQLITE_DBCONFIG_DEFENSIVE` (no writable schema, no
+//!   shadow-table writes from SQL), `cell_size_check = ON` (detect corrupt
+//!   b-tree pages before using them), and the schema check above.
+//!
+//! Write connections add `journal_mode = WAL` and `synchronous = NORMAL`;
+//! read connections are opened `SQLITE_OPEN_READ_ONLY` and set
+//! `query_only = ON`. Readers keep transactions short (plan 5.4): that is the
+//! callers' rule, not something a connection can enforce.
 //!
 //! Owner: bn-2my.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use rusqlite::config::DbConfig;
+use rusqlite::{Connection, OpenFlags};
+
+use crate::lock::EngineLock;
+use crate::project::{ProjectDir, ProjectId};
+use crate::schema::{self, SchemaError};
+
+/// How long a connection waits on a lock held by another connection.
+pub const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A connection could not be opened.
+#[derive(Debug, thiserror::Error)]
+pub enum OpenError {
+    /// The project has no database.
+    #[error("no teapot project at {} (create one with `teapot projects init`)", path.display())]
+    NotFound {
+        /// The project directory.
+        path: PathBuf,
+    },
+    /// The database or one of its side files is a symlink or not a regular
+    /// file.
+    #[error("{} is not a regular file; refusing to open it", path.display())]
+    NotAFile {
+        /// The file.
+        path: PathBuf,
+    },
+    /// The lock passed to [`open_write`] is not this project's.
+    #[error("the engine lock passed in is for another project")]
+    WrongLock,
+    /// The journal mode could not be set to WAL.
+    #[error("cannot put the project database in WAL mode (it reports {0:?})")]
+    NotWal(String),
+    /// The schema is not this build's.
+    #[error(transparent)]
+    Schema(#[from] SchemaError),
+    /// SQLite failed.
+    #[error("project database: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+}
+
+/// The database's `-wal` and `-shm` side files.
+#[must_use]
+pub fn side_files(db: &Path) -> [PathBuf; 2] {
+    let with = |suffix: &str| {
+        let mut name = db.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    [with("-wal"), with("-shm")]
+}
+
+/// A read-write connection for the engine. Requires the held engine lock of
+/// the same project as proof that this process is the engine.
+///
+/// # Errors
+///
+/// [`OpenError::WrongLock`], [`OpenError::NotFound`] before the project was
+/// created, [`OpenError::Schema`] when the schema is not this build's, and
+/// SQLite errors.
+pub fn open_write(dir: &ProjectDir, lock: &EngineLock) -> Result<Connection, OpenError> {
+    if lock.path() != dir.lock_path() {
+        return Err(OpenError::WrongLock);
+    }
+    let conn = open_write_unchecked(dir)?;
+    schema::check(&conn)?;
+    Ok(conn)
+}
+
+/// A read-only connection. Takes no lock and needs no engine: this is how a
+/// copied or stopped project is inspected (plan 5.1, 13). Sees what the engine
+/// has committed, including what is still in the WAL.
+///
+/// # Errors
+///
+/// [`OpenError::NotFound`] when the project has no database,
+/// [`OpenError::Schema`] when it is from another teapot version or not
+/// teapot's, and SQLite errors.
+pub fn open_read(dir: &ProjectDir) -> Result<Connection, OpenError> {
+    let db = checked_db(dir)?;
+    let conn = Connection::open_with_flags(
+        &db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    harden(&conn)?;
+    conn.pragma_update(None, "query_only", true)?;
+    schema::check(&conn)?;
+    Ok(conn)
+}
+
+/// The project ID stored in the database.
+///
+/// # Errors
+///
+/// SQLite errors, or [`SchemaError::Unexpected`] when the row is missing or
+/// malformed.
+pub fn project_id(conn: &Connection) -> Result<ProjectId, OpenError> {
+    let text: String = conn
+        .query_row("SELECT id FROM project WHERE singleton = 1", [], |r| {
+            r.get(0)
+        })
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => OpenError::Schema(SchemaError::Unexpected {
+                detail: "no project row".to_owned(),
+            }),
+            e => OpenError::Sqlite(e),
+        })?;
+    text.parse().map_err(|_| {
+        OpenError::Schema(SchemaError::Unexpected {
+            detail: "malformed project ID".to_owned(),
+        })
+    })
+}
+
+/// A write connection with pragmas set but no schema check, for start-up
+/// before migration.
+pub(crate) fn open_write_unchecked(dir: &ProjectDir) -> Result<Connection, OpenError> {
+    let db = checked_db(dir)?;
+    let conn = Connection::open_with_flags(
+        &db,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    harden(&conn)?;
+    let mode: String = conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(OpenError::NotWal(mode));
+    }
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    Ok(conn)
+}
+
+/// The database path, after checking it and any side files are regular files.
+fn checked_db(dir: &ProjectDir) -> Result<PathBuf, OpenError> {
+    let db = dir.db_path();
+    match db.symlink_metadata() {
+        Err(_) => {
+            return Err(OpenError::NotFound {
+                path: dir.root().to_owned(),
+            });
+        }
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(OpenError::NotAFile { path: db });
+        }
+        Ok(_) => {}
+    }
+    for side in side_files(&db) {
+        if let Ok(meta) = side.symlink_metadata()
+            && !meta.file_type().is_file()
+        {
+            return Err(OpenError::NotAFile { path: side });
+        }
+    }
+    Ok(db)
+}
+
+/// Settings every connection gets.
+fn harden(conn: &Connection) -> Result<(), rusqlite::Error> {
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
+    conn.pragma_update(None, "trusted_schema", false)?;
+    conn.pragma_update(None, "cell_size_check", true)?;
+    conn.pragma_update(None, "foreign_keys", true)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    fn pragma(conn: &Connection, name: &str) -> String {
+        conn.pragma_query_value(None, name, |r| r.get::<_, rusqlite::types::Value>(0))
+            .map(|v| format!("{v:?}"))
+            .expect("pragma")
+    }
+
+    #[test]
+    fn write_connection_pragmas() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = ProjectDir::new(tmp.path());
+        let acquired = dir.acquire("e").expect("acquire");
+        let conn = open_write(&dir, &acquired.lock).expect("open");
+        assert_eq!(pragma(&conn, "journal_mode"), "Text(\"wal\")");
+        assert_eq!(pragma(&conn, "synchronous"), "Integer(1)");
+        assert_eq!(pragma(&conn, "foreign_keys"), "Integer(1)");
+        assert_eq!(pragma(&conn, "trusted_schema"), "Integer(0)");
+        assert_eq!(pragma(&conn, "cell_size_check"), "Integer(1)");
+        assert_eq!(pragma(&conn, "busy_timeout"), "Integer(5000)");
+        assert!(
+            conn.db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE)
+                .expect("defensive")
+        );
+        assert_eq!(project_id(&conn).expect("id"), acquired.id);
+    }
+
+    #[test]
+    fn write_needs_this_projects_lock() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let a = ProjectDir::new(tmp.path().join("a"));
+        let b = ProjectDir::new(tmp.path().join("b"));
+        let lock_a = a.acquire("a").expect("a");
+        let _lock_b = b.acquire("b").expect("b");
+        assert!(matches!(
+            open_write(&b, &lock_a.lock),
+            Err(OpenError::WrongLock)
+        ));
+    }
+
+    #[test]
+    fn read_only_open_works_with_no_engine() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = ProjectDir::new(tmp.path());
+        let acquired = dir.acquire("e").expect("acquire");
+        {
+            let conn = open_write(&dir, &acquired.lock).expect("open");
+            conn.execute(
+                "INSERT INTO flows (state, origin, provenance, started_at) VALUES ('complete', 'proxy', 'relayed', 1)",
+                [],
+            )
+            .expect("insert");
+        }
+        let id = acquired.id;
+        drop(acquired);
+        assert_eq!(
+            crate::lock::EngineLock::holder(&dir.lock_path()).expect("holder"),
+            None
+        );
+
+        let conn = open_read(&dir).expect("read-only");
+        let flows: i64 = conn
+            .query_row("SELECT count(*) FROM flows", [], |r| r.get(0))
+            .expect("count");
+        assert_eq!(flows, 1);
+        assert_eq!(project_id(&conn).expect("id"), id);
+        assert!(
+            conn.execute("DELETE FROM flows", []).is_err(),
+            "read-only connection wrote"
+        );
+        // Opening read-only took no lock: an engine can still start.
+        let engine = dir.acquire("e2").expect("engine starts");
+        drop(engine);
+        // Side files, if SQLite made any, are 0600 too.
+        for side in side_files(&dir.db_path()) {
+            if let Ok(meta) = fs::metadata(&side) {
+                assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+            }
+        }
+    }
+
+    #[test]
+    fn read_only_sees_uncheckpointed_wal_while_engine_runs() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = ProjectDir::new(tmp.path());
+        let acquired = dir.acquire("e").expect("acquire");
+        let writer = open_write(&dir, &acquired.lock).expect("open");
+        writer
+            .pragma_update(None, "wal_autocheckpoint", 0)
+            .expect("no checkpoint");
+        writer
+            .execute(
+                "INSERT INTO flows (state, origin, provenance, started_at) VALUES ('live', 'proxy', 'relayed', 1)",
+                [],
+            )
+            .expect("insert");
+        let reader = open_read(&dir).expect("reader");
+        let flows: i64 = reader
+            .query_row("SELECT count(*) FROM flows", [], |r| r.get(0))
+            .expect("count");
+        assert_eq!(flows, 1);
+    }
+
+    #[test]
+    fn missing_project_is_not_found() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = ProjectDir::new(tmp.path().join("nothing"));
+        assert!(matches!(open_read(&dir), Err(OpenError::NotFound { .. })));
+        // And opening read-only created nothing.
+        assert!(!dir.store().exists());
+    }
+
+    #[test]
+    fn hostile_trigger_is_refused_on_read() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = ProjectDir::new(tmp.path());
+        drop(dir.acquire("e").expect("acquire"));
+        {
+            let conn = Connection::open(dir.db_path()).expect("raw open");
+            conn.execute_batch(
+                "CREATE VIEW innocent AS SELECT * FROM flows; \
+                 CREATE TRIGGER t AFTER INSERT ON events BEGIN DELETE FROM flows; END;",
+            )
+            .expect("plant");
+        }
+        let err = open_read(&dir).expect_err("refused");
+        assert!(
+            matches!(err, OpenError::Schema(SchemaError::Unexpected { .. })),
+            "{err}"
+        );
+        let err = dir.acquire("e").expect_err("refused");
+        assert!(
+            matches!(
+                err,
+                crate::project::ProjectError::Schema(SchemaError::Unexpected { .. })
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn not_a_database_is_an_error_not_a_panic() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = ProjectDir::new(tmp.path());
+        fs::create_dir(dir.store()).expect("mkdir");
+        fs::write(dir.db_path(), vec![0x5a; 8192]).expect("write");
+        assert!(open_read(&dir).is_err());
+        assert!(dir.acquire("e").is_err());
+    }
+}

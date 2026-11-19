@@ -1,6 +1,483 @@
 //! Versioned migrations.
 //!
+//! The schema version is SQLite's `PRAGMA user_version`: 0 for a database
+//! with nothing in it, `n` after migration `n`. Migrations are forward-only:
+//! each one runs in its own `BEGIN IMMEDIATE` transaction together with the
+//! version bump, so a crash leaves the database at `n` or at `n + 1`, never in
+//! between. A database newer than this build refuses to open.
+//!
 //! Version 1 is `sql/v1_core.sql` (bn-2my) followed by `sql/v1_fts.sql` (bn-2r0);
-//! until M1 ships, M1 bones change version 1 in place.
+//! until M1 ships, M1 bones change version 1 in place. After that, a change is
+//! a new entry at the end of [`MIGRATIONS`] and never an edit of an old one.
+//!
+//! Migrations run only under the engine lock (plan 5.1): see
+//! [`crate::project::ProjectDir::acquire`]. Every connection checks the result
+//! with [`check`]: the version must be [`LATEST`] and the schema objects must
+//! be exactly the ones the migrations make, so a project directory from
+//! someone else cannot bring its own triggers or views (plan 13).
 //!
 //! Owner: bn-2my.
+
+use std::sync::OnceLock;
+
+use rusqlite::{Connection, TransactionBehavior};
+
+/// One migration: the SQL that takes the schema from `version - 1` to
+/// `version`.
+#[derive(Debug, Clone, Copy)]
+pub struct Migration {
+    /// The version after this migration.
+    pub version: u32,
+    /// SQL statements, run in order as one batch each.
+    pub sql: &'static [&'static str],
+}
+
+/// Every migration, in order. Entry `i` has version `i + 1`.
+pub const MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    sql: &[
+        include_str!("../sql/v1_core.sql"),
+        include_str!("../sql/v1_fts.sql"),
+    ],
+}];
+
+/// The schema version this build writes and reads.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the migration list is far shorter than u32::MAX"
+)]
+pub const LATEST: u32 = MIGRATIONS.len() as u32;
+
+/// Why a schema could not be migrated or checked.
+#[derive(Debug, thiserror::Error)]
+pub enum SchemaError {
+    /// The database was written by a newer teapot.
+    #[error(
+        "the project database is at schema version {found}, newer than this teapot ({latest}); upgrade teapot"
+    )]
+    TooNew {
+        /// Version in the file.
+        found: u32,
+        /// Newest version this build knows.
+        latest: u32,
+    },
+    /// The database is older than this build and was opened without the engine
+    /// lock, so it cannot be migrated here.
+    #[error(
+        "the project database is at schema version {found} and needs migrating to {latest}; start the engine for this project once (`teapot proxy start`) to migrate it"
+    )]
+    NeedsMigration {
+        /// Version in the file.
+        found: u32,
+        /// Version this build needs.
+        latest: u32,
+    },
+    /// The database holds schema objects the migrations do not make, or lacks
+    /// some they do: it was edited, or did not come from teapot.
+    #[error("the project database schema is not teapot's: {detail}")]
+    Unexpected {
+        /// The first difference found.
+        detail: String,
+    },
+    /// A migration list that does not count 1, 2, 3, ...
+    #[error("migration list is out of order at version {0}")]
+    BadList(u32),
+    /// SQLite failed.
+    #[error("schema: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+}
+
+/// What [`migrate`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Migrated {
+    /// Version before.
+    pub from: u32,
+    /// Version after.
+    pub to: u32,
+}
+
+/// The database's schema version (`PRAGMA user_version`).
+///
+/// # Errors
+///
+/// SQLite errors, or a negative version (which teapot never writes) as
+/// [`SchemaError::Unexpected`].
+pub fn version(conn: &Connection) -> Result<u32, SchemaError> {
+    let raw: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    u32::try_from(raw).map_err(|_| SchemaError::Unexpected {
+        detail: format!("user_version is {raw}"),
+    })
+}
+
+/// Brings the database to [`LATEST`]. Call only under the engine lock.
+///
+/// # Errors
+///
+/// [`SchemaError::TooNew`] for a database from a newer teapot, or SQLite
+/// errors; a failed migration is rolled back whole.
+pub fn migrate(conn: &mut Connection) -> Result<Migrated, SchemaError> {
+    apply(conn, MIGRATIONS)
+}
+
+/// Applies `migrations` above the current version. [`migrate`] passes
+/// [`MIGRATIONS`]; tests pass a longer list to exercise version `n` to `n + 1`.
+///
+/// # Errors
+///
+/// As [`migrate`], and [`SchemaError::BadList`] when the list does not count
+/// from 1 without gaps.
+pub fn apply(conn: &mut Connection, migrations: &[Migration]) -> Result<Migrated, SchemaError> {
+    for (i, migration) in migrations.iter().enumerate() {
+        if usize::try_from(migration.version).ok() != Some(i + 1) {
+            return Err(SchemaError::BadList(migration.version));
+        }
+    }
+    let latest = migrations.last().map_or(0, |m| m.version);
+    let from = version(conn)?;
+    if from > latest {
+        return Err(SchemaError::TooNew {
+            found: from,
+            latest,
+        });
+    }
+    for migration in migrations.iter().filter(|m| m.version > from) {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Re-read inside the write transaction: a concurrent migrator that
+        // ignored the engine lock must not make us apply a step twice.
+        let now = version(&tx)?;
+        if now >= migration.version {
+            continue;
+        }
+        for sql in migration.sql {
+            tx.execute_batch(sql)?;
+        }
+        tx.pragma_update(None, "user_version", migration.version)?;
+        tx.commit()?;
+    }
+    Ok(Migrated {
+        from,
+        to: version(conn)?,
+    })
+}
+
+/// One schema object: type, name, table and SQL text.
+type Object = (String, String, String, Option<String>);
+
+/// Schema objects of `conn`, sorted, without SQLite's own (`sqlite_*`: the
+/// statistics tables `ANALYZE` and `PRAGMA optimize` create, autoindexes,
+/// `sqlite_sequence`).
+fn objects(conn: &Connection) -> Result<Vec<Object>, rusqlite::Error> {
+    let mut stmt = conn.prepare(
+        "SELECT type, name, tbl_name, sql FROM sqlite_schema \
+         WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY type, name",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+    })?;
+    rows.collect()
+}
+
+/// The objects a fresh database has after every migration, computed once per
+/// process in memory.
+fn expected() -> Result<&'static [Object], SchemaError> {
+    static EXPECTED: OnceLock<Vec<Object>> = OnceLock::new();
+    if let Some(found) = EXPECTED.get() {
+        return Ok(found);
+    }
+    let mut conn = Connection::open_in_memory()?;
+    migrate(&mut conn)?;
+    let made = objects(&conn)?;
+    Ok(EXPECTED.get_or_init(|| made))
+}
+
+/// Checks that the database is at [`LATEST`] and that its schema objects are
+/// exactly the migrations' (same names, same SQL), so a hostile file cannot add
+/// a trigger, a view or a changed table.
+///
+/// # Errors
+///
+/// [`SchemaError::TooNew`], [`SchemaError::NeedsMigration`] or
+/// [`SchemaError::Unexpected`].
+pub fn check(conn: &Connection) -> Result<(), SchemaError> {
+    let found = version(conn)?;
+    if found > LATEST {
+        return Err(SchemaError::TooNew {
+            found,
+            latest: LATEST,
+        });
+    }
+    if found < LATEST {
+        return Err(SchemaError::NeedsMigration {
+            found,
+            latest: LATEST,
+        });
+    }
+    let want = expected()?;
+    let have = objects(conn)?;
+    if have.as_slice() == want {
+        return Ok(());
+    }
+    let detail = have
+        .iter()
+        .find(|o| !want.contains(o))
+        .map(|(kind, name, ..)| format!("unexpected or changed {kind} {name:?}"))
+        .or_else(|| {
+            want.iter()
+                .find(|o| !have.contains(o))
+                .map(|(kind, name, ..)| format!("missing {kind} {name:?}"))
+        })
+        .unwrap_or_else(|| "objects differ".to_owned());
+    Err(SchemaError::Unexpected { detail })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fresh() -> Connection {
+        let mut conn = Connection::open_in_memory().expect("open");
+        conn.pragma_update(None, "foreign_keys", true).expect("fk");
+        migrate(&mut conn).expect("migrate");
+        conn
+    }
+
+    #[test]
+    fn empty_database_migrates_to_latest() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        assert_eq!(version(&conn).ok(), Some(0));
+        let done = migrate(&mut conn).expect("migrate");
+        assert_eq!(
+            done,
+            Migrated {
+                from: 0,
+                to: LATEST
+            }
+        );
+        check(&conn).expect("check");
+        // Running again is a no-op.
+        let again = migrate(&mut conn).expect("again");
+        assert_eq!(
+            again,
+            Migrated {
+                from: LATEST,
+                to: LATEST
+            }
+        );
+    }
+
+    #[test]
+    fn version_one_has_the_documented_tables() {
+        let conn = fresh();
+        for table in [
+            "project",
+            "blobs",
+            "flows",
+            "flow_tags",
+            "messages",
+            "ws_messages",
+            "events",
+        ] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = ?1",
+                    [table],
+                    |r| r.get(0),
+                )
+                .expect("count");
+            assert_eq!(n, 1, "table {table}");
+        }
+        // Headers are a column, not rows: there is no headers table.
+        let n: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE name LIKE '%header%' AND type = 'table'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count");
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn too_new_is_refused() {
+        let mut conn = fresh();
+        conn.pragma_update(None, "user_version", LATEST + 1)
+            .expect("bump");
+        assert!(matches!(
+            migrate(&mut conn),
+            Err(SchemaError::TooNew { found, .. }) if found == LATEST + 1
+        ));
+        assert!(matches!(check(&conn), Err(SchemaError::TooNew { .. })));
+    }
+
+    #[test]
+    fn older_is_reported_by_check() {
+        let conn = Connection::open_in_memory().expect("open");
+        assert!(matches!(
+            check(&conn),
+            Err(SchemaError::NeedsMigration { found: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn planted_trigger_is_detected() {
+        let conn = fresh();
+        conn.execute_batch(
+            "CREATE TRIGGER evil AFTER INSERT ON flows BEGIN DELETE FROM events; END;",
+        )
+        .expect("trigger");
+        let err = check(&conn).expect_err("must refuse");
+        assert!(
+            matches!(&err, SchemaError::Unexpected { detail } if detail.contains("evil")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn changed_table_is_detected() {
+        let conn = fresh();
+        conn.execute_batch("DROP INDEX flows_host").expect("drop");
+        assert!(matches!(
+            check(&conn),
+            Err(SchemaError::Unexpected { detail }) if detail.contains("flows_host")
+        ));
+    }
+
+    #[test]
+    fn statistics_tables_are_allowed() {
+        let conn = fresh();
+        conn.execute_batch("ANALYZE").expect("analyze");
+        check(&conn).expect("sqlite_stat1 is SQLite's own");
+    }
+
+    #[test]
+    fn list_must_count_from_one() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        let bad = [Migration {
+            version: 2,
+            sql: &[""],
+        }];
+        assert!(matches!(
+            apply(&mut conn, &bad),
+            Err(SchemaError::BadList(2))
+        ));
+    }
+
+    /// Test-only version 2: a new column with a default, an index on it and a
+    /// backfill from existing data.
+    const V2: Migration = Migration {
+        version: 2,
+        sql: &[
+            "ALTER TABLE flows ADD COLUMN in_scope INTEGER NOT NULL DEFAULT 0;
+             CREATE INDEX flows_in_scope ON flows (in_scope);
+             UPDATE flows SET in_scope = 1 WHERE host = 'in.example';",
+        ],
+    };
+
+    /// Version 1 rows, the fixture the n to n + 1 test migrates.
+    const V1_FIXTURE: &str = "
+        INSERT INTO project (singleton, id, created_at)
+            VALUES (1, '0123456789abcdef0123456789abcdef', 0);
+        INSERT INTO blobs (hash, size, inline, created_at)
+            VALUES (zeroblob(32), 2, x'6869', 0);
+        INSERT INTO flows (id, state, origin, provenance, started_at, scheme, host, port, method, path, status)
+            VALUES (1, 'complete', 'proxy', 'relayed', 10, 'https', 'in.example', 443, 'GET', '/', 200),
+                   (2, 'error', 'replay', 'originated', 20, 'http', 'out.example', 80, 'POST', '/x', NULL);
+        INSERT INTO messages (flow_id, kind, method, target, version, headers, raw_head, started_at,
+                              body_hash, body_captured, body_observed, body_completeness, body_delivery)
+            VALUES (1, 'request', x'474554', x'2f', x'485454502f312e31', x'0100', x'', 10,
+                    zeroblob(32), 2, 2, 'complete', 'buffered');
+        INSERT INTO flow_tags (flow_id, tag) VALUES (1, 'todo');
+        INSERT INTO events (at, command, client, destructive, confirmation, exit_code) VALUES (5, 'proxy.start', 'cli', 1, 'none', 0);
+    ";
+
+    #[test]
+    fn migration_n_to_n_plus_one_keeps_data() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        conn.pragma_update(None, "foreign_keys", true).expect("fk");
+        let v1 = &MIGRATIONS[..1];
+        assert_eq!(
+            apply(&mut conn, v1).expect("v1"),
+            Migrated { from: 0, to: 1 }
+        );
+        conn.execute_batch(V1_FIXTURE).expect("fixture");
+
+        let list = [MIGRATIONS[0], V2];
+        assert_eq!(
+            apply(&mut conn, &list).expect("v2"),
+            Migrated { from: 1, to: 2 }
+        );
+        let rows: Vec<(i64, String, i64)> = conn
+            .prepare("SELECT id, host, in_scope FROM flows ORDER BY id")
+            .expect("prepare")
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows");
+        assert_eq!(
+            rows,
+            [
+                (1, "in.example".to_owned(), 1),
+                (2, "out.example".to_owned(), 0)
+            ]
+        );
+        let (tags, events, body): (i64, i64, Vec<u8>) = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM flow_tags), (SELECT count(*) FROM events),
+                        (SELECT inline FROM blobs b JOIN messages m ON m.body_hash = b.hash)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .expect("counts");
+        assert_eq!((tags, events, body.as_slice()), (1, 1, &b"hi"[..]));
+        // Applying the same list again does nothing.
+        assert_eq!(
+            apply(&mut conn, &list).expect("again"),
+            Migrated { from: 2, to: 2 }
+        );
+    }
+
+    #[test]
+    fn failed_migration_rolls_back_whole() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        apply(&mut conn, &MIGRATIONS[..1]).expect("v1");
+        let broken = Migration {
+            version: 2,
+            sql: &["ALTER TABLE flows ADD COLUMN extra INTEGER;", "NOT SQL"],
+        };
+        assert!(apply(&mut conn, &[MIGRATIONS[0], broken]).is_err());
+        assert_eq!(version(&conn).ok(), Some(1));
+        let extra: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('flows') WHERE name = 'extra'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("info");
+        assert_eq!(extra, 0);
+    }
+
+    #[test]
+    fn shared_blob_cannot_be_deleted_while_referenced() {
+        let conn = fresh();
+        conn.execute_batch(V1_FIXTURE).expect("fixture");
+        assert!(conn.execute("DELETE FROM blobs", []).is_err());
+        conn.execute("DELETE FROM flows WHERE id = 1", [])
+            .expect("delete flow");
+        // Messages went with the flow; now the blob is unreferenced.
+        conn.execute("DELETE FROM blobs", []).expect("delete blob");
+    }
+
+    #[test]
+    fn flow_ids_are_never_reused() {
+        let conn = fresh();
+        conn.execute_batch(V1_FIXTURE).expect("fixture");
+        conn.execute("DELETE FROM flows WHERE id = 2", [])
+            .expect("delete");
+        conn.execute(
+            "INSERT INTO flows (state, origin, provenance, started_at) VALUES ('live', 'proxy', 'relayed', 30)",
+            [],
+        )
+        .expect("insert");
+        assert_eq!(conn.last_insert_rowid(), 3);
+    }
+}
