@@ -1,0 +1,5 @@
+POST http://example.com/api HTTP/1.1
+Host: example.com
+Content-Length: 2
+Proxy-Authorization: Basic eDp5
+

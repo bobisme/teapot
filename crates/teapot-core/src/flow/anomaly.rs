@@ -57,6 +57,19 @@ name_enum! {
         HeadTooLarge = "head_too_large",
         /// More header lines than the configured limit (256 by default).
         TooManyHeaders = "too_many_headers",
+        /// Empty lines before the start line (bn-136).
+        LeadingEmptyLine = "leading_empty_line",
+        /// A start-line delimiter that is not exactly one space, or whitespace
+        /// at the start or end of the start line (bn-136).
+        StartLineWhitespace = "start_line_whitespace",
+        /// A request target whose form does not suit the method: `CONNECT`
+        /// without authority-form, authority-form or `*` with another method,
+        /// or a target of no recognised form (bn-136).
+        TargetFormMismatch = "target_form_mismatch",
+        /// A control byte (other than tab) in a reason phrase (bn-136).
+        InvalidReasonByte = "invalid_reason_byte",
+        /// The start line was longer than the configured limit (bn-136).
+        StartLineTooLong = "start_line_too_long",
     }
 }
 
@@ -77,6 +90,7 @@ impl AnomalyKind {
                 | Self::InvalidStartLine
                 | Self::HeadTooLarge
                 | Self::TooManyHeaders
+                | Self::StartLineTooLong
         )
     }
 }
