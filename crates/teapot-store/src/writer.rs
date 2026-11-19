@@ -1,7 +1,793 @@
-//! The writer thread.
+//! The writer thread: the one owner of the write connection (plan 5.4, 6.6).
 //!
-//! Owns the write connection, commits every 50 ms or 500 events, passive WAL
-//! checkpoints, truncate on clean shutdown, exposes queue depth in bytes and the
-//! age of the oldest uncommitted flow.
+//! Connection tasks hand records to it through the bounded queue
+//! ([`crate::queue`]); it applies them in group commits and publishes counters
+//! for `proxy status`. It is a plain thread: nothing here touches the async
+//! runtime.
+//!
+//! # Group commit
+//!
+//! A batch begins when a record is waiting: `BEGIN IMMEDIATE`, then records
+//! are applied as they arrive until the batch holds
+//! [`WriterConfig::batch_records`] (500) or [`WriterConfig::batch_window`]
+//! (50 ms) has passed since the oldest record in it was queued, then
+//! `COMMIT`. Under load every commit carries hundreds of records; when idle a
+//! record waits at most the window. Records taken off the queue free room at
+//! once, so senders resume while the batch is still being written.
+//!
+//! Each record is applied inside its own savepoint. A record that does not
+//! fit (an unknown flow, a constraint) is rolled back alone, counted
+//! ([`WriterStats::rejected_records`], [`WriterStats::last_rejection`]) and
+//! logged; the rest of the batch commits. That is a bug in the sender, not
+//! lost capture, and it is never silent.
+//!
+//! # Checkpoints
+//!
+//! The write connection runs with `wal_autocheckpoint = 0`, so a `COMMIT`
+//! never runs a checkpoint. A second thread (`teapot-checkpoint`) with its own
+//! connection runs `wal_checkpoint(PASSIVE)` every
+//! [`WriterConfig::checkpoint_interval`] when something was committed since
+//! the last one. A passive checkpoint takes no lock that a writer needs and
+//! does not wait for readers, so the commit path never waits on it. On a clean
+//! shutdown the writer runs `wal_checkpoint(TRUNCATE)` after its last commit.
+//! The WAL can only be reset when no reader holds an old snapshot: readers
+//! keep their transactions short (plan 5.4), and the indexer's connection
+//! (bn-2r0) must also set `wal_autocheckpoint = 0`.
+//!
+//! # Durability
+//!
+//! `synchronous = NORMAL` in WAL mode: a `COMMIT` appends to the WAL without
+//! an fsync, and the WAL is synced at each checkpoint.
+//!
+//! - A process crash (kill, abort, panic) loses nothing committed: the WAL is
+//!   in the OS page cache and is replayed on the next open. The batch being
+//!   written is lost whole, never half: it has no commit frame.
+//! - A power loss or kernel crash may lose the transactions committed since
+//!   the last checkpoint (at most about one checkpoint interval), and never
+//!   corrupts the database.
+//! - What was queued but not yet taken into a batch is lost in either case.
+//!   The queue bounds how much that can be.
+//!
+//! # Failure
+//!
+//! | Error | What happens |
+//! |---|---|
+//! | `SQLITE_BUSY` / `SQLITE_LOCKED` at `BEGIN` or `COMMIT` (another connection holds the write lock) | Retried with backoff. Nothing has been applied, so retrying is safe. After [`WriterConfig::stall_limit`] without success: [`WriteError::Stalled`], below |
+//! | A record that does not fit (constraint, unknown flow, bad state) | That record is rejected (see above); the batch goes on |
+//! | Disk full (`SQLITE_FULL`, `ENOSPC`), I/O error, corruption, anything else | The batch is rolled back and the writer fails |
+//!
+//! A failed writer is a state, not a dead thread nobody noticed: the error is
+//! kept in [`WriterState::Failed`], every queued record is discarded and
+//! counted ([`WriterStats::discarded_records`]), every waiting sender is woken
+//! and gets its record back with the error, every later send is refused at
+//! once, and [`Writer::shutdown`] returns the error. The proxy keeps relaying
+//! without capture. Making that persistent in status, the disk budget, and
+//! clearing the failure belong to bn-ndu; a failed writer does not resume
+//! (`// bn-ndu`: start a new [`Writer`] once the cause is dealt with).
+//!
+//! A panic on the writer thread is turned into the same failure.
+//!
+//! # Shutdown
+//!
+//! [`Writer::stop`] refuses new records and wakes waiting senders at once
+//! (stop is acted on while the queue is full). The writer then drains what
+//! was accepted, closes bodies still open as `interrupted`, commits, stops the
+//! checkpoint thread and truncates the WAL. [`Writer::shutdown`] stops and
+//! joins; dropping a [`Writer`] does the same. Neither can hang: the drain is
+//! bounded by the queue bounds, and a writer that cannot commit fails after
+//! the stall limit.
+//!
+//! Time: the batch window and the counters use the monotonic clock
+//! (`Instant`). The engine's lab clock does not reach this thread; record
+//! timestamps come from the engine in the records.
 //!
 //! Owner: bn-2m6.
+
+mod apply;
+pub mod blob_store;
+pub mod sink;
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeSet;
+use std::io;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use rusqlite::{Connection, ErrorCode};
+
+pub use self::blob_store::StoreBlobs;
+pub use self::sink::{BlobSink, BodyKey, SinkError, StoredBlob};
+use crate::blob::{BlobConfig, BlobStore};
+use crate::config::writer::BadWriterConfig;
+pub use crate::config::writer::WriterConfig;
+use crate::lock::EngineLock;
+use crate::open::{self, OpenError};
+use crate::project::ProjectDir;
+use crate::queue::{Intake, Queued, Sender, Shared, Wait};
+
+/// Busy timeout of the writer's own connection. Short, so the writer's retry
+/// loop (which watches the stall limit) is in control rather than SQLite's.
+const WRITER_BUSY_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// Longest pause between retries of a busy `BEGIN` or `COMMIT`.
+const MAX_BACKOFF: Duration = Duration::from_millis(50);
+
+/// Why the writer failed. Capture has stopped.
+#[derive(Debug, thiserror::Error)]
+pub enum WriteError {
+    /// The disk (or the database's page limit) is full.
+    #[error("the disk is full: {0}")]
+    DiskFull(String),
+    /// The writer could not begin or commit a transaction for this long,
+    /// because another connection held the database's write lock.
+    #[error("the project database has been locked by another connection for {}s", .0.as_secs())]
+    Stalled(Duration),
+    /// An I/O error from SQLite or the blob store.
+    #[error("I/O error writing the project: {0}")]
+    Io(String),
+    /// Any other SQLite failure (corruption, read-only file, ...).
+    #[error("project database: {0}")]
+    Sqlite(#[source] rusqlite::Error),
+    /// A constraint failed at `COMMIT` (a deferred foreign key), so the
+    /// batch as a whole could not be committed.
+    #[error("the batch broke a database constraint: {0}")]
+    Constraint(String),
+    /// The writer thread panicked.
+    #[error("the store writer thread panicked")]
+    Panicked,
+}
+
+/// The writer could not start.
+#[derive(Debug, thiserror::Error)]
+pub enum StartError {
+    /// The settings are unusable.
+    #[error(transparent)]
+    Config(#[from] BadWriterConfig),
+    /// A connection could not be opened.
+    #[error(transparent)]
+    Open(#[from] OpenError),
+    /// A pragma or the flow ID seed query failed.
+    #[error("project database: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    /// The blob directory is unusable.
+    #[error(transparent)]
+    Blob(crate::blob::BlobError),
+    /// The thread could not be spawned.
+    #[error("cannot start the store writer thread: {0}")]
+    Spawn(#[source] io::Error),
+}
+
+/// Where the writer is in its life.
+#[derive(Debug, Clone)]
+pub enum WriterState {
+    /// Accepting records.
+    Running,
+    /// Stop was asked; draining what was accepted.
+    Stopping,
+    /// Done after a clean stop.
+    Stopped,
+    /// Failed; capture has stopped.
+    Failed(Arc<WriteError>),
+}
+
+impl WriterState {
+    /// `running`, `stopping`, `stopped` or `failed`, for status output.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Stopping => "stopping",
+            Self::Stopped => "stopped",
+            Self::Failed(_) => "failed",
+        }
+    }
+}
+
+/// The writer's numbers for `proxy status` (plan 5.4; bn-1du shows them).
+#[derive(Debug, Clone)]
+pub struct WriterStats {
+    /// State.
+    pub state: WriterState,
+    /// Records queued and not yet taken by the writer.
+    pub queued_records: usize,
+    /// Their bytes ([`crate::record::Record::cost`]).
+    pub queued_bytes: usize,
+    /// The record bound.
+    pub queue_records_limit: usize,
+    /// The byte bound.
+    pub queue_bytes_limit: usize,
+    /// How long the oldest record not yet committed (queued, or in the batch
+    /// being written) has waited. `None` when everything is committed.
+    pub oldest_uncommitted: Option<Duration>,
+    /// Records committed since start.
+    pub committed_records: u64,
+    /// Transactions committed since start.
+    pub committed_batches: u64,
+    /// Records rejected on their own (a sender bug; see the module docs).
+    pub rejected_records: u64,
+    /// Why the last one was rejected.
+    pub last_rejection: Option<String>,
+    /// Records discarded because the writer failed.
+    pub discarded_records: u64,
+    /// Sends refused because the queue was full (backpressure events).
+    pub full_events: u64,
+    /// Busy retries of `BEGIN` or `COMMIT`.
+    pub busy_retries: u64,
+    /// Passive checkpoints run.
+    pub checkpoints: u64,
+    /// Duration of the last commit (blob durability and rows, and `COMMIT`).
+    pub last_commit: Duration,
+    /// The longest commit so far.
+    pub max_commit: Duration,
+    /// The last flow ID given out.
+    pub last_flow_id: u64,
+}
+
+/// What a clean shutdown did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShutdownReport {
+    /// Records committed over the writer's life.
+    pub committed_records: u64,
+    /// True when the final `wal_checkpoint(TRUNCATE)` emptied the WAL (false
+    /// when a reader still held a snapshot).
+    pub wal_truncated: bool,
+}
+
+impl Shared {
+    pub(crate) fn stats(&self) -> WriterStats {
+        let depth = self.depth();
+        let c = &self.counters;
+        let get = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
+        let state = match self.intake() {
+            Intake::Failed(err) => WriterState::Failed(err),
+            Intake::Open => WriterState::Running,
+            Intake::Stopping if self.finished.load(Ordering::Acquire) => WriterState::Stopped,
+            Intake::Stopping => WriterState::Stopping,
+        };
+        WriterStats {
+            state,
+            queued_records: depth.records,
+            queued_bytes: depth.bytes,
+            queue_records_limit: self.max_records,
+            queue_bytes_limit: self.max_bytes,
+            oldest_uncommitted: depth.oldest,
+            committed_records: get(&c.committed_records),
+            committed_batches: get(&c.committed_batches),
+            rejected_records: get(&c.rejected_records),
+            last_rejection: self
+                .last_rejection
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            discarded_records: get(&c.discarded_records),
+            full_events: get(&c.full),
+            busy_retries: get(&c.busy_retries),
+            checkpoints: get(&c.checkpoints),
+            last_commit: Duration::from_micros(get(&c.last_commit_us)),
+            max_commit: Duration::from_micros(get(&c.max_commit_us)),
+            last_flow_id: self.last_flow(),
+        }
+    }
+}
+
+impl Sender {
+    /// The writer's counters (the same as [`Writer::stats`]).
+    #[must_use]
+    pub fn stats(&self) -> WriterStats {
+        self.shared.stats()
+    }
+}
+
+/// The running writer. Dropping it stops the writer and waits for it (see
+/// "Shutdown" in the module docs).
+#[derive(Debug)]
+pub struct Writer {
+    shared: Arc<Shared>,
+    thread: Option<JoinHandle<Result<ShutdownReport, Arc<WriteError>>>>,
+}
+
+impl Writer {
+    /// Opens the write connections (proof of being the engine: the held
+    /// lock) and the project's blob store, and starts the writer and
+    /// checkpoint threads. Bodies go to the blob store ([`StoreBlobs`]).
+    ///
+    /// # Errors
+    ///
+    /// [`StartError`] for bad settings, an open failure, an unusable blob
+    /// directory or a failed spawn.
+    pub fn start(
+        dir: &ProjectDir,
+        lock: &EngineLock,
+        config: WriterConfig,
+        blobs: BlobConfig,
+    ) -> Result<Self, StartError> {
+        let store = BlobStore::open(dir, blobs).map_err(StartError::Blob)?;
+        Self::start_with(dir, lock, config, StoreBlobs::new(store))
+    }
+
+    /// As [`Writer::start`], with another [`BlobSink`] (tests inject faults
+    /// with one).
+    ///
+    /// # Errors
+    ///
+    /// As [`Writer::start`].
+    pub fn start_with<S: BlobSink>(
+        dir: &ProjectDir,
+        lock: &EngineLock,
+        config: WriterConfig,
+        sink: S,
+    ) -> Result<Self, StartError> {
+        config.validate()?;
+        let conn = open::open_write(dir, lock)?;
+        let checkpoint = open::open_write(dir, lock)?;
+        Self::spawn(conn, checkpoint, config, sink)
+    }
+
+    /// Starts on connections already opened (tests set limits on them).
+    pub(crate) fn spawn<S: BlobSink>(
+        conn: Connection,
+        checkpoint: Connection,
+        config: WriterConfig,
+        sink: S,
+    ) -> Result<Self, StartError> {
+        config.validate()?;
+        conn.busy_timeout(WRITER_BUSY_TIMEOUT)?;
+        conn.pragma_update(None, "wal_autocheckpoint", 0)?;
+        conn.set_prepared_statement_cache_capacity(64);
+        checkpoint.pragma_update(None, "wal_autocheckpoint", 0)?;
+        let last_flow = last_flow_id(&conn)?;
+        let shared = Arc::new(Shared::new(
+            config.queue_records,
+            config.queue_bytes,
+            last_flow,
+        ));
+        let checkpointer = Checkpointer::start(checkpoint, Arc::clone(&shared), &config)?;
+        let run = Run {
+            conn,
+            sink,
+            shared: Arc::clone(&shared),
+            config,
+            pending: BTreeSet::new(),
+            uncommitted: 0,
+        };
+        let guard_shared = Arc::clone(&shared);
+        let thread = std::thread::Builder::new()
+            .name("teapot-writer".to_owned())
+            .spawn(move || {
+                let guard = PanicGuard(Some(guard_shared));
+                let out = run.run(checkpointer);
+                guard.disarm();
+                out
+            })
+            .map_err(StartError::Spawn)?;
+        Ok(Self {
+            shared,
+            thread: Some(thread),
+        })
+    }
+
+    /// A sender for connection tasks.
+    #[must_use]
+    pub fn sender(&self) -> Sender {
+        Sender {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    /// The counters for `proxy status`.
+    #[must_use]
+    pub fn stats(&self) -> WriterStats {
+        self.shared.stats()
+    }
+
+    /// Asks the writer to stop, without waiting: new records are refused and
+    /// waiting senders woken at once; what was accepted is still written.
+    pub fn stop(&self) {
+        self.shared.stop();
+    }
+
+    /// Stops the writer and waits for it: drain, final commit, checkpoint
+    /// thread joined, WAL truncated.
+    ///
+    /// # Errors
+    ///
+    /// The [`WriteError`] the writer failed with, before or during the drain.
+    pub fn shutdown(mut self) -> Result<ShutdownReport, Arc<WriteError>> {
+        self.join()
+    }
+
+    fn join(&mut self) -> Result<ShutdownReport, Arc<WriteError>> {
+        self.shared.stop();
+        let Some(thread) = self.thread.take() else {
+            return Err(Arc::new(WriteError::Panicked));
+        };
+        thread
+            .join()
+            .unwrap_or_else(|_| Err(Arc::new(WriteError::Panicked)))
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        if self.thread.is_some()
+            && let Err(err) = self.join()
+        {
+            tracing::error!(error = %err, "store writer ended with an error");
+        }
+    }
+}
+
+/// Fails the queue if the writer thread unwinds, so no sender waits forever.
+struct PanicGuard(Option<Arc<Shared>>);
+
+impl PanicGuard {
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for PanicGuard {
+    fn drop(&mut self) {
+        if let Some(shared) = self.0.take() {
+            shared.fail(Arc::new(WriteError::Panicked));
+            shared.finished.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// The highest flow ID ever used: AUTOINCREMENT's sequence, or the largest
+/// row, whichever is higher.
+fn last_flow_id(conn: &Connection) -> rusqlite::Result<u64> {
+    let last: i64 = conn.query_row(
+        "SELECT max(coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'flows'), 0), \
+                    coalesce((SELECT max(id) FROM flows), 0))",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(u64::try_from(last).unwrap_or(0))
+}
+
+/// How a failure is handled.
+#[derive(Debug)]
+pub(crate) enum Fault {
+    /// The database is locked by another connection: retry (only at `BEGIN`
+    /// and `COMMIT`).
+    Busy(rusqlite::Error),
+    /// This record does not fit: roll it back alone.
+    Reject(String),
+    /// The writer fails.
+    Fatal(WriteError),
+}
+
+impl From<rusqlite::Error> for Fault {
+    fn from(err: rusqlite::Error) -> Self {
+        match err.sqlite_error_code() {
+            Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => Self::Busy(err),
+            Some(ErrorCode::ConstraintViolation | ErrorCode::TypeMismatch | ErrorCode::TooBig) => {
+                Self::Reject(err.to_string())
+            }
+            Some(ErrorCode::DiskFull) => Self::Fatal(WriteError::DiskFull(err.to_string())),
+            Some(ErrorCode::SystemIoFailure) => Self::Fatal(WriteError::Io(err.to_string())),
+            Some(_) => Self::Fatal(WriteError::Sqlite(err)),
+            // Not from SQLite: a value that could not be converted.
+            None => match err {
+                rusqlite::Error::ToSqlConversionFailure(_)
+                | rusqlite::Error::IntegralValueOutOfRange(..) => Self::Reject(err.to_string()),
+                err => Self::Fatal(WriteError::Sqlite(err)),
+            },
+        }
+    }
+}
+
+impl From<SinkError> for Fault {
+    fn from(err: SinkError) -> Self {
+        match err {
+            SinkError::Sqlite(err) => err.into(),
+            SinkError::Io(err) if err.kind() == io::ErrorKind::StorageFull => {
+                Self::Fatal(WriteError::DiskFull(err.to_string()))
+            }
+            SinkError::Io(err) => Self::Fatal(WriteError::Io(err.to_string())),
+        }
+    }
+}
+
+impl Fault {
+    /// A busy error outside `BEGIN`/`COMMIT` cannot be retried safely.
+    fn fatal(self) -> WriteError {
+        match self {
+            Self::Fatal(err) => err,
+            Self::Busy(err) => WriteError::Sqlite(err),
+            Self::Reject(text) => WriteError::Constraint(text),
+        }
+    }
+}
+
+/// The writer thread's state.
+struct Run<S> {
+    conn: Connection,
+    sink: S,
+    shared: Arc<Shared>,
+    config: WriterConfig,
+    /// Streamed bodies with chunks in the sink and no end yet.
+    pending: BTreeSet<BodyKey>,
+    /// Records applied in the open transaction.
+    uncommitted: u64,
+}
+
+impl<S: BlobSink> Run<S> {
+    fn run(mut self, checkpointer: Checkpointer) -> Result<ShutdownReport, Arc<WriteError>> {
+        let out = self.serve();
+        checkpointer.stop();
+        let out = out.and_then(|()| self.finish());
+        let out = out.map_err(|err| {
+            let err = Arc::new(err);
+            let discarded = self.shared.fail(Arc::clone(&err));
+            tracing::error!(error = %err, discarded, "store writer failed; capture stopped");
+            err
+        });
+        self.shared.finished.store(true, Ordering::Release);
+        out
+    }
+
+    /// Batches until stopped and drained.
+    fn serve(&mut self) -> Result<(), WriteError> {
+        loop {
+            match self.shared.wait_for_work(None) {
+                Wait::Work => self.batch()?,
+                Wait::Stopped => return Ok(()),
+                Wait::Timeout => {}
+            }
+        }
+    }
+
+    /// Closes open bodies, commits, truncates the WAL.
+    fn finish(&mut self) -> Result<ShutdownReport, WriteError> {
+        if !self.pending.is_empty() {
+            self.transaction(|run| {
+                let keys: Vec<BodyKey> = run.pending.iter().copied().collect();
+                for key in keys {
+                    run.savepoint(|run| run.close_interrupted(key, None))?;
+                }
+                Ok(())
+            })?;
+        }
+        let truncated = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .map_err(|e| Fault::from(e).fatal())?;
+        Ok(ShutdownReport {
+            committed_records: self
+                .shared
+                .counters
+                .committed_records
+                .load(Ordering::Relaxed),
+            wal_truncated: truncated == 0,
+        })
+    }
+
+    /// One group commit.
+    fn batch(&mut self) -> Result<(), WriteError> {
+        let max = self.config.batch_records;
+        let window = self.config.batch_window;
+        self.transaction(|run| {
+            let mut applied = 0;
+            let mut deadline: Option<Instant> = None;
+            loop {
+                let mut buf = Vec::with_capacity(max - applied);
+                applied += run.shared.take(max - applied, &mut buf);
+                if deadline.is_none() {
+                    deadline = buf.first().map(|q| (q.at + window).max(Instant::now()));
+                }
+                for queued in buf {
+                    run.apply_queued(queued)?;
+                }
+                if applied >= max {
+                    break;
+                }
+                match run.shared.wait_for_work(deadline) {
+                    Wait::Work => {}
+                    Wait::Timeout | Wait::Stopped => break,
+                }
+            }
+            Ok(applied)
+        })
+        .map(drop)
+    }
+
+    /// `BEGIN IMMEDIATE`, `body`, `commit_rows`, `COMMIT`; busy `BEGIN` and
+    /// `COMMIT` retried up to the stall limit; anything fatal rolls back.
+    fn transaction<T>(
+        &mut self,
+        body: impl FnOnce(&mut Self) -> Result<T, WriteError>,
+    ) -> Result<T, WriteError> {
+        self.retry_busy("BEGIN IMMEDIATE")?;
+        let out = body(self).and_then(|out| {
+            let started = Instant::now();
+            self.sink
+                .commit_rows(&self.conn, apply::wall_now())
+                .map_err(|e| Fault::from(e).fatal())?;
+            self.retry_busy("COMMIT")?;
+            self.committed(started);
+            Ok(out)
+        });
+        if out.is_err() {
+            self.uncommitted = 0;
+            self.sink.unstage(0);
+        }
+        if out.is_err() && !self.conn.is_autocommit() {
+            // Best effort: on some errors SQLite has already rolled back.
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+        out
+    }
+
+    fn committed(&mut self, started: Instant) {
+        let c = &self.shared.counters;
+        c.committed_records
+            .fetch_add(std::mem::take(&mut self.uncommitted), Ordering::Relaxed);
+        let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        c.last_commit_us.store(micros, Ordering::Relaxed);
+        c.max_commit_us.fetch_max(micros, Ordering::Relaxed);
+        c.committed_batches.fetch_add(1, Ordering::Relaxed);
+        self.shared.committed();
+    }
+
+    fn retry_busy(&self, sql: &str) -> Result<(), WriteError> {
+        let started = Instant::now();
+        let mut backoff = Duration::from_millis(1);
+        loop {
+            match self.conn.execute_batch(sql) {
+                Ok(()) => return Ok(()),
+                Err(err) => match Fault::from(err) {
+                    Fault::Busy(_) => {
+                        self.shared
+                            .counters
+                            .busy_retries
+                            .fetch_add(1, Ordering::Relaxed);
+                        let waited = started.elapsed();
+                        if waited >= self.config.stall_limit {
+                            return Err(WriteError::Stalled(waited));
+                        }
+                        std::thread::sleep(backoff);
+                        backoff = (backoff * 2).min(MAX_BACKOFF);
+                    }
+                    fault => return Err(fault.fatal()),
+                },
+            }
+        }
+    }
+
+    /// Runs `apply` in a savepoint: a rejection rolls back that record only.
+    /// True when applied, false when rejected. A fatal fault is returned as
+    /// is; the caller rolls back the batch.
+    fn savepoint(
+        &mut self,
+        apply: impl FnOnce(&mut Self) -> Result<(), Fault>,
+    ) -> Result<bool, WriteError> {
+        self.exec_cached("SAVEPOINT rec")?;
+        let staged = self.sink.staged();
+        match apply(self) {
+            Ok(()) => self.exec_cached("RELEASE rec").map(|()| true),
+            Err(Fault::Reject(reason)) => {
+                self.sink.unstage(staged);
+                self.exec_cached("ROLLBACK TO rec")?;
+                self.exec_cached("RELEASE rec")?;
+                self.reject(&reason);
+                Ok(false)
+            }
+            Err(fault) => Err(fault.fatal()),
+        }
+    }
+
+    fn exec_cached(&self, sql: &str) -> Result<(), WriteError> {
+        self.conn
+            .prepare_cached(sql)
+            .and_then(|mut stmt| stmt.execute([]))
+            .map(drop)
+            .map_err(|e| Fault::from(e).fatal())
+    }
+
+    fn reject(&self, reason: &str) {
+        self.shared
+            .counters
+            .rejected_records
+            .fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(reason, "store writer rejected a record");
+        *self
+            .shared
+            .last_rejection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(reason.to_owned());
+    }
+
+    fn apply_queued(&mut self, queued: Queued) -> Result<(), WriteError> {
+        let item = queued.item;
+        if self.savepoint(|run| run.apply(item))? {
+            self.uncommitted += 1;
+        }
+        Ok(())
+    }
+}
+
+/// The passive-checkpoint thread.
+struct Checkpointer {
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Checkpointer {
+    fn start(
+        conn: Connection,
+        shared: Arc<Shared>,
+        config: &WriterConfig,
+    ) -> Result<Self, StartError> {
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let interval = config.checkpoint_interval;
+        let flag = Arc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("teapot-checkpoint".to_owned())
+            .spawn(move || checkpoint_loop(&conn, &shared, &flag, interval))
+            .map_err(StartError::Spawn)?;
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    fn stop(mut self) {
+        let (lock, cvar) = &*self.stop;
+        *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        cvar.notify_all();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Checkpointer {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.stop;
+        *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        cvar.notify_all();
+    }
+}
+
+fn checkpoint_loop(
+    conn: &Connection,
+    shared: &Shared,
+    stop: &(Mutex<bool>, Condvar),
+    interval: Duration,
+) {
+    let (lock, cvar) = stop;
+    let mut seen = 0;
+    let mut stopped = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        stopped = cvar
+            .wait_timeout_while(stopped, interval, |s| !*s)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
+        if *stopped {
+            return;
+        }
+        let batches = shared.counters.committed_batches.load(Ordering::Relaxed);
+        if batches == seen {
+            continue;
+        }
+        seen = batches;
+        drop(stopped);
+        match conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+            Ok((r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+        }) {
+            Ok(_) => {
+                shared.counters.checkpoints.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(err) => tracing::warn!(error = %err, "passive WAL checkpoint failed"),
+        }
+        stopped = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    }
+}
