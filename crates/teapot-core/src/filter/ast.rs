@@ -130,7 +130,7 @@ pub enum Side {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextTerm {
     /// The text to find, with quotes and escapes removed. Matched as plain
-    /// text: `*` and `?` are not wildcards here.
+    /// text: `*` is not a wildcard here.
     pub text: String,
     /// True when the text was quoted.
     pub phrase: bool,
@@ -163,19 +163,19 @@ pub struct StrTerm {
 /// How a text attribute is tested.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StrTest {
-    /// A glob (`*`, `?`) or plain text.
+    /// A glob (`*`) or plain text.
     Glob(Pattern),
     /// A regular expression (`host~/^api\./`).
     Regex(RegexTest),
 }
 
-/// Glob text as the user wrote it: `*` matches any run of characters and `?`
-/// any one character.
+/// Glob text as the user wrote it: `*` matches any run of characters. `?` is
+/// an ordinary character, so a URL with a query string can be typed as is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pattern {
     /// The pattern text, with quotes and escapes removed.
     pub text: String,
-    /// True when `text` has a `*` or `?`. When false it is plain text and a
+    /// True when `text` has a `*`. When false it is plain text and a
     /// consumer can skip the glob matcher.
     pub has_wildcards: bool,
 }
@@ -184,7 +184,7 @@ impl Pattern {
     /// Build a pattern, noting whether it has wildcards.
     #[must_use]
     pub fn new(text: String) -> Self {
-        let has_wildcards = text.contains(['*', '?']);
+        let has_wildcards = text.contains('*');
         Self {
             text,
             has_wildcards,
@@ -337,7 +337,7 @@ impl Eq for RegexTest {}
 pub enum IsFlag {
     /// The flow was paused by an intercept rule.
     Intercepted,
-    /// The flow was sent by replay or a check, not seen from a client.
+    /// The flow was sent by replay (origin `replay`), not seen from a client.
     Replay,
     /// The flow is a WebSocket upgrade.
     Websocket,

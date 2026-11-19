@@ -111,6 +111,13 @@ fn terms_have_the_right_types() {
     assert!(matches!(term("in:scope"), Term::InScope));
     assert!(matches!(term("tag:to*"), Term::Tag(p) if p.has_wildcards));
     assert!(matches!(term("session:admin"), Term::Session(p) if !p.has_wildcards));
+    // `?` is an ordinary character: a URL with a query string types as is.
+    assert!(
+        matches!(term("url:example.com/a?x=1"), Term::Str(StrTerm { test: StrTest::Glob(p), .. }) if !p.has_wildcards && p.text == "example.com/a?x=1")
+    );
+    assert!(
+        matches!(term("url:example.com/a?x=*"), Term::Str(StrTerm { test: StrTest::Glob(p), .. }) if p.has_wildcards)
+    );
     assert!(matches!(
         term("host:api.example.com"),
         Term::Str(StrTerm {
