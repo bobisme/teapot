@@ -484,6 +484,8 @@ fn check_invariants(event: &Event, limits: Limits) -> Result<(), TestCaseError> 
                     .is_some_and(|a| a.kind == over.limit.anomaly_kind())
             );
         }
+        // The head parser yields only the two head events (bn-3gj adds the rest).
+        _ => prop_assert!(false, "not a head event: {event:?}"),
     }
     Ok(())
 }
@@ -509,14 +511,13 @@ proptest! {
         let every_byte: Vec<usize> = (1..input.len()).collect();
         prop_assert_eq!(&whole, &run(kind, limits, &input, &every_byte));
         if let (Some(event), after) = &whole {
-            let raw_len = match event {
-                Event::Head(h) => h.raw.len(),
-                Event::HeadOverLimit(o) => o.raw.len(),
+            let raw: &[u8] = match event {
+                Event::Head(h) => &h.raw,
+                Event::HeadOverLimit(o) => &o.raw,
+                _ => return Err(TestCaseError::fail("not a head event")),
             };
-            prop_assert_eq!(&input[..raw_len], match event {
-                Event::Head(h) => &h.raw[..],
-                Event::HeadOverLimit(o) => &o.raw[..],
-            });
+            let raw_len = raw.len();
+            prop_assert_eq!(&input[..raw_len], raw);
             prop_assert_eq!(&input[raw_len..], &after[..]);
         }
     }
