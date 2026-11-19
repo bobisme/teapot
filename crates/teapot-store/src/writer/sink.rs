@@ -30,6 +30,7 @@ use std::io;
 use rusqlite::Connection;
 use teapot_core::flow::{BodyHash, FlowId};
 
+use crate::blob::BlobStore;
 use crate::record::MessageKind;
 
 /// An open streamed body: the flow and the message.
@@ -105,4 +106,11 @@ pub trait BlobSink: Send + 'static {
     ///
     /// [`SinkError`]; the batch is then not committed and the writer fails.
     fn commit_rows(&mut self, conn: &Connection, created_at: i64) -> Result<(), SinkError>;
+
+    /// The blob store under this sink, for garbage collection between
+    /// batches (bn-ndu). `None` (the default) for a sink with no store:
+    /// collection is then reported as unsupported.
+    fn blob_store(&mut self) -> Option<&mut BlobStore> {
+        None
+    }
 }

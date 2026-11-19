@@ -26,7 +26,7 @@
 //! record back with [`TrySendError::Stopped`] or [`TrySendError::Failed`], and
 //! every later send is refused the same way without waiting. The engine then
 //! relays without capture and shows the failure in status (the persistent
-//! capture-failed state is bn-ndu's). A writer that is alive but cannot
+//! capture-failed state: `crate::budget`). A writer that is alive but cannot
 //! commit (the database locked by someone else) fails after the configured
 //! stall limit (`crate::writer`), which releases the senders the same way.
 //!
@@ -51,7 +51,7 @@ use std::time::{Duration, Instant};
 use teapot_core::flow::FlowId;
 
 use crate::record::{FlowStart, Record};
-use crate::writer::WriteError;
+use crate::writer::{Control, WriteError};
 
 /// A send that was not accepted; the value comes back to the caller.
 #[derive(Debug, thiserror::Error)]
@@ -135,6 +135,9 @@ struct State {
     /// Enqueue time of the oldest record taken by the writer and not yet
     /// committed.
     in_flight_since: Option<Instant>,
+    /// A control call waiting to run between batches (bn-ndu: garbage
+    /// collection). At most one.
+    control: Option<Control>,
 }
 
 /// Counters the writer updates; read by [`crate::writer::WriterStats`].
@@ -181,6 +184,10 @@ pub(crate) enum Wait {
     Timeout,
     /// Stop was asked and the queue is empty.
     Stopped,
+    /// A control call is waiting ([`Shared::take_control`]). Reported only
+    /// between batches (no deadline), before records, so it waits for at
+    /// most the batch being written.
+    Control,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -199,6 +206,7 @@ impl Shared {
                 intake: Intake::Open,
                 room_waiters: Vec::new(),
                 in_flight_since: None,
+                control: None,
             }),
             work: Condvar::new(),
             max_records,
@@ -284,6 +292,9 @@ impl Shared {
     pub(crate) fn wait_for_work(&self, deadline: Option<Instant>) -> Wait {
         let mut state = lock(&self.state);
         loop {
+            if deadline.is_none() && state.control.is_some() {
+                return Wait::Control;
+            }
             if !state.items.is_empty() {
                 return Wait::Work;
             }
@@ -312,6 +323,25 @@ impl Shared {
         }
     }
 
+    /// Leaves `control` for the writer to run between batches. Refused (and
+    /// handed back) when the writer is not accepting records or another
+    /// control call is still waiting.
+    pub(crate) fn request(&self, control: Control) -> Result<(), Control> {
+        let mut state = lock(&self.state);
+        if !matches!(state.intake, Intake::Open) || state.control.is_some() {
+            return Err(control);
+        }
+        state.control = Some(control);
+        drop(state);
+        self.work.notify_all();
+        Ok(())
+    }
+
+    /// The waiting control call, if any.
+    pub(crate) fn take_control(&self) -> Option<Control> {
+        lock(&self.state).control.take()
+    }
+
     /// The writer committed everything it had taken.
     pub(crate) fn committed(&self) {
         lock(&self.state).in_flight_since = None;
@@ -325,7 +355,10 @@ impl Shared {
             state.intake = Intake::Stopping;
         }
         let waiters = std::mem::take(&mut state.room_waiters);
+        // Dropping a control call tells its caller the writer is gone.
+        let control = state.control.take();
         drop(state);
+        drop(control);
         self.work.notify_all();
         for waker in waiters {
             waker.wake();
@@ -342,7 +375,9 @@ impl Shared {
         state.bytes = 0;
         state.in_flight_since = None;
         let waiters = std::mem::take(&mut state.room_waiters);
+        let control = state.control.take();
         drop(state);
+        drop(control);
         self.counters
             .discarded_records
             .fetch_add(discarded as u64, Ordering::Relaxed);
