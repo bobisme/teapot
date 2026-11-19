@@ -1,3 +1,365 @@
-//! Socket client on plain std. Live but unresponsive is "busy", never "absent".
+//! Socket client on plain std. Live but unresponsive is "busy", never
+//! "absent".
 //!
 //! Owner: bn-2rt.
+//!
+//! The CLI is a short-lived process that sends one request and exits, so the
+//! client is a blocking `std::os::unix::net::UnixStream` with read and write
+//! timeouts: no runtime to build, no worker threads to start, nothing to
+//! shut down. Linking teapot-api links asupersync, but nothing of it runs
+//! unless a runtime is built, which the client never does.
+//!
+//! ```text
+//! let mut conn = Connection::connect(paths.socket(), &Hello::new(ClientKind::Cli, Some(id)), &ClientConfig::default())?;
+//! check_welcome(conn.welcome(), &key, Some(&holder.instance))?;   // discovery does this
+//! let envelope = conn.invoke("flows.list", &json!({}), Confirmation::None, &mut items)?;
+//! ```
+//!
+//! bn-1qi wraps a [`Connection`] as its `Backend` (`route.rs`).
+
+use std::io::{self, Read as _, Write as _};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde_json::Value;
+use thiserror::Error;
+
+use super::handshake::HandshakeError;
+use super::protocol::{
+    ClientFrame, FrameDecoder, FrameError, Hello, MAX_CLIENT_FRAME, MAX_SERVER_FRAME, RequestFrame,
+    ServerFrame, Welcome, decode, encode, gap_advice, reason, result_from_body,
+};
+use crate::registry::{CommandError, Confirmation, Envelope, ItemSink};
+
+/// Timeouts of the client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientConfig {
+    /// Time for the engine to answer the hello. An engine that accepts the
+    /// connection but does not answer in this time is reported busy.
+    pub handshake_timeout: Duration,
+    /// Time a request may go without any frame from the engine; `None`
+    /// waits as long as the command runs (`flows tail`, `scan --wait`).
+    pub request_timeout: Option<Duration>,
+    /// Time a write to the engine may stall.
+    pub write_timeout: Duration,
+}
+
+impl Default for ClientConfig {
+    fn default() -> Self {
+        Self {
+            handshake_timeout: Duration::from_secs(3),
+            request_timeout: None,
+            write_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+/// Connecting to the engine or talking to it failed.
+#[derive(Debug, Error)]
+pub enum ClientError {
+    /// The socket could not be connected to.
+    #[error("cannot connect to the engine's control socket {}: {source}", path.display())]
+    Connect {
+        /// The socket.
+        path: PathBuf,
+        /// The error (`NotFound`, `ConnectionRefused`, ...).
+        source: io::Error,
+    },
+    /// The engine accepted the connection but did not answer in time.
+    #[error(
+        "the engine is busy or unresponsive: no answer on {} within {} ms",
+        path.display(), waited.as_millis()
+    )]
+    Busy {
+        /// The socket.
+        path: PathBuf,
+        /// How long the client waited.
+        waited: Duration,
+    },
+    /// The handshake failed the client's checks.
+    #[error(transparent)]
+    Handshake(#[from] HandshakeError),
+    /// The engine refused the connection or the request with an error frame.
+    #[error("{0}")]
+    Refused(CommandError),
+    /// The engine sent bytes that are not a frame.
+    #[error("the engine sent a bad frame: {0}")]
+    Frame(#[from] FrameError),
+    /// The engine sent a frame that does not belong here.
+    #[error("the engine broke the protocol: {0}")]
+    Protocol(String),
+    /// The connection closed before the reply.
+    #[error("the engine closed the control connection before replying")]
+    Closed,
+    /// The sink of a streaming command closed; the request was cancelled by
+    /// closing the connection.
+    #[error("the receiver of the stream has gone; the command was cancelled")]
+    StreamClosed,
+    /// A read or write failed.
+    #[error("control connection: {0}")]
+    Io(#[from] io::Error),
+}
+
+impl From<ClientError> for CommandError {
+    fn from(error: ClientError) -> Self {
+        let message = error.to_string();
+        match error {
+            ClientError::Refused(e) => e,
+            ClientError::Handshake(e) => e.into(),
+            ClientError::Connect { .. } => {
+                Self::system(reason::ENGINE_UNREACHABLE, message).with_fix("teapot proxy status")
+            }
+            ClientError::Busy { .. } => {
+                Self::system(reason::ENGINE_BUSY, message).with_fix("teapot proxy status")
+            }
+            ClientError::Frame(_) | ClientError::Protocol(_) => {
+                Self::system(reason::MALFORMED_FRAME, message)
+            }
+            ClientError::StreamClosed => Self::system("stream-closed", message),
+            ClientError::Closed | ClientError::Io(_) => {
+                Self::system(reason::CONNECTION_LOST, message)
+            }
+        }
+    }
+}
+
+/// An open, handshaken connection to an engine.
+#[derive(Debug)]
+pub struct Connection {
+    stream: UnixStream,
+    decoder: FrameDecoder,
+    welcome: Welcome,
+    next_id: u64,
+    /// Set once the connection can no longer be used.
+    broken: bool,
+}
+
+/// Size of each read from the engine.
+const READ_CHUNK: usize = 64 * 1024;
+
+impl Connection {
+    /// Connects to `path` and does the handshake. The caller checks the
+    /// welcome ([`super::handshake::check_welcome`]); discovery does.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Connect`] when nothing listens; [`ClientError::Busy`]
+    /// when the engine does not answer within the handshake timeout; the
+    /// engine's refusal; a bad frame.
+    pub fn connect(path: &Path, hello: &Hello, config: &ClientConfig) -> Result<Self, ClientError> {
+        let stream = UnixStream::connect(path).map_err(|source| ClientError::Connect {
+            path: path.to_owned(),
+            source,
+        })?;
+        Self::handshake(stream, path, hello, config)
+    }
+
+    /// Does the handshake on a connected stream.
+    ///
+    /// # Errors
+    ///
+    /// As [`Connection::connect`], without `Connect`.
+    pub fn handshake(
+        stream: UnixStream,
+        path: &Path,
+        hello: &Hello,
+        config: &ClientConfig,
+    ) -> Result<Self, ClientError> {
+        stream.set_write_timeout(Some(nonzero(config.write_timeout)))?;
+        stream.set_read_timeout(Some(nonzero(config.handshake_timeout)))?;
+        let mut conn = Self {
+            stream,
+            decoder: FrameDecoder::new(MAX_SERVER_FRAME),
+            welcome: Welcome {
+                protocol: 0,
+                build: String::new(),
+                project: String::new(),
+                instance: String::new(),
+                pid: 0,
+            },
+            next_id: 1,
+            broken: false,
+        };
+        let busy = |e: ClientError| match e {
+            ClientError::Io(e) if is_timeout(&e) => ClientError::Busy {
+                path: path.to_owned(),
+                waited: config.handshake_timeout,
+            },
+            other => other,
+        };
+        let frame = encode(&ClientFrame::Hello(hello.clone()), MAX_CLIENT_FRAME)?;
+        conn.stream.write_all(&frame).map_err(|e| busy(e.into()))?;
+        match conn.read().map_err(busy)? {
+            ServerFrame::Welcome(welcome) => conn.welcome = welcome,
+            ServerFrame::Error { exit, body, .. } => {
+                return Err(refusal(exit, body));
+            }
+            other => {
+                return Err(ClientError::Protocol(format!(
+                    "expected a welcome, got {}",
+                    frame_name(&other)
+                )));
+            }
+        }
+        conn.stream
+            .set_read_timeout(config.request_timeout.map(nonzero))?;
+        Ok(conn)
+    }
+
+    /// What the engine said about itself.
+    #[must_use]
+    pub const fn welcome(&self) -> &Welcome {
+        &self.welcome
+    }
+
+    /// Runs one command on the engine. Items of a streaming command go to
+    /// `items` as they arrive. When the engine reported a gap (this client
+    /// fell behind), the result carries a `stream-gap` warning.
+    ///
+    /// If `items` refuses an item, the connection is closed, which cancels
+    /// the command on the engine, and [`ClientError::StreamClosed`] is
+    /// returned; the connection cannot be used again.
+    ///
+    /// # Errors
+    ///
+    /// The command's own [`CommandError`] as the engine sent it, or a
+    /// [`ClientError`] for the connection.
+    pub fn invoke(
+        &mut self,
+        command: &str,
+        args: &Value,
+        confirmation: Confirmation,
+        items: &mut dyn ItemSink,
+    ) -> Result<Result<Envelope, CommandError>, ClientError> {
+        if self.broken {
+            return Err(ClientError::Closed);
+        }
+        let result = self.invoke_inner(command, args, confirmation, items);
+        if result.is_err() {
+            self.broken = true;
+            let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        }
+        result
+    }
+
+    /// [`Connection::invoke`] with the two kinds of failure folded into one
+    /// [`CommandError`], as a CLI backend returns them.
+    ///
+    /// # Errors
+    ///
+    /// The command's error, or the connection's as exit 2.
+    pub fn call(
+        &mut self,
+        command: &str,
+        args: &Value,
+        confirmation: Confirmation,
+        items: &mut dyn ItemSink,
+    ) -> Result<Envelope, CommandError> {
+        self.invoke(command, args, confirmation, items)?
+    }
+
+    fn invoke_inner(
+        &mut self,
+        command: &str,
+        args: &Value,
+        confirmation: Confirmation,
+        items: &mut dyn ItemSink,
+    ) -> Result<Result<Envelope, CommandError>, ClientError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let request = ClientFrame::Request(RequestFrame {
+            id,
+            command: command.to_owned(),
+            args: args.clone(),
+            confirmation,
+        });
+        let frame = encode(&request, MAX_CLIENT_FRAME)?;
+        self.stream.write_all(&frame)?;
+        let mut dropped = 0u64;
+        loop {
+            match self.read()? {
+                ServerFrame::Item { id: got, item } if got == id => {
+                    if items.send(item).is_err() {
+                        return Err(ClientError::StreamClosed);
+                    }
+                }
+                ServerFrame::Gap {
+                    id: got,
+                    dropped: n,
+                } if got == id => {
+                    dropped = dropped.saturating_add(n);
+                }
+                ServerFrame::Done {
+                    id: got,
+                    exit,
+                    body,
+                } if got == id => {
+                    let mut result = result_from_body(exit, body);
+                    if dropped > 0
+                        && let Ok(envelope) = &mut result
+                    {
+                        envelope.advice.push(gap_advice(dropped));
+                    }
+                    return Ok(result);
+                }
+                ServerFrame::Error { exit, body, .. } => return Err(refusal(exit, body)),
+                other => {
+                    return Err(ClientError::Protocol(format!(
+                        "unexpected {} frame during request {id}",
+                        frame_name(&other)
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Reads the next frame.
+    fn read(&mut self) -> Result<ServerFrame, ClientError> {
+        let mut scratch = vec![0u8; READ_CHUNK];
+        loop {
+            if let Some(frame) = self.decoder.next_frame()? {
+                return Ok(decode(&frame, MAX_SERVER_FRAME)?);
+            }
+            let n = match self.stream.read(&mut scratch) {
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if n == 0 {
+                return Err(ClientError::Closed);
+            }
+            self.decoder.push(&scratch[..n])?;
+        }
+    }
+}
+
+/// The engine's error frame as a client error.
+fn refusal(exit: crate::registry::Exit, body: Value) -> ClientError {
+    match result_from_body(exit, body) {
+        Err(e) => ClientError::Refused(e),
+        Ok(_) => ClientError::Protocol("an error frame without an error".to_owned()),
+    }
+}
+
+const fn frame_name(frame: &ServerFrame) -> &'static str {
+    match frame {
+        ServerFrame::Welcome(_) => "welcome",
+        ServerFrame::Item { .. } => "item",
+        ServerFrame::Gap { .. } => "gap",
+        ServerFrame::Done { .. } => "done",
+        ServerFrame::Error { .. } => "error",
+    }
+}
+
+fn is_timeout(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
+}
+
+/// std refuses a zero timeout.
+fn nonzero(d: Duration) -> Duration {
+    d.max(Duration::from_millis(1))
+}
