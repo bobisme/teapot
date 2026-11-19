@@ -24,7 +24,15 @@ What this means for teapot:
 - A teapot binary links both libraries, so it has to ship the rider, and it cannot be offered to those parties. It is not an OSI licence, so `cargo-deny` and distro packaging will flag it.
 - This project is set up to be built by Claude and Codex agents (`.edict.toml` model pools). Whether pointing those agents at the libraries' source counts as "disclosing" it is a legal question I can't answer. The author ships `CLAUDE.md` and `AGENTS.md` in both repos and says he uses Claude and Codex on them himself, which suggests the target is the companies rather than their customers, but the text is broad.
 
-**Decision needed before spikes 1, 2 and 4 in M0**, which are the first code to use these libraries. Record it in `notes/` with the approved versions, features and packaging terms, or choose alternatives (ratatui for the TUI is option C in 1.2; there is no drop-in replacement for asupersync other than tokio). Design work and the runtime-free crates can proceed while it is open.
+**Decided 2026-11-19: both libraries are accepted, and the rider stays out of teapot's own licence.**
+
+- teapot's own code is `MIT OR Apache-2.0`, the same as hallpass and playpen. `LICENSE-MIT`, `LICENSE-APACHE` and every `Cargo.toml` say that and nothing else.
+- The rider travels only with the two libraries. A third-party notices file, generated from the dependency tree and shipped with every binary, reproduces each dependency's licence; the rider appears there, unmodified, under `asupersync` and the `ftui` crates.
+- The README says plainly that binaries include two components under MIT plus the OpenAI/Anthropic rider, and that the rider restricts those parties' use of the binary.
+- `cargo-deny` gets an explicit exception for `LicenseRef-MIT-OpenAI-Anthropic-Rider`, limited to those crates, so any other non-standard licence still fails the check.
+- Approved versions: `asupersync =0.6.2` (features `tls`, `tls-native-roots`, `compression`) and `ftui =0.7.0` with every `ftui-*` crate pinned to it. A version change is a new decision, since a licence can change between releases.
+
+What this does not settle: anyone who receives a binary is bound by the rider for those two libraries, and whether teapot as a whole is a "derivative work" in the rider's sense is a legal question this plan cannot answer. Keeping the project's own licence clean is the ordinary reading. The fallbacks if that ever has to change are ratatui for the TUI (option C in 1.2) and tokio for the runtime.
 
 The plan limits the exposure but does not remove it. Protocol logic, storage, the filter language and the checks are runtime-free crates (section 5). asupersync is used by `teapot-engine`, the control-socket server in `teapot-api`, `teapot-testbed` and later `teapot-oob`; frankentui by `teapot-tui` only. Any binary that includes the engine carries the rider.
 
@@ -1092,7 +1100,7 @@ Two names for what ships: M1 and M2 together are the **capture preview** (HTTP/1
 
 **M0. Spikes and skeleton**
 
-- Record the licence decision (1.1) before spikes 1, 2 and 4, which are the first code to link the two libraries.
+- The licence decision is recorded (1.1). Put it into effect before the spikes link the libraries: licence files, the third-party notices file, the README line and the `cargo-deny` exception.
 - Workspace, `justfile` with `check` (fmt, clippy, test) and `install`, CI on stable.
 - Each spike has a pass mark set in advance. The numbers are budgets chosen now, not measurements; a spike that misses one triggers the stated fallback or a recorded decision to accept it.
 - Spike 1: asupersync on stable. Accept a `CONNECT`, mint a certificate, terminate TLS, forward a request upstream over TLS, relay the response. Pass: the real reactor is confirmed active; at least 1,000 requests a second through loopback interception, and no slower than mitmproxy on the same machine; no connection or task left over after 10,000 requests.
@@ -1181,7 +1189,7 @@ Later still: deeper browser-crawl state exploration, server-side replay, automat
 
 | Risk | Effect | Mitigation |
 |---|---|---|
-| Licence rider on both libraries (1.1) | Limits who teapot can be given to; may conflict with agent-driven development | Your decision, recorded before the M0 spikes that link them. frankentui stays in one crate; asupersync is in every crate that does network I/O |
+| Licence rider on both libraries (1.1) | Limits who teapot can be given to; may conflict with agent-driven development | Decided (1.1): accepted, with teapot's own code under `MIT OR Apache-2.0` and the rider in a third-party notices file. frankentui stays in one crate; asupersync is in every crate that does network I/O |
 | frankentui 0.9+ needs nightly (1.2) | We stay on 0.7.0 and get no upstream fixes | `render_backend` facade; fallbacks are the seal approach, then ratatui; issue upstream |
 | TUI research was done on 0.10.0, not 0.7.0 | Some API details in section 10 may differ | Spike 2 in M0 |
 | Both libraries are single-author, pre-1.0, with breaking releases about monthly | Upgrade churn | Exact pins; upgrade deliberately, never automatically |
@@ -1369,7 +1377,7 @@ Of 22 changes, 18 were accepted (five of them with a detail noted below) and 4 w
 
 These need the owner, and no review could settle them:
 
-- The licence rider (1.1), now a gate on M0.
+- The licence rider (1.1) was decided on 2026-11-19 and is no longer open.
 - The five-part hallpass and playpen decision (1.5).
 - Exit codes across teapot, hallpass and playpen.
 - Whether any of the six M6.5 features should come back into the first release.
