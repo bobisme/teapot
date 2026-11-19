@@ -1,0 +1,15 @@
+//! Engine tests on the lab runtime (teapot-lab). One test binary, one module per
+//! bone, so each bone edits only its own file.
+
+mod clock;
+mod connect;
+mod connector;
+mod dispatch;
+mod gate;
+mod pass_gate;
+mod passthrough;
+mod proxy_behaviour;
+mod relay;
+mod setup_page;
+mod streaming;
+mod websocket;

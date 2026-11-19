@@ -1,0 +1,4 @@
+-- Schema version 1, core tables (bn-2my): flows (hot filter fields as indexed
+-- columns), messages (headers as ONE ordered blob), blobs, ws_messages, events.
+-- Applied by src/schema.rs before v1_fts.sql. Until M1 ships, M1 bones change
+-- version 1 in place; after that, every change is a new migration.

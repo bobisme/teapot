@@ -11,3 +11,29 @@ workspace = true
 
 [dependencies]
 asupersync.workspace = true
+base64.workspace = true
+getrandom.workspace = true
+lru.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+teapot-api.workspace = true
+teapot-core.workspace = true
+teapot-store.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+# teapot-lab depends on this crate, so this is a dev-dependency cycle. Cargo
+# allows it, but only integration tests (tests/) see one copy of the engine;
+# lab-runtime tests therefore live in tests/lab/, never in #[cfg(test)] modules.
+[dev-dependencies]
+proptest.workspace = true
+teapot-lab.workspace = true
+teapot-testbed.workspace = true
+tempfile.workspace = true

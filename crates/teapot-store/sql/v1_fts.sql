@@ -1,0 +1,3 @@
+-- Schema version 1, full-text tables (bn-2r0): one FTS5 index over URLs and
+-- header text, one over decoded text bodies keyed by body hash.
+-- Applied by src/schema.rs after v1_core.sql.

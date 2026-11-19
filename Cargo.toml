@@ -1,6 +1,9 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# The fuzz crate has its own [workspace] and is built on its own; see
+# notes/m1-layout.md ("Fuzzing").
+exclude = ["crates/teapot-core/fuzz"]
 
 [workspace.package]
 version = "0.1.0"
@@ -18,7 +21,60 @@ nursery = { level = "deny", priority = -1 }
 unwrap_used = "deny"
 unnecessary_wraps = "allow"
 
+# Crates use these with `name.workspace = true` (adding `features = [...]` if
+# they need more). The table that maps each entry to the bones that need it is
+# notes/m1-layout.md ("Dependencies").
 [workspace.dependencies]
+# Workspace crates.
+teapot-core = { path = "crates/teapot-core" }
+teapot-store = { path = "crates/teapot-store" }
+teapot-api = { path = "crates/teapot-api" }
+teapot-engine = { path = "crates/teapot-engine" }
+teapot-lab = { path = "crates/teapot-lab" }
+teapot-testbed = { path = "crates/teapot-testbed" }
+
 # Approved versions (plan section 1.1): a change needs a new licence review.
 asupersync = { version = "=0.6.2", default-features = true, features = ["tls", "tls-native-roots", "compression"] }
 ftui = "=0.7.0"
+
+# TLS and certificates. rustls must stay the one 0.23 copy asupersync 0.6.2 uses
+# (ring provider, no aws-lc); keep default-features off so no crate turns aws-lc on.
+rustls = { version = "0.23.39", default-features = false, features = ["std", "tls12", "ring"] }
+rustls-pki-types = { version = "1.14.1", features = ["std"] }
+rustls-native-certs = "0.8.5"
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
+sha2 = "0.11.1"
+
+# HTTP/1 codec, decoders, names, filter (teapot-core).
+httparse = "1.10.1"
+memchr = "2.8.3"
+flate2 = "1.1.11"
+brotli = "9.1.3"
+zstd = { version = "0.14.4", default-features = false }
+idna = "1.1.0"
+regex = "1.13.2"
+base64 = "0.23.1"
+
+# Data and serialization.
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+time = { version = "0.3.55", features = ["serde", "parsing", "formatting", "macros"] }
+toml = "1.2.1"
+schemars = "1.2.3"
+
+# Storage.
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "backup", "cache"] }
+blake3 = "1.8.7"
+getrandom = "0.4.3"
+lru = "0.18.5"
+
+# CLI and logging.
+clap = { version = "4.6.8", features = ["derive"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std", "fmt", "json"] }
+
+# Tests only (dev-dependencies).
+tempfile = "3.27.0"
+proptest = "1.12.0"
+insta = { version = "1.49.0", features = ["json"] }

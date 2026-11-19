@@ -8,3 +8,24 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+# Sans-io: nothing here may pull in asupersync, frankentui, rusqlite or any
+# I/O runtime. Owners per dependency: notes/m1-layout.md.
+[dependencies]
+base64.workspace = true
+brotli.workspace = true
+flate2.workspace = true
+httparse.workspace = true
+idna.workspace = true
+memchr.workspace = true
+regex.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
+proptest.workspace = true

@@ -1,0 +1,47 @@
+# cargo-fuzz targets for teapot-core (bn-24k codec, bn-ely filter parser).
+# Its own workspace: the root workspace never builds it, and its lockfile is
+# separate. Build on stable: `cargo build --manifest-path crates/teapot-core/fuzz/Cargo.toml`.
+# Run (needs cargo-fuzz): see notes/m1-layout.md ("Fuzzing").
+[package]
+name = "teapot-core-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+teapot-core = { path = ".." }
+
+[[bin]]
+name = "head"
+path = "fuzz_targets/head.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "framing"
+path = "fuzz_targets/framing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "chunked"
+path = "fuzz_targets/chunked.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "filter_parse"
+path = "fuzz_targets/filter_parse.rs"
+test = false
+doc = false
+bench = false
