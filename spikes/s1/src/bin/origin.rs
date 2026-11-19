@@ -5,6 +5,8 @@
 //!   (`--listen` repeats; both loopback families so `localhost` works whichever is tried
 //!   first. Loopback only: never bind a wildcard address.)
 //!
+//! `--name NAME` (spike 5, repeatable) adds a DNS name to the leaf besides `localhost`.
+//!
 //! GET /anything      -> 200, `--body` bytes (or ?size=N)
 //! GET /hang          -> never answers; the thread waits for the peer to close
 //! GET /__origin_stats -> {"open":N,"total":N,"hang_open":N}
@@ -29,6 +31,7 @@ fn main() {
     let mut listen: Vec<String> = Vec::new();
     let mut ca_out = "origin-ca.pem".to_string();
     let mut body_len = 1024usize;
+    let mut names = vec!["localhost".to_string()];
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
         let v = it.next().expect("value");
@@ -36,6 +39,7 @@ fn main() {
             "--listen" => listen.push(v),
             "--ca-out" => ca_out = v,
             "--body" => body_len = v.parse().unwrap(),
+            "--name" => names.push(v),
             o => panic!("unknown {o}"),
         }
     }
@@ -56,7 +60,7 @@ fn main() {
     let issuer = Issuer::new(ca_params, ca_key);
 
     let leaf_key = KeyPair::generate().unwrap();
-    let mut lp = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    let mut lp = CertificateParams::new(names).unwrap();
     lp.subject_alt_names
         .push(SanType::IpAddress("127.0.0.1".parse().unwrap()));
     lp.subject_alt_names

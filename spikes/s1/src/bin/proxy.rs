@@ -2,7 +2,10 @@
 //!
 //! proxy --listen 127.0.0.1:8080 --admin 127.0.0.1:8081 --workers 4 --ca-out ca.pem
 //!       [--extra-root origin-ca.pem] [--pin localhost=127.0.0.1] [--no-cert-cache]
-//!       [--no-platform-reactor]
+//!       [--no-platform-reactor] [--control /path/to/sock]
+//!
+//! `--control PATH` (spike 5): bind a Unix socket at PATH on a plain thread; each client
+//! sends one line and gets back `pong pid=<pid> <line>`.
 //!
 //! Admin listener (plain HTTP): GET /stats, GET /cancel-conns (cancel the region that owns
 //! every client connection task, wait for it to close, open a fresh one).
@@ -37,6 +40,7 @@ struct Args {
     pins: HashMap<String, IpAddr>,
     cert_cache: bool,
     platform_reactor: bool,
+    control: Option<String>,
 }
 
 fn parse_args() -> Args {
@@ -49,6 +53,7 @@ fn parse_args() -> Args {
         pins: HashMap::new(),
         cert_cache: true,
         platform_reactor: true,
+        control: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -66,6 +71,7 @@ fn parse_args() -> Args {
             }
             "--no-cert-cache" => a.cert_cache = false,
             "--no-platform-reactor" => a.platform_reactor = false,
+            "--control" => a.control = Some(v()),
             other => panic!("unknown argument {other}"),
         }
     }
@@ -76,6 +82,9 @@ type ConnRegion = Arc<Mutex<Option<ChildRegion>>>;
 
 fn main() {
     let args = parse_args();
+    if let Some(path) = &args.control {
+        start_control(path);
+    }
     let provider = Arc::new(ring::default_provider());
 
     let ca = SpikeCa::generate("teapot spike-1 CA").expect("CA");
@@ -286,4 +295,22 @@ fn stats_json(
         },
         teapot_spike_s1::open_fds(),
     )
+}
+
+/// Spike 5: a line-echo control socket on a plain thread.
+fn start_control(path: &str) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    let _ = std::fs::remove_file(path);
+    let listener = UnixListener::bind(path).expect("bind control socket");
+    eprintln!("control socket at {path}");
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut conn) = conn else { continue };
+            let mut line = String::new();
+            let _ = BufReader::new(&conn).read_line(&mut line);
+            eprintln!("control: got {:?}", line.trim_end());
+            let _ = writeln!(conn, "pong pid={} {}", std::process::id(), line.trim_end());
+        }
+    });
 }

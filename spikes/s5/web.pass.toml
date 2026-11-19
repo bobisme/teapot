@@ -1,0 +1,27 @@
+# Spike 5 web pass: example.com's two IPv4 addresses, HTTPS only.
+# Used for a handful of real requests (curl and Chromium through the proxy).
+format = 1
+id = "teapot-s5-web"
+name = "teapot spike 5 example.com"
+
+[approval]
+owner = "teapot spike 5 (test only)"
+reference = "bn-37t"
+operator = "teapot spike 5"
+valid_from = 2026-11-19T00:00:00Z
+valid_until = 2026-11-20T06:00:00Z
+revoked = false
+
+[[destination]]
+label = "example-a"
+address = "104.20.23.154"
+protocol = "tcp"
+ports = 443
+hostname = "example.com"
+
+[[destination]]
+label = "example-b"
+address = "172.66.147.243"
+protocol = "tcp"
+ports = 443
+hostname = "example.com"

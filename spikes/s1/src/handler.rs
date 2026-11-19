@@ -275,9 +275,10 @@ where
                 upstream = None;
             }
             Body::Chunked => {
-                // Not implemented in the spike: refuse rather than mis-frame.
-                tls.write_all(b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await?;
-                close = true;
+                // Spike 5: buffer the whole chunked body (framing parsed, bytes untouched) and
+                // relay it, so a browser can load a real page. Not streaming; spike only.
+                let end = chunked_end(up, &mut ubuf, resp_head).await?;
+                tls.write_all(&ubuf[..end]).await?;
             }
         }
         tls.flush().await?;
@@ -372,6 +373,50 @@ async fn fill_to<S: AsyncRead + Unpin>(
         buf.extend_from_slice(&chunk[..n]);
     }
     Ok(())
+}
+
+/// Reads a chunked body starting at `pos` in `buf` until its last chunk and trailers are in
+/// the buffer, and returns the offset just past them.
+async fn chunked_end<S: AsyncRead + Unpin>(
+    s: &mut S,
+    buf: &mut Vec<u8>,
+    mut pos: usize,
+) -> Result<usize, BoxError> {
+    async fn line_end<S: AsyncRead + Unpin>(
+        s: &mut S,
+        buf: &mut Vec<u8>,
+        from: usize,
+    ) -> Result<usize, BoxError> {
+        loop {
+            if let Some(i) = buf[from..].windows(2).position(|w| w == b"\r\n") {
+                return Ok(from + i);
+            }
+            if buf.len() - from > MAX_HEAD {
+                return Err("chunk line too long".into());
+            }
+            let want = buf.len() + 1;
+            fill_to(s, buf, want).await?;
+        }
+    }
+    loop {
+        let e = line_end(s, buf, pos).await?;
+        let line = std::str::from_utf8(&buf[pos..e])?;
+        let size = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16)?;
+        pos = e + 2;
+        if size == 0 {
+            loop {
+                let e = line_end(s, buf, pos).await?;
+                let empty = e == pos;
+                pos = e + 2;
+                if empty {
+                    return Ok(pos);
+                }
+            }
+        }
+        let want = pos + size + 2;
+        fill_to(s, buf, want).await?;
+        pos = want;
+    }
 }
 
 fn is_complete_request(b: &[u8]) -> Result<Option<usize>, httparse::Error> {

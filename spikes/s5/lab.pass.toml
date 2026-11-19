@@ -1,0 +1,22 @@
+# Spike 5 lab pass: a local origin on an address that exists only inside an
+# unprivileged network namespace the test creates (dummy interface d0).
+# No real host is involved.
+format = 1
+id = "teapot-s5-lab"
+name = "teapot spike 5 lab"
+
+[approval]
+owner = "teapot spike 5 (test only)"
+reference = "bn-37t"
+operator = "teapot spike 5"
+valid_from = 2026-11-19T00:00:00Z
+valid_until = 2026-11-20T06:00:00Z
+revoked = false
+
+[[destination]]
+label = "origin"
+address = "10.99.1.1"
+protocol = "tcp"
+ports = 8443
+hostname = "origin.s5.test"
+names = ["origin.s5.test"]

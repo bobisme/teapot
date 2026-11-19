@@ -1,0 +1,10 @@
+<!doctype html>
+<title>webrtc stray</title>
+<p>Opens an RTCPeerConnection with a STUN server on a TEST-NET address the
+pass does not list, to see whether its UDP goes around the proxy.</p>
+<script>
+const pc = new RTCPeerConnection({iceServers: [{urls: "stun:192.0.2.7:3478"}]});
+pc.createDataChannel("x");
+pc.onicecandidate = (e) => { if (e.candidate) document.title += " " + e.candidate.type; };
+pc.createOffer().then((o) => pc.setLocalDescription(o));
+</script>
