@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose, SanType,
+    KeyUsagePurpose, SanType, SignatureAlgorithm,
 };
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -24,14 +24,27 @@ pub struct SpikeCa {
     issuer: Issuer<'static, KeyPair>,
     cert_der: CertificateDer<'static>,
     cert_pem: String,
+    /// Key algorithm of the CA and of every leaf it mints.
+    alg: &'static SignatureAlgorithm,
 }
 
 impl SpikeCa {
     /// Generate a new ECDSA P-256 CA.
     pub fn generate(common_name: &str) -> Result<Self, rcgen::Error> {
-        let key = KeyPair::generate()?; // ECDSA P-256 / SHA-256 is rcgen's default
+        Self::generate_with_alg(common_name, &rcgen::PKCS_ECDSA_P256_SHA256)
+    }
+
+    /// Generate a CA whose key, and the keys of the leaves it mints, use `alg`. Spike 4
+    /// uses Ed25519: its signatures have a fixed length, so TLS message sizes do not
+    /// depend on OS randomness (ECDSA DER signatures vary by a byte or two).
+    pub fn generate_with_alg(
+        common_name: &str,
+        alg: &'static SignatureAlgorithm,
+    ) -> Result<Self, rcgen::Error> {
+        let key = KeyPair::generate_for(alg)?;
         let mut params = CertificateParams::new(Vec::<String>::new())?;
         params.distinguished_name.push(DnType::CommonName, common_name);
+        params.serial_number = Some(fixed_len_serial(&key));
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         let now = OffsetDateTime::now_utc();
@@ -42,6 +55,7 @@ impl SpikeCa {
             cert_der: cert.der().clone(),
             cert_pem: cert.pem(),
             issuer: Issuer::new(params, key),
+            alg,
         })
     }
 
@@ -58,13 +72,14 @@ impl SpikeCa {
         &self,
         name: &str,
     ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), rcgen::Error> {
-        let key = KeyPair::generate()?;
+        let key = KeyPair::generate_for(self.alg)?;
         let mut params = CertificateParams::new(Vec::<String>::new())?;
         params.subject_alt_names = vec![match name.parse::<IpAddr>() {
             Ok(ip) => SanType::IpAddress(ip),
             Err(_) => SanType::DnsName(name.try_into()?),
         }];
         params.distinguished_name.push(DnType::CommonName, name);
+        params.serial_number = Some(fixed_len_serial(&key));
         params.is_ca = IsCa::ExplicitNoCa;
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
@@ -76,6 +91,18 @@ impl SpikeCa {
         let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
         Ok((vec![cert.der().clone(), self.cert_der.clone()], key_der))
     }
+}
+
+/// A 20-byte serial that always encodes to the same length: a fixed first byte, then 19
+/// bytes of the (random) public key. rcgen's default (a key hash with leading zero bytes
+/// stripped) is a byte shorter about 1 time in 128, which made certificate, and so TLS
+/// message, sizes vary between runs; spike 4 found that this perturbs lab-runtime
+/// schedules under short reads.
+fn fixed_len_serial(key: &KeyPair) -> rcgen::SerialNumber {
+    let raw = key.public_key_raw();
+    let mut serial = vec![0x40];
+    serial.extend(raw.iter().rev().take(19));
+    rcgen::SerialNumber::from(serial)
 }
 
 /// Counters the load test reads back.

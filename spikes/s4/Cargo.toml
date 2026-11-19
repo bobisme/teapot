@@ -1,0 +1,20 @@
+[package]
+name = "teapot-spike-s4"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "Spike 4: the spike-1 proxy path under asupersync's lab runtime (throwaway)"
+
+# Own workspace: this spike must not join the root teapot workspace.
+[workspace]
+
+[dependencies]
+teapot-spike-s1 = { path = "../s1" }
+asupersync = { version = "=0.6.2", features = ["tls"] }
+rustls = { version = "0.23.39", default-features = false, features = ["std", "tls12", "ring"] }
+httparse = "1.10"
+rcgen = "0.14"
+
+[profile.release]
+debug = false
