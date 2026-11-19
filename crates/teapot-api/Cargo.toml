@@ -18,7 +18,16 @@ serde_json.workspace = true
 teapot-core.workspace = true
 thiserror.workspace = true
 time.workspace = true
+# bn-2rt: the engine's own uid for the socket's ownership and peer checks
+# (safe `getuid`).
+rustix = { version = "1.1.6", default-features = false, features = ["std", "process"] }
 
 [dev-dependencies]
 insta.workspace = true
+# bn-2rt: property tests of the socket protocol.
+proptest.workspace = true
 tempfile.workspace = true
+# bn-2rt: socket tests take the real engine lock. A dev-dependency only, so
+# teapot-store may later depend on this crate (its audit sink) without a cycle
+# in the build graph.
+teapot-store.workspace = true

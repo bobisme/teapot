@@ -2754,10 +2754,13 @@ version = "0.1.0"
 dependencies = [
  "asupersync",
  "insta",
+ "proptest",
+ "rustix",
  "schemars",
  "serde",
  "serde_json",
  "teapot-core",
+ "teapot-store",
  "tempfile",
  "thiserror",
  "time",
