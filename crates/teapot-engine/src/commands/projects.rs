@@ -1,3 +1,1033 @@
-//! `projects` handlers; backup and verify call teapot-store.
+//! `projects` handlers, and the audit sink for commands that run in the CLI
+//! process with no engine.
 //!
 //! Owner: bn-lxs.
+//!
+//! The work is in plain functions over a [`ProjectDir`], so the engine's own
+//! handlers (when the engine context exists, bn-1kw) call the same code:
+//!
+//! - `backup`: with an engine running the ENGINE performs it, holding its
+//!   shared [`GcGate`] ([`backup_project`] with `Some(gate)`), so blob garbage
+//!   collection cannot remove a file the snapshot refers to. Offline it is
+//!   `backup_offline`, which holds the engine lock instead. // bn-1kw: the
+//!   `Handler<Engine>` impl calls [`backup_project`] with the engine's gate.
+//! - `verify` reads read-only and takes no lock, so it is the same everywhere.
+//! - `init`, `remove` take the engine lock themselves and fail when an engine
+//!   holds it (the CLI would have sent them to the engine).
+//!
+//! # Audit
+//!
+//! The registry's [`AuditLog`] needs a sink. [`ProjectAudit`] is the sink for
+//! the offline registry: for each audited command it takes the engine lock for
+//! the length of one INSERT, writes the `events` row (`teapot_store::audit`)
+//! and releases it. It does not hold the lock for the whole command, because
+//! `backup` and `remove` take the lock themselves and the lock is not
+//! re-entrant. The engine registry's sink (a row through the writer thread) is
+//! bn-1kw's. Not recorded: a command that leaves no project to write to
+//! (`projects remove` deletes the log with the project; a failed `init`).
+
+use std::fs;
+use std::future::{Future, ready};
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
+
+use teapot_api::commands::projects::{
+    ProjectBackup, ProjectEntry, ProjectInfo, ProjectInit, ProjectRemoved, ProjectsBackup,
+    ProjectsBackupArgs, ProjectsInit, ProjectsInitArgs, ProjectsList, ProjectsRemove,
+    ProjectsRemoveArgs, ProjectsShow, ProjectsVerify, ProjectsVerifyArgs, VerifyProblem,
+    VerifyResult,
+};
+use teapot_api::registry::{
+    AuditError, AuditRecord, AuditSink, CommandError, Handler, NoArgs, Reply,
+};
+use teapot_core::dirs::{self, Env};
+use teapot_store::audit::{self, Event};
+use teapot_store::backup::{self, BackupError, GcGate};
+use teapot_store::budget::CaptureHandle;
+use teapot_store::lock::{EngineLock, LockError};
+use teapot_store::open::{self, OpenError};
+use teapot_store::project::{Found, Located, ProjectDir, ProjectError, STORE_DIR};
+use teapot_store::record::{AuditEvent, Record};
+use teapot_store::schema;
+use teapot_store::verify::{self, VerifyError, VerifyOptions};
+
+use super::Offline;
+use crate::engine::EngineCtx;
+
+/// The most projects `projects list` reads: a user's data directory is not
+/// expected to hold more, and a hostile one must not make the command run on.
+const LIST_MAX: usize = 256;
+
+/// What the `projects` and `config` handlers need from the context they run
+/// in: the CLI's own process ([`Offline`]) or a running engine
+/// ([`EngineCtx`]).
+pub trait ProjectCtx: Sync {
+    /// The project directory `--project` named, or for an engine the project
+    /// it runs. `None`: look it up from the working directory.
+    fn explicit(&self) -> Option<&Path>;
+
+    /// The engine's shared gate with blob collection, when an engine runs the
+    /// command; `None` when the process holds the engine lock itself.
+    fn gate(&self) -> Option<&GcGate> {
+        None
+    }
+
+    /// Whether a relative path argument means something. An engine's working
+    /// directory is not the caller's.
+    fn relative_paths_ok(&self) -> bool {
+        true
+    }
+
+    /// Whether the command runs inside a running engine, which reads
+    /// `config.toml` only at start-up.
+    fn engine_running(&self) -> bool {
+        false
+    }
+}
+
+impl ProjectCtx for Offline {
+    fn explicit(&self) -> Option<&Path> {
+        self.project.as_deref()
+    }
+}
+
+impl ProjectCtx for EngineCtx {
+    fn explicit(&self) -> Option<&Path> {
+        Some(self.project.root())
+    }
+
+    fn gate(&self) -> Option<&GcGate> {
+        Some(&self.gc_gate)
+    }
+
+    fn relative_paths_ok(&self) -> bool {
+        false
+    }
+
+    fn engine_running(&self) -> bool {
+        true
+    }
+}
+
+/// A path argument, checked: an engine takes absolute paths only.
+fn path_arg(ctx: &impl ProjectCtx, arg: &str) -> Result<PathBuf, CommandError> {
+    let path = Path::new(arg);
+    if !ctx.relative_paths_ok() && !path.is_absolute() {
+        return Err(CommandError::usage(
+            "absolute-path-needed",
+            format!("`{arg}` is relative, and the engine runs in another directory"),
+        )
+        .with_fix(format!("teapot {} <absolute path>", "projects backup")));
+    }
+    Ok(cwd()?.join(path))
+}
+
+// ---- Locating -----------------------------------------------------------------
+
+/// The process environment as the directory lookup wants it.
+fn process_env() -> Env {
+    std::env::vars_os().collect()
+}
+
+fn cwd() -> Result<PathBuf, CommandError> {
+    std::env::current_dir().map_err(|e| {
+        CommandError::system(
+            "no-working-directory",
+            format!("cannot read the working directory: {e}"),
+        )
+        .with_fix("teapot projects show --project <dir>")
+    })
+}
+
+/// The project a command in this context uses: `--project`, the nearest
+/// `.teapot/`, or the default scratch project.
+///
+/// # Errors
+///
+/// Exit 4 for a `.teapot/` owned by someone else, exit 2 when the working
+/// directory or the user data directory cannot be found.
+pub(crate) fn located(ctx: &impl ProjectCtx) -> Result<Located, CommandError> {
+    teapot_store::project::locate(ctx.explicit(), &cwd()?, &process_env()).map_err(project_error)
+}
+
+/// A [`ProjectError`] as a command error.
+pub(crate) fn project_error(error: ProjectError) -> CommandError {
+    match error {
+        ProjectError::NotOwned { .. } => {
+            CommandError::refused("project-not-owned", error.to_string())
+                .with_fix("teapot projects init --project <your own directory>")
+        }
+        ProjectError::Lock(lock) => lock_error(&lock),
+        other => CommandError::system("project-error", other.to_string()),
+    }
+}
+
+fn lock_error(error: &LockError) -> CommandError {
+    match error {
+        LockError::Held { .. } => {
+            CommandError::system("engine-running", error.to_string()).with_fix("teapot proxy stop")
+        }
+        other => CommandError::system("engine-lock", other.to_string()),
+    }
+}
+
+fn no_project(dir: &ProjectDir) -> CommandError {
+    CommandError::usage(
+        "no-project",
+        format!("there is no teapot project at {}", dir.root().display()),
+    )
+    .with_fix(format!("teapot projects init {}", dir.root().display()))
+}
+
+/// The project that must already exist.
+pub(crate) fn existing(ctx: &impl ProjectCtx) -> Result<ProjectDir, CommandError> {
+    let found = located(ctx)?;
+    if found.dir.exists() {
+        Ok(found.dir)
+    } else {
+        Err(no_project(&found.dir))
+    }
+}
+
+fn open_error(error: &OpenError, dir: &ProjectDir) -> CommandError {
+    match error {
+        OpenError::NotFound { .. } => no_project(dir),
+        other => CommandError::system("project-unreadable", other.to_string())
+            .with_fix("teapot projects verify"),
+    }
+}
+
+fn text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+// ---- init ---------------------------------------------------------------------
+
+fn init(
+    ctx: &impl ProjectCtx,
+    args: &ProjectsInitArgs,
+) -> Result<Reply<ProjectInit>, CommandError> {
+    if let Some(dir) = &args.dir {
+        path_arg(ctx, dir)?;
+    }
+    let root = init_target(ctx.explicit(), args.dir.as_deref(), &cwd()?);
+    let dir = ProjectDir::new(root);
+    let existed = dir.exists();
+    let store = text(dir.store());
+    if args.dry_run {
+        let (id, schema_version) = if existed {
+            read_id_and_version(&dir).unwrap_or((None, None))
+        } else {
+            (None, None)
+        };
+        return Ok(Reply::new(ProjectInit {
+            id,
+            path: text(dir.root()),
+            store,
+            created: !existed,
+            schema_version,
+            dry_run: true,
+        })
+        .next("teapot projects init"));
+    }
+    let acquired = dir
+        .acquire(&format!("init-{}", std::process::id()))
+        .map_err(project_error)?;
+    let root = text(dir.root());
+    let mut reply = Reply::new(ProjectInit {
+        id: Some(acquired.id.to_string()),
+        path: root.clone(),
+        store,
+        created: acquired.created,
+        schema_version: Some(acquired.migrated.to),
+        dry_run: false,
+    });
+    if !acquired.created {
+        reply = reply.advise(teapot_api::registry::Advice::new(
+            teapot_api::registry::AdviceLevel::Info,
+            "already-initialised",
+            format!("a project already exists at {root}; nothing was changed"),
+        ));
+    }
+    Ok(reply.next(format!("teapot projects show --project {root}")))
+}
+
+/// Where `init` creates the project: the argument, else `--project`, else
+/// the working directory. Relative paths are taken from the working directory.
+fn init_target(explicit: Option<&Path>, dir: Option<&str>, cwd: &Path) -> PathBuf {
+    let chosen = dir.map(Path::new).or(explicit);
+    let path = chosen.map_or_else(|| cwd.to_owned(), |p| cwd.join(p));
+    // `--project` may name the `.teapot/` directory itself (store lookup rule).
+    if path.file_name().is_some_and(|n| n == STORE_DIR) {
+        path.parent().map_or_else(|| path.clone(), Path::to_owned)
+    } else {
+        path
+    }
+}
+
+fn read_id_and_version(dir: &ProjectDir) -> Result<(Option<String>, Option<u32>), CommandError> {
+    let conn = open::open_read(dir).map_err(|e| open_error(&e, dir))?;
+    let id = open::project_id(&conn)
+        .map_err(|e| open_error(&e, dir))?
+        .to_string();
+    let version = schema::version(&conn).ok();
+    Ok((Some(id), version))
+}
+
+// ---- list ---------------------------------------------------------------------
+
+fn entry(dir: &ProjectDir, current: bool) -> ProjectEntry {
+    let (id, problem) = match read_id_and_version(dir) {
+        Ok((id, _)) => (id, None),
+        Err(e) => (None, Some(e.message().to_owned())),
+    };
+    ProjectEntry {
+        id,
+        path: text(dir.root()),
+        current,
+        problem,
+    }
+}
+
+fn list(ctx: &impl ProjectCtx) -> Result<Reply<Vec<ProjectEntry>>, CommandError> {
+    let current = located(ctx)?.dir;
+    let current_path =
+        fs::canonicalize(current.root()).unwrap_or_else(|_| current.root().to_owned());
+    let mut entries = Vec::new();
+    if current.exists() {
+        entries.push(entry(&current, true));
+    }
+    let known = dirs::data_dir(&process_env())
+        .map(|d| d.join("projects"))
+        .ok()
+        .and_then(|d| fs::read_dir(d).ok());
+    if let Some(read) = known {
+        let mut names: Vec<PathBuf> = read
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.symlink_metadata().is_ok_and(|m| m.is_dir())
+                    && p.join(STORE_DIR)
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.is_dir())
+            })
+            .collect();
+        names.sort();
+        for path in names.into_iter().take(LIST_MAX) {
+            let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if canonical != current_path {
+                entries.push(entry(&ProjectDir::new(path), false));
+            }
+        }
+    }
+    let empty = entries.is_empty();
+    let reply = Reply::new(entries);
+    Ok(if empty {
+        reply.next("teapot projects init")
+    } else {
+        reply.next("teapot projects show")
+    })
+}
+
+// ---- show ---------------------------------------------------------------------
+
+fn file_len(path: &Path) -> u64 {
+    path.symlink_metadata()
+        .ok()
+        .filter(|m| m.file_type().is_file())
+        .map_or(0, |m| m.len())
+}
+
+/// Regular files directly under `blobs/<xx>/`, and their total size. Links
+/// are not followed.
+fn blob_sizes(dir: &ProjectDir) -> (u64, u64) {
+    let (mut files, mut bytes) = (0, 0);
+    let Ok(top) = fs::read_dir(dir.blobs_dir()) else {
+        return (0, 0);
+    };
+    for shard in top.filter_map(Result::ok) {
+        if !shard.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let Ok(inner) = fs::read_dir(shard.path()) else {
+            continue;
+        };
+        for file in inner.filter_map(Result::ok) {
+            if let Ok(meta) = file.metadata().and_then(|_| file.path().symlink_metadata())
+                && meta.file_type().is_file()
+            {
+                files += 1;
+                bytes += meta.len();
+            }
+        }
+    }
+    (files, bytes)
+}
+
+const fn found_name(found: Found) -> &'static str {
+    match found {
+        Found::Explicit => "explicit",
+        Found::Ancestor => "ancestor",
+        Found::Default => "default",
+    }
+}
+
+fn show(ctx: &impl ProjectCtx) -> Result<Reply<ProjectInfo>, CommandError> {
+    let Located { dir, found } = located(ctx)?;
+    let mut info = ProjectInfo {
+        id: None,
+        path: text(dir.root()),
+        found: found_name(found).to_owned(),
+        exists: dir.exists(),
+        schema_version: None,
+        latest_schema: schema::LATEST,
+        config: text(&dir.config_path()),
+        engine_pid: EngineLock::holder(&dir.lock_path())
+            .ok()
+            .flatten()
+            .map(|h| h.pid),
+        flows: 0,
+        db_bytes: 0,
+        wal_bytes: 0,
+        blob_files: 0,
+        blob_bytes: 0,
+    };
+    if !info.exists {
+        let init = format!("teapot projects init {}", dir.root().display());
+        return Ok(Reply::new(info).next(init));
+    }
+    let conn = open::open_read(&dir).map_err(|e| open_error(&e, &dir))?;
+    info.id = Some(
+        open::project_id(&conn)
+            .map_err(|e| open_error(&e, &dir))?
+            .to_string(),
+    );
+    info.schema_version = schema::version(&conn).ok();
+    info.flows = conn
+        .query_row("SELECT count(*) FROM flows", [], |r| r.get::<_, i64>(0))
+        .ok()
+        .and_then(|n| u64::try_from(n).ok())
+        .unwrap_or(0);
+    let [wal, _shm] = open::side_files(&dir.db_path());
+    info.db_bytes = file_len(&dir.db_path());
+    info.wal_bytes = file_len(&wal);
+    (info.blob_files, info.blob_bytes) = blob_sizes(&dir);
+    Ok(Reply::new(info).next("teapot projects verify"))
+}
+
+// ---- remove -------------------------------------------------------------------
+
+fn remove(
+    ctx: &impl ProjectCtx,
+    args: &ProjectsRemoveArgs,
+) -> Result<Reply<ProjectRemoved>, CommandError> {
+    let dir = existing(ctx)?;
+    let store = dir.store();
+    let meta = store
+        .symlink_metadata()
+        .map_err(|e| CommandError::system("project-error", format!("{}: {e}", store.display())))?;
+    if !meta.file_type().is_dir() {
+        return Err(CommandError::refused(
+            "not-a-project-directory",
+            format!("{} is not a directory; not removing it", store.display()),
+        ));
+    }
+    if meta.uid() != rustix::process::getuid().as_raw() {
+        return Err(CommandError::refused(
+            "project-not-owned",
+            format!(
+                "{} belongs to another user; not removing it",
+                store.display()
+            ),
+        ));
+    }
+    let id = read_id_and_version(&dir).ok().and_then(|(id, _)| id);
+    let result = ProjectRemoved {
+        path: text(dir.root()),
+        id,
+        dry_run: args.dry_run,
+    };
+    if args.dry_run {
+        return Ok(Reply::new(result).next("teapot projects remove --yes"));
+    }
+    // Held while the directory goes, so no engine can start in it meanwhile.
+    let _lock = EngineLock::acquire(&dir.lock_path(), &format!("remove-{}", std::process::id()))
+        .map_err(|e| lock_error(&e))?;
+    fs::remove_dir_all(store)
+        .map_err(|e| CommandError::system("remove-failed", format!("{}: {e}", store.display())))?;
+    Ok(Reply::new(result).next("teapot projects init"))
+}
+
+// ---- backup -------------------------------------------------------------------
+
+/// Backs `project` up into `dest`.
+///
+/// `Some(gate)` is the engine's shared [`GcGate`]: the engine performs the
+/// backup while it runs. `None` is the offline path, which holds the engine
+/// lock instead and fails when an engine runs.
+///
+/// # Errors
+///
+/// A refused destination is exit 1 with the fix; a damaged project or a held
+/// lock is exit 2.
+pub fn backup_project(
+    project: &ProjectDir,
+    dest: &Path,
+    gate: Option<&GcGate>,
+) -> Result<Reply<ProjectBackup>, CommandError> {
+    let mut quiet = |_: &_| {};
+    let report = match gate {
+        Some(gate) => backup::backup(project, dest, gate, &mut quiet),
+        None => backup::backup_offline(project, dest, &mut quiet),
+    }
+    .map_err(|e| backup_error(&e, project))?;
+    let next = format!("teapot projects verify --project {}", report.dest.display());
+    Ok(Reply::new(ProjectBackup {
+        dest: text(&report.dest),
+        db_bytes: report.db_bytes,
+        inline_blobs: report.inline_blobs,
+        blob_files: report.blob_files,
+        blob_bytes: report.blob_bytes,
+        other_files: report.other_files,
+        skipped: report.skipped,
+    })
+    .next(next))
+}
+
+fn backup_error(error: &BackupError, project: &ProjectDir) -> CommandError {
+    match error {
+        BackupError::Refused { .. } => CommandError::usage("backup-refused", error.to_string())
+            .with_fix("teapot projects backup <new-or-empty-directory-outside-the-project>"),
+        BackupError::Open(open_err) => open_error(open_err, project),
+        BackupError::Lock(lock) => lock_error(lock),
+        BackupError::SourceDamaged(_) => CommandError::system("project-damaged", error.to_string())
+            .with_fix("teapot projects verify"),
+        other => CommandError::system("backup-failed", other.to_string()),
+    }
+}
+
+fn backup_command(
+    ctx: &impl ProjectCtx,
+    args: &ProjectsBackupArgs,
+) -> Result<Reply<ProjectBackup>, CommandError> {
+    let dir = existing(ctx)?;
+    let dest = path_arg(ctx, &args.dest)?;
+    backup_project(&dir, &dest, ctx.gate())
+}
+
+// ---- verify -------------------------------------------------------------------
+
+/// Verifies `project`: the report, with exit 3 when it is not clean.
+///
+/// # Errors
+///
+/// Exit 1 when there is no project, exit 2 when it cannot be examined at all.
+pub fn verify_project(
+    project: &ProjectDir,
+    sample: Option<usize>,
+) -> Result<Reply<VerifyResult>, CommandError> {
+    let mut options = VerifyOptions::default();
+    if let Some(sample) = sample {
+        options.sample = sample;
+    }
+    let report = verify::verify(project, &options, &mut |_| {}).map_err(|e| match e {
+        VerifyError::NotFound { .. } => no_project(project),
+        VerifyError::Io { .. } => CommandError::system("verify-failed", e.to_string()),
+    })?;
+    let result = VerifyResult {
+        clean: report.is_clean(),
+        counts: report
+            .counts
+            .iter()
+            .map(|(kind, n)| (kind.as_str().to_owned(), *n))
+            .collect(),
+        problems: report
+            .problems
+            .iter()
+            .map(|p| VerifyProblem {
+                kind: p.kind.as_str().to_owned(),
+                message: p.message.clone(),
+                hash: p.hash.clone(),
+                path: p.path.clone(),
+                flow_ids: p.flow_ids.clone(),
+            })
+            .collect(),
+        blob_rows: report.stats.blob_rows,
+        file_rows: report.stats.file_rows,
+        files_on_disk: report.stats.files_on_disk,
+        bytes_rehashed: report.stats.bytes_rehashed,
+        temp_files: report.stats.temp_files,
+    };
+    let total = report.total();
+    let reply = Reply::new(result);
+    Ok(if report.is_clean() {
+        reply
+    } else {
+        reply.fail_gate(
+            "project-damaged",
+            format!("{total} problem(s) found; the project is not whole"),
+        )
+    })
+}
+
+/// Stamps out the six `Handler` impls for a context type: the orphan rule
+/// allows them only for a concrete type, so `Offline` and the engine's
+/// context each get them from here.
+macro_rules! projects_handlers {
+    ($ctx:ty) => {
+        impl Handler<$ctx> for ProjectsInit {
+            fn run(
+                ctx: &$ctx,
+                args: ProjectsInitArgs,
+            ) -> impl Future<Output = Result<Reply<ProjectInit>, CommandError>> + Send {
+                ready(init(ctx, &args))
+            }
+        }
+        impl Handler<$ctx> for ProjectsList {
+            fn run(
+                ctx: &$ctx,
+                _args: NoArgs,
+            ) -> impl Future<Output = Result<Reply<Vec<ProjectEntry>>, CommandError>> + Send {
+                ready(list(ctx))
+            }
+        }
+        impl Handler<$ctx> for ProjectsShow {
+            fn run(
+                ctx: &$ctx,
+                _args: NoArgs,
+            ) -> impl Future<Output = Result<Reply<ProjectInfo>, CommandError>> + Send {
+                ready(show(ctx))
+            }
+        }
+        impl Handler<$ctx> for ProjectsRemove {
+            fn run(
+                ctx: &$ctx,
+                args: ProjectsRemoveArgs,
+            ) -> impl Future<Output = Result<Reply<ProjectRemoved>, CommandError>> + Send {
+                ready(remove(ctx, &args))
+            }
+        }
+        impl Handler<$ctx> for ProjectsBackup {
+            fn run(
+                ctx: &$ctx,
+                args: ProjectsBackupArgs,
+            ) -> impl Future<Output = Result<Reply<ProjectBackup>, CommandError>> + Send {
+                ready(backup_command(ctx, &args))
+            }
+        }
+        impl Handler<$ctx> for ProjectsVerify {
+            fn run(
+                ctx: &$ctx,
+                args: ProjectsVerifyArgs,
+            ) -> impl Future<Output = Result<Reply<VerifyResult>, CommandError>> + Send {
+                ready(located(ctx).and_then(|found| verify_project(&found.dir, args.sample)))
+            }
+        }
+    };
+}
+
+projects_handlers!(Offline);
+projects_handlers!(EngineCtx);
+
+// ---- audit --------------------------------------------------------------------
+
+/// The audit sink of the offline registry: one `events` row per audited
+/// command, written under the engine lock (see the module documentation).
+#[derive(Debug, Clone, Default)]
+pub struct ProjectAudit {
+    project: Option<PathBuf>,
+}
+
+impl ProjectAudit {
+    /// A sink for the project that `--project` names, or the one found from
+    /// the working directory.
+    #[must_use]
+    pub const fn new(project: Option<PathBuf>) -> Self {
+        Self { project }
+    }
+
+    /// The project a record belongs to: `projects.init` audits the project it
+    /// created, wherever that is; everything else audits the project in use.
+    fn target(&self, record: &AuditRecord) -> Result<ProjectDir, AuditError> {
+        let fail = |m: String| AuditError(m);
+        let cwd = std::env::current_dir().map_err(|e| fail(e.to_string()))?;
+        if record.command == "projects.init" {
+            let dir = record.args.get("dir").and_then(|v| v.as_str());
+            return Ok(ProjectDir::new(init_target(
+                self.project.as_deref(),
+                dir,
+                &cwd,
+            )));
+        }
+        teapot_store::project::locate(self.project.as_deref(), &cwd, &process_env())
+            .map(|l| l.dir)
+            .map_err(|e| fail(e.to_string()))
+    }
+}
+
+impl AuditSink for ProjectAudit {
+    fn write(&self, record: &AuditRecord) -> Result<(), AuditError> {
+        let fail = |m: String| AuditError(m);
+        let dir = self.target(record)?;
+        if !dir.exists() {
+            return Err(fail(format!(
+                "no project at {} to record in",
+                dir.root().display()
+            )));
+        }
+        let lock = EngineLock::acquire(&dir.lock_path(), &format!("audit-{}", std::process::id()))
+            .map_err(|e| fail(e.to_string()))?;
+        let conn = open::open_write(&dir, &lock).map_err(|e| fail(e.to_string()))?;
+        audit::insert(&conn, &event_of(record)).map_err(|e| fail(e.to_string()))?;
+        Ok(())
+    }
+}
+
+/// The audit sink of the running engine.
+///
+/// Rows go to the store's writer thread as [`Record::Audit`], so the engine, which already holds the project lock,
+/// opens nothing. When capture is off (the disk budget, a failed writer) the
+/// row cannot be written; [`AuditLog`](teapot_api::registry::AuditLog) counts
+/// it as a failed write.
+#[derive(Debug, Clone)]
+pub struct EngineAudit {
+    capture: CaptureHandle,
+}
+
+impl EngineAudit {
+    /// A sink that writes through `capture`.
+    #[must_use]
+    pub const fn new(capture: CaptureHandle) -> Self {
+        Self { capture }
+    }
+}
+
+impl AuditSink for EngineAudit {
+    fn write(&self, record: &AuditRecord) -> Result<(), AuditError> {
+        let sender = self.capture.audit_sender().ok_or_else(|| {
+            AuditError("capture is off, so the writer takes no audit rows".to_owned())
+        })?;
+        let event = event_of(record);
+        let row = AuditEvent {
+            at: record.at,
+            command: event.command,
+            client: event.client,
+            client_id: event.client_id,
+            args: event.args,
+            destructive: event.destructive,
+            confirmation: event.confirmation,
+            pass: event.pass,
+            exit_code: event.exit_code,
+            reason: event.reason,
+        };
+        sender
+            .try_send(Record::Audit(Box::new(row)))
+            .map_err(|e| AuditError(e.to_string()))
+    }
+}
+
+fn name_of<T: serde::Serialize>(value: &T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// The `events` row for `record`.
+fn event_of(record: &AuditRecord) -> Event {
+    Event {
+        at_ns: i64::try_from(record.at.unix_timestamp_nanos()).unwrap_or(i64::MAX),
+        command: record.command.clone(),
+        client: name_of(&record.client.kind),
+        client_id: record.client.id.clone(),
+        args: record.args.to_string(),
+        destructive: record.destructive.level(),
+        confirmation: name_of(&record.confirmation),
+        pass: record
+            .pass
+            .as_ref()
+            .map(|p| (p.id.clone(), p.digest.clone())),
+        exit_code: record.exit.code(),
+        reason: record.reason.clone(),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    use serde_json::{Value, json};
+    use teapot_api::registry::{
+        Client, ClientKind, CollectItems, Confirmation, Envelope, Exit, Request,
+    };
+    use time::macros::datetime;
+
+    use super::*;
+    use crate::commands::offline_registry;
+
+    /// Handlers here finish without waiting, so one poll is enough.
+    fn block_on<F: Future>(future: F) -> F::Output {
+        let mut cx = Context::from_waker(Waker::noop());
+        match pin!(future).poll(&mut cx) {
+            Poll::Ready(v) => v,
+            Poll::Pending => panic!("a handler waited"),
+        }
+    }
+
+    fn call_with(
+        dir: &Path,
+        command: &str,
+        args: Value,
+        confirmation: Confirmation,
+    ) -> Result<Envelope, CommandError> {
+        let registry = offline_registry(Some(dir.to_owned())).expect("registry");
+        let request = Request::new(
+            command,
+            args,
+            Client::new(ClientKind::Cli),
+            datetime!(2026-11-19 12:00 UTC),
+        )
+        .confirmed(confirmation);
+        block_on(registry.invoke(
+            &Offline::new(Some(dir.to_owned())),
+            &request,
+            &mut CollectItems::default(),
+        ))
+    }
+
+    pub fn call(dir: &Path, command: &str, args: Value) -> Result<Envelope, CommandError> {
+        call_with(dir, command, args, Confirmation::None)
+    }
+
+    /// The envelope as JSON with the volatile parts (paths, IDs) named.
+    pub fn shape(dir: &Path, envelope: &Envelope) -> String {
+        let mut value = envelope.to_value();
+        // Sizes of SQLite's own pages are not part of the contract.
+        if let Some(Value::Object(inner)) = value.get_mut(&*envelope.key)
+            && let Some(n) = inner.get_mut("db_bytes")
+        {
+            *n = json!("<n>");
+        }
+        let text = serde_json::to_string_pretty(&value).expect("json");
+        let mut text = text.replace(&dir.to_string_lossy().into_owned(), "<dir>");
+        if let Some(id) = envelope.value.get("id").and_then(Value::as_str) {
+            text = text.replace(id, "<id>");
+        }
+        text
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::symlink_metadata(path)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    fn events(dir: &Path) -> Vec<Event> {
+        let conn = open::open_read(&ProjectDir::new(dir)).expect("open");
+        audit::recent(&conn, 100).expect("events")
+    }
+
+    fn init(dir: &Path) -> Envelope {
+        call(dir, "projects.init", json!({})).expect("init")
+    }
+
+    #[test]
+    fn init_creates_the_layout_with_private_modes_and_show_reports_it() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("acme");
+        let envelope = init(&dir);
+        assert_eq!(envelope.exit, Exit::Success);
+        insta::assert_snapshot!("init", shape(&dir, &envelope));
+
+        let store = dir.join(".teapot");
+        for d in [
+            &store,
+            &store.join("blobs"),
+            &store.join("scripts"),
+            &store.join("macros"),
+        ] {
+            assert_eq!(mode(d), 0o700, "{}", d.display());
+        }
+        for f in ["project.db", "config.toml", "lock"] {
+            assert_eq!(mode(&store.join(f)), 0o600, "{f}");
+        }
+
+        let shown = call(&dir, "projects.show", json!({})).expect("show");
+        insta::assert_snapshot!("show", shape(&dir, &shown));
+        assert_eq!(shown.value["id"], envelope.value["id"]);
+        assert_eq!(shown.value["found"], "explicit");
+        assert_eq!(shown.value["exists"], true);
+
+        // Running init again is safe and says so.
+        let again = init(&dir);
+        assert_eq!(again.value["created"], false);
+        assert_eq!(again.value["id"], envelope.value["id"]);
+        assert!(again.advice.iter().any(|a| a.kind == "already-initialised"));
+    }
+
+    #[test]
+    fn show_before_init_is_not_an_error() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("nothing");
+        let shown = call(&dir, "projects.show", json!({})).expect("show");
+        assert_eq!(shown.value["exists"], false);
+        assert_eq!(shown.value["id"], Value::Null);
+        assert!(!dir.exists(), "show creates nothing");
+        let err = call(&dir, "projects.verify", json!({})).expect_err("no project");
+        assert_eq!((err.exit(), err.reason()), (Exit::Usage, "no-project"));
+    }
+
+    #[test]
+    fn init_dry_run_creates_nothing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("acme");
+        let envelope = call(&dir, "projects.init", json!({"dry_run": true})).expect("dry");
+        assert_eq!(envelope.value["dry_run"], true);
+        assert_eq!(envelope.value["created"], true);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn list_includes_the_current_project() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("acme");
+        let id = init(&dir).value["id"].clone();
+        let listed = call(&dir, "projects.list", json!({})).expect("list");
+        let entries = listed.value.as_array().expect("array");
+        assert!(
+            entries.iter().any(|e| e["current"] == true
+                && e["id"] == id
+                && e["path"] == dir.to_string_lossy().as_ref()),
+            "{entries:?}"
+        );
+    }
+
+    #[test]
+    fn verify_is_clean_then_exit_3_on_damage_and_backup_round_trips() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("acme");
+        init(&dir);
+        let clean = call(&dir, "projects.verify", json!({})).expect("verify");
+        assert_eq!(clean.exit, Exit::Success);
+        assert_eq!(clean.value["clean"], true);
+        insta::assert_snapshot!("verify_clean", shape(&dir, &clean));
+
+        let backup_dir = tmp.path().join("backup");
+        let made = call(&dir, "projects.backup", json!({"dest": backup_dir})).expect("backup");
+        insta::assert_snapshot!(
+            "backup",
+            shape(&dir, &made).replace(&backup_dir.to_string_lossy().into_owned(), "<backup>")
+        );
+        let copy = call(&backup_dir, "projects.verify", json!({})).expect("verify copy");
+        assert_eq!(copy.value["clean"], true);
+
+        // Damage: a mode that is too wide is a finding, so exit 3.
+        let config = dir.join(".teapot/config.toml");
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o644)).expect("chmod");
+        let damaged = call(&dir, "projects.verify", json!({})).expect("a finding is not an error");
+        assert_eq!(damaged.exit, Exit::GateFailed);
+        assert_eq!(damaged.value["clean"], false);
+        assert_eq!(damaged.value["counts"]["wrong_mode"], 1);
+        assert!(damaged.advice.iter().any(|a| a.kind == "gate-failed"));
+    }
+
+    #[test]
+    fn backup_refusals_are_exit_1_with_a_fix_and_create_nothing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("acme");
+        init(&dir);
+        let inside = dir.join("inner");
+        let err = call(&dir, "projects.backup", json!({"dest": inside})).expect_err("inside");
+        assert_eq!((err.exit(), err.reason()), (Exit::Usage, "backup-refused"));
+        assert!(err.fix().is_some());
+        assert!(!inside.exists());
+
+        let busy = tmp.path().join("busy");
+        fs::create_dir(&busy).expect("dir");
+        fs::write(busy.join("file"), b"x").expect("file");
+        let err = call(&dir, "projects.backup", json!({"dest": busy})).expect_err("not empty");
+        assert_eq!(err.reason(), "backup-refused");
+        let err = call(
+            &dir,
+            "projects.backup",
+            json!({"dest": tmp.path().join("a/b/c")}),
+        )
+        .expect_err("no parent");
+        assert_eq!(err.exit(), Exit::Usage);
+    }
+
+    #[test]
+    fn remove_needs_confirmation_and_goes_with_the_engine_lock() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("acme");
+        init(&dir);
+        let err = call(&dir, "projects.remove", json!({})).expect_err("unconfirmed");
+        assert_eq!(err.reason(), "confirmation-required");
+        assert!(dir.join(".teapot").exists());
+
+        let preview = call(&dir, "projects.remove", json!({"dry_run": true})).expect("dry run");
+        assert_eq!(preview.value["dry_run"], true);
+        assert!(dir.join(".teapot").exists());
+
+        // An engine holding the lock stops removal.
+        let lock = EngineLock::acquire(&ProjectDir::new(&dir).lock_path(), "engine").expect("lock");
+        let err = call_with(&dir, "projects.remove", json!({}), Confirmation::Yes)
+            .expect_err("engine runs");
+        assert_eq!(err.reason(), "engine-running");
+        drop(lock);
+
+        let done =
+            call_with(&dir, "projects.remove", json!({}), Confirmation::Yes).expect("removed");
+        assert_eq!(done.value["dry_run"], false);
+        assert!(!dir.join(".teapot").exists());
+        assert!(dir.exists(), "the directory itself stays");
+    }
+
+    #[test]
+    fn mutating_commands_are_audited_and_reads_are_not() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("acme");
+        init(&dir);
+        call(&dir, "projects.show", json!({})).expect("show");
+        call(&dir, "projects.verify", json!({})).expect("verify");
+        call(
+            &dir,
+            "projects.backup",
+            json!({"dest": tmp.path().join("b")}),
+        )
+        .expect("backup");
+        let _ = call(&dir, "projects.backup", json!({"dest": dir.join("in")}));
+
+        let rows = events(&dir);
+        let seen: Vec<(&str, u8, Option<&str>)> = rows
+            .iter()
+            .map(|e| (e.command.as_str(), e.exit_code, e.reason.as_deref()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("projects.init", 0, None),
+                ("projects.backup", 0, None),
+                ("projects.backup", 1, Some("backup-refused")),
+            ]
+        );
+        assert_eq!(rows[0].client, "cli");
+        assert_eq!(rows[0].at_ns, 1_795_089_600_000_000_000);
+        assert_eq!(rows[0].confirmation, "none");
+    }
+
+    #[test]
+    fn init_elsewhere_is_audited_in_the_new_project() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let other = tmp.path().join("other");
+        let target = tmp.path().join("target");
+        call(&other, "projects.init", json!({"dir": target})).expect("init");
+        let rows = events(&target);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].command, "projects.init");
+    }
+}

@@ -1,0 +1,22 @@
+---
+source: crates/teapot-engine/src/commands/projects.rs
+expression: "shape(&dir, &envelope)"
+---
+{
+  "advice": [
+    {
+      "command": "teapot projects show --project <dir>",
+      "level": "info",
+      "message": "teapot projects show --project <dir>",
+      "type": "next"
+    }
+  ],
+  "project": {
+    "created": true,
+    "dry_run": false,
+    "id": "<id>",
+    "path": "<dir>",
+    "schema_version": 1,
+    "store": "<dir>/.teapot"
+  }
+}

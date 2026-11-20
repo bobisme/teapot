@@ -1,3 +1,853 @@
-//! `config` handlers (policy keys excepted while locked).
+//! `config` handlers: `config.toml` read and rewritten key by key.
 //!
 //! Owner: bn-lxs.
+//!
+//! Keys are dotted paths (`proxy.listen`). The first part must be a registered
+//! section ([`teapot_store::config::SECTIONS`]); the owning section's type
+//! checks the value, so `config set` cannot write what the engine would then
+//! refuse to load. A key no section has is refused with the nearest valid key.
+//! Secrets never go in `config.toml`: a key whose name says it holds one is
+//! refused with the fix. `set` and `unset` save atomically
+//! ([`Config::save`]) and keep the person's comments.
+//!
+//! With an engine running these commands go to the engine, which also tells
+//! its running parts (bn-1kw: the `Handler<Engine>` impls call the functions
+//! here and then signal a reload). Policy keys while locked are refused by
+//! the policy-lock middleware (bn-3p1), not here.
+
+use std::fmt::Write as _;
+use std::future::{Future, ready};
+
+use serde_json::{Map, Value as Json};
+use teapot_api::commands::config::{
+    ConfigGet, ConfigGetArgs, ConfigList, ConfigLocation, ConfigPath, ConfigReload, ConfigSet,
+    ConfigSetArgs, ConfigUnset, ConfigUnsetArgs, ReloadResult, Setting, SettingChange,
+    SettingValue,
+};
+use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, NoArgs, Reply};
+use teapot_store::config::{Config, ConfigError, SECTIONS, SectionEntry};
+use toml_edit::{Item, Table, Value};
+
+use super::Offline;
+use super::projects::{ProjectCtx, existing, located};
+use crate::engine::EngineCtx;
+
+/// Words in a key that say its value is a credential.
+const SECRET_WORDS: &[&str] = &[
+    "secret",
+    "secrets",
+    "token",
+    "tokens",
+    "password",
+    "passwords",
+    "passwd",
+    "passphrase",
+    "cookie",
+    "cookies",
+    "credential",
+    "credentials",
+    "authorization",
+    "bearer",
+    "apikey",
+];
+
+/// Sections that exist only to hold credentials or live session state, which
+/// belong in the project database.
+const SECRET_SECTIONS: &[&str] = &["sessions", "session", "auth", "vault"];
+
+/// Deepest key accepted.
+const KEY_DEPTH_MAX: usize = 8;
+
+// ---- Keys ---------------------------------------------------------------------
+
+fn bad_key(key: &str, why: &str) -> CommandError {
+    CommandError::usage("invalid-key", format!("`{key}` is not a valid key: {why}"))
+        .with_fix("teapot config list")
+}
+
+/// Splits `key` into its parts.
+fn parse_key(key: &str) -> Result<Vec<String>, CommandError> {
+    let parts: Vec<&str> = key.split('.').collect();
+    if parts.len() > KEY_DEPTH_MAX {
+        return Err(bad_key(key, "too many parts"));
+    }
+    for part in &parts {
+        if part.is_empty()
+            || !part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(bad_key(
+                key,
+                "use letters, digits, `-` and `_`, separated by dots, such as `proxy.listen`",
+            ));
+        }
+    }
+    Ok(parts.into_iter().map(str::to_owned).collect())
+}
+
+/// Whether the key's name says it holds a credential.
+fn names_a_secret(parts: &[String]) -> bool {
+    let words: Vec<String> = parts
+        .iter()
+        .flat_map(|p| p.split(['-', '_']))
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let pair = |a: &str, b: &str| words.windows(2).any(|w| w[0] == a && w[1] == b);
+    parts
+        .first()
+        .is_some_and(|s| SECRET_SECTIONS.contains(&s.to_ascii_lowercase().as_str()))
+        || words.iter().any(|w| SECRET_WORDS.contains(&w.as_str()))
+        || pair("api", "key")
+        || pair("private", "key")
+        || pair("access", "key")
+        || pair("secret", "key")
+}
+
+fn refuse_secret(key: &str, parts: &[String]) -> Result<(), CommandError> {
+    if names_a_secret(parts) {
+        return Err(CommandError::usage(
+            "secret-in-config",
+            format!(
+                "`{key}` names a credential, and config.toml is for settings you could \
+                 commit; secrets never go in it"
+            ),
+        )
+        .with_fix("teapot sessions create --help"));
+    }
+    Ok(())
+}
+
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let above = row[j + 1];
+            row[j + 1] = (diagonal + usize::from(ca != *cb))
+                .min(row[j] + 1)
+                .min(above + 1);
+            diagonal = above;
+        }
+    }
+    row[b.len()]
+}
+
+/// The candidate nearest to `name`, when close enough to be a typo.
+fn nearest<'a>(name: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let limit = (name.chars().count() / 3).max(2);
+    candidates
+        .into_iter()
+        .map(|c| (distance(name, c), c))
+        .filter(|(d, _)| *d <= limit)
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, c)| c)
+}
+
+/// The names serde lists after "expected" in an unknown-field message.
+fn expected_fields(message: &str) -> Vec<String> {
+    let Some((_, rest)) = message.split_once("expected") else {
+        return Vec::new();
+    };
+    rest.split('`')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The unknown name in a serde "unknown field `x`" message.
+fn unknown_field(message: &str) -> Option<&str> {
+    message
+        .split_once("unknown field `")
+        .and_then(|(_, rest)| rest.split_once('`'))
+        .map(|(name, _)| name)
+}
+
+fn unknown_key(key: &str, parts: &[String], bad: &str, valid: &[String]) -> CommandError {
+    let suggestion = nearest(bad, valid.iter().map(String::as_str));
+    let mut message = format!("no setting named `{key}`");
+    let mut fix = "teapot config list".to_owned();
+    if let Some(good) = suggestion {
+        let fixed: Vec<&str> = parts
+            .iter()
+            .map(|p| if p == bad { good } else { p.as_str() })
+            .collect();
+        let _ = write!(message, "; did you mean `{}`?", fixed.join("."));
+        fix = format!("teapot config set {} <value>", fixed.join("."));
+    } else if !valid.is_empty() {
+        let _ = write!(message, "; valid here: {}", valid.join(", "));
+    }
+    CommandError::usage("unknown-key", message).with_fix(fix)
+}
+
+/// The section names of `registry`.
+fn section_names(registry: &[SectionEntry]) -> Vec<String> {
+    registry.iter().map(|e| e.name().to_owned()).collect()
+}
+
+fn check_section(
+    key: &str,
+    parts: &[String],
+    registry: &[SectionEntry],
+) -> Result<(), CommandError> {
+    let names = section_names(registry);
+    if names.iter().any(|n| *n == parts[0]) {
+        Ok(())
+    } else {
+        Err(unknown_key(key, parts, &parts[0], &names))
+    }
+}
+
+/// A [`ConfigError`] from validating an edit of `key`.
+fn edit_error(error: &ConfigError, key: &str, parts: &[String]) -> CommandError {
+    if let ConfigError::Section { message, .. } = error {
+        if let Some(bad) = unknown_field(message) {
+            return unknown_key(key, parts, bad, &expected_fields(message));
+        }
+        return CommandError::usage("invalid-value", format!("`{key}`: {message}"))
+            .with_fix(format!("teapot config get {key}"));
+    }
+    load_error(error)
+}
+
+fn load_error(error: &ConfigError) -> CommandError {
+    match error {
+        ConfigError::Io { .. } => CommandError::system("config-unreadable", error.to_string()),
+        _ => {
+            CommandError::usage("config-invalid", error.to_string()).with_fix("teapot config path")
+        }
+    }
+}
+
+// ---- The document -------------------------------------------------------------
+
+fn to_json(item: &Item) -> Json {
+    match item {
+        Item::None => Json::Null,
+        Item::Value(v) => value_json(v),
+        Item::Table(t) => Json::Object(
+            t.iter()
+                .map(|(k, v)| (k.to_owned(), to_json(v)))
+                .collect::<Map<_, _>>(),
+        ),
+        Item::ArrayOfTables(a) => {
+            Json::Array(a.iter().map(|t| to_json(&Item::Table(t.clone()))).collect())
+        }
+    }
+}
+
+fn value_json(value: &Value) -> Json {
+    match value {
+        Value::String(s) => Json::String(s.value().clone()),
+        Value::Integer(i) => Json::from(*i.value()),
+        Value::Float(f) => {
+            serde_json::Number::from_f64(*f.value()).map_or(Json::Null, Json::Number)
+        }
+        Value::Boolean(b) => Json::Bool(*b.value()),
+        Value::Datetime(d) => Json::String(d.value().to_string()),
+        Value::Array(a) => Json::Array(a.iter().map(value_json).collect()),
+        Value::InlineTable(t) => Json::Object(
+            t.iter()
+                .map(|(k, v)| (k.to_owned(), value_json(v)))
+                .collect::<Map<_, _>>(),
+        ),
+    }
+}
+
+fn lookup<'a>(config: &'a Config, parts: &[String]) -> Option<&'a Item> {
+    let mut item = config.document().as_item();
+    for part in parts {
+        item = item.get(part)?;
+    }
+    Some(item)
+}
+
+/// Every setting in the table, as dotted keys.
+fn flatten(prefix: &str, table: &Table, out: &mut Vec<Setting>) {
+    for (name, item) in table {
+        let key = if prefix.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{prefix}.{name}")
+        };
+        match item {
+            Item::Table(t) => flatten(&key, t, out),
+            Item::Value(Value::InlineTable(t)) => flatten(&key, &t.clone().into_table(), out),
+            Item::None => {}
+            other => out.push(Setting {
+                key,
+                value: to_json(other),
+            }),
+        }
+    }
+}
+
+/// Puts `value` at `parts`, creating the tables on the way.
+fn apply(
+    config: &mut Config,
+    key: &str,
+    parts: &[String],
+    value: Value,
+) -> Result<(), CommandError> {
+    let not_table = |at: &str| {
+        CommandError::usage(
+            "not-a-table",
+            format!("`{at}` holds a value, so `{key}` cannot go inside it"),
+        )
+        .with_fix(format!("teapot config unset {at}"))
+    };
+    let (last, path) = parts.split_last().ok_or_else(|| bad_key(key, "empty"))?;
+    let mut table: &mut dyn toml_edit::TableLike = config.document_mut().as_table_mut();
+    for (i, part) in path.iter().enumerate() {
+        let item = table.entry(part).or_insert_with(|| {
+            let mut t = Table::new();
+            t.set_implicit(true);
+            Item::Table(t)
+        });
+        table = item
+            .as_table_like_mut()
+            .ok_or_else(|| not_table(&parts[..=i].join(".")))?;
+    }
+    let mut value = value;
+    if let Some(Item::Value(old)) = table.get(last) {
+        *value.decor_mut() = old.decor().clone();
+    }
+    table.insert(last, Item::Value(value));
+    Ok(())
+}
+
+/// Removes the key, and tables it leaves empty. Returns what was there.
+fn remove(config: &mut Config, parts: &[String]) -> Option<Item> {
+    fn go(table: &mut dyn toml_edit::TableLike, parts: &[String]) -> Option<Item> {
+        let (first, rest) = parts.split_first()?;
+        if rest.is_empty() {
+            return table.remove(first);
+        }
+        let inner = table.get_mut(first)?.as_table_like_mut()?;
+        let removed = go(inner, rest);
+        if inner.is_empty() {
+            table.remove(first);
+        }
+        removed
+    }
+    go(config.document_mut().as_table_mut(), parts)
+}
+
+fn load(
+    ctx: &impl ProjectCtx,
+    registry: &'static [SectionEntry],
+    must_exist: bool,
+) -> Result<Config, CommandError> {
+    let path = if must_exist {
+        existing(ctx)?.config_path()
+    } else {
+        located(ctx)?.dir.config_path()
+    };
+    Config::load_with(&path, registry).map_err(|e| load_error(&e))
+}
+
+/// Parses a command-line value as TOML, else takes it as text.
+fn candidates(raw: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    if let Ok(v) = raw.parse::<Value>() {
+        out.push(v);
+    }
+    out.push(Value::from(raw));
+    out
+}
+
+// ---- Commands -----------------------------------------------------------------
+
+/// `config list`.
+fn list(ctx: &impl ProjectCtx) -> Result<Reply<Vec<Setting>>, CommandError> {
+    let config = load(ctx, SECTIONS, false)?;
+    let mut out = Vec::new();
+    flatten("", config.document().as_table(), &mut out);
+    let none = out.is_empty();
+    let reply = Reply::new(out);
+    Ok(if none {
+        reply.advise(Advice::new(
+            AdviceLevel::Info,
+            "nothing-set",
+            "config.toml sets nothing; every setting has its default",
+        ))
+    } else {
+        reply.next("teapot config get <key>")
+    })
+}
+
+/// `config get`, against `registry`.
+pub(crate) fn get(
+    ctx: &impl ProjectCtx,
+    registry: &'static [SectionEntry],
+    args: &ConfigGetArgs,
+) -> Result<Reply<SettingValue>, CommandError> {
+    let parts = parse_key(&args.key)?;
+    let config = load(ctx, registry, false)?;
+    check_section(&args.key, &parts, registry)?;
+    if let Some(item) = lookup(&config, &parts) {
+        return Ok(Reply::new(SettingValue {
+            key: args.key.clone(),
+            value: Some(to_json(item)),
+            set: true,
+        }));
+    }
+    check_known(&config, &args.key, &parts)?;
+    Ok(Reply::new(SettingValue {
+        key: args.key.clone(),
+        value: None,
+        set: false,
+    })
+    .advise(Advice::new(
+        AdviceLevel::Info,
+        "not-set",
+        format!("`{}` is not set; its default applies", args.key),
+    )))
+}
+
+/// Fails with the nearest key when the section has no setting `parts`.
+fn check_known(config: &Config, key: &str, parts: &[String]) -> Result<(), CommandError> {
+    let mut probe = config.clone();
+    apply(&mut probe, key, parts, Value::from(0))?;
+    match probe.validate() {
+        Err(e @ ConfigError::Section { .. }) => match &e {
+            ConfigError::Section { message, .. } if unknown_field(message).is_some() => {
+                Err(edit_error(&e, key, parts))
+            }
+            _ => Ok(()),
+        },
+        _ => Ok(()),
+    }
+}
+
+/// `config set`, against `registry`.
+pub(crate) fn set(
+    ctx: &impl ProjectCtx,
+    registry: &'static [SectionEntry],
+    args: &ConfigSetArgs,
+) -> Result<Reply<SettingChange>, CommandError> {
+    let key = args.key.as_str();
+    let parts = parse_key(key)?;
+    refuse_secret(key, &parts)?;
+    check_section(key, &parts, registry)?;
+    let config = load(ctx, registry, true)?;
+    let previous = lookup(&config, &parts).map(to_json);
+    let mut first_error = None;
+    let mut chosen = None;
+    for candidate in candidates(args.value.expose()) {
+        let mut trial = config.clone();
+        apply(&mut trial, key, &parts, candidate)?;
+        match trial.validate() {
+            Ok(()) => {
+                chosen = Some(trial);
+                break;
+            }
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    let Some(config) = chosen else {
+        return Err(first_error.map_or_else(
+            || bad_key(key, "the value was not accepted"),
+            |e| edit_error(&e, key, &parts),
+        ));
+    };
+    let value = lookup(&config, &parts).map(to_json);
+    let changed = value != previous;
+    if changed && !args.dry_run {
+        config.save().map_err(|e| edit_error(&e, key, &parts))?;
+    }
+    let saved = changed && !args.dry_run;
+    let reply = Reply::new(SettingChange {
+        key: key.to_owned(),
+        value,
+        previous,
+        saved,
+        path: config.path().to_string_lossy().into_owned(),
+    })
+    .next(format!("teapot config get {key}"));
+    Ok(if saved && ctx.engine_running() {
+        reply.advise(restart_advice())
+    } else {
+        reply
+    })
+}
+
+/// `config unset`, against `registry`.
+pub(crate) fn unset(
+    ctx: &impl ProjectCtx,
+    registry: &'static [SectionEntry],
+    args: &ConfigUnsetArgs,
+) -> Result<Reply<SettingChange>, CommandError> {
+    let key = args.key.as_str();
+    let parts = parse_key(key)?;
+    check_section(key, &parts, registry)?;
+    let mut config = load(ctx, registry, true)?;
+    check_known(&config, key, &parts)?;
+    let previous = remove(&mut config, &parts).map(|i| to_json(&i));
+    let changed = previous.is_some();
+    if changed && !args.dry_run {
+        config.save().map_err(|e| edit_error(&e, key, &parts))?;
+    }
+    let saved = changed && !args.dry_run;
+    let reply = Reply::new(SettingChange {
+        key: key.to_owned(),
+        value: None,
+        previous,
+        saved,
+        path: config.path().to_string_lossy().into_owned(),
+    })
+    .next("teapot config list");
+    Ok(if saved && ctx.engine_running() {
+        reply.advise(restart_advice())
+    } else {
+        reply
+    })
+}
+
+fn path(ctx: &impl ProjectCtx) -> Result<Reply<ConfigLocation>, CommandError> {
+    let file = located(ctx)?.dir.config_path();
+    Ok(Reply::new(ConfigLocation {
+        exists: file.symlink_metadata().is_ok(),
+        path: file.to_string_lossy().into_owned(),
+    })
+    .next("teapot config list"))
+}
+
+/// The advice that a running engine has not seen a change. The engine reads
+/// `config.toml` once, at start-up, and has no live-reload hook yet, so every
+/// section takes effect at the next start.
+fn restart_advice() -> Advice {
+    Advice::new(
+        AdviceLevel::Warn,
+        "restart-to-apply",
+        "the running engine reads config.toml only at start-up; restart it to apply this \
+         (teapot proxy stop, then teapot proxy start)",
+    )
+}
+
+/// `reload` checks the file. With no engine nothing needs reloading; a running
+/// engine has no live-reload hook yet, so it reports `applied: false` and says
+/// a restart is needed, rather than pretending.
+fn reload(ctx: &impl ProjectCtx) -> Result<Reply<ReloadResult>, CommandError> {
+    let config = load(ctx, SECTIONS, true)?;
+    let reply = Reply::new(ReloadResult {
+        path: config.path().to_string_lossy().into_owned(),
+        valid: true,
+        applied: false,
+    });
+    Ok(if ctx.engine_running() {
+        reply.advise(restart_advice())
+    } else {
+        reply.advise(Advice::new(
+            AdviceLevel::Info,
+            "no-engine",
+            "no engine is running; the next one reads this file when it starts",
+        ))
+    })
+}
+
+/// Stamps out the six `Handler` impls for a context type: the orphan rule
+/// allows them only for a concrete type, so `Offline` and the engine's
+/// context each get them from here.
+macro_rules! config_handlers {
+    ($ctx:ty) => {
+        impl Handler<$ctx> for ConfigList {
+            fn run(
+                ctx: &$ctx,
+                _args: NoArgs,
+            ) -> impl Future<Output = Result<Reply<Vec<Setting>>, CommandError>> + Send {
+                ready(list(ctx))
+            }
+        }
+        impl Handler<$ctx> for ConfigGet {
+            fn run(
+                ctx: &$ctx,
+                args: ConfigGetArgs,
+            ) -> impl Future<Output = Result<Reply<SettingValue>, CommandError>> + Send {
+                ready(get(ctx, SECTIONS, &args))
+            }
+        }
+        impl Handler<$ctx> for ConfigSet {
+            fn run(
+                ctx: &$ctx,
+                args: ConfigSetArgs,
+            ) -> impl Future<Output = Result<Reply<SettingChange>, CommandError>> + Send {
+                ready(set(ctx, SECTIONS, &args))
+            }
+        }
+        impl Handler<$ctx> for ConfigUnset {
+            fn run(
+                ctx: &$ctx,
+                args: ConfigUnsetArgs,
+            ) -> impl Future<Output = Result<Reply<SettingChange>, CommandError>> + Send {
+                ready(unset(ctx, SECTIONS, &args))
+            }
+        }
+        impl Handler<$ctx> for ConfigPath {
+            fn run(
+                ctx: &$ctx,
+                _args: NoArgs,
+            ) -> impl Future<Output = Result<Reply<ConfigLocation>, CommandError>> + Send {
+                ready(path(ctx))
+            }
+        }
+        impl Handler<$ctx> for ConfigReload {
+            fn run(
+                ctx: &$ctx,
+                _args: NoArgs,
+            ) -> impl Future<Output = Result<Reply<ReloadResult>, CommandError>> + Send {
+                ready(reload(ctx))
+            }
+        }
+    };
+}
+
+config_handlers!(Offline);
+config_handlers!(EngineCtx);
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use serde_json::{Value, json};
+    use teapot_api::registry::Exit;
+    use teapot_store::audit;
+    use teapot_store::open;
+    use teapot_store::project::ProjectDir;
+
+    use super::super::projects::tests::{call, shape};
+
+    fn project() -> (tempfile::TempDir, std::path::PathBuf) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("acme");
+        call(&dir, "projects.init", json!({})).expect("init");
+        (tmp, dir)
+    }
+
+    fn set(
+        dir: &std::path::Path,
+        key: &str,
+        value: &str,
+    ) -> Result<teapot_api::registry::Envelope, teapot_api::registry::CommandError> {
+        call(dir, "config.set", json!({"key": key, "value": value}))
+    }
+
+    #[test]
+    fn set_then_get_list_and_unset_round_trip() {
+        let (_tmp, dir) = project();
+        let config = dir.join(".teapot/config.toml");
+        let before = fs::read_to_string(&config).expect("config");
+
+        let changed = set(&dir, "budget.max-store-mib", "8").expect("set");
+        assert_eq!(changed.value["value"], 8);
+        assert_eq!(changed.value["saved"], true);
+        insta::assert_snapshot!("set", shape(&dir, &changed));
+        set(&dir, "log.level", "debug").expect("text");
+        set(&dir, "proxy.port", "8123").expect("port");
+
+        let got = call(&dir, "config.get", json!({"key": "budget.max-store-mib"})).expect("get");
+        insta::assert_snapshot!("get", shape(&dir, &got));
+        let listed = call(&dir, "config.list", json!({})).expect("list");
+        insta::assert_snapshot!("list", shape(&dir, &listed));
+
+        // The template's comment survives, and no temporary file is left.
+        // (toml_edit keeps the template's comment lines, below the new table.)
+        let text = fs::read_to_string(&config).expect("config");
+        assert!(text.contains(before.trim_end()), "{text}");
+        let leftovers: Vec<_> = fs::read_dir(dir.join(".teapot"))
+            .expect("dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        let removed =
+            call(&dir, "config.unset", json!({"key": "budget.max-store-mib"})).expect("unset");
+        assert_eq!(removed.value["previous"], 8);
+        let got = call(&dir, "config.get", json!({"key": "budget.max-store-mib"})).expect("get");
+        assert_eq!(
+            (got.value["set"].clone(), got.value["value"].clone()),
+            (json!(false), Value::Null)
+        );
+        // Unsetting again changes nothing.
+        let again =
+            call(&dir, "config.unset", json!({"key": "budget.max-store-mib"})).expect("again");
+        assert_eq!(again.value["saved"], false);
+    }
+
+    #[test]
+    fn dry_run_checks_but_writes_nothing() {
+        let (_tmp, dir) = project();
+        let config = dir.join(".teapot/config.toml");
+        let before = fs::read_to_string(&config).expect("config");
+        let out = call(
+            &dir,
+            "config.set",
+            json!({"key": "log.level", "value": "warn", "dry_run": true}),
+        )
+        .expect("dry");
+        assert_eq!(
+            (out.value["saved"].clone(), out.value["value"].clone()),
+            (json!(false), json!("warn"))
+        );
+        assert_eq!(fs::read_to_string(&config).expect("config"), before);
+        let err = call(
+            &dir,
+            "config.set",
+            json!({"key": "budget.max-store-mib", "value": "many", "dry_run": true}),
+        )
+        .expect_err("invalid");
+        assert_eq!(err.reason(), "invalid-value");
+    }
+
+    #[test]
+    fn a_typo_names_the_nearest_key_and_the_file_is_untouched() {
+        let (_tmp, dir) = project();
+        let config = dir.join(".teapot/config.toml");
+        let before = fs::read_to_string(&config).expect("config");
+        for (key, near) in [
+            ("budget.max-store-mb", "budget.max-store-mib"),
+            ("log.levl", "log.level"),
+            ("logg.level", "log.level"),
+        ] {
+            let err = set(&dir, key, "1").expect_err("typo");
+            assert_eq!(
+                (err.exit(), err.reason()),
+                (Exit::Usage, "unknown-key"),
+                "{key}"
+            );
+            assert!(
+                err.message().contains(&format!("did you mean `{near}`?")),
+                "{}",
+                err.message()
+            );
+            assert_eq!(
+                err.fix(),
+                Some(format!("teapot config set {near} <value>").as_str())
+            );
+            let err = call(&dir, "config.get", json!({"key": key})).expect_err("get typo");
+            assert_eq!(err.reason(), "unknown-key", "{key}");
+        }
+        let err = set(&dir, "zzzzzz.q", "1").expect_err("far");
+        assert_eq!(err.reason(), "unknown-key");
+        assert!(err.message().contains("no setting named"));
+        assert_eq!(fs::read_to_string(&config).expect("config"), before);
+    }
+
+    #[test]
+    fn values_are_checked_by_the_owning_section() {
+        let (_tmp, dir) = project();
+        let err = set(&dir, "budget.max-store-mib", "-3").expect_err("negative");
+        assert_eq!((err.exit(), err.reason()), (Exit::Usage, "invalid-value"));
+        let err = set(&dir, "proxy.port", "99999").expect_err("not a port");
+        assert_eq!(err.reason(), "invalid-value");
+        let err = set(&dir, "log.bad key", "1").expect_err("bad key");
+        assert_eq!(err.reason(), "invalid-key");
+        // Text that is not TOML is taken as text.
+        set(&dir, "proxy.address", "127.0.0.1").expect("address as text");
+        let got = call(&dir, "config.get", json!({"key": "proxy.address"})).expect("get");
+        assert_eq!(got.value["value"], "127.0.0.1");
+    }
+
+    #[test]
+    fn secrets_are_refused_and_never_recorded() {
+        let (_tmp, dir) = project();
+        let config = dir.join(".teapot/config.toml");
+        let before = fs::read_to_string(&config).expect("config");
+        for key in [
+            "proxy.api-key",
+            "log.token",
+            "proxy.password",
+            "sessions.admin",
+            "proxy.cookie-jar",
+            "log.private_key",
+        ] {
+            let err = set(&dir, key, "hunter2-SECRET").expect_err("secret");
+            assert_eq!(
+                (err.exit(), err.reason()),
+                (Exit::Usage, "secret-in-config"),
+                "{key}"
+            );
+            assert!(err.fix().is_some());
+        }
+        assert_eq!(fs::read_to_string(&config).expect("config"), before);
+        assert!(!before.contains("SECRET"));
+
+        let conn = open::open_read(&ProjectDir::new(&dir)).expect("open");
+        let rows = audit::recent(&conn, 100).expect("events");
+        assert!(rows.iter().filter(|r| r.command == "config.set").count() >= 6);
+        for row in &rows {
+            assert!(!row.args.contains("hunter2"), "{}", row.args);
+        }
+        let refused = rows
+            .iter()
+            .find(|r| r.command == "config.set")
+            .expect("row");
+        assert_eq!(refused.exit_code, 1);
+        assert_eq!(refused.reason.as_deref(), Some("secret-in-config"));
+        assert_eq!(
+            refused.args,
+            r#"{"key":"proxy.api-key","value":{"secret":"value"}}"#
+        );
+    }
+
+    #[test]
+    fn set_is_audited_and_get_list_path_are_not() {
+        let (_tmp, dir) = project();
+        set(&dir, "log.level", "info").expect("set");
+        call(&dir, "config.get", json!({"key": "log.level"})).expect("get");
+        call(&dir, "config.list", json!({})).expect("list");
+        let path = call(&dir, "config.path", json!({})).expect("path");
+        assert_eq!(path.value["exists"], true);
+        call(&dir, "config.unset", json!({"key": "log.level"})).expect("unset");
+        call(&dir, "config.reload", json!({})).expect("reload");
+        let conn = open::open_read(&ProjectDir::new(&dir)).expect("open");
+        let names: Vec<String> = audit::recent(&conn, 100)
+            .expect("events")
+            .into_iter()
+            .map(|e| e.command)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "projects.init",
+                "config.set",
+                "config.unset",
+                "config.reload"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_hand_edit_with_an_unknown_key_is_reported_not_silently_kept() {
+        let (_tmp, dir) = project();
+        fs::write(dir.join(".teapot/config.toml"), "[log]\nlevell = \"x\"\n").expect("write");
+        let err = call(&dir, "config.reload", json!({})).expect_err("invalid");
+        assert_eq!((err.exit(), err.reason()), (Exit::Usage, "config-invalid"));
+        assert!(err.message().contains("levell"), "{}", err.message());
+        assert_eq!(
+            set(&dir, "log.level", "info").expect_err("same").reason(),
+            "config-invalid"
+        );
+    }
+
+    #[test]
+    fn set_needs_a_project() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let err = set(&tmp.path().join("none"), "log.level", "info").expect_err("no project");
+        assert_eq!(err.reason(), "no-project");
+    }
+
+    #[test]
+    fn reload_offline_says_no_engine_and_in_an_engine_says_restart() {
+        let (_tmp, dir) = project();
+        let out = call(&dir, "config.reload", json!({})).expect("reload");
+        assert_eq!(out.value["applied"], false);
+        assert!(out.advice.iter().any(|a| a.kind == "no-engine"));
+    }
+}

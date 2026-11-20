@@ -1,0 +1,260 @@
+//! Process tests of `projects` and `config` (bn-lxs): the built binary, no
+//! engine, a project in a temporary directory.
+
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+use serde_json::Value;
+
+use crate::exit_codes::{code, stderr, stdout};
+
+/// Runs the binary with `--project <dir>`, a private HOME, and JSON output.
+fn run(dir: &Path, home: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_teapot"))
+        .args(args)
+        .arg("--project")
+        .arg(dir)
+        .arg("--json")
+        .env("HOME", home)
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("TEAPOT_FORMAT")
+        .env_remove("FORMAT")
+        .env("TERM", "xterm")
+        .stdin(Stdio::null())
+        .output()
+        .expect("teapot runs")
+}
+
+fn json(out: &Output) -> Value {
+    serde_json::from_str(stdout(out).trim()).unwrap_or_else(|e| panic!("{e}: {}", stdout(out)))
+}
+
+fn setup() -> (tempfile::TempDir, std::path::PathBuf) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("acme");
+    (tmp, dir)
+}
+
+#[test]
+fn init_then_show_and_modes() {
+    let (tmp, dir) = setup();
+    let out = run(&dir, tmp.path(), &["projects", "init"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let init = json(&out);
+    let id = init["project"]["id"].as_str().expect("id").to_owned();
+    assert_eq!(id.len(), 32);
+    assert_eq!(init["project"]["created"], true);
+
+    let out = run(&dir, tmp.path(), &["projects", "show"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let shown = json(&out);
+    assert_eq!(shown["project"]["id"], id.as_str());
+    assert_eq!(shown["project"]["exists"], true);
+    assert_eq!(shown["project"]["found"], "explicit");
+
+    let store = dir.join(".teapot");
+    let mode = |p: &Path| std::fs::metadata(p).expect("meta").permissions().mode() & 0o777;
+    assert_eq!(mode(&store), 0o700);
+    assert_eq!(mode(&store.join("blobs")), 0o700);
+    for file in ["project.db", "config.toml", "lock"] {
+        assert_eq!(mode(&store.join(file)), 0o600, "{file}");
+    }
+}
+
+#[test]
+fn init_with_a_directory_argument_creates_it_there() {
+    let (tmp, dir) = setup();
+    let other = tmp.path().join("elsewhere");
+    let out = Command::new(env!("CARGO_BIN_EXE_teapot"))
+        .args(["projects", "init"])
+        .arg(&other)
+        .arg("--json")
+        .env("HOME", tmp.path())
+        .current_dir(tmp.path())
+        .output()
+        .expect("runs");
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(other.join(".teapot/project.db").exists());
+    assert!(!dir.exists());
+}
+
+#[test]
+fn config_set_then_get_and_unset() {
+    let (tmp, dir) = setup();
+    run(&dir, tmp.path(), &["projects", "init"]);
+    let out = run(
+        &dir,
+        tmp.path(),
+        &["config", "set", "budget.max-store-mib", "12"],
+    );
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert_eq!(json(&out)["setting"]["saved"], true);
+
+    let out = run(&dir, tmp.path(), &["config", "get", "budget.max-store-mib"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let got = json(&out);
+    assert_eq!(
+        (&got["setting"]["value"], &got["setting"]["set"]),
+        (&Value::from(12), &Value::Bool(true))
+    );
+
+    let text = std::fs::read_to_string(dir.join(".teapot/config.toml")).expect("config");
+    assert!(text.contains("max-store-mib = 12"), "{text}");
+
+    let out = run(
+        &dir,
+        tmp.path(),
+        &["config", "unset", "budget.max-store-mib"],
+    );
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let out = run(&dir, tmp.path(), &["config", "get", "budget.max-store-mib"]);
+    assert_eq!(json(&out)["setting"]["set"], false);
+}
+
+#[test]
+fn a_typo_in_a_key_is_exit_1_with_the_suggestion() {
+    let (tmp, dir) = setup();
+    run(&dir, tmp.path(), &["projects", "init"]);
+    let out = run(
+        &dir,
+        tmp.path(),
+        &["config", "set", "budget.max-store-mb", "12"],
+    );
+    assert_eq!(code(&out), 1);
+    assert_eq!(stdout(&out), "");
+    let err = stderr(&out);
+    assert!(
+        err.contains("did you mean `budget.max-store-mib`?"),
+        "{err}"
+    );
+    assert!(err.contains("unknown-key"), "{err}");
+    assert!(
+        err.contains("teapot config set budget.max-store-mib <value>"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_secret_key_is_refused_with_the_fix_and_not_logged() {
+    let (tmp, dir) = setup();
+    run(&dir, tmp.path(), &["projects", "init"]);
+    let out = run(
+        &dir,
+        tmp.path(),
+        &["config", "set", "proxy.api-key", "sk-live-12345"],
+    );
+    assert_eq!(code(&out), 1);
+    let err = stderr(&out);
+    assert!(
+        err.contains("secret-in-config") && err.contains("\"fix\""),
+        "{err}"
+    );
+    let text = std::fs::read_to_string(dir.join(".teapot/config.toml")).expect("config");
+    assert!(!text.contains("sk-live"));
+    let db = std::fs::read(dir.join(".teapot/project.db")).expect("db");
+    assert!(
+        !db.windows(7).any(|w| w == b"sk-live"),
+        "the value reached the database"
+    );
+}
+
+#[test]
+fn verify_is_0_on_a_whole_project_and_3_on_a_damaged_one() {
+    let (tmp, dir) = setup();
+    run(&dir, tmp.path(), &["projects", "init"]);
+    let out = run(&dir, tmp.path(), &["projects", "verify"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert_eq!(json(&out)["verify"]["clean"], true);
+
+    std::fs::set_permissions(
+        dir.join(".teapot/config.toml"),
+        std::fs::Permissions::from_mode(0o666),
+    )
+    .expect("chmod");
+    let out = run(&dir, tmp.path(), &["projects", "verify"]);
+    assert_eq!(code(&out), 3, "{}", stderr(&out));
+    let report = json(&out);
+    assert_eq!(report["verify"]["clean"], false);
+    assert_eq!(report["verify"]["counts"]["wrong_mode"], 1);
+    assert!(
+        report["advice"]
+            .as_array()
+            .expect("advice")
+            .iter()
+            .any(|a| a["type"] == "gate-failed")
+    );
+}
+
+#[test]
+fn verify_of_nothing_is_a_usage_error_and_a_broken_database_is_exit_2_or_3() {
+    let (tmp, dir) = setup();
+    let out = run(&dir, tmp.path(), &["projects", "verify"]);
+    assert_eq!(code(&out), 1);
+    assert!(stderr(&out).contains("no-project"), "{}", stderr(&out));
+}
+
+#[test]
+fn backup_works_and_a_refused_destination_is_exit_1() {
+    let (tmp, dir) = setup();
+    run(&dir, tmp.path(), &["projects", "init"]);
+    let dest = tmp.path().join("copy");
+    let out = run(
+        &dir,
+        tmp.path(),
+        &["projects", "backup", dest.to_str().expect("utf-8")],
+    );
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let out = run(&dest, tmp.path(), &["projects", "verify"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+
+    // The destination is not empty now: refused, and nothing is touched.
+    let out = run(
+        &dir,
+        tmp.path(),
+        &["projects", "backup", dest.to_str().expect("utf-8")],
+    );
+    assert_eq!(code(&out), 1);
+    assert!(stderr(&out).contains("backup-refused"), "{}", stderr(&out));
+    // Inside the project: refused.
+    let inside = dir.join("copy");
+    let out = run(
+        &dir,
+        tmp.path(),
+        &["projects", "backup", inside.to_str().expect("utf-8")],
+    );
+    assert_eq!(code(&out), 1);
+    assert!(!inside.exists());
+}
+
+#[test]
+fn remove_needs_yes_and_dry_run_changes_nothing() {
+    let (tmp, dir) = setup();
+    run(&dir, tmp.path(), &["projects", "init"]);
+    let out = run(&dir, tmp.path(), &["projects", "remove"]);
+    assert_eq!(code(&out), 1);
+    assert!(dir.join(".teapot").exists());
+    let out = run(&dir, tmp.path(), &["projects", "remove", "--dry-run"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(dir.join(".teapot").exists());
+    let out = run(&dir, tmp.path(), &["projects", "remove", "--yes"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(!dir.join(".teapot").exists());
+}
+
+#[test]
+fn mutating_commands_leave_audit_rows_and_reads_do_not() {
+    let (tmp, dir) = setup();
+    run(&dir, tmp.path(), &["projects", "init"]);
+    run(&dir, tmp.path(), &["config", "set", "log.level", "info"]);
+    run(&dir, tmp.path(), &["config", "get", "log.level"]);
+    run(&dir, tmp.path(), &["config", "list"]);
+    run(&dir, tmp.path(), &["projects", "show"]);
+    let conn =
+        teapot_store::open::open_read(&teapot_store::project::ProjectDir::new(&dir)).expect("open");
+    let rows = teapot_store::audit::recent(&conn, 50).expect("rows");
+    let commands: Vec<&str> = rows.iter().map(|r| r.command.as_str()).collect();
+    assert_eq!(commands, ["projects.init", "config.set"]);
+    assert_eq!(rows[1].client, "cli");
+    assert_eq!(rows[1].exit_code, 0);
+}

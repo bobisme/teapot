@@ -44,7 +44,18 @@ pub const ALL: &[Describe] = &[
     // bn-30v: flows list|show|tail|export.
 
     // bn-lxs: config list|get|set|unset|path|reload, projects init|list|show|remove|backup|verify.
-
+    CommandInfo::of::<config::ConfigList>,
+    CommandInfo::of::<config::ConfigGet>,
+    CommandInfo::of::<config::ConfigSet>,
+    CommandInfo::of::<config::ConfigUnset>,
+    CommandInfo::of::<config::ConfigPath>,
+    CommandInfo::of::<config::ConfigReload>,
+    CommandInfo::of::<projects::ProjectsInit>,
+    CommandInfo::of::<projects::ProjectsList>,
+    CommandInfo::of::<projects::ProjectsShow>,
+    CommandInfo::of::<projects::ProjectsRemove>,
+    CommandInfo::of::<projects::ProjectsBackup>,
+    CommandInfo::of::<projects::ProjectsVerify>,
     // bn-1a5: browser, run.
 
     // bn-2sw: doctor.

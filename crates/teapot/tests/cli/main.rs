@@ -7,4 +7,5 @@ mod exit_codes;
 mod front_end;
 mod kill;
 mod leakage;
+mod projects_config;
 mod snapshots;

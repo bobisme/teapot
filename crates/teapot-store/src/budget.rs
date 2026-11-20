@@ -1016,6 +1016,18 @@ impl CaptureHandle {
         sender
     }
 
+    /// A sender for an audit row (bn-lxs). As `CaptureHandle::sender`, but
+    /// not a flow: a refusal is not counted in `flows_not_captured`.
+    #[must_use]
+    pub fn audit_sender(&self) -> Option<Sender> {
+        let mut core = self.inner.core();
+        self.inner.observe_writer(&mut core);
+        match (&core.state, &core.writer) {
+            (CaptureState::Capturing, Some(writer)) => Some(writer.sender()),
+            _ => None,
+        }
+    }
+
     /// The capture state.
     #[must_use]
     pub fn state(&self) -> CaptureState {

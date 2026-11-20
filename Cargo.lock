@@ -2814,6 +2814,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "time",
+ "toml_edit",
  "tracing",
  "tracing-subscriber",
  "x509-parser",

@@ -66,7 +66,7 @@ fn catalog() -> Result<Catalog, StartupError> {
 
 /// The registry run in this process when no engine runs.
 fn offline(project: Option<std::path::PathBuf>) -> Result<Box<dyn Backend>, CommandError> {
-    let registry = offline_registry().map_err(StartupError::from)?;
+    let registry = offline_registry(project.clone()).map_err(StartupError::from)?;
     // Debug builds only, as in `catalog`.
     #[cfg(debug_assertions)]
     let registry = {

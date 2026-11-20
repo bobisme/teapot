@@ -1,0 +1,28 @@
+---
+source: crates/teapot-engine/src/commands/config.rs
+expression: "shape(&dir, &listed)"
+---
+{
+  "advice": [
+    {
+      "command": "teapot config get <key>",
+      "level": "info",
+      "message": "teapot config get <key>",
+      "type": "next"
+    }
+  ],
+  "settings": [
+    {
+      "key": "budget.max-store-mib",
+      "value": 8
+    },
+    {
+      "key": "log.level",
+      "value": "debug"
+    },
+    {
+      "key": "proxy.port",
+      "value": 8123
+    }
+  ]
+}

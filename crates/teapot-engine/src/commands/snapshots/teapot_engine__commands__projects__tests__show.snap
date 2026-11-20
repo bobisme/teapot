@@ -1,0 +1,29 @@
+---
+source: crates/teapot-engine/src/commands/projects.rs
+expression: "shape(&dir, &shown)"
+---
+{
+  "advice": [
+    {
+      "command": "teapot projects verify",
+      "level": "info",
+      "message": "teapot projects verify",
+      "type": "next"
+    }
+  ],
+  "project": {
+    "blob_bytes": 0,
+    "blob_files": 0,
+    "config": "<dir>/.teapot/config.toml",
+    "db_bytes": "<n>",
+    "engine_pid": null,
+    "exists": true,
+    "flows": 0,
+    "found": "explicit",
+    "id": "<id>",
+    "latest_schema": 1,
+    "path": "<dir>",
+    "schema_version": 1,
+    "wal_bytes": 0
+  }
+}

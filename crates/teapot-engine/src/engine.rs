@@ -301,6 +301,8 @@ pub struct EngineCtx {
     pub ca_store: CaStore,
     /// The owner named in a new root.
     pub ca_subject: CaSubject,
+    /// The project this engine runs (bn-lxs: `projects` and `config`).
+    pub project: ProjectDir,
     /// Keeps blob collection and `projects backup` apart (bn-287).
     pub gc_gate: GcGate,
     /// Logging, when the engine logs.
@@ -625,11 +627,12 @@ pub fn run(
         minter: Arc::clone(&minter),
         ca_store: ca_store.clone(),
         ca_subject,
+        project: project.clone(),
         gc_gate,
         log,
         tasks: TaskSource(rt.runtime.handle()),
     });
-    let registry = Arc::new(crate::commands::engine_registry()?);
+    let registry = Arc::new(crate::commands::engine_registry(capture.clone())?);
     let conn_ctx = Arc::new(ConnContext {
         minter,
         capture: Some(capture),
