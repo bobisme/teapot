@@ -91,6 +91,7 @@ use crate::capture::bus::{BusConfig, EngineEvent, EventBus};
 use crate::clock::{SharedClock, SystemClock};
 use crate::commands::ca::CaHost;
 use crate::dispatch::{ConnContext, ConnSettings, Dispatcher, MinterSlot};
+use crate::enforce::shutdown::{self, Enforced, InsideError};
 use crate::gate::{self, Gate, GateSettings};
 use crate::listener::{
     self, Exposure, ListenError, ListenSpec, ListenerStats, RegionMode, ServeConfig, ServeError,
@@ -132,6 +133,11 @@ pub struct EngineOptions {
     /// `--pass`, `--enforce`, `--lock-policy` and `--allow-eval`: what the
     /// policy lock is set from (bn-3p1).
     pub policy: StartPolicy,
+    /// Set when the engine runs under playpen (bn-wzw,
+    /// `enforce::shutdown::Enforced::inside`): the socket must be in the
+    /// exposed directory, the shutdown grace is capped, and the engine stops
+    /// itself before the pass's window ends.
+    pub enforced: Option<Enforced>,
 }
 
 impl EngineOptions {
@@ -155,6 +161,7 @@ impl EngineOptions {
                 lock_policy: false,
                 allow_eval: false,
             },
+            enforced: None,
         }
     }
 }
@@ -343,6 +350,8 @@ pub struct EngineCtx {
     /// (audit rows, the lock report); handing it to connections is the proxy
     /// loop's (bn-2g9).
     pub gate: Gate,
+    /// The drop count of the last finished enforced run (bn-wzw).
+    pub playpen_last_drops: Option<u64>,
 }
 
 /// The runtime handle the task counts of `proxy status` come from.
@@ -364,6 +373,9 @@ pub struct Stopped {
     pub control_error: Option<String>,
     /// The store writer's error, if it had failed.
     pub capture_error: Option<String>,
+    /// Why an enforced engine stopped itself before its pass's window ended
+    /// (bn-wzw), when it did.
+    pub self_stop: Option<String>,
 }
 
 /// A status line for `proxy status` (bn-6vy): what the engine reports about
@@ -404,6 +416,7 @@ impl EngineCtx {
             log: self.log.as_ref().map(LogHandle::status),
         });
         health.policy_lock = Some(self.policy.status(pass_in_force(&self.gate)));
+        health.pending.playpen_last_drops = self.playpen_last_drops;
         health
     }
 }
@@ -505,6 +518,10 @@ pub enum EngineError {
     /// CLI could not see the lock (bn-3p1).
     #[error("cannot record the policy lock for other teapot processes: {0}")]
     PolicyLock(io::Error),
+    /// The engine runs under playpen and cannot run as the launcher set it
+    /// up (bn-wzw).
+    #[error(transparent)]
+    Enforce(#[from] InsideError),
 }
 
 /// A resolver that knows no name, for tests that must not resolve. The
@@ -557,6 +574,7 @@ pub fn run(
         log,
         linger_before_teardown,
         policy,
+        enforced,
     } = options;
     let clock = SystemClock::shared();
 
@@ -642,6 +660,10 @@ pub fn run(
     // 8. The control socket, under the lock.
     let key = ProjectKey::parse(&acquired.id.to_string())?;
     let paths = SocketPaths::new(&dirs::runtime_dir(&env)?, &key)?;
+    // bn-wzw: under playpen the socket must be in the exposed directory.
+    if let Some(enforced) = &enforced {
+        enforced.check_socket_dir(paths.dir())?;
+    }
     let server = ControlServer::bind(&paths, EngineIdentity::this_process(key, &instance))?;
 
     // 9. The proxy listener.
@@ -691,6 +713,7 @@ pub fn run(
         tasks: TaskSource(rt.runtime.handle()),
         policy: policy_lock,
         gate,
+        playpen_last_drops: crate::enforce::report::last_drops(&project),
     });
     let registry = Arc::new(crate::commands::engine_registry(&engine_ctx)?);
     let conn_ctx = Arc::new(ConnContext {
@@ -729,7 +752,10 @@ pub fn run(
     // 11. Serve until shutdown, then tear down in reverse.
     let serve_config = ServeConfig {
         max_connections: proxy.max_connections,
-        shutdown_grace: proxy.shutdown_grace,
+        // bn-wzw: under playpen, done before its SIGKILL 3 s after SIGTERM.
+        shutdown_grace: enforced.as_ref().map_or(proxy.shutdown_grace, |e| {
+            e.shutdown_grace(proxy.shutdown_grace)
+        }),
         // notes/m1-region-overhead.md: a region per connection costs 54 %.
         regions: RegionMode::Shared,
     };
@@ -739,6 +765,9 @@ pub fn run(
         Arc::new(move || clock.now_utc())
     };
     let linger = linger_before_teardown;
+    // bn-wzw: stop before playpen's window-end SIGTERM.
+    let window_end = enforced.as_ref().and_then(|e| e.valid_until);
+    let self_stop_delay = window_end.map(|until| shutdown::self_stop_delay(clock.now_utc(), until));
     let listen_addr = bound.addr;
     bus.publish_engine(EngineEvent::ListenerUp(listen_addr));
     let result = rt.runtime.block_on(async move {
@@ -753,6 +782,14 @@ pub fn run(
             let stop = watcher_stop.receiver();
             cx.spawn(move |_wcx| watch_signals(int, term, shutdown, stop))
                 .ok()
+        });
+        let self_stop = window_end.zip(self_stop_delay).and_then(|(until, delay)| {
+            let shutdown = shutdown.clone();
+            let stop = watcher_stop.receiver();
+            cx.spawn(move |scx| async move {
+                shutdown::stop_before_window_end(&scx, delay, until, shutdown, stop).await
+            })
+            .ok()
         });
         let control = {
             let mut stop = control_stop.receiver();
@@ -814,10 +851,15 @@ pub fn run(
         if let Some(mut watcher) = watcher {
             let _ = watcher.join(&cx).await;
         }
+        let self_stop = match self_stop {
+            Some(mut task) => task.join(&cx).await.ok().flatten(),
+            None => None,
+        };
         Ok(Stopped {
             proxy: proxy_report?,
             control_error,
             capture_error,
+            self_stop,
         })
     });
     tracing::info!("engine stopped");
