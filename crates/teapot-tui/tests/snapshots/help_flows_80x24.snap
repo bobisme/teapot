@@ -1,24 +1,24 @@
  teapot  proxy ?  intercept -  session -
  ┌Help────────────────────────────────────────────────────────────────────────┐
- │ Keys                                                                       │N
- │ q        Quit teapot                                                       │
- │ Ctrl+c   Quit teapot                                                       │
- │ Ctrl+x   Stop every job and send teapot started                            │
- │ r        Replay the selected flow                                          │
- │ f        Filter the flow list                                              │
- │ /        Search flows                                                      │
- │ :        Open the command line                                             │
- │ Ctrl+p   Open the command palette                                          │
- │ ?        Show the keys that work here                                      │
- │ L        Show the in-app log                                               │
- │ e        Edit the selected request and send it                             │
- │ i        Open the intercept queue                                          │
- │ ↑↓       Move: j/k or Up/Down, PageUp/PageDown, Home/End (g g, G)          │
- │ Space    Mark or unmark the selected flow                                  │
- │ o        Sort by the next column (id, status, size, time, host, arrival)   │
- │ O        Reverse the sort order                                            │
- │ Tab      Show the next message tab (Request, Response, Timing, Notes)      │
- │ BackTab  Show the previous message tab                                     │
- │ Up/Down scroll   Esc closes                                                │
+ │ Flow list                                                                  │N
+ │ r       Replay the selected flow                                           │
+ │ f       Filter the flow list                                               │
+ │                                                                            │
+ │ Everywhere                                                                 │
+ │ q       Quit teapot                                                        │
+ │ Ctrl+x  Stop every job and send teapot started                             │
+ │ ?       Show the keys that work here                                       │
+ │                                                                            │
+ │ The same from a shell or an agent                                          │
+ │ teapot flows list         the same table; --filter, --limit                │
+ │ teapot flows show <id>    one flow's request and response                  │
+ │ teapot flows tail         stream new flows as they finish                  │
+ │ teapot flows replay <id>  send a flow again                                │
+ │ teapot guide inspect      the walkthrough for reading traffic              │
+ │ teapot stop               halt every job and send                          │
+ │ teapot guide              all walkthroughs                                 │
+ │                                                                            │
+ │ Terminals                                                                  │
+ │ ▼ more below  j/k PgUp/PgDn scroll  Esc closes                             │
  └────────────────────────────────────────────────────────────────────────────┘
- q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move
+ q quit  Ctrl+x stop  ? help  r replay  f filter

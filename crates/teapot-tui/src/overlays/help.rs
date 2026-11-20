@@ -57,6 +57,45 @@ pub const CLI_LINES: &[(&str, &[&str])] = &[
     ),
 ];
 
+/// Contexts of overlays: they take every key, so global keys other than the
+/// stop key do not work in them and help does not list those.
+const OVERLAY_CONTEXTS: &[&str] = &[actions::EDITOR, actions::INTERCEPT];
+
+/// The section title of a context.
+fn context_title(context: &str) -> String {
+    match context {
+        actions::FLOWS => "Flow list".to_owned(),
+        actions::EDITOR => "Request editor".to_owned(),
+        actions::INTERCEPT => "Intercept queue".to_owned(),
+        other => {
+            let mut chars = other.chars();
+            chars.next().map_or_else(String::new, |first| {
+                first.to_uppercase().chain(chars).collect()
+            })
+        }
+    }
+}
+
+/// Longest label on one row: the narrowest page less the chord column.
+const LABEL_WIDTH: usize = 62;
+
+/// The rows of one key: a long label continues on rows with no chord, so
+/// nothing is clipped.
+fn key_rows(key: &crate::app::keymap::HelpKey) -> Vec<HelpRow> {
+    wrap(key.help, LABEL_WIDTH)
+        .into_iter()
+        .enumerate()
+        .map(|(i, help)| HelpRow::Key {
+            chord: if i == 0 {
+                key.chord.clone()
+            } else {
+                String::new()
+            },
+            help,
+        })
+        .collect()
+}
+
 /// The terminal note every help page ends with.
 pub const TERMINAL_NOTE: &str = "Under tmux, screen, zellij and the WezTerm mux synchronized output is off, so some tearing is expected.";
 
@@ -96,17 +135,40 @@ impl Help {
     /// every labelled binding that works there, then the CLI lines.
     #[must_use]
     pub fn from_keymap(keymap: &Keymap, contexts: &[&str]) -> Self {
-        let mut rows = vec![HelpRow::Title("Keys".into())];
-        for key in keymap.help(contexts) {
-            if key.help.is_empty() {
+        let keys = keymap.help(contexts);
+        // An overlay takes every key itself: of the global ones only the stop
+        // key still works there (see `actions::stop_key`).
+        let in_overlay = contexts.iter().any(|c| OVERLAY_CONTEXTS.contains(c));
+        let mut rows = Vec::new();
+        // The focused context's keys first, one section per context ...
+        for context in contexts.iter().filter(|c| !c.is_empty()) {
+            let own: Vec<_> = keys
+                .iter()
+                .filter(|k| !k.help.is_empty() && k.context.as_deref() == Some(*context))
+                .collect();
+            if own.is_empty() {
                 continue;
             }
-            rows.push(HelpRow::Key {
-                chord: key.chord,
-                help: key.help.to_owned(),
-            });
+            rows.push(HelpRow::Title(context_title(context)));
+            rows.extend(own.into_iter().flat_map(key_rows));
+            rows.push(HelpRow::Blank);
         }
-        rows.push(HelpRow::Blank);
+        // ... then the global ones.
+        let global: Vec<_> = keys
+            .iter()
+            .filter(|k| !k.help.is_empty() && k.context.is_none())
+            .filter(|k| !in_overlay || k.action == actions::STOP)
+            .collect();
+        if !global.is_empty() {
+            let title = if in_overlay {
+                "Also works here"
+            } else {
+                "Everywhere"
+            };
+            rows.push(HelpRow::Title(title.into()));
+            rows.extend(global.into_iter().flat_map(key_rows));
+            rows.push(HelpRow::Blank);
+        }
         rows.push(HelpRow::Title("The same from a shell or an agent".into()));
         for (context, lines) in CLI_LINES {
             if *context == actions::GLOBAL || contexts.contains(context) {
@@ -209,11 +271,18 @@ impl Modal<Msg> for Help {
             inner.height.saturating_sub(1),
         );
         self.height.set(usize::from(body.height));
-        draw_rows(surface, body, &self.rows, self.scroll);
-        let more = if self.max_scroll() > 0 {
-            "Up/Down scroll   Esc closes"
+        let scroll = self.scroll.min(self.max_scroll());
+        draw_rows(surface, body, &self.rows, scroll);
+        let more = if self.max_scroll() == 0 {
+            "Esc closes".to_owned()
         } else {
-            "Esc closes"
+            let above = if scroll > 0 { "▲ more above  " } else { "" };
+            let below = if scroll < self.max_scroll() {
+                "▼ more below  "
+            } else {
+                ""
+            };
+            format!("{above}{below}j/k PgUp/PgDn scroll  Esc closes")
         };
         surface.line(
             Rect::new(body.x, body.bottom(), body.width, 1),
