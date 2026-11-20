@@ -44,6 +44,7 @@ use std::time::Duration;
 
 use asupersync::Cx;
 use asupersync::tls::{TlsAcceptor, TlsError, TlsStream};
+use asupersync::types::Time;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls::{AlertDescription, ServerConfig};
@@ -462,10 +463,11 @@ impl Interception {
                 }
             }
             Ok(Err(error)) => Err(classify(&error, &seen)),
-            Err(_) if cx.is_cancel_requested() => {
-                Err(HandshakeFailure::new(FailureKind::Cancelled))
-            }
-            Err(_) => Err(HandshakeFailure::new(FailureKind::TimedOut)),
+            Err(elapsed) => Err(HandshakeFailure::new(elapsed_kind(
+                cx.now(),
+                elapsed.deadline(),
+                cx.is_cancel_requested(),
+            ))),
         };
         match outcome {
             Ok(done) => {
@@ -485,6 +487,21 @@ impl Interception {
                 Err(failure)
             }
         }
+    }
+}
+
+/// What an elapsed handshake timeout means (bn-309o). A timeout that ended
+/// before its deadline was cut short by cancellation. One that reached its
+/// deadline is a timeout even when a cancellation is pending by the time it
+/// is looked at: the timeout dropped the stream, so the client already saw
+/// the connection close and may have stopped the engine because of it (a
+/// shutdown right after). Calling that `Cancelled` left the flow and its
+/// server name unrecorded.
+fn elapsed_kind(now: Time, deadline: Time, cancel_requested: bool) -> FailureKind {
+    if cancel_requested && now < deadline {
+        FailureKind::Cancelled
+    } else {
+        FailureKind::TimedOut
     }
 }
 
@@ -543,6 +560,24 @@ mod tests {
     /// How asupersync reports a rustls handshake error.
     fn reported(error: &rustls::Error) -> String {
         error.to_string()
+    }
+
+    /// bn-309o: a timeout that reached its deadline stays a timeout when a
+    /// cancellation arrived after it (the client saw the close and stopped
+    /// the engine); one cut short before its deadline is a cancellation.
+    #[test]
+    fn a_timeout_at_its_deadline_is_a_timeout_even_with_a_later_cancel() {
+        let deadline = Time::from_secs(10);
+        let before = Time::from_secs(3);
+        let after = Time::from_nanos(10_000_000_001);
+        assert_eq!(
+            elapsed_kind(deadline, deadline, true),
+            FailureKind::TimedOut
+        );
+        assert_eq!(elapsed_kind(after, deadline, true), FailureKind::TimedOut);
+        assert_eq!(elapsed_kind(after, deadline, false), FailureKind::TimedOut);
+        assert_eq!(elapsed_kind(before, deadline, true), FailureKind::Cancelled);
+        assert_eq!(elapsed_kind(before, deadline, false), FailureKind::TimedOut);
     }
 
     #[test]
