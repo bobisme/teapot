@@ -322,6 +322,9 @@ struct Streamed {
 )]
 pub struct Exchange {
     parts: ExchangeParts,
+    /// A stop cut this exchange after originated bytes were written (set by
+    /// [`Exchange::note_originated_written`]): the abort is `interrupted`.
+    originated_written: bool,
     phase: Phase,
     out: Vec<Action>,
     // Request.
@@ -360,6 +363,7 @@ impl Exchange {
     pub const fn new(parts: ExchangeParts) -> Self {
         Self {
             parts,
+            originated_written: false,
             phase: Phase::ReqHead,
             out: Vec::new(),
             flow_started: false,
@@ -441,6 +445,14 @@ impl Exchange {
     #[must_use]
     pub const fn provenance(&self) -> &FlowProvenance {
         &self.parts.provenance
+    }
+
+    /// Records that a stop cut this exchange after originated bytes were
+    /// written: a following [`Input::Abort`] ends the flow `interrupted`
+    /// (`stop.rs`, step 4), not `error`. Without any byte written the abort
+    /// stays a refusal.
+    pub const fn note_originated_written(&mut self) {
+        self.originated_written = true;
     }
 
     /// Delivers one input; returns the actions to perform, in order.
@@ -1912,7 +1924,9 @@ impl Exchange {
     }
 
     fn abort(&mut self, phase: &Phase, reason: String, reply: Option<LocalReply>) {
-        let state = if matches!(phase, Phase::ReqStream(_) | Phase::RespStream(_)) {
+        let state = if self.originated_written
+            || matches!(phase, Phase::ReqStream(_) | Phase::RespStream(_))
+        {
             FlowState::Interrupted
         } else {
             FlowState::Error

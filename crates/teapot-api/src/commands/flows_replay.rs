@@ -25,8 +25,11 @@
 //! bytes are written, the first hop that did not complete decides: an
 //! unknown outcome exits 2 (`outcome-unknown`), a send cut by a stop exits 4
 //! with the stop's reason; both errors carry the new flows in their advice.
-//! A redirect hop or a later `--times` copy refused after a completed send
-//! stays exit 0 with a warning. The command returns only once the new flows
+//! A batch or redirect chain ended by a stop exits 4 with the stop's reason
+//! whether the stop cut a request or fell between two (bn-11ry); the message
+//! says how many were sent and the advice names the flows. A redirect hop or
+//! a later `--times` copy refused for another reason (ceiling, scope) after a
+//! completed send stays exit 0 with a warning. The command returns only once the new flows
 //! are committed, so `teapot flows show N` works at once.
 //!
 //! # Files and standard input
@@ -271,7 +274,11 @@ impl Command for FlowsReplay {
              command that fixes it (`teapot scope add HOST` for an empty or \
              narrower scope). Once bytes are written, an answer that never came \
              completely exits 2 (outcome-unknown) and a send a stop cut exits 4, \
-             both naming the new flows; it returns once the new flows are \
+             both naming the new flows. A --times batch or a --follow chain a stop \
+             ended exits 4 with the stop's reason, also when the stop fell between two \
+             requests; the message says how many were sent and names the flows. A later \
+             copy or hop refused for another reason (ceiling, scope) stays exit 0 \
+             with a warning. It returns once the new flows are \
              committed. A flow whose request body was only partly captured \
              (truncated, interrupted, or an incomplete import) is refused rather \
              than sent as another request. Once a byte is written a lost answer is \

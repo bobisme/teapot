@@ -1369,6 +1369,9 @@ where
                     if let Some(ticket) = &fl.ticket {
                         if let Err(stopped) = ticket.check() {
                             if follow.is_none() {
+                                if stopped.sent_before_stop > 0 {
+                                    fl.ex.note_originated_written();
+                                }
                                 follow = Some(Input::Abort {
                                     reason: stopped.error(),
                                     reply: Some(local_reply::refused(
@@ -1742,6 +1745,9 @@ where
             leg.eof = true;
         }
         fl.retried = true;
+        if stopped.sent_before_stop > 0 {
+            fl.ex.note_originated_written();
+        }
         let tag = CaptureEvent::Tag(stopped.reason.tag().to_owned());
         Self::capture(self.cx, self.ctx.relay.capture_give_up, fl, tag).await;
         fl.cause = Cause::Refused;

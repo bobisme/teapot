@@ -381,11 +381,12 @@ fn unfinished(batch: &Batch, flows: &[ReplayedFlow]) -> Option<CommandError> {
         hop.sent_bytes,
         hop.state.as_str()
     );
+    let sent = flows.iter().filter(|f| f.id.is_some()).count();
     let mut error = match &hop.outcome {
         Outcome::Stopped { interruption } => CommandError::new(
             ErrorClass::Refused,
             interruption.reason.as_str(),
-            format!("{at}: {}", hop.outcome),
+            format!("{at}: {}; {}", hop.outcome, sent_summary(flows, sent)),
         ),
         _ => CommandError::new(
             ErrorClass::System,
@@ -407,6 +408,54 @@ fn unfinished(batch: &Batch, flows: &[ReplayedFlow]) -> Option<CommandError> {
     if let Some(shown) = hop.flow {
         let show = format!("teapot flows show {shown}");
         error = error.with_fix(show.clone()).with_advice(Advice::next(show));
+    }
+    Some(error)
+}
+
+/// How many requests were sent and which flows hold them.
+fn sent_summary(flows: &[ReplayedFlow], sent: usize) -> String {
+    let ids: Vec<String> = flows
+        .iter()
+        .filter_map(|f| f.id.map(|i| i.to_string()))
+        .collect();
+    let noun = if sent == 1 { "request" } else { "requests" };
+    if ids.is_empty() {
+        format!("{sent} {noun} sent")
+    } else {
+        format!("{sent} {noun} sent (flow {})", ids.join(", "))
+    }
+}
+
+/// Lead decision (bn-11ry): a batch or redirect chain a stop ended, whether
+/// the stop cut a request or fell between two, exits 4 with the stop's
+/// reason. This is the second case; the first is [`unfinished`]. A later
+/// copy refused for another reason is only a warning.
+fn stopped_between(ended_by: Option<&SendError>, flows: &[ReplayedFlow]) -> Option<CommandError> {
+    let Some(SendError::Stopped(interruption)) = ended_by else {
+        return None;
+    };
+    let sent = flows.iter().filter(|f| f.id.is_some()).count();
+    let mut error = CommandError::new(
+        ErrorClass::Refused,
+        interruption.reason.as_str(),
+        format!(
+            "not every request was sent: {}; {}",
+            interruption.error(),
+            sent_summary(flows, sent)
+        ),
+    );
+    let ids: Vec<String> = flows
+        .iter()
+        .filter_map(|f| f.id.map(|i| i.to_string()))
+        .collect();
+    if let Some(last) = ids.last() {
+        error = error
+            .with_advice(Advice::new(
+                AdviceLevel::Info,
+                "flows-recorded",
+                format!("recorded as flow {}", ids.join(", ")),
+            ))
+            .with_fix(format!("teapot flows show {last}"));
     }
     Some(error)
 }
@@ -730,6 +779,9 @@ async fn replay(
         ctx.replay.committed().await;
     }
     if let Some(error) = unfinished(&batch, &flows) {
+        return Err(error);
+    }
+    if let Some(error) = stopped_between(ended_by, &flows) {
         return Err(error);
     }
     let diff = match new {

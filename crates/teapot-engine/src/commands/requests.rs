@@ -24,7 +24,7 @@ use asupersync::Cx;
 use teapot_api::commands::requests::{
     RequestSent, RequestsSend, RequestsSendArgs, SentHop, USER_AGENT_PREFIX, WouldRefuse,
 };
-use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply, reason};
+use teapot_api::registry::{Advice, AdviceLevel, CommandError, ErrorClass, Handler, Reply, reason};
 use teapot_core::codec::serialize::{Message as WireMessage, NextHop, Persistence, write_buffered};
 use teapot_core::edit::{
     ApplyError, ApplyOptions, EditArgs, MAX_VALUE_BYTES, ParseError, Source, parse_edits,
@@ -343,6 +343,28 @@ fn scope_verdict(ctx: &EngineCtx, built: &Built) -> Option<WouldRefuse> {
 fn outcome_exit(replayed: &Replayed) -> Result<(), CommandError> {
     use crate::replay::{Outcome, SendError};
     let Some(hop) = replayed.hops.iter().find(|h| !h.outcome.is_complete()) else {
+        // bn-11ry: a stop that fell before a redirect hop ends the chain too.
+        if let Some(SendError::Stopped(stopped)) = &replayed.follow_refused {
+            let ids: Vec<String> = replayed
+                .hops
+                .iter()
+                .filter_map(|h| h.flow.map(|f| f.0.to_string()))
+                .collect();
+            let mut error = CommandError::new(
+                ErrorClass::Refused,
+                stopped.reason.as_str(),
+                format!(
+                    "not every request was sent: {}; {} sent (flow {})",
+                    stopped.error(),
+                    ids.len(),
+                    ids.join(", ")
+                ),
+            );
+            if let Some(last) = ids.last() {
+                error = error.with_advice(Advice::next(format!("teapot flows show {last}")));
+            }
+            return Err(error);
+        }
         return Ok(());
     };
     let flow = hop.flow.map_or_else(
