@@ -1,0 +1,12 @@
+# teapot flow 4: HTTPie, complete (not redacted), contains the credentials that were sent
+printf '\000\001\002\377\376'\''%%\\\000@' | \
+http \
+  --path-as-is \
+  'PUT' \
+  'http://files.test/blob' \
+  'Host:files.test' \
+  'Content-Type:application/octet-stream' \
+  'User-Agent:' \
+  'Accept:' \
+  'Accept-Encoding:' \
+  'Connection:'

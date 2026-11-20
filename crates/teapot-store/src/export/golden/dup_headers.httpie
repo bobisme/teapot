@@ -1,0 +1,17 @@
+# teapot flow 5: HTTPie, complete (not redacted), contains the credentials that were sent
+http \
+  --ignore-stdin \
+  --path-as-is \
+  'GET' \
+  'http://dup.test/dup' \
+  'Host:dup.test' \
+  'X-Dup:1' \
+  'Accept:text/html' \
+  'X-Dup:2' \
+  'Accept:text/plain' \
+  'Cookie:a=1' \
+  'Cookie:b=2' \
+  'X-Empty;' \
+  'User-Agent:' \
+  'Accept-Encoding:' \
+  'Connection:'

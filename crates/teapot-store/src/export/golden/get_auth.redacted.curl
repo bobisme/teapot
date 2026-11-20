@@ -1,0 +1,14 @@
+# teapot flow 1: curl, redacted
+# note: redacted: masked values will not authenticate
+curl \
+  --noproxy '*' \
+  --globoff \
+  --path-as-is \
+  --http1.1 \
+  -X 'GET' \
+  --url 'https://api.example.com/api/items?page=2&access_token=[REDACTED]' \
+  -H 'Host: api.example.com' \
+  -H 'Authorization: Bearer [REDACTED]' \
+  -H 'Cookie: sid=[REDACTED]; theme=[REDACTED]' \
+  -H 'User-Agent: test/1.0' \
+  -H 'Accept: application/json'

@@ -1,0 +1,16 @@
+# teapot flow 4: curl, redacted
+# note: redacted: masked values will not authenticate
+printf '\000\001\002\377\376'\''%%\\\000@' | \
+curl \
+  --noproxy '*' \
+  --globoff \
+  --path-as-is \
+  --http1.1 \
+  -X 'PUT' \
+  --url 'http://files.test/blob' \
+  -H 'Host: files.test' \
+  -H 'Content-Type: application/octet-stream' \
+  -H 'User-Agent:' \
+  -H 'Accept:' \
+  -H 'Expect:' \
+  --data-binary @-

@@ -1,0 +1,14 @@
+# teapot flow 2: curl, complete (not redacted), contains the credentials that were sent
+curl \
+  --noproxy '*' \
+  --globoff \
+  --path-as-is \
+  --http1.1 \
+  -X 'POST' \
+  --url 'http://app.test:8080/login' \
+  -H 'Host: app.test:8080' \
+  -H 'Content-Type: application/x-www-form-urlencoded' \
+  -H 'User-Agent:' \
+  -H 'Accept:' \
+  -H 'Expect:' \
+  --data-binary 'user=bob%40x.test&password=hunter2&remember=1'

@@ -1,0 +1,17 @@
+# teapot flow 5: curl, complete (not redacted), contains the credentials that were sent
+curl \
+  --noproxy '*' \
+  --globoff \
+  --path-as-is \
+  --http1.1 \
+  -X 'GET' \
+  --url 'http://dup.test/dup' \
+  -H 'Host: dup.test' \
+  -H 'X-Dup: 1' \
+  -H 'Accept: text/html' \
+  -H 'X-Dup: 2' \
+  -H 'Accept: text/plain' \
+  -H 'Cookie: a=1' \
+  -H 'Cookie: b=2' \
+  -H 'X-Empty;' \
+  -H 'User-Agent:'

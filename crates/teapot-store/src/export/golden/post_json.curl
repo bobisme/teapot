@@ -1,0 +1,14 @@
+# teapot flow 3: curl, complete (not redacted), contains the credentials that were sent
+curl \
+  --noproxy '*' \
+  --globoff \
+  --path-as-is \
+  --http1.1 \
+  -X 'POST' \
+  --url 'https://shop.example.com:8443/v1/orders' \
+  -H 'Host: shop.example.com:8443' \
+  -H 'Content-Type: application/json' \
+  -H 'User-Agent:' \
+  -H 'Accept:' \
+  -H 'Expect:' \
+  --data-binary '{"item":"x","card":{"number":"4111","cvv":"123"},"token":"t-1","n":[1,2]}'

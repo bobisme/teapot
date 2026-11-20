@@ -1,0 +1,15 @@
+# teapot flow 3: curl, redacted
+# note: redacted: masked values will not authenticate
+curl \
+  --noproxy '*' \
+  --globoff \
+  --path-as-is \
+  --http1.1 \
+  -X 'POST' \
+  --url 'https://shop.example.com:8443/v1/orders' \
+  -H 'Host: shop.example.com:8443' \
+  -H 'Content-Type: application/json' \
+  -H 'User-Agent:' \
+  -H 'Accept:' \
+  -H 'Expect:' \
+  --data-binary '{"item":"x","card":{"number":"4111","cvv":"[REDACTED]"},"token":"[REDACTED]","n":[1,2]}'

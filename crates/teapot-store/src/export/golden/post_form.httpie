@@ -1,0 +1,12 @@
+# teapot flow 2: HTTPie, complete (not redacted), contains the credentials that were sent
+printf 'user=bob%%40x.test&password=hunter2&remember=1' | \
+http \
+  --path-as-is \
+  'POST' \
+  'http://app.test:8080/login' \
+  'Host:app.test:8080' \
+  'Content-Type:application/x-www-form-urlencoded' \
+  'User-Agent:' \
+  'Accept:' \
+  'Accept-Encoding:' \
+  'Connection:'
