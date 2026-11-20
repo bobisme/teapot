@@ -159,6 +159,9 @@ pub struct ConnContext<R, D: Dial> {
     /// Client-side TLS for intercepted `CONNECT`s (bn-3cn): the base config,
     /// failure counts, handshake timeout.
     pub interception: Arc<Interception>,
+    /// WebSocket relay bounds: per-message capture cap, idle timeout
+    /// (bn-qap).
+    pub websocket: crate::websocket::WsLimits,
 }
 
 impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
@@ -190,6 +193,7 @@ impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
             relay: RelayTimeouts::default(),
             capture_counters: Arc::default(),
             interception: Arc::default(),
+            websocket: crate::websocket::WsLimits::default(),
         }
     }
 

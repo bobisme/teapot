@@ -118,6 +118,7 @@ use crate::upstream::dial::Dial;
 use crate::upstream::gate_hook::{Admission, Admit};
 use crate::upstream::pool::{RetryCheck, is_idempotent, may_retry_on_fresh};
 use crate::upstream::resolve::Resolve;
+use crate::websocket::{self, WsEnd};
 
 /// Bytes read from a socket in one call.
 const READ_CHUNK: usize = 16 * 1024;
@@ -644,7 +645,7 @@ where
         if finish.client == After::Tunnel
             && let Some(leg) = leg
         {
-            return Next::End(self.tunnel(leg).await);
+            return Next::End(self.tunnel(leg, &mut fl).await);
         }
         if let Some(leg) = leg
             && finish.upstream == After::Reuse
@@ -1265,99 +1266,56 @@ where
         }
     }
 
-    /// After a `101`: copy bytes both ways until either side ends.
-    /// bn-qap: the WebSocket relay (frames, capture) replaces this raw copy.
-    async fn tunnel(&mut self, mut leg: Leg<D::Stream>) -> Ended {
-        let mut to_upstream = self.reader.take_read_ahead();
-        to_upstream.append(&mut self.pending);
+    /// After a `101`: the WebSocket relay (`crate::websocket`), which relays
+    /// the bytes unchanged both ways and, for a valid WebSocket handshake,
+    /// records each message on the flow; any other `101` is relayed raw and
+    /// tagged.
+    async fn tunnel(&mut self, mut leg: Leg<D::Stream>, fl: &mut Flight<D::Stream>) -> Ended {
+        let mut to_server = self.reader.take_read_ahead();
+        to_server.append(&mut self.pending);
         let mut to_client = leg.reader.take_read_ahead();
         to_client.append(&mut leg.pending);
-        let up = &mut leg.conn.stream;
-        if (!to_client.is_empty() && write_all(&mut self.client, &to_client).await.is_err())
-            || (!to_upstream.is_empty() && write_all(up, &to_upstream).await.is_err())
-        {
-            return Ended::Clean;
-        }
-        copy_both(&mut self.client, up).await
-    }
-}
-
-/// Copies bytes both ways until both sides ended or one failed.
-async fn copy_both<A, B>(a: &mut A, b: &mut B) -> Ended
-where
-    A: ConnStream,
-    B: asupersync::io::AsyncRead + asupersync::io::AsyncWrite + Unpin,
-{
-    use std::pin::Pin;
-    use std::task::Poll;
-
-    use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
-
-    struct Dir {
-        buf: Vec<u8>,
-        start: usize,
-        end: usize,
-        done: bool,
-    }
-    fn step<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
-        task: &mut std::task::Context<'_>,
-        from: &mut R,
-        to: &mut W,
-        dir: &mut Dir,
-    ) -> Poll<io::Result<()>> {
-        loop {
-            if dir.start < dir.end {
-                match Pin::new(&mut *to).poll_write(task, &dir.buf[dir.start..dir.end]) {
-                    Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-                    Poll::Ready(Ok(n)) => dir.start += n,
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Pending => return Poll::Pending,
-                }
-                continue;
+        let switch = match (fl.ex.sent_request(), fl.ex.received_response()) {
+            (Some(request), Some(response)) => {
+                websocket::handshake::check(&request.headers, &response.headers)
             }
-            if dir.done {
-                return Poll::Ready(Ok(()));
-            }
-            dir.start = 0;
-            dir.end = 0;
-            let mut rb = ReadBuf::new(&mut dir.buf);
-            match Pin::new(&mut *from).poll_read(task, &mut rb) {
-                Poll::Ready(Ok(())) if rb.filled().is_empty() => {
-                    dir.done = true;
-                    let _ = Pin::new(&mut *to).poll_shutdown(task);
-                    return Poll::Ready(Ok(()));
-                }
-                Poll::Ready(Ok(())) => dir.end = rb.filled().len(),
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
-            }
+            _ => websocket::handshake::Switch::OtherProtocol,
+        };
+        let report = websocket::relay(
+            self.cx,
+            &mut self.client,
+            &mut leg.conn.stream,
+            websocket::Early {
+                to_server,
+                to_client,
+            },
+            switch,
+            self.ctx.websocket,
+            websocket::WsCapture {
+                recorder: &mut fl.recorder,
+                clock: self.ctx.clock.clone(),
+                give_up: self.ctx.relay.capture_give_up,
+            },
+        )
+        .await;
+        tracing::debug!(
+            connection = ?self.facts.id,
+            ?switch,
+            end = ?report.end,
+            messages = report.messages,
+            up = report.summary.client_to_server,
+            down = report.summary.server_to_client,
+            "upgraded connection ended"
+        );
+        match report.end {
+            WsEnd::Closed => Ended::Clean,
+            WsEnd::ClientFailed(_) => Ended::ClientGone,
+            WsEnd::ServerFailed(kind) => Ended::Failed(Failure::Upstream(format!(
+                "the upgraded connection to the server failed: {kind}"
+            ))),
+            WsEnd::IdleTimeout => Ended::Timeout(TimeoutKind::Idle),
+            WsEnd::Cancelled => Ended::Cancelled,
         }
-    }
-    let mut ab = Dir {
-        buf: vec![0; READ_CHUNK],
-        start: 0,
-        end: 0,
-        done: false,
-    };
-    let mut ba = Dir {
-        buf: vec![0; READ_CHUNK],
-        start: 0,
-        end: 0,
-        done: false,
-    };
-    let result = std::future::poll_fn(|task| {
-        let first = step(task, a, b, &mut ab);
-        let second = step(task, b, a, &mut ba);
-        match (first, second) {
-            (Poll::Ready(Err(e)), _) | (_, Poll::Ready(Err(e))) => Poll::Ready(Err(e)),
-            (Poll::Ready(Ok(())), Poll::Ready(Ok(()))) => Poll::Ready(Ok(())),
-            _ => Poll::Pending,
-        }
-    })
-    .await;
-    match result {
-        Err(e) if is_cancelled(&e) => Ended::Cancelled,
-        _ => Ended::Clean,
     }
 }
 
