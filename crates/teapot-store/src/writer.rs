@@ -24,15 +24,47 @@
 //! # Checkpoints
 //!
 //! The write connection runs with `wal_autocheckpoint = 0`, so a `COMMIT`
-//! never runs a checkpoint. A second thread (`teapot-checkpoint`) with its own
-//! connection runs `wal_checkpoint(PASSIVE)` every
-//! [`WriterConfig::checkpoint_interval`] when something was committed since
-//! the last one. A passive checkpoint takes no lock that a writer needs and
-//! does not wait for readers, so the commit path never waits on it. On a clean
-//! shutdown the writer runs `wal_checkpoint(TRUNCATE)` after its last commit.
-//! The WAL can only be reset when no reader holds an old snapshot: readers
-//! keep their transactions short (plan 5.4), and the indexer's connection
-//! (bn-2r0) must also set `wal_autocheckpoint = 0`.
+//! never runs a checkpoint. Two kinds of checkpoint run instead:
+//!
+//! - **Passive, on a timer.** A second thread (`teapot-checkpoint`) with its
+//!   own connection runs `wal_checkpoint(PASSIVE)` every
+//!   [`WriterConfig::checkpoint_interval`] when something was committed since
+//!   the last one. A passive checkpoint takes no lock that a writer needs and
+//!   does not wait for readers, so the commit path never waits on it. It
+//!   copies committed pages into the database and syncs it, which bounds what
+//!   a power loss can take (see "Durability"), and does most of the copying
+//!   for the restart below.
+//! - **Restart, on the writer thread (bn-1rq).** Copying is not enough: the
+//!   WAL only starts again from its beginning when a write transaction
+//!   *begins* on a fully checkpointed log with no reader using it (SQLite
+//!   `walRestartLog`: the writer's read snapshot must be on read mark 0).
+//!   Under sustained capture the next `BEGIN` follows a `COMMIT` by
+//!   microseconds, so a checkpoint on another thread never finishes in the
+//!   gap and the WAL grew without bound (25 to 65 KB a flow;
+//!   `notes/m1-storage-benchmark.md`, finding 1). So before every batch (and
+//!   every control call), when the `-wal` file has reached
+//!   [`WriterConfig::wal_checkpoint_bytes`] (16 MiB), the writer runs
+//!   `wal_checkpoint(RESTART)` on its own connection with no transaction
+//!   open. There is no other writer to wait for. Readers still on the WAL
+//!   make it busy: under twice the threshold it does not wait for them (a
+//!   restart is tried again before every batch, and readers come and go);
+//!   past twice the threshold it waits for them, at most [`CHECKPOINT_WAIT`]
+//!   (100 ms; readers keep their transactions short, plan 5.4). Waiting
+//!   costs the queued records that long, so it is kept for a WAL that the
+//!   readers have kept from restarting. When it completes, the `BEGIN IMMEDIATE`
+//!   that follows starts on read mark 0 and the transaction's frames go to
+//!   the start of the WAL. When it is busy (a reader held on, or the passive
+//!   thread held the checkpoint lock), nothing is lost: the writer tries again
+//!   before its next batch. `journal_size_limit` is half the threshold, so
+//!   the file shrinks back on the first commit after a restart. Sizes are
+//!   counted from the file, which is what the disk budget sees. The stated
+//!   cap is four times the threshold (64 MiB): twice the threshold plus
+//!   what is committed while readers make waits fail, measured in
+//!   `notes/m1-storage-benchmark.md`.
+//!
+//! On a clean shutdown the writer runs `wal_checkpoint(TRUNCATE)` after its
+//! last commit. The indexer's connection (bn-2r0) also sets
+//! `wal_autocheckpoint = 0`.
 //!
 //! # Durability
 //!
@@ -44,7 +76,10 @@
 //!   written is lost whole, never half: it has no commit frame.
 //! - A power loss or kernel crash may lose the transactions committed since
 //!   the last checkpoint (at most about one checkpoint interval), and never
-//!   corrupts the database.
+//!   corrupts the database. A restart checkpoint syncs the WAL and the
+//!   database before the WAL is reused, like any checkpoint.
+//! - A process crash during a checkpoint loses nothing: the checkpoint only
+//!   copies committed pages, and the WAL is replayed again on the next open.
 //! - What was queued but not yet taken into a batch is lost in either case.
 //!   The queue bounds how much that can be.
 //!
@@ -143,6 +178,22 @@ const WRITER_BUSY_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Longest pause between retries of a busy `BEGIN` or `COMMIT`.
 const MAX_BACKOFF: Duration = Duration::from_millis(50);
+
+/// The longest the writer's restart checkpoint waits for readers (bn-1rq).
+///
+/// It waits only once the WAL has reached twice
+/// [`WriterConfig::wal_checkpoint_bytes`], and gives up until the next batch
+/// after this long; below that it does not wait at all. Records wait at most
+/// this long on top of the batch window for it.
+pub const CHECKPOINT_WAIT: Duration = Duration::from_millis(100);
+
+/// The busy handler's sleep while the restart checkpoint waits.
+const CHECKPOINT_POLL: Duration = Duration::from_millis(1);
+
+/// Set in a test child process: abort while the restart checkpoint waits
+/// for a reader (after it has copied the WAL into the database).
+#[cfg(test)]
+pub(crate) const ABORT_IN_CHECKPOINT: &str = "TEAPOT_WRITER_ABORT_IN_CHECKPOINT";
 
 /// Why the writer failed. Capture has stopped.
 #[derive(Debug, thiserror::Error)]
@@ -251,6 +302,13 @@ pub struct WriterStats {
     pub busy_retries: u64,
     /// Passive checkpoints run.
     pub checkpoints: u64,
+    /// Restart checkpoints the writer thread completed (bn-1rq).
+    pub wal_restarts: u64,
+    /// Restart checkpoints that were busy and are retried at a later batch.
+    pub wal_restart_busy: u64,
+    /// The `-wal` file's size when the writer last looked (before each
+    /// batch), in bytes.
+    pub wal_bytes: u64,
     /// Duration of the last commit (blob durability and rows, and `COMMIT`).
     pub last_commit: Duration,
     /// The longest commit so far.
@@ -299,6 +357,9 @@ impl Shared {
             full_events: get(&c.full),
             busy_retries: get(&c.busy_retries),
             checkpoints: get(&c.checkpoints),
+            wal_restarts: get(&c.wal_restarts),
+            wal_restart_busy: get(&c.wal_restart_busy),
+            wal_bytes: get(&c.wal_bytes),
             last_commit: Duration::from_micros(get(&c.last_commit_us)),
             max_commit: Duration::from_micros(get(&c.max_commit_us)),
             last_flow_id: self.last_flow(),
@@ -400,6 +461,8 @@ impl Writer {
         config.validate()?;
         conn.busy_timeout(WRITER_BUSY_TIMEOUT)?;
         conn.pragma_update(None, "wal_autocheckpoint", 0)?;
+        let limit = i64::try_from(config.wal_checkpoint_bytes / 2).unwrap_or(i64::MAX);
+        conn.pragma_update(None, "journal_size_limit", limit)?;
         conn.set_prepared_statement_cache_capacity(64);
         checkpoint.pragma_update(None, "wal_autocheckpoint", 0)?;
         let last_flow = last_flow_id(&conn)?.max(supervision.flow_floor);
@@ -409,8 +472,13 @@ impl Writer {
             last_flow,
         ));
         let checkpointer = Checkpointer::start(checkpoint, Arc::clone(&shared), &config)?;
+        let wal = conn
+            .path()
+            .map(|db| open::side_files(std::path::Path::new(db))[0].clone());
         let run = Run {
             conn,
+            wal,
+            wal_seen: 0,
             sink,
             shared: Arc::clone(&shared),
             config,
@@ -636,6 +704,10 @@ impl Fault {
 /// The writer thread's state.
 struct Run<S> {
     conn: Connection,
+    /// The `-wal` file (`None` for an in-memory database).
+    wal: Option<std::path::PathBuf>,
+    /// Its size when last looked at.
+    wal_seen: u64,
     sink: S,
     shared: Arc<Shared>,
     config: WriterConfig,
@@ -670,8 +742,14 @@ impl<S: BlobSink> Run<S> {
     fn serve(&mut self) -> Result<(), WriteError> {
         loop {
             match self.shared.wait_for_work(None) {
-                Wait::Work => self.batch()?,
-                Wait::Control => self.control(),
+                Wait::Work => {
+                    self.restart_wal_if_due();
+                    self.batch()?;
+                }
+                Wait::Control => {
+                    self.restart_wal_if_due();
+                    self.control();
+                }
                 Wait::Stopped => return Ok(()),
                 Wait::Timeout => {}
             }
@@ -709,6 +787,81 @@ impl<S: BlobSink> Run<S> {
                 });
             }
         }
+    }
+
+    /// Before a transaction, with none open: when the WAL file has reached
+    /// the threshold, a bounded `wal_checkpoint(RESTART)`, so the transaction
+    /// that follows restarts the log (see "Checkpoints" in the module docs).
+    /// Busy is not an error: the next batch tries again. Any other error is
+    /// logged and retried the same way; it leaves nothing half-done (a
+    /// checkpoint only copies committed pages) and a database that cannot
+    /// be written fails the batch that follows anyway.
+    fn restart_wal_if_due(&mut self) {
+        let Some(wal) = &self.wal else {
+            return;
+        };
+        let len = std::fs::symlink_metadata(wal).map_or(0, |m| m.len());
+        self.note_wal(len);
+        if len < self.config.wal_checkpoint_bytes {
+            return;
+        }
+        let c = &self.shared.counters;
+        // Under twice the threshold, only a restart that needs no waiting;
+        // past it, wait for the readers, boundedly.
+        let wait = if len >= self.config.wal_checkpoint_bytes.saturating_mul(2) {
+            CHECKPOINT_WAIT
+        } else {
+            Duration::ZERO
+        };
+        let busy_handler = move |tries: i32| {
+            #[cfg(test)]
+            if std::env::var_os(ABORT_IN_CHECKPOINT).is_some() {
+                std::process::abort();
+            }
+            let waited = CHECKPOINT_POLL.saturating_mul(u32::try_from(tries).unwrap_or(u32::MAX));
+            if waited >= wait {
+                return false;
+            }
+            std::thread::sleep(CHECKPOINT_POLL);
+            true
+        };
+        let result = self.conn.busy_handler(Some(busy_handler)).and_then(|()| {
+            self.conn
+                .query_row("PRAGMA wal_checkpoint(RESTART)", [], |r| r.get::<_, i64>(0))
+        });
+        if let Err(err) = self.conn.busy_timeout(WRITER_BUSY_TIMEOUT) {
+            tracing::warn!(error = %err, "store writer: cannot reset its busy timeout");
+        }
+        match result {
+            Ok(0) => {
+                c.wal_restarts.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(_) => {
+                c.wal_restart_busy.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(err) => match Fault::from(err) {
+                Fault::Busy(_) => {
+                    c.wal_restart_busy.fetch_add(1, Ordering::Relaxed);
+                }
+                fault => {
+                    c.wal_restart_busy.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(error = %fault.fatal(), "store writer: WAL restart checkpoint failed");
+                }
+            },
+        }
+    }
+
+    /// Publishes the WAL file's size and tells the budget guard how much it
+    /// grew since the writer last looked (bn-1rq: the guard counts WAL
+    /// bytes, not only the queue cost of what was committed).
+    fn note_wal(&mut self, len: u64) {
+        self.shared.counters.wal_bytes.store(len, Ordering::Relaxed);
+        if let Some(guard) = &self.guard
+            && len > self.wal_seen
+        {
+            guard.wal_grew(len - self.wal_seen);
+        }
+        self.wal_seen = len;
     }
 
     /// Closes open bodies, commits, truncates the WAL.

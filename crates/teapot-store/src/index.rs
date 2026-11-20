@@ -62,8 +62,27 @@
 //!   [`IndexerConfig::active_share_percent`] (25 %) of the writer's time, which
 //!   costs latency but not throughput, since the writer is keeping up.
 //!   Saturated (records waiting): [`IndexerConfig::saturated_share_percent`]
-//!   (2 %). Under a saturating load the index falls behind and catches up
-//!   afterwards.
+//!   (10 %).
+//! - Capture comes first (bn-1rq, lead's design call): the index never
+//!   throttles capture or the proxy. A query stays correct while the index
+//!   is behind, because flows above the watermark go through the residual
+//!   scan (`BACKLOG_SQL`, bounded by the query's scan limits and reported).
+//!   So under a saturated writer the indexer keeps to its fixed share and the
+//!   backlog is allowed to grow during a sustained burst; it is visible in
+//!   [`IndexStatus::backlog_flows`] and `proxy status` `pending.index_backlog`.
+//!   Once capture stops or drops below saturation, the indexer takes what the
+//!   writer leaves free, in batches of [`IndexerConfig::backlog_batch_flows`]
+//!   (200 flows, text up to 256 KiB) while the backlog holds at least that
+//!   many; under saturation batches stay small (50 flows, 64 KiB), so no index
+//!   batch holds capture records for long. Measured
+//!   (`index_cost_by_batch_and_merge` and the 100,000-flow benchmark,
+//!   `notes/m1-storage-benchmark.md` finding 2): the FTS5 writes cost the
+//!   writer 145 to 175 us a flow at 8,000 flows and about 280 us at 100,000
+//!   (merges grow with the index), with batch size and merge settings moving
+//!   it by about 10 % (so the defaults stay); capture costs the writer about
+//!   100 us a flow. So the index cannot keep up with a saturating capture on
+//!   one writer, by design it does not try, and the drain rate after a burst
+//!   is in the note.
 //!
 //! # Watermark
 //!
@@ -219,6 +238,16 @@ pub struct IndexerConfig {
     /// per byte (about 0.2 ms per flow row measured), so many small flows
     /// make a long batch even under the text budget.
     pub batch_flows: usize,
+    /// Flows per batch while the backlog holds at least this many flows and
+    /// the writer is not saturated by capture (bn-1rq). Default 200: a larger
+    /// batch costs the indexer thread less per flow (one read transaction for
+    /// more flows), so a backlog drains faster once capture leaves the writer
+    /// free.
+    pub backlog_batch_flows: usize,
+    /// Text per batch with [`IndexerConfig::backlog_batch_flows`]. Default
+    /// 256 KiB, which bounds such a batch to about 30 to 50 ms of writer
+    /// time.
+    pub backlog_batch_text_bytes: usize,
     /// How often an idle indexer looks for new flows. Default 100 ms.
     pub poll_interval: Duration,
     /// While the writer has a capture batch open but nothing waiting, the
@@ -226,7 +255,9 @@ pub struct IndexerConfig {
     /// Default 25.
     pub active_share_percent: u32,
     /// While capture records wait for the writer, the share of its time index
-    /// batches may take, in percent (1 to 100). Default 2.
+    /// batches may take, in percent (1 to 100): the bound that keeps the index
+    /// from throttling capture. Default 10 (bn-1rq: was 2; 10 measured to keep
+    /// capture above 5,000 flows/s, `notes/m1-storage-benchmark.md`).
     pub saturated_share_percent: u32,
     /// Longest pause before retrying after an error. Default 5 s.
     pub retry_max: Duration,
@@ -238,9 +269,11 @@ impl Default for IndexerConfig {
             max_body_text: DEFAULT_MAX_BODY_TEXT,
             batch_text_bytes: 64 * 1024,
             batch_flows: 50,
+            backlog_batch_flows: 200,
+            backlog_batch_text_bytes: 256 * 1024,
             poll_interval: Duration::from_millis(100),
             active_share_percent: 25,
-            saturated_share_percent: 2,
+            saturated_share_percent: 10,
             retry_max: Duration::from_secs(5),
         }
     }
@@ -269,11 +302,14 @@ impl IndexerConfig {
         if self.max_body_text == 0 || self.max_body_text > MAX_BODY_TEXT {
             return bad("max_body_text", "1 byte to 20 MiB");
         }
-        if self.batch_text_bytes == 0 {
-            return bad("batch_text_bytes", "at least 1");
+        if self.batch_text_bytes == 0 || self.backlog_batch_text_bytes == 0 {
+            return bad("batch_text_bytes/backlog_batch_text_bytes", "at least 1");
         }
         if self.batch_flows == 0 || self.batch_flows > 100_000 {
             return bad("batch_flows", "1 to 100000");
+        }
+        if self.backlog_batch_flows == 0 || self.backlog_batch_flows > 100_000 {
+            return bad("backlog_batch_flows", "1 to 100000");
         }
         if self.active_share_percent == 0 || self.active_share_percent > 100 {
             return bad("active_share_percent", "1 to 100");
@@ -826,6 +862,12 @@ pub struct IndexStatus {
     pub last_batch: Duration,
     /// See [`IndexStatus::last_batch`].
     pub max_batch: Duration,
+    /// Writer time of every batch so far (bn-1rq: what indexing costs the
+    /// writer).
+    pub writer_time: Duration,
+    /// Indexer-thread time spent building batches (reading flows and
+    /// bodies, extracting text) so far.
+    pub build_time: Duration,
     /// Times a batch waited because the writer was busy.
     pub deferred: u64,
     /// Rounds that failed.
@@ -855,6 +897,8 @@ impl Default for IndexStatus {
             batches: 0,
             last_batch: Duration::ZERO,
             max_batch: Duration::ZERO,
+            writer_time: Duration::ZERO,
+            build_time: Duration::ZERO,
             deferred: 0,
             errors: 0,
             last_error: None,
@@ -964,6 +1008,7 @@ impl Indexer {
             carry: None,
             batches_since_checkpoint: 0,
             last_checkpoint: Instant::now(),
+            text_budget: config.batch_text_bytes,
         };
         let thread = std::thread::Builder::new()
             .name("teapot-indexer".to_owned())
@@ -1042,6 +1087,9 @@ struct Run {
     carry: Option<((BodyHash, String), Carried)>,
     batches_since_checkpoint: u64,
     last_checkpoint: Instant,
+    /// Text budget of the batch being built ([`IndexerConfig::batch_text_bytes`]
+    /// or, with a large backlog, [`IndexerConfig::backlog_batch_text_bytes`]).
+    text_budget: usize,
 }
 
 /// Why a round failed.
@@ -1193,7 +1241,9 @@ impl Run {
     }
 
     fn round(&mut self) -> Result<Round, RoundError> {
+        let building = Instant::now();
         let (batch, counts) = self.build()?;
+        self.shared.status().build_time += building.elapsed();
         if batch.is_empty() {
             self.shared.status().state = IndexerState::CaughtUp;
             return Ok(Round::Idle);
@@ -1238,6 +1288,7 @@ impl Run {
         s.batches += 1;
         s.last_batch = reply.took;
         s.max_batch = s.max_batch.max(reply.took);
+        s.writer_time += reply.took;
         s.last_error = None;
         drop(s);
         Ok(Round::Progress)
@@ -1273,17 +1324,35 @@ impl Run {
         }
     }
 
+    /// Flows and text per batch: larger while the backlog is large and the
+    /// writer is not saturated by capture (a large batch would hold capture
+    /// records behind it).
+    fn batch_limits(&self) -> (usize, usize) {
+        let cfg = &self.config;
+        let backlog = self.shared.status().backlog_flows;
+        if backlog >= cfg.backlog_batch_flows as u64
+            && self.sink.writer_load() != WriterLoad::Saturated
+        {
+            (
+                cfg.backlog_batch_flows.max(cfg.batch_flows),
+                cfg.backlog_batch_text_bytes.max(cfg.batch_text_bytes),
+            )
+        } else {
+            (cfg.batch_flows, cfg.batch_text_bytes)
+        }
+    }
+
     /// Reads what to index (one short read transaction), then builds the
     /// rows outside it. A `partial` body is finished first.
     fn build(&mut self) -> Result<(IndexBatch, Counts), RoundError> {
-        let cfg = self.config;
-        let (from, newest, partial, waiting, fresh, existing) = {
+        let (from, newest, partial, waiting, fresh, existing, (max_flows, max_text)) = {
             // A deferred read transaction, short: rows only, no blob reads.
             let tx = self.conn.unchecked_transaction()?;
             let from = watermark(&tx)?;
             let newest: i64 =
                 tx.query_row("SELECT coalesce(max(id), 0) FROM flows", [], |r| r.get(0))?;
             refresh_backlog(&tx, from, &mut self.backlog_at, &self.shared)?;
+            let limits = self.batch_limits();
             let partial: Option<(i64, Vec<u8>, String, i64)> = tx
                 .query_row(
                     "SELECT id, hash, coding, chunks FROM body_index WHERE state = 'partial' \
@@ -1295,7 +1364,7 @@ impl Run {
             let (waiting, fresh) = if partial.is_some() {
                 (Vec::new(), Vec::new())
             } else {
-                let limit = i64_len(cfg.batch_flows);
+                let limit = i64_len(limits.0);
                 let waiting = read_flows(
                     &tx,
                     "SELECT f.id, f.state, f.scheme, f.host, f.port FROM index_waiting AS w \
@@ -1334,8 +1403,10 @@ impl Run {
                 waiting,
                 fresh,
                 existing,
+                limits,
             )
         };
+        self.text_budget = max_text;
         self.note_newest(from, newest);
 
         let mut batch = IndexBatch {
@@ -1349,9 +1420,7 @@ impl Run {
             return Ok((batch, counts));
         }
         let mut new_bodies: HashMap<(BodyHash, String), usize> = HashMap::new();
-        let full = |b: &IndexBatch| {
-            b.text_bytes >= cfg.batch_text_bytes || b.flows.len() >= cfg.batch_flows
-        };
+        let full = |b: &IndexBatch| b.text_bytes >= max_text || b.flows.len() >= max_flows;
         for flow in &waiting {
             if full(&batch) {
                 break;
@@ -1383,7 +1452,7 @@ impl Run {
         done: i64,
         batch: &mut IndexBatch,
     ) {
-        let cfg = self.config;
+        let text_budget = self.text_budget;
         let hash = <[u8; 32]>::try_from(hash).map_or(BodyHash([0; 32]), BodyHash);
         let carried = match self.carry.take() {
             Some((key, carried)) if key == (hash, coding.clone()) => carried,
@@ -1396,7 +1465,7 @@ impl Run {
             .min(carried.chunks.len());
         let mut chunks = Vec::new();
         for chunk in &carried.chunks[from_chunk..] {
-            if !chunks.is_empty() && batch.text_bytes + chunk.len() > cfg.batch_text_bytes {
+            if !chunks.is_empty() && batch.text_bytes + chunk.len() > text_budget {
                 break;
             }
             batch.text_bytes += chunk.len();
@@ -1465,9 +1534,7 @@ impl Run {
                 let mut take = 0;
                 let mut bytes = 0;
                 for chunk in &carried.chunks {
-                    if take > 0
-                        && batch.text_bytes + bytes + chunk.len() > self.config.batch_text_bytes
-                    {
+                    if take > 0 && batch.text_bytes + bytes + chunk.len() > self.text_budget {
                         break;
                     }
                     bytes += chunk.len();
@@ -1487,7 +1554,7 @@ impl Run {
                 if take < total {
                     // The rest goes in the next batches; nothing more is
                     // added to this one.
-                    batch.text_bytes = batch.text_bytes.max(self.config.batch_text_bytes);
+                    batch.text_bytes = batch.text_bytes.max(self.text_budget);
                     self.carry = Some((key.clone(), carried));
                 }
                 new_bodies.insert(key, i);

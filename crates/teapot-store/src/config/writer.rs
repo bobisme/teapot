@@ -1,5 +1,6 @@
 //! Section `writer`: the store writer's queue bounds (records and bytes), the
-//! group-commit bounds, the checkpoint interval and the stall limit.
+//! group-commit bounds, the checkpoint interval, the WAL restart threshold and
+//! the stall limit.
 //!
 //! ```toml
 //! [writer]
@@ -8,6 +9,7 @@
 //! batch-records = 500         # records per transaction at most
 //! batch-ms = 50               # a record waits this long at most for its commit
 //! checkpoint-ms = 1000        # passive WAL checkpoint interval
+//! wal-checkpoint-kib = 16384  # the writer restarts the WAL past this (bn-1rq)
 //! stall-secs = 30             # a writer unable to commit this long fails
 //! ```
 //!
@@ -36,6 +38,9 @@ pub struct Writer {
     pub batch_ms: Option<u64>,
     /// Interval between passive WAL checkpoints, in milliseconds.
     pub checkpoint_ms: Option<u64>,
+    /// WAL size, in KiB, past which the writer thread checkpoints and
+    /// restarts the WAL between two transactions (bn-1rq).
+    pub wal_checkpoint_kib: Option<u64>,
     /// How long the writer may be unable to commit before it fails, seconds.
     pub stall_secs: Option<u64>,
 }
@@ -71,6 +76,11 @@ pub struct WriterConfig {
     pub batch_window: Duration,
     /// Interval between passive checkpoints.
     pub checkpoint_interval: Duration,
+    /// WAL size in bytes past which the writer thread runs a `RESTART`
+    /// checkpoint before its next transaction, so the WAL starts again from
+    /// its beginning (bn-1rq; `crate::writer`, "Checkpoints"). Also the
+    /// connection's `journal_size_limit` is half of it. Default 16 MiB.
+    pub wal_checkpoint_bytes: u64,
     /// How long the writer may fail to begin a transaction (the database
     /// locked by another connection) before it fails with
     /// `WriteError::Stalled`.
@@ -85,6 +95,7 @@ impl Default for WriterConfig {
             batch_records: 500,
             batch_window: Duration::from_millis(50),
             checkpoint_interval: Duration::from_secs(1),
+            wal_checkpoint_bytes: 16 * 1024 * 1024,
             stall_limit: Duration::from_secs(30),
         }
     }
@@ -106,6 +117,9 @@ impl Writer {
             checkpoint_interval: self
                 .checkpoint_ms
                 .map_or(d.checkpoint_interval, Duration::from_millis),
+            wal_checkpoint_bytes: self
+                .wal_checkpoint_kib
+                .map_or(d.wal_checkpoint_bytes, |kib| kib.saturating_mul(1024)),
             stall_limit: self.stall_secs.map_or(d.stall_limit, Duration::from_secs),
         };
         config.validate()?;
@@ -120,12 +134,17 @@ impl WriterConfig {
     ///
     /// [`BadWriterConfig`] naming the first bad key.
     pub fn validate(&self) -> Result<(), BadWriterConfig> {
-        let checks: [(&'static str, u128, u64); 6] = [
+        let checks: [(&'static str, u128, u64); 7] = [
             ("queue-records", self.queue_records as u128, 1),
             ("queue-bytes", self.queue_bytes as u128, 1024),
             ("batch-records", self.batch_records as u128, 1),
             ("batch-ms", self.batch_window.as_millis(), 1),
             ("checkpoint-ms", self.checkpoint_interval.as_millis(), 10),
+            (
+                "wal-checkpoint-kib",
+                u128::from(self.wal_checkpoint_bytes / 1024),
+                64,
+            ),
             ("stall-secs", self.stall_limit.as_millis(), 1),
         ];
         for (key, value, min) in checks {
