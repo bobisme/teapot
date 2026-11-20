@@ -353,3 +353,26 @@ Left for later milestones (children of bn-2nx): bn-3gnn (confirm dialog starts
 on Cancel, cut-off refusal lines), bn-2803 (enforcement by default with a
 loopback pass), bn-1nz3 (a rare sandbox-check race), the rest of bn-7121 and
 bn-vqs4, key-to-paint measured on the real binary, and the 80-column cosmetics.
+
+### Two bones that were closed before their work was on main
+
+**bn-2xer** (a streamed body is readable while the flow is live; after a kill
+its committed prefix is kept, marked interrupted) and **bn-hg6e** (`flows tail`
+waits for every writer that may still commit; a 500-flow stress test) were
+marked done on 2026-11-20 although their merges had failed: the lead's merge
+script took "main's head moved" as proof of the merge, and both times an
+unrelated bones commit had moved it. The exit sessions above therefore ran on
+binaries without these two changes. They were found by their leftover
+workspaces when M2 was first closed, rebased onto main and merged the same
+day; the script now requires the merge commit itself on main, and every closed
+M2 bone was audited against its merge commit (these two were the only ones).
+
+The rebase found drift in code written after them, fixed in the same merges:
+`flows list`, `flows show` and replay waited on one writer only (now the
+tail's rule, one mechanism); `flows show` could report "teapot changed the
+response" for a body still arriving; a HAR export of a live flow re-imported
+as complete (now interrupted); the TUI's whole-body view did not mark a live
+body. The exit steps were not re-run on the final binaries; the M2 path
+(`tests/sim/m2_path.rs`), the trial test (`tests/cli/m2_trial.rs`) and the
+kill suite cover them in `just check`.
+
