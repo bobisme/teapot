@@ -715,7 +715,12 @@ fn a_refused_send_with_yes_in_the_scope_dialog_adds_the_host_and_reaches_the_pee
 type Seen = Arc<Mutex<Vec<Vec<u8>>>>;
 
 fn recording_origin(count: usize) -> (SocketAddr, Seen, JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    recording_origin_on("127.0.0.1", count)
+}
+
+/// [`recording_origin`] on loopback address `ip` (`127.0.0.2`: another host).
+fn recording_origin_on(ip: &str, count: usize) -> (SocketAddr, Seen, JoinHandle<()>) {
+    let listener = TcpListener::bind((ip, 0)).expect("bind");
     let addr = listener.local_addr().expect("addr");
     let seen: Seen = Arc::default();
     let record = Arc::clone(&seen);
@@ -813,4 +818,75 @@ fn the_editors_send_and_the_clis_replay_request_arrive_as_the_same_bytes() {
         wire.to_ascii_lowercase().contains(&corrected),
         "corrected: {wire}"
     );
+}
+
+/// bn-19hu, the M2 exit's case: the request line and `Host` edited to
+/// another host. The footer names where the send goes before it is sent;
+/// the host is out of scope, so the scope dialog asks to add it; yes sends
+/// the text there, and the flow's own destination gets nothing more.
+#[test]
+fn an_absolute_target_to_another_host_moves_the_send_and_the_footer_says_where() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (first, first_seen, first_served) = recording_origin(1);
+    let (second, second_seen, second_served) = recording_origin_on("127.0.0.2", 1);
+    let engine = Running::start(
+        tmp.path(),
+        &format!(
+            "\n[[scope]]\nhost = \"127.0.0.1\"\nscheme = \"http\"\nport = {}\n",
+            first.port()
+        ),
+    );
+    engine.post(first, ORDER);
+    let row = engine.stored();
+    let (mut sim, _feed) = engine.tui(row);
+    sim.key(Key::char('e'));
+    let screen = sim.screen(LARGE.0, LARGE.1).text();
+    assert!(
+        screen.contains(&format!("send (1 unit) to http://{first}")),
+        "the footer names the flow's destination: {screen}"
+    );
+    // The request line, then the Host.
+    sim.key(Key::new(KeyCode::Home));
+    sim.key(Key::ctrl('k'));
+    sim.type_text(&format!("POST http://{second}/v1/orders HTTP/1.1"));
+    edit_host(&mut sim, &second.to_string());
+    let screen = sim.screen(LARGE.0, LARGE.1).text();
+    assert!(
+        screen.contains(&format!("send (1 unit) to http://{second}")),
+        "the footer follows the edited target: {screen}"
+    );
+    sim.key(ctrl('s'));
+    assert_eq!(
+        top(&sim),
+        Some("scope"),
+        "{}",
+        sim.screen(LARGE.0, LARGE.1).text()
+    );
+    let screen = sim.screen(LARGE.0, LARGE.1).text();
+    assert!(
+        screen.contains("Add 127.0.0.2 to scope and send?"),
+        "{screen}"
+    );
+    assert!(
+        !screen.contains("teapot scope add http://127.0.0.1"),
+        "the fix is not the entry already in scope: {screen}"
+    );
+    assert!(
+        second_seen.lock().expect("lock").is_empty(),
+        "refused first"
+    );
+    sim.key(Key::new(KeyCode::Enter));
+    assert_eq!(top(&sim), Some("editor"));
+    let screen = sim.screen(LARGE.0, LARGE.1).text();
+    assert!(screen.contains("Sent as #2 · 200"), "{screen}");
+    drop(sim);
+    drop(engine);
+    second_served.join().expect("second origin");
+    let at_second = std::mem::take(&mut *second_seen.lock().expect("lock"));
+    assert_eq!(at_second.len(), 1, "the send reached 127.0.0.2");
+    let wire = String::from_utf8_lossy(&at_second[0]).to_ascii_lowercase();
+    assert!(wire.contains(&format!("host: {second}\r\n")), "{wire}");
+    // The first origin saw the capture only.
+    first_served.join().expect("first origin");
+    assert_eq!(first_seen.lock().expect("lock").len(), 1);
 }

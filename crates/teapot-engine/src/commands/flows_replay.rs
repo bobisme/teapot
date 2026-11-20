@@ -8,9 +8,16 @@
 //!    (`teapot_core::edit`: `--request`, then `--body`, each `--set`, each
 //!    `--header`), the stored bytes exactly (`--as-sent`, from the request as
 //!    written upstream when there is one), or a file's bytes (`--raw-file`).
-//! 3. `--dry-run` stops here and reports the scope verdict
-//!    (`gate::scope::check_originated` on the scope in force: nothing is
-//!    counted) and the units needed against the units left as last read
+//!    It goes to the flow's destination, unless `--request` or `--raw-file`
+//!    writes an absolute-form target naming another (scheme, host, port):
+//!    then it goes there, and scope and the pass judge it there
+//!    (`Destination::edited`, the reading an intercept edit uses; lead
+//!    decision 2026-11-20, bn-19hu). An edited `Host` (`--header Host:`, or
+//!    in the text) only changes the header: it is still scope-checked, and
+//!    its refusal says where the request would have gone.
+//! 3. `--dry-run` stops here and reports the refusal the send would give
+//!    before the pass is asked (`gate::scope::dry_check`: names that
+//!    disagree, spelling, then scope in force, bn-19hu; nothing is counted) and the units needed against the units left as last read
 //!    (nothing reserved). The pass, the window and the stop are not
 //!    consulted, and the output says so (lead decision 2026-11-20). Nothing
 //!    is resolved or dialled.
@@ -45,6 +52,7 @@ use teapot_core::codec::serialize::{Message as WireMessage, NextHop, Persistence
 use teapot_core::diff::{Change, DiffOptions, diff_flows};
 use teapot_core::edit::parse::parse_request_text;
 use teapot_core::edit::{ApplyErrorKind, ApplyOptions, EditArgs, EditList, Source, parse_edits};
+use teapot_core::flow::connection::HostEdit;
 use teapot_core::flow::{BodyRef, Completeness, ConnectionFacts, Destination, Flow, FlowId};
 use teapot_store::query::{BodyRead, FlowReader, MAX_BODY_READ};
 use teapot_store::record::MessageKind;
@@ -221,6 +229,16 @@ fn raw_stored(reader: &FlowReader, id: FlowId, flow: &Flow) -> Result<Built, Com
     })
 }
 
+/// The request target of raw bytes: the second word of the first line.
+fn raw_target(bytes: &[u8]) -> Option<&[u8]> {
+    let line = bytes.split(|&b| b == b'\n').next()?;
+    line.split(|&b| b == b' ').filter(|w| !w.is_empty()).nth(1)
+}
+
+/// Where the flow went: the destination a replay keeps unless an edited
+/// absolute-form target names another (`Destination::edited` with
+/// `HostEdit::HeaderOnly`, the reading intercept edits share; an edited
+/// `Host` alone only changes the header, lead decision 2026-11-20).
 fn destination(id: FlowId, flow: &Flow) -> Result<Destination, CommandError> {
     flow.destination.clone().ok_or_else(|| {
         CommandError::usage(
@@ -275,12 +293,18 @@ fn edited(
             _ => invalid(&e),
         })?;
     let notes = edited.notes.iter().map(ToString::to_string).collect();
+    let destination = Destination::edited(
+        &destination(id, flow)?,
+        &flow.request,
+        &edited.request,
+        HostEdit::HeaderOnly,
+    );
     Ok(Built {
         message: Message::Request {
             body: edited.body().map(<[u8]>::to_vec),
             request: Box::new(edited.request),
         },
-        destination: destination(id, flow)?,
+        destination,
         source_body: None,
         notes,
     })
@@ -298,9 +322,14 @@ fn build(
                 "teapot flows replay {id} --raw-file /absolute/path"
             ))
         })?;
+        let stored = flow.request.line.as_ref().map(|l| l.target.as_bytes());
+        let destination = match Destination::retargeted(stored, raw_target(&bytes)) {
+            Some(to) => to,
+            None => destination(id, flow)?,
+        };
         return Ok(Built {
             message: Message::Raw(bytes),
-            destination: destination(id, flow)?,
+            destination,
             source_body: None,
             notes: Vec::new(),
         });
@@ -556,22 +585,23 @@ fn plan(
     args: &FlowsReplayArgs,
 ) -> Result<ReplayPlan, CommandError> {
     let bytes = wire_bytes(&built.message)?;
-    let record;
-    let request = match &built.message {
-        Message::Request { request, .. } => &**request,
-        Message::Raw(raw) => {
-            record = crate::replay::raw::record_of(raw, ctx.clock.now_utc());
-            &record.request
+    let scope = ctx.scope.current();
+    let facts = ConnectionFacts::default();
+    // The checks the send makes before the pass (bn-19hu): the names
+    // (disagreeing `Host`s), spelling, scope.
+    let verdict = match &built.message {
+        Message::Request { request, .. } => {
+            crate::gate::scope::dry_check(&scope, request, &facts, &built.destination)
         }
+        Message::Raw(raw) => crate::gate::scope::dry_check_raw(
+            &scope,
+            raw,
+            &facts,
+            &built.destination,
+            ctx.clock.now_utc(),
+        ),
     };
-    let would_refuse = crate::gate::scope::check_originated(
-        &ctx.scope.current(),
-        request,
-        &ConnectionFacts::default(),
-        &built.destination,
-    )
-    .err()
-    .map(|refusal| {
+    let would_refuse = verdict.err().map(|refusal| {
         let e = CommandError::from(&refusal);
         WouldRefuse {
             reason: e.reason().to_owned(),

@@ -110,7 +110,9 @@ pub struct OutOfScope {
     /// The host, when it could be read.
     pub host: Option<WireHost>,
     /// The scheme and port the request was going to; set for
-    /// [`Reason::NotCovered`], so the fix can be the narrow origin entry.
+    /// [`Reason::NotCovered`] when the narrow origin entry would cover the
+    /// request, so the fix can be that entry. `None` when the request names
+    /// more than one port: no one-port entry covers it.
     #[serde(skip)]
     pub origin: Option<(Scheme, u16)>,
 }
@@ -123,7 +125,10 @@ impl OutOfScope {
     /// covers: the host alone, any scheme, port and path. For
     /// [`Reason::NotCovered`] (some entry covers the host, but not this
     /// scheme, port or path): the narrow one, `scheme://host:port`, so the fix
-    /// does not open every other port. `None` when there is no readable host.
+    /// does not open every other port, unless no such entry would let the
+    /// request through (it names a second port), when it is the host alone.
+    /// The fix always covers the refused name, so it is never an entry the
+    /// scope already has. `None` when there is no readable host.
     #[must_use]
     pub fn fix(&self) -> Option<ScopeEntry> {
         let host = self.host.as_ref()?;
@@ -256,7 +261,13 @@ impl Scope {
                 continue;
             }
             let (reason, origin) = if self.covers_host(&host) {
-                (Reason::NotCovered, Some((facts.scheme, destination.port)))
+                // The narrow fix only when it would let this name through:
+                // a request naming two ports (a `Host` port other than the
+                // destination's) is covered by no single-port entry, so
+                // its fix is the host alone, never an entry it already has.
+                let narrow = (facts.scheme, destination.port);
+                let covers = ScopeEntry::origin(&host, narrow.0, narrow.1).covers(&host, &facts);
+                (Reason::NotCovered, covers.then_some(narrow))
             } else {
                 (Reason::HostNotCovered, None)
             };

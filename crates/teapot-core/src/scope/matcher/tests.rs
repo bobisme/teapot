@@ -596,6 +596,42 @@ proptest! {
         prop_assert_eq!(both, one(&a) && one(&b));
     }
 
+    /// bn-19hu: the fix of a refusal is never an entry the scope already
+    /// has, and once added it lets that name through (the next check passes
+    /// or refuses a later name).
+    #[test]
+    fn the_fix_is_new_and_covers_the_refused_name(
+        entry in prop_oneof![
+            Just("127.0.0.1"), Just("http://127.0.0.1:18481"), Just("https://127.0.0.1"),
+            Just("127.0.0.1:18483"), Just("http://127.0.0.1:18481 /api/*"), Just("127.0.0.2"),
+        ],
+        scheme in prop_oneof![Just(Scheme::Http), Just(Scheme::Https)],
+        port in prop_oneof![Just(80_u16), Just(443), Just(18481), Just(18483)],
+        host_port in proptest::option::of(prop_oneof![Just(18481_u16), Just(18483), Just(443)]),
+        host in prop_oneof![Just("127.0.0.1"), Just("127.0.0.2")],
+        path in prop_oneof![Just("/"), Just("/api/x"), Just("/other")],
+    ) {
+        let s = match entry.split_once(' ') {
+            Some((e, p)) => scope_with_path(e, p),
+            None => scope(&[entry]),
+        };
+        let header = host_port.map_or_else(|| "127.0.0.1".to_owned(), |p| format!("{host}:{p}"));
+        let r = get(path, &header);
+        let d = dest(scheme, "127.0.0.1", port);
+        let facts = ConnectionFacts::default();
+        let Err(first) = s.check(&r, &facts, Some(&d)) else { return Ok(()); };
+        let fix = first.fix().ok_or_else(|| TestCaseError::fail("no fix"))?;
+        prop_assert!(!s.entries().contains(&fix), "{} already in scope", fix);
+        let mut fixed = s;
+        prop_assert!(fixed.add(fix.clone()).is_ok());
+        if let Err(next) = fixed.check(&r, &facts, Some(&d)) {
+            prop_assert!(
+                next.source != first.source,
+                "{} still refuses {:?} after adding {}", next, first.source, fix
+            );
+        }
+    }
+
     /// Hostile requests never panic, and an empty scope never says yes.
     #[test]
     fn arbitrary_requests_never_panic(
@@ -628,6 +664,30 @@ proptest! {
             prop_assert_eq!(back.ok(), Some(e));
         }
     }
+}
+
+/// bn-19hu: the destination's origin is in scope but the `Host` names
+/// another port. No one-port entry covers both ports, so the fix is the host
+/// alone, not the origin entry the scope already has.
+#[test]
+fn a_second_port_makes_the_fix_the_host_not_the_entry_in_scope() {
+    let s = scope(&["http://127.0.0.1:18481"]);
+    let facts = ConnectionFacts::default();
+    let d = dest(Scheme::Http, "127.0.0.1", 18481);
+    let r = get("/", "127.0.0.1:18483");
+    let e = s.check(&r, &facts, Some(&d)).expect_err("two ports");
+    assert_eq!(e.reason, Reason::NotCovered);
+    assert_eq!(e.advice().as_deref(), Some("teapot scope add 127.0.0.1"));
+    let mut fixed = s.clone();
+    let _ = fixed.add(e.fix().expect("a fix"));
+    assert!(fixed.check(&r, &facts, Some(&d)).is_ok());
+    // A request to the other port that says so is the narrow origin.
+    let d = dest(Scheme::Http, "127.0.0.1", 18483);
+    let e = s.check(&r, &facts, Some(&d)).expect_err("other port");
+    assert_eq!(
+        e.advice().as_deref(),
+        Some("teapot scope add http://127.0.0.1:18483")
+    );
 }
 
 #[test]

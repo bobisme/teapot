@@ -58,7 +58,12 @@ struct Server {
 
 impl Server {
     fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        Self::start_on("127.0.0.1")
+    }
+
+    /// The server on a loopback address `ip` (`127.0.0.2`: another host).
+    fn start_on(ip: &str) -> Self {
+        let listener = TcpListener::bind((ip, 0)).expect("bind loopback");
         let addr = listener.local_addr().expect("addr");
         let got = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
@@ -785,4 +790,271 @@ fn a_dry_run_escapes_captured_bytes() {
     assert!(!stdout(&out).contains('\u{1b}'), "{}", stdout(&out));
     assert!(server.requests().is_empty(), "a dry run reached the server");
     drop(engine);
+}
+
+// ---- bn-19hu: an edited target moves the replay ---------------------------------------
+
+/// The order as `--request` text with request line `target` and `Host`
+/// `host`.
+fn order_text(target: &str, host: &str) -> String {
+    format!(
+        "POST {target} HTTP/1.1\r\nhost: {host}\r\ncontent-type: application/json\r\n\r\n{}",
+        String::from_utf8_lossy(ORDER)
+    )
+}
+
+/// `flows replay 1 --request <file holding text>`, with `--json`.
+fn replay_text(engine: &Engine, text: &str, extra: &[&str], want: i32) -> Value {
+    let file = engine.root.join("edited.http");
+    std::fs::write(&file, text).expect("request file");
+    let mut args = vec!["flows", "replay", "1", "--request", "edited.http"];
+    args.extend_from_slice(extra);
+    engine.json(&args, want)
+}
+
+/// Runs a refusal's fix exactly as printed (`teapot scope add ...`).
+fn follow(engine: &Engine, fix: &str) {
+    let words: Vec<&str> = fix.split_whitespace().collect();
+    assert_eq!(words.first(), Some(&"teapot"), "{fix}");
+    engine.json(&words[1..], 0);
+}
+
+fn heads(server: &Server) -> Vec<String> {
+    server
+        .requests()
+        .iter()
+        .map(|r| String::from_utf8_lossy(r).to_ascii_lowercase())
+        .collect()
+}
+
+fn scope_entries(engine: &Engine) -> Vec<String> {
+    let list = engine.json(&["scope", "list"], 0);
+    list.to_string().split('"').map(str::to_owned).collect()
+}
+
+/// Lead decision 2026-11-20 (bn-19hu), counted at each peer: an
+/// absolute-form target moves the replay to its origin; an out-of-scope one
+/// reaches nobody and its fix, followed, makes the same send reach that
+/// host; a `Host` alone keeps the destination; a dry run names the refusal
+/// the send gives; the fix is never an entry already in scope.
+#[test]
+fn an_edited_target_moves_the_replay_and_every_fix_works() {
+    let first = Server::start();
+    let second = Server::start_on("127.0.0.2");
+    let third = Server::start_on("127.0.0.3");
+    let other_port = Server::start();
+    let (tmp, root) = project(first.addr.port(), ORDER);
+    let engine = Engine::start(tmp.path(), &root);
+    engine.json(&["scope", "add", "127.0.0.1"], 0);
+    engine.json(&["scope", "add", "127.0.0.2"], 0);
+    let peers = Peers {
+        first,
+        second,
+        third,
+        other_port,
+    };
+    absolute_targets_move_it(&engine, &peers);
+    a_host_alone_keeps_the_destination(&engine, &peers);
+    the_fix_is_never_an_entry_in_scope(&engine, &peers);
+    drop(engine);
+}
+
+/// The four peers of [`an_edited_target_moves_the_replay_and_every_fix_works`]:
+/// the flow's destination, an in-scope second origin, an out-of-scope host,
+/// and the first host on another port.
+struct Peers {
+    first: Server,
+    second: Server,
+    third: Server,
+    other_port: Server,
+}
+
+/// Steps 1 and 2: an absolute-form target moves the send.
+fn absolute_targets_move_it(engine: &Engine, peers: &Peers) {
+    let Peers {
+        first,
+        second,
+        third,
+        ..
+    } = peers;
+    let pb = second.addr.port();
+    let pc = third.addr.port();
+    // 1. An absolute-form target to an in-scope second origin reaches it,
+    //    not the flow's destination.
+    let to_b = order_text(
+        &format!("http://127.0.0.2:{pb}/v1/orders"),
+        &format!("127.0.0.2:{pb}"),
+    );
+    let sent = replay_text(engine, &to_b, &[], 0);
+    assert_eq!(
+        sent["flow"]["destination"],
+        format!("http://127.0.0.2:{pb}"),
+        "{sent}"
+    );
+    assert_eq!(second.requests().len(), 1, "the second origin got it");
+    assert!(first.requests().is_empty(), "the first origin got nothing");
+
+    // 2. Out of scope: nobody is reached, the fix names that host, and
+    //    following it makes the same send reach that host.
+    let to_c = order_text(
+        &format!("http://127.0.0.3:{pc}/v1/orders"),
+        &format!("127.0.0.3:{pc}"),
+    );
+    let dry = replay_text(engine, &to_c, &["--dry-run"], 0);
+    let refused = replay_text(engine, &to_c, &[], 4);
+    assert_eq!(refused["error"]["reason"], "out-of-scope", "{refused}");
+    let fix = refused["error"]["fix"].as_str().expect("fix").to_owned();
+    assert_eq!(fix, "teapot scope add 127.0.0.3", "{refused}");
+    assert_eq!(
+        dry["flow"]["plan"]["would_refuse"]["fix"],
+        fix.as_str(),
+        "{dry}"
+    );
+    let message = refused["error"]["message"].as_str().expect("message");
+    assert!(
+        message.contains(&format!("http://127.0.0.3:{pc}")),
+        "{refused}"
+    );
+    assert!(third.requests().is_empty() && first.requests().is_empty());
+    assert_eq!(second.requests().len(), 1);
+    follow(engine, &fix);
+    replay_text(engine, &to_c, &[], 0);
+    assert_eq!(
+        third.requests().len(),
+        1,
+        "the fix made the send reach 127.0.0.3"
+    );
+    assert_eq!(first.requests().len(), 0);
+}
+
+/// Step 3: a Host alone keeps the destination; a dry run names the send's refusal.
+fn a_host_alone_keeps_the_destination(engine: &Engine, peers: &Peers) {
+    let Peers { first, second, .. } = peers;
+    let pa = first.addr.port();
+    let pb = second.addr.port();
+    // 3. A Host alone keeps the destination and sends the edited Host.
+    engine.json(
+        &[
+            "flows",
+            "replay",
+            "1",
+            "--header",
+            &format!("Host: 127.0.0.2:{pb}"),
+        ],
+        0,
+    );
+    let got = heads(first);
+    assert_eq!(got.len(), 1, "the flow's destination got it");
+    assert!(
+        got[0].contains(&format!("host: 127.0.0.2:{pb}\r\n")),
+        "{}",
+        got[0]
+    );
+    assert_eq!(second.requests().len(), 1, "the Host did not move it");
+    let host_only = order_text("/v1/orders", "127.0.0.2");
+    replay_text(engine, &host_only, &[], 0);
+    assert_eq!(heads(first).len(), 2);
+    assert!(heads(first)[1].contains("host: 127.0.0.2\r\n"));
+
+    // An out-of-scope Host: the refusal says where it would go, the dry run
+    // says the same, and the fix lets that Host through to the same
+    // destination, as it says.
+    let header = ["--header", "Host: 127.0.0.9"];
+    let mut args = vec!["flows", "replay", "1"];
+    args.extend_from_slice(&header);
+    let refused = engine.json(&args, 4);
+    let message = refused["error"]["message"].as_str().expect("message");
+    assert!(
+        message.contains(&format!(
+            "the request would go to http://127.0.0.1:{pa} with Host 127.0.0.9"
+        )),
+        "{refused}"
+    );
+    assert!(!message.contains("Host header 1"), "{refused}");
+    let fix = refused["error"]["fix"].as_str().expect("fix").to_owned();
+    assert_eq!(fix, "teapot scope add 127.0.0.9");
+    args.push("--dry-run");
+    let dry = engine.json(&args, 0);
+    assert_eq!(
+        dry["flow"]["plan"]["would_refuse"]["reason"],
+        "out-of-scope"
+    );
+    assert_eq!(dry["flow"]["plan"]["would_refuse"]["fix"], fix.as_str());
+    args.pop();
+    assert_eq!(heads(first).len(), 2, "nothing was sent");
+    follow(engine, &fix);
+    engine.json(&args, 0);
+    let got = heads(first);
+    assert_eq!(
+        got.len(),
+        3,
+        "the fix sent it to the destination, as it said"
+    );
+    assert!(got[2].contains("host: 127.0.0.9\r\n"), "{}", got[2]);
+
+    // A dry run names the refusal the send gives: a Host that disagrees
+    // with the absolute-form target is refused before scope.
+    let disagree = order_text(
+        &format!("http://127.0.0.2:{pb}/v1/orders"),
+        &format!("127.0.0.1:{pa}"),
+    );
+    let dry = replay_text(engine, &disagree, &["--dry-run"], 0);
+    let refused = replay_text(engine, &disagree, &[], 4);
+    assert_eq!(
+        dry["flow"]["plan"]["would_refuse"]["reason"], refused["error"]["reason"],
+        "{dry} vs {refused}"
+    );
+    assert_eq!(
+        dry["flow"]["plan"]["would_refuse"]["message"], refused["error"]["message"],
+        "{dry} vs {refused}"
+    );
+    assert_eq!(second.requests().len(), 1, "nothing sent");
+}
+
+/// Step 4: with only the destination's origin in scope.
+fn the_fix_is_never_an_entry_in_scope(engine: &Engine, peers: &Peers) {
+    let Peers {
+        first, other_port, ..
+    } = peers;
+    let pa = first.addr.port();
+    let pd = other_port.addr.port();
+    // 4. The scope covers the destination's origin only (the S key's entry):
+    //    the fix is never that entry.
+    engine.json(&["scope", "clear"], 0);
+    engine.json(&["scope", "add", &format!("http://127.0.0.1:{pa}")], 0);
+    // A Host naming another port: no one-port entry covers both ports.
+    let other_host = order_text("/v1/orders", &format!("127.0.0.1:{pd}"));
+    let refused = replay_text(engine, &other_host, &[], 4);
+    let fix = refused["error"]["fix"].as_str().expect("fix").to_owned();
+    assert_eq!(fix, "teapot scope add 127.0.0.1", "{refused}");
+    assert!(
+        !scope_entries(engine).contains(&"127.0.0.1".to_owned()),
+        "the fix is not already in scope"
+    );
+    follow(engine, &fix);
+    replay_text(engine, &other_host, &[], 0);
+    assert_eq!(heads(first).len(), 4, "the fix sent it");
+    // An absolute target on the other port: the narrow origin to add.
+    engine.json(&["scope", "clear"], 0);
+    engine.json(&["scope", "add", &format!("http://127.0.0.1:{pa}")], 0);
+    let to_d = order_text(
+        &format!("http://127.0.0.1:{pd}/v1/orders"),
+        &format!("127.0.0.1:{pd}"),
+    );
+    let refused = replay_text(engine, &to_d, &[], 4);
+    let fix = refused["error"]["fix"].as_str().expect("fix").to_owned();
+    assert_eq!(
+        fix,
+        format!("teapot scope add http://127.0.0.1:{pd}"),
+        "{refused}"
+    );
+    assert_eq!(other_port.requests().len(), 0);
+    follow(engine, &fix);
+    replay_text(engine, &to_d, &[], 0);
+    assert_eq!(
+        other_port.requests().len(),
+        1,
+        "the fix sent it to the other port"
+    );
+    assert_eq!(heads(first).len(), 4);
 }

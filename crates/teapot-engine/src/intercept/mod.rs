@@ -55,6 +55,8 @@ use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use teapot_core::filter::eval::Matcher;
+use teapot_core::flow::Destination;
+use teapot_core::flow::connection::HostEdit;
 use teapot_store::config::intercept::{Intercept as Section, OnTimeout};
 
 use crate::capture::bus::EventBus;
@@ -303,14 +305,12 @@ impl Intercept {
             }));
         }
         let destination = change.destination.clone().unwrap_or_else(|| {
-            let before = held.snapshot.request.headers.get(b"host");
-            let after = change.request.headers.get(b"host");
-            after
-                .filter(|&a| Some(a) != before)
-                .and_then(|a| {
-                    crate::rules::map_remote::host_destination(a, held.snapshot.destination.scheme)
-                })
-                .unwrap_or_else(|| held.snapshot.destination.clone())
+            Destination::edited(
+                &held.snapshot.destination,
+                &held.snapshot.request,
+                &change.request,
+                HostEdit::MovesDestination,
+            )
         });
         check_originated(
             &self.scope.current(),

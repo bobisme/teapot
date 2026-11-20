@@ -42,6 +42,7 @@ use asupersync::signal::ShutdownController;
 use asupersync::time::sleep;
 use hallpass::StateDir;
 use teapot_api::registry::{CommandError, Exit};
+use teapot_core::flow::connection::HostEdit;
 use teapot_core::flow::{
     Body, Destination, Flow, FlowId, FlowState, Headers, HttpVersion, Origin, Provenance, Request,
     RequestLine, Scheme, Timing, WireBytes,
@@ -1626,4 +1627,157 @@ fn with_an_empty_scope_replay_send_and_an_edited_resume_name_the_exact_scope_add
     assert_eq!(ran.flows.len(), 1, "only the proxy keeps a refused flow");
     assert_refused_flow(&ran.flows[0], Provenance::Originated, RefusedBy::Gate);
     assert_eq!(ran.ledger, 0);
+}
+
+// ---- bn-19hu: an edited target moves a replay ---------------------------------------------------
+
+/// The flow every case below edits: `GET /` to the app.
+fn parent() -> Request {
+    request("GET", "/", APP)
+}
+
+/// `flows replay` of `edited`, sent where the handler sends it: the shared
+/// reading of an edit (`Destination::edited`, `HostEdit::HeaderOnly`, the
+/// one intercept resumes use with `MovesDestination`).
+fn replay_edited(edited: Request) -> (Destination, Replay) {
+    let to = Destination::edited(&http(APP), &parent(), &edited, HostEdit::HeaderOnly);
+    let send = Replay::replay(
+        Message::Request {
+            request: Box::new(edited),
+            body: None,
+        },
+        to.clone(),
+        Some(FlowId(1)),
+    );
+    (to, send)
+}
+
+/// [`replay_edited`] of `edited` once per seed, with `scope` in force.
+fn send_edited(scope: Scope, edited: &Request) -> Vec<Ran> {
+    let edited = edited.clone();
+    run(&Setup::new(scope, ""), move |cx, ctl| {
+        let edited = edited.clone();
+        async move {
+            vec![Got::of(
+                ctl.client.send(&cx, &replay_edited(edited).1).await,
+            )]
+        }
+    })
+}
+
+/// The scope with a refusal's fix (`teapot scope add <entry>`) followed.
+fn followed(mut scope: Scope, got: &Got) -> Scope {
+    let Got::Refused(refused) = got else {
+        panic!("not refused: {got:?}");
+    };
+    let fix = refused.fix.as_deref().expect("a fix");
+    let text = fix.strip_prefix("teapot scope add ").expect("a scope add");
+    let entry = ScopeEntry::parse(text).expect("the fix is an entry");
+    assert!(
+        !scope.entries().contains(&entry),
+        "the fix {fix} is already in scope"
+    );
+    assert_eq!(scope.add(entry), Ok(true));
+    scope
+}
+
+fn host_seen(ran: &Ran, ip: &str) -> Vec<Option<String>> {
+    ran.net
+        .handle(sock(ip, 80))
+        .requests()
+        .into_iter()
+        .map(|r| r.host)
+        .collect()
+}
+
+#[test]
+fn a_replay_with_an_absolute_target_to_another_origin_in_scope_reaches_it_not_the_first() {
+    let edited = request("GET", "http://staging.example.test/", STAGING);
+    let (to, _) = replay_edited(edited.clone());
+    assert_eq!(to, http(STAGING));
+    let runs = send_edited(scope(&[APP, STAGING]), &edited);
+    for ran in &runs {
+        assert_reply_sent(&ran.out[0]);
+        assert_eq!(dials(ran), [sock(STAGING_IP, 80)], "only the second origin");
+        assert!(
+            host_seen(ran, APP_IP).is_empty(),
+            "the first origin got nothing"
+        );
+    }
+}
+
+#[test]
+fn a_replay_with_an_absolute_target_out_of_scope_reaches_nobody_and_its_fix_sends_it_there() {
+    let edited = request("GET", "http://third.example.net/", THIRD);
+    let first = scope(&[APP]);
+    let runs = send_edited(first.clone(), &edited);
+    assert_no_peer(&runs);
+    assert_command_refused(&runs[0].out[0], ADD_THIRD);
+    let fixed = followed(first, &runs[0].out[0]);
+    let runs = send_edited(fixed, &edited);
+    for ran in &runs {
+        assert_reply_sent(&ran.out[0]);
+        assert_eq!(
+            dials(ran),
+            [sock(THIRD_IP, 80)],
+            "the fix sent it to the named host"
+        );
+    }
+}
+
+#[test]
+fn a_replay_with_only_the_host_edited_goes_to_the_flow_destination_with_that_host() {
+    let edited = request("GET", "/", STAGING);
+    assert_eq!(replay_edited(edited.clone()).0, http(APP));
+    let runs = send_edited(scope(&[APP, STAGING]), &edited);
+    for ran in &runs {
+        assert_reply_sent(&ran.out[0]);
+        assert_eq!(dials(ran), [sock(APP_IP, 80)], "the Host did not move it");
+        assert_eq!(host_seen(ran, APP_IP), [Some(STAGING.to_owned())]);
+    }
+    // Out of scope: refused naming where it would have gone; the fix lets
+    // the Host through to the same destination, as the refusal says.
+    let edited = request("GET", "/", THIRD);
+    let runs = send_edited(scope(&[APP]), &edited);
+    assert_no_peer(&runs);
+    assert_command_refused(&runs[0].out[0], ADD_THIRD);
+    let Got::Refused(refused) = &runs[0].out[0] else {
+        unreachable!()
+    };
+    assert!(
+        refused.message.contains(
+            "the request would go to http://app.example.test:80 with Host third.example.net"
+        ),
+        "{refused:?}"
+    );
+    let runs = send_edited(followed(scope(&[APP]), &runs[0].out[0]), &edited);
+    for ran in &runs {
+        assert_reply_sent(&ran.out[0]);
+        assert_eq!(dials(ran), [sock(APP_IP, 80)]);
+        assert_eq!(host_seen(ran, APP_IP), [Some(THIRD.to_owned())]);
+    }
+}
+
+#[test]
+fn with_only_the_destination_origin_in_scope_the_fix_is_never_that_entry() {
+    // The S key's entry: the exact origin. The Host names another port, so
+    // no one-port entry covers the request: the fix is the host alone.
+    let origin = scope(&["http://app.example.test"]);
+    let edited = request("GET", "/", "app.example.test:8080");
+    let runs = send_edited(origin.clone(), &edited);
+    assert_no_peer(&runs);
+    assert_command_refused(&runs[0].out[0], ADD_APP);
+    let runs = send_edited(followed(origin, &runs[0].out[0]), &edited);
+    for ran in &runs {
+        assert_reply_sent(&ran.out[0]);
+        assert_eq!(dials(ran), [sock(APP_IP, 80)]);
+    }
+}
+
+#[track_caller]
+fn assert_reply_sent(got: &Got) {
+    let Got::Sent { hops, .. } = got else {
+        panic!("not sent: {got:?}");
+    };
+    assert_eq!(hops.first().and_then(|h| h.0), Some(200), "{got:?}");
 }

@@ -79,6 +79,9 @@ impl NameSource {
             Self::ConnectTarget => "CONNECT target".to_owned(),
             Self::ClientSni => "client TLS server name".to_owned(),
             Self::UpstreamSni => "upstream TLS server name".to_owned(),
+            // The first is "the Host header" in messages (bn-19hu); only a
+            // second one needs its number.
+            Self::HostHeader(0) => "Host header".to_owned(),
             Self::HostHeader(i) => format!("Host header {}", i + 1),
             Self::TargetAuthority => "absolute-form target authority".to_owned(),
         }

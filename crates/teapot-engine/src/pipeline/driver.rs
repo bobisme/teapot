@@ -76,6 +76,7 @@ use teapot_core::codec::serialize::{
     BodyWriter, Forwarding, Message, NextHop, OutFraming, Persistence, WrittenHead, write_buffered,
     write_head,
 };
+use teapot_core::flow::connection::HostEdit;
 use teapot_core::flow::{
     Body, Completeness, ConnectionFacts, Delivery, Destination, FlowState, Headers, HttpVersion,
     Provenance, Request, RequestLine, Response, ServerTls, StatusLine, Timing, WireBytes,
@@ -904,27 +905,28 @@ impl Exchange {
         }
     }
 
-    /// Puts an edited request in place of the working one. A changed `Host`
-    /// moves the destination, unless the change names one.
+    /// Puts an edited request in place of the working one. Unless the change
+    /// names a destination, an edited absolute-form target or a changed
+    /// `Host` moves it (`Destination::edited`, the reading replay shares).
     fn apply_request_change(&mut self, change: crate::intercept::queue::RequestChange) {
         let (Some(working), Some(destination)) = (self.working.as_mut(), self.destination.as_mut())
         else {
             return;
         };
-        let host_before = working.headers.get(b"host").map(<[u8]>::to_vec);
+        let to = change.destination.unwrap_or_else(|| {
+            Destination::edited(
+                destination,
+                working,
+                &change.request,
+                HostEdit::MovesDestination,
+            )
+        });
         let request = change.request;
         working.line = request.line;
         working.headers = request.headers;
         working.trailers = request.trailers;
         self.working_body = change.body;
-        if let Some(to) = change.destination {
-            *destination = to;
-        } else if let Some(host) = working.headers.get(b"host")
-            && host_before.as_deref() != Some(host)
-            && let Some(to) = crate::rules::map_remote::host_destination(host, destination.scheme)
-        {
-            *destination = to;
-        }
+        *destination = to;
     }
 
     fn client_gone_held(&mut self) {

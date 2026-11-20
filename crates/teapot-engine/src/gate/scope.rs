@@ -1,3 +1,7 @@
+// base blob: 26eac00b4dd636ccc4a26008be36d907c5eea7fa
+// side epoch blob: 2a4614ee03014f31e501663115291da752e09608
+// side bn-19hu blob: ec2dcbe1690cab3f05e378ccfececd4be3082e5e
+
 //! The scope gate for originated traffic (plan 6.5, 9.5).
 //!
 //! An originated request (teapot's own: replay, `requests send`, crawl, scan,
@@ -89,8 +93,9 @@ use teapot_api::registry::{Advice, CommandError};
 use teapot_core::flow::{
     ConnectionFacts, Destination, Headers, HttpVersion, Request, RequestLine, Timing, WireBytes,
 };
-use teapot_core::names::extract::{Extraction, extract_names};
+use teapot_core::names::extract::{Extraction, NameSource, extract_names};
 use teapot_core::scope::entry::host_text;
+use teapot_core::scope::matcher::{Reason, ScopeSource};
 use teapot_core::scope::{OutOfScope, Scope};
 use time::OffsetDateTime;
 
@@ -161,6 +166,47 @@ pub fn check_originated(
     check_scope(scope, request, facts, destination)
 }
 
+/// What a send's request-level check would refuse, without the pass.
+///
+/// [`Gate::permit_for`] for an originated request: the names
+/// ([`super::decide::names_check`]: unreadable, disagreeing), then
+/// spelling and scope. Nothing is counted. `flows replay --dry-run` reports
+/// it, so a dry run names the refusal the send would give (bn-19hu).
+///
+/// # Errors
+///
+/// The refusal the send would give before the pass is asked.
+pub fn dry_check(
+    scope: &Scope,
+    request: &Request,
+    facts: &ConnectionFacts,
+    destination: &Destination,
+) -> Result<(), Refusal> {
+    super::decide::names_check(&extract_names(request, facts))?;
+    check_originated(scope, request, facts, destination)
+}
+
+/// [`dry_check`] for raw bytes, in the order [`Gate::permit_raw`] checks
+/// them: scope for each request the bytes read as, then the names.
+///
+/// # Errors
+///
+/// The refusal the raw send would give before the pass is asked.
+pub fn dry_check_raw(
+    scope: &Scope,
+    bytes: &[u8],
+    facts: &ConnectionFacts,
+    destination: &Destination,
+    at: OffsetDateTime,
+) -> Result<(), Refusal> {
+    let mut extraction = Extraction::default();
+    for request in &raw_requests(bytes, at)? {
+        check_scope(scope, request, facts, destination)?;
+        extraction.names.extend(extract_names(request, facts).names);
+    }
+    super::decide::names_check(&extraction).map(drop)
+}
+
 /// The scope half of [`check_originated`] alone: every name judged by its
 /// canonical form, with no spelling rule (a raw send's, bn-2gv).
 fn check_scope(
@@ -214,8 +260,8 @@ pub fn out_of_scope(out: &OutOfScope, destination: &Destination) -> Refusal {
         code: RefusalCode::OutOfScope,
         message: safe(&format!(
             "teapot sends its own requests, and requests it changed, only to hosts in scope; \
-             {out}, so the request to {} was not sent{widen}",
-            destination_text(destination)
+             {}{widen}",
+            out_of_scope_why(out, destination)
         )),
         fix: Some(fix),
         address: None,
@@ -223,6 +269,47 @@ pub fn out_of_scope(out: &OutOfScope, destination: &Destination) -> Refusal {
             .host
             .as_ref()
             .map(|h| safe(&host_text(h)).into_boxed_str()),
+    }
+}
+
+/// Why, in words that say where the request would have gone (bn-19hu).
+///
+/// - A `Host` header naming another host than the destination: the request
+///   would go to the destination with that `Host`; the fix only lets the
+///   header through, it does not move the request, and the text says so.
+/// - The destination's host in scope for another port, with a second port
+///   on the wire: says so, since the fix is then the host alone.
+/// - Anything else: the name, where it came from, and the destination.
+fn out_of_scope_why(out: &OutOfScope, destination: &Destination) -> String {
+    let to = destination_text(destination);
+    let wire_host = matches!(
+        out.source,
+        Some(ScopeSource::Wire(NameSource::HostHeader(_)))
+    );
+    match &out.host {
+        Some(host) if wire_host && host_text(host) != destination.host => {
+            let h = host_text(host);
+            let status = match out.reason {
+                Reason::NotCovered => "is in scope only for another scheme, port or path",
+                Reason::EmptyScope => "is out of scope (the scope is empty)",
+                _ => "is out of scope",
+            };
+            format!(
+                "the request would go to {to} with Host {h}, and {h} {status}, so it was not \
+                 sent. Adding {h} to scope lets that Host header through; the request still \
+                 goes to {to} (an absolute-form target names another destination)"
+            )
+        }
+        _ if out.reason == Reason::NotCovered
+            && out.origin.is_none()
+            && out.source == Some(ScopeSource::Destination) =>
+        {
+            format!(
+                "{out}, so the request to {to} was not sent: it also names another port (in \
+                 the Host header or the target), which no one-port entry covers"
+            )
+        }
+        _ => format!("{out}, so the request to {to} was not sent"),
     }
 }
 
@@ -514,7 +601,18 @@ mod tests {
         // A Host out of scope on an in-scope destination, and the reverse.
         let r = check(&s, &get("/", &["third.example.net"]), "app.example.test").expect_err("host");
         assert_eq!(r.fix.as_deref(), Some("teapot scope add third.example.net"));
-        assert!(r.message.contains("Host header 1"), "{r}");
+        assert!(
+            r.message.contains(
+                "the request would go to http://app.example.test:80 with Host third.example.net, \
+                 and third.example.net is out of scope"
+            ),
+            "{r}"
+        );
+        assert!(
+            r.message
+                .contains("still goes to http://app.example.test:80"),
+            "{r}"
+        );
         let r = check(&s, &get("/", &["app.example.test"]), "third.example.net")
             .expect_err("destination");
         assert!(r.message.contains("(destination)"), "{r}");

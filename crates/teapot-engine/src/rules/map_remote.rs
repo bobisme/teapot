@@ -22,7 +22,6 @@
 //! Owner: bn-g4f.
 
 use teapot_core::flow::{Destination, Scheme, WireBytes};
-use teapot_core::names::canonical::{WireHost, canonicalize_authority};
 
 use crate::pipeline::stage::RequestEdit;
 
@@ -70,28 +69,7 @@ pub fn apply(edit: &mut RequestEdit<'_>, to: &Destination) {
 /// cannot be read (the gate then refuses the name).
 #[must_use]
 pub fn host_destination(value: &[u8], scheme: Scheme) -> Option<Destination> {
-    let raw = value.trim_ascii();
-    let host = match canonicalize_authority(raw).ok()? {
-        WireHost::Name(name) => name.as_str().to_owned(),
-        WireHost::Address(ip) => ip.to_canonical().to_string(),
-        _ => return None,
-    };
-    let after = raw
-        .iter()
-        .rposition(|&b| b == b']')
-        .map_or(raw, |close| &raw[close + 1..]);
-    let port = match after.iter().rposition(|&b| b == b':') {
-        Some(colon) => std::str::from_utf8(&after[colon + 1..])
-            .ok()?
-            .parse::<u16>()
-            .ok()
-            .filter(|&p| p != 0)?,
-        None => match scheme {
-            Scheme::Https => 443,
-            _ => 80,
-        },
-    };
-    Some(Destination { scheme, host, port })
+    Destination::of_authority(value, scheme)
 }
 
 #[cfg(test)]
