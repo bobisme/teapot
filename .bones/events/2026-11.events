@@ -949,3 +949,6 @@
 1795147326043472	teapot-gyf0rt	itc:AQ		item.assign	bn-22q	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:yLqF1cGohgT8G56kIfrEf4Mh8xAhNJVoLp11_n7kQvA
 1795147326389936	teapot-gyf0rt	itc:AQ		item.move	bn-1a5	{"state":"doing"}	blake3:Rr6u476nDfSHiKLR6PBrI1FZIKG0SjmRRN5Jj--oth0
 1795147326418287	teapot-gyf0rt	itc:AQ		item.assign	bn-1a5	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:nmS2CHlWCSid4Xhnc-mlBHfquCNYP3UL9fGA6ShOoOY
+1795148441154320	teapot-gyf0rt	itc:AQ		item.move	bn-qui	{"reason":"Merged 70f4f32; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:3HWULjR8tsyYfAfdksilmtpKFh5zhad040gprIzOPgg
+1795148630280140	teapot-gyf0rt	itc:AQ		item.move	bn-3g8	{"reason":"Merged 6064cdf; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:SrJGifwE5PgZYS03p-Z-17TTtsJyQ6wdIaH_60Df5OY
+1795148630316113	teapot-gyf0rt	itc:AQ		item.comment	bn-30v	{"body":"Lead hand-over from bn-3g8: export::write_private_file is now atomic (temp file + rename, refuses symlinks/non-regular targets). bn-3g8's leakage test renders the HAR through the store API because flows export did not exist: extend tests/cli/leakage.rs to run the real teapot flows export once your command exists."}	blake3:e_8ddKJA0poEyc6H4RzOHqnQ5Vhg62MZfrr_0v0v01I
