@@ -10,6 +10,7 @@ Commands:
   ca        export, install, regenerate, show
   config    get, list, path, reload, set, unset
   doctor    Check the installation and say what is wrong
+  flows     export, list, show, tail
   hosts     add, list, remove, suggest
   pass      attach, check, detach, show
   projects  backup, init, list, remove, show, verify

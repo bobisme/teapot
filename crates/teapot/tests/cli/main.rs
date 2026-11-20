@@ -5,6 +5,7 @@ mod ca;
 mod doctor;
 mod enforce;
 mod exit_codes;
+mod flows;
 mod front_end;
 mod kill;
 mod leakage;

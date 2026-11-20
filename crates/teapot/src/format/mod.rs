@@ -72,6 +72,69 @@ pub fn write_envelope(out: &mut dyn Write, env: &Envelope, style: &Style) -> io:
     out.flush()
 }
 
+/// Writes the result of a command that makes a document (`flows export`'s
+/// `content`, bn-30v): the document alone on `out`, as a file would hold
+/// it, and the advice on `err`, so `> file` keeps only the document. To a
+/// terminal the document is escaped in block mode unless `--raw`; to a pipe
+/// or file it is written as it is, because it is a file's contents. A
+/// result without the document (it went to `--output`) is printed as a
+/// record on `out`, its advice still on `err`.
+///
+/// # Errors
+///
+/// An I/O error from `out` or `err`.
+pub fn write_document(
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    env: &Envelope,
+    field: &str,
+    style: &Style,
+    terminal: bool,
+) -> io::Result<()> {
+    if let Value::Object(map) = &env.value
+        && let Some(Value::String(doc)) = map.get(field)
+    {
+        return document(out, err, env, doc, style, terminal);
+    }
+    let value = Envelope {
+        advice: Vec::new(),
+        ..env.clone()
+    };
+    out.write_all(text::envelope(&value, style).as_bytes())?;
+    out.flush()?;
+    let advice = Envelope {
+        value: Value::Null,
+        ..env.clone()
+    };
+    err.write_all(text::envelope(&advice, style).as_bytes())?;
+    err.flush()
+}
+
+fn document(
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    env: &Envelope,
+    doc: &str,
+    style: &Style,
+    terminal: bool,
+) -> io::Result<()> {
+    if terminal && !style.raw {
+        out.write_all(escape::escape_str(doc, escape::Mode::Block).as_bytes())?;
+        if !doc.ends_with('\n') {
+            out.write_all(b"\n")?;
+        }
+    } else {
+        out.write_all(doc.as_bytes())?;
+    }
+    out.flush()?;
+    let advice = Envelope {
+        value: Value::Null,
+        ..env.clone()
+    };
+    err.write_all(text::envelope(&advice, style).as_bytes())?;
+    err.flush()
+}
+
 /// Writes one streamed item.
 ///
 /// # Errors

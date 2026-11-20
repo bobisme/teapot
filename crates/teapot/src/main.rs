@@ -113,11 +113,24 @@ fn run(
             return errors::clap_failure(&e, &catalog, &cli::words(args), &early, stdout, stderr);
         }
     };
-    let style = parsed.globals.style(env);
+    let mut style = parsed.globals.style(env);
+    let info = parsed.info;
+    // bn-30v: a command's own `--raw` (`flows show`: bodies as stored) is
+    // filled from the global flag, and terminal escaping stays on.
+    if info.arg("raw").is_some() {
+        style.raw = false;
+    }
+    if style.fields.is_empty() {
+        style.fields = info
+            .spec()
+            .columns
+            .iter()
+            .map(|c| (*c).to_owned())
+            .collect();
+    }
     if let Err(e) = parsed.apply_globals(&catalog) {
         return errors::report(stderr, &e, &style);
     }
-    let info = parsed.info;
     let project = parsed.globals.project.clone();
     let mut backend = match route::select(info, project.as_deref(), engines, || {
         // bn-6vy: with no engine, `proxy start` runs one from here.
@@ -149,7 +162,16 @@ fn run(
         Ok(envelope) if !backend.prints_result() => envelope.exit,
         Err(e) if !backend.prints_result() => e.exit(),
         Ok(envelope) => {
-            if format::write_envelope(stdout, &envelope, &style).is_err() {
+            let document = info
+                .spec()
+                .document
+                .filter(|_| style.format != format::Format::Json)
+                .map(|field| {
+                    format::write_document(stdout, stderr, &envelope, field, &style, env.stdout_tty)
+                });
+            let written =
+                document.unwrap_or_else(|| format::write_envelope(stdout, &envelope, &style));
+            if written.is_err() {
                 // The reader went away (a closed pipe); nothing to report to.
                 return Exit::System;
             }

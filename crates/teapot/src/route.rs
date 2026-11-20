@@ -170,6 +170,17 @@ impl Backend for SocketBackend {
         {
             *pass = cwd.join(pass.as_str()).to_string_lossy().into_owned();
         }
+        // bn-30v: likewise `flows export --output FILE`; the engine refuses a
+        // relative path, since it cannot know which directory was meant.
+        if call.command
+            == <teapot_api::commands::flows::FlowsExport as teapot_api::registry::Command>::SPEC
+                .name
+            && let Some(Value::String(output)) = args.get_mut("output")
+            && Path::new(output.as_str()).is_relative()
+            && let Ok(cwd) = std::env::current_dir()
+        {
+            *output = cwd.join(output.as_str()).to_string_lossy().into_owned();
+        }
         let envelope =
             self.found
                 .connection

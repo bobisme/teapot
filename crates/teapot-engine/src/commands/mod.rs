@@ -81,8 +81,11 @@ pub const OFFLINE: &[Register<Offline>] = &[
     Registry::register::<teapot_api::commands::ca::CaExport>,
     Registry::register::<teapot_api::commands::ca::CaInstall>,
     Registry::register::<teapot_api::commands::ca::CaRegenerate>,
-    // bn-30v: flows list, flows show, flows export.
-
+    // bn-30v: flows list, flows show, flows export; flows tail answers that it needs an engine.
+    Registry::register::<teapot_api::commands::flows::FlowsList>,
+    Registry::register::<teapot_api::commands::flows::FlowsShow>,
+    Registry::register_streaming::<teapot_api::commands::flows::FlowsTail>,
+    Registry::register::<teapot_api::commands::flows::FlowsExport>,
     // bn-lxs: config list|get|set|unset|path|reload, projects init|list|show|remove|backup|verify.
     Registry::register::<teapot_api::commands::config::ConfigList>,
     Registry::register::<teapot_api::commands::config::ConfigGet>,
@@ -138,6 +141,11 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     Registry::register::<teapot_api::commands::projects::ProjectsVerify>,
     // bn-2sw: doctor.
     Registry::register::<teapot_api::commands::doctor::Doctor>,
+    // bn-30v: flows list|show|tail|export.
+    Registry::register::<teapot_api::commands::flows::FlowsList>,
+    Registry::register::<teapot_api::commands::flows::FlowsShow>,
+    Registry::register_streaming::<teapot_api::commands::flows::FlowsTail>,
+    Registry::register::<teapot_api::commands::flows::FlowsExport>,
 ];
 
 /// The registry a running engine serves on its control socket. Its audit rows

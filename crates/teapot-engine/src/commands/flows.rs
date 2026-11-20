@@ -2,3 +2,1804 @@
 //! calls them with a read-only store).
 //!
 //! Owner: bn-30v.
+//!
+//! Every handler reads through `teapot_store::query::FlowReader` on its own
+//! read-only WAL connection, one short read transaction per call, so a reader
+//! never blocks the store writer and never pins the WAL across a wait (plan
+//! 5.4). `list`, `show` and `export` take [`ProjectCtx`], so the same code runs
+//! in the CLI's process ([`Offline`]) and in the engine ([`EngineCtx`]).
+//!
+//! # `flows tail`
+//!
+//! The handler subscribes to the engine's event bus (`capture::bus`) before it
+//! reads anything, then:
+//!
+//! - with `--since N`, sends the finished flows after `N` from the store (at
+//!   most [`REPLAY_MAX`]; past that, a `gap` item with the `flows list`
+//!   command that continues);
+//! - on each `Finished` event of a stored flow, reads the flow from the store
+//!   (the bus delivers flow events only once the store shows them), checks
+//!   the filter against it, and sends its row;
+//! - on a bus gap (the handler fell behind, its ring overflowed), re-reads the
+//!   finished flows of the gap's ID range from the store (at most
+//!   [`RECOVER_MAX`]) and sends the ones it has not sent; what it cannot
+//!   re-read becomes a `gap` item;
+//! - ends cleanly when the bus closes (the engine stops: the writer has
+//!   drained, so every event is out), when `--max` flows were sent, or when
+//!   the client goes.
+//!
+//! A slow client on the control socket is the socket server's business: its
+//! outbox drops items and sends a `gap` frame (the client's final envelope
+//! carries `stream-gap`), and the handler never waits for it. Sent flow IDs
+//! are remembered (the last [`REMEMBER`]) so a flow is not sent twice when a
+//! replay or a recovery overlaps the live events.
+//!
+//! # Hostile data
+//!
+//! Results carry captured bytes as JSON strings; the CLI escapes them for a
+//! terminal. Binary bodies are left out unless `--binary`, and then are
+//! base64. Bodies are bounded ([`MAX_SHOW_BODY`]), header values in a head
+//! are cut at [`MAX_HEADER_VALUE`] and a head at [`MAX_HEAD`], each with a
+//! marker, so one hostile flow cannot make a reply too large for the socket.
+
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::{HashSet, VecDeque};
+use std::fmt::Write as _;
+use std::future::{Future, ready};
+use std::path::{Path, PathBuf};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use teapot_api::commands::flows::{
+    BodyInfo, DEFAULT_EXPORT_LIMIT, DEFAULT_LIST_LIMIT, DEFAULT_MAX_BODY, ExportFormat, ExportPart,
+    ExportResult, FlowCount, FlowDetail, FlowRow, FlowsExport, FlowsExportArgs, FlowsList,
+    FlowsListArgs, FlowsListed, FlowsShow, FlowsShowArgs, FlowsTail, FlowsTailArgs,
+    MAX_EXPORT_LIMIT, MAX_LIST_LIMIT, MAX_SHOW_BODY, Order, Part, SortBy, TailEnd, TailGap,
+    TailItem,
+};
+use teapot_api::registry::{
+    Advice, AdviceLevel, CommandError, Handler, Items, Reply, StreamHandler, reason,
+};
+use teapot_core::decode::{Coding, Status};
+use teapot_core::filter::eval::{
+    BodySide, BodyText, FlowContext, Matcher, Scratch, inline_body_text,
+};
+use teapot_core::filter::{Filter, ParseError};
+use teapot_core::flow::{
+    Annotations, Body, BodyRef, Completeness, ConnectionFacts, Flow, FlowId, FlowState, Headers,
+    Origin, Provenance, Request, Response, Timing, WireBytes,
+};
+use teapot_core::sniff;
+use teapot_store::export::{
+    self, BodyPolicy, ExportError, ExportItem, ExportOptions, RawPart, write_private_file,
+};
+use teapot_store::query::{
+    BodyRead, Cursor, Decoding, FlowReader, ListOptions, MAX_BODY_READ, QueryError, ScanLimits,
+    SortKey, Stop, Summary,
+};
+use teapot_store::record::MessageKind;
+use teapot_store::selector::{self, Selector, SelectorError};
+use time::format_description::well_known::Rfc3339;
+
+use super::Offline;
+use super::projects::{ProjectCtx, existing};
+use crate::capture::bus::{EventKind, FlowEvent, FlowRef, FlowTransition, Gap, Item};
+use crate::engine::EngineCtx;
+
+/// Most finished flows `tail --since` sends from the store before the live
+/// ones.
+pub const REPLAY_MAX: usize = 1000;
+/// Most flows one bus gap makes `tail` re-read from the store.
+pub const RECOVER_MAX: usize = 1000;
+/// Sent flow IDs `tail` remembers, to send each flow once.
+pub const REMEMBER: usize = 8192;
+/// Longest header value a head shows; a longer one is cut with a marker.
+pub const MAX_HEADER_VALUE: usize = 8 * 1024;
+/// Longest head `flows show` returns; past it the head is cut with a marker.
+pub const MAX_HEAD: usize = 256 * 1024;
+
+/// The fields of [`FlowRow`], which `--fields` may name.
+const ROW_FIELDS: &[&str] = &[
+    "id",
+    "method",
+    "host",
+    "path",
+    "status",
+    "size",
+    "type",
+    "time",
+    "length",
+    "time_ms",
+    "state",
+    "scheme",
+    "port",
+    "query",
+    "content_type",
+    "request_length",
+    "started_at",
+    "error",
+    "websocket",
+    "parent",
+];
+
+// ---- Errors -------------------------------------------------------------------
+
+fn query_error(error: QueryError) -> CommandError {
+    match error {
+        QueryError::BadCursor(_) => CommandError::usage("invalid-cursor", error.to_string())
+            .with_fix("teapot flows list --json"),
+        QueryError::BadOption(_) => {
+            CommandError::usage(reason::INVALID_ARGUMENTS, error.to_string())
+        }
+        QueryError::Open(teapot_store::open::OpenError::NotFound { .. }) => {
+            CommandError::usage("no-project", error.to_string()).with_fix("teapot projects init")
+        }
+        QueryError::Open(teapot_store::open::OpenError::Schema(_)) => {
+            CommandError::system("store-needs-migration", error.to_string())
+                .with_fix("teapot proxy start")
+        }
+        other => CommandError::system("store-unreadable", other.to_string())
+            .with_fix("teapot projects verify"),
+    }
+}
+
+fn selector_error(error: &SelectorError, verb: &str) -> CommandError {
+    match error {
+        SelectorError::Invalid(_) => CommandError::usage("invalid-selector", error.to_string())
+            .with_fix(format!("teapot flows {verb} @last")),
+        SelectorError::NoSuchFlow(_) | SelectorError::NotEnoughFlows { .. } => {
+            CommandError::usage("no-such-flow", error.to_string()).with_fix("teapot flows list")
+        }
+        SelectorError::NeedsTui => {
+            CommandError::usage("needs-tui", error.to_string()).with_fix("teapot flows list")
+        }
+        SelectorError::Sqlite(_) => CommandError::system("store-unreadable", error.to_string()),
+    }
+}
+
+fn open_reader(ctx: &impl ProjectCtx) -> Result<FlowReader, CommandError> {
+    let dir = existing(ctx)?;
+    FlowReader::open(&dir).map_err(query_error)
+}
+
+/// Single-quotes `word` for a POSIX shell, unless it needs no quotes.
+fn shell_word(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'-' | b'_' | b'.' | b'/' | b':' | b'@' | b',' | b'=' | b'+' | b'%'
+                )
+        });
+    if plain {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    }
+}
+
+fn words(terms: &[String]) -> String {
+    terms
+        .iter()
+        .map(|t| shell_word(t))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Parses the filter words. A parse error is a usage error that names the
+/// column, the offending text, the nearest valid name, and shows the filter
+/// with the offending text marked `»…«` (error messages are one line).
+fn parse_filter(terms: &[String], verb: &str) -> Result<Filter, CommandError> {
+    let source = terms.join(" ");
+    Filter::parse(&source).map_err(|e| filter_error(&source, &e, verb))
+}
+
+fn filter_error(source: &str, error: &ParseError, verb: &str) -> CommandError {
+    let report = error.report(source);
+    let mut message = format!(
+        "invalid filter at column {}: {}",
+        report.column, report.message
+    );
+    if let Some(suggestion) = &report.suggestion {
+        let _ = write!(message, "; did you mean `{suggestion}`?");
+    }
+    let (start, end) = (
+        error.span.start.min(source.len()),
+        error.span.end.min(source.len()),
+    );
+    if source.is_char_boundary(start) && source.is_char_boundary(end) && start <= end {
+        let _ = write!(
+            message,
+            " in: {}»{}«{}",
+            &source[..start],
+            &source[start..end],
+            &source[end..]
+        );
+    }
+    if let Some(help) = &report.help {
+        let _ = write!(message, " ({help})");
+    }
+    let fix = match &report.suggestion {
+        Some(suggestion)
+            if start < end && source.is_char_boundary(start) && source.is_char_boundary(end) =>
+        {
+            let fixed = format!("{}{suggestion}{}", &source[..start], &source[end..]);
+            format!("teapot flows {verb} {}", shell_word(&fixed))
+        }
+        _ => format!("teapot flows {verb} --help"),
+    };
+    CommandError::usage("invalid-filter", message).with_fix(fix)
+}
+
+fn check_fields(fields: &[String], verb: &str) -> Result<(), CommandError> {
+    if let Some(bad) = fields.iter().find(|f| !ROW_FIELDS.contains(&f.as_str())) {
+        return Err(CommandError::usage(
+            "unknown-field",
+            format!(
+                "flows {verb} has no field `{}`; it has: {}",
+                bad.chars().take(64).collect::<String>(),
+                ROW_FIELDS.join(", ")
+            ),
+        )
+        .with_fix(format!(
+            "teapot flows {verb} --fields id,method,host,path,status"
+        )));
+    }
+    Ok(())
+}
+
+// ---- Rows ---------------------------------------------------------------------
+
+/// A size for people: `0` to `1023`, then `1.2kb`, `3.4mb`, `1.1gb`.
+#[must_use]
+pub fn human_size(bytes: u64) -> String {
+    const UNITS: [(u64, &str); 3] = [(1 << 30, "gb"), (1 << 20, "mb"), (1 << 10, "kb")];
+    for (unit, name) in UNITS {
+        if bytes >= unit {
+            let tenths = (u128::from(bytes) * 10 + u128::from(unit) / 2) / u128::from(unit);
+            return format!("{}.{}{name}", tenths / 10, tenths % 10);
+        }
+    }
+    bytes.to_string()
+}
+
+/// A duration for people: `83ms`, `1.5s`, `30s`, `2m5s`.
+#[must_use]
+pub fn human_time(ms: u64) -> String {
+    if ms < 1000 {
+        return format!("{ms}ms");
+    }
+    if ms < 60_000 {
+        let tenths = (ms + 50) / 100;
+        return if tenths.is_multiple_of(10) {
+            format!("{}s", tenths / 10)
+        } else {
+            format!("{}.{}s", tenths / 10, tenths % 10)
+        };
+    }
+    let s = ms / 1000;
+    format!("{}m{}s", s / 60, s % 60)
+}
+
+/// The short type of a media type: `application/json` is `json`,
+/// `application/vnd.api+json` is `json`, `text/html` is `html`.
+#[must_use]
+pub fn short_type(content_type: &str) -> String {
+    let essence = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let sub = essence.split_once('/').map_or(essence.as_str(), |(_, s)| s);
+    let sub = sub.rsplit_once('+').map_or(sub, |(_, suffix)| suffix);
+    let sub = sub
+        .strip_prefix("x-")
+        .or_else(|| sub.strip_prefix("vnd."))
+        .unwrap_or(sub);
+    let short = match sub {
+        "javascript" | "ecmascript" => "js",
+        "x-www-form-urlencoded" | "www-form-urlencoded" => "form",
+        "plain" => "text",
+        "form-data" => "multipart",
+        "octet-stream" => "bin",
+        other => other,
+    };
+    short.chars().take(16).collect()
+}
+
+fn rfc3339(at: time::OffsetDateTime) -> String {
+    at.format(&Rfc3339).unwrap_or_default()
+}
+
+fn row(s: &Summary) -> FlowRow {
+    let time_ms = s.time_ns.map(|ns| ns / 1_000_000);
+    FlowRow {
+        id: s.id.0,
+        method: s.method.clone(),
+        host: s.host.clone(),
+        path: s.path.clone(),
+        status: s.status,
+        size: s.res_size.map(human_size),
+        kind: s.content_type.as_deref().map(short_type),
+        time: time_ms.map(human_time),
+        length: s.res_size,
+        time_ms,
+        state: s.state.clone(),
+        scheme: s.scheme.clone(),
+        port: s.port,
+        query: s.query.clone(),
+        content_type: s.content_type.clone(),
+        request_length: s.req_size,
+        started_at: rfc3339(s.started_at),
+        error: s.error.clone(),
+        websocket: s.websocket,
+        parent: s.parent.map(|p| p.0),
+    }
+}
+
+const fn sort_key(sort: SortBy) -> SortKey {
+    match sort {
+        SortBy::Id => SortKey::Id,
+        SortBy::Time => SortKey::Time,
+        SortBy::Size => SortKey::Size,
+        SortBy::Status => SortKey::Status,
+    }
+}
+
+/// The cursor just after `s` in `sort` order: its key as the store sorts it.
+fn cursor_at(s: &Summary, sort: SortBy) -> Cursor {
+    let signed = |v: Option<u64>| v.and_then(|v| i64::try_from(v).ok()).unwrap_or(-1);
+    let key = match sort {
+        SortBy::Id => i64::try_from(s.id.0).unwrap_or(i64::MAX),
+        SortBy::Time => signed(s.time_ns),
+        SortBy::Size => signed(s.res_size),
+        SortBy::Status => s.status.map_or(-1, i64::from),
+    };
+    Cursor { key, id: s.id }
+}
+
+/// `teapot flows list ...` with the same filter, sort, order and limit.
+fn list_command(args: &FlowsListArgs, after: Option<&Cursor>) -> String {
+    let mut out = "teapot flows list".to_owned();
+    if !args.filter.is_empty() {
+        out.push(' ');
+        out.push_str(&words(&args.filter));
+    }
+    if args.sort != SortBy::Id {
+        let _ = write!(out, " --sort {}", sort_name(args.sort));
+    }
+    if args.order == Order::Oldest {
+        out.push_str(" --order oldest");
+    }
+    if args.limit != DEFAULT_LIST_LIMIT {
+        let _ = write!(out, " --limit {}", args.limit);
+    }
+    if let Some(after) = after {
+        let _ = write!(out, " --after {after}");
+    }
+    out
+}
+
+const fn sort_name(sort: SortBy) -> &'static str {
+    match sort {
+        SortBy::Id => "id",
+        SortBy::Time => "time",
+        SortBy::Size => "size",
+        SortBy::Status => "status",
+    }
+}
+
+const fn stop_text(stop: Stop) -> &'static str {
+    match stop {
+        Stop::FlowLimit => "the limit of flows checked one by one",
+        Stop::BodyBudget => "the limit of body bytes read",
+    }
+}
+
+// ---- list -----------------------------------------------------------------------
+
+fn list(ctx: &impl ProjectCtx, args: &FlowsListArgs) -> Result<Reply<FlowsListed>, CommandError> {
+    check_fields(&args.fields, "list")?;
+    if args.limit == 0 || args.limit > MAX_LIST_LIMIT {
+        return Err(CommandError::usage(
+            reason::INVALID_ARGUMENTS,
+            format!("--limit must be 1 to {MAX_LIST_LIMIT}"),
+        )
+        .with_fix("teapot flows list --limit 50"));
+    }
+    let filter = parse_filter(&args.filter, "list")?;
+    let after = args
+        .after
+        .as_deref()
+        .map(str::parse::<Cursor>)
+        .transpose()
+        .map_err(query_error)?;
+    let reader = open_reader(ctx)?;
+    if args.count {
+        return count(&reader, &filter, args);
+    }
+    let limit = args.limit as usize;
+    let opts = ListOptions {
+        sort: sort_key(args.sort),
+        order: match args.order {
+            Order::Newest => teapot_store::query::Order::NewestFirst,
+            Order::Oldest => teapot_store::query::Order::OldestFirst,
+        },
+        after,
+        // One more than asked, to know whether there is a next page.
+        limit: limit + 1,
+        scan: ScanLimits::default(),
+    };
+    let mut page = reader.list(&filter, &opts).map_err(query_error)?;
+    let more = page.flows.len() > limit;
+    let next = if more {
+        page.flows.truncate(limit);
+        page.flows.last().map(|s| cursor_at(s, args.sort))
+    } else if page.scan.stopped.is_some() {
+        page.next
+    } else {
+        None
+    };
+    let rows: Vec<FlowRow> = page.flows.iter().map(row).collect();
+    let first = rows.first().map(|r| r.id);
+    let mut reply = Reply::new(FlowsListed::Rows(rows));
+    if let Some(stop) = page.scan.stopped {
+        let message = format!(
+            "this page stopped early at {} ({} flows checked); more flows may match",
+            stop_text(stop),
+            page.scan.checked_in_memory
+        );
+        let advice = Advice::new(AdviceLevel::Warn, "scan-stopped", message);
+        reply = reply.advise(match &next {
+            Some(c) => advice.with_command(list_command(args, Some(c))),
+            None => advice,
+        });
+    }
+    if page.scan.unreadable > 0 {
+        reply = reply.advise(
+            Advice::new(
+                AdviceLevel::Warn,
+                "unreadable-flows",
+                format!(
+                    "{} flows could not be read back and were left out",
+                    page.scan.unreadable
+                ),
+            )
+            .with_command("teapot projects verify"),
+        );
+    }
+    if let Some(c) = &next {
+        reply = reply.advise(
+            Advice::new(AdviceLevel::Info, "next-page", format!("after {c}"))
+                .with_command(list_command(args, Some(c))),
+        );
+    }
+    Ok(match first {
+        Some(id) => reply.next(format!("teapot flows show {id}")),
+        None => reply.advise(Advice::new(
+            AdviceLevel::Info,
+            "no-flows",
+            if args.filter.is_empty() && after.is_none() {
+                "no flows are captured yet; send traffic through the proxy"
+            } else {
+                "no flow matches"
+            },
+        )),
+    })
+}
+
+fn count(
+    reader: &FlowReader,
+    filter: &Filter,
+    args: &FlowsListArgs,
+) -> Result<Reply<FlowsListed>, CommandError> {
+    let c = reader
+        .count(filter, ScanLimits::default())
+        .map_err(query_error)?;
+    let reply = Reply::new(FlowsListed::Count(FlowCount {
+        matched: c.matched,
+        at_most: c.at_most,
+        complete: c.complete,
+    }));
+    Ok(if c.complete {
+        reply
+    } else {
+        let why = c.scan.stopped.map_or("a limit", stop_text);
+        reply.advise(
+            Advice::new(
+                AdviceLevel::Warn,
+                "count-incomplete",
+                format!(
+                    "at least {} and at most {} flows match: the count stopped at {why}",
+                    c.matched, c.at_most
+                ),
+            )
+            .with_command(list_command(
+                &FlowsListArgs {
+                    count: false,
+                    ..args.clone()
+                },
+                None,
+            )),
+        )
+    })
+}
+
+// ---- show -----------------------------------------------------------------------
+
+fn lossy(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// One header value for a head, cut at [`MAX_HEADER_VALUE`] with a marker.
+fn head_value(value: &[u8]) -> Cow<'_, str> {
+    if value.len() <= MAX_HEADER_VALUE {
+        return String::from_utf8_lossy(value);
+    }
+    let shown = String::from_utf8_lossy(&value[..MAX_HEADER_VALUE]);
+    Cow::Owned(format!(
+        "{shown}…[cut: {} of {} bytes shown]",
+        MAX_HEADER_VALUE,
+        value.len()
+    ))
+}
+
+/// A head as text: the first line, then `Name: value` lines. Bounded by
+/// [`MAX_HEAD`]; `cut` is set when something was left out.
+fn head_text(first: String, headers: &Headers, cut: &mut bool) -> String {
+    let mut out = first;
+    for h in headers {
+        if out.len() >= MAX_HEAD {
+            *cut = true;
+            let _ = write!(out, "\n…[cut: the head is longer than {MAX_HEAD} bytes]");
+            break;
+        }
+        let value = head_value(h.value());
+        *cut |= h.value().len() > MAX_HEADER_VALUE;
+        let _ = write!(out, "\n{}: {value}", String::from_utf8_lossy(h.name()));
+    }
+    out
+}
+
+fn request_first_line(r: &Request) -> String {
+    r.line.as_ref().map_or_else(
+        || "(no request line)".to_owned(),
+        |l| {
+            format!(
+                "{} {} {}",
+                lossy(l.method.as_bytes()),
+                lossy(l.target.as_bytes()),
+                lossy(l.version.as_bytes())
+            )
+        },
+    )
+}
+
+fn response_first_line(r: &Response) -> String {
+    r.line.as_ref().map_or_else(
+        || "(no status line)".to_owned(),
+        |l| {
+            format!(
+                "{} {} {}",
+                lossy(l.version.as_bytes()),
+                l.status,
+                lossy(l.reason.as_bytes())
+            )
+        },
+    )
+}
+
+/// The URL of the request: the destination and the origin-form target, or
+/// the target as sent when it is already absolute.
+fn url_of(flow: &Flow) -> Option<String> {
+    let target = flow
+        .request
+        .line
+        .as_ref()
+        .map(|l| lossy(l.target.as_bytes()));
+    let Some(d) = &flow.destination else {
+        return target;
+    };
+    let default_port = match d.scheme.as_str() {
+        "https" => 443,
+        _ => 80,
+    };
+    let host = if d.host.contains(':') {
+        format!("[{}]", d.host)
+    } else {
+        d.host.clone()
+    };
+    let authority = if d.port == default_port {
+        host
+    } else {
+        format!("{host}:{}", d.port)
+    };
+    match target {
+        Some(t) if t.starts_with('/') => Some(format!("{}://{authority}{t}", d.scheme)),
+        Some(t) if t.contains("://") => Some(t),
+        _ => Some(format!("{}://{authority}/", d.scheme)),
+    }
+}
+
+fn duration_ms(flow: &Flow) -> Option<u64> {
+    let end = flow.response.as_ref()?.timing.body_done?;
+    let d = end - flow.request.timing.start;
+    u64::try_from(d.whole_milliseconds()).ok()
+}
+
+const fn coding_name(c: Coding) -> &'static str {
+    match c {
+        Coding::Gzip => "gzip",
+        Coding::Deflate => "deflate",
+        Coding::Brotli => "br",
+        Coding::Zstd => "zstd",
+    }
+}
+
+fn decoding_text(d: &Decoding) -> String {
+    match d {
+        Decoding::AsStored => "as-stored".to_owned(),
+        Decoding::Decoded { status, codings } => {
+            let names: Vec<&str> = codings.iter().map(|c| coding_name(*c)).collect();
+            match status {
+                Status::Complete | Status::Truncated { .. } => {
+                    format!("decoded:{}", names.join(","))
+                }
+                Status::Malformed { coding, .. } => {
+                    format!("decode-stopped:malformed-{}", coding_name(*coding))
+                }
+                Status::WindowTooLarge { coding, .. } => {
+                    format!("decode-stopped:window-too-large-{}", coding_name(*coding))
+                }
+            }
+        }
+        Decoding::Unsupported { reason } => {
+            format!(
+                "unsupported:{}",
+                reason.chars().take(120).collect::<String>()
+            )
+        }
+    }
+}
+
+/// The warnings for a body that was not captured whole.
+fn capture_advice(id: FlowId, side: &str, body: &Body) -> Vec<Advice> {
+    let mut advice = Vec::new();
+    match body.completeness {
+        Completeness::Complete => {}
+        Completeness::Truncated => advice.push(Advice::new(
+            AdviceLevel::Warn,
+            "body-truncated",
+            format!(
+                "flow {id}: the {side} body was cut at capture: {} bytes were kept of {}",
+                body.captured_len,
+                body.observed_len
+                    .map_or_else(|| "more".to_owned(), |n| n.to_string())
+            ),
+        )),
+        Completeness::Interrupted => advice.push(Advice::new(
+            AdviceLevel::Warn,
+            "body-interrupted",
+            format!(
+                "flow {id}: the {side} body ended early: {} bytes were received",
+                body.captured_len
+            ),
+        )),
+    }
+    advice
+}
+
+/// The command for the rest of a cut body, and the warning that says so.
+fn cut_advice(
+    id: FlowId,
+    side: &str,
+    args: &FlowsShowArgs,
+    got: &teapot_store::query::BodyBytes,
+    decoding: &str,
+) -> (String, Advice) {
+    let rest = if args.max_body < MAX_SHOW_BODY && got.stored_len <= MAX_SHOW_BODY {
+        format!("teapot flows show {id} --part {side} --max-body {MAX_SHOW_BODY}")
+    } else {
+        format!("teapot flows export {id} --as raw --part {side} --output /tmp/flow-{id}.http")
+    };
+    let warning = Advice::new(
+        AdviceLevel::Warn,
+        "body-cut",
+        format!(
+            "flow {id}: the {side} body is cut: {} bytes shown of {} captured ({decoding})",
+            got.bytes.len(),
+            got.stored_len,
+        ),
+    )
+    .with_command(rest.clone());
+    (rest, warning)
+}
+
+/// What a body view gives back: its text or base64, its info, and advice.
+struct BodyView {
+    text: Option<String>,
+    base64: Option<String>,
+    info: BodyInfo,
+    advice: Vec<Advice>,
+}
+
+/// Which message, for the words of a command.
+const fn part_word(kind: MessageKind) -> &'static str {
+    match kind {
+        MessageKind::Request | MessageKind::RequestSent => "request",
+        MessageKind::Response | MessageKind::ResponseSent => "response",
+    }
+}
+
+fn body_view(
+    reader: &FlowReader,
+    id: FlowId,
+    kind: MessageKind,
+    headers: &Headers,
+    body: &Body,
+    args: &FlowsShowArgs,
+) -> Result<BodyView, CommandError> {
+    let side = part_word(kind);
+    let content_type = headers.get(b"content-type").map(lossy);
+    let capture = body.completeness.as_str().to_owned();
+    let mut info = BodyInfo {
+        kind: "unknown".to_owned(),
+        content_type,
+        captured: body.captured_len,
+        observed: body.observed_len,
+        shown: 0,
+        capture,
+        decoding: "as-stored".to_owned(),
+        whole: false,
+        binary: false,
+        omitted: None,
+        rest: None,
+    };
+    let mut advice = capture_advice(id, side, body);
+    let max = usize::try_from(args.max_body).unwrap_or(MAX_BODY_READ);
+    let Some(got) = reader
+        .read_body(
+            id,
+            kind,
+            BodyRead {
+                decode: !args.raw,
+                max_bytes: max,
+            },
+        )
+        .map_err(query_error)?
+    else {
+        info.omitted = Some("the body is not in the store".to_owned());
+        return Ok(BodyView {
+            text: None,
+            base64: None,
+            info,
+            advice,
+        });
+    };
+    info.decoding = decoding_text(&got.decoding);
+    let verdict = sniff::sniff_message(headers, &got.bytes);
+    verdict.kind.name().clone_into(&mut info.kind);
+    let empty = got.bytes.is_empty();
+    info.binary = !empty && !verdict.kind.is_text();
+    let mut text = None;
+    let mut base64 = None;
+    let mut included = true;
+    if info.binary {
+        if args.binary {
+            base64 = Some(STANDARD.encode(&got.bytes));
+        } else {
+            included = false;
+            let rest = format!("teapot flows show {id} --part {side} --binary --json");
+            info.omitted = Some(format!(
+                "binary ({}) body: left out of text; --binary includes it as base64",
+                info.kind
+            ));
+            advice.push(
+                Advice::new(
+                    AdviceLevel::Info,
+                    "body-binary",
+                    format!(
+                        "flow {id}: the {side} body is binary ({}, {} bytes) and is not shown",
+                        info.kind, got.stored_len
+                    ),
+                )
+                .with_command(rest.clone()),
+            );
+            info.rest = Some(rest);
+        }
+    } else {
+        // Text: in its charset, without a byte order mark. A charset
+        // decode can only grow by a bounded factor.
+        let limit = got.bytes.len().saturating_mul(3).saturating_add(4);
+        let decoded = verdict
+            .text(&got.bytes, limit)
+            .map_or_else(|| lossy(&got.bytes), |t| t.text);
+        text = Some(decoded);
+    }
+    if included {
+        info.shown = got.bytes.len() as u64;
+    }
+    info.whole = included && !got.cut && body.completeness == Completeness::Complete;
+    if included && got.cut {
+        let (rest, warning) = cut_advice(id, side, args, &got, &info.decoding);
+        advice.push(warning);
+        info.rest = Some(rest);
+    }
+    Ok(BodyView {
+        text,
+        base64,
+        info,
+        advice,
+    })
+}
+
+/// The summary part of `flows show`, with no heads or bodies yet.
+fn summary_detail(flow: &Flow, id: FlowId, selector: Selector) -> FlowDetail {
+    FlowDetail {
+        id: id.0,
+        selector: (!matches!(selector, Selector::Id(_))).then(|| selector.to_string()),
+        state: flow.state.as_str().to_owned(),
+        origin: flow.origin.as_str().to_owned(),
+        method: flow
+            .request
+            .line
+            .as_ref()
+            .map(|l| lossy(l.method.as_bytes())),
+        url: url_of(flow),
+        status: flow
+            .response
+            .as_ref()
+            .and_then(|r| r.line.as_ref())
+            .map(|l| l.status),
+        reason: flow
+            .response
+            .as_ref()
+            .and_then(|r| r.line.as_ref())
+            .map(|l| lossy(l.reason.as_bytes())),
+        started_at: rfc3339(flow.request.timing.start),
+        time_ms: duration_ms(flow),
+        error: flow.error.clone(),
+        tags: flow.annotations.tags.iter().cloned().collect(),
+        websocket_messages: flow.websocket.as_ref().map(|m| m.len() as u64),
+        request_head: None,
+        request_body: None,
+        request_body_base64: None,
+        request_body_info: None,
+        response_head: None,
+        response_body: None,
+        response_body_base64: None,
+        response_body_info: None,
+    }
+}
+
+/// The warning for a head shown in part.
+fn head_cut_advice(id: FlowId) -> Advice {
+    Advice::new(
+        AdviceLevel::Warn,
+        "head-cut",
+        format!("flow {id}: a header value or head is too long to show whole"),
+    )
+    .with_command(format!(
+        "teapot flows export {id} --as raw --output /tmp/flow-{id}.http"
+    ))
+}
+
+/// `--max-body` within 1 to [`MAX_SHOW_BODY`].
+fn check_max_body(args: &FlowsShowArgs) -> Result<(), CommandError> {
+    if args.max_body == 0 || args.max_body > MAX_SHOW_BODY {
+        return Err(CommandError::usage(
+            reason::INVALID_ARGUMENTS,
+            format!("--max-body must be 1 to {MAX_SHOW_BODY}"),
+        )
+        .with_fix(format!(
+            "teapot flows show {} --max-body {DEFAULT_MAX_BODY}",
+            shell_word(&args.flow)
+        )));
+    }
+    Ok(())
+}
+
+fn show(ctx: &impl ProjectCtx, args: &FlowsShowArgs) -> Result<Reply<FlowDetail>, CommandError> {
+    check_max_body(args)?;
+    let selector: Selector = args.flow.parse().map_err(|e| selector_error(&e, "show"))?;
+    let reader = open_reader(ctx)?;
+    let id =
+        selector::resolve(reader.connection(), selector).map_err(|e| selector_error(&e, "show"))?;
+    let flow = reader
+        .get(id)
+        .map_err(query_error)?
+        .ok_or_else(|| selector_error(&SelectorError::NoSuchFlow(id), "show"))?;
+    let heads = matches!(
+        args.part,
+        Part::All | Part::Request | Part::Response | Part::Headers
+    );
+    let bodies = matches!(
+        args.part,
+        Part::All | Part::Request | Part::Response | Part::Body
+    );
+    let want_request = !matches!(args.part, Part::Response);
+    let want_response = !matches!(args.part, Part::Request);
+
+    let mut detail = summary_detail(&flow, id, selector);
+    let mut advice = Vec::new();
+    let mut head_cut = false;
+    if want_request && heads {
+        detail.request_head = Some(head_text(
+            request_first_line(&flow.request),
+            &flow.request.headers,
+            &mut head_cut,
+        ));
+    }
+    if want_request
+        && bodies
+        && let Some(body) = &flow.request.body
+    {
+        let v = body_view(
+            &reader,
+            id,
+            MessageKind::Request,
+            &flow.request.headers,
+            body,
+            args,
+        )?;
+        detail.request_body = v.text;
+        detail.request_body_base64 = v.base64;
+        detail.request_body_info = Some(v.info);
+        advice.extend(v.advice);
+    }
+    if let Some(response) = &flow.response {
+        if want_response && heads {
+            detail.response_head = Some(head_text(
+                response_first_line(response),
+                &response.headers,
+                &mut head_cut,
+            ));
+        }
+        if want_response
+            && bodies
+            && let Some(body) = &response.body
+        {
+            let v = body_view(
+                &reader,
+                id,
+                MessageKind::Response,
+                &response.headers,
+                body,
+                args,
+            )?;
+            detail.response_body = v.text;
+            detail.response_body_base64 = v.base64;
+            detail.response_body_info = Some(v.info);
+            advice.extend(v.advice);
+        }
+    } else if want_response {
+        advice.push(Advice::new(
+            AdviceLevel::Info,
+            "no-response",
+            format!("flow {id} has no response ({})", flow.state),
+        ));
+    }
+    if head_cut {
+        advice.push(head_cut_advice(id));
+    }
+    let mut reply = Reply::new(detail);
+    if !matches!(selector, Selector::Id(_)) {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Info,
+            "resolved",
+            format!("{selector} is flow {id}"),
+        ));
+    }
+    for a in advice {
+        reply = reply.advise(a);
+    }
+    Ok(reply.next(format!("teapot flows export {id} --as curl")))
+}
+
+// ---- export ---------------------------------------------------------------------
+
+/// A path argument: relative to the caller's directory offline; an engine
+/// (whose working directory is not the caller's) takes absolute paths only.
+fn output_path(ctx: &impl ProjectCtx, arg: &str) -> Result<PathBuf, CommandError> {
+    let path = Path::new(arg);
+    if path.is_absolute() {
+        return Ok(path.to_owned());
+    }
+    if !ctx.relative_paths_ok() {
+        return Err(CommandError::usage(
+            "absolute-path-needed",
+            format!(
+                "`{}` is relative, and the engine runs in another directory",
+                arg.chars().take(256).collect::<String>()
+            ),
+        )
+        .with_fix("teapot flows export <flow> --output /absolute/path"));
+    }
+    let cwd = std::env::current_dir()
+        .map_err(|e| CommandError::system("cwd-unreadable", e.to_string()))?;
+    Ok(cwd.join(path))
+}
+
+fn export_error(error: &ExportError) -> CommandError {
+    match error {
+        ExportError::NoFlows => CommandError::usage("nothing-to-export", error.to_string())
+            .with_fix("teapot flows list"),
+        ExportError::OneFlowOnly(_) => CommandError::usage("one-flow-only", error.to_string())
+            .with_fix("teapot flows export @last --as raw"),
+        ExportError::NoSuchPart { flow, .. } => {
+            CommandError::usage("no-such-part", error.to_string())
+                .with_fix(format!("teapot flows show {flow} --part headers"))
+        }
+        _ => CommandError::system("export-failed", error.to_string()),
+    }
+}
+
+/// The flows `flows export` names: selectors when every word is one,
+/// otherwise a filter (newest first, at most `limit`).
+fn export_ids(
+    reader: &FlowReader,
+    args: &FlowsExportArgs,
+    reply_advice: &mut Vec<Advice>,
+) -> Result<Vec<FlowId>, CommandError> {
+    let selectors: Option<Vec<Selector>> = args
+        .flows
+        .iter()
+        .map(|w| w.parse::<Selector>().ok())
+        .collect();
+    match selectors {
+        Some(selectors) if !selectors.is_empty() => {
+            let mut ids = Vec::with_capacity(selectors.len());
+            for s in selectors {
+                let id = selector::resolve(reader.connection(), s)
+                    .map_err(|e| selector_error(&e, "export"))?;
+                if !matches!(s, Selector::Id(_)) {
+                    reply_advice.push(Advice::new(
+                        AdviceLevel::Info,
+                        "resolved",
+                        format!("{s} is flow {id}"),
+                    ));
+                }
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            if ids.len() > MAX_EXPORT_LIMIT as usize {
+                return Err(CommandError::usage(
+                    "too-many-flows",
+                    format!("at most {MAX_EXPORT_LIMIT} flows per export"),
+                ));
+            }
+            Ok(ids)
+        }
+        _ => {
+            if args.flows.is_empty() {
+                return Err(CommandError::usage(
+                    "nothing-to-export",
+                    "name the flows to export: IDs, @last, @-n, or a filter",
+                )
+                .with_fix("teapot flows export @last"));
+            }
+            let filter = parse_filter(&args.flows, "export")?;
+            let page = reader
+                .list(
+                    &filter,
+                    &ListOptions {
+                        limit: args.limit as usize,
+                        ..ListOptions::default()
+                    },
+                )
+                .map_err(query_error)?;
+            if page.scan.stopped.is_some() || page.next.is_some() {
+                reply_advice.push(Advice::new(
+                    AdviceLevel::Warn,
+                    "export-partial",
+                    format!(
+                        "more flows may match than the {} exported (--limit, or the check stopped)",
+                        page.flows.len()
+                    ),
+                ));
+            }
+            if page.flows.is_empty() {
+                return Err(CommandError::usage(
+                    "no-flow-matches",
+                    "no flow matches the filter, so there is nothing to export",
+                )
+                .with_fix("teapot flows list"));
+            }
+            Ok(page.flows.iter().map(|s| s.id).collect())
+        }
+    }
+}
+
+/// Writes the export to `path` (mode 0600), or puts it in the result.
+fn deliver(
+    format: export::Format,
+    ids: &[FlowId],
+    redacted: bool,
+    bytes: Vec<u8>,
+    path: Option<PathBuf>,
+    advice: &mut Vec<Advice>,
+) -> Result<ExportResult, CommandError> {
+    let mut result = ExportResult {
+        format: format.as_str().to_owned(),
+        flows: ids.iter().map(|id| id.0).collect(),
+        redacted,
+        bytes: bytes.len() as u64,
+        path: None,
+        mode: None,
+        content: None,
+        content_base64: None,
+    };
+    if let Some(path) = path {
+        write_private_file(&path, &bytes).map_err(|e| {
+            CommandError::system(
+                "export-write-failed",
+                format!("cannot write {}: {e}", path.display()),
+            )
+        })?;
+        result.path = Some(path.display().to_string());
+        result.mode = Some("0600".to_owned());
+    } else {
+        match String::from_utf8(bytes) {
+            Ok(text) => result.content = Some(text),
+            Err(e) => {
+                result.content_base64 = Some(STANDARD.encode(e.as_bytes()));
+                advice.push(
+                    Advice::new(
+                        AdviceLevel::Info,
+                        "binary-export",
+                        "the export is not text, so it is given as base64; write the bytes to a file with --output",
+                    )
+                    .with_command(format!(
+                        "teapot flows export {} --as {} --output /tmp/export.bin",
+                        result.flows.first().copied().unwrap_or_default(),
+                        format.as_str()
+                    )),
+                );
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn export_flows(
+    ctx: &impl ProjectCtx,
+    args: &FlowsExportArgs,
+) -> Result<Reply<ExportResult>, CommandError> {
+    if args.limit == 0 || args.limit > MAX_EXPORT_LIMIT {
+        return Err(CommandError::usage(
+            reason::INVALID_ARGUMENTS,
+            format!("--limit must be 1 to {MAX_EXPORT_LIMIT}"),
+        )
+        .with_fix(format!(
+            "teapot flows export --limit {DEFAULT_EXPORT_LIMIT}"
+        )));
+    }
+    let path = args
+        .output
+        .as_deref()
+        .map(|p| output_path(ctx, p))
+        .transpose()?;
+    let reader = open_reader(ctx)?;
+    let mut advice = Vec::new();
+    let ids = export_ids(&reader, args, &mut advice)?;
+    let format = match args.format {
+        ExportFormat::Har => export::Format::Har,
+        ExportFormat::Curl => export::Format::Curl,
+        ExportFormat::Httpie => export::Format::Httpie,
+        ExportFormat::Raw => export::Format::Raw,
+    };
+    if format == export::Format::Raw && ids.len() > 1 {
+        return Err(export_error(&ExportError::OneFlowOnly(format)));
+    }
+    let mut flows = Vec::with_capacity(ids.len());
+    for id in &ids {
+        let flow = reader
+            .get(*id)
+            .map_err(query_error)?
+            .ok_or_else(|| selector_error(&SelectorError::NoSuchFlow(*id), "export"))?;
+        let bodies = export::load_bodies(&reader, &flow).map_err(query_error)?;
+        flows.push((flow, bodies));
+    }
+    let items: Vec<ExportItem<'_>> = flows
+        .iter()
+        .map(|(flow, bodies)| ExportItem { flow, bodies })
+        .collect();
+    let mut options = ExportOptions::for_format(format);
+    if args.no_redact {
+        options = options.no_redact();
+    }
+    if args.omit_bodies {
+        options.har_bodies = BodyPolicy::Omit;
+    }
+    options.raw_part = match args.part {
+        ExportPart::Request => RawPart::Best,
+        ExportPart::RequestReceived => RawPart::Request,
+        ExportPart::Response => RawPart::Response,
+        ExportPart::ResponseSent => RawPart::ResponseSent,
+    };
+    let redacted = options.redactor.is_some();
+    let rendered = export::render(format, &items, &options).map_err(|e| export_error(&e))?;
+    if let Some(notice) = format.completeness_notice(redacted) {
+        // The notice is written for a stderr line of its own ("note: ...");
+        // advice already carries its level.
+        let notice = notice.strip_prefix("note: ").unwrap_or(notice);
+        advice.push(Advice::new(AdviceLevel::Warn, "not-redacted", notice));
+    }
+    for note in &rendered.notes {
+        advice.push(Advice::new(AdviceLevel::Warn, "export-note", note.clone()));
+    }
+    let result = deliver(format, &ids, redacted, rendered.bytes, path, &mut advice)?;
+    let mut reply = Reply::new(result);
+    for a in advice {
+        reply = reply.advise(a);
+    }
+    Ok(reply)
+}
+
+// ---- tail -----------------------------------------------------------------------
+
+/// The filter's view of a stored flow: bodies are read from the store when a
+/// term asks for one, the way the store's own residual check reads them.
+struct StoredBodies<'a> {
+    reader: &'a FlowReader,
+    /// Per side: `None` until read.
+    cache: RefCell<[Option<Stored>; 2]>,
+}
+
+/// What a stored body gave the matcher.
+#[derive(Clone)]
+enum Stored {
+    Unavailable,
+    Binary,
+    Text(String),
+}
+
+impl FlowContext for StoredBodies<'_> {
+    fn body_text<'b>(&'b self, flow: &'b Flow, side: BodySide, max: usize) -> BodyText<'b> {
+        let (body, headers, kind) = match side {
+            BodySide::Request => (
+                flow.request.body.as_ref(),
+                &flow.request.headers,
+                MessageKind::Request,
+            ),
+            BodySide::Response => match &flow.response {
+                Some(r) => (r.body.as_ref(), &r.headers, MessageKind::Response),
+                None => return BodyText::Absent,
+            },
+        };
+        let Some(body) = body else {
+            return BodyText::Absent;
+        };
+        if let BodyRef::Bytes(_) = &body.content {
+            return inline_body_text(flow, side, max);
+        }
+        let slot = usize::from(side == BodySide::Response);
+        let cached = self.cache.borrow()[slot].clone();
+        let stored = cached.unwrap_or_else(|| {
+            // A coded body is decoded from all its stored bytes (the read
+            // bound); a plain one is read up to `max`.
+            let want = if headers.contains(b"content-encoding") {
+                MAX_BODY_READ
+            } else {
+                max.min(MAX_BODY_READ)
+            };
+            let read = self.reader.read_body(
+                flow.id,
+                kind,
+                BodyRead {
+                    decode: false,
+                    max_bytes: want,
+                },
+            );
+            let stored = match read {
+                Ok(Some(b)) => {
+                    let scratch = scratch_flow(side, headers.clone(), b.bytes);
+                    match inline_body_text(&scratch, side, max) {
+                        BodyText::Text(t) => Stored::Text(t.into_owned()),
+                        BodyText::Binary => Stored::Binary,
+                        BodyText::Absent | BodyText::Unavailable => Stored::Unavailable,
+                    }
+                }
+                _ => Stored::Unavailable,
+            };
+            self.cache.borrow_mut()[slot] = Some(stored.clone());
+            stored
+        });
+        match stored {
+            Stored::Unavailable => BodyText::Unavailable,
+            Stored::Binary => BodyText::Binary,
+            Stored::Text(t) => BodyText::Text(Cow::Owned(t)),
+        }
+    }
+}
+
+/// A flow holding one message's headers and body bytes, for
+/// [`inline_body_text`].
+fn scratch_flow(side: BodySide, headers: Headers, bytes: Vec<u8>) -> Flow {
+    // A fixed instant, not a clock read: the scratch flow's timing is never
+    // looked at.
+    let timing = Timing::starting(time::OffsetDateTime::new_utc(
+        time::Date::MIN,
+        time::Time::MIDNIGHT,
+    ));
+    let body = Some(Body::complete_bytes(bytes));
+    let mut request = Request {
+        line: None,
+        headers: Headers::default(),
+        body: None,
+        trailers: None,
+        raw_head: WireBytes::default(),
+        anomalies: Vec::new(),
+        timing: timing.clone(),
+    };
+    let response = match side {
+        BodySide::Request => {
+            request.headers = headers;
+            request.body = body;
+            None
+        }
+        BodySide::Response => Some(Response {
+            line: None,
+            headers,
+            body,
+            trailers: None,
+            raw_head: WireBytes::default(),
+            anomalies: Vec::new(),
+            timing,
+        }),
+    };
+    Flow {
+        id: FlowId(0),
+        state: FlowState::Complete,
+        origin: Origin::Proxy,
+        parent: None,
+        provenance: Provenance::Originated,
+        destination: None,
+        connection: ConnectionFacts::default(),
+        request,
+        request_sent: None,
+        response,
+        response_sent: None,
+        tunnel: None,
+        websocket: None,
+        error: None,
+        annotations: Annotations::default(),
+    }
+}
+
+/// The state of one `flows tail`: what it filters on, and what it has sent.
+struct Tail<'a> {
+    reader: FlowReader,
+    filter_words: &'a [String],
+    matcher: Option<Matcher>,
+    scratch: Scratch,
+    sent_ids: HashSet<u64>,
+    order: VecDeque<u64>,
+    sent: u64,
+    recovered: u64,
+    gaps: u64,
+    last: Option<u64>,
+    max: Option<u64>,
+}
+
+/// Where `tail` sends its items: the registry's [`Items`], or a test's.
+pub(crate) trait TailOut: Send {
+    /// Sends one item; false when the receiver has gone.
+    fn put(&mut self, item: &TailItem) -> bool;
+}
+
+impl TailOut for Items<'_, TailItem> {
+    fn put(&mut self, item: &TailItem) -> bool {
+        self.send(item).is_ok()
+    }
+}
+
+/// What sending one item did.
+enum Sent {
+    Ok,
+    Max,
+    Gone,
+}
+
+impl<'a> Tail<'a> {
+    fn new(
+        reader: FlowReader,
+        filter_words: &'a [String],
+        filter: &Filter,
+        max: Option<u64>,
+    ) -> Self {
+        Self {
+            reader,
+            filter_words,
+            matcher: filter.root.is_some().then(|| Matcher::new(filter)),
+            scratch: Scratch::new(),
+            sent_ids: HashSet::new(),
+            order: VecDeque::new(),
+            sent: 0,
+            recovered: 0,
+            gaps: 0,
+            last: None,
+            max,
+        }
+    }
+
+    fn remember(&mut self, id: u64) {
+        if self.sent_ids.insert(id) {
+            self.order.push_back(id);
+            if self.order.len() > REMEMBER
+                && let Some(old) = self.order.pop_front()
+            {
+                self.sent_ids.remove(&old);
+            }
+        }
+    }
+
+    /// The row of finished flow `id` when it matches and was not sent yet.
+    fn matching_row(&mut self, id: FlowId) -> Result<Option<FlowRow>, CommandError> {
+        self.last = Some(self.last.map_or(id.0, |l| l.max(id.0)));
+        if self.sent_ids.contains(&id.0) {
+            return Ok(None);
+        }
+        let Some(flow) = self.reader.get(id).map_err(query_error)? else {
+            return Ok(None);
+        };
+        if !flow.state.is_final() {
+            return Ok(None);
+        }
+        if let Some(matcher) = &self.matcher {
+            let ctx = StoredBodies {
+                reader: &self.reader,
+                cache: RefCell::new([None, None]),
+            };
+            if !matcher.matches_with(&mut self.scratch, &flow, &ctx) {
+                return Ok(None);
+            }
+        }
+        Ok(summary_of(&self.reader, id)?.map(|s| row(&s)))
+    }
+
+    fn send(&mut self, id: FlowId, items: &mut impl TailOut) -> Result<Sent, CommandError> {
+        if self.max.is_some_and(|m| self.sent >= m) {
+            return Ok(Sent::Max);
+        }
+        let Some(r) = self.matching_row(id)? else {
+            return Ok(Sent::Ok);
+        };
+        if !items.put(&TailItem::Flow(Box::new(r))) {
+            return Ok(Sent::Gone);
+        }
+        self.remember(id.0);
+        self.sent += 1;
+        Ok(if self.max.is_some_and(|m| self.sent >= m) {
+            Sent::Max
+        } else {
+            Sent::Ok
+        })
+    }
+
+    /// The finished flows with IDs in `from..=to`, ascending, at most `cap`
+    /// (and one more, to tell that there are more).
+    fn finished_between(
+        &self,
+        from: u64,
+        to: u64,
+        cap: usize,
+    ) -> Result<Vec<FlowId>, CommandError> {
+        let to_i = i64::try_from(to).unwrap_or(i64::MAX);
+        let from_i = i64::try_from(from).unwrap_or(i64::MAX);
+        let cap_i = i64::try_from(cap + 1).unwrap_or(i64::MAX);
+        let conn = self.reader.connection();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id FROM flows WHERE id >= ?1 AND id <= ?2 \
+                 AND state NOT IN ('live', 'intercepted') ORDER BY id LIMIT ?3",
+            )
+            .map_err(|e| query_error(QueryError::Sqlite(e)))?;
+        let ids = stmt
+            .query_map((from_i, to_i, cap_i), |r| r.get::<_, i64>(0))
+            .map_err(|e| query_error(QueryError::Sqlite(e)))?
+            .filter_map(Result::ok)
+            .filter_map(FlowId::from_rowid)
+            .collect();
+        Ok(ids)
+    }
+
+    fn continue_command(&self, after: u64) -> String {
+        let mut out = "teapot flows list".to_owned();
+        if !self.filter_words.is_empty() {
+            out.push(' ');
+            out.push_str(&words(self.filter_words));
+        }
+        let _ = write!(out, " --order oldest --after {after}");
+        out
+    }
+
+    /// Sends the finished flows in `from..=to` (at most `cap`); past the cap,
+    /// a gap item. Counts them as recovered when `recovering`.
+    fn catch_up(
+        &mut self,
+        from: u64,
+        to: u64,
+        cap: usize,
+        recovering: bool,
+        missed: u64,
+        items: &mut impl TailOut,
+    ) -> Result<Sent, CommandError> {
+        let ids = self.finished_between(from, to, cap)?;
+        let more = ids.len() > cap;
+        for id in ids.iter().take(cap) {
+            if recovering && !self.sent_ids.contains(&id.0) {
+                self.recovered += 1;
+            }
+            match self.send(*id, items)? {
+                Sent::Ok => {}
+                other => return Ok(other),
+            }
+        }
+        if more {
+            let after = ids.get(cap - 1).map_or(from, |id| id.0);
+            self.gaps += 1;
+            let gap = TailGap {
+                missed,
+                first: Some(after + 1),
+                last: (to != u64::MAX).then_some(to),
+                command: Some(self.continue_command(after)),
+            };
+            if !items.put(&TailItem::Gap(gap)) {
+                return Ok(Sent::Gone);
+            }
+        }
+        Ok(Sent::Ok)
+    }
+
+    /// A bus gap: re-read its flows, or report it.
+    fn gap(
+        &mut self,
+        gap: &Gap,
+        recover: bool,
+        items: &mut impl TailOut,
+    ) -> Result<Sent, CommandError> {
+        let Some((lo, hi)) = gap.flows else {
+            // No stored flow was in it: nothing a client could re-read.
+            return Ok(Sent::Ok);
+        };
+        if recover {
+            return self.catch_up(lo.0, hi.0, RECOVER_MAX, true, gap.missed, items);
+        }
+        self.gaps += 1;
+        let item = TailItem::Gap(TailGap {
+            missed: gap.missed,
+            first: Some(lo.0),
+            last: Some(hi.0),
+            command: Some(self.continue_command(lo.0.saturating_sub(1))),
+        });
+        Ok(if items.put(&item) {
+            Sent::Ok
+        } else {
+            Sent::Gone
+        })
+    }
+
+    fn end(&self, ended: &str) -> TailEnd {
+        TailEnd {
+            sent: self.sent,
+            recovered: self.recovered,
+            gaps: self.gaps,
+            ended: ended.to_owned(),
+            last: self.last,
+        }
+    }
+}
+
+/// The summary row of flow `id`: the newest row at or below it, with no
+/// filter, is it (an index seek).
+fn summary_of(reader: &FlowReader, id: FlowId) -> Result<Option<Summary>, CommandError> {
+    let next = id.0.saturating_add(1);
+    let page = reader
+        .list(
+            &Filter {
+                source: String::new(),
+                root: None,
+            },
+            &ListOptions {
+                after: Some(Cursor {
+                    key: i64::try_from(next).unwrap_or(i64::MAX),
+                    id: FlowId(next),
+                }),
+                limit: 1,
+                ..ListOptions::default()
+            },
+        )
+        .map_err(query_error)?;
+    Ok(page.flows.into_iter().next().filter(|s| s.id == id))
+}
+
+/// The events `tail` reads: the engine's bus subscription, or a test's.
+pub(crate) trait TailSource: Send {
+    /// The next item; `None` once the source has ended.
+    fn next_item(&mut self) -> impl Future<Output = Option<Item>> + Send;
+}
+
+impl TailSource for crate::capture::notify::Subscription {
+    fn next_item(&mut self) -> impl Future<Output = Option<Item>> + Send {
+        self.recv()
+    }
+}
+
+fn tail_args(args: &FlowsTailArgs) -> Result<(Filter, Option<u64>), CommandError> {
+    check_fields(&args.fields, "tail")?;
+    if args.max == Some(0) {
+        return Err(
+            CommandError::usage(reason::INVALID_ARGUMENTS, "--max must be at least 1")
+                .with_fix("teapot flows tail --max 10"),
+        );
+    }
+    let filter = parse_filter(&args.filter, "tail")?;
+    let since = match args.since.as_deref() {
+        None => None,
+        // 0 is before every flow: replay from the first.
+        Some("0") => Some(0),
+        Some(text) => match text.parse::<Selector>() {
+            Ok(Selector::Id(id)) => Some(id.0),
+            _ => {
+                return Err(CommandError::usage(
+                    "invalid-since",
+                    format!(
+                        "--since takes a flow ID (or 0), not `{}`",
+                        text.chars().take(64).collect::<String>()
+                    ),
+                )
+                .with_fix("teapot flows tail --since 412"));
+            }
+        },
+    };
+    Ok((filter, since))
+}
+
+/// Runs one `flows tail` over `source` (already subscribed) and the store.
+pub(crate) async fn run_tail<S: TailSource>(
+    source: &mut S,
+    reader: FlowReader,
+    args: &FlowsTailArgs,
+    filter: &Filter,
+    since: Option<u64>,
+    mut items: impl TailOut,
+) -> Result<Reply<TailEnd>, CommandError> {
+    let mut tail = Tail::new(reader, &args.filter, filter, args.max);
+    if let Some(since) = since {
+        match tail.catch_up(
+            since.saturating_add(1),
+            u64::MAX,
+            REPLAY_MAX,
+            false,
+            0,
+            &mut items,
+        )? {
+            Sent::Ok => {}
+            Sent::Max => return Ok(finish(&tail, "max-reached")),
+            Sent::Gone => return Ok(finish(&tail, "client-gone")),
+        }
+    }
+    loop {
+        let Some(item) = source.next_item().await else {
+            return Ok(finish(&tail, "engine-stopped"));
+        };
+        let sent = match item {
+            Item::Event(event) => match event.kind {
+                EventKind::Flow(FlowEvent {
+                    flow: FlowRef::Stored(id),
+                    transition: FlowTransition::Finished { .. },
+                    ..
+                }) => tail.send(id, &mut items)?,
+                _ => Sent::Ok,
+            },
+            Item::Gap(gap) => tail.gap(&gap, args.recover, &mut items)?,
+        };
+        match sent {
+            Sent::Ok => {}
+            Sent::Max => return Ok(finish(&tail, "max-reached")),
+            Sent::Gone => return Ok(finish(&tail, "client-gone")),
+        }
+    }
+}
+
+fn finish(tail: &Tail<'_>, ended: &str) -> Reply<TailEnd> {
+    let end = tail.end(ended);
+    let next = end.last.map(|l| format!("teapot flows tail --since {l}"));
+    let mut reply = Reply::new(end);
+    if tail.gaps > 0 {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Warn,
+            "tail-gap",
+            format!(
+                "{} gap(s): some flows were not sent; each gap item names the command that lists them",
+                tail.gaps
+            ),
+        ));
+    }
+    match next {
+        Some(n) => reply.next(n),
+        None => reply,
+    }
+}
+
+async fn tail_engine(
+    ctx: &EngineCtx,
+    args: FlowsTailArgs,
+    items: Items<'_, TailItem>,
+) -> Result<Reply<TailEnd>, CommandError> {
+    let (filter, since) = tail_args(&args)?;
+    // Subscribe first, so nothing that finishes from here on is missed;
+    // what finished before is in the store for `--since`.
+    let mut subscription = ctx.bus.subscribe();
+    let reader = FlowReader::open(&ctx.project).map_err(query_error)?;
+    run_tail(&mut subscription, reader, &args, &filter, since, items).await
+}
+
+impl StreamHandler<EngineCtx> for FlowsTail {
+    fn run(
+        ctx: &EngineCtx,
+        args: FlowsTailArgs,
+        items: Items<'_, TailItem>,
+    ) -> impl Future<Output = Result<Reply<TailEnd>, CommandError>> + Send {
+        tail_engine(ctx, args, items)
+    }
+}
+
+impl StreamHandler<Offline> for FlowsTail {
+    fn run(
+        _ctx: &Offline,
+        args: FlowsTailArgs,
+        _items: Items<'_, TailItem>,
+    ) -> impl Future<Output = Result<Reply<TailEnd>, CommandError>> + Send {
+        // Check the arguments first, so a typo is reported as one.
+        ready(tail_args(&args).and_then(|_| {
+            Err(CommandError::system(
+                "engine-not-running",
+                "teapot flows tail follows flows as the engine captures them; no engine runs for this project (flows list shows what is stored)",
+            )
+            .with_fix("teapot proxy start"))
+        }))
+    }
+}
+
+// ---- Handlers ---------------------------------------------------------------------
+
+macro_rules! flows_handlers {
+    ($ctx:ty) => {
+        impl Handler<$ctx> for FlowsList {
+            fn run(
+                ctx: &$ctx,
+                args: FlowsListArgs,
+            ) -> impl Future<Output = Result<Reply<FlowsListed>, CommandError>> + Send {
+                ready(list(ctx, &args))
+            }
+        }
+        impl Handler<$ctx> for FlowsShow {
+            fn run(
+                ctx: &$ctx,
+                args: FlowsShowArgs,
+            ) -> impl Future<Output = Result<Reply<FlowDetail>, CommandError>> + Send {
+                ready(show(ctx, &args))
+            }
+        }
+        impl Handler<$ctx> for FlowsExport {
+            fn run(
+                ctx: &$ctx,
+                args: FlowsExportArgs,
+            ) -> impl Future<Output = Result<Reply<ExportResult>, CommandError>> + Send {
+                ready(export_flows(ctx, &args))
+            }
+        }
+    };
+}
+
+flows_handlers!(Offline);
+flows_handlers!(EngineCtx);
+
+#[cfg(test)]
+mod tests;
