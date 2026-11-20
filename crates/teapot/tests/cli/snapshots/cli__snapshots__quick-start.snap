@@ -54,6 +54,8 @@ Commands:
   teapot proxy start           Run the engine headless; returns the running one if there is one
   teapot proxy status          Show the running engine and its health counters
   teapot proxy stop            Stop the running engine gracefully and wait until it is gone
+  teapot resume                Lift a pass stop once the pass file is valid again
   teapot run                   Run a command with the proxy and CA variables set
   teapot schema                Print the JSON schema of a command's arguments and result
+  teapot stop                  Halt every job and all traffic teapot originates, now
   teapot version               Show the version and build details for bug reports

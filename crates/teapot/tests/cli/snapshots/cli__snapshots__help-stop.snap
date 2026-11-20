@@ -1,0 +1,45 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Halt every job and all traffic teapot originates, now
+
+Usage: teapot stop [OPTIONS]
+
+Options:
+  -h, --help  Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+
+Cancels every replay, send, edited intercept resume, rule-originated request and job in flight before its next byte is written: a request already partly written is cut, its flow marked interrupted with the reason and never retried. It is one-shot: traffic the browser or another client sends through the proxy keeps flowing under pass.relay, and new commands are accepted at once without `teapot resume`. It only narrows, so it asks for no confirmation. Exit 0, also when nothing was running or no engine runs. The stop is in the audit log and in `teapot proxy status`.
+
+Examples:
+  # Stop everything teapot sends
+  teapot stop
+
+  # And list what was cancelled
+  teapot stop --json
+
+Agent workflow:
+  # Stop at once
+  teapot stop --json
+  {"stop":{"running":true,"reason":"operator","generation":1,"cancelled":[{"id":3,"kind":"replay",...}],"latched":null},"advice":[]}
+
+  # See the stop and what is latched
+  teapot proxy status --json
+
+Changes state; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

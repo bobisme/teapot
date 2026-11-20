@@ -213,6 +213,14 @@ pub const TOPICS: &[Topic] = &[
             // M2 (notes/m2-layout.md): one step per new command, under your slot; bn-1c0 regroups them.
             // bn-3hf: scope.
             // bn-1ih: stop, resume.
+            step(
+                "Halt every job and all traffic teapot sends, at once",
+                "teapot stop --json",
+            ),
+            step(
+                "After a revoked pass is lifted, let originated traffic go again",
+                "teapot resume",
+            ),
         ],
     },
     Topic {

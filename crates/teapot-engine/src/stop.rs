@@ -1,10 +1,1062 @@
-//! The stop path (plan 4, 5.4, 9.5): an engine-wide stop of originated traffic,
-//! never queued behind data.
+//! The stop path (plan 4, 5.4, 9.5): an engine-wide stop of originated
+//! traffic, never queued behind data.
 //!
-//! A generation counter plus a cancel of the region that holds originated work;
-//! every originated write checks the generation it was admitted under. Operator
-//! stops are one-shot; pass stops latch until the pass is valid again and
-//! `teapot resume` is run. Builds on the gate's latched stop (`gate::watch`,
-//! M1).
+//! # One stop state
 //!
-//! Owner: bn-1ih. Stub from bn-1apv (notes/m2-layout.md); nothing is implemented yet.
+//! A *pass stop* (revoked, the window ended, the pass unreadable, invalid or
+//! another approval) is latched in exactly one place: the gate
+//! ([`Gate::latched_stop`], M1's `gate::decide::Stop`). The gate already
+//! refuses every bound request under it and ends long-lived connections
+//! through their leases (`pass-stopped`, `pass-window-ended`). This module
+//! adds no second latch. The [`StopController`] adds what the gate does not
+//! have:
+//!
+//! - a **generation** counter, bumped by every engine-wide stop;
+//! - a registry of **originated work** in flight (replays, sends, intercept
+//!   resumes with edits, rule-originated requests, job requests), each held
+//!   by a [`Ticket`] admitted under one generation;
+//! - **one-shot stops** that latch nothing: `operator` (`teapot stop`, the
+//!   TUI stop key), `window-ending` (bn-33l), and the job-scoped
+//!   `ceiling-reached` (bn-ppz);
+//! - the stop **history** for `proxy status` and an **audit row** per stop
+//!   (`events`: command `stop`, client `engine`, `reason` the stop reason).
+//!
+//! When the controller sees a pass stop the gate latched that it had not seen
+//! yet ([`StopController::sync`]), it acts on it as on any other engine-wide
+//! stop: generation bumped, every ticket cancelled, history, audit.
+//! [`StopController::resume`] is `teapot resume`: it asks the gate
+//! ([`Gate::resume`], which re-reads and re-checks the pass and widens
+//! nothing).
+//!
+//! # How originated work uses it (the API for bn-2gv, bn-ppz, bn-33l, bn-1he, bn-g4f)
+//!
+//! 1. **Admit**: [`StopController::admit`] with a [`Work`] description,
+//!    before anything is resolved or dialled. Refused with [`StopRefused`]
+//!    (exit 4, `reason` the stop reason, fix `teapot resume`) while a pass
+//!    stop is latched. Admission says nothing about the destination: the
+//!    gate's own checks still run.
+//! 2. **Check before every write**: [`Ticket::check`] immediately before
+//!    each write of originated bytes (head, each body chunk). It fails once
+//!    any stop reached this ticket, or the engine's generation moved past
+//!    the one it was admitted under. Count what was written with
+//!    [`Ticket::sent`].
+//! 3. **Cut waits**: run every wait on the peer (a write that blocks, the
+//!    response read) inside [`Ticket::cut`]. It resolves with the
+//!    [`Interruption`] the moment a stop cancels the ticket, including the
+//!    end of the window by the clock (a timer at `valid_until`), so the
+//!    connection is dropped then and nothing more is written.
+//! 4. **Record**: on an [`Interruption`], end the flow with
+//!    [`Interruption::capture_events`]: state `interrupted`, the stop's tag,
+//!    and the bytes sent before the stop in the error. Never retry it.
+//!    Drop the ticket when the work ends (it deregisters).
+//!
+//! Jobs ([`Work::job`]) are cancelled together by [`StopController::stop_job`]
+//! (`ceiling-reached`). Paused intercepted flows are not work in flight:
+//! bn-1he admits a ticket when one is resumed with edits, so a resume after a
+//! latched stop is refused there.
+//!
+//! # What a stop does not do
+//!
+//! Relayed traffic is not stopped: it follows `pass.relay` and the gate as
+//! before (an operator stop never touches the gate). New commands are
+//! accepted at once after an operator stop. Nothing here waits on the store
+//! writer, the event bus or the UI: a stop is a few atomic operations and
+//! mutex sections, and its audit row is offered to the writer without
+//! waiting (kept and retried while the writer's queue is full).
+//!
+//! Owner: bn-1ih.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::future::{Future, poll_fn};
+use std::pin::{Pin, pin};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
+
+use asupersync::Cx;
+use asupersync::signal::ShutdownReceiver;
+use asupersync::time::{Sleep, sleep};
+use hallpass::stamp;
+use hallpass::time::OffsetDateTime;
+use serde::Serialize;
+use serde_json::json;
+use teapot_api::registry::{
+    AuditRecord, AuditSink, Client, ClientKind, Confirmation, Destructive, ErrorClass, Exit,
+    Failure,
+};
+use teapot_core::flow::FlowState;
+
+use crate::clock::SharedClock;
+use crate::gate::Gate;
+use crate::gate::decide::Stop;
+use crate::gate::lease::{PASS_STOPPED_TAG, PASS_WINDOW_ENDED_TAG};
+use crate::gate::refusal::Refusal;
+use crate::pipeline::capture::{CaptureEvent, FlowFinal};
+
+/// How many past stops `proxy status` shows.
+pub const HISTORY: usize = 32;
+/// How many audit rows wait for a full writer queue before the oldest is
+/// dropped (and counted).
+pub const AUDIT_BACKLOG: usize = 64;
+/// How often [`watch`] looks at the gate when nothing else does.
+pub const SYNC_PERIOD: Duration = Duration::from_secs(1);
+
+/// The flow tag of originated work an operator stop cut.
+pub const OPERATOR_STOPPED_TAG: &str = "operator-stopped";
+/// The flow tag of originated work cut before the window's end.
+pub const WINDOW_ENDING_TAG: &str = "window-ending";
+/// The flow tag of a job's work cut at its exhausted ceiling.
+pub const CEILING_REACHED_TAG: &str = "ceiling-reached";
+
+/// Why originated traffic stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StopReason {
+    /// `teapot stop` or the TUI stop key: one-shot.
+    Operator,
+    /// The pass was revoked: latched, resumable once the owner lifts it.
+    PassRevoked,
+    /// The window ended: latched, not resumable (a later `valid_until` is
+    /// ignored until restart).
+    PassExpired,
+    /// The file now holds another approval (`id` or owner): latched as an
+    /// invalid pass for this engine (the gate's `pass-replaced`).
+    PassChanged,
+    /// The file cannot be read: latched.
+    PassUnreadable,
+    /// The file no longer validates: latched.
+    PassInvalid,
+    /// The window is about to end (bn-33l): one-shot.
+    WindowEnding,
+    /// A job's ceiling is exhausted (bn-ppz): that job only.
+    CeilingReached,
+}
+
+impl StopReason {
+    /// Every reason.
+    pub const ALL: [Self; 8] = [
+        Self::Operator,
+        Self::PassRevoked,
+        Self::PassExpired,
+        Self::PassChanged,
+        Self::PassUnreadable,
+        Self::PassInvalid,
+        Self::WindowEnding,
+        Self::CeilingReached,
+    ];
+
+    /// The stable spelling (audit `reason`, `proxy status`, exit-4 `reason`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Operator => "operator",
+            Self::PassRevoked => "pass-revoked",
+            Self::PassExpired => "pass-expired",
+            Self::PassChanged => "pass-changed",
+            Self::PassUnreadable => "pass-unreadable",
+            Self::PassInvalid => "pass-invalid",
+            Self::WindowEnding => "window-ending",
+            Self::CeilingReached => "ceiling-reached",
+        }
+    }
+
+    /// True for the reasons the gate latches.
+    #[must_use]
+    pub const fn is_pass(self) -> bool {
+        matches!(
+            self,
+            Self::PassRevoked
+                | Self::PassExpired
+                | Self::PassChanged
+                | Self::PassUnreadable
+                | Self::PassInvalid
+        )
+    }
+
+    /// The tag on a flow this stop cut: the gate's lease tags for pass
+    /// stops, so a cut connection and a cut job read the same.
+    #[must_use]
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Operator => OPERATOR_STOPPED_TAG,
+            Self::PassExpired => PASS_WINDOW_ENDED_TAG,
+            Self::PassRevoked | Self::PassChanged | Self::PassUnreadable | Self::PassInvalid => {
+                PASS_STOPPED_TAG
+            }
+            Self::WindowEnding => WINDOW_ENDING_TAG,
+            Self::CeilingReached => CEILING_REACHED_TAG,
+        }
+    }
+
+    /// The reason of a stop the gate latched, from its refusal code.
+    #[must_use]
+    pub fn of_gate_stop(stop: &Stop) -> Self {
+        match stop.refusal.code() {
+            "revoked" => Self::PassRevoked,
+            "expired" => Self::PassExpired,
+            "pass-replaced" => Self::PassChanged,
+            "pass-unreadable" => Self::PassUnreadable,
+            _ => Self::PassInvalid,
+        }
+    }
+}
+
+impl std::fmt::Display for StopReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A job's identity, for job-scoped stops (`ceiling-reached`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct JobId(pub u64);
+
+/// What kind of originated work a ticket holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkKind {
+    /// `flows replay` (bn-2gv, bn-21q).
+    Replay,
+    /// `requests send` (bn-2tc).
+    Send,
+    /// An intercepted request resumed with edits (bn-1he).
+    InterceptResume,
+    /// A request a rule originated (bn-g4f).
+    Rule,
+    /// A job's request (scan, crawl: M4).
+    Job,
+}
+
+impl WorkKind {
+    /// The stable spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Replay => "replay",
+            Self::Send => "send",
+            Self::InterceptResume => "intercept-resume",
+            Self::Rule => "rule",
+            Self::Job => "job",
+        }
+    }
+}
+
+/// A description of originated work, given at admission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Work {
+    /// What kind.
+    pub kind: WorkKind,
+    /// A short label for `teapot stop --json` (`replay of flow 412`). Never
+    /// captured bytes.
+    pub label: String,
+    /// The job it belongs to, if any.
+    pub job: Option<JobId>,
+}
+
+impl Work {
+    /// Work of `kind`, labelled, in no job.
+    #[must_use]
+    pub fn new(kind: WorkKind, label: impl Into<String>) -> Self {
+        Self {
+            kind,
+            label: label.into(),
+            job: None,
+        }
+    }
+
+    /// The same work, in `job`.
+    #[must_use]
+    pub const fn in_job(mut self, job: JobId) -> Self {
+        self.job = Some(job);
+        self
+    }
+}
+
+/// How a stop reached one piece of work: why, and how far it had got.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Interruption {
+    /// Why.
+    pub reason: StopReason,
+    /// The stop's message (the gate's refusal line for a pass stop).
+    pub message: String,
+    /// When the stop took effect (`2030-01-01T00:00:00Z`).
+    pub at: String,
+    /// Originated bytes this work wrote before the stop
+    /// ([`Ticket::sent`]): the flow record tells them from anything sent
+    /// later, which is a new flow.
+    pub sent_before_stop: u64,
+}
+
+impl Interruption {
+    /// The flow's error text.
+    #[must_use]
+    pub fn error(&self) -> String {
+        format!(
+            "stopped ({}) after {} originated bytes were sent; not retried: {}",
+            self.reason, self.sent_before_stop, self.message
+        )
+    }
+
+    /// The capture events that end the flow this work was recording: the
+    /// stop's tag, then the end in state `interrupted` with [`Self::error`].
+    #[must_use]
+    pub fn capture_events(&self, ended_at: OffsetDateTime) -> [CaptureEvent; 2] {
+        [
+            CaptureEvent::Tag(self.reason.tag().to_owned()),
+            CaptureEvent::End(FlowFinal {
+                state: FlowState::Interrupted,
+                ended_at,
+                error: Some(self.error()),
+            }),
+        ]
+    }
+}
+
+/// Admission refused: a pass stop is latched.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("originated traffic is stopped ({reason}): {}", refusal.line())]
+pub struct StopRefused {
+    /// The stop reason.
+    pub reason: StopReason,
+    /// The gate's refusal.
+    pub refusal: Box<Refusal>,
+    /// Whether `teapot resume` can lift it once the pass is valid again.
+    pub resumable: bool,
+}
+
+impl StopRefused {
+    fn of(stop: &Stop) -> Self {
+        Self {
+            reason: StopReason::of_gate_stop(stop),
+            refusal: Box::new(stop.refusal.clone()),
+            resumable: stop.resumable,
+        }
+    }
+
+    /// The fixing step.
+    #[must_use]
+    pub fn fix_text(&self) -> String {
+        if self.resumable {
+            let mut fix = String::new();
+            if let Some(f) = &self.refusal.fix {
+                fix.push_str(f);
+                fix.push_str("; then ");
+            }
+            fix.push_str("teapot resume");
+            fix
+        } else {
+            "start the engine again under a valid pass (teapot proxy stop, then teapot proxy start)"
+                .to_owned()
+        }
+    }
+}
+
+impl Failure for StopRefused {
+    fn class(&self) -> ErrorClass {
+        ErrorClass::Refused
+    }
+
+    fn reason(&self) -> &'static str {
+        self.reason.as_str()
+    }
+
+    fn fix(&self) -> Option<String> {
+        Some(self.fix_text())
+    }
+}
+
+/// One piece of work a stop cancelled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Cancelled {
+    /// The ticket's number.
+    pub id: u64,
+    /// The work.
+    pub work: Work,
+    /// Bytes it had written.
+    pub sent_before_stop: u64,
+}
+
+/// One stop, as `proxy status` and the audit row show it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StopRecord {
+    /// Why.
+    pub reason: StopReason,
+    /// What happened, in words.
+    pub message: String,
+    /// When (`2030-01-01T00:00:00Z`).
+    pub at: String,
+    /// The generation after it (unchanged for a job-scoped stop).
+    pub generation: u64,
+    /// The job, for a job-scoped stop.
+    pub job: Option<JobId>,
+    /// The work it cancelled.
+    pub cancelled: Vec<Cancelled>,
+    /// The pass in force, `(id, digest)`.
+    pub pass: Option<(String, String)>,
+}
+
+/// The latched pass stop, as status shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Latched {
+    /// The stop reason.
+    pub reason: StopReason,
+    /// The gate's refusal line.
+    pub message: String,
+    /// When it latched (empty for a pass that could not be loaded at start).
+    pub at: String,
+    /// Whether `teapot resume` can lift it once the pass is valid again.
+    pub resumable: bool,
+    /// The fixing step.
+    pub fix: String,
+}
+
+/// The stop state for `proxy status` (`health.stop`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StopStatus {
+    /// The latched pass stop, if any.
+    pub latched: Option<Latched>,
+    /// The current generation (0 until the first stop).
+    pub generation: u64,
+    /// Originated work in flight.
+    pub in_flight: usize,
+    /// The last stops, oldest first (at most [`HISTORY`]).
+    pub history: Vec<StopRecord>,
+    /// Stop audit rows waiting for room in the store writer's queue.
+    pub audit_pending: usize,
+    /// Stop audit rows dropped because the backlog was full.
+    pub audit_dropped: u64,
+}
+
+/// What `teapot resume` did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resumed {
+    /// Nothing was latched.
+    NothingStopped,
+    /// The stop was lifted.
+    Lifted(Latched),
+}
+
+#[derive(Debug, Default)]
+struct CellState {
+    interrupted: Option<Interruption>,
+    waker: Option<Waker>,
+}
+
+#[derive(Debug)]
+struct Cell {
+    id: u64,
+    work: Work,
+    generation: u64,
+    sent: AtomicU64,
+    state: Mutex<CellState>,
+}
+
+impl Cell {
+    fn lock(&self) -> MutexGuard<'_, CellState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn interrupted(&self) -> Option<Interruption> {
+        self.lock().interrupted.clone()
+    }
+
+    fn poll(&self, waker: &Waker) -> Option<Interruption> {
+        let mut state = self.lock();
+        if state.interrupted.is_none() {
+            match &state.waker {
+                Some(w) if w.will_wake(waker) => {}
+                _ => state.waker = Some(waker.clone()),
+            }
+        }
+        state.interrupted.clone()
+    }
+
+    /// Cancels; `None` when it already was.
+    fn cancel(&self, reason: StopReason, message: &str, at: &str) -> Option<Cancelled> {
+        let waker = {
+            let mut state = self.lock();
+            if state.interrupted.is_some() {
+                return None;
+            }
+            state.interrupted = Some(Interruption {
+                reason,
+                message: message.to_owned(),
+                at: at.to_owned(),
+                sent_before_stop: self.sent.load(Ordering::Acquire),
+            });
+            state.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        Some(Cancelled {
+            id: self.id,
+            work: self.work.clone(),
+            sent_before_stop: self.sent.load(Ordering::Acquire),
+        })
+    }
+}
+
+/// The work registry: the generation lives under the same lock, so a ticket
+/// admitted while a stop runs is either cancelled by it or admitted under
+/// the new generation.
+#[derive(Debug, Default)]
+struct Registry {
+    generation: u64,
+    next: u64,
+    live: BTreeMap<u64, Arc<Cell>>,
+}
+
+struct Inner {
+    gate: Gate,
+    clock: SharedClock,
+    registry: Mutex<Registry>,
+    /// Mirrors `Registry::generation` for the lock-free fast path.
+    generation: AtomicU64,
+    /// The gate stop last acted on: `(at, code)`.
+    seen: Mutex<Option<(String, &'static str)>>,
+    history: Mutex<VecDeque<StopRecord>>,
+    audit: OnceLock<Arc<dyn AuditSink>>,
+    audit_pending: Mutex<VecDeque<AuditRecord>>,
+    audit_dropped: AtomicU64,
+}
+
+/// The engine's stop controller (module docs). Clone it freely; clones
+/// share state.
+#[derive(Clone)]
+pub struct StopController {
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for StopController {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StopController")
+            .field("generation", &self.generation())
+            .finish_non_exhaustive()
+    }
+}
+
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl StopController {
+    /// A controller over `gate` (whose latched stop it shares) with the
+    /// engine's clock.
+    #[must_use]
+    pub fn new(gate: Gate, clock: SharedClock) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                gate,
+                clock,
+                registry: Mutex::new(Registry::default()),
+                generation: AtomicU64::new(0),
+                seen: Mutex::new(None),
+                history: Mutex::new(VecDeque::new()),
+                audit: OnceLock::new(),
+                audit_pending: Mutex::new(VecDeque::new()),
+                audit_dropped: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    /// Writes one audit row per stop to `sink` (the engine's `events`
+    /// sink). The first call wins.
+    pub fn attach_audit(&self, sink: Arc<dyn AuditSink>) {
+        let _ = self.inner.audit.set(sink);
+    }
+
+    /// The current generation.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.inner.generation.load(Ordering::Acquire)
+    }
+
+    fn now(&self) -> OffsetDateTime {
+        self.inner.clock.now_utc()
+    }
+
+    /// Admits originated work (module docs, step 1).
+    ///
+    /// # Errors
+    ///
+    /// [`StopRefused`] while a pass stop is latched.
+    pub fn admit(&self, work: Work) -> Result<Ticket, StopRefused> {
+        self.sync();
+        if let Some(stop) = self.inner.gate.latched_stop() {
+            return Err(StopRefused::of(&stop));
+        }
+        let cell = {
+            let mut reg = locked(&self.inner.registry);
+            reg.next += 1;
+            let cell = Arc::new(Cell {
+                id: reg.next,
+                work,
+                generation: reg.generation,
+                sent: AtomicU64::new(0),
+                state: Mutex::new(CellState::default()),
+            });
+            reg.live.insert(cell.id, Arc::clone(&cell));
+            cell
+        };
+        Ok(Ticket {
+            controller: self.clone(),
+            cell,
+        })
+    }
+
+    /// The work in flight now.
+    #[must_use]
+    pub fn in_flight(&self) -> Vec<(u64, Work)> {
+        locked(&self.inner.registry)
+            .live
+            .values()
+            .map(|c| (c.id, c.work.clone()))
+            .collect()
+    }
+
+    /// An engine-wide one-shot stop (`operator`, `window-ending`): bumps the
+    /// generation and cancels every ticket. Latches nothing, so new work is
+    /// admitted at once. A pass reason given here is treated the same (the
+    /// gate is what latches pass stops).
+    pub fn stop(&self, reason: StopReason, message: impl Into<String>) -> StopRecord {
+        self.halt(reason, &message.into(), None)
+    }
+
+    /// A job-scoped stop (`ceiling-reached`): cancels that job's tickets
+    /// only; the generation is unchanged.
+    pub fn stop_job(
+        &self,
+        job: JobId,
+        reason: StopReason,
+        message: impl Into<String>,
+    ) -> StopRecord {
+        self.halt(reason, &message.into(), Some(job))
+    }
+
+    fn halt(&self, reason: StopReason, message: &str, job: Option<JobId>) -> StopRecord {
+        let at = stamp(self.now());
+        let (generation, cells): (u64, Vec<Arc<Cell>>) = {
+            let mut reg = locked(&self.inner.registry);
+            if job.is_none() {
+                reg.generation += 1;
+                self.inner
+                    .generation
+                    .store(reg.generation, Ordering::Release);
+            }
+            let cells = reg
+                .live
+                .values()
+                .filter(|c| job.is_none() || c.work.job == job)
+                .cloned()
+                .collect();
+            (reg.generation, cells)
+        };
+        let cancelled: Vec<Cancelled> = cells
+            .iter()
+            .filter_map(|c| c.cancel(reason, message, &at))
+            .collect();
+        tracing::warn!(
+            reason = reason.as_str(),
+            generation,
+            cancelled = cancelled.len(),
+            "originated traffic stopped: {message}"
+        );
+        let record = StopRecord {
+            reason,
+            message: message.to_owned(),
+            at,
+            generation,
+            job,
+            cancelled,
+            pass: crate::policy_lock::pass_in_force(&self.inner.gate).map(|p| (p.id, p.digest)),
+        };
+        {
+            let mut history = locked(&self.inner.history);
+            if history.len() == HISTORY {
+                history.pop_front();
+            }
+            history.push_back(record.clone());
+        }
+        self.audit(&record);
+        record
+    }
+
+    /// Acts on a pass stop the gate latched that this controller has not
+    /// acted on yet (module docs); notes a lifted one. Cheap when nothing
+    /// changed: one gate lock and one compare. Also retries waiting audit
+    /// rows. Returns the stop it acted on now.
+    #[allow(
+        clippy::must_use_candidate,
+        reason = "most callers only want the side effect; the record is also in the history"
+    )]
+    pub fn sync(&self) -> Option<StopRecord> {
+        self.flush_audit();
+        let latched = self.inner.gate.latched_stop();
+        let fresh = {
+            let mut seen = locked(&self.inner.seen);
+            let key = latched
+                .as_ref()
+                .map(|stop| (stop.at.clone(), stop.refusal.code()));
+            let fresh = key.is_some() && *seen != key;
+            *seen = key;
+            drop(seen);
+            if fresh { latched.as_ref() } else { None }
+        };
+        fresh.map(|stop| self.halt(StopReason::of_gate_stop(stop), &stop.refusal.line(), None))
+    }
+
+    /// The latched pass stop, as status shows it.
+    #[must_use]
+    pub fn latched(&self) -> Option<Latched> {
+        self.inner.gate.latched_stop().map(|stop| latched_of(&stop))
+    }
+
+    /// `teapot resume`: lifts the latched pass stop once the pass on disk is
+    /// valid again for this engine ([`Gate::resume`]). Widens nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`StopRefused`] when the stop stays: the pass is still revoked,
+    /// unreadable, invalid or another approval, or the stop is the end of
+    /// the window (which needs a new start).
+    pub fn resume(&self) -> Result<Resumed, StopRefused> {
+        self.sync();
+        let Some(stop) = self.inner.gate.latched_stop() else {
+            return Ok(Resumed::NothingStopped);
+        };
+        let before = latched_of(&stop);
+        match self.inner.gate.resume() {
+            Ok(()) => {
+                self.sync();
+                tracing::info!(
+                    reason = before.reason.as_str(),
+                    "pass stop lifted by resume"
+                );
+                Ok(Resumed::Lifted(before))
+            }
+            Err(refusal) => {
+                let still = StopRefused {
+                    // The stop's own reason when the refusal is the stop
+                    // (window ended); otherwise what is wrong now.
+                    reason: if refusal == stop.refusal {
+                        before.reason
+                    } else {
+                        reason_of_refusal(&refusal)
+                    },
+                    refusal: Box::new(refusal),
+                    resumable: stop.resumable,
+                };
+                Err(still)
+            }
+        }
+    }
+
+    /// The state for `proxy status`.
+    #[must_use]
+    pub fn status(&self) -> StopStatus {
+        self.sync();
+        StopStatus {
+            latched: self.latched(),
+            generation: self.generation(),
+            in_flight: locked(&self.inner.registry).live.len(),
+            history: locked(&self.inner.history).iter().cloned().collect(),
+            audit_pending: locked(&self.inner.audit_pending).len(),
+            audit_dropped: self.inner.audit_dropped.load(Ordering::Relaxed),
+        }
+    }
+
+    fn audit(&self, record: &StopRecord) {
+        if self.inner.audit.get().is_none() {
+            return;
+        }
+        let cancelled: Vec<_> = record
+            .cancelled
+            .iter()
+            .map(|c| json!({"id": c.id, "kind": c.work.kind.as_str(), "label": c.work.label, "sent_before_stop": c.sent_before_stop}))
+            .collect();
+        let row = AuditRecord {
+            at: self.now(),
+            command: "stop".to_owned(),
+            client: Client::new(ClientKind::Engine),
+            args: json!({
+                "reason": record.reason.as_str(),
+                "message": record.message,
+                "generation": record.generation,
+                "job": record.job.map(|j| j.0),
+                "cancelled": cancelled,
+            }),
+            destructive: Destructive::Reversible,
+            confirmation: Confirmation::None,
+            pass: record
+                .pass
+                .as_ref()
+                .map(|(id, digest)| teapot_api::registry::PassInForce {
+                    id: id.clone(),
+                    digest: digest.clone(),
+                }),
+            // A pass stop refuses all originated traffic from now on.
+            exit: if record.reason.is_pass() {
+                Exit::Refused
+            } else {
+                Exit::Success
+            },
+            reason: Some(record.reason.as_str().to_owned()),
+        };
+        {
+            let mut pending = locked(&self.inner.audit_pending);
+            if pending.len() == AUDIT_BACKLOG {
+                pending.pop_front();
+                self.inner.audit_dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            pending.push_back(row);
+        }
+        self.flush_audit();
+    }
+
+    /// Offers waiting audit rows to the sink, oldest first, without waiting;
+    /// stops at the first that does not fit.
+    fn flush_audit(&self) {
+        let Some(sink) = self.inner.audit.get() else {
+            return;
+        };
+        let mut pending = locked(&self.inner.audit_pending);
+        while let Some(row) = pending.front() {
+            if sink.write(row).is_err() {
+                break;
+            }
+            pending.pop_front();
+        }
+        drop(pending);
+    }
+}
+
+fn latched_of(stop: &Stop) -> Latched {
+    let refused = StopRefused::of(stop);
+    Latched {
+        reason: refused.reason,
+        message: stop.refusal.line(),
+        at: stop.at.clone(),
+        resumable: stop.resumable,
+        fix: refused.fix_text(),
+    }
+}
+
+fn reason_of_refusal(refusal: &Refusal) -> StopReason {
+    StopReason::of_gate_stop(&Stop {
+        refusal: refusal.clone(),
+        at: String::new(),
+        resumable: false,
+    })
+}
+
+/// Originated work's hold on the stop path (module docs, steps 2 to 4).
+/// Dropping it deregisters the work.
+#[derive(Debug)]
+pub struct Ticket {
+    controller: StopController,
+    cell: Arc<Cell>,
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        locked(&self.controller.inner.registry)
+            .live
+            .remove(&self.cell.id);
+    }
+}
+
+impl Ticket {
+    /// The ticket's number (as `teapot stop --json` lists it).
+    #[must_use]
+    pub fn id(&self) -> u64 {
+        self.cell.id
+    }
+
+    /// The generation it was admitted under.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.cell.generation
+    }
+
+    /// Call immediately before every write of originated bytes.
+    ///
+    /// # Errors
+    ///
+    /// The [`Interruption`] once a stop reached this work, or the engine's
+    /// generation is no longer the one it was admitted under.
+    pub fn check(&self) -> Result<(), Interruption> {
+        // A pass stop the controller has not acted on yet is acted on now,
+        // so this and every other ticket is cancelled.
+        self.controller.sync();
+        if let Some(interruption) = self.cell.interrupted() {
+            return Err(interruption);
+        }
+        if self.controller.generation() != self.cell.generation {
+            // Defensive: a stop moved the generation without reaching this
+            // cell (it cannot, the registry lock orders them).
+            let last = locked(&self.controller.inner.history).back().cloned();
+            let (reason, message, at) = last.map_or_else(
+                || (StopReason::Operator, String::new(), String::new()),
+                |r| (r.reason, r.message, r.at),
+            );
+            self.cell.cancel(reason, &message, &at);
+            return Err(self.cell.interrupted().unwrap_or_else(|| Interruption {
+                reason,
+                message,
+                at,
+                sent_before_stop: self.cell.sent.load(Ordering::Acquire),
+            }));
+        }
+        Ok(())
+    }
+
+    /// Counts `bytes` originated bytes written.
+    pub fn sent(&self, bytes: u64) {
+        self.cell.sent.fetch_add(bytes, Ordering::AcqRel);
+    }
+
+    /// Originated bytes written so far.
+    #[must_use]
+    pub fn sent_total(&self) -> u64 {
+        self.cell.sent.load(Ordering::Acquire)
+    }
+
+    /// The interruption, once a stop reached this work.
+    #[must_use]
+    pub fn interruption(&self) -> Option<Interruption> {
+        self.cell.interrupted()
+    }
+
+    /// Resolves when a stop reaches this work (module docs, step 3),
+    /// including the end of the window by the clock.
+    #[must_use]
+    pub const fn interrupted<'a>(&'a self, cx: &'a Cx) -> Interrupted<'a> {
+        Interrupted {
+            ticket: self,
+            cx,
+            timer: None,
+        }
+    }
+
+    /// Checks, then runs `fut` until it finishes or a stop reaches this
+    /// work, whichever comes first (the stop is polled first). On a stop
+    /// `fut` is dropped, so nothing more it would write is written.
+    ///
+    /// # Errors
+    ///
+    /// The [`Interruption`].
+    pub async fn cut<F: Future>(&self, cx: &Cx, fut: F) -> Result<F::Output, Interruption> {
+        self.check()?;
+        let mut fut = pin!(fut);
+        let mut stop = self.interrupted(cx);
+        poll_fn(|task| {
+            if let Poll::Ready(i) = Pin::new(&mut stop).poll(task) {
+                return Poll::Ready(Err(i));
+            }
+            fut.as_mut().poll(task).map(Ok)
+        })
+        .await
+    }
+}
+
+/// [`Ticket::interrupted`]'s future.
+#[derive(Debug)]
+pub struct Interrupted<'a> {
+    ticket: &'a Ticket,
+    cx: &'a Cx,
+    /// A timer at the window's end, and the `valid_until` it is for.
+    timer: Option<(OffsetDateTime, Sleep)>,
+}
+
+impl Future for Interrupted<'_> {
+    type Output = Interruption;
+
+    fn poll(self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<Interruption> {
+        let this = self.get_mut();
+        let controller = &this.ticket.controller;
+        loop {
+            if let Some(i) = this.ticket.cell.poll(task.waker()) {
+                return Poll::Ready(i);
+            }
+            let Some(until) = controller.inner.gate.window_end() else {
+                return Poll::Pending;
+            };
+            let left = until - controller.now();
+            if !left.is_positive() {
+                this.timer = None;
+                if controller.sync().is_none() && this.ticket.cell.interrupted().is_none() {
+                    // Past the end with nothing latched (no pass bound now):
+                    // nothing more to wait for here.
+                    return Poll::Pending;
+                }
+                continue;
+            }
+            let sleep = match &mut this.timer {
+                Some((armed, sleep)) if *armed == until => sleep,
+                slot => {
+                    let nanos = u64::try_from(left.whole_nanoseconds()).unwrap_or(u64::MAX);
+                    let deadline = this.cx.now().saturating_add_nanos(nanos);
+                    &mut slot.insert((until, Sleep::new(deadline))).1
+                }
+            };
+            if Pin::new(sleep).poll(task).is_pending() {
+                return Poll::Pending;
+            }
+            this.timer = None;
+            if this.cx.is_cancel_requested() {
+                return Poll::Pending;
+            }
+        }
+    }
+}
+
+/// Looks at the gate every [`SYNC_PERIOD`] (virtual in the lab).
+///
+/// It acts on a pass stop no one else has seen yet, so its audit row and
+/// the cancellation of waiting work do not wait for the next admission or
+/// status. Ends when `stop` completes or the task is cancelled.
+pub async fn watch(cx: &Cx, controller: &StopController, mut stop: ShutdownReceiver) {
+    let mut stopped = pin!(async move { stop.wait().await });
+    loop {
+        let mut tick = pin!(sleep(cx.now(), SYNC_PERIOD));
+        let done = poll_fn(|task| {
+            if stopped.as_mut().poll(task).is_ready() {
+                return Poll::Ready(true);
+            }
+            tick.as_mut().poll(task).map(|()| false)
+        })
+        .await;
+        if done || cx.is_cancel_requested() {
+            return;
+        }
+        controller.sync();
+    }
+}
+
+/// The engine's start-up step (`engine.rs`): a controller over `gate`, its
+/// audit rows through `capture`'s writer, and [`watch`] on the runtime
+/// until `shutdown` completes.
+#[must_use]
+pub fn start(
+    gate: &Gate,
+    clock: &SharedClock,
+    capture: &teapot_store::budget::CaptureHandle,
+    runtime: &asupersync::runtime::RuntimeHandle,
+    shutdown: ShutdownReceiver,
+) -> StopController {
+    let controller = StopController::new(gate.clone(), clock.clone());
+    controller.attach_audit(Arc::new(crate::commands::projects::EngineAudit::new(
+        capture.clone(),
+    )));
+    let watched = controller.clone();
+    if let Err(e) = runtime.try_spawn_with_cx(move |cx| async move {
+        watch(&cx, &watched, shutdown).await;
+    }) {
+        // Stops still act at every admission, write check and status; only
+        // the prompt audit of a pass stop nobody asks about is lost.
+        tracing::warn!(error = ?e, "the stop watch did not start");
+    }
+    controller
+}
