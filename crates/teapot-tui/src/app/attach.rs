@@ -17,7 +17,9 @@
 //!   --since` into the bridge's [`Feed`]. A gap frame from the socket (the
 //!   engine dropped items for this slow reader) reloads the store through
 //!   the snapshot ([`Feed::gap`]); a dropped connection reconnects, reloads
-//!   and follows again from [`Feed::resume_since`].
+//!   and follows again from [`Feed::resume_since`]. It asks for intercept
+//!   notices (`--intercept`, bn-s1oc), so a paused flow is a row at once and
+//!   the queue is read again on each pause and release ([`Feed::intercept`]).
 //! - **the selection**: [`Selection`], a latest-wins slot a thread publishes
 //!   with `clients select`, so `@sel` names what this TUI has selected.
 //! - **commands**: [`AttachedClient`], a [`CommandClient`] that opens one
@@ -58,6 +60,7 @@ use teapot_api::socket::protocol::Hello;
 
 use super::App;
 use super::client::{Call, CommandClient};
+use crate::bridge::store::is_final;
 use crate::bridge::{Feed, Snapshot};
 
 /// How long to wait for the engine to give this TUI its client ID. A hang
@@ -423,10 +426,13 @@ struct Seen {
 const SEEN_MAX: usize = 2 * SNAPSHOT_ROWS;
 
 impl Seen {
+    /// Only finished rows count as seen: a row still live or paused is
+    /// provisional in the store, and its finished row from the tail must
+    /// reach the store to replace it (bn-s1oc).
     fn reset(&mut self, rows: &[FlowRow]) {
         self.ids.clear();
         self.order.clear();
-        for row in rows {
+        for row in rows.iter().filter(|r| is_final(&r.state)) {
             self.insert(row.id);
         }
     }
@@ -794,6 +800,8 @@ fn follow_once(
         filter: snapshot.terms(),
         since: Some(feed.resume_since().unwrap_or(0).to_string()),
         recover: true,
+        // bn-s1oc: a pause, resume or drop reaches the view at once.
+        intercept: true,
         ..FlowsTailArgs::default()
     };
     let args =

@@ -302,6 +302,8 @@ pub struct FlowTable {
     end: u64,
     /// The store's epoch at the last sync; `None` before the first.
     epoch: Option<u64>,
+    /// The store's in-place changes at the last sync (bn-s1oc).
+    changes: u64,
     selected: Option<Selected>,
     follow: bool,
     marked: BTreeSet<u64>,
@@ -324,6 +326,7 @@ impl FlowTable {
             first: 0,
             end: 0,
             epoch: None,
+            changes: 0,
             selected: None,
             follow: true,
             marked: BTreeSet::new(),
@@ -393,7 +396,11 @@ impl FlowTable {
         let replaced = self.epoch != Some(store.epoch());
         // Rows arrived and left between two looks: rebuild from what is held.
         let gap = store.first_seq() > self.end;
-        if replaced || gap {
+        // bn-s1oc: a paused flow's row changed in place; a sorted order may
+        // no longer hold (arrival order is by sequence number and still does).
+        let resort = store.changes() != self.changes && self.sort != Sort::Arrival;
+        self.changes = store.changes();
+        if replaced || gap || resort {
             self.rebuild(store);
         } else {
             let first = store.first_seq();

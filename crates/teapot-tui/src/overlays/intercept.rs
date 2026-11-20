@@ -16,14 +16,25 @@
 //!
 //! # Reading the queue
 //!
-//! The engine's intercept events do not reach the TUI in order with the
-//! flow stream (a held flow's event waits behind its store commit), so the
-//! TUI does not follow them: it reads the switch and the queue again
-//! ([`POLL`]) on attach (the first tick), every [`POLL_EVERY`], after each
-//! of its own decisions, and on every Dirty that changes which stored flows
-//! are in state `intercepted` (a flow paused or left the queue). The rules
-//! are read with them while the queue overlay is open. A newly paused flow
-//! is a toast and the header's count ([`App::set_intercept`]).
+//! The flow stream carries the engine's intercept events (bn-s1oc: `flows
+//! tail --intercept`, in order with the flows, a held flow's after its store
+//! commit). Each one is a notice, never the queue: the bridge puts a held
+//! flow's row in the table (state `intercepted`, marked `‖`), turns a
+//! released one `live`, and raises a Dirty. On that Dirty the TUI reads the
+//! switch and the queue again ([`POLL`]), as it does on attach (the first
+//! tick), after each of its own decisions, and on every Dirty that changes
+//! which rows are in state `intercepted`. So a pause, resume or drop by any
+//! client shows within one frame. The notices are lossy (one Dirty however
+//! many arrive, and a stream gap counts as one), so the queue as read is the
+//! truth: after each read the paused rows are made to agree with it
+//! ([`Feed::settle_paused`](crate::bridge::Feed::settle_paused)), so no row
+//! says paused for a flow the queue does not hold. A read every
+//! [`POLL_EVERY`] remains as a fallback ([`set_poll_every`]). The rules are
+//! read with them while the queue overlay is open. A newly paused flow is a
+//! toast and the header's count ([`App::set_intercept`]).
+//!
+//! `Enter` on a paused row of the flow table opens the editor on it
+//! ([`edit_row`]).
 //!
 //! # Keys
 //!
@@ -105,7 +116,8 @@ pub const RULE_CONFIRMED: ActionId = "intercept.rule-confirmed";
 /// The dialog's yes to removing a rule.
 pub const RULE_REMOVE_CONFIRMED: ActionId = "intercept.rule-remove-confirmed";
 
-/// How often the queue is read again while nothing else asks for it.
+/// How often the queue is read again while nothing else asks for it: a
+/// fallback, since the flow stream's notices ask at once (bn-s1oc).
 pub const POLL_EVERY: Duration = Duration::from_secs(2);
 
 /// Units of the pass's `requests` ceiling an edit of the destination takes
@@ -368,6 +380,10 @@ struct State {
     known: Option<BTreeSet<u64>>,
     /// Stored flows in state `intercepted` at the last Dirty.
     intercepted: BTreeSet<u64>,
+    /// The bridge's intercept notices at the last Dirty (bn-s1oc).
+    notices: u64,
+    /// The fallback read's period; `None`: [`POLL_EVERY`].
+    poll_every: Option<Duration>,
     polling: bool,
     again: bool,
     /// The queue overlay is open (the rules are read only then).
@@ -475,16 +491,24 @@ pub(crate) fn on_tick(app: &App, dt: Duration) -> Cmd<Msg> {
             Some(since) => {
                 let since = since.saturating_add(dt);
                 s.since_poll = Some(since);
-                since >= POLL_EVERY && !s.polling
+                since >= s.poll_every.unwrap_or(POLL_EVERY) && !s.polling
             }
         }
     };
     if due { start_poll(app) } else { Cmd::None }
 }
 
-/// A Dirty: when the stored flows in state `intercepted` changed, a flow was
-/// paused or let go, so the queue is read again.
+/// Sets the period of the fallback read (default [`POLL_EVERY`]); a test
+/// sets it long to show the notices alone keep the view current.
+pub fn set_poll_every(app: &App, every: Duration) {
+    app.intercept.borrow_mut().poll_every = Some(every);
+}
+
+/// A Dirty: when an intercept notice came (bn-s1oc) or the stored flows in
+/// state `intercepted` changed, a flow was paused or let go, so the queue is
+/// read again.
 pub(crate) fn on_dirty(app: &App) -> Cmd<Msg> {
+    let notices = app.bridge.stats().intercept_notices;
     // A flow's newer row follows its older one in the store: the last says.
     let now: BTreeSet<u64> = app.bridge.with_store(|store| {
         let mut latest = BTreeMap::new();
@@ -498,8 +522,9 @@ pub(crate) fn on_dirty(app: &App) -> Cmd<Msg> {
     });
     let changed = {
         let mut s = app.intercept.borrow_mut();
-        let changed = now != s.intercepted;
+        let changed = now != s.intercepted || notices != s.notices;
         s.intercepted = now;
+        s.notices = notices;
         changed
     };
     if changed { start_poll(app) } else { Cmd::None }
@@ -538,6 +563,7 @@ fn polled(
     rules: Option<Result<Vec<InterceptRuleRow>, CommandError>>,
 ) {
     let mut toasts = Vec::new();
+    let mut paused_flows: Option<BTreeSet<u64>> = None;
     let header = {
         let mut s = app.intercept.borrow_mut();
         s.polling = false;
@@ -582,6 +608,7 @@ fn polled(
                     )];
                 }
                 s.known = Some(ids);
+                paused_flows = Some(queue.iter().filter_map(|r| r.flow).collect());
                 s.queue = queue;
             }
             Err(e) => tracing::debug!("intercept.queue.list: {}", e.message()),
@@ -593,6 +620,10 @@ fn polled(
     };
     if header.is_some() {
         app.set_intercept(header);
+    }
+    // bn-s1oc: the table's paused rows agree with the queue as read.
+    if let Some(paused) = paused_flows {
+        app.bridge.feed().settle_paused(&paused);
     }
     for text in toasts {
         app.toast(Level::Info, &text);
@@ -1259,6 +1290,41 @@ pub fn edit(app: &mut App) -> Cmd<Msg> {
         lock(&inbox).push(Arrival::Loaded { hold, result });
         Msg::Action(REFRESH)
     })
+}
+
+/// `Enter` in the flow table (bn-s1oc): opens the editor on the selected
+/// flow when it is paused; otherwise says what Enter does.
+pub fn edit_row(app: &mut App) -> Cmd<Msg> {
+    let Some(row) = app.selected_row() else {
+        return Cmd::None;
+    };
+    let at = {
+        let s = app.intercept.borrow();
+        s.queue.iter().position(|r| r.flow == Some(row.id))
+    };
+    match at {
+        Some(at) => {
+            app.intercept.borrow_mut().cursor = at;
+            edit(app)
+        }
+        None if row.state == "intercepted" => {
+            app.toast(
+                Level::Info,
+                &format!("Flow {} is no longer paused (the queue let it go)", row.id),
+            );
+            start_poll(app)
+        }
+        None => {
+            app.toast(
+                Level::Info,
+                &format!(
+                    "Flow {} is not paused: Enter edits a paused flow (i opens the queue)",
+                    row.id
+                ),
+            );
+            Cmd::None
+        }
+    }
 }
 
 /// Starts forwarding the editor's text: unchanged is a plain resume; an edit

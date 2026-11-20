@@ -25,11 +25,13 @@ use teapot_api::registry::{
     ClientKind, CollectItems, CommandError, Confirmation, Envelope, ItemSink,
 };
 use teapot_api::socket::client::{ClientConfig, Connection};
+use teapot_api::socket::dir::ProjectKey;
 use teapot_api::socket::protocol::Hello;
 use teapot_core::dirs::Env;
 use teapot_engine::engine::{self, EngineError, EngineOptions, Started, Stopped};
 use teapot_store::project::ProjectDir;
 use teapot_testbed::server::Testbed;
+use teapot_tui::app::attach::{Attachment, Endpoint};
 use teapot_tui::app::client::{Call, CommandClient, SharedClient, SocketClient};
 use teapot_tui::app::{App, Msg};
 use teapot_tui::bridge::{Bridge, Feed};
@@ -879,6 +881,14 @@ impl Running {
         serde_json::from_value(self.cli("flows.list", &json!({}))).expect("rows")
     }
 
+    fn endpoint(&self) -> Endpoint {
+        Endpoint {
+            socket: self.started.control_socket.clone(),
+            project: ProjectKey::parse(&self.started.project_id.to_string()).expect("key"),
+            instance: self.started.instance.clone(),
+        }
+    }
+
     /// The TUI on this engine; it has read the queue.
     fn tui(&self) -> (Simulator<App>, Feed) {
         let (bridge, feed) = Bridge::new(100);
@@ -1070,6 +1080,152 @@ fn an_edit_to_an_out_of_scope_host_is_refused_and_the_flow_stays_paused_for_anot
     assert_eq!(connections(&testbed), before + 1);
     assert_eq!(top(&sim), Some("intercept"));
     drop(sim);
+    drop(engine);
+    testbed.shutdown();
+}
+
+// ---- notices on the flow stream (bn-s1oc) ---------------------------------------
+
+/// Sends Dirty until `f` holds (the bridge's own subscription sends it in
+/// the real program; the simulator is driven by hand). No tick is sent, so
+/// the queue's fallback read cannot be what makes `f` hold.
+fn until_dirty(
+    sim: &mut Simulator<App>,
+    what: &str,
+    mut f: impl FnMut(&mut Simulator<App>) -> bool,
+) {
+    let began = Instant::now();
+    loop {
+        sim.event(&Event::Dirty);
+        if f(sim) {
+            return;
+        }
+        assert!(
+            began.elapsed() < HANG,
+            "{what}: {}",
+            sim.screen(LARGE.0, LARGE.1).text()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The header line.
+fn header(sim: &mut Simulator<App>) -> String {
+    sim.screen(LARGE.0, LARGE.1)
+        .text()
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// The rows of flow `id` in the view: (state, count).
+fn view_rows(sim: &Simulator<App>, id: u64) -> Vec<String> {
+    sim.model()
+        .bridge()
+        .rows()
+        .iter()
+        .filter(|r| r.id == id)
+        .map(|r| r.state.clone())
+        .collect()
+}
+
+#[test]
+fn a_pause_resume_and_drop_reach_the_table_and_the_header_without_the_poll() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let testbed = Testbed::start().expect("testbed");
+    let origin = testbed.http_addr();
+    let engine = Running::start(tmp.path(), CONFIG);
+    let (bridge, feed) = Bridge::new(100);
+    let attached = Attachment::start(engine.endpoint(), feed).expect("attach");
+    let app = App::new(LogBuffer::default())
+        .with_bridge(bridge)
+        .with_client(SharedClient::new(attached.command_client()));
+    // The fallback read is an hour away; the first tick (attach) reads the
+    // queue once, empty. No tick follows.
+    intercept::set_poll_every(&app, Duration::from_secs(3600));
+    let mut sim = Simulator::new(app);
+    sim.event(&Event::Tick);
+    assert!(
+        header(&mut sim).contains("intercept on "),
+        "{}",
+        header(&mut sim)
+    );
+
+    // A request pauses: its row, marked, and the header's count.
+    let reply = engine.post(origin, ORDER);
+    let paused = engine.paused();
+    let flow = paused["flow"].as_u64().expect("captured");
+    until_dirty(&mut sim, "the paused row and the count", |sim| {
+        view_rows(sim, flow) == ["intercepted"]
+            && sim
+                .screen(LARGE.0, LARGE.1)
+                .contains("intercept on, 1 held")
+    });
+    let screen = sim.screen(LARGE.0, LARGE.1);
+    assert!(
+        screen
+            .text()
+            .lines()
+            .any(|l| l.contains('‖') && l.contains("/v1/orders")),
+        "{}",
+        screen.text()
+    );
+    // Enter on it opens the intercept editor on that flow.
+    assert_eq!(sim.model().selected_flow(), Some(flow));
+    sim.key(key(KeyCode::Enter));
+    assert_eq!(top(&sim), Some("intercept-edit"));
+    assert!(text_of(&sim).expect("loaded").ends_with(ORDER));
+    sim.key(key(KeyCode::Esc));
+    assert_eq!(top(&sim), None);
+
+    // Another client forwards it: the row turns, then finishes, one row.
+    engine.cli("intercept.queue.resume", &json!({"id": paused["id"]}));
+    until_dirty(&mut sim, "the forwarded row and the count", |sim| {
+        view_rows(sim, flow)
+            .first()
+            .is_some_and(|s| s != "intercepted")
+            && header(sim).contains("intercept on ")
+    });
+    assert!(
+        reply
+            .recv_timeout(HANG)
+            .expect("reply")
+            .starts_with("HTTP/1.1 200")
+    );
+    until_dirty(&mut sim, "the finished row", |sim| {
+        view_rows(sim, flow) == ["complete"]
+    });
+
+    // Another pauses and is dropped.
+    let reply = engine.post(origin, ORDER);
+    let paused = engine.paused();
+    let second = paused["flow"].as_u64().expect("captured");
+    until_dirty(&mut sim, "the second paused row", |sim| {
+        view_rows(sim, second) == ["intercepted"]
+            && sim
+                .screen(LARGE.0, LARGE.1)
+                .contains("intercept on, 1 held")
+    });
+    engine.cli("intercept.queue.drop", &json!({"id": paused["id"]}));
+    until_dirty(&mut sim, "the dropped row and the count", |sim| {
+        view_rows(sim, second)
+            .first()
+            .is_some_and(|s| s != "intercepted")
+            && header(sim).contains("intercept on ")
+    });
+    assert!(
+        reply
+            .recv_timeout(HANG)
+            .expect("reply")
+            .starts_with("HTTP/1.1 502")
+    );
+    until_dirty(&mut sim, "the dropped flow's final row", |sim| {
+        view_rows(sim, second) == ["error"]
+    });
+    assert_eq!(view_rows(&sim, flow), ["complete"], "one row per flow");
+    drop(sim);
+    drop(attached);
     drop(engine);
     testbed.shutdown();
 }

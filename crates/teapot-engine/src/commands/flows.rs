@@ -20,6 +20,12 @@
 //! - on each `Finished` event of a stored flow, reads the flow from the store
 //!   (the bus delivers flow events only once the store shows them), checks
 //!   the filter against it, and sends its row;
+//! - with `--intercept` (bn-s1oc), on each intercept queue event, sends an
+//!   `intercept` notice: the hold, the flow, held or released, and for a
+//!   held flow that matches the filter its row in state `intercepted` (the
+//!   bus delivers the event after that state is committed). No head or
+//!   body of the paused message is ever on the stream; the client re-reads
+//!   `intercept queue list`. Notices are not counted by `--max`;
 //! - on a bus gap (the handler fell behind, its ring overflowed), re-reads the
 //!   finished flows of the gap's ID range from the store (at most
 //!   [`RECOVER_MAX`]) and sends the ones it has not sent; what it cannot
@@ -58,7 +64,7 @@ use teapot_api::commands::flows::{
     ExportResult, FlowCount, FlowDetail, FlowRow, FlowsExport, FlowsExportArgs, FlowsList,
     FlowsListArgs, FlowsListed, FlowsShow, FlowsShowArgs, FlowsTail, FlowsTailArgs,
     MAX_EXPORT_LIMIT, MAX_LIST_LIMIT, MAX_SHOW_BODY, Order, Part, SortBy, TailEnd, TailGap,
-    TailItem,
+    TailIntercept, TailItem,
 };
 use teapot_api::registry::{
     Advice, AdviceLevel, CommandError, Handler, Items, Reply, StreamHandler, reason,
@@ -90,7 +96,10 @@ use time::format_description::well_known::Rfc3339;
 
 use super::Offline;
 use super::projects::{ProjectCtx, existing};
-use crate::capture::bus::{EventBus, EventKind, FlowEvent, FlowRef, FlowTransition, Gap, Item};
+use crate::capture::bus::{
+    EventBus, EventKind, FlowEvent, FlowRef, FlowTransition, Gap, InterceptChange, InterceptEvent,
+    Item,
+};
 use crate::engine::EngineCtx;
 
 /// Most finished flows `tail --since` sends from the store before the live
@@ -1675,10 +1684,16 @@ impl<'a> Tail<'a> {
         if self.sent_ids.contains(&id.0) {
             return Ok(None);
         }
+        self.stored_row(id, true)
+    }
+
+    /// The row of stored flow `id` when it matches the filter (and, with
+    /// `finished`, is final).
+    fn stored_row(&mut self, id: FlowId, finished: bool) -> Result<Option<FlowRow>, CommandError> {
         let Some(flow) = self.reader.get(id).map_err(query_error)? else {
             return Ok(None);
         };
-        if !flow.state.is_final() {
+        if finished && !flow.state.is_final() {
             return Ok(None);
         }
         if let Some(matcher) = &self.matcher {
@@ -1816,6 +1831,61 @@ impl<'a> Tail<'a> {
         })
     }
 
+    /// An intercept queue change (`--intercept`): its notice, with the
+    /// paused flow's row when it was held, is stored and matches.
+    ///
+    /// The bus delivers a `Held` event behind the flow's own events, which
+    /// wait for their store commit, and the driver records the state
+    /// `intercepted` before it hands the flow to the queue; so the row read
+    /// here already says `intercepted` (the module docs of
+    /// `crate::intercept`). Not counted by `--max`, not remembered: the flow
+    /// is sent again as a `flow` item when it finishes.
+    fn intercept(
+        &mut self,
+        event: &InterceptEvent,
+        items: &mut impl TailOut,
+    ) -> Result<Sent, CommandError> {
+        let (change, direction, release) = match event.change {
+            InterceptChange::Held(d) => ("held", Some(d.as_str()), None),
+            InterceptChange::Released(r) => ("released", None, Some(r.as_str())),
+        };
+        let row = match (event.change, event.flow) {
+            (InterceptChange::Held(_), Some(id)) => self.stored_row(id, false)?,
+            _ => None,
+        };
+        let item = TailItem::Intercept(TailIntercept {
+            hold: Some(event.hold.0),
+            flow: event.flow.map(|f| f.0),
+            change: change.to_owned(),
+            direction: direction.map(str::to_owned),
+            release: release.map(str::to_owned),
+            row: row.map(Box::new),
+        });
+        Ok(if items.put(&item) {
+            Sent::Ok
+        } else {
+            Sent::Gone
+        })
+    }
+
+    /// A bus gap with `--intercept`: an intercept event may have been in it,
+    /// so the client is told to re-read the queue.
+    fn intercept_missed(items: &mut impl TailOut) -> Sent {
+        let item = TailItem::Intercept(TailIntercept {
+            hold: None,
+            flow: None,
+            change: "missed".to_owned(),
+            direction: None,
+            release: None,
+            row: None,
+        });
+        if items.put(&item) {
+            Sent::Ok
+        } else {
+            Sent::Gone
+        }
+    }
+
     fn end(&self, ended: &str) -> TailEnd {
         TailEnd {
             recovered: self.recovered,
@@ -1926,9 +1996,15 @@ pub(crate) async fn run_tail<S: TailSource>(
                     transition: FlowTransition::Finished { .. },
                     ..
                 }) => tail.send(id, &mut items)?,
+                EventKind::Intercept(change) if args.intercept => {
+                    tail.intercept(&change, &mut items)?
+                }
                 _ => Sent::Ok,
             },
-            Item::Gap(gap) => tail.gap(&gap, args.recover, &mut items)?,
+            Item::Gap(gap) => match tail.gap(&gap, args.recover, &mut items)? {
+                Sent::Ok if args.intercept => Tail::intercept_missed(&mut items),
+                other => other,
+            },
         };
         match sent {
             Sent::Ok => {}
