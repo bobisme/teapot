@@ -588,6 +588,17 @@ fn real_output_validates_against_the_published_schema() {
     seen.case(&lab, &["stop"], &[0]);
     seen.case(&lab, &["resume"], &[0]);
     // bn-21q: flows replay.
+    // It needs an engine. Scope is empty here: the dry run says so (and
+    // looks nothing up), and the send is refused with exit 4.
+    seen.case(&lab, &["flows", "replay", "1"], &[2]);
+    seen.case(
+        &lab,
+        &["proxy", "start", "--detach", "--listen", "127.0.0.1:0"],
+        &[0],
+    );
+    seen.case(&lab, &["flows", "replay", "1", "--dry-run"], &[0]);
+    seen.case(&lab, &["flows", "replay", "1"], &[4]);
+    seen.case(&lab, &["proxy", "stop"], &[0]);
     // bn-2tc: requests send.
     seen.case(
         &lab,
@@ -730,6 +741,10 @@ const NOT_RUN: &[(&str, &str)] = &[
     // bn-3hf: scope add|remove|list|clear.
     // bn-1ih: stop, resume.
     // bn-21q: flows replay.
+    (
+        "flows.replay",
+        "sends through a running engine (covered by cli-tests/replay.rs)",
+    ),
     // bn-2tc: requests send.
     ("requests.send", "needs a running engine"),
     // bn-1w9: flows diff.
@@ -1006,6 +1021,7 @@ const SHOWS_CAPTURED: &[&str] = &[
     // bn-3hf: scope add|remove|list|clear.
     // bn-1ih: stop, resume.
     // bn-21q: flows replay.
+    "flows.replay",
     // bn-2tc: requests send.
     "requests.send",
     // bn-1w9: flows diff.

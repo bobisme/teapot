@@ -1,0 +1,88 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Send a captured request again
+
+Usage: teapot flows replay [OPTIONS] <FLOW>
+
+Arguments:
+  <FLOW>  The flow to replay: an ID, `@last`, `@-n` or `@sel`.
+
+Options:
+      --as-sent                    Send the stored bytes exactly as they were sent, uncorrected (plan
+                                   6.2). Not with edits or `--request`.
+      --body <TEXT|@FILE|->        A new body: text, `@FILE` (an absolute path) or `-` (standard input).
+      --follow <N>                 Follow up to this many redirects (0: none, at most 20). Each hop is
+                                   checked like the first request and spends a unit. [default: 0]
+      --header <'NAME: VALUE'>     A header, `'Name: value'`; replaces every header of that name,
+                                   `'Name:'` removes it. Repeatable.
+      --raw-file <FILE>            Send the bytes of this file exactly, uncorrected, to the flow's
+                                   destination. Not with edits, `--request` or `--as-sent`.
+      --request <FILE|->           The whole edited request, start line, headers and body: a file or
+                                   `-` for standard input (the CLI reads it; over the control socket
+                                   this is the request text). Re-serialised with `Content-Length`
+                                   corrected; `--set`, `--header` and `--body` apply after it.
+      --set <LOCATION:PATH=VALUE>  An edit of the request, `LOCATION:PATH=VALUE` (`json:items[0].qty=-1`).
+                                   Repeatable; the locations are listed in the description below.
+      --times <N>                  Send it this many times, one after another (1 to 100). Every unit is
+                                   reserved before the first is sent; each copy is a flow with the same
+                                   parent. [default: 1]
+  -h, --help                       Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Sends a flow's request again, as it was or edited, and records the answer as a new flow whose parent is the original; the result ends with the diff summary against it and `Next: teapot flows diff`. Edits: --set LOCATION:PATH=VALUE (json:, json+:, json-:, form:, query:, cookie:, path:, method:, header:, and form-:, query-:, cookie-: to remove), --header 'Name: value' ('Name:' removes), --body TEXT|@FILE|-, applied --body first, then each --set, then each --header; a coded body is decoded to be edited and sent uncompressed, and Content-Length is corrected. --request FILE|- sends a whole edited request. --as-sent sends the stored bytes exactly as they were sent, uncorrected (refused for a chunked body or an imported flow, which keep no exact bytes); --raw-file FILE sends a file's bytes to the flow's destination. --times N sends N copies one after another, with every unit reserved first. --follow N follows redirects, each hop checked. Every request goes through the stop, the window, scope, the pass and the requests ceiling before anything is dialled: a refusal exits 4 with its reason and the command that fixes it (`teapot scope add HOST` for an empty or narrower scope). Once bytes are written, an answer that never came completely exits 2 (outcome-unknown) and a send a stop cut exits 4, both naming the new flows; it returns once the new flows are committed. A flow whose request body was only partly captured (truncated, interrupted, or an incomplete import) is refused rather than sent as another request. Once a byte is written a lost answer is never resent: the flow is tagged outcome-unknown. --dry-run prints the request, the scope verdict and the units needed against units left, and sends and counts nothing (the pass is checked when it is sent: teapot pass check). The global --raw prints the output unescaped. Needs a running engine.
+
+Examples:
+  # Send a flow again
+  teapot flows replay 412
+
+  # Change one JSON value
+  teapot flows replay 412 --set json:items[0].qty=-1
+
+  # Another header and query parameter
+  teapot flows replay @last --header 'X-Debug: 1' --set query:page=2
+
+  # Three copies, units reserved first
+  teapot flows replay 412 --times 3
+
+  # The stored bytes, exactly
+  teapot flows replay 412 --as-sent
+
+  # A whole edited request from a file (`-` reads standard input)
+  teapot flows replay 412 --request ./edited.http
+
+  # See what it would send and cost first
+  teapot flows replay 412 --set json:items[0].qty=-1 --dry-run
+
+Agent workflow:
+  # Find a flow worth trying
+  teapot flows list host:api.example.com status:5xx --limit 2
+
+  # Check what it would send and cost
+  teapot flows replay 412 --set json:items[0].qty=-1 --dry-run --json
+
+  # Replay it with one value changed
+  teapot flows replay 412 --set json:items[0].qty=-1 --json
+  {"flow":{"id":431,"parent":412,"status":500,"length":1310,"time_ms":91,"diff":{"status":"same","body_similarity":0.97,"identical":false},...},"advice":[{"level":"info","type":"next","message":"teapot flows diff 412 431",...}]}
+
+  # See what changed
+  teapot flows diff 412 431
+
+Changes state; needs a running engine.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

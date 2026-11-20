@@ -41,13 +41,13 @@ use render::Context;
 /// is told which hash belongs to which message. A body that is cut by the
 /// read limit, or shorter than what was captured, is "not available": the
 /// diff then says so rather than judge a prefix.
-struct StoreBodies<'a> {
+pub(super) struct StoreBodies<'a> {
     reader: &'a FlowReader,
     known: Vec<(BodyHash, FlowId, MessageKind)>,
 }
 
 impl<'a> StoreBodies<'a> {
-    fn new(reader: &'a FlowReader, flows: [(FlowId, &Flow); 2]) -> Self {
+    pub(super) fn new(reader: &'a FlowReader, flows: [(FlowId, &Flow); 2]) -> Self {
         let mut known = Vec::new();
         for (id, flow) in flows {
             let mut add = |body: Option<&BodyRef>, kind| {

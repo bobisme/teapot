@@ -2,7 +2,7 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: help
 ---
-delete, diff, export, import, list, note, show, tag, tail, values
+delete, diff, export, import, list, note, replay, show, tag, tail, values
 
 Usage: teapot flows [OPTIONS] <COMMAND>
 
@@ -13,6 +13,7 @@ Commands:
   import  Import a HAR file as flows
   list    List captured flows
   note    Set or clear a flow's note
+  replay  Send a captured request again
   show    Show one flow
   tag     Add or remove tags on flows
   tail    Stream flows as they finish

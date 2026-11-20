@@ -174,6 +174,10 @@ pub const TOPICS: &[Topic] = &[
             ),
             // M2 (notes/m2-layout.md): one step per new command, under your slot; bn-1c0 regroups them.
             // bn-21q: flows replay.
+            step(
+                "Send a flow again with one value changed (needs the engine)",
+                "teapot flows replay 412 --set json:items[0].qty=-1",
+            ),
             // bn-2tc: requests send.
             step(
                 "Send a request that was never captured (scope and the pass still decide)",

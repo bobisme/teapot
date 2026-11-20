@@ -369,7 +369,7 @@ pub const ACTIONS: &[ActionDef] = &[
 ///
 /// `(command, bone)`. The table test accepts these and fails when one is
 /// registered, so the entry is removed when the command lands.
-pub const PENDING_COMMANDS: &[(&str, &str)] = &[("flows.replay", "bn-21q")];
+pub const PENDING_COMMANDS: &[(&str, &str)] = &[];
 
 /// Quit the program.
 const fn quit(_app: &mut App) -> Cmd<Msg> {

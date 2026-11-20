@@ -1,0 +1,17 @@
+---
+source: crates/teapot/tests/cli/replay.rs
+expression: "stdout(&text).replace(&port.to_string(), \"PORT\")"
+---
+dry run: nothing was sent
+destination  http://127.0.0.1:PORT
+scope        allows it
+not checked  the pass (names and addresses), the window and the stop are checked when it is sent, not here: see teapot pass check
+units        3 needed, unmetered
+request 154 bytes:
+  POST /v1/orders HTTP/1.1
+  host: 127.0.0.1:PORT
+  content-type: application/json
+  content-length: 51
+  
+  {"id":7,"items":[{"sku":"a1","qty":2}],"note":"ok"}
+Next: teapot flows replay 1 --times 3

@@ -212,6 +212,7 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     Registry::register::<teapot_api::commands::stop::StopCommand>,
     Registry::register::<teapot_api::commands::stop::ResumeCommand>,
     // bn-21q: flows replay.
+    Registry::register::<teapot_api::commands::flows_replay::FlowsReplay>,
     // bn-2tc: requests send.
     Registry::register::<teapot_api::commands::requests::RequestsSend>,
     // bn-1w9: flows diff.

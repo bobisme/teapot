@@ -242,6 +242,10 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
         "halts originated traffic and jobs; it only narrows and changes no policy",
     ),
     // bn-21q: flows replay.
+    (
+        "flows.replay",
+        "sends originated traffic through the same stop, window, scope, pass and ceiling checks; changes no pass, scope or policy",
+    ),
     // bn-2tc: requests send.
     (
         "requests.send",
