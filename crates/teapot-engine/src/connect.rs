@@ -21,7 +21,10 @@
 //!    to (`Gate::check_address`); one allowed address is enough. A refusal is
 //!    a `403` naming the rule; a name that does not resolve is a `502`. Both
 //!    are recorded as an `error` flow, and no peer is dialled.
-//! 3. **`200 Connection Established`**, with no header and no body.
+//! 3. **`200 Connection Established`**, with no header and no body. Then
+//!    `crate::passthrough` (bn-1v0) is asked: a host in `ignore-hosts`, or
+//!    one switched because its client pins, goes straight to step 6 with
+//!    the leftover and no peek, tagged with the reason.
 //! 4. **Peek.** The first bytes inside the tunnel (the leftover first, then
 //!    reads within the header timeout) decide: a TLS handshake record
 //!    (`0x16`) goes to interception; an HTTP request line (an upper-case
@@ -567,6 +570,8 @@ impl<K: RecordSink> ConnectFlow<K> {
 struct Ending<'a> {
     destination: Option<Destination>,
     tag: Option<&'a str>,
+    /// A second tag: the pass-through notice (bn-1v0).
+    notice: Option<&'a str>,
     state: FlowState,
     error: String,
 }
@@ -589,7 +594,7 @@ async fn record_once<C: CaptureSource>(
         req.provenance,
     )
     .await;
-    if let Some(tag) = ending.tag {
+    for tag in [ending.tag, ending.notice].into_iter().flatten() {
         flow.tag(cx, tag).await;
     }
     flow.end(cx, clock, ending.state, Some(ending.error), None)
@@ -600,6 +605,7 @@ const fn ending<'a>(state: FlowState, error: String) -> Ending<'a> {
     Ending {
         destination: None,
         tag: None,
+        notice: None,
         state,
         error,
     }
@@ -885,6 +891,38 @@ where
     if let Err(e) = write_all(&mut stream, ESTABLISHED).await {
         return outcome(Route::Empty, write_ended(&e));
     }
+    let tunnel_facts = ConnectionFacts {
+        connect_authority: Some(target.raw.clone()),
+        ..req.facts.clone()
+    };
+
+    // bn-1v0: a host that is never intercepted is relayed as it is, before
+    // the peek (`crate::passthrough`).
+    let restricted = names_restricted(env.gate, &admitted);
+    if let Some(reason) = env
+        .interception
+        .passthrough()
+        .choose(&target.host, restricted)
+    {
+        let mut first = req.leftover.clone();
+        if restricted {
+            // On a destination that lists names the tunnel is not opened
+            // blind: the ClientHello's server name is checked first.
+            match screen_hello(cx, ctx, env, &req, &target, &admitted, &mut stream).await {
+                Ok(bytes) => first = bytes,
+                Err(outcome) => return outcome,
+            }
+        }
+        let stream = Prefixed::new(first, stream);
+        let parts = Parts {
+            env,
+            req: &req,
+            target,
+            admitted,
+            facts: tunnel_facts,
+        };
+        return raw_tunnel(cx, ctx, parts, stream, Some(reason.tag()), true).await;
+    }
 
     let (first, inside) = match peek(
         cx,
@@ -898,10 +936,6 @@ where
         Err(ended) => return outcome(Route::Empty, ended),
     };
     let stream = Prefixed::new(first, stream);
-    let tunnel_facts = ConnectionFacts {
-        connect_authority: Some(target.raw.clone()),
-        ..req.facts.clone()
-    };
     let parts = Parts {
         env,
         req: &req,
@@ -915,7 +949,7 @@ where
                 return intercept(cx, ctx, parts, stream, &minter).await;
             }
             tracing::warn!(connection = ?req.facts.id, "no CA: TLS inside CONNECT is tunnelled, not intercepted");
-            raw_tunnel(cx, ctx, parts, stream, Some(NO_CA_TAG)).await
+            raw_tunnel(cx, ctx, parts, stream, Some(NO_CA_TAG), false).await
         }
         Inside::Http => {
             let conn = InnerConn {
@@ -927,8 +961,93 @@ where
             let ended = env.inner.serve_http1(cx, ctx, stream, conn).await;
             outcome(Route::PlainHttp, ended)
         }
-        Inside::Other => raw_tunnel(cx, ctx, parts, stream, None).await,
+        Inside::Other => raw_tunnel(cx, ctx, parts, stream, None, false).await,
     }
+}
+
+/// bn-1v0: reads the `ClientHello` of a pass-through tunnel on a destination
+/// that lists names, without terminating TLS, and checks its server name
+/// with the gate as interception does (module docs, step 5). `Ok` is every
+/// byte read, to be replayed to the server unchanged; `Err` is the outcome
+/// after a refusal (recorded; nothing is dialled).
+async fn screen_hello<S, R, D, T, H, C>(
+    cx: &Cx,
+    ctx: &ConnContext<R, D>,
+    env: &ConnectEnv<'_, T, H, C>,
+    req: &ConnectRequest,
+    target: &ConnectTarget,
+    admitted: &Admitted,
+    stream: &mut S,
+) -> Result<Vec<u8>, ConnectOutcome>
+where
+    S: ConnStream,
+    R: Resolve + 'static,
+    D: Dial,
+    T: Sync,
+    H: Sync,
+    C: CaptureSource,
+{
+    use crate::passthrough::{PASSTHROUGH_REFUSED_TAG, read_hello};
+
+    let facts = ConnectionFacts {
+        connect_authority: Some(target.raw.clone()),
+        ..req.facts.clone()
+    };
+    let refused = |code: &'static str, error: String, ended: Ended| {
+        let req = ConnectRequest {
+            facts: facts.clone(),
+            ..req.clone()
+        };
+        async move {
+            tracing::info!(connection = ?req.facts.id, code, "pass-through tunnel refused");
+            let ending = Ending {
+                destination: None,
+                tag: Some(PASSTHROUGH_REFUSED_TAG),
+                notice: None,
+                state: FlowState::Error,
+                error,
+            };
+            record_once(cx, &ctx.clock, env.capture, &req, ending).await;
+            outcome(Route::RefusedInside(code), ended)
+        }
+    };
+    let hello = match read_hello(
+        cx,
+        ctx.settings.header_timeout,
+        stream,
+        req.leftover.clone(),
+    )
+    .await
+    {
+        Ok(hello) => hello,
+        Err(e) => {
+            let ended = if e == crate::passthrough::HelloError::Cancelled {
+                Ended::Cancelled
+            } else {
+                Ended::Failed(Failure::Unusable(e.code()))
+            };
+            return Err(refused(e.code(), e.to_string(), ended).await);
+        }
+    };
+    let checked = ConnectionFacts {
+        client_tls: Some(teapot_core::flow::TlsFacts {
+            version: String::new(),
+            cipher: String::new(),
+            sni: hello.server_name.clone(),
+            alpn: None,
+        }),
+        ..facts.clone()
+    };
+    if let Err(refusal) = recheck_names(env.gate, req, &checked, target, admitted) {
+        return Err(refused(refusal.code(), refusal.line(), Ended::Clean).await);
+    }
+    Ok(hello.bytes)
+}
+
+/// True when some admitted address is on a pass destination that lists
+/// names: such a host is never switched to pass-through automatically.
+fn names_restricted(gate: &Gate, admitted: &Admitted) -> bool {
+    admitted.addrs.iter().any(|a| gate.names_restricted(*a))
 }
 
 /// Reads the tunnel's first bytes until [`sniff`] decides (module docs,
@@ -999,9 +1118,14 @@ where
         .await;
     let done = match accepted {
         Ok(done) => done,
-        Err(failure) => return handshake_failed(cx, ctx, env, req, &target, &failure).await,
+        Err(failure) => {
+            let restricted = names_restricted(env.gate, &admitted);
+            return handshake_failed(cx, ctx, env, req, &target, &failure, restricted).await;
+        }
     };
     ctx.counters.tls_handshake(TlsSide::Client, true);
+    // bn-1v0: a client trusts the CA, so other hosts' rejections mean pinning.
+    env.interception.passthrough().note_success(&target.host);
     facts.client_tls = Some(done.facts.clone());
     let mut tls = done.stream;
     if let Err(refusal) = recheck_names(env.gate, req, &facts, &target, &admitted) {
@@ -1039,6 +1163,7 @@ async fn handshake_failed<R: Resolve, D: Dial, T: Sync, H: Sync, C: CaptureSourc
     req: &ConnectRequest,
     target: &ConnectTarget,
     failure: &HandshakeFailure,
+    restricted: bool,
 ) -> ConnectOutcome {
     let kind = failure.kind;
     if kind == FailureKind::Cancelled {
@@ -1060,11 +1185,28 @@ async fn handshake_failed<R: Resolve, D: Dial, T: Sync, H: Sync, C: CaptureSourc
         facts,
         ..req.clone()
     };
+    // bn-1v0: a client that keeps rejecting the certificate switches its
+    // host to pass-through, or gets the command (`crate::passthrough`).
+    let counts = target
+        .leaf_name()
+        .and_then(|name| env.interception.failures().get(&name));
+    let notice = env.interception.passthrough().after_failure(
+        &target.host,
+        kind,
+        counts,
+        restricted,
+        ctx.clock.now_utc(),
+    );
+    let mut error = failure.to_string();
+    if let Some(notice) = &notice {
+        error = format!("{error}; {}", notice.message);
+    }
     let ending = Ending {
         destination: Some(target.destination(Scheme::Https)),
         tag: Some(CLIENT_TLS_FAILED_TAG),
+        notice: notice.as_ref().map(|n| n.tag),
         state: FlowState::Error,
-        error: failure.to_string(),
+        error,
     };
     record_once(cx, &ctx.clock, env.capture, &req, ending).await;
     let ended = match kind {
@@ -1120,6 +1262,7 @@ async fn raw_tunnel<S, R, D, T, H, C>(
     parts: Parts<'_, '_, T, H, C>,
     mut client: Prefixed<S>,
     tag: Option<&str>,
+    end_tag: bool,
 ) -> ConnectOutcome
 where
     S: ConnStream,
@@ -1186,6 +1329,10 @@ where
     facts.server_addr = Some(addr);
     flow.update(cx, &facts).await;
     let report = tunnel::relay(cx, &mut client, &mut server, ctx.settings.idle_timeout).await;
+    if end_tag {
+        // bn-1v0: a pass-through flow says how its tunnel ended.
+        flow.tag(cx, crate::passthrough::end_tag(report.end)).await;
+    }
     let (state, error, ended) = match report.end {
         TunnelEnd::Closed => (FlowState::Passthrough, None, Ended::Clean),
         TunnelEnd::IdleTimeout => (

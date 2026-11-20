@@ -57,6 +57,9 @@ pub struct HealthSnapshot {
     /// The policy lock (bn-3p1); set by the engine, `None` in a bare
     /// snapshot.
     pub policy_lock: Option<crate::policy_lock::LockStatus>,
+    /// `ignore-hosts`, pinned-client switches and suggestions (bn-1v0); set
+    /// by the engine, `None` in a bare snapshot.
+    pub passthrough: Option<crate::passthrough::PassthroughStatus>,
 }
 
 /// Numbers whose source is not built yet; each is `null` until its bone
@@ -290,6 +293,7 @@ impl HealthSnapshot {
             log: sources.log,
             pending: Pending::default(),
             policy_lock: None,
+            passthrough: None,
         }
     }
 }

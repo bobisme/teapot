@@ -75,6 +75,7 @@ use teapot_store::budget::{
 };
 use teapot_store::config::budget::{BadBudgetConfig, Budget};
 use teapot_store::config::hosts::Hosts;
+use teapot_store::config::ignore::{IgnoreError, IgnoreHosts};
 use teapot_store::config::log::{BadLogConfig, Log};
 use teapot_store::config::pass::Pass as PassConfig;
 use teapot_store::config::proxy::{Proxy, ProxyConfigError, ProxySettings};
@@ -101,11 +102,13 @@ use crate::listener::{
 use crate::obs::counters::Counters;
 use crate::obs::log::{LogError, LogHandle, LogOptions};
 use crate::obs::status::{self, HealthSnapshot};
+use crate::passthrough::Passthrough;
 use crate::policy_lock::{PolicyLock, StartPolicy, pass_in_force};
 use crate::relay::http1::RelayParts;
 use crate::relay::timeouts::RelayTimeouts;
 use crate::runtime::{self, RuntimeError, RuntimeReport, RuntimeSettings};
 use crate::tls::client_config::{TrustSettings, UpstreamTls};
+use crate::tls::intercept::Interception;
 use crate::upstream::connector::ConnectorSettings;
 use crate::upstream::dial::TcpDialer;
 use crate::upstream::resolve::{Resolve, ResolveError, Resolved};
@@ -357,6 +360,9 @@ pub struct EngineCtx {
     pub gate: Gate,
     /// The drop count of the last finished enforced run (bn-wzw).
     pub playpen_last_drops: Option<u64>,
+    /// Client-side TLS, shared with the connections; its pass-through
+    /// report goes into the health snapshot (bn-1v0).
+    pub interception: Arc<Interception>,
 }
 
 /// The runtime handle the task counts of `proxy status` come from.
@@ -423,6 +429,7 @@ impl EngineCtx {
         health.policy_lock = Some(self.policy.status(pass_in_force(&self.gate)));
         health.pending.playpen_last_drops = self.playpen_last_drops;
         health.pending.pass = Some(pass_line(&self.gate));
+        health.passthrough = Some(self.interception.passthrough().status());
         health
     }
 }
@@ -522,6 +529,9 @@ pub enum EngineError {
     /// Section `log` is unusable.
     #[error(transparent)]
     LogConfig(#[from] BadLogConfig),
+    /// An `ignore-hosts` entry is invalid (bn-1v0).
+    #[error(transparent)]
+    IgnoreHosts(#[from] IgnoreError),
     /// The CA could not be loaded or created.
     #[error(transparent)]
     Ca(#[from] CaError),
@@ -603,6 +613,11 @@ pub fn run(
     let writer = config.section::<Writer>()?.resolve()?;
     let budget = config.section::<Budget>()?.resolve()?;
     let log_config = config.section::<Log>()?.resolve()?;
+    // bn-1v0: `ignore-hosts`, shared by every connection's interception.
+    let interception = Arc::new(
+        Interception::default()
+            .with_passthrough(Passthrough::from_config(&config.section::<IgnoreHosts>()?)?),
+    );
     // bn-3p1: the pass this run names, its gate, and the policy lock.
     let pass_config = config.section::<PassConfig>()?;
     let policy_enforce = policy.enforce;
@@ -736,6 +751,7 @@ pub fn run(
         policy: policy_lock,
         gate,
         playpen_last_drops: crate::enforce::report::last_drops(&project),
+        interception: Arc::clone(&interception),
     });
     let registry = Arc::new(crate::commands::engine_registry(&engine_ctx)?);
     // bn-2g9: the connector admits through the loop guard and the gate.
@@ -762,6 +778,7 @@ pub fn run(
             counters,
             bus: bus.clone(),
             relay: RelayTimeouts::from_settings(&proxy),
+            interception,
             ..ConnContext::new(
                 clock.clone(),
                 resolver,

@@ -52,6 +52,7 @@ use teapot_core::flow::TlsFacts;
 use super::client_failures::ClientFailures;
 use crate::ca::mint::{LeafName, MintError};
 use crate::ca::resolver::{ConnectionResolver, Minter};
+use crate::passthrough::Passthrough;
 use crate::stream::ConnStream;
 
 /// The one ALPN protocol teapot offers to clients in M1.
@@ -245,11 +246,13 @@ struct Base {
 }
 
 /// Shared by every connection of an engine: the cached base config, the
-/// per-host failure counts, the settings.
+/// per-host failure counts, the settings, and what is never intercepted
+/// (`crate::passthrough`, bn-1v0).
 pub struct Interception {
     base: Mutex<Option<Base>>,
     failures: ClientFailures,
     settings: InterceptSettings,
+    passthrough: Passthrough,
 }
 
 impl Default for Interception {
@@ -263,6 +266,7 @@ impl fmt::Debug for Interception {
         f.debug_struct("Interception")
             .field("settings", &self.settings)
             .field("failures", &self.failures)
+            .field("passthrough", &self.passthrough)
             .finish_non_exhaustive()
     }
 }
@@ -331,7 +335,22 @@ impl Interception {
             base: Mutex::new(None),
             failures: ClientFailures::default(),
             settings,
+            passthrough: Passthrough::default(),
         }
+    }
+
+    /// With `passthrough` (built from `[ignore-hosts]`) in place of the
+    /// empty default.
+    #[must_use]
+    pub fn with_passthrough(mut self, passthrough: Passthrough) -> Self {
+        self.passthrough = passthrough;
+        self
+    }
+
+    /// What is never intercepted (bn-1v0).
+    #[must_use]
+    pub const fn passthrough(&self) -> &Passthrough {
+        &self.passthrough
     }
 
     /// The settings.
