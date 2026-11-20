@@ -519,11 +519,15 @@ while IFS= read -r -d '' msg <&3; do
     *) printf '{"id":%s,"result":{"targetId":"T1","sessionId":"S1"}}\0' "$id" >&4;;
   esac
 done
-# The DevTools pipe is closed: the engine went away.
+# The DevTools pipe is closed: the engine is going away. A dying process
+# closes its descriptors one by one, so the pipe can close before the
+# listener does; the probe waits until the test says the engine has exited.
 if [ -n "$FAKE_BROWSER_HANG" ]; then
-  host="${proxy%:*}"; port="${proxy##*:}"
-  if (exec 5<>"/dev/tcp/$host/$port") 2>/dev/null; then echo connected; else echo refused; fi > "$log/proxy-after"
   touch "$log/orphaned"
+  while [ ! -e "$log/engine-gone" ]; do sleep 0.05; done
+  host="${proxy%:*}"; port="${proxy##*:}"
+  if (exec 5<>"/dev/tcp/$host/$port") 2>/dev/null; then echo connected; else echo refused; fi > "$log/proxy-after.tmp"
+  mv "$log/proxy-after.tmp" "$log/proxy-after"
   exec sleep 300
 fi
 exit 0
@@ -685,6 +689,18 @@ fn an_engine_killed_with_sigkill_leaves_its_browser_and_the_next_launch_sweeps_t
     let run = browser_runs(&world).remove(0);
     wait_for("the browser to see its pipe close", || {
         run.join("orphaned").exists()
+    });
+    // The kernel closes a dying process's descriptors in turn, so the pipe
+    // is seen closed before the listener is. Release the browser's probe
+    // only once the engine has really exited (gone or a zombie).
+    wait_for("the killed engine to exit", || {
+        fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
+            stat.rsplit(") ").next().is_some_and(|r| r.starts_with('Z'))
+        })
+    });
+    fs::write(run.join("engine-gone"), "").expect("engine-gone");
+    wait_for("the orphan to probe its proxy", || {
+        run.join("proxy-after").exists()
     });
     let status = client.wait().expect("client");
     assert!(!status.success(), "the client of a killed engine succeeded");
