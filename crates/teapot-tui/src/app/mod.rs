@@ -52,6 +52,9 @@ pub struct App {
     /// The in-app log (bn-pcp's log view reads it).
     log: LogBuffer,
     // bn-3tu: the view store and bridge handle.
+    /// The engine bridge and its view store (`crate::bridge`).
+    pub(crate) bridge: crate::bridge::Bridge,
+    // (end of bn-3tu's fields)
 
     // bn-381: tick state (last input, current period).
 
@@ -71,6 +74,7 @@ impl App {
     #[must_use]
     pub fn new(log: LogBuffer) -> Self {
         Self {
+            bridge: crate::bridge::Bridge::detached(),
             overlays: ModalStack::new(),
             log,
             // bn-3tu: the view store and bridge handle.
@@ -196,6 +200,7 @@ impl App {
 
             Event::Dirty => {
                 // bn-3tu: Dirty — acknowledge, then read the view store.
+                self.bridge.on_dirty();
             }
 
             Event::Resize { .. } | Event::Paste(_) | Event::Focus(_) => {}
@@ -228,5 +233,12 @@ impl Model for App {
         surface.print(0, 0, "teapot", Role::Header.style());
 
         self.overlays.view(surface);
+    }
+
+    // bn-3tu: the engine bridge's Dirty thread (same id every call).
+    fn subscriptions(
+        &self,
+    ) -> Vec<Box<dyn crate::render_backend::subscription::Subscription<Msg>>> {
+        vec![self.bridge.subscription()]
     }
 }
