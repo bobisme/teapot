@@ -573,6 +573,12 @@ pub const ACTIONS: &[ActionDef] = &[
         .hint("scope")
         .help("Carry out the scope change a dialog confirmed"),
     // bn-1cq: quit behaviour.
+    // bn-s1oc: a paused flow is a row of the table; Enter edits it. Last, so
+    // a narrow footer drops it first.
+    ActionDef::ui("intercept.edit-row", crate::overlays::intercept::edit_row)
+        .keys(&[(FLOWS, "Enter")])
+        .hint("edit paused")
+        .help("Edit the selected flow in the intercept editor, when it is paused"),
 ];
 
 /// Registry commands the table names before their bone has merged.

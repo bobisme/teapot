@@ -35,6 +35,15 @@
 //!   `flows tail --since` [`Feed::resume_since`].
 //! - Flow details and bodies are not here: views fetch them with `Cmd::task`.
 //!
+//! - With `flows tail --intercept` (bn-s1oc) the stream also carries
+//!   `intercept` notices ([`TailIntercept`]): a held flow's row (state
+//!   `intercepted`) goes into the store as a provisional row, a released
+//!   flow's row turns `live` at once, and every notice bumps
+//!   [`BridgeStats::intercept_notices`] and raises a Dirty, on which the UI
+//!   re-reads the queue (`overlays::intercept`). The Dirty rule above makes
+//!   the notice lossy as plan 5.4 asks: however many arrive during a stall,
+//!   the UI sees one Dirty and reads the queue once.
+//!
 //! Each Dirty is also the "flows are arriving" signal for the adaptive tick
 //! (bn-381): [`Bridge::dirties`] counts them and [`Bridge::last_synced`]
 //! says what the last one brought.
@@ -49,7 +58,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde_json::Value;
-use teapot_api::commands::flows::{FlowRow, FlowsTailArgs, TailGap, TailItem};
+use teapot_api::commands::flows::{FlowRow, FlowsTailArgs, TailGap, TailIntercept, TailItem};
 use teapot_api::registry::{CommandError, Confirmation, Envelope, ItemSink, StreamClosed};
 use teapot_api::socket::client::{ClientError, Connection};
 
@@ -57,7 +66,7 @@ use crate::app::App;
 use crate::render_backend::Event;
 use crate::render_backend::subscription::{Sender, Stop, SubId, Subscription};
 
-use self::store::{Cursor, DEFAULT_CAPACITY, Row, Synced, ViewStore};
+use self::store::{Cursor, DEFAULT_CAPACITY, LIVE, Row, Synced, ViewStore, is_final};
 
 /// How long the bridge thread waits for a change before it looks at its stop
 /// signal again (the runtime gives a stopping subscription about 250 ms).
@@ -105,6 +114,7 @@ struct Counters {
     snapshot_failures: AtomicU64,
     malformed: AtomicU64,
     last_flow_id: AtomicU64,
+    intercept_notices: AtomicU64,
 }
 
 /// What the UI side and the feeds share.
@@ -162,8 +172,11 @@ pub struct BridgeStats {
     pub snapshot_failures: u64,
     /// Stream items that were not `flows tail` items (left out).
     pub malformed: u64,
-    /// Highest flow id committed (0: none).
+    /// Highest finished flow id committed (0: none).
     pub last_flow_id: u64,
+    /// Intercept notices taken in (and gaps, which may have hidden some):
+    /// when it moves, the UI reads the intercept queue again.
+    pub intercept_notices: u64,
 }
 
 /// The UI's end of the bridge: owns the [`FlowView`] the flow table draws.
@@ -327,6 +340,7 @@ impl Shared {
             snapshot_failures: get(&c.snapshot_failures),
             malformed: get(&c.malformed),
             last_flow_id: get(&c.last_flow_id),
+            intercept_notices: get(&c.intercept_notices),
         }
     }
 }
@@ -387,7 +401,14 @@ impl Feed {
             return;
         }
         let n = rows.len() as u64;
-        if let Some(max) = rows.iter().map(|r| r.id).max() {
+        // A paused flow's row is not finished: `--since` must not skip
+        // flows below it that finish later.
+        if let Some(max) = rows
+            .iter()
+            .filter(|r| is_final(&r.state))
+            .map(|r| r.id)
+            .max()
+        {
             self.shared
                 .counters
                 .last_flow_id
@@ -405,7 +426,12 @@ impl Feed {
     /// with its first page). The UI rebuilds without counting a gap.
     pub fn replace(&self, rows: Vec<FlowRow>) {
         let rows: Vec<Row> = rows.into_iter().map(Arc::new).collect();
-        if let Some(max) = rows.iter().map(|r| r.id).max() {
+        if let Some(max) = rows
+            .iter()
+            .filter(|r| is_final(&r.state))
+            .map(|r| r.id)
+            .max()
+        {
             self.shared
                 .counters
                 .last_flow_id
@@ -425,6 +451,8 @@ impl Feed {
     pub fn gap(&self, gap: &TailGap) {
         let c = &self.shared.counters;
         c.source_gaps.fetch_add(1, Ordering::Relaxed);
+        // Intercept notices may have been dropped with the flows.
+        c.intercept_notices.fetch_add(1, Ordering::Relaxed);
         let limit = lock(&self.shared.store).capacity();
         let loaded = lock(&self.shared.snapshot)
             .as_ref()
@@ -442,6 +470,35 @@ impl Feed {
                 c.snapshot_failures.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(error = %e, "flow stream gap, snapshot reload failed");
             }
+        }
+    }
+
+    /// An intercept notice (bn-s1oc): a held flow's row goes in as a
+    /// provisional row, a released flow's row turns `live`, and the UI is
+    /// told to read the queue (module docs).
+    pub fn intercept(&self, notice: TailIntercept) {
+        let mut store = lock(&self.shared.store);
+        match (notice.change.as_str(), notice.row, notice.flow) {
+            ("held", Some(row), _) => store.append(vec![Arc::new(*row)]),
+            ("released", _, Some(flow)) => {
+                store.set_state(flow, LIVE);
+            }
+            _ => {}
+        }
+        drop(store);
+        self.shared
+            .counters
+            .intercept_notices
+            .fetch_add(1, Ordering::Relaxed);
+        self.shared.bump();
+    }
+
+    /// Makes the provisional rows agree with the intercept queue as just
+    /// read: the flows in `paused` show `intercepted`, the others `live`
+    /// (the UI thread calls it; one short lock).
+    pub fn settle_paused(&self, paused: &std::collections::BTreeSet<u64>) {
+        if lock(&self.shared.store).settle(paused) {
+            self.shared.bump();
         }
     }
 
@@ -501,6 +558,7 @@ impl ItemSink for Feed {
         match serde_json::from_value::<TailItem>(item) {
             Ok(TailItem::Flow(row)) => self.commit(vec![*row]),
             Ok(TailItem::Gap(gap)) => self.gap(&gap),
+            Ok(TailItem::Intercept(notice)) => self.intercept(notice),
             Err(e) => {
                 self.shared
                     .counters

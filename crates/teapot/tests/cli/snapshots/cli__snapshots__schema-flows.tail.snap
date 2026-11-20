@@ -24,6 +24,11 @@ expression: pretty(schema)
             },
             "type": "array"
           },
+          "intercept": {
+            "default": false,
+            "description": "Also send an `intercept` item each time a flow is paused or leaves the\nintercept queue (default off, so existing readers see only `flow` and\n`gap` items).",
+            "type": "boolean"
+          },
           "max": {
             "default": null,
             "description": "Stop after this many flows.",
@@ -381,8 +386,64 @@ expression: pretty(schema)
         ],
         "type": "object"
       },
+      "TailIntercept": {
+        "description": "An `intercept` item of `flows tail --intercept`.\n\nSent when the engine's intercept queue holds a flow or lets one go. It\nis a hint to re-read: a reader that falls behind may miss some (the\nsocket's gap frame says so), so the queue itself (`intercept queue list`)\nis the truth. A `held` item comes after the store shows the flow in state\n`intercepted`, so `flows show <flow>` works on it.",
+        "properties": {
+          "change": {
+            "description": "`held` (it was paused), `released` (it left the queue), or `missed`\n(this reader fell behind and engine events were dropped, some of which\nmay have been queue changes: re-read the queue).",
+            "type": "string"
+          },
+          "direction": {
+            "description": "For `held`: which message is paused, `request` or `response`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "flow": {
+            "description": "The stored flow, when it is captured.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "hold": {
+            "description": "The paused flow's number in the queue (`intercept queue show <hold>`);\nnull for `missed`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "release": {
+            "description": "For `released`: why (`forwarded`, `edited`, `dropped`, `timed-out`,\n`client-gone`, `ended`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "row": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/FlowRow"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For `held`: the paused flow's row (state `intercepted`), when it is\nstored and matches the tail's filter. A summary like a `flow` item's;\nthe flow is not finished, and a `flow` item follows when it is."
+          }
+        },
+        "required": [
+          "change"
+        ],
+        "type": "object"
+      },
       "TailItem": {
-        "description": "One streamed item of `flows tail`. The tag is `item` (`flow` or `gap`),\nnot `type`, because a flow row has a `type` column.",
+        "description": "One streamed item of `flows tail`. The tag is `item` (`flow`, `gap`, or\nwith `--intercept` also `intercept`), not `type`, because a flow row has a\n`type` column.",
         "oneOf": [
           {
             "$ref": "#/$defs/FlowRow",
@@ -404,6 +465,20 @@ expression: pretty(schema)
             "properties": {
               "item": {
                 "const": "gap",
+                "type": "string"
+              }
+            },
+            "required": [
+              "item"
+            ],
+            "type": "object"
+          },
+          {
+            "$ref": "#/$defs/TailIntercept",
+            "description": "The intercept queue changed (only with `--intercept`): a notice, not\nthe queue. Read `intercept queue list` for the queue now; never\ncarries a paused message's head or body.",
+            "properties": {
+              "item": {
+                "const": "intercept",
                 "type": "string"
               }
             },

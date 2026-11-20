@@ -18,6 +18,15 @@
 //! There is one copy of each row. A stalled UI holds nothing of its own, so
 //! memory through a stall is the store's, whatever the stall's length.
 //!
+//! **Unfinished rows are updated in place** (bn-s1oc). A flow paused in the
+//! intercept queue arrives as a row in state `intercepted` before it ends
+//! (the tail's `intercept` notice). Such a row is provisional: the store
+//! remembers where it is, and a later row for the same flow (its state
+//! after the queue let it go, then its finished row) replaces it at the same
+//! sequence number instead of being appended, so a flow is one row. A
+//! finished row is never replaced. Each in-place change bumps
+//! [`ViewStore::changes`], so a sorted table re-sorts ([`Synced::changed`]).
+//!
 //! The store is trimmed from the front **before** appending, to a high-water
 //! mark of `capacity + capacity / 4` reserved up front, so a burst after a
 //! stall never grows the allocation (spike 2 saw a one-time +2 MiB from
@@ -25,6 +34,7 @@
 //!
 //! Owner: bn-3tu.
 
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use teapot_api::commands::flows::FlowRow;
@@ -35,6 +45,17 @@ pub type Row = Arc<FlowRow>;
 
 /// Rows kept by default (plan 10.2: the table holds 100,000 flows).
 pub const DEFAULT_CAPACITY: usize = 100_000;
+
+/// Whether a row's `state` is final: not `live` and not `intercepted`.
+#[must_use]
+pub fn is_final(state: &str) -> bool {
+    !matches!(state, "live" | "intercepted")
+}
+
+/// The state a provisional row shows while its flow is paused.
+pub const INTERCEPTED: &str = "intercepted";
+/// The state a provisional row shows once the queue let its flow go.
+pub const LIVE: &str = "live";
 
 /// The most a store of `capacity` rows ever holds: trimming waits for this
 /// slack so it is not a `memmove` per row.
@@ -51,6 +72,10 @@ pub struct ViewStore {
     /// Sequence number of `rows[0]`.
     first_seq: u64,
     epoch: u64,
+    /// Unfinished rows: flow id to sequence number (module docs).
+    provisional: HashMap<u64, u64>,
+    /// Bumped by each in-place change.
+    changes: u64,
 }
 
 impl ViewStore {
@@ -63,6 +88,8 @@ impl ViewStore {
             cap,
             first_seq: 0,
             epoch: 0,
+            provisional: HashMap::new(),
+            changes: 0,
         }
     }
 
@@ -100,8 +127,107 @@ impl ViewStore {
     /// The row with sequence number `seq`, if still held.
     #[must_use]
     pub fn get(&self, seq: u64) -> Option<&Row> {
+        self.rows.get(self.index(seq)?)
+    }
+
+    fn index(&self, seq: u64) -> Option<usize> {
         let i = usize::try_from(seq.checked_sub(self.first_seq)?).ok()?;
-        self.rows.get(i)
+        (i < self.rows.len()).then_some(i)
+    }
+
+    /// Bumped each time a row is replaced in place (module docs).
+    #[must_use]
+    pub const fn changes(&self) -> u64 {
+        self.changes
+    }
+
+    /// Replaces the provisional row of `row`'s flow, if the store holds one;
+    /// false when there is none to replace.
+    fn update_in_place(&mut self, row: &Row) -> bool {
+        let Some(&seq) = self.provisional.get(&row.id) else {
+            return false;
+        };
+        let Some(i) = self.index(seq) else {
+            self.provisional.remove(&row.id);
+            return false;
+        };
+        self.rows[i] = Arc::clone(row);
+        if is_final(&row.state) {
+            self.provisional.remove(&row.id);
+        }
+        self.changes = self.changes.wrapping_add(1);
+        true
+    }
+
+    /// The rows of `batch` that are not an update of a provisional row
+    /// (those are applied in place); of two rows of one flow in the batch,
+    /// the later one.
+    fn take_updates(&mut self, batch: Vec<Row>) -> Vec<Row> {
+        let mut fresh: Vec<Row> = Vec::with_capacity(batch.len());
+        let mut pending: HashMap<u64, usize> = HashMap::new();
+        for row in batch {
+            if self.update_in_place(&row) {
+                continue;
+            }
+            if let Some(&at) = pending.get(&row.id) {
+                fresh[at] = row;
+                continue;
+            }
+            if !is_final(&row.state) {
+                pending.insert(row.id, fresh.len());
+            }
+            fresh.push(row);
+        }
+        fresh
+    }
+
+    /// Sets the state of flow `id`'s provisional row to `state`; true when
+    /// it changed. A finished row is left alone.
+    pub fn set_state(&mut self, id: u64, state: &str) -> bool {
+        let Some(i) = self.provisional.get(&id).and_then(|&seq| self.index(seq)) else {
+            return false;
+        };
+        if self.rows[i].state == state {
+            return false;
+        }
+        let mut row = FlowRow::clone(&self.rows[i]);
+        state.clone_into(&mut row.state);
+        self.rows[i] = Arc::new(row);
+        self.changes = self.changes.wrapping_add(1);
+        true
+    }
+
+    /// Makes the provisional rows agree with the intercept queue: a flow in
+    /// `paused` shows `intercepted`, one that is not shows `live`. True when
+    /// a row changed.
+    pub fn settle(&mut self, paused: &BTreeSet<u64>) -> bool {
+        let ids: Vec<u64> = self.provisional.keys().copied().collect();
+        let mut changed = false;
+        for id in ids {
+            let state = if paused.contains(&id) {
+                INTERCEPTED
+            } else {
+                LIVE
+            };
+            changed |= self.set_state(id, state);
+        }
+        changed
+    }
+
+    /// Remembers the provisional rows among the last `appended` rows, and
+    /// forgets those trimmed from the front.
+    fn track(&mut self, appended: usize) {
+        if !self.provisional.is_empty() {
+            let first = self.first_seq;
+            self.provisional.retain(|_, seq| *seq >= first);
+        }
+        let start = self.rows.len().saturating_sub(appended);
+        for (i, row) in self.rows.iter().enumerate().skip(start) {
+            if !is_final(&row.state) {
+                self.provisional
+                    .insert(row.id, self.first_seq.saturating_add(i as u64));
+            }
+        }
     }
 
     /// Bytes of row pointers allocated: fixed at construction (the stall
@@ -115,6 +241,11 @@ impl ViewStore {
     /// longer than the capacity only the newest `capacity` rows are kept;
     /// the others still take sequence numbers.
     pub fn append(&mut self, batch: Vec<Row>) {
+        let batch = if self.provisional.is_empty() && batch.iter().all(|r| is_final(&r.state)) {
+            batch
+        } else {
+            self.take_updates(batch)
+        };
         let skipped = batch.len().saturating_sub(self.cap);
         let incoming = batch.len() - skipped;
         let mut dropped = 0;
@@ -127,6 +258,7 @@ impl ViewStore {
             .first_seq
             .saturating_add(dropped as u64)
             .saturating_add(skipped as u64);
+        self.track(incoming);
     }
 
     /// Replaces every row (a new filter, or a snapshot after the engine's
@@ -135,6 +267,7 @@ impl ViewStore {
     pub fn replace(&mut self, rows: Vec<Row>) {
         let start = self.end_seq();
         self.rows.clear();
+        self.provisional.clear();
         self.first_seq = start;
         self.epoch = self.epoch.wrapping_add(1);
         self.append(rows);
@@ -155,6 +288,9 @@ pub struct Synced {
     /// More than a store's length arrived between two looks: rows came and
     /// went unseen.
     pub gap: bool,
+    /// Rows were replaced in place (a paused flow's state changed, or it
+    /// finished): what is derived from row contents is stale.
+    pub changed: bool,
 }
 
 /// The UI's record of what it has seen. See the module docs.
@@ -163,6 +299,7 @@ pub struct Cursor {
     next_seq: u64,
     first_seq: u64,
     epoch: u64,
+    changes: u64,
     gaps: u64,
     reloads: u64,
 }
@@ -195,6 +332,7 @@ impl Cursor {
                 dropped: 0,
                 reloaded: true,
                 gap,
+                changed: store.changes() != self.changes,
             }
         } else {
             let added = store.end_seq().saturating_sub(self.next_seq);
@@ -203,8 +341,10 @@ impl Cursor {
                 dropped: store.first_seq().saturating_sub(self.first_seq),
                 reloaded: false,
                 gap: false,
+                changed: store.changes() != self.changes,
             }
         };
+        self.changes = store.changes();
         self.next_seq = store.end_seq();
         self.first_seq = store.first_seq();
         self.epoch = store.epoch();
@@ -228,6 +368,61 @@ mod tests {
 
     fn ids(rows: &[Row]) -> Vec<u64> {
         rows.iter().map(|r| r.id).collect()
+    }
+
+    fn in_state(id: u64, state: &str) -> Row {
+        let mut r = FlowRow::clone(&row(id));
+        state.clone_into(&mut r.state);
+        Arc::new(r)
+    }
+
+    fn states(s: &ViewStore) -> Vec<(u64, String)> {
+        s.rows().iter().map(|r| (r.id, r.state.clone())).collect()
+    }
+
+    #[test]
+    fn a_paused_row_is_updated_in_place_until_its_flow_finishes() {
+        let mut s = ViewStore::new(8);
+        let mut c = Cursor::default();
+        s.append(vec![row(1), in_state(2, INTERCEPTED), row(3)]);
+        assert_eq!(c.sync(&s).added, 3);
+        // Let go: the same row, now live; no row is added.
+        assert!(s.set_state(2, LIVE));
+        assert!(!s.set_state(2, LIVE), "no change, no bump");
+        let d = c.sync(&s);
+        assert_eq!((d.added, d.changed), (0, true));
+        // Finished: replaces it in place; from then on it is final.
+        s.append(vec![row(2), row(4)]);
+        assert_eq!(ids(s.rows()), [1, 2, 3, 4]);
+        assert_eq!(s.rows()[1].state, "complete");
+        let d = c.sync(&s);
+        assert_eq!((d.added, d.changed), (1, true));
+        assert!(
+            !s.set_state(2, INTERCEPTED),
+            "a finished row is never replaced"
+        );
+        assert_eq!(c.sync(&s), Synced::default());
+    }
+
+    #[test]
+    fn settle_follows_the_queue_and_trimmed_or_replaced_rows_are_forgotten() {
+        let mut s = ViewStore::new(4);
+        s.append(vec![in_state(1, INTERCEPTED), in_state(2, LIVE)]);
+        assert!(s.settle(&BTreeSet::from([2])));
+        assert_eq!(
+            states(&s),
+            [(1, "live".to_owned()), (2, "intercepted".to_owned())]
+        );
+        assert!(!s.settle(&BTreeSet::from([2])));
+        // Two rows of one flow in a batch are one row.
+        s.append(vec![in_state(3, INTERCEPTED), row(3)]);
+        assert_eq!(ids(s.rows()), [1, 2, 3]);
+        // Trimmed from the front: a later row of flow 1 is appended.
+        s.append((10..14).map(row).collect());
+        assert!(!s.set_state(1, INTERCEPTED));
+        s.replace(vec![in_state(5, INTERCEPTED)]);
+        assert!(!s.set_state(2, LIVE), "forgotten by the replace");
+        assert!(s.set_state(5, LIVE));
     }
 
     #[test]

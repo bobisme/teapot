@@ -958,3 +958,136 @@ fn tail_offline_is_a_typed_error_with_the_fix() {
         .expect_err("bad filter first");
     assert_eq!(err.reason(), "invalid-filter");
 }
+
+// ---- tail --intercept (bn-s1oc) -------------------------------------------------
+
+/// A flow stored as paused: live, then the driver's update to `intercepted`.
+fn store_paused(p: &Project, path: &str) -> FlowId {
+    let tx = p.writer.sender();
+    let id = store(
+        &tx,
+        &flow(Spec {
+            path: path.as_bytes(),
+            state: FlowState::Live,
+            ..Spec::default()
+        }),
+    );
+    let mut update = teapot_store::record::FlowUpdate::new(id);
+    update.state = Some(FlowState::Intercepted);
+    send(&tx, Record::FlowUpdate(Box::new(update)));
+    p.committed();
+    id
+}
+
+fn queue_event(hold: u64, flow: FlowId, change: InterceptChange) -> InterceptEvent {
+    InterceptEvent {
+        hold: crate::intercept::queue::HoldId(hold),
+        flow: Some(flow),
+        change,
+    }
+}
+
+#[test]
+fn tail_intercept_sends_a_notice_per_change_with_the_paused_row_and_no_body() {
+    use crate::intercept::queue::{Direction, Release};
+    let p = Project::new();
+    let done = p.store(&plain("/done", 200));
+    let paused = store_paused(&p, "/paused");
+    let publish = |bus: &EventBus| {
+        bus.publish_intercept(queue_event(
+            7,
+            paused,
+            InterceptChange::Held(Direction::Request),
+        ));
+        bus.publish_intercept(queue_event(
+            7,
+            paused,
+            InterceptChange::Released(Release::Dropped),
+        ));
+        bus.publish_flow(FlowRef::Stored(done), finished(done), None);
+        bus.close();
+    };
+
+    // With --intercept: held (with the row), released, then the flow.
+    let bus = EventBus::new(BusConfig::default(), Arc::new(Counters::default()));
+    let mut sub = bus.subscribe();
+    publish(&bus);
+    let args = FlowsTailArgs {
+        intercept: true,
+        max: Some(1),
+        ..FlowsTailArgs::default()
+    };
+    let (reply, items) = tail_over(&bus, &mut sub, &p, &args);
+    assert_eq!(items.len(), 3, "{items:#?}");
+    let held = &items[0];
+    assert_eq!(held["item"], "intercept");
+    assert_eq!(held["change"], "held");
+    assert_eq!(held["hold"], 7);
+    assert_eq!(held["flow"], paused.0);
+    assert_eq!(held["direction"], "request");
+    assert_eq!(held["row"]["id"], paused.0);
+    assert_eq!(held["row"]["state"], "intercepted");
+    assert_eq!(held["row"]["path"], "/paused");
+    let text = held.to_string();
+    assert!(
+        !text.contains("body") && !text.contains("head"),
+        "no message content on the stream: {text}"
+    );
+    assert_eq!(items[1]["change"], "released");
+    assert_eq!(items[1]["release"], "dropped");
+    assert!(items[1]["row"].is_null());
+    // Notices are not flows: --max 1 counted only the finished one.
+    assert_eq!(sent_ids(&items), [done.0]);
+    assert_eq!(reply.value.ended, "max-reached");
+    for item in &items {
+        serde_json::from_value::<TailItem>(item.clone()).expect("a tail item");
+    }
+
+    // A filter the paused flow does not match: the notice, without its row.
+    let bus = EventBus::new(BusConfig::default(), Arc::new(Counters::default()));
+    let mut sub = bus.subscribe();
+    publish(&bus);
+    let args = FlowsTailArgs {
+        intercept: true,
+        filter: vec!["path:/done".to_owned()],
+        ..FlowsTailArgs::default()
+    };
+    let (_, items) = tail_over(&bus, &mut sub, &p, &args);
+    assert_eq!(items[0]["change"], "held");
+    assert!(items[0]["row"].is_null(), "{items:#?}");
+
+    // Without --intercept (every existing reader): flows only.
+    let bus = EventBus::new(BusConfig::default(), Arc::new(Counters::default()));
+    let mut sub = bus.subscribe();
+    publish(&bus);
+    let (_, items) = tail_over(&bus, &mut sub, &p, &FlowsTailArgs::default());
+    assert!(items.iter().all(|i| i["item"] == "flow"), "{items:#?}");
+    assert_eq!(sent_ids(&items), [done.0]);
+}
+
+#[test]
+fn tail_intercept_says_missed_after_a_bus_gap() {
+    let p = Project::new();
+    let paused = store_paused(&p, "/paused");
+    let bus = small_bus();
+    let mut sub = bus.subscribe();
+    for hold in 0..6 {
+        bus.publish_intercept(queue_event(
+            hold,
+            paused,
+            InterceptChange::Released(crate::intercept::queue::Release::Forwarded),
+        ));
+    }
+    bus.close();
+    let args = FlowsTailArgs {
+        intercept: true,
+        ..FlowsTailArgs::default()
+    };
+    let (_, items) = tail_over(&bus, &mut sub, &p, &args);
+    assert!(
+        items
+            .iter()
+            .any(|i| i["item"] == "intercept" && i["change"] == "missed" && i["hold"].is_null()),
+        "{items:#?}"
+    );
+}

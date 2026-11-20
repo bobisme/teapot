@@ -535,10 +535,16 @@ pub struct FlowsTailArgs {
     /// only the gap is reported.
     #[serde(default = "default_true")]
     pub recover: bool,
+    /// Also send an `intercept` item each time a flow is paused or leaves the
+    /// intercept queue (default off, so existing readers see only `flow` and
+    /// `gap` items).
+    #[serde(default)]
+    pub intercept: bool,
 }
 
-/// One streamed item of `flows tail`. The tag is `item` (`flow` or `gap`),
-/// not `type`, because a flow row has a `type` column.
+/// One streamed item of `flows tail`. The tag is `item` (`flow`, `gap`, or
+/// with `--intercept` also `intercept`), not `type`, because a flow row has a
+/// `type` column.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "item", rename_all = "kebab-case")]
 pub enum TailItem {
@@ -547,6 +553,39 @@ pub enum TailItem {
     /// Flows this stream could not send: the tail fell behind the engine
     /// and the flows were not re-read. Read them with `command`.
     Gap(TailGap),
+    /// The intercept queue changed (only with `--intercept`): a notice, not
+    /// the queue. Read `intercept queue list` for the queue now; never
+    /// carries a paused message's head or body.
+    Intercept(TailIntercept),
+}
+
+/// An `intercept` item of `flows tail --intercept`.
+///
+/// Sent when the engine's intercept queue holds a flow or lets one go. It
+/// is a hint to re-read: a reader that falls behind may miss some (the
+/// socket's gap frame says so), so the queue itself (`intercept queue list`)
+/// is the truth. A `held` item comes after the store shows the flow in state
+/// `intercepted`, so `flows show <flow>` works on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TailIntercept {
+    /// The paused flow's number in the queue (`intercept queue show <hold>`);
+    /// null for `missed`.
+    pub hold: Option<u64>,
+    /// The stored flow, when it is captured.
+    pub flow: Option<u64>,
+    /// `held` (it was paused), `released` (it left the queue), or `missed`
+    /// (this reader fell behind and engine events were dropped, some of which
+    /// may have been queue changes: re-read the queue).
+    pub change: String,
+    /// For `held`: which message is paused, `request` or `response`.
+    pub direction: Option<String>,
+    /// For `released`: why (`forwarded`, `edited`, `dropped`, `timed-out`,
+    /// `client-gone`, `ended`).
+    pub release: Option<String>,
+    /// For `held`: the paused flow's row (state `intercepted`), when it is
+    /// stored and matches the tail's filter. A summary like a `flow` item's;
+    /// the flow is not finished, and a `flow` item follows when it is.
+    pub row: Option<Box<FlowRow>>,
 }
 
 /// A gap in `flows tail`.
@@ -596,7 +635,10 @@ impl Command for FlowsTail {
          against the stored flow, so `flows show` works on every flow it names. A \
          reader that falls behind never slows the proxy: missed flows are re-read \
          from the store, and what cannot be re-read is reported as a `gap` item with \
-         the command that lists it. Needs a running engine.",
+         the command that lists it. With --intercept, an `intercept` item also says \
+         each time a flow is paused (`change` held, with its row in state intercepted) \
+         or leaves the intercept queue (`change` released): a notice to re-read \
+         `intercept queue list`, never the paused message itself. Needs a running engine.",
     )
     .args(&[
         ArgHint::positional("filter").value_name("FILTER"),
@@ -608,6 +650,10 @@ impl Command for FlowsTail {
         Example::new("Only errors from one host", "teapot flows tail host:api.example.com status:5xx"),
         Example::new("Carry on after flow 412", "teapot flows tail --since 412"),
         Example::new("The next ten flows, as JSON Lines", "teapot flows tail --max 10 --json"),
+        Example::new(
+            "Flows, and each pause and release in the intercept queue",
+            "teapot flows tail --intercept --json",
+        ),
     ])
     .workflow(&[
         Example::new("Start the engine", "teapot proxy start --detach"),
