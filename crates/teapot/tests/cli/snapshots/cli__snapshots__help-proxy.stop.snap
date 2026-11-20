@@ -24,6 +24,7 @@ Global options:
       --dry-run             Show what would change and change nothing
       --raw                 Print captured data unescaped (terminal control sequences included)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
 Asks the engine for the same graceful shutdown as SIGTERM: stop accepting, give open connections the shutdown grace, drain the store writer, remove the control socket, release the project. Waits up to --timeout seconds for it to be gone (exit 2 if it is not). With no engine running it changes nothing and succeeds.
 

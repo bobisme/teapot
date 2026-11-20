@@ -49,6 +49,8 @@ pub const IDS: &[&str] = &[
     "dry_run",
     "raw",
     "fields",
+    // bn-1nb: the attached TUI `@sel` names.
+    "client",
 ];
 
 /// Adds the global flags to the root command.
@@ -142,6 +144,15 @@ pub fn add(root: Command) -> Command {
         .value_delimiter(',')
         .action(ArgAction::Append),
     )
+    // bn-1nb: which attached TUI's selection `@sel` is.
+    .arg(
+        value(
+            "client",
+            "client",
+            "The attached TUI whose selection @sel is, when several are (teapot clients list)",
+        )
+        .value_name("CLIENT"),
+    )
 }
 
 /// Facts about the process that change the defaults.
@@ -220,6 +231,8 @@ pub struct Globals {
     pub raw: bool,
     /// `--fields`.
     pub fields: Vec<String>,
+    /// bn-1nb: `--client`.
+    pub client: Option<String>,
 }
 
 impl Globals {
@@ -253,6 +266,7 @@ impl Globals {
             fields: m
                 .get_many::<String>("fields")
                 .map_or_else(Vec::new, |v| v.filter(|f| !f.is_empty()).cloned().collect()),
+            client: m.get_one::<String>("client").cloned(),
         }
     }
 

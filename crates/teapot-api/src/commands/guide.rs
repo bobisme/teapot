@@ -317,6 +317,22 @@ pub const TOPICS: &[Topic] = &[
             ),
             // M2 (notes/m2-layout.md): one step per new command, under your slot; bn-1c0 regroups them.
             // bn-1nb: clients (provisional).
+            step(
+                "Act on what a person selected in the TUI (@sel; name the TUI when several are attached)",
+                "teapot clients list",
+            ),
+            step(
+                "@sel of one TUI: the reply states the flow ID it resolved to",
+                "teapot flows show @sel --client tui-1",
+            ),
+            step(
+                "A TUI holds this open to be attached (it gives the client ID)",
+                "teapot clients attach --json",
+            ),
+            step(
+                "And publishes its selection with",
+                "teapot clients select tui-1 --flow 12",
+            ),
         ],
     },
 ];

@@ -416,6 +416,8 @@ pub struct EngineCtx {
     /// Approvals kept outside the project (plan 13); map-local rules read it.
     pub approvals: Arc<crate::approval::ApprovalStore>,
     // bn-1nb: attached clients and `@sel`.
+    /// The attached TUIs and their selections (`commands::clients`).
+    pub clients: Arc<crate::commands::clients::Clients>,
 }
 
 /// The runtime handle the task counts of `proxy status` come from.
@@ -908,6 +910,7 @@ pub fn run(
         // bn-1f9: the approval store (`crate::approval`).
         approvals,
         // bn-1nb: attached clients and `@sel`.
+        clients: Arc::default(),
     });
     let registry = Arc::new(crate::commands::engine_registry(&engine_ctx)?);
     // bn-2g9: the connector admits through the loop guard and the gate.

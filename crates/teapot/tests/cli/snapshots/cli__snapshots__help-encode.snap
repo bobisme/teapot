@@ -30,6 +30,7 @@ Global options:
       --dry-run             Show what would change and change nothing
       --raw                 Print captured data unescaped (terminal control sequences included)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
 Encodes with --as base64 (standard, padded), base64url (URL-safe, unpadded), url (every byte but A-Z a-z 0-9 - . _ ~ is escaped), hex (lowercase) or html (& < > " ' are escaped). Output is limited to 20 MB. A JWT is not made here: signing is the token workbench's job (1.1). Text output prints the result alone. The text may be `-` for standard input or `@FILE`. Read-only; works with no engine running.
 

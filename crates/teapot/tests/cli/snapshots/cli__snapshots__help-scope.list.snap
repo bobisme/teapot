@@ -23,6 +23,7 @@ Global options:
       --dry-run             Show what would change and change nothing
       --raw                 Print captured data unescaped (terminal control sequences included)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
 Shows the project's scope, the `[[scope]]` entries of config.toml in the order they were added. Read-only; works with no engine running. An empty scope refuses all originated traffic.
 

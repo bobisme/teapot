@@ -26,6 +26,7 @@ Global options:
       --dry-run             Show what would change and change nothing
       --raw                 Print captured data unescaped (terminal control sequences included)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
 Without a topic, lists the task recipes. With one, prints its steps: each is a command line that works as written, with a comment on when to take it. Every command teapot has is in some recipe. Read-only; reads no project and works with no engine running.
 

@@ -28,6 +28,7 @@ Global options:
       --dry-run             Show what would change and change nothing
       --raw                 Print captured data unescaped (terminal control sequences included)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
 Without a command, lists every command with its effect and destructive level. With one (`teapot schema flows list`), prints three JSON Schemas (draft 2020-12): `arguments` (the object the control socket takes), `result` (the envelope --json prints, `{"<key>": ..., "advice": [...]}`) and `error` (the envelope on standard error), and for a streaming command `item`. Use --json to get the schemas as data. Read-only; reads no project and works with no engine running.
 

@@ -31,6 +31,7 @@ Global options:
       --dry-run             Show what would change and change nothing
       --raw                 Print captured data unescaped (terminal control sequences included)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
 Decodes base64 (standard or URL-safe, padded or not), URL percent-encoding, hex, HTML entities and JWTs. Without --as it tries every format and lists the plausible readings, most likely first, each with a confidence from 0 to 100; a reading is followed through up to three nested layers (base64 of base64 of JSON). Output is limited to 20 MB and 100 times the input; a result cut short by a limit says so in `stopped`. A JWT is shown, never verified. Bytes that are not UTF-8 are written `\xNN` (and given exactly as `hex` in JSON); other control characters are escaped at a terminal unless --raw. The text may be `-` for standard input or `@FILE`. Read-only; works with no engine running.
 

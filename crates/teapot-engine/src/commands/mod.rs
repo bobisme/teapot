@@ -142,6 +142,9 @@ pub const OFFLINE: &[Register<Offline>] = &[
     // bn-24ts: flows values.
     Registry::register::<teapot_api::commands::flows_values::FlowsValues>,
     // bn-1nb: clients (provisional).
+    Registry::register_streaming::<teapot_api::commands::clients::ClientsAttach>,
+    Registry::register::<teapot_api::commands::clients::ClientsSelect>,
+    Registry::register::<teapot_api::commands::clients::ClientsList>,
 ];
 
 /// The handlers of a running engine, with [`EngineCtx`] as context. Add one
@@ -220,6 +223,9 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     // bn-24ts: flows values.
     Registry::register::<teapot_api::commands::flows_values::FlowsValues>,
     // bn-1nb: clients (provisional).
+    Registry::register_streaming::<teapot_api::commands::clients::ClientsAttach>,
+    Registry::register::<teapot_api::commands::clients::ClientsSelect>,
+    Registry::register::<teapot_api::commands::clients::ClientsList>,
 ];
 
 /// The registry a running engine serves on its control socket. Its audit rows
@@ -242,6 +248,8 @@ pub fn engine_registry(engine: &EngineCtx) -> Result<Registry<EngineCtx>, Regist
         AuditLog::new(Arc::new(projects::EngineAudit::new(engine.capture.clone())))
             .with_pass(move || crate::policy_lock::pass_in_force(&gate)),
     );
+    // bn-1nb: `@sel` is resolved once, when a command is accepted.
+    registry.set_prepare(clients::SelectionResolver(Arc::clone(&engine.clients)));
     Ok(registry)
 }
 

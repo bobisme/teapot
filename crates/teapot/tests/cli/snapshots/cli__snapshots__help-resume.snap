@@ -23,6 +23,7 @@ Global options:
       --dry-run             Show what would change and change nothing
       --raw                 Print captured data unescaped (terminal control sequences included)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
 A pass stop (the pass revoked, unreadable, invalid or holding another approval) holds until the pass is valid again and this command is run; no restart is needed. It re-reads and re-checks the pass file and widens nothing: the pass the engine started with still bounds every request. Refused with exit 4 and the reason while the pass is still not valid; the stop stays. A stop at the end of the window cannot be resumed, even if valid_until was moved later: start the engine again. Accepted while the policy is locked. With nothing stopped it succeeds and changes nothing.
 

@@ -23,6 +23,7 @@ Global options:
       --dry-run             Show what would change and change nothing
       --raw                 Print captured data unescaped (terminal control sequences included)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
 Prints what `hallpass status` prints (owner, reference, window, destinations, counters) and how teapot applies it: the relay policy, the policy lock, whether playpen enforces the pass (and why not), the last playpen drop list, and who holds names to a rule. playpen does not enforce a destination's `names`; name rules are teapot's alone. When the pass file was edited so that it would widen what the engine allows, says a newer pass is waiting and what would change at the next start. Read-only; works with no engine running.
 

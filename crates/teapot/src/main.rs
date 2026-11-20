@@ -43,6 +43,15 @@ use crate::route::{
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().collect();
     let env = Env::from_process();
+    // bn-1nb: `teapot` (with only start flags) at a terminal opens the TUI.
+    if env.stdout_tty
+        && env.stdin_tty
+        && let Some(tui_args) = tui::wants_tui(&args)
+    {
+        let style = globals::prescan(&args, &env);
+        let vars = std::env::vars_os().collect();
+        return ExitCode::from(tui::run(&tui_args, &vars, &mut std::io::stderr(), &style).code());
+    }
     let mut prompt = env
         .interactive()
         .then(|| TerminalPrompt::new(std::io::stdin().lock(), std::io::stderr()));
@@ -126,7 +135,8 @@ fn run(
             .map(|c| (*c).to_owned())
             .collect();
     }
-    if let Err(e) = parsed.apply_globals(&catalog) {
+    // bn-1nb: then `--client`, the TUI whose selection `@sel` is.
+    if let Err(e) = tui::apply_globals(&mut parsed, &catalog) {
         return errors::report(stderr, &e, &style);
     }
     let project = parsed.globals.project.clone();

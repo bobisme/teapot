@@ -56,6 +56,10 @@ pub struct App {
     /// The engine bridge and its view store (`crate::bridge`).
     pub(crate) bridge: crate::bridge::Bridge,
     // (end of bn-3tu's fields)
+    // bn-1nb: this TUI's selection, published for `@sel` (`attach`), and
+    // the flow stream's filter with the filter generation it follows.
+    selection: Option<attach::Selection>,
+    tail_filter: Option<(attach::TailFilter, u64)>,
 
     // bn-381: tick state (last input, current period).
     tick: tick::Tick,
@@ -83,6 +87,9 @@ impl App {
     pub fn new(log: LogBuffer) -> Self {
         Self {
             bridge: crate::bridge::Bridge::detached(),
+            // bn-1nb: no selection published until attached.
+            selection: None,
+            tail_filter: None,
             overlays: ModalStack::new(),
             log,
             // bn-3tu: the view store and bridge handle.
@@ -313,7 +320,7 @@ impl Model for App {
     }
 
     fn update(&mut self, msg: Msg) -> Cmd<Msg> {
-        match msg {
+        let cmd = match msg {
             // bn-381: tick bookkeeping around every event.
             Msg::Event(event) => tick::around(self, event, Self::on_event),
             Msg::Quit => Cmd::Quit,
@@ -328,7 +335,10 @@ impl Model for App {
                 }
                 actions::update(self, msg)
             }
-        }
+        };
+        // bn-1nb: a newly applied filter restarts `flows tail`.
+        self.follow_filter();
+        cmd
     }
 
     fn view(&self, surface: &mut Surface<'_, '_>) {

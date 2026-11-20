@@ -1,0 +1,47 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Register as an attached TUI for as long as this request runs
+
+Usage: teapot clients attach [OPTIONS]
+
+Options:
+  -h, --help  Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+What a TUI does when it starts: the first item is the client ID the engine gave this connection (tui-1), and the client stays in `teapot clients list` until the request ends, when the connection closes or the engine stops. Publish the selection with `teapot clients select`. Changes nothing that is kept; needs a running engine.
+
+Examples:
+  # Attach, as a TUI does (runs until interrupted)
+  teapot clients attach --json
+
+Agent workflow:
+  # Hold the registration open
+  teapot clients attach --json
+  {"client":"tui-1"}
+
+  # Publish a selection
+  teapot clients select tui-1 --flow 12
+
+  # Act on it
+  teapot flows show @sel
+
+Read-only; runs without an engine when none is running.
+Streams one item per line (JSON Lines with --json), then the result.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

@@ -28,6 +28,7 @@ Global options:
       --dry-run             Show what would change and change nothing
       --raw                 Print captured data unescaped (terminal control sequences included)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
 Rewrites config.toml atomically, keeping your comments, after the owning section has checked the value. Never put a credential here: config.toml is meant to be committed, and keys that name a secret are refused. Policy keys are refused while the engine's policy is locked.
 

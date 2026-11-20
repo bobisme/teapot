@@ -615,6 +615,56 @@ fn lines(result: &Value) -> String {
 /// socket; the directory is 0700 and holds only the 0600 socket; SIGTERM to
 /// the launcher reaches the engine through playpen and leaves a project that
 /// passes verify.
+/// bn-1nb: the TUI's own attach code, from outside the sandbox (plan 9.5):
+/// it registers and is in the engine's client list.
+fn attach_tui_from_outside(
+    lab: &mut Lab,
+    socket: &Path,
+    project: ProjectKey,
+    instance: String,
+) -> (
+    teapot_tui::bridge::Bridge,
+    teapot_tui::app::attach::Attachment,
+) {
+    use teapot_tui::app::client::CommandClient as _;
+    let (view, feed) = teapot_tui::bridge::Bridge::new(100);
+    let endpoint = teapot_tui::app::attach::Endpoint {
+        socket: socket.to_owned(),
+        project,
+        instance,
+    };
+    let tui = teapot_tui::app::attach::Attachment::start(endpoint, feed)
+        .unwrap_or_else(|e| lab.fail(&format!("TUI attach from outside: {e}")));
+    let clients = tui
+        .command_client()
+        .call(&teapot_tui::app::client::Call::new(
+            "clients.list",
+            json!({}),
+        ))
+        .unwrap_or_else(|e| lab.fail(&format!("clients list: {e}")));
+    assert_eq!(
+        clients.value[0]["client"],
+        tui.client(),
+        "{:?}",
+        clients.value
+    );
+    (view, tui)
+}
+
+/// bn-1nb: waits for the outside TUI's view to hold a flow made inside.
+fn wait_for_a_flow(lab: &mut Lab, view: &mut teapot_tui::bridge::Bridge) {
+    let deadline = Instant::now() + STEP_GUARD;
+    while {
+        view.on_dirty();
+        view.rows().is_empty()
+    } {
+        if Instant::now() > deadline {
+            lab.fail("the outside TUI's view never got the probe's flow");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 #[test]
 fn clean_run_outside_client_socket_modes_and_sigterm() {
     lab_or_skip!();
@@ -692,12 +742,16 @@ fn clean_run_outside_client_socket_modes_and_sigterm() {
     assert_eq!(envelope.exit, Exit::Success);
     drop(conn);
 
+    // bn-1nb: a TUI attaches from outside through the exposed socket.
+    let (mut view, tui) = attach_tui_from_outside(&mut lab, paths.socket(), key, holder.instance);
     // Traffic through the engine to the listed origin.
     let answer = lab.wait_for("probe.txt");
     assert!(
         answer.starts_with("HTTP/1.1 200") && answer.ends_with("origin"),
         "{answer}"
     );
+    wait_for_a_flow(&mut lab, &mut view);
+    drop(tui);
 
     lab.sigterm_launcher();
     let result = lab.finish();

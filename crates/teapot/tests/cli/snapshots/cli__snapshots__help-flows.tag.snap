@@ -30,6 +30,7 @@ Global options:
       --dry-run             Show what would change and change nothing
       --raw                 Print captured data unescaped (terminal control sequences included)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
 Adds tags to the flows <target> names, or with --remove takes them off. Find tagged flows with the filter `tag:NAME` in `flows list`, `flows export` and the TUI. Every named flow must exist, or nothing changes. Adding a tag a flow has, or removing one it lacks, changes nothing and is not an error; the result counts what changed. Recorded in the audit log. Works with or without a running engine.
 

@@ -23,6 +23,7 @@ Global options:
       --dry-run             Show what would change and change nothing
       --raw                 Print captured data unescaped (terminal control sequences included)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
 Removes `[pass] path` from config.toml; the pass file itself is left alone. Level 2: needs `--yes` when not interactive. Detaching with no pass attached changes nothing. Refused while an engine's policy is locked (exit 4); stop the engine first.
 

@@ -17,6 +17,10 @@
 //!    audit log records here, so refused attempts are recorded too, whatever
 //!    the order the middleware was added in.
 //!
+//! Before step 1, the registry's one [`Prepare`] hook, if set, may rewrite
+//! the arguments (bn-1nb: the engine resolves `@sel` there, once, when the
+//! command is accepted). Its advice is added to the result.
+//!
 //! Hooks are synchronous and must not block for long: they run on the caller's
 //! task. They see the raw arguments, secrets included, for checks such as the
 //! policy lock's `config set pass.*`; anything a hook stores or logs must come
@@ -26,7 +30,7 @@ use serde_json::Value;
 
 use super::Request;
 use super::command::Destructive;
-use super::envelope::Envelope;
+use super::envelope::{Advice, Envelope};
 use super::error::{CommandError, Exit};
 use super::schema::CommandInfo;
 
@@ -48,6 +52,28 @@ pub trait Middleware: Send + Sync {
     fn after(&self, invocation: &Invocation<'_>, outcome: Outcome<'_>) {
         let _ = (invocation, outcome);
     }
+}
+
+/// bn-1nb: rewrites a request's arguments before they are checked and
+/// parsed, such as a selector only the engine can resolve (`@sel`).
+pub trait Prepare: Send + Sync {
+    /// The arguments to use instead of `request.args`, with advice for the
+    /// result; `None` to leave the request as it is.
+    ///
+    /// # Errors
+    ///
+    /// The command is not run; no middleware runs (as for arguments that do
+    /// not parse).
+    fn prepare(&self, request: &Request) -> Result<Option<Prepared>, CommandError>;
+}
+
+/// What a [`Prepare`] hook made of a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prepared {
+    /// The arguments to run with.
+    pub args: Value,
+    /// Advice added to a successful result (what a selector resolved to).
+    pub advice: Vec<Advice>,
 }
 
 /// One invocation as middleware sees it.

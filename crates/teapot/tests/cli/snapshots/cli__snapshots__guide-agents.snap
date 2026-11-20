@@ -24,3 +24,15 @@ How an agent should drive teapot
 
 7. Anything that changes state can be previewed
    teapot config set proxy.port 9090 --dry-run
+
+8. Act on what a person selected in the TUI (@sel; name the TUI when several are attached)
+   teapot clients list
+
+9. @sel of one TUI: the reply states the flow ID it resolved to
+   teapot flows show @sel --client tui-1
+
+10. A TUI holds this open to be attached (it gives the client ID)
+   teapot clients attach --json
+
+11. And publishes its selection with
+   teapot clients select tui-1 --flow 12
