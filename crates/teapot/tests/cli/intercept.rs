@@ -981,3 +981,156 @@ fn an_agent_edits_a_paused_response_and_the_client_gets_exactly_that() {
     w.stop_engine();
     w.assert_no_leftovers();
 }
+
+// ------------------------------------------------- shutdown with paused flows
+
+/// How the engine is told to stop.
+#[derive(Clone, Copy)]
+enum Stop {
+    /// `teapot proxy stop`.
+    Command,
+    /// SIGTERM to the detached engine's process.
+    Sigterm,
+}
+
+/// Starts a detached engine; its listener and process id.
+fn start_with_pid(w: &World) -> (String, u32) {
+    let value = w.json(
+        &["proxy", "start", "--detach", "--listen", "127.0.0.1:0"],
+        0,
+    );
+    let engine = &value["proxy"]["engine"];
+    (
+        engine["listener"].as_str().expect("listener").to_owned(),
+        u32::try_from(engine["pid"].as_u64().expect("pid")).expect("pid fits"),
+    )
+}
+
+/// Stops the engine as `how` says and waits until it is gone.
+fn stop_engine_by(w: &World, how: Stop, pid: u32) {
+    match how {
+        Stop::Command => w.stop_engine(),
+        Stop::Sigterm => {
+            let status = Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status()
+                .expect("kill");
+            assert!(status.success(), "kill -TERM {pid}");
+        }
+    }
+    let began = Instant::now();
+    while Path::new(&format!("/proc/{pid}")).exists() {
+        assert!(began.elapsed() < GUARD, "engine {pid} did not stop");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// The stored flow, read after the engine is gone.
+fn stored_flow(w: &World, flow: &str) -> Value {
+    w.json(&["flows", "show", flow], 0)["flow"].clone()
+}
+
+/// bn-1rux: a request paused when the engine stops gets `502 teapot stopped;
+/// nothing was sent`, the origin sees nothing, the flow is stored with that
+/// outcome and the project verifies.
+fn a_paused_request_is_answered_when_the_engine_stops(how: Stop) {
+    let w = World::new();
+    let (proxy, pid) = start_with_pid(&w);
+    let (origin, received) = origin();
+    let host = origin.ip().to_string();
+    w.json(&["scope", "add", &host], 0);
+    w.json(&["intercept", "rules", "add", &format!("host:{host}")], 0);
+
+    let reply = send_via(&proxy, get(origin, "/held"));
+    let paused = wait_paused(&w);
+    assert_eq!(paused["direction"], "request", "{paused:#}");
+    let flow = paused["flow"].as_u64().expect("captured").to_string();
+    assert!(reply.try_recv().is_err(), "answered while paused");
+
+    stop_engine_by(&w, how, pid);
+
+    let got = reply.recv_timeout(GUARD).expect("the client was answered");
+    assert!(got.starts_with("HTTP/1.1 502 "), "{got:?}");
+    assert!(got.contains("teapot stopped; nothing was sent"), "{got:?}");
+    assert!(
+        received.try_recv().is_err(),
+        "the paused request reached the origin"
+    );
+
+    let f = stored_flow(&w, &flow);
+    assert_eq!(f["state"], "error", "{f:#}");
+    assert!(
+        f["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("teapot stopped; nothing was sent")),
+        "{f:#}"
+    );
+    let tagged = w.json(
+        &["flows", "list", "tag:intercept-stopped", "--fields", "id"],
+        0,
+    );
+    assert_eq!(tagged["flows"].as_array().expect("flows").len(), 1);
+    let verified = w.json(&["projects", "verify"], 0);
+    assert_eq!(verified["verify"]["clean"], true, "{verified:#}");
+    w.assert_no_leftovers();
+}
+
+#[test]
+fn proxy_stop_answers_a_paused_request_with_502() {
+    a_paused_request_is_answered_when_the_engine_stops(Stop::Command);
+}
+
+#[test]
+fn sigterm_answers_a_paused_request_with_502() {
+    a_paused_request_is_answered_when_the_engine_stops(Stop::Sigterm);
+}
+
+/// bn-1rux: a paused response (the origin already answered) is forwarded
+/// unchanged when the engine stops.
+fn a_paused_response_is_forwarded_when_the_engine_stops(how: Stop) {
+    let w = World::new();
+    let (proxy, pid) = start_with_pid(&w);
+    let (origin, received) = origin();
+    let host = origin.ip().to_string();
+    w.json(&["scope", "add", &host], 0);
+    w.json(
+        &[
+            "intercept",
+            "rules",
+            "add",
+            &format!("host:{host}"),
+            "--direction",
+            "response",
+        ],
+        0,
+    );
+    let reply = send_via(&proxy, get(origin, "/held"));
+    let paused = wait_paused(&w);
+    assert_eq!(paused["direction"], "response", "{paused:#}");
+    let flow = paused["flow"].as_u64().expect("captured").to_string();
+    received.recv_timeout(GUARD).expect("the request was sent");
+    assert!(reply.try_recv().is_err(), "answered while paused");
+
+    stop_engine_by(&w, how, pid);
+
+    let got = reply.recv_timeout(GUARD).expect("the client was answered");
+    assert!(got.starts_with("HTTP/1.1 200 OK\r\n"), "{got:?}");
+    assert!(got.ends_with("\r\n\r\nok"), "{got:?}");
+    let f = stored_flow(&w, &flow);
+    assert_eq!(f["status"], 200, "{f:#}");
+    assert_ne!(f["state"], "intercepted", "{f:#}");
+    assert_eq!(f["response_body"], "ok", "{f:#}");
+    let verified = w.json(&["projects", "verify"], 0);
+    assert_eq!(verified["verify"]["clean"], true, "{verified:#}");
+    w.assert_no_leftovers();
+}
+
+#[test]
+fn proxy_stop_forwards_a_paused_response_unchanged() {
+    a_paused_response_is_forwarded_when_the_engine_stops(Stop::Command);
+}
+
+#[test]
+fn sigterm_forwards_a_paused_response_unchanged() {
+    a_paused_response_is_forwarded_when_the_engine_stops(Stop::Sigterm);
+}

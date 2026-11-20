@@ -41,7 +41,8 @@
 //! # Shutdown
 //!
 //! Asked for by a signal, by [`EngineShutdown::request`] (`proxy stop`,
-//! bn-6vy) or by a test. The reverse order: stop accepting proxy
+//! bn-6vy) or by a test. The reverse order: answer every paused intercept
+//! flow (a request gets `502`, a response goes on; bn-1rux), stop accepting proxy
 //! connections, cancel their regions and give them the grace period, drain
 //! the store writer (`CaptureSupervisor::shutdown`: final commit, WAL
 //! truncated), close the event bus so streaming commands end, drain the
@@ -1044,6 +1045,7 @@ pub fn run(
         proxy.backlog,
         serve_config,
     );
+    let stop_ctx = Arc::clone(&engine_ctx);
     let control_stop = EngineShutdown::new();
     let gate_stop = EngineShutdown::new();
     let capture_stop = EngineShutdown::new();
@@ -1149,6 +1151,8 @@ pub fn run(
             })
         };
         let mut wait = shutdown.receiver();
+        let stop_ctx = Arc::clone(&stop_ctx);
+        let answer_within = serve_config.shutdown_grace / 2;
         let proxy_report = listener::serve(
             &cx,
             bound.listener,
@@ -1156,7 +1160,12 @@ pub fn run(
             conn_ctx,
             serve_config,
             stats,
-            async move { wait.wait().await },
+            async move {
+                wait.wait().await;
+                // bn-1rux: before the connections are cancelled, a paused
+                // request's client gets its `502`.
+                answer_paused(&stop_ctx, answer_within).await;
+            },
         )
         .await;
         bus.publish_engine(EngineEvent::ListenerDown(listen_addr));
@@ -1236,6 +1245,39 @@ pub fn run(
     drop(policy_marker);
     drop(control);
     result
+}
+
+/// bn-1rux: at shutdown, answers every paused flow (the queue's
+/// [`release_for_stop`](crate::intercept::queue::InterceptQueue::release_for_stop):
+/// a request gets `502` "teapot stopped; nothing was sent", a response goes on
+/// unchanged) and waits for those flows to end, so their answers are written
+/// before the connections are cancelled. Bounded by `limit` on the runtime's
+/// timer, so a client that does not read, or an upstream that does not answer,
+/// cannot hold the shutdown.
+async fn answer_paused(ctx: &EngineCtx, limit: Duration) {
+    let before = ctx.counters.snapshot().flows.total();
+    let released = ctx.intercept.queue().release_for_stop();
+    if released == 0 {
+        return;
+    }
+    let Some(cx) = Cx::current() else {
+        return;
+    };
+    let want = before + released as u64;
+    let waiting = async {
+        while ctx.counters.snapshot().flows.total() < want {
+            asupersync::time::sleep(cx.now(), Duration::from_millis(5)).await;
+        }
+    };
+    if asupersync::time::timeout(cx.now(), limit, waiting)
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            released,
+            "paused flows did not finish answering before the drain deadline"
+        );
+    }
 }
 
 /// The first SIGINT or SIGTERM asks for a graceful shutdown; the second

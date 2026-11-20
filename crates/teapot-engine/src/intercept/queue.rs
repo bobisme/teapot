@@ -41,7 +41,14 @@
 //! ceiling. Changes built from the edit language (bn-29j) come from
 //! [`RequestChange::from_edits`].
 //!
-//! Engine stop (bn-1ih) leaves paused flows paused; an edited resume is
+//! Engine shutdown (a signal, `proxy stop`; bn-1rux) never closes a paused
+//! client's connection silently: [`InterceptQueue::release_for_stop`] answers
+//! every paused request with a local `502` ("teapot stopped; nothing was
+//! sent", [`Decision::Stop`]) and forwards every paused response unchanged,
+//! before the listener's connections are cancelled. From then on the queue
+//! decides a new hold at once the same way.
+//!
+//! An operator stop of originated work (bn-1ih) leaves paused flows paused; an edited resume is
 //! admitted as originated work ([`crate::stop::WorkKind::InterceptResume`])
 //! when it is dialled, so after a latched stop it is refused (`403`).
 //!
@@ -309,6 +316,9 @@ pub enum Decision {
     Response(Box<ResponseChange>),
     /// Drop the flow.
     Drop,
+    /// The engine is stopping (bn-1rux): a request gets a local `502`,
+    /// nothing is sent.
+    Stop,
 }
 
 impl Decision {
@@ -317,6 +327,7 @@ impl Decision {
             Self::Forward => Release::Forwarded,
             Self::Request(_) | Self::Response(_) => Release::Edited,
             Self::Drop => Release::Dropped,
+            Self::Stop => Release::Stopped,
         }
     }
 }
@@ -340,6 +351,8 @@ pub enum Release {
     Edited,
     /// Dropped.
     Dropped,
+    /// Released by the engine's shutdown (bn-1rux).
+    Stopped,
     /// The wait ran out (`on-timeout` decides what follows).
     TimedOut,
     /// The client went away.
@@ -356,6 +369,7 @@ impl Release {
             Self::Forwarded => "forwarded",
             Self::Edited => "edited",
             Self::Dropped => "dropped",
+            Self::Stopped => "stopped",
             Self::TimedOut => "timed-out",
             Self::ClientGone => "client-gone",
             Self::Ended => "ended",
@@ -408,6 +422,9 @@ struct Entry {
 struct State {
     next: u64,
     entries: BTreeMap<HoldId, Entry>,
+    /// Set by [`InterceptQueue::release_for_stop`]: a hold from now on is
+    /// decided at once.
+    stopping: bool,
 }
 
 struct Inner {
@@ -445,6 +462,7 @@ impl InterceptQueue {
                 state: Mutex::new(State {
                     next: 1,
                     entries: BTreeMap::new(),
+                    stopping: false,
                 }),
             }),
         }
@@ -476,6 +494,11 @@ impl InterceptQueue {
             id
         };
         self.publish(id, flow, InterceptChange::Held(direction));
+        let stopping = lock(&self.inner.state).stopping;
+        if stopping {
+            // Too late to wait: the engine is stopping (bn-1rux).
+            let _ = self.resume(id, Self::stop_decision(direction));
+        }
         Waiter {
             queue: self.clone(),
             id,
@@ -541,7 +564,7 @@ impl InterceptQueue {
         let given = match &decision {
             Decision::Request(_) => Some(Direction::Request),
             Decision::Response(_) => Some(Direction::Response),
-            Decision::Forward | Decision::Drop => None,
+            Decision::Forward | Decision::Drop | Decision::Stop => None,
         };
         if let Some(given) = given
             && given != held
@@ -591,6 +614,39 @@ impl InterceptQueue {
             }
         }
         released
+    }
+
+    const fn stop_decision(direction: Direction) -> Decision {
+        match direction {
+            Direction::Request => Decision::Stop,
+            Direction::Response => Decision::Forward,
+        }
+    }
+
+    /// The engine is stopping (bn-1rux): answers every paused request with a
+    /// local `502` ("teapot stopped; nothing was sent") and lets every paused
+    /// response go on unchanged, and decides later holds the same way. Call
+    /// it before the connections are cancelled, then wait for the flows to
+    /// write their answers. Returns how many flows were released.
+    #[must_use = "the count says how many flows must still write their answer"]
+    pub fn release_for_stop(&self) -> usize {
+        lock(&self.inner.state).stopping = true;
+        let mut released = 0;
+        // One at a time, as `release_all`: each turn removes the first entry.
+        while let Some((id, direction)) = self.first_with_direction() {
+            if self.resume(id, Self::stop_decision(direction)).is_ok() {
+                released += 1;
+            }
+        }
+        released
+    }
+
+    fn first_with_direction(&self) -> Option<(HoldId, Direction)> {
+        lock(&self.inner.state)
+            .entries
+            .iter()
+            .next()
+            .map(|(id, e)| (*id, e.held.snapshot.direction))
     }
 
     fn first(&self) -> Option<HoldId> {
