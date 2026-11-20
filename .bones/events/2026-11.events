@@ -1579,3 +1579,6 @@
 1795215753548190	teapot-gyf0rt	itc:AQ		item.assign	bn-1g69	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:e9ieZ1SoBXiD6cvnsv2GtuyU9mPxey307dpi-171Nk4
 1795216065788765	teapot-gyf0rt	itc:AQ		item.move	bn-1g69	{"reason":"Merged c9a517b; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:M8WxWeEPfZsoAINhksfUzS2q9dB7Y47QI-ZpBzJTq5A
 1795216071666663	teapot-gyf0rt	itc:AQ		item.move	bn-2zj	{"reason":"All M2 sub-goals and 82 bones merged; exit recorded in notes/m2-exit.md with addendum; defects found by the exit sessions fixed (bn-3akz, bn-19hu, bn-2u5o, bn-1rux, bn-isq4).","state":"done"}	blake3:faIdjtaJYHtxo0upJQwOqKTW1wQ1-7SJw-s33y3D5Zs
+1795216141044439	teapot-gyf0rt	itc:AQ		item.move	bn-2xer	{"reopen":true,"state":"open"}	blake3:OHfBvjdR-qe5U5smn_BsE3KhaJ72CKd3-L0_qTVXMF8
+1795216141070367	teapot-gyf0rt	itc:AQ		item.move	bn-hg6e	{"reopen":true,"state":"open"}	blake3:AqHqY_s91YiYLyJdU_FFDYGeV_GmOBgo2DilElM4KvU
+1795216141095612	teapot-gyf0rt	itc:AQ		item.move	bn-2zj	{"reopen":true,"state":"open"}	blake3:kv8rW9syE-XZQk1P4MhhRy7Ylyrs1CWkRsmZxvzgSeE
