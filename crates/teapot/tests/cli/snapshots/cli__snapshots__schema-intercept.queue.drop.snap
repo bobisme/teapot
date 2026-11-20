@@ -222,6 +222,14 @@ expression: pretty(schema)
               "string",
               "null"
             ]
+          },
+          "response": {
+            "default": null,
+            "description": "With `--dry-run` and an edit of a paused response: the response as it\nwould be written to the client, `Content-Length` corrected.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [

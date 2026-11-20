@@ -395,6 +395,7 @@ fn help_says_how_to_edit_and_how_to_wait() {
         "--header",
         "--body",
         "--request",
+        "--response",
         "--dry-run",
         "--json",
         "exit 4",
@@ -748,5 +749,235 @@ fn an_agent_intercepts_edits_and_resumes_a_request_with_json_only() {
             "{command}: {audited:?}"
         );
     }
+    w.assert_no_leftovers();
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one agent session, in the order the agent runs it"
+)]
+fn an_agent_edits_a_paused_response_and_the_client_gets_exactly_that() {
+    let w = World::new();
+    let proxy = w.start();
+    let (origin, received) = origin();
+    let host = origin.ip().to_string();
+    w.json(&["scope", "add", &host], 0);
+    w.json(
+        &[
+            "intercept",
+            "rules",
+            "add",
+            &format!("host:{host}"),
+            "--direction",
+            "response",
+        ],
+        0,
+    );
+
+    let reply = send_via(&proxy, get(origin, "/thing"));
+    let paused = wait_paused(&w);
+    assert_eq!(paused["direction"], "response", "{paused:#}");
+    assert_eq!(paused["status"], 200);
+    let id = paused["id"].as_u64().expect("id").to_string();
+    let flow = paused["flow"].as_u64().expect("captured").to_string();
+    // The request went out; the response waits.
+    received.recv_timeout(GUARD).expect("the request was sent");
+    assert!(
+        reply.try_recv().is_err(),
+        "the client got a reply while paused"
+    );
+    let shown = w.json(&["intercept", "queue", "show", &id], 0);
+    assert_eq!(shown["held"]["response_body"], "ok", "{shown:#}");
+
+    // An edit of the wrong direction: exit 1 with a fix, still paused.
+    for flag in [&["--set", "json:a=1"][..], &["--request", "-"][..]] {
+        let mut args = vec!["intercept", "queue", "resume", &id];
+        args.extend_from_slice(flag);
+        let wrong = w.json(&args, 1);
+        assert_eq!(wrong["error"]["reason"], "wrong-direction", "{wrong:#}");
+        assert_eq!(
+            wrong["error"]["fix"], "teapot intercept queue resume <id> --response FILE",
+            "{wrong:#}"
+        );
+    }
+
+    // --dry-run shows the response and leaves it paused.
+    let edited =
+        "HTTP/1.1 418 I'm a teapot\r\nX-Edited: yes\r\nContent-Length: 999\r\n\r\nshort and stout";
+    let dry = |text: &str| {
+        let mut child = w
+            .command(&[
+                "intercept",
+                "queue",
+                "resume",
+                &id,
+                "--response",
+                "-",
+                "--dry-run",
+                "--json",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(text.as_bytes())
+            .expect("write");
+        envelope(
+            &["resume --response - --dry-run"],
+            &child.wait_with_output().expect("resume"),
+            0,
+        )
+    };
+    let dry = dry(edited);
+    assert_eq!(dry["resumed"]["decision"], "would-send-edited", "{dry:#}");
+    let would = dry["resumed"]["response"].as_str().expect("response");
+    assert!(would.starts_with("HTTP/1.1 418 "), "{would}");
+    assert!(would.ends_with("short and stout"), "{would}");
+    assert!(
+        would
+            .to_ascii_lowercase()
+            .contains("content-length: 15\r\n"),
+        "{would}"
+    );
+    assert!(reply.try_recv().is_err(), "a dry run answered the client");
+    let still = w.json(&["intercept", "queue", "list"], 0);
+    assert_eq!(
+        still["queue"][0]["id"].as_u64(),
+        Some(id.parse().expect("id"))
+    );
+
+    // Send it: the client gets exactly the edited response.
+    let mut child = w
+        .command(&[
+            "intercept",
+            "queue",
+            "resume",
+            &id,
+            "--response",
+            "-",
+            "--json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(edited.as_bytes())
+        .expect("write");
+    let resumed = envelope(
+        &["resume --response -"],
+        &child.wait_with_output().expect("resume"),
+        0,
+    );
+    assert_eq!(resumed["resumed"]["decision"], "edited", "{resumed:#}");
+    let got = reply.recv_timeout(GUARD).expect("reply");
+    assert!(got.starts_with("HTTP/1.1 418 I'm a teapot\r\n"), "{got}");
+    assert!(got.contains("X-Edited: yes\r\n"), "{got}");
+    assert!(
+        got.to_ascii_lowercase().contains("content-length: 15\r\n"),
+        "{got}"
+    );
+    assert!(got.ends_with("\r\n\r\nshort and stout"), "{got}");
+
+    // The stored flow keeps both forms.
+    // Capture lands a moment after the client's reply: wait for the flow.
+    let began = Instant::now();
+    let detail = loop {
+        let detail = w.json(&["flows", "show", &flow], 0);
+        if detail["flow"]["state"] != "intercepted" {
+            break detail;
+        }
+        assert!(
+            began.elapsed() < GUARD,
+            "the flow never finished: {detail:#}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let f = &detail["flow"];
+    assert_eq!(f["status"], 200, "{detail:#}");
+    assert_eq!(f["response_body"], "ok", "{detail:#}");
+    assert!(
+        f["response_sent_head"]
+            .as_str()
+            .expect("sent head")
+            .starts_with("HTTP/1.1 418"),
+        "{detail:#}"
+    );
+    assert_eq!(f["response_sent_body"], "short and stout", "{detail:#}");
+    let tagged = w.json(
+        &["flows", "list", "tag:intercept-edited", "--fields", "id"],
+        0,
+    );
+    assert_eq!(tagged["flows"].as_array().expect("flows").len(), 1);
+
+    // --header and --body edit the paused response without a whole text.
+    let reply = send_via(&proxy, get(origin, "/again"));
+    let id = wait_paused(&w)["id"].as_u64().expect("id").to_string();
+    received.recv_timeout(GUARD).expect("sent");
+    let resumed = w.json(
+        &[
+            "intercept",
+            "queue",
+            "resume",
+            &id,
+            "--header",
+            "X-Mine: 1",
+            "--body",
+            "changed",
+        ],
+        0,
+    );
+    assert_eq!(resumed["resumed"]["decision"], "edited", "{resumed:#}");
+    let got = reply.recv_timeout(GUARD).expect("reply");
+    assert!(got.starts_with("HTTP/1.1 200 OK\r\n"), "{got}");
+    assert!(got.contains("X-Mine: 1\r\n"), "{got}");
+    assert!(
+        got.to_ascii_lowercase().contains("content-length: 7\r\n"),
+        "{got}"
+    );
+    assert!(got.ends_with("\r\n\r\nchanged"), "{got}");
+
+    // A paused request refuses --response, with a fix.
+    w.json(&["intercept", "rules", "remove", "intercept-1"], 0);
+    w.json(
+        &[
+            "intercept",
+            "rules",
+            "add",
+            &format!("host:{host}"),
+            "--direction",
+            "request",
+        ],
+        0,
+    );
+    let reply = send_via(&proxy, get(origin, "/req"));
+    let paused = wait_paused(&w);
+    assert_eq!(paused["direction"], "request", "{paused:#}");
+    let id = paused["id"].as_u64().expect("id").to_string();
+    let wrong = w.json(&["intercept", "queue", "resume", &id, "--response", "-"], 1);
+    assert_eq!(wrong["error"]["reason"], "wrong-direction", "{wrong:#}");
+    assert_eq!(
+        wrong["error"]["fix"], "teapot intercept queue resume <id> --request FILE",
+        "{wrong:#}"
+    );
+    w.json(&["intercept", "queue", "drop", &id], 0);
+    assert!(
+        reply
+            .recv_timeout(GUARD)
+            .expect("reply")
+            .starts_with("HTTP/1.1 502")
+    );
+
+    w.stop_engine();
     w.assert_no_leftovers();
 }

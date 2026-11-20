@@ -44,9 +44,10 @@ use teapot_api::commands::intercept::{
 };
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, NoArgs, Reply, reason};
 use teapot_core::codec::serialize::{Message as WireMessage, NextHop, Persistence, write_buffered};
-use teapot_core::edit::parse::parse_request_text;
+use teapot_core::edit::parse::{parse_body, parse_header, parse_request_text, parse_response_text};
 use teapot_core::edit::{
-    ApplyError, ApplyOptions, EditArgs, EditList, MAX_VALUE_BYTES, ParseError, Source, parse_edits,
+    ApplyError, ApplyOptions, Edit, EditArgs, EditList, MAX_VALUE_BYTES, ParseError, Source,
+    parse_edits,
 };
 use teapot_core::flow::{Destination, Headers};
 use teapot_store::config::intercept::{
@@ -60,6 +61,7 @@ use super::projects::{ProjectCtx, existing, located};
 use crate::engine::EngineCtx;
 use crate::intercept::queue::{
     Decision, Direction as Held, HeldFlow, HoldId, Paused, QueueError, RequestChange,
+    ResponseChange,
 };
 use crate::intercept::{CheckError, IMPLICIT_FILTER, Intercept};
 
@@ -638,11 +640,18 @@ fn not_held(error: &QueueError) -> CommandError {
         ),
         QueueError::WrongDirection { held, .. } => usage(
             "wrong-direction",
-            format!(
-                "{error}; a paused {} can be resumed unchanged or dropped only",
-                held.as_str()
-            ),
-            "teapot intercept queue resume <id>",
+            match held {
+                Held::Request => format!(
+                    "{error}; a paused request is edited with --set, --header, --body or --request (--response is for a paused response)"
+                ),
+                Held::Response => format!(
+                    "{error}; a paused response is edited with --response, --header or --body (--set and --request are for a paused request)"
+                ),
+            },
+            match held {
+                Held::Request => "teapot intercept queue resume <id> --request FILE",
+                Held::Response => "teapot intercept queue resume <id> --response FILE",
+            },
         ),
     }
 }
@@ -829,6 +838,7 @@ fn decision(held: &HeldFlow, what: &str, destination: &Destination) -> QueueDeci
         decision: what.to_owned(),
         destination: show_destination(destination),
         request: None,
+        response: None,
     }
 }
 
@@ -839,14 +849,132 @@ fn after<T>(reply: Reply<T>, held: &HeldFlow) -> Reply<T> {
     }
 }
 
+/// The response `args` make of paused response `held`: `--response` replaces
+/// it whole, then `--body` and each `--header` apply (bn-1vwv).
+fn response_change(
+    held: &HeldFlow,
+    args: &QueueResumeArgs,
+) -> Result<(ResponseChange, Vec<Advice>), CommandError> {
+    let mut advice = Vec::new();
+    let Some(paused) = held.response_with_body() else {
+        return Err(not_held(&QueueError::NotHeld(held.id)));
+    };
+    let mut response = paused;
+    let mut body = if let Some(text) = &args.response {
+        let whole = parse_response_text(text.as_bytes()).map_err(|e| parse_error(&e))?;
+        response.line = Some(whole.line);
+        response.headers = whole.headers;
+        response.trailers = None;
+        Some(whole.body)
+    } else {
+        held.snapshot.response_body.clone()
+    };
+    let mut reader = |source: &Source| match source {
+        Source::File(path) => read_file(path),
+        Source::Stdin => {
+            Err("standard input is read by the CLI; use `--body -` or `--response -`".to_owned())
+        }
+    };
+    if let Some(arg) = &args.body {
+        if let Edit::Body { content } = parse_body(arg, &mut reader).map_err(|e| parse_error(&e))? {
+            body = Some(content.0);
+        }
+        if response.headers.remove_all(b"content-encoding") > 0 {
+            advice.push(Advice::new(
+                AdviceLevel::Info,
+                "content-encoding-removed",
+                "the new body is plain, so the response's Content-Encoding header was removed",
+            ));
+        }
+    }
+    for arg in &args.header {
+        match parse_header(arg).map_err(|e| parse_error(&e))? {
+            Edit::Header {
+                name,
+                value: Some(value),
+            } => response.headers.set(name.as_bytes(), value.into_bytes()),
+            Edit::Header { name, value: None } => {
+                response.headers.remove_all(name.as_bytes());
+            }
+            _ => {}
+        }
+    }
+    response.body = None;
+    Ok((ResponseChange { response, body }, advice))
+}
+
+fn response_wire_text(change: &ResponseChange) -> Option<String> {
+    let message = WireMessage::of_response(&change.response).ok()?;
+    let mut bytes = Vec::new();
+    write_buffered(
+        &message,
+        change.body.as_deref(),
+        NextHop::Origin,
+        Persistence::KeepAlive,
+        &mut bytes,
+    )
+    .ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Resumes a paused response with an edit: no scope check and no pass unit,
+/// as nothing is sent to the target.
+fn resume_response(
+    live: &Intercept,
+    held: &HeldFlow,
+    args: &QueueResumeArgs,
+) -> Result<Reply<QueueDecision>, CommandError> {
+    let (change, advice) = response_change(held, args)?;
+    if args.dry_run {
+        let mut shown = decision(held, "would-send-edited", &held.snapshot.destination);
+        shown.response = response_wire_text(&change);
+        let mut reply = Reply::new(shown).advise(Advice::new(
+            AdviceLevel::Info,
+            "dry-run",
+            "nothing was written to the client and the flow is still paused: run the same command without --dry-run to send it",
+        ));
+        for a in advice {
+            reply = reply.advise(a);
+        }
+        return Ok(reply);
+    }
+    live.queue()
+        .resume(HoldId(args.id), Decision::Response(Box::new(change)))
+        .map_err(|e| not_held(&e))?;
+    let mut reply = Reply::new(decision(held, "edited", &held.snapshot.destination));
+    for a in advice {
+        reply = reply.advise(a);
+    }
+    Ok(after(reply, held))
+}
+
 fn resume(
     ctx: &impl InterceptCtx,
     args: &QueueResumeArgs,
 ) -> Result<Reply<QueueDecision>, CommandError> {
     let live = ctx.live().ok_or_else(|| engine_not_running("resume"))?;
-    let list = edits(args)?;
     let held = held(live, args.id)?;
     let id = HoldId(args.id);
+    if held.snapshot.direction == Held::Response {
+        let asked = args.response.is_some() || args.body.is_some() || !args.header.is_empty();
+        if args.request.is_some() || !args.set.is_empty() {
+            return Err(not_held(&QueueError::WrongDirection {
+                id,
+                held: Held::Response,
+                given: Held::Request,
+            }));
+        }
+        if asked {
+            return resume_response(live, &held, args);
+        }
+    } else if args.response.is_some() {
+        return Err(not_held(&QueueError::WrongDirection {
+            id,
+            held: Held::Request,
+            given: Held::Response,
+        }));
+    }
+    let list = edits(args)?;
     if list.is_empty() {
         if args.dry_run {
             return Ok(

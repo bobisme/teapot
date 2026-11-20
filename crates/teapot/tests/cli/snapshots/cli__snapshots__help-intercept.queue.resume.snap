@@ -17,6 +17,11 @@ Options:
                                    `-` for standard input (the CLI reads it; over the control socket
                                    this is the request text). `Content-Length` is corrected; `--set`,
                                    `--header` and `--body` apply after it.
+      --response <FILE|->          The whole edited response of a paused response, status line, headers
+                                   and body: a file or `-` for standard input (the CLI reads it; over
+                                   the control socket this is the response text). `Content-Length` is
+                                   corrected; `--header` and `--body` apply after it. A response edit
+                                   needs no scope check and no pass unit: nothing is sent to the target.
       --set <LOCATION:PATH=VALUE>  An edit of the paused request, `LOCATION:PATH=VALUE`
                                    (`json:items[0].qty=-1`). Repeatable; the locations are listed in the
                                    description below.
@@ -38,13 +43,19 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Lets paused flow ID go on. With no edit it goes on unchanged and stays a relayed request. With --set, --header, --body or --request the request is edited first: an edited request is teapot's own, so the scope and the pass judge it, and an edit that changes the destination (a new `Host`) spends one unit of the pass's `requests` ceiling while a content edit spends none. An edit aimed out of scope is refused with exit 4 before anything is sent, the error names the `teapot scope add` that fixes it, and the flow stays paused. --dry-run checks the edit and prints the request that would be sent, and leaves the flow paused. A paused response can be resumed unchanged only; an edit of it exits 1. A number that is not paused exits 1. Needs a running engine. Recorded in the audit log.
+Lets paused flow ID go on. With no edit it goes on unchanged and stays a relayed request. With --set, --header, --body or --request the request is edited first: an edited request is teapot's own, so the scope and the pass judge it, and an edit that changes the destination (a new `Host`) spends one unit of the pass's `requests` ceiling while a content edit spends none. An edit aimed out of scope is refused with exit 4 before anything is sent, the error names the `teapot scope add` that fixes it, and the flow stays paused. --dry-run checks the edit and prints the request that would be sent, and leaves the flow paused. A paused response is edited with --response, --header or --body (--set and --request edit requests and exit 1 on a response, and --response exits 1 on a request, each with the fix): the client gets exactly the edited response, `Content-Length` corrected, and the flow keeps both forms and is tagged `intercept-edited`. A response edit needs no scope check and no pass unit, because nothing is sent to the target. A number that is not paused exits 1. Needs a running engine. Recorded in the audit log.
 
---set LOCATION:PATH=VALUE edits the request (repeatable). Locations: json:items[0].qty=-1 (a value in a JSON body; the path must exist), json+:path=value (adds the last key), json-:path (removes it), form:name=value, query:name=value, cookie:name=value (added when absent), form-:name, query-:name, cookie-:name (remove one), path:=/v2/items, method:=PUT, header:Name=value. --header 'Name: value' replaces every header of that name; 'Name:' removes it. --body TEXT, @FILE or - replaces the body. Edits apply in this order: --request, --body, each --set, each --header.
+--set LOCATION:PATH=VALUE edits the request (repeatable). Locations: json:items[0].qty=-1 (a value in a JSON body; the path must exist), json+:path=value (adds the last key), json-:path (removes it), form:name=value, query:name=value, cookie:name=value (added when absent), form-:name, query-:name, cookie-:name (remove one), path:=/v2/items, method:=PUT, header:Name=value. --header 'Name: value' replaces every header of that name; 'Name:' removes it. --body TEXT, @FILE or - replaces the body. Edits apply in this order: --request, --body, each --set, each --header. --response FILE|- is the whole response (status line, headers, blank line, body) and replaces the paused response; --body and --header apply after it. Replacing the body drops a `Content-Encoding` header the response had, as the new body is plain.
 
 Examples:
   # Let it go unchanged
   teapot intercept queue resume 1
+
+  # Send an edited copy of a paused response
+  teapot intercept queue resume 1 --response edited-response.http
+
+  # Replace a paused response's body
+  teapot intercept queue resume 1 --header 'X-Debug: 1' --body '{"ok":true}'
 
   # Change one JSON value
   teapot intercept queue resume 1 --set json:items[0].qty=-1
