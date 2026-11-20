@@ -78,10 +78,13 @@
 //! which is recorded as truncated; the flow stays captured
 //! (`streaming::BodyCapture`).
 //!
-//! The request body as sent (`request_sent`) is recorded as far as it was
+//! The request as sent (`request_sent`) is recorded as far as it was
 //! written upstream, not as far as the exchange asked (bn-1mko, `sent`): a
-//! piece an early answer, a failure or a timeout cut is recorded cut, and
-//! the body's end says the length written.
+//! head or a body piece an early answer, a failure or a timeout cut is
+//! recorded cut, and the body's end says the length written. Over upstream
+//! TLS, written means on the socket as of the last completed flush; when
+//! TLS may have sent more past a cut, the record is a lower bound and the
+//! flow says so (bn-ude1, `sent::LOWER_BOUND_TAG`).
 //!
 //! Owner: bn-2g9.
 
@@ -135,6 +138,7 @@ use crate::tls::client_config::UpstreamTls;
 use crate::tls::verify::InsecurePolicy;
 use crate::upstream::connector::{
     ConnectErrorKind, Connected, Connector, ConnectorParts, ConnectorSettings, Target, TlsRecord,
+    UpstreamStream,
 };
 use crate::upstream::dial::Dial;
 use crate::upstream::gate_hook::{Admission, Admit};
@@ -697,7 +701,7 @@ where
             // bn-1mko: a write that settled (its rest written or dropped)
             // lets the events held for it be recorded, before the input
             // that settled it.
-            if fl.unsent.is_empty() && fl.sent.holds() {
+            if fl.unsent.is_empty() && fl.sent.holds() && fl.sent.ready() {
                 Self::record_sent(self.cx, self.ctx.relay.capture_give_up, &mut fl).await;
             }
             let mut actions = fl.ex.handle(input);
@@ -1337,15 +1341,24 @@ where
         };
         let limit = self.ctx.relay.upstream_idle;
         let mut chunk = vec![0_u8; self.ctx.streaming.piece];
-        let mut written = 0;
+        let mut progress = upload::Progress::default();
         let read = leg.pending.is_empty();
+        // bn-ude1: TLS takes plaintext before it reaches the socket.
+        let buffered = matches!(leg.conn.stream, UpstreamStream::Tls(_));
         let write = leg.lease.cut(
             self.cx,
-            upload::write_or_read(&mut leg.conn.stream, bytes, &mut written, &mut chunk, read),
+            upload::write_or_read(
+                &mut leg.conn.stream,
+                bytes,
+                &mut progress,
+                &mut chunk,
+                read,
+                buffered,
+            ),
         );
         let got = watched(self.cx, watch, Some(limit), write).await;
-        fl.sent.wrote(written);
-        let rest = bytes.get(written..).unwrap_or_default();
+        fl.sent.wrote(progress.written, progress.flushed);
+        let rest = bytes.get(progress.written..).unwrap_or_default();
         match got {
             Watched::Done(Err(revoked)) => match self.revoked(fl, &revoked).await {
                 Got::Input(input) => Ok(Some(input)),
@@ -1433,30 +1446,41 @@ where
             fl.cause = Cause::Refused;
         }
         // bn-1mko: the request as sent holds what was written. While the
-        // write in progress waits on the answer, its body events wait too;
-        // the flow's end settles them (nothing more is written after it).
-        if sent::SentBody::applies(&event) && !fl.unsent.is_empty() {
+        // write in progress waits on the answer, its events wait too, and
+        // (bn-ude1) so does a head not wholly on the socket, which a retry
+        // may still send; the flow's end settles them (nothing more is
+        // written after it).
+        let settled = fl.unsent.is_empty() && fl.sent.ready();
+        if fl.sent.holds() && (settled || matches!(event, CaptureEvent::End(_))) {
+            Self::record_sent(cx, give_up, fl).await;
+        }
+        if (sent::SentBody::applies(&event) && !fl.unsent.is_empty()) || fl.sent.must_wait(&event) {
             fl.sent.hold(event);
             return;
         }
-        if fl.sent.holds() && (fl.unsent.is_empty() || matches!(event, CaptureEvent::End(_))) {
-            Self::record_sent(cx, give_up, fl).await;
-        }
-        let Some(event) = fl.sent.settle(event) else {
-            return;
-        };
-        let give_up = asupersync::time::sleep(cx.now(), give_up);
-        let _ = fl.bodies.record(&mut fl.recorder, event, give_up).await;
+        Self::record_settled(cx, give_up, fl, event).await;
     }
 
     /// Records the `request_sent` events held for a write, as far as it went
     /// (`sent`).
     async fn record_sent(cx: &Cx, give_up: Duration, fl: &mut Flight<D::Stream>) {
         for event in fl.sent.take_held() {
-            if let Some(event) = fl.sent.settle(event) {
-                let give_up = asupersync::time::sleep(cx.now(), give_up);
-                let _ = fl.bodies.record(&mut fl.recorder, event, give_up).await;
-            }
+            Self::record_settled(cx, give_up, fl, event).await;
+        }
+    }
+
+    /// Records `event` as far as it was sent, after the tags settling it
+    /// called for (`sent`).
+    async fn record_settled(
+        cx: &Cx,
+        give_up: Duration,
+        fl: &mut Flight<D::Stream>,
+        event: CaptureEvent,
+    ) {
+        let event = fl.sent.settle(event);
+        for event in fl.sent.take_tags().into_iter().chain(event) {
+            let give_up = asupersync::time::sleep(cx.now(), give_up);
+            let _ = fl.bodies.record(&mut fl.recorder, event, give_up).await;
         }
     }
 
@@ -1482,7 +1506,8 @@ where
             _ => None,
         });
         for event in held.chain(events) {
-            if let Some(event) = fl.sent.settle(event) {
+            let event = fl.sent.settle(event);
+            for event in fl.sent.take_tags().into_iter().chain(event) {
                 let _ = fl.recorder.record(event, std::future::ready(())).await;
             }
         }
