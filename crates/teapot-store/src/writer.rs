@@ -545,6 +545,31 @@ impl Writer {
         }
     }
 
+    /// Leaves `job` for the writer thread to run between batches, on its
+    /// own connection (bn-pfv: deleting and annotating flows, so the one
+    /// writer stays the only writer).
+    ///
+    /// # Errors
+    ///
+    /// [`GcError::Busy`] when another job is waiting, and
+    /// [`GcError::WriterGone`] when the writer is not accepting records; the
+    /// job is handed back with the error.
+    pub fn request_job(&self, job: WriterJob) -> Result<(), (GcError, WriterJob)> {
+        match self.shared.request(Control::Job(job)) {
+            Ok(()) => Ok(()),
+            Err(control) => {
+                let Control::Job(job) = control else {
+                    unreachable!("request hands back the control call it was given");
+                };
+                if matches!(self.shared.intake(), Intake::Open) {
+                    Err((GcError::Busy, job))
+                } else {
+                    Err((GcError::WriterGone, job))
+                }
+            }
+        }
+    }
+
     /// Fails the writer from outside (bn-ndu: the budget was reached on the
     /// supervisor's timer): new records are refused, queued ones discarded
     /// and counted, waiting senders released, as for any failure. A batch
@@ -630,6 +655,27 @@ pub(crate) struct Supervision {
     pub(crate) guard: Option<Arc<BudgetGuard>>,
 }
 
+/// A function the writer thread runs between batches, on its own connection
+/// and blob store (`None` for a sink with no store). It reports its result
+/// itself, through a channel it captured.
+pub struct WriterJob(Box<JobFn>);
+
+type JobFn = dyn FnOnce(&mut Connection, Option<&mut BlobStore>) + Send;
+
+impl WriterJob {
+    /// Wraps `job`.
+    #[must_use]
+    pub fn new(job: impl FnOnce(&mut Connection, Option<&mut BlobStore>) + Send + 'static) -> Self {
+        Self(Box::new(job))
+    }
+}
+
+impl std::fmt::Debug for WriterJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WriterJob")
+    }
+}
+
 /// A call the writer thread runs between batches.
 #[derive(Debug)]
 pub(crate) enum Control {
@@ -639,6 +685,9 @@ pub(crate) enum Control {
         max: u32,
         reply: std::sync::mpsc::SyncSender<GcReply>,
     },
+    /// Run a caller's function on the writer's connection and blob store (a
+    /// delete or an annotation of existing flows: bn-pfv).
+    Job(WriterJob),
     /// Write one batch of full-text index rows (bn-2r0, `crate::index`).
     Index {
         batch: Box<crate::index::IndexBatch>,
@@ -778,6 +827,7 @@ impl<S: BlobSink> Run<S> {
                     took: started.elapsed(),
                 });
             }
+            Control::Job(job) => (job.0)(&mut self.conn, self.sink.blob_store()),
             Control::Index { batch, reply } => {
                 let started = Instant::now();
                 let result = crate::index::apply_batch(&mut self.conn, &batch);

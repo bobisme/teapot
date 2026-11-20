@@ -2,15 +2,18 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: help
 ---
-export, import, list, show, tail
+delete, export, import, list, note, show, tag, tail
 
 Usage: teapot flows [OPTIONS] <COMMAND>
 
 Commands:
+  delete  Delete flows and the bodies only they hold
   export  Export flows as HAR, curl, HTTPie or raw
   import  Import a HAR file as flows
   list    List captured flows
+  note    Set or clear a flow's note
   show    Show one flow
+  tag     Add or remove tags on flows
   tail    Stream flows as they finish
   help    Print this message or the help of the given subcommand(s)
 

@@ -167,6 +167,18 @@ pub const TOPICS: &[Topic] = &[
                 "teapot flows import ./capture.har --tag browser",
             ),
             // bn-pfv: flows tag|note|delete.
+            step(
+                "Tag flows to come back to (then `flows list tag:todo`)",
+                "teapot flows tag 412 todo",
+            ),
+            step(
+                "Write down what you found",
+                "teapot flows note 412 'token is reflected in the error page'",
+            ),
+            step(
+                "See what a delete would remove, then delete (off a terminal it needs --yes)",
+                "teapot flows delete host:ads.example.com --dry-run",
+            ),
             // bn-3g0: decode, encode.
             step(
                 "Find out what an encoded value is",

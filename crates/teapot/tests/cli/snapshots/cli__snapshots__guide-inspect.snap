@@ -28,8 +28,17 @@ Read what was captured
 8. Read a HAR from a browser or another tool as flows (nothing is sent)
    teapot flows import ./capture.har --tag browser
 
-9. Find out what an encoded value is
+9. Tag flows to come back to (then `flows list tag:todo`)
+   teapot flows tag 412 todo
+
+10. Write down what you found
+   teapot flows note 412 'token is reflected in the error page'
+
+11. See what a delete would remove, then delete (off a terminal it needs --yes)
+   teapot flows delete host:ads.example.com --dry-run
+
+12. Find out what an encoded value is
    teapot decode eyJ1c2VyIjoiYWxpY2UifQ==
 
-10. Encode a changed value again
+13. Encode a changed value again
    teapot encode '{"user":"bob"}' --as base64

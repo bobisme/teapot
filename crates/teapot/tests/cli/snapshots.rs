@@ -1,3 +1,7 @@
+// base blob: 8f10e654ac2efc52f03c958e940c47a17633f1eb
+// side epoch blob: 1676f348d9c806ce5358207b8694d2b125a24fc1
+// side bn-pfv blob: 2d4eb7345056b3a544060eb0486f567d4af3973f
+
 //! insta snapshots of text and JSON output, every `--help` and every schema
 //! (bn-2nv), and the checks that keep the agent-facing surface honest.
 //!
@@ -191,15 +195,10 @@ fn schema_names_the_nearest_command_and_lists_a_noun() {
         .iter()
         .map(|c| c["name"].as_str().expect("name"))
         .collect();
-    assert_eq!(
-        names,
-        [
-            "flows.list",
-            "flows.show",
-            "flows.tail",
-            "flows.export",
-            "flows.import"
-        ]
+    // M2 adds flows verbs; the M1 four stay first, in this order.
+    assert!(
+        names.starts_with(&["flows.list", "flows.show", "flows.tail", "flows.export"]),
+        "{names:?}"
     );
     // Dotted names work too.
     assert_eq!(code(&teapot(&["schema", "flows.list"])), 0);
@@ -572,6 +571,12 @@ fn real_output_validates_against_the_published_schema() {
     seen.case(&lab, &["flows", "import", "capture.har", "--dry-run"], &[0]);
     seen.case(&lab, &["flows", "import", "missing.har"], &[1]);
     // bn-pfv: flows tag|note|delete.
+    seen.case(&lab, &["flows", "tag", "1", "todo"], &[0]);
+    seen.case(&lab, &["flows", "note", "1", "a note"], &[0]);
+    seen.case(&lab, &["flows", "delete", "1", "--dry-run"], &[0]);
+    // Off a terminal without --yes: exit 1 and nothing deleted.
+    seen.case(&lab, &["flows", "delete", "1"], &[1]);
+    seen.case(&lab, &["flows", "delete", "3", "--yes"], &[0]);
     // bn-1nb: clients (provisional).
 
     // Which commands were checked how.
@@ -686,6 +691,22 @@ const EXAMPLE_EXITS: &[(&str, i32)] = &[
         1,
     ),
     // bn-pfv: flows tag|note|delete.
+    // Flow 412 does not exist in the scratch project; nothing is deleted without --yes.
+    ("teapot flows tag 412 todo", 1),
+    // No flow in the scratch project is a server error from that host.
+    (
+        "teapot flows tag 'host:api.example.com status:5xx' todo suspect",
+        1,
+    ),
+    ("teapot flows tag 412 todo --remove", 1),
+    (
+        "teapot flows note 412 'token is reflected in the error page'",
+        1,
+    ),
+    ("teapot flows note 412 --clear", 1),
+    ("teapot flows delete 412 --dry-run", 1),
+    ("teapot flows delete 412 --yes", 1),
+    ("teapot flows delete host:ads.example.com --yes", 1),
     // bn-1nb: clients (provisional).
 ];
 
@@ -959,6 +980,12 @@ const NO_CAPTURED: &[(&str, &str)] = &[
         "counts, the path the caller typed, and fixed reasons; the HAR's creator name has control characters replaced (har.rs `clean`)",
     ),
     // bn-pfv: flows tag|note|delete.
+    (
+        "flows.tag",
+        "flow IDs, counts and the tags the caller typed",
+    ),
+    ("flows.note", "the note the caller typed, and the flow ID"),
+    ("flows.delete", "flow IDs and counts"),
     // bn-1nb: clients (provisional).
 ];
 

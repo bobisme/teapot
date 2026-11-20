@@ -131,6 +131,8 @@ pub const WRITE_AMPLIFICATION: u64 = 2;
 
 /// How long [`CaptureSupervisor::collect_garbage_now`] waits for the writer.
 const GC_WAIT: Duration = Duration::from_secs(30);
+/// How long `CaptureHandle::run_on_writer` waits for the writer's job slot.
+const JOB_SLOT_WAIT: Duration = Duration::from_secs(5);
 
 /// How often the monitor polls for a collection's answer between ticks.
 const GC_POLL: Duration = Duration::from_millis(20);
@@ -1049,6 +1051,69 @@ impl CaptureHandle {
         let mut core = self.inner.core();
         self.inner.observe_writer(&mut core);
         core.state.clone()
+    }
+
+    /// Something was deleted (flows): ask for a collection soon, as
+    /// [`CaptureSupervisor::note_deletions`] does.
+    pub fn note_deletions(&self) {
+        let mut core = self.inner.core();
+        core.gc_wanted = true;
+        core.nudged = true;
+        drop(core);
+        self.inner.wake.notify_all();
+    }
+
+    /// Runs `job` on the store writer's own connection, between batches, and
+    /// returns what it returns (bn-pfv: deleting and annotating flows go
+    /// through the one writer). The job gets the writer's blob store, the
+    /// engine's backup gate and the collection batch size. Waits at most 30 s
+    /// for the writer to get to it, and a few seconds for a job of another
+    /// caller that is waiting.
+    ///
+    /// # Errors
+    ///
+    /// [`GcError::WriterGone`] when capture is not running (resume it first),
+    /// [`GcError::Busy`] when other jobs kept the slot, [`GcError::Timeout`].
+    pub fn run_on_writer<R: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut rusqlite::Connection, Option<&mut BlobStore>, &GcGate, u32) -> R
+        + Send
+        + 'static,
+    ) -> Result<R, GcError> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let gate = self.inner.gate.clone();
+        let rows = self.inner.budget.gc_rows;
+        let mut job = Some(crate::writer::WriterJob::new(
+            move |conn: &mut rusqlite::Connection, store: Option<&mut BlobStore>| {
+                let _ = tx.try_send(job(conn, store, &gate, rows));
+            },
+        ));
+        let started = Instant::now();
+        loop {
+            let requested = {
+                let mut core = self.inner.core();
+                self.inner.observe_writer(&mut core);
+                match (&core.state, &core.writer, job.take()) {
+                    (CaptureState::Capturing, Some(writer), Some(f)) => writer.request_job(f),
+                    _ => Err((
+                        GcError::WriterGone,
+                        crate::writer::WriterJob::new(|_, _| {}),
+                    )),
+                }
+            };
+            match requested {
+                Ok(()) => break,
+                Err((GcError::Busy, back)) if started.elapsed() < JOB_SLOT_WAIT => {
+                    job = Some(back);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err((e, _)) => return Err(e),
+            }
+        }
+        rx.recv_timeout(GC_WAIT).map_err(|e| match e {
+            std::sync::mpsc::RecvTimeoutError::Timeout => GcError::Timeout,
+            std::sync::mpsc::RecvTimeoutError::Disconnected => GcError::WriterGone,
+        })
     }
 
     /// Everything status shows.

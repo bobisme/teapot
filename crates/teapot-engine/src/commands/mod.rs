@@ -130,6 +130,9 @@ pub const OFFLINE: &[Register<Offline>] = &[
     // bn-2p7: flows import.
     Registry::register::<teapot_api::commands::flows_import::FlowsImport>,
     // bn-pfv: flows tag|note|delete.
+    Registry::register::<teapot_api::commands::flows_annotate::FlowsTag>,
+    Registry::register::<teapot_api::commands::flows_annotate::FlowsNote>,
+    Registry::register::<teapot_api::commands::flows_annotate::FlowsDelete>,
     // bn-1nb: clients (provisional).
 ];
 
@@ -198,6 +201,9 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     // bn-2p7: flows import.
     Registry::register::<teapot_api::commands::flows_import::FlowsImport>,
     // bn-pfv: flows tag|note|delete.
+    Registry::register::<teapot_api::commands::flows_annotate::FlowsTag>,
+    Registry::register::<teapot_api::commands::flows_annotate::FlowsNote>,
+    Registry::register::<teapot_api::commands::flows_annotate::FlowsDelete>,
     // bn-1nb: clients (provisional).
 ];
 

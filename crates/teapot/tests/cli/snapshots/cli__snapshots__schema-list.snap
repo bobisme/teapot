@@ -348,6 +348,30 @@ expression: pretty(&listing)
       "name": "flows.import",
       "streaming": false,
       "summary": "Import a HAR file as flows"
+    },
+    {
+      "command": "flows tag",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "flows.tag",
+      "streaming": false,
+      "summary": "Add or remove tags on flows"
+    },
+    {
+      "command": "flows note",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "flows.note",
+      "streaming": false,
+      "summary": "Set or clear a flow's note"
+    },
+    {
+      "command": "flows delete",
+      "destructive": 2,
+      "effect": "mutating",
+      "name": "flows.delete",
+      "streaming": false,
+      "summary": "Delete flows and the bodies only they hold"
     }
   ]
 }
