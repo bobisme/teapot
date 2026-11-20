@@ -1,0 +1,1844 @@
+//! The flow driver: one exchange (a request and its response) through every
+//! phase, in order, sans-I/O.
+//!
+//! # Contract with the proxy loop (bn-2g9)
+//!
+//! The loop owns the sockets and the two `MessageReader`s. It creates one
+//! [`Exchange`] per request, then repeatedly asks [`Exchange::wants`] what to
+//! deliver next, delivers it with [`Exchange::handle`], and performs the
+//! returned [`Action`]s in order:
+//!
+//! | [`Want`] | Deliver |
+//! |---|---|
+//! | `Request` | the next event from the client's reader ([`Input::Request`]) |
+//! | `Connection` | the outcome of the dial it was asked for ([`Input::Connected`] or [`Input::ConnectFailed`]) |
+//! | `Response` | the next event from the server's reader ([`Input::Response`]), or [`Input::UpstreamClosed`] when the server closed and `close()` had nothing to report |
+//! | `RequestOrResponse` | whichever comes first: a streamed request body is being forwarded, and the server may answer early (an interim `100`, or a final response that cuts the upload short) |
+//! | `Nothing` | the exchange finished: the last action was [`Action::Finish`] |
+//!
+//! [`Input::ClientGone`] and [`Input::Abort`] may be delivered at any time
+//! (the loop watches the client for the whole upstream wait, plan 5.4). An
+//! input that does not fit the current phase is a bug in the caller; the
+//! exchange then fails closed (state `error`, both connections closed),
+//! never forwards, and never panics.
+//!
+//! Actions: [`Action::Capture`] goes to the flow's `capture::FlowRecorder`
+//! before the next action is performed (that is the backpressure);
+//! [`Action::Dial`] asks for an upstream connection to a destination the gate
+//! allowed; [`Action::WriteUpstream`] and [`Action::WriteClient`] are bytes to
+//! write; [`Action::Finish`] says what to do with each connection after.
+//!
+//! # The order, by construction
+//!
+//! request headers phase → request body phase (buffered, or streamed) →
+//! gate → dial → send → response headers phase → response body phase →
+//! finish. The phases are the states of one private state machine and the
+//! transitions are written once, here: the only way to an
+//! [`Action::Dial`] is [`Exchange::gate_and_dial`], which runs the gate on
+//! the final request first, and the only states that write upstream are
+//! entered from a successful connection, which only a dial leads to. So
+//! nothing reaches the upstream before the gate allowed it, whatever the
+//! inputs (property-tested in `tests`).
+//!
+//! # Early exits
+//!
+//! - **Local reply** from a stage: written to the client; the request is not
+//!   sent (headers or body phase), or the server's response is replaced.
+//! - **Refusal** by the gate (or by the connector's address check): `403`
+//!   naming the reason, flow `error`, the upstream never dialled.
+//! - **Abort** by a stage: nothing written, both connections closed.
+//! - **Malformed request** (ambiguous framing, a head over a limit, a body
+//!   whose chunked framing broke, a head the serializer will not write):
+//!   `400` (`431` for a head over a limit), flow `malformed`, nothing
+//!   forwarded, connection closed (plan 6.2).
+//! - **Malformed response**: `502`, flow `malformed`.
+//!
+//! Owner: bn-3ad.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use teapot_core::codec::body::{End, Interrupted, Malformed};
+use teapot_core::codec::event::Event;
+use teapot_core::codec::framing::Framing;
+use teapot_core::codec::head::{Head, HeadOverLimit};
+use teapot_core::codec::serialize::{
+    BodyWriter, Forwarding, Message, NextHop, OutFraming, Persistence, WrittenHead, write_buffered,
+    write_head,
+};
+use teapot_core::flow::{
+    Body, Completeness, ConnectionFacts, Delivery, Destination, FlowState, Headers, HttpVersion,
+    Provenance, Request, RequestLine, Response, ServerTls, StatusLine, Timing, WireBytes,
+};
+use teapot_store::record::{BodyContent, FlowStart, MessageKind};
+use time::OffsetDateTime;
+
+use super::body_phase::{BodyBuffer, request_edit, run_request_body, run_response_body};
+use super::capture::{BodyRecord, CaptureEvent, FlowChange, FlowFinal};
+use super::gate::{GateQuery, GateVerdict, Refusal, RequestGate};
+use super::headers_phase::{
+    BodyLimits, BodyPlan, StreamReason, asks_close, destination_of, request_plan, response_plan,
+    run_request_headers, run_response_headers, value_is,
+};
+use super::provenance::{EditScope, FlowProvenance};
+use super::stage::{LocalReply, StageOutcome, Stages};
+use crate::clock::SharedClock;
+
+/// Tag on a flow whose body was streamed although a stage wanted it whole:
+/// the body stages did not run (plan 6.5).
+pub const BODY_STAGES_SKIPPED_TAG: &str = "body-stages-skipped";
+
+/// Everything an exchange needs, fixed when it starts.
+#[derive(Clone)]
+pub struct ExchangeParts {
+    /// The engine's clock (timestamps).
+    pub clock: SharedClock,
+    /// The client connection's facts.
+    pub facts: ConnectionFacts,
+    /// Provenance, decided by its constructor.
+    pub provenance: FlowProvenance,
+    /// The stages to run; empty forwards everything unchanged.
+    pub stages: Stages,
+    /// The pass and scope decision (`gate::UnboundGate` with no pass).
+    pub gate: Arc<dyn RequestGate>,
+    /// Buffer limit and capture cap.
+    pub limits: BodyLimits,
+    /// Origin or upstream proxy.
+    pub next_hop: NextHop,
+    /// When the request's first byte arrived.
+    pub started_at: OffsetDateTime,
+}
+
+impl std::fmt::Debug for ExchangeParts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExchangeParts")
+            .field("provenance", &self.provenance)
+            .field("stages", &self.stages)
+            .field("limits", &self.limits)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Something for the exchange.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Input {
+    /// The next event of the client's request reader.
+    Request(Event),
+    /// The upstream connection asked for is open.
+    Connected(Upstream),
+    /// The upstream connection could not be opened.
+    ConnectFailed(ConnectFailure),
+    /// The next event of the server's response reader.
+    Response(Event),
+    /// The server closed between messages: no response at all.
+    UpstreamClosed,
+    /// The client went away.
+    ClientGone,
+    /// Stop now (timeout, shutdown). The reply, if any, is written only when
+    /// the client has received nothing yet.
+    Abort {
+        /// The flow's error text.
+        reason: String,
+        /// What to tell the client (a `504` for an upstream timeout).
+        reply: Option<LocalReply>,
+    },
+}
+
+/// An open upstream connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Upstream {
+    /// The address connected to (checked by the connector's gate).
+    pub server_addr: SocketAddr,
+    /// TLS to the server, when the destination is https.
+    pub server_tls: Option<ServerTls>,
+}
+
+/// Why no upstream connection was opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectFailure {
+    /// The connector's per-address gate refused (hallpass, bn-3e1).
+    Refused(Refusal),
+    /// Resolving, connecting or TLS failed.
+    Failed(String),
+}
+
+/// What the proxy loop does next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// Hand this to the flow's recorder.
+    Capture(CaptureEvent),
+    /// Open (or take from the pool) a connection for this request.
+    Dial(Box<DialRequest>),
+    /// Write these bytes to the server.
+    WriteUpstream(Vec<u8>),
+    /// Write these bytes to the client.
+    WriteClient(Vec<u8>),
+    /// The exchange is over.
+    Finish(Finish),
+}
+
+/// A connection the gate allowed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DialRequest {
+    /// Where.
+    pub destination: Destination,
+    /// The method of the request as it will be sent, exact case: the
+    /// response reader needs it (`MessageReader::responses`).
+    pub method: Vec<u8>,
+}
+
+/// How an exchange ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Finish {
+    /// The flow's final state.
+    pub state: FlowState,
+    /// What to do with the client connection.
+    pub client: After,
+    /// What to do with the upstream connection, if one was opened.
+    pub upstream: After,
+}
+
+/// A connection's fate after an exchange.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum After {
+    /// Read the next request (client) or return it to the pool (upstream).
+    Reuse,
+    /// Close it.
+    Close,
+    /// The protocol switched (`101`): hand both connections to the relay for
+    /// that protocol (bn-qap), with the readers' read-ahead.
+    Tunnel,
+}
+
+/// What the exchange waits for (see the module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Want {
+    /// The next client event.
+    Request,
+    /// The dial's outcome.
+    Connection,
+    /// The next server event.
+    Response,
+    /// Either, whichever comes first.
+    RequestOrResponse,
+    /// Nothing: finished.
+    Nothing,
+}
+
+/// What to do once connected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OnConnect {
+    /// Write the buffered request (head and body).
+    SendBuffered,
+    /// Write the head and these first body bytes, then stream the rest.
+    Stream { prefix: Vec<u8> },
+}
+
+#[derive(Debug)]
+enum Phase {
+    ReqHead,
+    ReqFraming,
+    ReqBuffer(BodyBuffer),
+    AwaitConnect(OnConnect),
+    ReqStream(BodyWriter),
+    RespHead,
+    RespFraming,
+    RespBuffer(BodyBuffer),
+    RespStream(BodyWriter),
+    Done,
+}
+
+/// Byte counts of one streamed body.
+#[derive(Debug, Clone, Copy, Default)]
+struct Streamed {
+    /// Body offset where streaming began.
+    from: u64,
+    /// Bytes seen.
+    observed: u64,
+    /// Bytes captured (at most the cap).
+    captured: u64,
+}
+
+/// One exchange through the pipeline (module docs).
+#[derive(Debug)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about one exchange, each read in a different place"
+)]
+pub struct Exchange {
+    parts: ExchangeParts,
+    phase: Phase,
+    out: Vec<Action>,
+    // Request.
+    /// True once the flow's start was emitted; no other capture comes before it.
+    flow_started: bool,
+    received: Option<Request>,
+    received_body: Option<Vec<u8>>,
+    working: Option<Request>,
+    working_body: Option<Vec<u8>>,
+    original_destination: Option<Destination>,
+    destination: Option<Destination>,
+    request_framing: Option<Framing>,
+    request_stream: Streamed,
+    request_done: bool,
+    sent_request: Option<Request>,
+    client_asked_close: bool,
+    // Response.
+    received_response: Option<Response>,
+    working_response: Option<Response>,
+    response_framing: Option<Framing>,
+    response_stream: Streamed,
+    // Bookkeeping.
+    tags: Vec<String>,
+    tags_sent: usize,
+    connected: bool,
+    client_written: bool,
+    /// An interim `1xx` was forwarded; its framing and end come next.
+    in_interim: bool,
+}
+
+impl Exchange {
+    /// A new exchange, waiting for the request head.
+    #[must_use]
+    pub const fn new(parts: ExchangeParts) -> Self {
+        Self {
+            parts,
+            phase: Phase::ReqHead,
+            out: Vec::new(),
+            flow_started: false,
+            received: None,
+            received_body: None,
+            working: None,
+            working_body: None,
+            original_destination: None,
+            destination: None,
+            request_framing: None,
+            request_stream: Streamed {
+                from: 0,
+                observed: 0,
+                captured: 0,
+            },
+            request_done: false,
+            sent_request: None,
+            client_asked_close: false,
+            received_response: None,
+            working_response: None,
+            response_framing: None,
+            response_stream: Streamed {
+                from: 0,
+                observed: 0,
+                captured: 0,
+            },
+            tags: Vec::new(),
+            tags_sent: 0,
+            connected: false,
+            client_written: false,
+            in_interim: false,
+        }
+    }
+
+    /// What to deliver next.
+    #[must_use]
+    pub const fn wants(&self) -> Want {
+        match self.phase {
+            Phase::ReqHead | Phase::ReqFraming | Phase::ReqBuffer(_) => Want::Request,
+            Phase::AwaitConnect(_) => Want::Connection,
+            Phase::ReqStream(_) => Want::RequestOrResponse,
+            Phase::RespHead | Phase::RespFraming | Phase::RespBuffer(_) | Phase::RespStream(_) => {
+                Want::Response
+            }
+            Phase::Done => Want::Nothing,
+        }
+    }
+
+    /// The flow's provenance as it stands.
+    #[must_use]
+    pub const fn provenance(&self) -> &FlowProvenance {
+        &self.parts.provenance
+    }
+
+    /// Delivers one input; returns the actions to perform, in order.
+    pub fn handle(&mut self, input: Input) -> Vec<Action> {
+        let phase = std::mem::replace(&mut self.phase, Phase::Done);
+        match (phase, input) {
+            (Phase::Done, _) => {}
+            (_, Input::ClientGone) => self.client_gone(),
+            (phase, Input::Abort { reason, reply }) => self.abort(&phase, reason, reply),
+            (Phase::ReqHead, Input::Request(event)) => self.request_head(event),
+            (Phase::ReqFraming, Input::Request(Event::Framing(framing))) => {
+                self.request_framing(framing);
+            }
+            (Phase::ReqBuffer(buffer), Input::Request(event)) => self.request_buffer(buffer, event),
+            (Phase::AwaitConnect(next), Input::Connected(upstream)) => {
+                self.connected(next, upstream);
+            }
+            (Phase::AwaitConnect(_), Input::ConnectFailed(failure)) => {
+                self.connect_failed(failure);
+            }
+            (Phase::ReqStream(writer), Input::Request(event)) => self.request_stream(writer, event),
+            (Phase::ReqStream(writer), Input::Response(event)) => {
+                self.early_response(writer, event);
+            }
+            (Phase::RespHead, Input::Response(event)) => self.response_head(event),
+            (Phase::RespFraming, Input::Response(Event::Framing(framing))) => {
+                self.response_framing(framing);
+            }
+            (Phase::RespBuffer(buffer), Input::Response(event)) => {
+                self.response_buffer(buffer, event);
+            }
+            (Phase::RespStream(writer), Input::Response(event)) => {
+                self.response_stream(writer, event);
+            }
+            (
+                Phase::RespHead
+                | Phase::RespFraming
+                | Phase::RespBuffer(_)
+                | Phase::RespStream(_)
+                | Phase::ReqStream(_),
+                Input::UpstreamClosed,
+            ) => self.upstream_closed(),
+            (phase, input) => self.misuse(&phase, &input),
+        }
+        std::mem::take(&mut self.out)
+    }
+
+    // ----- request headers phase -------------------------------------------
+
+    fn request_head(&mut self, event: Event) {
+        match event {
+            Event::Head(head) => {
+                let request = self.start_request(*head);
+                self.received = Some(request);
+                self.phase = Phase::ReqFraming;
+            }
+            Event::HeadOverLimit(over) => {
+                let limit = over.limit;
+                self.start_request_over_limit(*over);
+                self.refuse_request(
+                    431,
+                    "Request Header Fields Too Large",
+                    FlowState::Malformed,
+                    &format!("the request head is over a limit: {limit}"),
+                );
+            }
+            Event::Interrupted(interrupted) => {
+                let raw = match *interrupted {
+                    Interrupted::Head { raw } => raw,
+                    Interrupted::Body { .. } => Vec::new(),
+                };
+                self.start_partial_request(raw);
+                self.finish(
+                    FlowState::Interrupted,
+                    Some("the client closed inside the request head".to_owned()),
+                );
+            }
+            other => self.misuse(&Phase::ReqHead, &Input::Request(other)),
+        }
+    }
+
+    fn start_request(&mut self, head: Head) -> Request {
+        let now = self.now();
+        let request = head.into_request(self.received_timing(now));
+        self.client_asked_close =
+            asks_close(&request.headers, request.line.as_ref().map(|l| &l.version));
+        self.emit_start(&request);
+        request
+    }
+
+    fn start_request_over_limit(&mut self, over: HeadOverLimit) {
+        let now = self.now();
+        let request = Request {
+            line: over.start.request_line().cloned(),
+            headers: over.headers,
+            body: None,
+            trailers: None,
+            raw_head: WireBytes(over.raw),
+            anomalies: over.anomalies,
+            timing: self.received_timing(now),
+        };
+        self.client_asked_close = true;
+        self.emit_start(&request);
+        self.received = Some(request);
+    }
+
+    fn start_partial_request(&mut self, raw: Vec<u8>) {
+        let request = Request {
+            line: None,
+            headers: Headers::default(),
+            body: None,
+            trailers: None,
+            raw_head: WireBytes(raw),
+            anomalies: Vec::new(),
+            timing: Timing::starting(self.parts.started_at),
+        };
+        self.client_asked_close = true;
+        self.emit_start(&request);
+        self.received = Some(request);
+    }
+
+    const fn received_timing(&self, now: OffsetDateTime) -> Timing {
+        Timing {
+            start: self.parts.started_at,
+            headers_done: Some(now),
+            body_done: None,
+        }
+    }
+
+    fn emit_start(&mut self, request: &Request) {
+        let start = FlowStart {
+            origin: self.parts.provenance.origin(),
+            provenance: self.parts.provenance.policy(),
+            parent: self.parts.provenance.parent(),
+            started_at: self.parts.started_at,
+            destination: None,
+            connection: Box::new(self.parts.facts.clone()),
+        };
+        self.capture(CaptureEvent::Start(Box::new(start)));
+        self.capture(CaptureEvent::RequestHead(
+            MessageKind::Request,
+            Box::new(request.clone()),
+        ));
+    }
+
+    fn request_framing(&mut self, framing: Framing) {
+        if let Framing::Ambiguous(anomaly) = &framing {
+            let text = format!("the request's framing is ambiguous: {}", anomaly.kind);
+            self.refuse_request(400, "Bad Request", FlowState::Malformed, &text);
+            return;
+        }
+        if matches!(framing, Framing::Tunnel) {
+            self.refuse_request(
+                400,
+                "Bad Request",
+                FlowState::Error,
+                "a tunnel request reached the pipeline",
+            );
+            return;
+        }
+        let Some(received) = self.received.clone() else {
+            return self.misuse(&Phase::ReqFraming, &Input::Request(Event::Framing(framing)));
+        };
+        let destination = match destination_of(&received, &self.parts.facts) {
+            Ok(destination) => destination,
+            Err(e) => {
+                let text = format!("no destination: {e}");
+                self.refuse_request(400, "Bad Request", FlowState::Error, &text);
+                return;
+            }
+        };
+        self.capture(CaptureEvent::Update(Box::new(FlowChange {
+            destination: Some(destination.clone()),
+            ..FlowChange::default()
+        })));
+        let mut working = received;
+        let mut working_destination = destination.clone();
+        let (outcome, stream_asked) = run_request_headers(
+            &self.parts.stages,
+            &mut working,
+            &mut working_destination,
+            &mut self.tags,
+        );
+        self.original_destination = Some(destination);
+        self.working = Some(working);
+        self.destination = Some(working_destination);
+        self.request_framing = Some(framing.clone());
+        self.note_request_edits();
+        self.flush_tags();
+        if !self.stage_outcome_on_request(outcome) {
+            return;
+        }
+        let wants = self.parts.stages.wants_request_body();
+        let plan = match &self.working {
+            Some(working) => {
+                request_plan(&framing, working, wants, stream_asked, &self.parts.limits)
+            }
+            None => BodyPlan::NoBody,
+        };
+        match plan {
+            BodyPlan::NoBody | BodyPlan::Buffer => {
+                self.phase = Phase::ReqBuffer(BodyBuffer::new(self.parts.limits.buffer_limit));
+            }
+            BodyPlan::Stream(reason) => {
+                if wants && reason != StreamReason::NoConsumer {
+                    self.tag(BODY_STAGES_SKIPPED_TAG);
+                }
+                self.gate_and_dial(OnConnect::Stream { prefix: Vec::new() });
+            }
+        }
+    }
+
+    /// Acts on a request stage's outcome; true to go on.
+    fn stage_outcome_on_request(&mut self, outcome: StageOutcome) -> bool {
+        match outcome {
+            StageOutcome::Reply(reply) => {
+                self.reply_and_finish(&reply, FlowState::Complete, None);
+                false
+            }
+            StageOutcome::Abort(reason) => {
+                self.finish(
+                    FlowState::Error,
+                    Some(format!("aborted by a stage: {reason}")),
+                );
+                false
+            }
+            _ => true,
+        }
+    }
+
+    // ----- request body phase, buffered -------------------------------------
+
+    fn request_buffer(&mut self, mut buffer: BodyBuffer, event: Event) {
+        match event {
+            Event::BodyChunk(data) => {
+                if buffer.push(&data).is_ok() {
+                    self.phase = Phase::ReqBuffer(buffer);
+                } else {
+                    // Cut over to streaming at this point (plan 6.5).
+                    let mut prefix = buffer.into_bytes();
+                    self.request_stream.from = prefix.len() as u64;
+                    prefix.extend_from_slice(&data);
+                    if self.parts.stages.wants_request_body() {
+                        self.tag(BODY_STAGES_SKIPPED_TAG);
+                    }
+                    self.gate_and_dial(OnConnect::Stream { prefix });
+                }
+            }
+            Event::End(end) => self.request_buffered_end(buffer.into_bytes(), &end),
+            Event::Malformed(malformed) => {
+                self.record_request_body(buffer.as_bytes(), Completeness::Interrupted, None);
+                let text = request_malformed_text(&malformed);
+                self.refuse_request(400, "Bad Request", FlowState::Malformed, &text);
+            }
+            Event::Interrupted(_) => {
+                self.record_request_body(buffer.as_bytes(), Completeness::Interrupted, None);
+                self.finish(
+                    FlowState::Interrupted,
+                    Some("the client closed inside the request body".to_owned()),
+                );
+            }
+            other => self.misuse(&Phase::ReqBuffer(buffer), &Input::Request(other)),
+        }
+    }
+
+    fn request_buffered_end(&mut self, bytes: Vec<u8>, end: &End) {
+        self.request_done = true;
+        let has_body = !matches!(self.request_framing, Some(Framing::Empty) | None);
+        let trailers = end.trailers.as_ref().map(|t| t.headers.clone());
+        let now = self.now();
+        if let Some(received) = self.received.as_mut() {
+            received.timing.body_done = Some(now);
+            received.trailers.clone_from(&trailers);
+        }
+        if let Some(working) = self.working.as_mut() {
+            working.trailers.clone_from(&trailers);
+        }
+        if has_body {
+            self.record_request_body(&bytes, Completeness::Complete, trailers);
+            self.received_body = Some(bytes.clone());
+            self.working_body = Some(bytes);
+        }
+        if let (Some(working), Some(destination)) =
+            (self.working.as_mut(), self.destination.as_mut())
+        {
+            let outcome = run_request_body(
+                &self.parts.stages,
+                working,
+                &mut self.working_body,
+                destination,
+                &mut self.tags,
+            );
+            self.note_request_edits();
+            self.flush_tags();
+            if !self.stage_outcome_on_request(outcome) {
+                return;
+            }
+        }
+        self.gate_and_dial(OnConnect::SendBuffered);
+    }
+
+    fn record_request_body(
+        &mut self,
+        bytes: &[u8],
+        completeness: Completeness,
+        trailers: Option<Headers>,
+    ) {
+        let record = self.buffered_record(MessageKind::Request, bytes, completeness, trailers);
+        self.capture(CaptureEvent::Body(Box::new(record)));
+    }
+
+    fn buffered_record(
+        &self,
+        kind: MessageKind,
+        bytes: &[u8],
+        completeness: Completeness,
+        trailers: Option<Headers>,
+    ) -> BodyRecord {
+        let cap = usize::try_from(self.parts.limits.capture_cap).unwrap_or(usize::MAX);
+        let captured = &bytes[..bytes.len().min(cap)];
+        let completeness = if captured.len() < bytes.len() && completeness == Completeness::Complete
+        {
+            Completeness::Truncated
+        } else {
+            completeness
+        };
+        BodyRecord {
+            kind,
+            content: BodyContent::Bytes(captured.to_vec()),
+            observed_len: Some(bytes.len() as u64),
+            completeness,
+            delivery: Delivery::Buffered,
+            done_at: Some(self.now()),
+            trailers,
+        }
+    }
+
+    // ----- gate --------------------------------------------------------------
+
+    /// The pass and scope decision on the final request, then the dial. The
+    /// only path to [`Action::Dial`].
+    fn gate_and_dial(&mut self, next: OnConnect) {
+        let (Some(request), Some(destination)) = (self.working.as_ref(), self.destination.as_ref())
+        else {
+            return self.fail_closed("the gate was reached without a request");
+        };
+        let verdict = self.parts.gate.check(&GateQuery {
+            request,
+            destination,
+            provenance: &self.parts.provenance,
+            facts: &self.parts.facts,
+        });
+        match verdict {
+            GateVerdict::Allow { tags } => {
+                let dial = DialRequest {
+                    destination: destination.clone(),
+                    method: request.method().unwrap_or_default().to_vec(),
+                };
+                for tag in tags {
+                    self.tag(&tag);
+                }
+                self.flush_tags();
+                self.out.push(Action::Dial(Box::new(dial)));
+                self.phase = Phase::AwaitConnect(next);
+            }
+            GateVerdict::Refuse(refusal) => self.refused(&refusal),
+        }
+    }
+
+    fn refused(&mut self, refusal: &Refusal) {
+        let reply = LocalReply::text(403, "Forbidden", &refusal.to_string());
+        self.reply_and_finish(&reply, FlowState::Error, Some(refusal.to_string()));
+    }
+
+    fn connect_failed(&mut self, failure: ConnectFailure) {
+        match failure {
+            ConnectFailure::Refused(refusal) => self.refused(&refusal),
+            ConnectFailure::Failed(reason) => {
+                let text = format!("could not connect upstream: {reason}");
+                let reply = LocalReply::text(502, "Bad Gateway", &text);
+                self.reply_and_finish(&reply, FlowState::Error, Some(text));
+            }
+        }
+    }
+
+    // ----- send ----------------------------------------------------------------
+
+    fn connected(&mut self, next: OnConnect, upstream: Upstream) {
+        self.connected = true;
+        self.parts.facts.server_addr = Some(upstream.server_addr);
+        self.parts.facts.server_tls = upstream.server_tls;
+        self.capture(CaptureEvent::Update(Box::new(FlowChange {
+            connection: Some(self.parts.facts.clone()),
+            ..FlowChange::default()
+        })));
+        let Some(working) = self.working.clone() else {
+            return self.fail_closed("connected without a request");
+        };
+        let persistence = if is_upgrade(&working.headers) {
+            Persistence::Upgrade
+        } else {
+            Persistence::KeepAlive
+        };
+        let Ok(message) = Message::of_request(&working) else {
+            return self.unsendable_request("the request line did not parse");
+        };
+        let mut bytes = Vec::new();
+        let now = self.now();
+        match next {
+            OnConnect::SendBuffered => {
+                let body = self.working_body.clone();
+                let written = match write_buffered(
+                    &message,
+                    body.as_deref(),
+                    self.parts.next_hop,
+                    persistence,
+                    &mut bytes,
+                ) {
+                    Ok(written) => written,
+                    Err(e) => return self.unsendable_request(&e.to_string()),
+                };
+                let head_len = written.bytes - body.as_ref().map_or(0, Vec::len);
+                let sent = sent_request(&working, &written, &bytes[..head_len], now, true);
+                self.write_upstream(bytes);
+                self.capture(CaptureEvent::RequestHead(
+                    MessageKind::RequestSent,
+                    Box::new(sent.clone()),
+                ));
+                if let Some(body) = &body {
+                    let record = self.buffered_record(
+                        MessageKind::RequestSent,
+                        body,
+                        Completeness::Complete,
+                        None,
+                    );
+                    self.capture(CaptureEvent::Body(Box::new(record)));
+                }
+                self.sent_request = Some(sent);
+                self.phase = Phase::RespHead;
+            }
+            OnConnect::Stream { prefix } => {
+                let framing = match self.request_framing {
+                    Some(Framing::FixedLength(n)) => OutFraming::Length(n),
+                    Some(Framing::Chunked) => OutFraming::Chunked,
+                    _ => OutFraming::NoBody {
+                        advertised_length: None,
+                    },
+                };
+                let forwarding = Forwarding {
+                    next_hop: self.parts.next_hop,
+                    persistence,
+                    framing,
+                };
+                let written = match write_head(&message, &forwarding, &mut bytes) {
+                    Ok(written) => written,
+                    Err(e) => return self.unsendable_request(&e.to_string()),
+                };
+                let sent = sent_request(&working, &written, &bytes, now, false);
+                let mut writer = BodyWriter::new(framing);
+                if !prefix.is_empty() && writer.write(&prefix, &mut bytes).is_err() {
+                    return self.unsendable_request("the body does not fit its framing");
+                }
+                self.write_upstream(bytes);
+                self.capture(CaptureEvent::RequestHead(
+                    MessageKind::RequestSent,
+                    Box::new(sent.clone()),
+                ));
+                self.sent_request = Some(sent);
+                if !prefix.is_empty() {
+                    self.stream_request_chunk(&prefix);
+                }
+                self.phase = Phase::ReqStream(writer);
+            }
+        }
+    }
+
+    fn unsendable_request(&mut self, reason: &str) {
+        let text = format!("the request cannot be forwarded: {reason}");
+        self.refuse_request(400, "Bad Request", FlowState::Malformed, &text);
+    }
+
+    fn write_upstream(&mut self, bytes: Vec<u8>) {
+        if !bytes.is_empty() {
+            self.out.push(Action::WriteUpstream(bytes));
+        }
+    }
+
+    fn write_client(&mut self, bytes: Vec<u8>) {
+        if !bytes.is_empty() {
+            self.client_written = true;
+            self.out.push(Action::WriteClient(bytes));
+        }
+    }
+
+    // ----- request body phase, streamed ------------------------------------
+
+    fn request_stream(&mut self, mut writer: BodyWriter, event: Event) {
+        match event {
+            Event::BodyChunk(data) => {
+                let mut bytes = Vec::new();
+                if writer.write(&data, &mut bytes).is_err() {
+                    return self.interrupt("the request body did not fit its framing".to_owned());
+                }
+                self.write_upstream(bytes);
+                self.stream_request_chunk(&data);
+                self.phase = Phase::ReqStream(writer);
+            }
+            Event::End(end) => {
+                let mut bytes = Vec::new();
+                let trailers = end.trailers.as_ref().map(|t| t.headers.clone());
+                if writer.finish(trailers.as_ref(), &mut bytes).is_err() {
+                    return self.interrupt("the request body did not fit its framing".to_owned());
+                }
+                self.write_upstream(bytes);
+                self.request_done = true;
+                self.close_streamed_request(Completeness::Complete, trailers.as_ref());
+                self.phase = Phase::RespHead;
+            }
+            Event::Malformed(malformed) => {
+                self.close_streamed_request(Completeness::Interrupted, None);
+                let text = format!(
+                    "{}, after part of it was forwarded",
+                    request_malformed_text(&malformed)
+                );
+                self.refuse_request(400, "Bad Request", FlowState::Malformed, &text);
+            }
+            Event::Interrupted(_) => {
+                self.close_streamed_request(Completeness::Interrupted, None);
+                self.finish(
+                    FlowState::Interrupted,
+                    Some("the client closed inside the request body".to_owned()),
+                );
+            }
+            other => self.misuse(&Phase::ReqStream(writer), &Input::Request(other)),
+        }
+    }
+
+    fn stream_request_chunk(&mut self, data: &[u8]) {
+        let take = capped(
+            &mut self.request_stream,
+            self.parts.limits.capture_cap,
+            data,
+        );
+        if take > 0 {
+            for kind in [MessageKind::Request, MessageKind::RequestSent] {
+                self.capture(CaptureEvent::Chunk(kind, data[..take].to_vec()));
+            }
+        }
+    }
+
+    fn close_streamed_request(&mut self, completeness: Completeness, trailers: Option<&Headers>) {
+        let now = self.now();
+        if let Some(received) = self.received.as_mut() {
+            received.timing.body_done = Some(now);
+        }
+        let stream = self.request_stream;
+        for kind in [MessageKind::Request, MessageKind::RequestSent] {
+            let record = streamed_record(kind, stream, completeness, now, trailers.cloned());
+            self.capture(CaptureEvent::Body(Box::new(record)));
+        }
+    }
+
+    /// A response while the request body is still being streamed.
+    fn early_response(&mut self, writer: BodyWriter, event: Event) {
+        if let Some(go_on) = self.interim(&event) {
+            if go_on {
+                self.phase = Phase::ReqStream(writer);
+            }
+            return;
+        }
+        // A final response before the upload ended: stop forwarding the
+        // request; neither connection can be reused.
+        self.close_streamed_request(Completeness::Interrupted, None);
+        self.client_asked_close = true;
+        self.response_head(event);
+    }
+
+    /// The framing and end of an interim response already forwarded: true
+    /// when `event` was one and has been taken.
+    const fn swallow_interim(&mut self, event: &Event) -> bool {
+        if !self.in_interim {
+            return false;
+        }
+        match event {
+            Event::Framing(_) => true,
+            Event::End(_) => {
+                self.in_interim = false;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Forwards an interim `1xx` head (not `101`); true when `event` was one.
+    /// Takes an interim response's head, framing or end: `None` when `event`
+    /// is none of them, `Some(true)` when it was taken and the exchange goes
+    /// on, `Some(false)` when forwarding it failed and the exchange finished.
+    fn interim(&mut self, event: &Event) -> Option<bool> {
+        if self.swallow_interim(event) {
+            return Some(true);
+        }
+        let head = event.as_head()?;
+        let interim = head
+            .start
+            .status_line()
+            .is_some_and(|l| (100..200).contains(&l.status) && l.status != 101);
+        if !interim {
+            return None;
+        }
+        self.in_interim = true;
+        Some(self.forward_interim(head))
+    }
+
+    // ----- response headers phase -----------------------------------------------
+
+    fn response_head(&mut self, event: Event) {
+        if let Some(go_on) = self.interim(&event) {
+            if go_on {
+                self.phase = Phase::RespHead;
+            }
+            return;
+        }
+        match event {
+            Event::Head(head) => {
+                let now = self.now();
+                let response = head.into_response(Timing {
+                    start: now,
+                    headers_done: Some(now),
+                    body_done: None,
+                });
+                self.capture(CaptureEvent::ResponseHead(
+                    MessageKind::Response,
+                    Box::new(response.clone()),
+                ));
+                self.received_response = Some(response);
+                self.phase = Phase::RespFraming;
+            }
+            Event::HeadOverLimit(over) => {
+                let text = format!("the response head is over a limit: {}", over.limit);
+                self.bad_gateway(FlowState::Malformed, text);
+            }
+            Event::Interrupted(_) => {
+                self.bad_gateway(
+                    FlowState::Error,
+                    "the server closed inside the response head".to_owned(),
+                );
+            }
+            other => self.misuse(&Phase::RespHead, &Input::Response(other)),
+        }
+    }
+
+    /// Forwards an interim head; false when it could not be (the exchange
+    /// then finished with a `502`).
+    fn forward_interim(&mut self, head: &Head) -> bool {
+        let mut bytes = Vec::new();
+        let forwarding = Forwarding {
+            next_hop: NextHop::Origin,
+            persistence: Persistence::KeepAlive,
+            framing: OutFraming::NoBody {
+                advertised_length: None,
+            },
+        };
+        let written = Message::of_head(head).and_then(|m| write_head(&m, &forwarding, &mut bytes));
+        if written.is_err() {
+            self.bad_gateway(
+                FlowState::Malformed,
+                "an interim response cannot be forwarded".to_owned(),
+            );
+            return false;
+        }
+        self.write_client(bytes);
+        true
+    }
+
+    fn response_framing(&mut self, framing: Framing) {
+        if let Framing::Ambiguous(anomaly) = &framing {
+            let text = format!("the response's framing is ambiguous: {}", anomaly.kind);
+            return self.bad_gateway(FlowState::Malformed, text);
+        }
+        let Some(received) = self.received_response.clone() else {
+            return self.misuse(
+                &Phase::RespFraming,
+                &Input::Response(Event::Framing(framing)),
+            );
+        };
+        if matches!(framing, Framing::Tunnel) {
+            return self.switch_protocols(&received);
+        }
+        let request = self
+            .sent_request
+            .clone()
+            .unwrap_or_else(|| empty_request(self.parts.started_at));
+        let mut working = received;
+        let (outcome, stream_asked) =
+            run_response_headers(&self.parts.stages, &request, &mut working, &mut self.tags);
+        self.flush_tags();
+        self.working_response = Some(working);
+        self.response_framing = Some(framing.clone());
+        if !self.stage_outcome_on_response(outcome) {
+            return;
+        }
+        let wants = self.parts.stages.wants_response_body();
+        let plan = match &self.working_response {
+            Some(working) => {
+                response_plan(&framing, working, wants, stream_asked, &self.parts.limits)
+            }
+            None => BodyPlan::NoBody,
+        };
+        match plan {
+            BodyPlan::NoBody | BodyPlan::Buffer => {
+                self.phase = Phase::RespBuffer(BodyBuffer::new(self.parts.limits.buffer_limit));
+            }
+            BodyPlan::Stream(reason) => {
+                if wants && reason != StreamReason::NoConsumer {
+                    self.tag(BODY_STAGES_SKIPPED_TAG);
+                    self.flush_tags();
+                }
+                self.start_response_stream(&[]);
+            }
+        }
+    }
+
+    fn stage_outcome_on_response(&mut self, outcome: StageOutcome) -> bool {
+        match outcome {
+            StageOutcome::Reply(reply) => {
+                self.reply_and_finish(&reply, FlowState::Complete, None);
+                false
+            }
+            StageOutcome::Abort(reason) => {
+                self.finish(
+                    FlowState::Error,
+                    Some(format!("aborted by a stage: {reason}")),
+                );
+                false
+            }
+            _ => true,
+        }
+    }
+
+    fn switch_protocols(&mut self, response: &Response) {
+        let mut bytes = Vec::new();
+        let forwarding = Forwarding {
+            next_hop: NextHop::Origin,
+            persistence: Persistence::Upgrade,
+            framing: OutFraming::NoBody {
+                advertised_length: None,
+            },
+        };
+        let now = self.now();
+        let written = match Message::of_response(response)
+            .and_then(|m| write_head(&m, &forwarding, &mut bytes))
+        {
+            Ok(written) => written,
+            Err(e) => {
+                return self.bad_gateway(
+                    FlowState::Malformed,
+                    format!("the protocol switch cannot be forwarded: {e}"),
+                );
+            }
+        };
+        let sent = sent_response(response, &written, &bytes, now, true);
+        self.write_client(bytes);
+        self.capture(CaptureEvent::ResponseHead(
+            MessageKind::ResponseSent,
+            Box::new(sent),
+        ));
+        self.end_flow(FlowState::Complete, None);
+        self.out.push(Action::Finish(Finish {
+            state: FlowState::Complete,
+            client: After::Tunnel,
+            upstream: After::Tunnel,
+        }));
+        self.phase = Phase::Done;
+    }
+
+    const fn client_persistence(&self) -> Persistence {
+        let until_close = matches!(self.response_framing, Some(Framing::UntilClose));
+        if self.client_asked_close || until_close || !self.request_done {
+            Persistence::Close
+        } else {
+            Persistence::KeepAlive
+        }
+    }
+
+    fn start_response_stream(&mut self, prefix: &[u8]) {
+        let Some(working) = self.working_response.clone() else {
+            return self.fail_closed("streaming without a response");
+        };
+        let persistence = self.client_persistence();
+        let framing = match self.response_framing {
+            Some(Framing::FixedLength(n)) => OutFraming::Length(n),
+            Some(Framing::Chunked) if !is_http10(self.received.as_ref()) => OutFraming::Chunked,
+            Some(Framing::Chunked | Framing::UntilClose) => OutFraming::UntilClose,
+            _ => OutFraming::NoBody {
+                advertised_length: None,
+            },
+        };
+        // An until-close body needs the client connection closed too.
+        let persistence = if framing == OutFraming::UntilClose {
+            Persistence::Close
+        } else {
+            persistence
+        };
+        if framing == OutFraming::UntilClose {
+            self.client_asked_close = true;
+        }
+        let forwarding = Forwarding {
+            next_hop: NextHop::Origin,
+            persistence,
+            framing,
+        };
+        let now = self.now();
+        let mut bytes = Vec::new();
+        let written = match Message::of_response(&working)
+            .and_then(|m| write_head(&m, &forwarding, &mut bytes))
+        {
+            Ok(written) => written,
+            Err(e) => {
+                return self.bad_gateway(
+                    FlowState::Malformed,
+                    format!("the response cannot be forwarded: {e}"),
+                );
+            }
+        };
+        let sent = sent_response(&working, &written, &bytes, now, false);
+        let mut writer = BodyWriter::new(framing);
+        if !prefix.is_empty() && writer.write(prefix, &mut bytes).is_err() {
+            return self.interrupt("the response body did not fit its framing".to_owned());
+        }
+        self.write_client(bytes);
+        self.capture(CaptureEvent::ResponseHead(
+            MessageKind::ResponseSent,
+            Box::new(sent),
+        ));
+        if !prefix.is_empty() {
+            self.stream_response_chunk(prefix);
+        }
+        self.phase = Phase::RespStream(writer);
+    }
+
+    // ----- response body phase --------------------------------------------------
+
+    fn response_buffer(&mut self, mut buffer: BodyBuffer, event: Event) {
+        match event {
+            Event::BodyChunk(data) => {
+                if buffer.push(&data).is_ok() {
+                    self.phase = Phase::RespBuffer(buffer);
+                } else {
+                    let mut prefix = buffer.into_bytes();
+                    self.response_stream.from = prefix.len() as u64;
+                    prefix.extend_from_slice(&data);
+                    if self.parts.stages.wants_response_body() {
+                        self.tag(BODY_STAGES_SKIPPED_TAG);
+                        self.flush_tags();
+                    }
+                    self.start_response_stream(&prefix);
+                }
+            }
+            Event::End(end) => self.response_buffered_end(buffer.into_bytes(), &end),
+            Event::Malformed(malformed) => {
+                let record = self.buffered_record(
+                    MessageKind::Response,
+                    buffer.as_bytes(),
+                    Completeness::Interrupted,
+                    None,
+                );
+                self.capture(CaptureEvent::Body(Box::new(record)));
+                let text = format!("the response body is malformed: {}", malformed.error);
+                self.bad_gateway(FlowState::Malformed, text);
+            }
+            Event::Interrupted(_) => {
+                let record = self.buffered_record(
+                    MessageKind::Response,
+                    buffer.as_bytes(),
+                    Completeness::Interrupted,
+                    None,
+                );
+                self.capture(CaptureEvent::Body(Box::new(record)));
+                self.bad_gateway(
+                    FlowState::Interrupted,
+                    "the server closed inside the response body".to_owned(),
+                );
+            }
+            other => self.misuse(&Phase::RespBuffer(buffer), &Input::Response(other)),
+        }
+    }
+
+    fn response_buffered_end(&mut self, bytes: Vec<u8>, end: &End) {
+        let has_body = !matches!(self.response_framing, Some(Framing::Empty) | None);
+        let trailers = end.trailers.as_ref().map(|t| t.headers.clone());
+        if has_body {
+            let record = self.buffered_record(
+                MessageKind::Response,
+                &bytes,
+                Completeness::Complete,
+                trailers.clone(),
+            );
+            self.capture(CaptureEvent::Body(Box::new(record)));
+        }
+        let mut body = has_body.then_some(bytes);
+        let request = self
+            .sent_request
+            .clone()
+            .unwrap_or_else(|| empty_request(self.parts.started_at));
+        let Some(mut working) = self.working_response.take() else {
+            return self.fail_closed("a response body without a response");
+        };
+        working.trailers.clone_from(&trailers);
+        let outcome = run_response_body(
+            &self.parts.stages,
+            &request,
+            &mut working,
+            &mut body,
+            &mut self.tags,
+        );
+        self.flush_tags();
+        self.working_response = Some(working.clone());
+        if !self.stage_outcome_on_response(outcome) {
+            return;
+        }
+        let now = self.now();
+        let mut out = Vec::new();
+        let persistence = self.client_persistence();
+        let message = match Message::of_response(&working) {
+            Ok(message) => message,
+            Err(e) => {
+                return self.bad_gateway(
+                    FlowState::Malformed,
+                    format!("the response cannot be forwarded: {e}"),
+                );
+            }
+        };
+        let written = if body.is_none() {
+            // No body section (HEAD, 204, 304): keep the advertised length.
+            let forwarding = Forwarding {
+                next_hop: NextHop::Origin,
+                persistence,
+                framing: OutFraming::NoBody {
+                    advertised_length: content_length(&working.headers),
+                },
+            };
+            write_head(&message, &forwarding, &mut out)
+        } else {
+            write_buffered(
+                &message,
+                body.as_deref(),
+                NextHop::Origin,
+                persistence,
+                &mut out,
+            )
+        };
+        let written = match written {
+            Ok(written) => written,
+            Err(e) => {
+                return self.bad_gateway(
+                    FlowState::Malformed,
+                    format!("the response cannot be forwarded: {e}"),
+                );
+            }
+        };
+        let head_len = written.bytes - body.as_ref().map_or(0, Vec::len);
+        let sent = sent_response(&working, &written, &out[..head_len], now, true);
+        self.write_client(out);
+        self.capture(CaptureEvent::ResponseHead(
+            MessageKind::ResponseSent,
+            Box::new(sent),
+        ));
+        if let Some(body) = &body {
+            let record = self.buffered_record(
+                MessageKind::ResponseSent,
+                body,
+                Completeness::Complete,
+                None,
+            );
+            self.capture(CaptureEvent::Body(Box::new(record)));
+        }
+        self.complete();
+    }
+
+    fn response_stream(&mut self, mut writer: BodyWriter, event: Event) {
+        match event {
+            Event::BodyChunk(data) => {
+                let mut bytes = Vec::new();
+                if writer.write(&data, &mut bytes).is_err() {
+                    return self.interrupt("the response body did not fit its framing".to_owned());
+                }
+                self.write_client(bytes);
+                self.stream_response_chunk(&data);
+                self.phase = Phase::RespStream(writer);
+            }
+            Event::End(end) => {
+                let trailers = end.trailers.as_ref().map(|t| t.headers.clone());
+                let mut bytes = Vec::new();
+                if writer.finish(trailers.as_ref(), &mut bytes).is_err()
+                    && writer.finish(None, &mut bytes).is_err()
+                {
+                    return self.interrupt("the response body did not fit its framing".to_owned());
+                }
+                self.write_client(bytes);
+                self.close_streamed_response(Completeness::Complete, trailers.as_ref());
+                self.complete();
+            }
+            Event::Malformed(malformed) => {
+                self.close_streamed_response(Completeness::Interrupted, None);
+                self.finish(
+                    FlowState::Malformed,
+                    Some(format!(
+                        "the response body is malformed after part of it was forwarded: {}",
+                        malformed.error
+                    )),
+                );
+            }
+            Event::Interrupted(_) => {
+                self.close_streamed_response(Completeness::Interrupted, None);
+                self.finish(
+                    FlowState::Interrupted,
+                    Some("the server closed inside the response body".to_owned()),
+                );
+            }
+            other => self.misuse(&Phase::RespStream(writer), &Input::Response(other)),
+        }
+    }
+
+    fn stream_response_chunk(&mut self, data: &[u8]) {
+        let take = capped(
+            &mut self.response_stream,
+            self.parts.limits.capture_cap,
+            data,
+        );
+        if take > 0 {
+            for kind in [MessageKind::Response, MessageKind::ResponseSent] {
+                self.capture(CaptureEvent::Chunk(kind, data[..take].to_vec()));
+            }
+        }
+    }
+
+    fn close_streamed_response(&mut self, completeness: Completeness, trailers: Option<&Headers>) {
+        let now = self.now();
+        let stream = self.response_stream;
+        for kind in [MessageKind::Response, MessageKind::ResponseSent] {
+            let record = streamed_record(kind, stream, completeness, now, trailers.cloned());
+            self.capture(CaptureEvent::Body(Box::new(record)));
+        }
+    }
+
+    // ----- finish ---------------------------------------------------------------
+
+    fn complete(&mut self) {
+        let upstream_reusable = self.request_done
+            && self
+                .response_framing
+                .as_ref()
+                .is_some_and(Framing::allows_next_message)
+            && !self
+                .working_response
+                .as_ref()
+                .is_some_and(|r| asks_close(&r.headers, r.line.as_ref().map(|l| &l.version)));
+        let client = if self.client_persistence() == Persistence::KeepAlive {
+            After::Reuse
+        } else {
+            After::Close
+        };
+        let upstream = if upstream_reusable {
+            After::Reuse
+        } else {
+            After::Close
+        };
+        self.end_flow(FlowState::Complete, None);
+        self.out.push(Action::Finish(Finish {
+            state: FlowState::Complete,
+            client,
+            upstream,
+        }));
+        self.phase = Phase::Done;
+    }
+
+    /// Ends the flow with both connections closed.
+    fn finish(&mut self, state: FlowState, error: Option<String>) {
+        self.end_flow(state, error);
+        self.out.push(Action::Finish(Finish {
+            state,
+            client: After::Close,
+            upstream: After::Close,
+        }));
+        self.phase = Phase::Done;
+    }
+
+    fn end_flow(&mut self, state: FlowState, error: Option<String>) {
+        self.flush_tags();
+        let ended_at = self.now();
+        self.capture(CaptureEvent::End(FlowFinal {
+            state,
+            ended_at,
+            error,
+        }));
+    }
+
+    /// A local reply to a request that is not sent. The client connection
+    /// stays open only when the whole request was read and the client did not
+    /// ask to close.
+    fn refuse_request(&mut self, status: u16, reason: &str, state: FlowState, text: &str) {
+        let reply = LocalReply::text(status, reason, text);
+        self.reply_and_finish(&reply, state, Some(text.to_owned()));
+    }
+
+    fn bad_gateway(&mut self, state: FlowState, text: String) {
+        if self.client_written {
+            return self.finish(state, Some(text));
+        }
+        let reply = LocalReply::text(502, "Bad Gateway", &text);
+        self.reply_and_finish(&reply, state, Some(text));
+    }
+
+    fn interrupt(&mut self, text: String) {
+        self.finish(FlowState::Interrupted, Some(text));
+    }
+
+    /// Writes `reply` to the client, records it as the response sent, and
+    /// finishes.
+    fn reply_and_finish(&mut self, reply: &LocalReply, state: FlowState, error: Option<String>) {
+        if self.client_written {
+            return self.finish(state, error);
+        }
+        let keep = state == FlowState::Complete
+            && self.request_done
+            && !self.client_asked_close
+            && !self.connected;
+        let persistence = if keep {
+            Persistence::KeepAlive
+        } else {
+            Persistence::Close
+        };
+        let head_request = self
+            .received
+            .as_ref()
+            .and_then(Request::method)
+            .is_some_and(|m| m.eq_ignore_ascii_case(b"HEAD"));
+        let now = self.now();
+        let response = local_response(reply, now);
+        let body = (!head_request).then_some(reply.body.as_slice());
+        let mut out = Vec::new();
+        let written = Message::of_response(&response)
+            .and_then(|m| write_buffered(&m, body, NextHop::Origin, persistence, &mut out));
+        match written {
+            Ok(written) => {
+                let head_len = written.bytes - body.map_or(0, <[u8]>::len);
+                let sent = sent_response(&response, &written, &out[..head_len], now, true);
+                self.write_client(out);
+                self.capture(CaptureEvent::ResponseHead(
+                    MessageKind::ResponseSent,
+                    Box::new(sent),
+                ));
+                if let Some(body) = body {
+                    let record = self.buffered_record(
+                        MessageKind::ResponseSent,
+                        body,
+                        Completeness::Complete,
+                        None,
+                    );
+                    self.capture(CaptureEvent::Body(Box::new(record)));
+                }
+            }
+            Err(_) if reply.status != 500 => {
+                // A stage's reply that cannot be written: say so instead.
+                let fallback = LocalReply::text(
+                    500,
+                    "Internal Server Error",
+                    "teapot could not write a local reply",
+                );
+                return self.reply_and_finish(&fallback, FlowState::Error, error);
+            }
+            Err(_) => {}
+        }
+        self.end_flow(state, error);
+        let client = if keep { After::Reuse } else { After::Close };
+        self.out.push(Action::Finish(Finish {
+            state,
+            client,
+            upstream: After::Close,
+        }));
+        self.phase = Phase::Done;
+    }
+
+    fn client_gone(&mut self) {
+        self.finish(
+            FlowState::Interrupted,
+            Some("the client went away".to_owned()),
+        );
+    }
+
+    fn upstream_closed(&mut self) {
+        self.bad_gateway(
+            FlowState::Error,
+            "the server closed the connection without a response".to_owned(),
+        );
+    }
+
+    fn abort(&mut self, phase: &Phase, reason: String, reply: Option<LocalReply>) {
+        let state = if matches!(phase, Phase::ReqStream(_) | Phase::RespStream(_)) {
+            FlowState::Interrupted
+        } else {
+            FlowState::Error
+        };
+        if self.received.is_none() {
+            // Nothing arrived: no flow to record.
+            self.out.push(Action::Finish(Finish {
+                state,
+                client: After::Close,
+                upstream: After::Close,
+            }));
+            self.phase = Phase::Done;
+            return;
+        }
+        match reply {
+            Some(reply) if !self.client_written => {
+                self.client_asked_close = true;
+                self.reply_and_finish(&reply, state, Some(reason));
+            }
+            _ => self.finish(state, Some(reason)),
+        }
+    }
+
+    /// An input that does not fit the phase: fail closed.
+    fn misuse(&mut self, phase: &Phase, input: &Input) {
+        let text = format!(
+            "pipeline input out of order: {} in {}",
+            input_name(input),
+            phase_name(phase)
+        );
+        self.fail_closed(&text);
+    }
+
+    fn fail_closed(&mut self, text: &str) {
+        if self.received.is_none() {
+            self.out.push(Action::Finish(Finish {
+                state: FlowState::Error,
+                client: After::Close,
+                upstream: After::Close,
+            }));
+            self.phase = Phase::Done;
+            return;
+        }
+        self.client_asked_close = true;
+        let reply = LocalReply::text(500, "Internal Server Error", text);
+        self.reply_and_finish(&reply, FlowState::Error, Some(text.to_owned()));
+    }
+
+    // ----- helpers ----------------------------------------------------------------
+
+    fn now(&self) -> OffsetDateTime {
+        self.parts.clock.now_utc()
+    }
+
+    /// Queues a capture. Before the flow's start there is no flow to attach
+    /// to (a client that closed before sending anything), so such events are
+    /// dropped here rather than handed to the recorder.
+    fn capture(&mut self, event: CaptureEvent) {
+        match event {
+            CaptureEvent::Start(_) if self.flow_started => return,
+            CaptureEvent::Start(_) => self.flow_started = true,
+            _ if !self.flow_started => return,
+            _ => {}
+        }
+        self.out.push(Action::Capture(event));
+    }
+
+    fn tag(&mut self, tag: &str) {
+        if !self.tags.iter().any(|t| t == tag) {
+            self.tags.push(tag.to_owned());
+        }
+    }
+
+    fn flush_tags(&mut self) {
+        while self.tags_sent < self.tags.len() {
+            let tag = self.tags[self.tags_sent].clone();
+            self.tags_sent += 1;
+            self.capture(CaptureEvent::Tag(tag));
+        }
+    }
+
+    /// Compares the working request with the request as received and
+    /// records what changed (provenance, tags, the new destination).
+    fn note_request_edits(&mut self) {
+        let (Some(received), Some(working), Some(original), Some(destination)) = (
+            self.received.as_ref(),
+            self.working.as_ref(),
+            self.original_destination.as_ref(),
+            self.destination.as_ref(),
+        ) else {
+            return;
+        };
+        let scope = request_edit(
+            received,
+            self.received_body.as_deref(),
+            working,
+            self.working_body.as_deref(),
+            original,
+            destination,
+        );
+        let destination_changed = scope == EditScope::Destination;
+        let new_destination = destination.clone();
+        let before = self.parts.provenance.edit();
+        let policy_changed = self.parts.provenance.note_edit(scope);
+        if self.parts.provenance.edit() > before
+            && let Some(tag) = self.parts.provenance.edit().tag()
+        {
+            self.tag(tag);
+        }
+        if policy_changed || destination_changed && before != EditScope::Destination {
+            self.capture(CaptureEvent::Update(Box::new(FlowChange {
+                destination: destination_changed.then_some(new_destination),
+                provenance: policy_changed.then_some(Provenance::Originated),
+                ..FlowChange::default()
+            })));
+        }
+    }
+}
+
+/// Takes from `data` what still fits under the capture cap.
+fn capped(stream: &mut Streamed, cap: u64, data: &[u8]) -> usize {
+    stream.observed = stream.observed.saturating_add(data.len() as u64);
+    let room = cap.saturating_sub(stream.captured);
+    let take = usize::try_from(room).unwrap_or(usize::MAX).min(data.len());
+    stream.captured += take as u64;
+    take
+}
+
+fn streamed_record(
+    kind: MessageKind,
+    stream: Streamed,
+    completeness: Completeness,
+    now: OffsetDateTime,
+    trailers: Option<Headers>,
+) -> BodyRecord {
+    let completeness =
+        if completeness == Completeness::Complete && stream.captured < stream.observed {
+            Completeness::Truncated
+        } else {
+            completeness
+        };
+    BodyRecord {
+        kind,
+        content: BodyContent::Chunks,
+        observed_len: Some(stream.observed),
+        completeness,
+        delivery: Delivery::Streamed { from: stream.from },
+        done_at: Some(now),
+        trailers,
+    }
+}
+
+fn request_malformed_text(malformed: &Malformed) -> String {
+    format!("the request body is malformed: {}", malformed.error)
+}
+
+fn is_upgrade(headers: &Headers) -> bool {
+    headers.contains(b"upgrade") && value_is(headers, b"connection", b"upgrade")
+}
+
+fn is_http10(request: Option<&Request>) -> bool {
+    request
+        .and_then(|r| r.line.as_ref())
+        .is_some_and(|l| l.version == HttpVersion::Http10)
+}
+
+/// The value of a single valid `Content-Length`.
+fn content_length(headers: &Headers) -> Option<u64> {
+    let mut values = headers.get_all(b"content-length");
+    let first = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let text = std::str::from_utf8(first.trim_ascii()).ok()?;
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// The request as written upstream.
+fn sent_request(
+    working: &Request,
+    written: &WrittenHead,
+    head: &[u8],
+    now: OffsetDateTime,
+    body_done: bool,
+) -> Request {
+    let line = working.line.as_ref().map(|line| RequestLine {
+        method: line.method.clone(),
+        target: written
+            .target
+            .clone()
+            .map_or_else(|| line.target.clone(), WireBytes),
+        version: line.version.clone(),
+    });
+    Request {
+        line,
+        headers: written.headers.clone(),
+        body: None,
+        trailers: None,
+        raw_head: WireBytes(head.to_vec()),
+        anomalies: Vec::new(),
+        timing: Timing {
+            start: now,
+            headers_done: Some(now),
+            body_done: body_done.then_some(now),
+        },
+    }
+}
+
+/// The response as written to the client.
+fn sent_response(
+    working: &Response,
+    written: &WrittenHead,
+    head: &[u8],
+    now: OffsetDateTime,
+    body_done: bool,
+) -> Response {
+    Response {
+        line: working.line.clone(),
+        headers: written.headers.clone(),
+        body: None,
+        trailers: None,
+        raw_head: WireBytes(head.to_vec()),
+        anomalies: Vec::new(),
+        timing: Timing {
+            start: now,
+            headers_done: Some(now),
+            body_done: body_done.then_some(now),
+        },
+    }
+}
+
+fn local_response(reply: &LocalReply, now: OffsetDateTime) -> Response {
+    Response {
+        line: Some(StatusLine {
+            version: HttpVersion::Http11,
+            status: reply.status,
+            reason: WireBytes::from(reply.reason.as_str()),
+        }),
+        headers: reply.headers.clone(),
+        body: Some(Body::complete_bytes(reply.body.clone())),
+        trailers: None,
+        raw_head: WireBytes::default(),
+        anomalies: Vec::new(),
+        timing: Timing::starting(now),
+    }
+}
+
+fn empty_request(at: OffsetDateTime) -> Request {
+    Request {
+        line: None,
+        headers: Headers::default(),
+        body: None,
+        trailers: None,
+        raw_head: WireBytes::default(),
+        anomalies: Vec::new(),
+        timing: Timing::starting(at),
+    }
+}
+
+const fn input_name(input: &Input) -> &'static str {
+    match input {
+        Input::Request(_) => "a request event",
+        Input::Connected(_) => "a connection",
+        Input::ConnectFailed(_) => "a connection failure",
+        Input::Response(_) => "a response event",
+        Input::UpstreamClosed => "an upstream close",
+        Input::ClientGone => "a client close",
+        Input::Abort { .. } => "an abort",
+    }
+}
+
+const fn phase_name(phase: &Phase) -> &'static str {
+    match phase {
+        Phase::ReqHead => "the request head phase",
+        Phase::ReqFraming => "the request framing phase",
+        Phase::ReqBuffer(_) => "the request body phase",
+        Phase::AwaitConnect(_) => "the connect wait",
+        Phase::ReqStream(_) => "the request stream",
+        Phase::RespHead => "the response head phase",
+        Phase::RespFraming => "the response framing phase",
+        Phase::RespBuffer(_) => "the response body phase",
+        Phase::RespStream(_) => "the response stream",
+        Phase::Done => "a finished exchange",
+    }
+}

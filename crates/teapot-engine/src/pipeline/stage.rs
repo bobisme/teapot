@@ -1,3 +1,365 @@
-//! The stage interface: edit, answer locally, drop or tag.
+//! The stage interface: edit, answer locally, abort, or tag (plan 6.5).
+//!
+//! A [`Stage`] is one hook the pipeline calls at fixed points of a flow. Every
+//! method has a default that does nothing, so a stage implements only the
+//! phases it cares about. M1 registers no stage; the slots are for M2 (session
+//! application, rules, intercept) and M3 (Lua hooks). Built-in features and Lua
+//! hooks are both just stages.
+//!
+//! # What a stage may do
+//!
+//! - **Continue**, possibly after editing the message through the
+//!   [`RequestEdit`] or [`ResponseEdit`] it is handed. The handle is the only
+//!   way to reach the message, and the pipeline compares the message before
+//!   and after every stage, so an edit is always recorded (both the received
+//!   and the sent bytes go to the store, and the request's provenance changes,
+//!   see `provenance`).
+//! - **Answer locally** ([`StageOutcome::Reply`]): the client gets the
+//!   [`LocalReply`]; a request answered before the gate is never sent.
+//! - **Abort** ([`StageOutcome::Abort`]): the exchange stops, the client gets
+//!   nothing, both connections close (plan 6.5 calls this "drop").
+//! - **Tag** the flow ([`RequestEdit::tag`], [`ResponseEdit::tag`]).
+//! - In a headers phase, ask for the body to be **streamed** rather than
+//!   buffered ([`RequestEdit::stream_body`]).
+//!
+//! # Order
+//!
+//! Stages run in the order of their [`StageSlot`], which is the order plan 6.5
+//! gives, and within one slot in registration order. Request: session
+//! application, rules, Lua, intercept, then the gate. Response: rules, Lua,
+//! intercept, session learning.
+//!
+//! Stages are synchronous. The intercept stage (M2) waits for a person and so
+//! needs a "hold" outcome that the driver turns into a wait; that is an M2
+//! addition (a new [`StageOutcome`] variant, which is `#[non_exhaustive]`).
 //!
 //! Owner: bn-3ad.
+
+use std::fmt;
+use std::sync::Arc;
+
+use teapot_core::flow::{Destination, Headers, Request, RequestLine, Response, StatusLine};
+
+/// Where a stage sits in the pipeline (plan 6.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum StageSlot {
+    /// Session application (cookies, headers, token refresh) on requests,
+    /// session learning (new cookies, logged-out detection) on responses. M2.
+    Session,
+    /// Rules: block, map, modify. M2.
+    Rules,
+    /// Lua `request_headers`, `request`, `response_headers`, `response`
+    /// hooks. M3.
+    Lua,
+    /// The intercept editor. M2.
+    Intercept,
+}
+
+impl StageSlot {
+    /// Position in the request direction.
+    const fn request_rank(self) -> u8 {
+        match self {
+            Self::Session => 0,
+            Self::Rules => 1,
+            Self::Lua => 2,
+            Self::Intercept => 3,
+        }
+    }
+
+    /// Position in the response direction: session learning comes last.
+    const fn response_rank(self) -> u8 {
+        match self {
+            Self::Rules => 0,
+            Self::Lua => 1,
+            Self::Intercept => 2,
+            Self::Session => 3,
+        }
+    }
+}
+
+/// What a stage decided.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StageOutcome {
+    /// Go on to the next stage (edits, if any, are kept).
+    Continue,
+    /// Answer the client from teapot. A request answered this way is not
+    /// sent; a response answered this way replaces the server's.
+    Reply(LocalReply),
+    /// Stop the exchange: no answer, both connections closed. The text is the
+    /// flow's error.
+    Abort(String),
+}
+
+/// A hook point in the pipeline. Every method has a no-op default.
+pub trait Stage: Send + Sync {
+    /// Name for logs and the flow's error text.
+    fn name(&self) -> &str;
+
+    /// True when this stage needs the whole request body; then the request
+    /// is buffered (within the buffer limit) instead of streamed.
+    fn wants_request_body(&self) -> bool {
+        false
+    }
+
+    /// True when this stage needs the whole response body.
+    fn wants_response_body(&self) -> bool {
+        false
+    }
+
+    /// Request headers phase: runs as soon as the request head is parsed.
+    fn request_headers(&self, edit: &mut RequestEdit<'_>) -> StageOutcome {
+        let _ = edit;
+        StageOutcome::Continue
+    }
+
+    /// Request body phase: runs on a buffered request, body included. Not run
+    /// for a streamed request.
+    fn request_body(&self, edit: &mut RequestEdit<'_>) -> StageOutcome {
+        let _ = edit;
+        StageOutcome::Continue
+    }
+
+    /// Response headers phase.
+    fn response_headers(&self, edit: &mut ResponseEdit<'_>) -> StageOutcome {
+        let _ = edit;
+        StageOutcome::Continue
+    }
+
+    /// Response body phase, on a buffered response.
+    fn response_body(&self, edit: &mut ResponseEdit<'_>) -> StageOutcome {
+        let _ = edit;
+        StageOutcome::Continue
+    }
+}
+
+#[derive(Clone)]
+struct Registered {
+    slot: StageSlot,
+    stage: Arc<dyn Stage>,
+}
+
+/// The stages a listener runs, in order. Cheap to clone. The default is the
+/// empty list, which forwards every message unchanged.
+#[derive(Clone, Default)]
+pub struct Stages {
+    request: Arc<[Registered]>,
+    response: Arc<[Registered]>,
+}
+
+impl fmt::Debug for Stages {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list()
+            .entries(self.request.iter().map(|r| (r.slot, r.stage.name())))
+            .finish()
+    }
+}
+
+impl Stages {
+    /// The stages, ordered by slot (stable within a slot).
+    #[must_use]
+    pub fn new(stages: Vec<(StageSlot, Arc<dyn Stage>)>) -> Self {
+        let all: Vec<Registered> = stages
+            .into_iter()
+            .map(|(slot, stage)| Registered { slot, stage })
+            .collect();
+        let mut request = all.clone();
+        request.sort_by_key(|r| r.slot.request_rank());
+        let mut response = all;
+        response.sort_by_key(|r| r.slot.response_rank());
+        Self {
+            request: request.into(),
+            response: response.into(),
+        }
+    }
+
+    /// True when no stage is registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.request.is_empty()
+    }
+
+    /// True when some stage needs the whole request body.
+    #[must_use]
+    pub fn wants_request_body(&self) -> bool {
+        self.request.iter().any(|r| r.stage.wants_request_body())
+    }
+
+    /// True when some stage needs the whole response body.
+    #[must_use]
+    pub fn wants_response_body(&self) -> bool {
+        self.response.iter().any(|r| r.stage.wants_response_body())
+    }
+
+    /// The stages in request order.
+    pub(crate) fn request_order(&self) -> impl Iterator<Item = &dyn Stage> {
+        self.request.iter().map(|r| &*r.stage)
+    }
+
+    /// The stages in response order.
+    pub(crate) fn response_order(&self) -> impl Iterator<Item = &dyn Stage> {
+        self.response.iter().map(|r| &*r.stage)
+    }
+}
+
+/// A reply teapot writes itself: a refusal, an error page, or a stage's
+/// answer. Always a complete, buffered message with `Content-Length`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalReply {
+    /// Status code, three digits.
+    pub status: u16,
+    /// Reason phrase.
+    pub reason: String,
+    /// Header fields besides `Content-Length` and `Connection`, which the
+    /// pipeline writes.
+    pub headers: Headers,
+    /// The body.
+    pub body: Vec<u8>,
+}
+
+impl LocalReply {
+    /// A plain-text reply: `text` and a newline as the body.
+    #[must_use]
+    pub fn text(status: u16, reason: &str, text: &str) -> Self {
+        let mut headers = Headers::default();
+        headers.push("Content-Type", "text/plain; charset=utf-8");
+        headers.push("Cache-Control", "no-store");
+        let mut body = text.as_bytes().to_vec();
+        body.push(b'\n');
+        Self {
+            status,
+            reason: reason.to_owned(),
+            headers,
+            body,
+        }
+    }
+}
+
+/// A stage's access to the request: the working copy that will be sent.
+///
+/// Reading is free; every way to change the request goes through this handle,
+/// and the pipeline compares the result with the request as received.
+#[derive(Debug)]
+pub struct RequestEdit<'a> {
+    pub(crate) request: &'a mut Request,
+    pub(crate) body: Option<&'a mut Option<Vec<u8>>>,
+    pub(crate) destination: &'a mut Destination,
+    pub(crate) tags: &'a mut Vec<String>,
+    pub(crate) stream: Option<&'a mut bool>,
+}
+
+impl RequestEdit<'_> {
+    /// The request as it stands (its `body` field is not filled: see
+    /// [`RequestEdit::body`]).
+    #[must_use]
+    pub const fn request(&self) -> &Request {
+        self.request
+    }
+
+    /// The request line, to change the method, target or version.
+    pub const fn line_mut(&mut self) -> Option<&mut RequestLine> {
+        self.request.line.as_mut()
+    }
+
+    /// The header list, to change.
+    pub const fn headers_mut(&mut self) -> &mut Headers {
+        &mut self.request.headers
+    }
+
+    /// Where the request goes.
+    #[must_use]
+    pub const fn destination(&self) -> &Destination {
+        self.destination
+    }
+
+    /// Sends the request somewhere else (`map-remote`). A change makes it a
+    /// new request: originated, one pass unit (plan 6.5). The `Host` header
+    /// is the stage's to change too, if it wants.
+    pub fn set_destination(&mut self, destination: Destination) {
+        *self.destination = destination;
+    }
+
+    /// The body, in the body phase; `None` in the headers phase. The inner
+    /// `None` is a request with no body section.
+    #[must_use]
+    pub fn body(&self) -> Option<Option<&[u8]>> {
+        self.body.as_deref().map(Option::as_deref)
+    }
+
+    /// The body to change, in the body phase. `Content-Length` is corrected
+    /// when the request is written.
+    pub fn body_mut(&mut self) -> Option<&mut Option<Vec<u8>>> {
+        self.body.as_deref_mut()
+    }
+
+    /// Tags the flow.
+    pub fn tag(&mut self, tag: &str) {
+        if !self.tags.iter().any(|t| t == tag) {
+            self.tags.push(tag.to_owned());
+        }
+    }
+
+    /// In the headers phase, asks for the body to be streamed: body stages
+    /// will not run. Returns false (and does nothing) in the body phase.
+    pub fn stream_body(&mut self) -> bool {
+        self.stream.as_deref_mut().map(|s| *s = true).is_some()
+    }
+}
+
+/// A stage's access to the response: the working copy that will be written
+/// to the client. As [`RequestEdit`].
+#[derive(Debug)]
+pub struct ResponseEdit<'a> {
+    pub(crate) request: &'a Request,
+    pub(crate) response: &'a mut Response,
+    pub(crate) body: Option<&'a mut Option<Vec<u8>>>,
+    pub(crate) tags: &'a mut Vec<String>,
+    pub(crate) stream: Option<&'a mut bool>,
+}
+
+impl ResponseEdit<'_> {
+    /// The request as it was sent upstream.
+    #[must_use]
+    pub const fn request(&self) -> &Request {
+        self.request
+    }
+
+    /// The response as it stands (its `body` field is not filled).
+    #[must_use]
+    pub const fn response(&self) -> &Response {
+        self.response
+    }
+
+    /// The status line.
+    pub const fn line_mut(&mut self) -> Option<&mut StatusLine> {
+        self.response.line.as_mut()
+    }
+
+    /// The header list.
+    pub const fn headers_mut(&mut self) -> &mut Headers {
+        &mut self.response.headers
+    }
+
+    /// The body, in the body phase.
+    #[must_use]
+    pub fn body(&self) -> Option<Option<&[u8]>> {
+        self.body.as_deref().map(Option::as_deref)
+    }
+
+    /// The body to change, in the body phase.
+    pub fn body_mut(&mut self) -> Option<&mut Option<Vec<u8>>> {
+        self.body.as_deref_mut()
+    }
+
+    /// Tags the flow.
+    pub fn tag(&mut self, tag: &str) {
+        if !self.tags.iter().any(|t| t == tag) {
+            self.tags.push(tag.to_owned());
+        }
+    }
+
+    /// In the headers phase, asks for the body to be streamed.
+    pub fn stream_body(&mut self) -> bool {
+        self.stream.as_deref_mut().map(|s| *s = true).is_some()
+    }
+}
