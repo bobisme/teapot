@@ -8,5 +8,6 @@ mod exit_codes;
 mod front_end;
 mod kill;
 mod leakage;
+mod pass_hosts;
 mod projects_config;
 mod snapshots;

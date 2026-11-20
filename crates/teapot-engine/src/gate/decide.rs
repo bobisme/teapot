@@ -563,8 +563,25 @@ impl Gate {
         permit: Option<&Permit>,
         target_name: Option<&CanonicalName>,
     ) -> Result<Option<String>, Refusal> {
-        self.address_check(addr, permit, target_name)
+        self.address_check(addr, permit, target_name, true)
             .map_err(|r| self.refuse(r))
+    }
+
+    /// The same decision as [`Gate::check_address`], on the live state (both
+    /// passes, a latched stop), but counted nowhere: no refusal, question or
+    /// off-pass count changes. For `teapot pass check` (bn-2sh), which asks
+    /// "would this be allowed" and must not show up as traffic.
+    ///
+    /// # Errors
+    ///
+    /// The first refusal.
+    pub fn probe_address(
+        &self,
+        addr: SocketAddr,
+        permit: Option<&Permit>,
+        target_name: Option<&CanonicalName>,
+    ) -> Result<Option<String>, Refusal> {
+        self.address_check(addr, permit, target_name, false)
     }
 
     fn address_check(
@@ -572,6 +589,7 @@ impl Gate {
         addr: SocketAddr,
         permit: Option<&Permit>,
         target_name: Option<&CanonicalName>,
+        counted: bool,
     ) -> Result<Option<String>, Refusal> {
         let provenance = permit.map_or(Provenance::Originated, |p| p.provenance);
         let asks = questions(permit, target_name).map_err(|r| r.at(addr))?;
@@ -586,7 +604,9 @@ impl Gate {
             State::Bound(bound) => {
                 bound.observe_window(now);
                 if self.inner.settings.relay.lets_off_pass(provenance) && bound.unlisted(ip) {
-                    self.inner.off_pass.fetch_add(1, Ordering::Relaxed);
+                    if counted {
+                        self.inner.off_pass.fetch_add(1, Ordering::Relaxed);
+                    }
                     return Ok(None);
                 }
                 if let Some(stop) = &bound.stop {
@@ -599,7 +619,9 @@ impl Gate {
                 };
                 let mut label = None;
                 for name in &asks {
-                    self.inner.questions.fetch_add(1, Ordering::Relaxed);
+                    if counted {
+                        self.inner.questions.fetch_add(1, Ordering::Relaxed);
+                    }
                     match decide_both(
                         &bound.start.pass,
                         bound.second(),

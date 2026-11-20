@@ -26,7 +26,8 @@
 //!   checks the IPv4 form and the file should say what is checked.
 //! - At most [`MAX_PINS`] names.
 //!
-//! Owner: bn-3as (read). bn-2sh adds add, remove and list.
+//! Owner: bn-3as (read). bn-2sh adds [`set_pin`] and [`remove_pin`] (the edits
+//! behind `teapot hosts add` and `hosts remove`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -34,7 +35,9 @@ use std::net::IpAddr;
 use serde::{Deserialize, Serialize};
 use teapot_core::names::canonical::{CanonicalName, NameError, WireHost, canonicalize_server_name};
 
-use super::Section;
+use toml_edit::{Array, Item, Table, Value};
+
+use super::{Config, ConfigError, Section};
 
 /// Most pinned names in one project. A hand-kept list is a few dozen; the
 /// bound keeps a hostile `config.toml` from building a huge table.
@@ -220,6 +223,91 @@ impl Hosts {
     }
 }
 
+/// Pins `name` to `addrs` in `config` and returns the pins it had before.
+///
+/// Only the one key of `[hosts]` is touched: every other pin, comment and
+/// blank line of the file stays as the person wrote it (the table is created
+/// when it is missing). The change is in memory; [`Config::save`] validates
+/// and writes it atomically.
+///
+/// # Errors
+///
+/// [`ConfigError::Section`] naming `hosts` when the addresses are not valid
+/// for a pin (none, too many, a repeat, an IPv4-mapped form), when `[hosts]`
+/// is not a table, when the existing table does not load, or when the table
+/// would hold more than [`MAX_PINS`] names.
+pub fn set_pin(
+    config: &mut Config,
+    name: &CanonicalName,
+    addrs: &[IpAddr],
+) -> Result<Option<Vec<IpAddr>>, ConfigError> {
+    let fail = |config: &Config, message: String| ConfigError::Section {
+        path: config.path().to_owned(),
+        name: Hosts::NAME.to_owned(),
+        message,
+    };
+    check_addrs(name, addrs).map_err(|e| fail(config, e.to_string()))?;
+    let previous = config.section::<Hosts>()?.get(name).map(<[IpAddr]>::to_vec);
+    if previous.is_none() && config.section::<Hosts>()?.len() >= MAX_PINS {
+        return Err(fail(config, HostsError::TooManyPins.to_string()));
+    }
+    let value = if let [one] = addrs {
+        Value::from(one.to_string())
+    } else {
+        Value::Array(addrs.iter().map(ToString::to_string).collect::<Array>())
+    };
+    let doc = config.document_mut();
+    let item = doc.entry(Hosts::NAME).or_insert_with(|| {
+        let mut table = Table::new();
+        table.set_implicit(false);
+        Item::Table(table)
+    });
+    let Some(table) = item.as_table_like_mut() else {
+        return Err(fail(config, "`hosts` is not a table".to_owned()));
+    };
+    let mut value = value;
+    if let Some(existing) = table.get_mut(name.as_str()) {
+        // In place, so the comments around the key and the value stay.
+        if let Item::Value(old) = existing {
+            *value.decor_mut() = old.decor().clone();
+        }
+        *existing = Item::Value(value);
+    } else {
+        table.insert(name.as_str(), Item::Value(value));
+    }
+    Ok(previous)
+}
+
+/// Removes the pin for `name` from `config` and returns the addresses it had,
+/// or `None` when the name was not pinned. Like [`set_pin`], only that key
+/// changes; an emptied `[hosts]` table stays, with its comments.
+///
+/// # Errors
+///
+/// [`ConfigError::Section`] when `[hosts]` is not a table or does not load.
+pub fn remove_pin(
+    config: &mut Config,
+    name: &CanonicalName,
+) -> Result<Option<Vec<IpAddr>>, ConfigError> {
+    let previous = config.section::<Hosts>()?.get(name).map(<[IpAddr]>::to_vec);
+    if previous.is_some() {
+        let path = config.path().to_owned();
+        let Some(table) = config
+            .document_mut()
+            .get_mut(Hosts::NAME)
+            .and_then(Item::as_table_like_mut)
+        else {
+            return Err(ConfigError::Section {
+                path,
+                name: Hosts::NAME.to_owned(),
+                message: "`hosts` is not a table".to_owned(),
+            });
+        };
+        table.remove(name.as_str());
+    }
+    Ok(previous)
+}
+
 /// One address or a list, as written.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -372,6 +460,63 @@ mod tests {
                 name: "a.test".to_owned()
             })
         );
+    }
+
+    #[test]
+    fn set_and_remove_keep_comments_and_other_pins() {
+        let text = "# my engagement\n[proxy]\nport = 9000 # mine\n\n[hosts]\n# staging\n\"a.test\" = \"192.0.2.1\" # first\n";
+        let mut config = Config::parse_with(Path::new("c.toml"), text, SECTIONS).expect("parse");
+        let b = parse_pinned_name("b.test").expect("name");
+        let a = parse_pinned_name("a.test").expect("name");
+        assert_eq!(
+            set_pin(&mut config, &b, &[ip("192.0.2.2")]).expect("set"),
+            None
+        );
+        let before = set_pin(&mut config, &a, &[ip("192.0.2.3"), ip("2001:db8::1")]).expect("set");
+        assert_eq!(before, Some(vec![ip("192.0.2.1")]));
+        let out = config.to_text();
+        for kept in [
+            "# my engagement",
+            "port = 9000 # mine",
+            "# staging",
+            "# first",
+        ] {
+            assert!(out.contains(kept), "{kept}: {out}");
+        }
+        assert!(out.contains("\"b.test\" = \"192.0.2.2\""), "{out}");
+        let reread = Config::parse_with(Path::new("c.toml"), &out, SECTIONS).expect("reparse");
+        let hosts = reread.section::<Hosts>().expect("hosts");
+        assert_eq!(
+            hosts.get(&a),
+            Some(&[ip("192.0.2.3"), ip("2001:db8::1")][..])
+        );
+        assert_eq!(hosts.get(&b), Some(&[ip("192.0.2.2")][..]));
+
+        assert_eq!(
+            remove_pin(&mut config, &b).expect("rm"),
+            Some(vec![ip("192.0.2.2")])
+        );
+        assert_eq!(remove_pin(&mut config, &b).expect("rm again"), None);
+        assert!(!config.to_text().contains("b.test"));
+        assert!(config.to_text().contains("# staging"));
+    }
+
+    #[test]
+    fn set_pin_refuses_what_the_loader_would_refuse() {
+        let mut config = Config::parse_with(Path::new("c.toml"), "", SECTIONS).expect("parse");
+        let a = parse_pinned_name("a.test").expect("name");
+        for bad in [
+            vec![],
+            vec![ip("192.0.2.1"), ip("192.0.2.1")],
+            vec![ip("::ffff:192.0.2.1")],
+        ] {
+            let err = set_pin(&mut config, &a, &bad).expect_err("bad");
+            assert!(
+                matches!(err, ConfigError::Section { ref name, .. } if name == "hosts"),
+                "{err}"
+            );
+        }
+        assert_eq!(config.to_text(), "");
     }
 
     #[test]

@@ -35,7 +35,14 @@ pub const ALL: &[Describe] = &[
     // bn-6vy: proxy start|stop|status, version.
 
     // bn-2sh: pass attach|show|detach|check, hosts add|remove|list|suggest.
-
+    CommandInfo::of::<pass::PassAttach>,
+    CommandInfo::of::<pass::PassShow>,
+    CommandInfo::of::<pass::PassDetach>,
+    CommandInfo::of::<pass::PassCheck>,
+    CommandInfo::of::<hosts::HostsAdd>,
+    CommandInfo::of::<hosts::HostsRemove>,
+    CommandInfo::of::<hosts::HostsList>,
+    CommandInfo::of::<hosts::HostsSuggest>,
     // bn-p77: ca show|export|install|regenerate.
     CommandInfo::of::<ca::CaShow>,
     CommandInfo::of::<ca::CaExport>,
