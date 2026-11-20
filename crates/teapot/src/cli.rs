@@ -649,6 +649,34 @@ fn nearest_flag(catalog: &Catalog, path: &[String], bad: &str) -> Option<String>
         .map(|(_, l)| format!("--{l}"))
 }
 
+/// A read-only command's help with the "Global options" block cut to one
+/// line, for the commands the engine-start, `--yes` and `--dry-run` flags do
+/// not touch (the `flows` readers). Other help is returned as it is.
+#[must_use]
+pub fn compact_globals(catalog: &Catalog, words: &[String], help: String) -> String {
+    let path = known_path(catalog, words).join(".");
+    let compact = catalog.get(&path).is_some_and(|info| {
+        info.spec().effect == Effect::ReadOnly
+            && info.name().starts_with("flows.")
+            && info.arg("pass").is_none()
+    });
+    let marker = format!("{}:\n", globals::HEADING);
+    let Some(start) = help.find(&marker) else {
+        return help;
+    };
+    if !compact {
+        return help;
+    }
+    let end = help[start..]
+        .find("\n\n")
+        .map_or(help.len(), |at| start + at);
+    format!(
+        "{}Global options: --project, --format/--json, --fields, --raw, --quiet and --no-color apply; the engine flags (--pass, --enforce, --lock-policy), --yes and --dry-run do not (see `teapot --help`).{}",
+        &help[..start],
+        &help[end..]
+    )
+}
+
 /// The leading words that name commands in the catalog.
 fn known_path(catalog: &Catalog, words: &[String]) -> Vec<String> {
     let tree = catalog.tree();

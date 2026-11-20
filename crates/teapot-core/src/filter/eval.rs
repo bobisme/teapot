@@ -92,6 +92,7 @@ use super::ast::{
     BodyTerm, BodyTest, Compare, Expr, ExprKind, Filter, HasFlag, HeaderTerm, IsFlag, Pattern,
     Side, SizeTerm, StatusTest, StrField, StrTerm, StrTest, Term, TextTerm,
 };
+use super::fields::REFUSED_PREFIX;
 use super::fields::{
     BODY_IGNORE_CASE, FIELDS, FieldKind, HEADER_VALUE_IGNORE_CASE, NAME_RULES, TextMatch, TextRules,
 };
@@ -341,6 +342,7 @@ enum Leaf {
     },
     Is(IsFlag),
     Has(HasFlag),
+    State(FlowState),
     Tag(StrCheck),
     Session(StrCheck),
     InScope,
@@ -388,7 +390,7 @@ fn cost(node: &Node) -> u8 {
         Node::Leaf(leaf) => match leaf {
             Leaf::Text(_) | Leaf::Body { .. } => 3,
             Leaf::Str(..) | Leaf::Header { .. } | Leaf::Tag(_) | Leaf::Session(_) => 2,
-            Leaf::InScope | Leaf::Is(_) | Leaf::Has(_) => 1,
+            Leaf::InScope | Leaf::Is(_) | Leaf::Has(_) | Leaf::State(_) => 1,
             Leaf::Method(_) | Leaf::Port(_) | Leaf::Status(_) | Leaf::Size(_) | Leaf::Time(_) => 0,
         },
     }
@@ -426,6 +428,7 @@ fn lower_term(term: &Term) -> Leaf {
         },
         Term::Is(flag) => Leaf::Is(*flag),
         Term::Has(flag) => Leaf::Has(*flag),
+        Term::State(state) => Leaf::State(*state),
         Term::Tag(pattern) => Leaf::Tag(lower_pattern(pattern, NAME_RULES)),
         Term::Session(pattern) => Leaf::Session(lower_pattern(pattern, NAME_RULES)),
         Term::InScope => Leaf::InScope,
@@ -723,6 +726,7 @@ fn eval_leaf<C: FlowContext + ?Sized>(leaf: &Leaf, view: &mut View<'_, C>) -> bo
         }
         Leaf::Is(flag) => eval_is(*flag, view),
         Leaf::Has(flag) => eval_has(*flag, view),
+        Leaf::State(state) => view.flow.state == *state,
         Leaf::Tag(check) => flow
             .annotations
             .tags
@@ -801,6 +805,10 @@ fn eval_is<C: FlowContext + ?Sized>(flag: IsFlag, view: &View<'_, C>) -> bool {
                 })
         }
         IsFlag::Error => flow.state == FlowState::Error || flow.error.is_some(),
+        IsFlag::Refused => flow
+            .error
+            .as_deref()
+            .is_some_and(|e| e.starts_with(REFUSED_PREFIX)),
         IsFlag::Noise => view.ctx.is_noise(flow),
         IsFlag::Tls => {
             flow.destination

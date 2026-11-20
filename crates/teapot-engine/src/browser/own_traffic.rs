@@ -81,7 +81,7 @@ pub const BROWSER_OWN_TRAFFIC: &str = "browser-own-traffic";
 pub const BROWSER_OWN_TAG: &str = "browser-own";
 
 /// The fix named in a refusal.
-pub const OWN_TRAFFIC_FIX: &str = "nothing to do: this is the browser's own call, not your browsing. To send it, list the host in the pass, or set browser.refuse-own-traffic = false (teapot config set browser.refuse-own-traffic false)";
+pub const OWN_TRAFFIC_FIX: &str = "expected, nothing is broken: this is the browser's own call, not your browsing. To allow it anyway, list the host in the pass";
 
 /// One of the browser's own service calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

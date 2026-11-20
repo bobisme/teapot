@@ -244,7 +244,7 @@ expression: pretty(schema)
             "type": "boolean"
           },
           "capture": {
-            "description": "`complete`, `truncated` (the capture cap cut it) or `interrupted` (it\nended early).",
+            "description": "`complete`, `truncated` (the capture cap cut it), `interrupted` (it\nended early) or `none` (no body was captured: see `omitted`).",
             "type": "string"
           },
           "captured": {
@@ -341,7 +341,15 @@ expression: pretty(schema)
             "type": "string"
           },
           "reason": {
-            "description": "Response reason phrase.",
+            "description": "Response reason phrase; for a flow teapot refused to send (no\nresponse), the refusal code.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "refused": {
+            "default": null,
+            "description": "The refusal code when teapot refused to send this flow; null\notherwise.",
             "type": [
               "string",
               "null"
@@ -370,7 +378,7 @@ expression: pretty(schema)
                 "type": "null"
               }
             ],
-            "description": "About the request body, when it has one."
+            "description": "About the request body: present whenever bodies were asked for;\n`captured` is 0 and `omitted` says why when there is none."
           },
           "request_head": {
             "description": "The request line and headers as received, one per line.",
@@ -402,7 +410,7 @@ expression: pretty(schema)
                 "type": "null"
               }
             ],
-            "description": "About the response body, when it has one."
+            "description": "About the response body: present whenever bodies were asked for;\n`captured` is 0 and `omitted` says why when there is none."
           },
           "response_head": {
             "description": "The status line and headers as received, one per line.",

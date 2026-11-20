@@ -65,6 +65,7 @@ use teapot_core::decode::{Coding, Status};
 use teapot_core::filter::eval::{
     BodySide, BodyText, FlowContext, Matcher, Scratch, inline_body_text,
 };
+use teapot_core::filter::fields::REFUSED_PREFIX;
 use teapot_core::filter::{Filter, ParseError};
 use teapot_core::flow::{
     Annotations, Body, BodyRef, Completeness, ConnectionFacts, Flow, FlowId, FlowState, Headers,
@@ -119,6 +120,7 @@ const ROW_FIELDS: &[&str] = &[
     "request_length",
     "started_at",
     "error",
+    "refused",
     "websocket",
     "parent",
 ];
@@ -314,6 +316,14 @@ fn rfc3339(at: time::OffsetDateTime) -> String {
     at.format(&Rfc3339).unwrap_or_default()
 }
 
+/// The refusal code in a flow's error text (`refused (<code>): <message>`),
+/// when the flow was refused rather than failed.
+fn refused_code(error: &str) -> Option<String> {
+    let rest = error.strip_prefix(REFUSED_PREFIX)?;
+    let (code, _) = rest.split_once(')')?;
+    (!code.is_empty() && code.len() <= 64).then(|| code.to_owned())
+}
+
 fn row(s: &Summary) -> FlowRow {
     let time_ms = s.time_ns.map(|ns| ns / 1_000_000);
     FlowRow {
@@ -335,6 +345,7 @@ fn row(s: &Summary) -> FlowRow {
         request_length: s.req_size,
         started_at: rfc3339(s.started_at),
         error: s.error.clone(),
+        refused: s.error.as_deref().and_then(refused_code),
         websocket: s.websocket,
         parent: s.parent.map(|p| p.0),
     }
@@ -836,6 +847,63 @@ fn body_view(
     })
 }
 
+/// What `flows show` says about a message with no captured body: an info
+/// that says `captured` is 0 and why, so the absence is stated, not silent.
+fn absent_body(flow: &Flow, id: FlowId, kind: MessageKind) -> BodyView {
+    let side = part_word(kind);
+    let response = side == "response";
+    let state = flow.state.as_str();
+    let why = if flow.state == FlowState::Passthrough {
+        format!(
+            "state {state}: the connection was relayed as a tunnel without interception, so only its summary was recorded"
+        )
+    } else if let Some(code) = flow.error.as_deref().and_then(refused_code) {
+        format!(
+            "state {state}: teapot refused to send this flow ({code}), so nothing was exchanged"
+        )
+    } else if response && flow.response.is_none() {
+        let cause = flow.error.as_deref().map_or_else(
+            || "it had not finished or got no reply".to_owned(),
+            |e| format!("error: {}", e.chars().take(120).collect::<String>()),
+        );
+        format!("state {state}: no response was received ({cause})")
+    } else if response
+        && let Some(status) = flow.response.as_ref().and_then(Response::status)
+        && (status == 204 || status == 304 || status < 200)
+    {
+        format!("state {state}: a {status} response has no body")
+    } else if response
+        && flow
+            .request
+            .line
+            .as_ref()
+            .is_some_and(|l| l.method.as_bytes().eq_ignore_ascii_case(b"HEAD"))
+    {
+        format!("state {state}: the response to a HEAD request has no body")
+    } else {
+        format!("state {state}: the {side} carried no body bytes")
+    };
+    let message = format!("flow {id}: no {side} body captured ({why})");
+    BodyView {
+        text: None,
+        base64: None,
+        info: BodyInfo {
+            kind: "none".to_owned(),
+            content_type: None,
+            captured: 0,
+            observed: None,
+            shown: 0,
+            capture: "none".to_owned(),
+            decoding: "as-stored".to_owned(),
+            whole: false,
+            binary: false,
+            omitted: Some(format!("no body captured ({why})")),
+            rest: None,
+        },
+        advice: vec![Advice::new(AdviceLevel::Info, "no-body", message)],
+    }
+}
+
 /// The summary part of `flows show`, with no heads or bodies yet.
 fn summary_detail(flow: &Flow, id: FlowId, selector: Selector) -> FlowDetail {
     FlowDetail {
@@ -858,7 +926,9 @@ fn summary_detail(flow: &Flow, id: FlowId, selector: Selector) -> FlowDetail {
             .response
             .as_ref()
             .and_then(|r| r.line.as_ref())
-            .map(|l| lossy(l.reason.as_bytes())),
+            .map(|l| lossy(l.reason.as_bytes()))
+            .or_else(|| flow.error.as_deref().and_then(refused_code)),
+        refused: flow.error.as_deref().and_then(refused_code),
         started_at: rfc3339(flow.request.timing.start),
         time_ms: duration_ms(flow),
         error: flow.error.clone(),
@@ -933,18 +1003,18 @@ fn show(ctx: &impl ProjectCtx, args: &FlowsShowArgs) -> Result<Reply<FlowDetail>
             &mut head_cut,
         ));
     }
-    if want_request
-        && bodies
-        && let Some(body) = &flow.request.body
-    {
-        let v = body_view(
-            &reader,
-            id,
-            MessageKind::Request,
-            &flow.request.headers,
-            body,
-            args,
-        )?;
+    if want_request && bodies {
+        let v = match &flow.request.body {
+            Some(body) => body_view(
+                &reader,
+                id,
+                MessageKind::Request,
+                &flow.request.headers,
+                body,
+                args,
+            )?,
+            None => absent_body(&flow, id, MessageKind::Request),
+        };
         detail.request_body = v.text;
         detail.request_body_base64 = v.base64;
         detail.request_body_info = Some(v.info);
@@ -958,18 +1028,18 @@ fn show(ctx: &impl ProjectCtx, args: &FlowsShowArgs) -> Result<Reply<FlowDetail>
                 &mut head_cut,
             ));
         }
-        if want_response
-            && bodies
-            && let Some(body) = &response.body
-        {
-            let v = body_view(
-                &reader,
-                id,
-                MessageKind::Response,
-                &response.headers,
-                body,
-                args,
-            )?;
+        if want_response && bodies {
+            let v = match &response.body {
+                Some(body) => body_view(
+                    &reader,
+                    id,
+                    MessageKind::Response,
+                    &response.headers,
+                    body,
+                    args,
+                )?,
+                None => absent_body(&flow, id, MessageKind::Response),
+            };
             detail.response_body = v.text;
             detail.response_body_base64 = v.base64;
             detail.response_body_info = Some(v.info);
@@ -981,6 +1051,11 @@ fn show(ctx: &impl ProjectCtx, args: &FlowsShowArgs) -> Result<Reply<FlowDetail>
             "no-response",
             format!("flow {id} has no response ({})", flow.state),
         ));
+        if bodies {
+            let v = absent_body(&flow, id, MessageKind::Response);
+            detail.response_body_info = Some(v.info);
+            advice.extend(v.advice);
+        }
     }
     if head_cut {
         advice.push(head_cut_advice(id));
@@ -1001,8 +1076,9 @@ fn show(ctx: &impl ProjectCtx, args: &FlowsShowArgs) -> Result<Reply<FlowDetail>
 
 // ---- export ---------------------------------------------------------------------
 
-/// A path argument: relative to the caller's directory offline; an engine
-/// (whose working directory is not the caller's) takes absolute paths only.
+/// A path argument: relative to the caller's directory offline; a running
+/// engine (whose working directory is not the caller's) takes absolute paths
+/// only.
 fn output_path(ctx: &impl ProjectCtx, arg: &str) -> Result<PathBuf, CommandError> {
     let path = Path::new(arg);
     if path.is_absolute() {
@@ -1044,6 +1120,13 @@ fn export_ids(
     args: &FlowsExportArgs,
     reply_advice: &mut Vec<Advice>,
 ) -> Result<Vec<FlowId>, CommandError> {
+    if args.all && !args.flows.is_empty() {
+        return Err(CommandError::usage(
+            reason::INVALID_ARGUMENTS,
+            "--all exports every flow; it does not combine with flow IDs or a filter",
+        )
+        .with_fix("teapot flows export --all"));
+    }
     let selectors: Option<Vec<Selector>> = args
         .flows
         .iter()
@@ -1075,12 +1158,12 @@ fn export_ids(
             Ok(ids)
         }
         _ => {
-            if args.flows.is_empty() {
+            if args.flows.is_empty() && !args.all {
                 return Err(CommandError::usage(
                     "nothing-to-export",
-                    "name the flows to export: IDs, @last, @-n, or a filter",
+                    "name the flows to export: IDs, @last, @-n, a filter, or --all for every flow",
                 )
-                .with_fix("teapot flows export @last"));
+                .with_fix("teapot flows export --all"));
             }
             let filter = parse_filter(&args.flows, "export")?;
             let page = reader
@@ -1112,6 +1195,12 @@ fn export_ids(
             Ok(page.flows.iter().map(|s| s.id).collect())
         }
     }
+}
+
+/// How many times the redaction mask appears in `bytes`.
+fn count_masks(bytes: &[u8]) -> usize {
+    let mask = teapot_store::export::redact::MASK;
+    bytes.windows(mask.len()).filter(|w| *w == mask).count()
 }
 
 /// Writes the export to `path` (mode 0600), or puts it in the result.
@@ -1223,6 +1312,18 @@ fn export_flows(
     };
     let redacted = options.redactor.is_some();
     let rendered = export::render(format, &items, &options).map_err(|e| export_error(&e))?;
+    if redacted {
+        let masked = count_masks(&rendered.bytes);
+        advice.push(Advice::new(
+            AdviceLevel::Info,
+            "redacted",
+            format!(
+                "redacted: {masked} value(s) in the {} export of {} flow(s) are masked as [REDACTED] (the same value can be masked more than once); --no-redact keeps them",
+                format.as_str(),
+                ids.len()
+            ),
+        ));
+    }
     if let Some(notice) = format.completeness_notice(redacted) {
         // The notice is written for a stderr line of its own ("note: ...");
         // advice already carries its level.

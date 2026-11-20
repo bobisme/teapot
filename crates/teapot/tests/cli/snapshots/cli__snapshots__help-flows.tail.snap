@@ -17,20 +17,7 @@ Options:
                     the new ones. `0` replays from the first flow.
   -h, --help        Print help
 
-Global options:
-      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
-      --pass <FILE>         hallpass pass file to start the engine with
-      --enforce             Run the engine under playpen
-      --no-enforce          Do not run the engine under playpen
-      --lock-policy         Lock the engine's policy for its lifetime
-      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
-      --json                Same as --format json: the JSON envelope
-      --no-color            No colour (also NO_COLOR, TERM=dumb)
-      --quiet               Leave out Next: and note lines
-      --yes                 Confirm a level-2 destructive command without a prompt
-      --dry-run             Show what would change and change nothing
-      --raw                 Print captured data unescaped (terminal control sequences included)
-      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+Global options: --project, --format/--json, --fields, --raw, --quiet and --no-color apply; the engine flags (--pass, --enforce, --lock-policy), --yes and --dry-run do not (see `teapot --help`).
 
 Streams each flow when it finishes, one line (or one JSON object) per flow, until the engine stops or --max flows were handed to the reader. The filter is checked against the stored flow, so `flows show` works on every flow it names. A reader that falls behind never slows the proxy: missed flows are re-read from the store, and what cannot be re-read is reported as a `gap` item with the command that lists it. Needs a running engine.
 

@@ -108,6 +108,11 @@ fn terms_have_the_right_types() {
     assert!(matches!(term("port:8443"), Term::Port(c) if c.value == 8443));
     assert!(matches!(term("is:replay"), Term::Is(IsFlag::Replay)));
     assert!(matches!(term("has:finding"), Term::Has(HasFlag::Finding)));
+    assert!(matches!(term("is:refused"), Term::Is(IsFlag::Refused)));
+    assert!(matches!(
+        term("state:live"),
+        Term::State(crate::flow::FlowState::Live)
+    ));
     assert!(matches!(term("in:scope"), Term::InScope));
     assert!(matches!(term("tag:to*"), Term::Tag(p) if p.has_wildcards));
     assert!(matches!(term("session:admin"), Term::Session(p) if !p.has_wildcards));
