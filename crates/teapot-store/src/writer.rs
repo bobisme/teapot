@@ -89,6 +89,11 @@
 //! of the batch window. It goes through `crate::backup::GcGate`, so it does
 //! nothing while a backup holds the gate.
 //!
+//! The indexer (bn-2r0, `crate::index`) hands its full-text index batches to
+//! the writer the same way (`Control::Index`), so index rows are written
+//! between capture batches by the one writing connection; the indexer keeps
+//! each batch small and paces them by the writer's load.
+//!
 //! # Shutdown
 //!
 //! [`Writer::stop`] refuses new records and wakes waiting senders at once
@@ -566,6 +571,11 @@ pub(crate) enum Control {
         max: u32,
         reply: std::sync::mpsc::SyncSender<GcReply>,
     },
+    /// Write one batch of full-text index rows (bn-2r0, `crate::index`).
+    Index {
+        batch: Box<crate::index::IndexBatch>,
+        reply: std::sync::mpsc::SyncSender<crate::index::IndexReply>,
+    },
 }
 
 /// How a failure is handled.
@@ -686,6 +696,14 @@ impl<S: BlobSink> Run<S> {
                 };
                 // The caller may have given up waiting; that is fine.
                 let _ = reply.try_send(GcReply {
+                    result,
+                    took: started.elapsed(),
+                });
+            }
+            Control::Index { batch, reply } => {
+                let started = Instant::now();
+                let result = crate::index::apply_batch(&mut self.conn, &batch);
+                let _ = reply.try_send(crate::index::IndexReply {
                     result,
                     took: started.elapsed(),
                 });

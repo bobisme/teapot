@@ -150,9 +150,9 @@ struct State {
     /// Enqueue time of the oldest record taken by the writer and not yet
     /// committed.
     in_flight_since: Option<Instant>,
-    /// A control call waiting to run between batches (bn-ndu: garbage
-    /// collection). At most one.
-    control: Option<Control>,
+    /// Control calls waiting to run between batches (bn-ndu: garbage
+    /// collection; bn-2r0: an index batch). At most one of each kind.
+    control: Vec<Control>,
     /// Number of the last item the writer has taken (items are numbered
     /// from 1 in acceptance order; bn-32s).
     taken: u64,
@@ -230,7 +230,7 @@ impl Shared {
                 intake: Intake::Open,
                 room_waiters: Vec::new(),
                 in_flight_since: None,
-                control: None,
+                control: Vec::new(),
                 taken: 0,
             }),
             work: Condvar::new(),
@@ -323,7 +323,7 @@ impl Shared {
     pub(crate) fn wait_for_work(&self, deadline: Option<Instant>) -> Wait {
         let mut state = lock(&self.state);
         loop {
-            if deadline.is_none() && state.control.is_some() {
+            if deadline.is_none() && !state.control.is_empty() {
                 return Wait::Control;
             }
             if !state.items.is_empty() {
@@ -355,14 +355,20 @@ impl Shared {
     }
 
     /// Leaves `control` for the writer to run between batches. Refused (and
-    /// handed back) when the writer is not accepting records or another
-    /// control call is still waiting.
+    /// handed back) when the writer is not accepting records or a control
+    /// call of the same kind is still waiting.
     pub(crate) fn request(&self, control: Control) -> Result<(), Control> {
         let mut state = lock(&self.state);
-        if !matches!(state.intake, Intake::Open) || state.control.is_some() {
+        let kind = std::mem::discriminant(&control);
+        if !matches!(state.intake, Intake::Open)
+            || state
+                .control
+                .iter()
+                .any(|c| std::mem::discriminant(c) == kind)
+        {
             return Err(control);
         }
-        state.control = Some(control);
+        state.control.push(control);
         drop(state);
         self.work.notify_all();
         Ok(())
@@ -370,7 +376,8 @@ impl Shared {
 
     /// The waiting control call, if any.
     pub(crate) fn take_control(&self) -> Option<Control> {
-        lock(&self.state).control.take()
+        let mut state = lock(&self.state);
+        (!state.control.is_empty()).then(|| state.control.remove(0))
     }
 
     /// The writer committed everything it had taken.
@@ -405,7 +412,7 @@ impl Shared {
         }
         let waiters = std::mem::take(&mut state.room_waiters);
         // Dropping a control call tells its caller the writer is gone.
-        let control = state.control.take();
+        let control = std::mem::take(&mut state.control);
         drop(state);
         drop(control);
         self.work.notify_all();
@@ -424,7 +431,7 @@ impl Shared {
         state.bytes = 0;
         state.in_flight_since = None;
         let waiters = std::mem::take(&mut state.room_waiters);
-        let control = state.control.take();
+        let control = std::mem::take(&mut state.control);
         drop(state);
         drop(control);
         self.counters
