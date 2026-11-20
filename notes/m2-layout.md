@@ -378,4 +378,18 @@ Prefer a widget type with its own `draw` over adding methods to `Surface` (two a
 
 - **Subscriptions (bn-3tu).** `Model` has no `subscriptions` method yet: bn-3tu adds it (with a default of none) over the `Subscription` type in `subscription.rs`, and forwards it in the adapter in `program.rs` (both spots are marked `// bn-3tu:`). It delivers `Event::Dirty` as `Msg::from(Event::Dirty)`.
 - **`app/mod.rs` slots.** Keys (bn-1vd; a Ctrl-C quit fallback sits there until the keymap binds quit), mouse (bn-2ws), tick and the first tick period (bn-381), Dirty (bn-3tu), shell (bn-2kd; a one-line placeholder title until then), plus one field slot each in `App` and an `Action` slot in `Msg` (bn-1vd).
-- **Fake command client** in `tests/sim/support.rs`: bn-1vd, once the client trait exists.
+- **Fake command client** (bn-1vd, done): `tests/sim/support.rs` has `FakeClient` (records `Call`s, answers from a queue) and `app_with(&client)`.
+
+### Adding an action with a default key (bn-1vd)
+
+Every key, palette entry and `:` command is an action in `app/actions.rs` (`ACTIONS`); one marked slot per bone. Put your lines under your own `// bn-xxx:` comment:
+
+```rust
+// bn-3lf: diff view.
+ActionDef::ui("diff.open", crate::overlays::diff::open)
+    .keys(&[(FLOWS, "d")])      // (context, chord); GLOBAL works in every view
+    .hint("diff")               // one word for the footer
+    .help("Diff the marked flows"),
+```
+
+with `pub fn open(app: &mut App) -> Cmd<Msg>` in your own file (`app.open(overlay)`, then `Cmd::None`). A registry command needs no function: `ActionDef::command("flows.replay", "flows.replay", r#"{"flow":"@sel"}"#)`. The defaults for `f`, `/`, `:`, `Ctrl-P`, `?`, `e` and `i` are already in the table as `ActionDef::pending(id, "bn-xxx")` in the owning bone's slot: change `pending(id, "bn-xxx")` to `ui(id, your::open)` and keep the keys. An overlay reads its keys with `app.keymap().resolve("<context>", key)` so the user's `keymap.toml` applies. Footer: `app.keymap().footer(&[context])`; help: `app.keymap().help(&[context])`. The table test (`cargo test -p teapot-tui actions`) checks ids, chords, duplicate keys and that command names are registered. Commands from keys go through `app/client.rs` (`CommandClient`); `actions::run_call(app, id, Call)` sends any call and the reply arrives as `App::take_command()`.

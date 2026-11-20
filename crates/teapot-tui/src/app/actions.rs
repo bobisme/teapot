@@ -1,4 +1,488 @@
-//! The UI action table: one line per action, each view or overlay bone adds its
-//! own line in its own place (shared edit point).
+//! The UI action table and what runs an action.
 //!
-//! Owner: bn-1vd. Stub from bn-1apv (notes/m2-layout.md); nothing is implemented yet.
+//! An **action** is a named thing a key, the palette or the `:` line can ask
+//! for. It is either a UI action (a function that changes the app: open an
+//! overlay, move the focus) or a registry command (sent through the
+//! [`CommandClient`](super::client::CommandClient), so the policy lock and the
+//! audit log see a key press as they see `teapot <command>`). Keys never call
+//! anything else.
+//!
+//! # Adding an action with a default key
+//!
+//! Every view and overlay bone has one marked slot in [`ACTIONS`] below. Put
+//! your lines directly under your own `// bn-xxx:` comment and nowhere else;
+//! your handler is a function in your own file.
+//!
+//! ```ignore
+//! // bn-3lf: diff view.
+//! ActionDef::ui("diff.open", crate::overlays::diff::open)
+//!     .keys(&[(FLOWS, "d")])
+//!     .hint("diff")
+//!     .help("Diff the marked flows"),
+//! ```
+//!
+//! and in `overlays/diff.rs`:
+//!
+//! ```ignore
+//! pub fn open(app: &mut App) -> Cmd<Msg> {
+//!     app.open(DiffView::new());
+//!     Cmd::None
+//! }
+//! ```
+//!
+//! A command action is one line and needs no function:
+//!
+//! ```ignore
+//! ActionDef::command("flows.replay", "flows.replay", r#"{"flow":"@sel"}"#)
+//!     .keys(&[(FLOWS, "r")]).hint("replay").help("Replay the selected flow"),
+//! ```
+//!
+//! - `id` is dotted lower case, unique, and is what a user keymap, the
+//!   palette and tests name. For a command action the id may equal the
+//!   command name.
+//! - `keys` lists `(context, chord)`; use the context constants below
+//!   (`GLOBAL` works in every view). Chords: `"r"`, `"Ctrl+p"`, `"g g"`.
+//!   Leave `keys` out for an action that only the palette or `:` reaches.
+//! - `hint` is one word for the footer; `help` is the line `?` shows.
+//! - A user keymap can rebind or remove any key (`keymap.rs`).
+//! - The table test (`app::actions::tests`) checks ids, chords, contexts,
+//!   duplicate keys and that each command exists in the registry, so a
+//!   mistake in your line fails your build, not someone else's.
+//!
+//! Overlays read keys through `app.keymap().resolve("<context>", key)` so the
+//! user's rebinding applies there too.
+//!
+//! Owner: bn-1vd.
+
+use std::time::Instant;
+
+use serde_json::Value;
+use teapot_api::registry::{CommandError, Confirmation, Envelope, reason};
+
+use super::client::Call;
+use super::{App, Msg};
+use crate::render_backend::keys::Dispatch;
+use crate::render_backend::{Cmd, Confirm, Event, Key};
+
+/// An action's id: dotted lower case (`flows.replay`).
+pub type ActionId = &'static str;
+
+/// A UI action: runs with the whole app and says what to do next.
+pub type UiHandler = fn(&mut App) -> Cmd<Msg>;
+
+/// The context name of keys that work in every view.
+pub const GLOBAL: &str = "";
+/// The flow table and the message pane beside it (bn-3gx, bn-2un, bn-1ti).
+pub const FLOWS: &str = "flows";
+/// The filter bar (bn-13v).
+pub const FILTER: &str = "filter";
+/// The command line (bn-fh0).
+pub const COMMAND: &str = "command";
+/// The palette (bn-fh0).
+pub const PALETTE: &str = "palette";
+/// The help overlay (bn-pcp).
+pub const HELP: &str = "help";
+/// The log view (bn-pcp).
+pub const LOG: &str = "log";
+/// The diff view (bn-3lf).
+pub const DIFF: &str = "diff";
+/// The scope dialog (bn-2to).
+pub const SCOPE: &str = "scope";
+/// The request editor (bn-14o).
+pub const EDITOR: &str = "editor";
+/// The intercept queue and editor (bn-317).
+pub const INTERCEPT: &str = "intercept";
+
+/// What an action does.
+#[derive(Debug, Clone, Copy)]
+pub enum Target {
+    /// Run this function.
+    Ui(UiHandler),
+    /// Send this registry command: its dotted name and its arguments as JSON
+    /// text (an object; selectors such as `"@sel"` go in as strings and the
+    /// engine resolves them).
+    Command {
+        /// The registry command.
+        name: &'static str,
+        /// The arguments, JSON text.
+        args: &'static str,
+    },
+    /// A UI action whose function the named bone has not written yet. The key
+    /// is bound and listed in help; pressing it only logs that. The bone
+    /// replaces `pending` with `ui` on its own line.
+    Pending(&'static str),
+}
+
+/// One action: its id, its default keys, its texts and its target.
+#[derive(Debug, Clone, Copy)]
+pub struct ActionDef {
+    /// Unique, dotted lower case.
+    pub id: ActionId,
+    /// One word for the footer.
+    pub hint: &'static str,
+    /// One line for help; also the label of each of its bindings.
+    pub help: &'static str,
+    /// Default keys: `(context, chord)`.
+    pub keys: &'static [(&'static str, &'static str)],
+    /// What it does.
+    pub target: Target,
+}
+
+impl ActionDef {
+    /// A UI action.
+    #[must_use]
+    pub const fn ui(id: ActionId, handler: UiHandler) -> Self {
+        Self::new(id, Target::Ui(handler))
+    }
+
+    /// A registry command action.
+    #[must_use]
+    pub const fn command(id: ActionId, name: &'static str, args: &'static str) -> Self {
+        Self::new(id, Target::Command { name, args })
+    }
+
+    /// A UI action that `bone` still has to write.
+    #[must_use]
+    pub const fn pending(id: ActionId, bone: &'static str) -> Self {
+        Self::new(id, Target::Pending(bone))
+    }
+
+    const fn new(id: ActionId, target: Target) -> Self {
+        Self {
+            id,
+            hint: "",
+            help: "",
+            keys: &[],
+            target,
+        }
+    }
+
+    /// The default keys, `(context, chord)`.
+    #[must_use]
+    pub const fn keys(mut self, keys: &'static [(&'static str, &'static str)]) -> Self {
+        self.keys = keys;
+        self
+    }
+
+    /// The footer word.
+    #[must_use]
+    pub const fn hint(mut self, hint: &'static str) -> Self {
+        self.hint = hint;
+        self
+    }
+
+    /// The help line.
+    #[must_use]
+    pub const fn help(mut self, help: &'static str) -> Self {
+        self.help = help;
+        self
+    }
+}
+
+/// Every action of the TUI. One marked slot per bone: put your lines under
+/// your own comment, leave the blank lines between slots alone.
+pub const ACTIONS: &[ActionDef] = &[
+    // bn-1vd: the keys that need nothing from another bone. `q` and Ctrl-C
+    // quit (bn-1cq decides what happens to paused flows before it does);
+    // Ctrl-X is the stop key; `r` replays the selected flow.
+    ActionDef::ui("app.quit", quit)
+        .keys(&[(GLOBAL, "q"), (GLOBAL, "Ctrl+c")])
+        .hint("quit")
+        .help("Quit teapot"),
+    ActionDef::command("stop", "stop", "{}")
+        .keys(&[(GLOBAL, "Ctrl+x")])
+        .hint("stop")
+        .help("Stop every job and send teapot started"),
+    ActionDef::command("flows.replay", "flows.replay", r#"{"flow":"@sel"}"#)
+        .keys(&[(FLOWS, "r")])
+        .hint("replay")
+        .help("Replay the selected flow"),
+    // bn-13v: filter bar. Replace `pending` with `ui(.., filter_bar::open)`.
+    ActionDef::pending("filter.open", "bn-13v")
+        .keys(&[(FLOWS, "f")])
+        .hint("filter")
+        .help("Filter the flow list"),
+    ActionDef::pending("search.open", "bn-13v")
+        .keys(&[(FLOWS, "/")])
+        .hint("search")
+        .help("Search flows"),
+    // bn-fh0: command line and palette.
+    ActionDef::pending("command.open", "bn-fh0")
+        .keys(&[(GLOBAL, ":")])
+        .hint("command")
+        .help("Open the command line"),
+    ActionDef::pending("palette.open", "bn-fh0")
+        .keys(&[(GLOBAL, "Ctrl+p")])
+        .hint("palette")
+        .help("Open the command palette"),
+    // bn-pcp: help and log view.
+    ActionDef::pending("help.open", "bn-pcp")
+        .keys(&[(GLOBAL, "?")])
+        .hint("help")
+        .help("Show the keys that work here"),
+    // bn-14o: request editor.
+    ActionDef::pending("editor.open", "bn-14o")
+        .keys(&[(FLOWS, "e")])
+        .hint("edit")
+        .help("Edit the selected request and send it"),
+    // bn-317: intercept editor and queue.
+    ActionDef::pending("intercept.open", "bn-317")
+        .keys(&[(GLOBAL, "i")])
+        .hint("intercept")
+        .help("Open the intercept queue"),
+    // bn-2kd: app shell.
+
+    // bn-3gx: flow table.
+
+    // bn-2un: HTTP message view.
+
+    // bn-1ti: hex view, large bodies, OSC 52.
+
+    // bn-3lf: diff view.
+
+    // bn-2to: scope in the TUI.
+
+    // bn-1cq: quit behaviour.
+];
+
+/// Registry commands the table names before their bone has merged.
+///
+/// `(command, bone)`. The table test accepts these and fails when one is
+/// registered, so the entry is removed when the command lands.
+pub const PENDING_COMMANDS: &[(&str, &str)] = &[("flows.replay", "bn-21q")];
+
+/// Quit the program.
+const fn quit(_app: &mut App) -> Cmd<Msg> {
+    Cmd::Msg(Msg::Quit)
+}
+
+/// A command action's result, as `update` receives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandDone {
+    /// The action that started it.
+    pub action: ActionId,
+    /// What was sent.
+    pub call: Call,
+    /// The registry's reply: the envelope the CLI would print, or the error
+    /// with its exit code and `reason`.
+    pub result: Result<Envelope, CommandError>,
+}
+
+/// Handles the messages of this module (called from `App::update`).
+pub(super) fn update(app: &mut App, msg: Msg) -> Cmd<Msg> {
+    match msg {
+        Msg::Action(id) => run(app, id, false),
+        Msg::ActionConfirmed(id) => run(app, id, true),
+        Msg::CommandDone(done) => on_done(app, *done),
+        Msg::Event(_) | Msg::Quit => Cmd::None,
+    }
+}
+
+/// Feeds a key to the keymap. `None` when no binding wanted it, so the key
+/// belongs to the view with the focus.
+pub(super) fn on_key(app: &mut App, key: Key) -> Option<Cmd<Msg>> {
+    let now = Instant::now();
+    // A chord that waited too long is dropped before this key counts.
+    app.keymap.tick(now);
+    let mut cmds = Vec::new();
+    let mut taken = false;
+    for dispatch in app.keymap.feed(key, now) {
+        match dispatch {
+            Dispatch::Action(id) => {
+                taken = true;
+                cmds.push(run(app, id, false));
+            }
+            Dispatch::Pending(_) => taken = true,
+            Dispatch::Expired(_) | Dispatch::Unbound => {}
+        }
+    }
+    taken.then(|| Cmd::Batch(cmds))
+}
+
+/// The stop key, whatever has the focus. `Some` when `event` is a key the
+/// keymap binds globally to the `stop` action: it is the safety control, so
+/// it runs even while an overlay or dialog is open, and the overlay stays
+/// open. No other action is treated this way.
+pub(super) fn stop_key(app: &mut App, event: &Event) -> Option<Cmd<Msg>> {
+    let Event::Key(key) = event else { return None };
+    (app.keymap.resolve(GLOBAL, *key) == Some(STOP)).then(|| run(app, STOP, false))
+}
+
+/// The id of the stop action.
+pub const STOP: ActionId = "stop";
+
+/// Runs the action `id`. `confirmed` is the person's yes to a destructive
+/// command that asked for one.
+fn run(app: &mut App, id: ActionId, confirmed: bool) -> Cmd<Msg> {
+    let Some(def) = app.keymap.find(id) else {
+        tracing::warn!("no action `{id}`");
+        return Cmd::None;
+    };
+    match def.target {
+        Target::Ui(handler) => handler(app),
+        Target::Pending(bone) => {
+            tracing::info!("{id}: not available yet ({bone} builds it)");
+            Cmd::None
+        }
+        Target::Command { name, args } => match serde_json::from_str::<Value>(args) {
+            Ok(args) => {
+                let call = Call::new(name, args);
+                run_call(app, id, if confirmed { call.confirmed() } else { call })
+            }
+            // The table test parses every command's arguments.
+            Err(e) => {
+                tracing::error!("{id}: arguments are not JSON: {e}");
+                Cmd::None
+            }
+        },
+    }
+}
+
+/// Sends `call` to the app's command client on a worker thread; the reply
+/// comes back as [`Msg::CommandDone`] with `action` as its tag. For the `:`
+/// line and the palette as well as keys.
+#[must_use]
+pub fn run_call(app: &App, action: ActionId, call: Call) -> Cmd<Msg> {
+    let Some(client) = app.client.clone() else {
+        let result = Err(CommandError::system(
+            "no-engine",
+            "no engine is connected, so there is nothing to send the command to",
+        )
+        .with_fix("teapot proxy start"));
+        return Cmd::Msg(Msg::CommandDone(Box::new(CommandDone {
+            action,
+            call,
+            result,
+        })));
+    };
+    Cmd::task(move || {
+        let result = client.call(&call);
+        Msg::CommandDone(Box::new(CommandDone {
+            action,
+            call,
+            result,
+        }))
+    })
+}
+
+/// A command finished. A destructive command that wants a yes is asked
+/// again with a confirm dialog; everything else is kept for the shell
+/// (`App::last_command`) and logged.
+fn on_done(app: &mut App, done: CommandDone) -> Cmd<Msg> {
+    if let Err(error) = &done.result
+        && error.reason() == reason::CONFIRMATION_REQUIRED
+        && done.call.confirmation == Confirmation::None
+    {
+        let title = app.keymap.find(done.action).map_or("Confirm", |d| d.help);
+        let question = format!("Run `{}`?", done.call.command);
+        app.confirm(
+            Confirm::new(title, question, Msg::ActionConfirmed(done.action))
+                .labels("Run", "Cancel"),
+        );
+        return Cmd::None;
+    }
+    match &done.result {
+        Ok(_) => tracing::info!("{}: done", done.call.command),
+        Err(e) => tracing::warn!("{}: {} ({})", done.call.command, e.message(), e.reason()),
+    }
+    // bn-2kd: show it as a toast; bn-fh0: the result overlay for `:`.
+    app.last_command = Some(done);
+    Cmd::None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use teapot_api::commands::ALL;
+
+    use super::*;
+    use crate::app::keymap::Keymap;
+    use crate::render_backend::keys::Chord;
+
+    fn is_dotted_lower(id: &str) -> bool {
+        !id.is_empty()
+            && id.split('.').all(|part| {
+                !part.is_empty()
+                    && part
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            })
+    }
+
+    #[test]
+    fn ids_are_unique_dotted_lower_case_and_every_action_has_its_texts() {
+        let mut seen = BTreeSet::new();
+        for def in ACTIONS {
+            assert!(is_dotted_lower(def.id), "bad id {:?}", def.id);
+            assert!(seen.insert(def.id), "duplicate id {}", def.id);
+            assert!(!def.hint.is_empty(), "{} has no hint", def.id);
+            assert!(!def.help.is_empty(), "{} has no help", def.id);
+            assert!(
+                def.keys.is_empty() || !def.help.is_empty(),
+                "a bound key needs a label"
+            );
+        }
+    }
+
+    #[test]
+    fn default_chords_parse_and_no_two_actions_share_a_chord_in_one_context() {
+        let mut seen = BTreeSet::new();
+        for def in ACTIONS {
+            for (context, text) in def.keys {
+                let chord = Chord::parse(text).unwrap_or_else(|e| panic!("{}: {e}", def.id));
+                assert!(
+                    seen.insert((*context, chord.to_string())),
+                    "{} binds {text} in {context:?}, which another action already has",
+                    def.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_command_action_names_a_registered_command_with_json_object_args() {
+        let registered: BTreeSet<&str> = ALL
+            .iter()
+            .map(|describe| describe().expect("a command describes itself").name())
+            .collect();
+        for def in ACTIONS {
+            let Target::Command { name, args } = def.target else {
+                continue;
+            };
+            let value: Value =
+                serde_json::from_str(args).unwrap_or_else(|e| panic!("{}: {e}", def.id));
+            assert!(value.is_object(), "{}: args must be a JSON object", def.id);
+            let pending = PENDING_COMMANDS.iter().find(|(n, _)| *n == name);
+            match (registered.contains(name), pending) {
+                (true, None) | (false, Some(_)) => {}
+                (true, Some((_, bone))) => panic!(
+                    "{name} is registered now: remove it from PENDING_COMMANDS (it waited for {bone})"
+                ),
+                (false, None) => panic!("{}: `{name}` is not a registry command", def.id),
+            }
+        }
+    }
+
+    #[test]
+    fn every_default_key_resolves_to_its_action_in_its_context() {
+        let mut keymap = Keymap::defaults(ACTIONS);
+        let now = Instant::now();
+        for def in ACTIONS {
+            for (context, text) in def.keys {
+                let keys = Chord::parse(text).expect("chord").keys();
+                let active: Vec<&str> = if context.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![*context]
+                };
+                keymap.keys_mut().set_active(&active);
+                let mut last = Vec::new();
+                for key in keys {
+                    last = keymap.feed(key, now);
+                }
+                assert_eq!(last, [Dispatch::Action(def.id)], "{text} in {context:?}");
+            }
+        }
+    }
+}

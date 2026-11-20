@@ -8,9 +8,14 @@
 
 #![allow(dead_code, reason = "shared fixtures: each test module uses a subset")]
 
+use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
+use teapot_api::registry::{CommandError, Envelope, Exit, ItemSink};
 use teapot_tui::app::App;
+use teapot_tui::app::client::{Call, CommandClient, SharedClient};
 use teapot_tui::render_backend::{LogBuffer, Screen, Simulator};
 
 /// The large screen (plan 10.1's layout).
@@ -36,6 +41,71 @@ pub fn small(sim: &mut Simulator<App>) -> Screen {
 }
 
 // bn-1vd: the fake command client (records commands, returns canned results).
+
+/// A command client that records every call and answers from a queue
+/// (an empty `done` envelope when the queue is empty).
+#[derive(Debug, Clone, Default)]
+pub struct FakeClient {
+    calls: Arc<Mutex<Vec<Call>>>,
+    replies: Arc<Mutex<VecDeque<Result<Envelope, CommandError>>>>,
+}
+
+impl FakeClient {
+    /// A client with no canned replies.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Queues the answer to the next call.
+    pub fn reply(&self, reply: Result<Envelope, CommandError>) {
+        self.replies.lock().expect("lock").push_back(reply);
+    }
+
+    /// The calls so far, oldest first.
+    #[must_use]
+    pub fn calls(&self) -> Vec<Call> {
+        self.calls.lock().expect("lock").clone()
+    }
+
+    /// The app's handle to this client.
+    #[must_use]
+    pub fn handle(&self) -> SharedClient {
+        SharedClient::new(self.clone())
+    }
+}
+
+impl CommandClient for FakeClient {
+    fn invoke(
+        &mut self,
+        call: &Call,
+        _items: &mut (dyn ItemSink + Send),
+    ) -> Result<Envelope, CommandError> {
+        self.calls.lock().expect("lock").push(call.clone());
+        self.replies
+            .lock()
+            .expect("lock")
+            .pop_front()
+            .unwrap_or_else(|| Ok(done()))
+    }
+}
+
+/// A successful, empty reply.
+#[must_use]
+pub fn done() -> Envelope {
+    Envelope {
+        key: Cow::Borrowed("done"),
+        value: serde_json::json!({}),
+        advice: Vec::new(),
+        exit: Exit::Success,
+    }
+}
+
+/// The app with `client` as its command client.
+#[must_use]
+pub fn app_with(client: &FakeClient) -> Simulator<App> {
+    Simulator::new(App::new(LogBuffer::default()).with_client(client.handle()))
+}
 
 fn snapshot_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
