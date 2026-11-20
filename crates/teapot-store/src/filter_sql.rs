@@ -51,7 +51,8 @@
 //! | bare word, `body:` text | FTS5 (`flow_text`, `body_text`): exact on covered flows for a 3-character needle; longer needles are a trigram superset (`detail = column` keeps no positions), so only "maybe" | not covered ([`crate::index::NOT_COVERED_SQL`]; for the URL and header half of a bare word only the backlog, [`crate::index::BACKLOG_SQL`]), needles of 1-2 characters or over 1,024 bytes, needles with a newline or U+FFFD: unknown |
 //! | `url:`, `header:`, `has:cookie` | FTS5 superset (lower-cased text); not covered is the backlog only, never a body | case-sensitive or name/value structure the index does not keep: always checked in memory |
 //! | any `~/regex/` | unknown (narrowed where cheap: a body regex needs a body) | SQLite has no regex |
-//! | `in:scope`, `is:noise`, `has:finding` | false, as the evaluator's context answers in M1 | M2/M3 add the columns (bn-55p seam) |
+//! | `in:scope` | compiled with [`compile_with_scope`] and a non-empty scope: `maybe` is "has a destination", `sure` is false, so the evaluator decides each row in memory with the same scope (bn-1dh, no column); with [`compile`] or an empty scope: false, exact | scope changes at any time and every wire name of the row decides, so a stored flag would need a recompute on each change; narrowing `maybe` by the entries' hosts is a later step |
+//! | `is:noise`, `has:finding` | false, as the evaluator's context answers in M1 | M3 adds the columns (bn-55p seam) |
 //!
 //! # Index-backed terms are one set
 //!
@@ -73,6 +74,7 @@ use teapot_core::filter::ast::{
 };
 use teapot_core::filter::fields::REFUSED_PREFIX;
 use teapot_core::flow::{FlowState, Origin, Scheme};
+use teapot_core::scope::Scope;
 
 use crate::index::{BACKLOG_SQL, NOT_COVERED_SQL, fts_is_exact, fts_match, fts_match_in};
 
@@ -140,10 +142,30 @@ impl CompiledFilter {
     }
 }
 
-/// Compile `filter`. An empty filter matches every row exactly.
+/// Compile `filter` with no scope: `in:scope` matches nothing, as the
+/// evaluator's default context answers. An empty filter matches every row
+/// exactly.
 #[must_use]
 pub fn compile(filter: &Filter) -> CompiledFilter {
-    let mut b = Builder::default();
+    compile_inner(filter, false)
+}
+
+/// Compile `filter` for a query whose evaluator answers `in:scope` from
+/// `scope`.
+///
+/// The evaluator side is `teapot_core::filter::eval::ScopedContext`. A
+/// non-empty scope makes `in:scope` a residual term; an empty one matches
+/// nothing, exactly.
+#[must_use]
+pub fn compile_with_scope(filter: &Filter, scope: &Scope) -> CompiledFilter {
+    compile_inner(filter, !scope.is_empty())
+}
+
+fn compile_inner(filter: &Filter, scope_has_entries: bool) -> CompiledFilter {
+    let mut b = Builder {
+        scope_has_entries,
+        ..Builder::default()
+    };
     let cond = filter
         .root
         .as_ref()
@@ -283,6 +305,8 @@ struct Builder {
     sets: Vec<(String, String)>,
     /// Set names by a key that identifies their content.
     set_names: HashMap<String, String>,
+    /// True when the query's evaluator holds a scope with entries.
+    scope_has_entries: bool,
 }
 
 /// Rows with a response as received.
@@ -400,8 +424,12 @@ impl Builder {
                     "(flows.session IS NOT NULL AND flows.session LIKE {p} ESCAPE '\\')"
                 )))
             }
-            // M2 adds scope to the store and the evaluator's context; until
-            // then both answer "no" (bn-55p seam).
+            // Decided in memory (bn-1dh): only a flow with a destination can
+            // be in scope.
+            Term::InScope if self.scope_has_entries => Cond {
+                maybe: Sql::expr("flows.host IS NOT NULL"),
+                sure: Sql::False,
+            },
             Term::InScope => Cond::exact(Sql::False),
         }
     }
@@ -936,6 +964,25 @@ mod tests {
         }
         assert!(compiled("in:scope").matches_nothing());
         assert!(compiled("status:200 is:noise").matches_nothing());
+    }
+
+    #[test]
+    fn in_scope_is_decided_in_memory_with_a_scope() {
+        let parse = |src: &str| teapot_core::filter::parse(src).expect("filter");
+        let empty = Scope::default();
+        let c = compile_with_scope(&parse("in:scope"), &empty);
+        assert!(c.matches_nothing() && c.is_exact());
+        assert!(compile_with_scope(&parse("not in:scope"), &empty).is_exact());
+        let mut scope = Scope::default();
+        let entry = teapot_core::scope::ScopeEntry::parse("example.com").expect("entry");
+        assert_eq!(scope.add(entry), Ok(true));
+        let c = compile_with_scope(&parse("in:scope"), &scope);
+        assert!(!c.is_exact());
+        assert_eq!((c.maybe(), c.sure()), ("flows.host IS NOT NULL", "0"));
+        let c = compile_with_scope(&parse("not in:scope"), &scope);
+        assert_eq!((c.maybe(), c.sure()), ("1", "(NOT flows.host IS NOT NULL)"));
+        // The scope's hosts never reach the statement text.
+        assert!(!c.statement_text().contains("example"));
     }
 
     #[test]

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
 use teapot_core::filter::Filter;
-use teapot_core::filter::eval::Matcher;
+use teapot_core::filter::eval::{DefaultContext, Matcher, ScopedContext};
 use teapot_core::flow::{
     Annotations, Body, ConnectionFacts, Destination, Flow, FlowId, FlowState, Headers, HttpVersion,
     Origin, Provenance, Request, RequestLine, Response, Scheme, StatusLine, Timing, TlsFacts,
@@ -1108,6 +1108,164 @@ fn random_filters_over_random_flows_equal_the_evaluator() {
         })
         .expect("differential");
     assert!(parsed.get() > 400, "only {} filters parsed", parsed.get());
+}
+
+// bn-1dh: `in:scope` with a scope, through SQL and the residual evaluator,
+// held to the evaluator with the same scope (`ScopedContext`).
+
+/// Entries that cover some of `HOSTS` and not others: subdomains, an exact
+/// origin, an address with a port, a path glob.
+fn test_scope() -> teapot_core::scope::Scope {
+    use teapot_core::scope::ScopeEntry;
+    let mut scope = teapot_core::scope::Scope::default();
+    for entry in [
+        ScopeEntry::parse("api.example.com").and_then(ScopeEntry::with_subdomains),
+        ScopeEntry::parse("https://example.com"),
+        ScopeEntry::parse("10.0.0.1:8080"),
+        ScopeEntry::parse("a.b").and_then(|e| e.with_path("/admin*")),
+        ScopeEntry::parse("café.example"),
+    ] {
+        assert_eq!(scope.add(entry.expect("entry")), Ok(true));
+    }
+    scope
+}
+
+impl World {
+    /// The evaluator's answer with `scope`, ascending.
+    fn want_in(&self, filter: &Filter, scope: &teapot_core::scope::Scope) -> Vec<FlowId> {
+        let matcher = Matcher::new(filter);
+        let ctx = ScopedContext::new(scope, &DefaultContext);
+        self.flows
+            .iter()
+            .filter(|(_, f)| matcher.matches(f, &ctx))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+}
+
+/// `check` for a reader that holds `scope`.
+fn check_scoped(world: &World, reader: &FlowReader, scope: &teapot_core::scope::Scope, src: &str) {
+    let filter = parse(src);
+    let want = world.want_in(&filter, scope);
+    assert_eq!(
+        all_ids(reader, &filter, Order::OldestFirst),
+        want,
+        "{src:?}"
+    );
+    let mut got = all_ids(reader, &filter, Order::NewestFirst);
+    got.reverse();
+    assert_eq!(got, want, "{src:?} (newest first)");
+    let count = reader.count(&filter, ScanLimits::default()).expect("count");
+    assert!(count.complete, "{src}: {count:?}");
+    assert_eq!(count.matched, want.len() as u64, "count of {src:?}");
+    let mut seen = Vec::new();
+    let mut after = None;
+    loop {
+        let page = reader
+            .list(
+                &filter,
+                &ListOptions {
+                    after,
+                    limit: 7,
+                    order: Order::OldestFirst,
+                    ..ListOptions::default()
+                },
+            )
+            .expect("page");
+        seen.extend(page.flows.iter().map(|s| s.id));
+        match page.next {
+            Some(next) => after = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(seen, want, "paged {src:?}");
+}
+
+#[test]
+fn in_scope_returns_the_evaluators_set_with_a_scope() {
+    let world = world(0x5eed_0003, 120, 50);
+    let scope = Arc::new(test_scope());
+    let mut reader = world.reader();
+    reader.set_scope(Arc::clone(&scope));
+    // Not vacuous: some flows are in scope and many are not, for each reason.
+    let inside = world.want_in(&parse("in:scope"), &scope);
+    assert!(inside.len() >= 5, "{} in scope", inside.len());
+    assert!(
+        inside.len() + 20 <= world.flows.len(),
+        "{} in scope",
+        inside.len()
+    );
+    assert!(
+        world.flows.iter().any(|(_, f)| f.destination.is_none()
+            && scope.check(&f.request, &f.connection, None).is_err())
+    );
+    for src in [
+        "in:scope",
+        "not in:scope",
+        "-in:scope",
+        "in:scope method:post",
+        "in:scope or status:5xx",
+        "not in:scope host:example.com",
+        "in:scope path:/admin*",
+        "in:scope login",
+        "(in:scope or is:replay) not has:response",
+        "in:scope in:scope",
+    ] {
+        check_scoped(&world, &reader, &scope, src);
+    }
+    // An empty scope: nothing, decided by SQL alone.
+    let empty = teapot_core::scope::Scope::default();
+    let mut none = world.reader();
+    none.set_scope(Arc::new(empty.clone()));
+    check_scoped(&world, &none, &empty, "in:scope");
+    check_scoped(&world, &none, &empty, "not in:scope");
+    let page = none
+        .list(&parse("not in:scope"), &ListOptions::default())
+        .expect("list");
+    assert_eq!(page.scan.checked_in_memory, 0);
+    // A reader with no scope at all answers as the default context.
+    assert_eq!(
+        all_ids(&world.reader(), &parse("in:scope"), Order::OldestFirst),
+        Vec::<FlowId>::new()
+    );
+}
+
+#[test]
+fn random_filters_with_a_scope_equal_the_evaluator() {
+    let world = world(0x5eed_0004, 90, 30);
+    let scope = Arc::new(test_scope());
+    let mut reader = world.reader();
+    reader.set_scope(Arc::clone(&scope));
+    let config = Config {
+        cases: 250,
+        failure_persistence: None,
+        ..Config::default()
+    };
+    let mut runner =
+        TestRunner::new_with_rng(config, TestRng::deterministic_rng(RngAlgorithm::ChaCha));
+    // Every filter has `in:scope` in it, combined three ways.
+    let strategy = (filter_strategy(), 0..3_u8).prop_map(|(f, how)| match how {
+        0 => format!("in:scope {f}"),
+        1 => format!("({f}) or not in:scope"),
+        _ => format!("not (in:scope or {f})"),
+    });
+    let parsed = std::cell::Cell::new(0_u32);
+    runner
+        .run(&strategy, |src| {
+            let Ok(filter) = teapot_core::filter::parse(&src) else {
+                return Ok(());
+            };
+            parsed.set(parsed.get() + 1);
+            let want = world.want_in(&filter, &scope);
+            let got = all_ids(&reader, &filter, Order::OldestFirst);
+            prop_assert_eq!(&got, &want, "filter {:?}", src);
+            let count = reader.count(&filter, ScanLimits::default()).expect("count");
+            prop_assert!(count.complete);
+            prop_assert_eq!(count.matched, want.len() as u64, "count {:?}", src);
+            Ok(())
+        })
+        .expect("differential");
+    assert!(parsed.get() > 150, "only {} filters parsed", parsed.get());
 }
 
 #[test]
