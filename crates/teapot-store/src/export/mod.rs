@@ -328,26 +328,64 @@ pub fn load_bodies(reader: &FlowReader, flow: &Flow) -> Result<Bodies, QueryErro
     })
 }
 
-/// Writes `bytes` to `path` with mode 0600, whatever the umask, and whether or
-/// not the file existed (an existing file is truncated and its mode set).
-/// Refuses to follow a symlink at `path`.
+/// Writes `bytes` to `path` with mode 0600, whatever the umask.
+///
+/// An existing file is replaced by a new one with mode 0600. A symlink, or
+/// anything but a regular file, at `path` is refused.
+///
+/// All or nothing (bn-3g8): the bytes go to a new temporary file beside
+/// `path` (`.<name>.tmp-<32 hex>`, mode 0600), which is synced and then
+/// renamed over `path`. A failure on the way (a full disk) removes the
+/// temporary file and leaves `path` as it was: never a truncated export that
+/// looks like a whole one.
 ///
 /// # Errors
 ///
 /// The I/O error.
 pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
+    match path.symlink_metadata() {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!("{} exists and is not a regular file", path.display()),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let name = path
+        .file_name()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "the path names no file"))?;
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut random = [0_u8; 16];
+    getrandom::fill(&mut random).map_err(|e| Error::other(e.to_string()))?;
+    let mut temp_name = std::ffi::OsString::from(".");
+    temp_name.push(name);
+    temp_name.push(".tmp-");
+    for b in random {
+        temp_name.push(format!("{b:02x}"));
+    }
+    let temp = dir.join(temp_name);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(false)
+        .create_new(true)
         .mode(0o600)
         .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
-        .open(path)?;
-    // Tighten before any byte is written: an old file may have been looser.
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    file.set_len(0)?;
-    file.write_all(bytes)?;
-    file.sync_all()
+        .open(&temp)?;
+    let written = file
+        .set_permissions(std::fs::Permissions::from_mode(0o600))
+        .and_then(|()| file.write_all(bytes))
+        .and_then(|()| file.sync_all())
+        .and_then(|()| std::fs::rename(&temp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written
 }

@@ -1,2 +1,808 @@
 //! SIGTERM then SIGKILL 3 s later mid-capture; the project passes verify
-//! (bn-3g8).
+//! (bn-3g8). Also the engine on a full disk: capture stops, the proxy relays.
+//!
+//! Every engine here runs in a child process (this test binary run again
+//! with `--exact <role> --ignored`; the role entry points do nothing unless
+//! [`ROLE_DIR`] is set), with a scratch `HOME`, `TMPDIR` and XDG directories,
+//! a project in the scratch directory, and only loopback sockets. Until
+//! `teapot proxy start` lands (bn-6vy) the role calls
+//! `teapot_engine::engine::run` exactly as it will, signals handled.
+//!
+//! - **The playpen sequence** (spike 5: SIGTERM, then SIGKILL exactly 3 s
+//!   later), sent while traffic flows and a streamed response is being
+//!   captured. Twice: once as it comes (the graceful shutdown normally ends
+//!   before the SIGKILL), and once with the database's write lock held by
+//!   another process, so the final drain cannot commit and the SIGKILL lands
+//!   mid-drain, with records queued and a batch open. Asserted at the
+//!   boundary: the lock is free, `teapot projects verify --json` exits 0
+//!   (after the recovery the next start runs, when the engine was killed),
+//!   every flow seen committed before the signal is there with the bytes the
+//!   upstream sent.
+//! - **A SIGKILL at a random moment of traffic**, three times.
+//! - **A full disk** under a running engine (`RLIMIT_FSIZE`, see
+//!   `crates/teapot-store/tests/durability/disk_full.rs`): capture fails and
+//!   shows `capture-failed`, requests are still answered, each new flow is
+//!   counted uncaptured, and the project verifies afterwards.
+//!
+//! No assertion on a duration: the 3 s is the sequence under test, waits are
+//! hang guards of 30 s or more.
+
+use std::collections::BTreeMap;
+use std::io::{Read as _, Write as _};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::unix::process::ExitStatusExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use teapot_core::dirs::Env;
+use teapot_engine::engine::{self, EngineOptions};
+use teapot_store::blob::{BlobConfig, BlobStore, Verify};
+use teapot_store::lock::EngineLock;
+use teapot_store::project::ProjectDir;
+
+use crate::exit_codes::{code, stdout};
+
+/// The scratch directory of a role.
+pub const ROLE_DIR: &str = "TEAPOT_KILL_TEST_DIR";
+
+/// Hang guard for a step that takes a moment.
+pub const GUARD: Duration = Duration::from_secs(45);
+
+/// A scratch world: `p/` (the project), `home/`, `tmp/`, `data/`, `state/`,
+/// `run/` (the runtime directory).
+pub struct Scratch {
+    /// Its root.
+    pub root: PathBuf,
+}
+
+impl Scratch {
+    /// Creates the directories and `p/.teapot/config.toml`.
+    pub fn new(root: &Path, config: &str) -> Self {
+        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+        // Owner-only, like everything teapot creates, so a test can hold the
+        // whole tree to that rule.
+        for dir in ["p", "p/.teapot", "home", "tmp", "data", "state", "run"] {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(root.join(dir))
+                .expect("mkdir");
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(root.join("p/.teapot/config.toml"))
+            .and_then(|mut f| f.write_all(config.as_bytes()))
+            .expect("config");
+        Self {
+            root: root.to_owned(),
+        }
+    }
+
+    /// The scratch directory a role was given.
+    pub fn of_role() -> Option<Self> {
+        std::env::var_os(ROLE_DIR).map(|root| Self {
+            root: PathBuf::from(root),
+        })
+    }
+
+    /// The project.
+    pub fn project(&self) -> ProjectDir {
+        ProjectDir::new(self.root.join("p"))
+    }
+
+    /// The engine's environment.
+    pub fn env(&self) -> Env {
+        Env::new()
+            .with("HOME", self.root.join("home"))
+            .with("XDG_RUNTIME_DIR", self.root.join("run"))
+            .with("XDG_DATA_HOME", self.root.join("data"))
+            .with("XDG_STATE_HOME", self.root.join("state"))
+            .with("USER", "tester")
+    }
+
+    /// Sets the scratch environment on `command`, and nothing of the
+    /// caller's that names a directory.
+    pub fn apply(&self, command: &mut Command) {
+        command
+            .env("HOME", self.root.join("home"))
+            .env("TMPDIR", self.root.join("tmp"))
+            .env("XDG_RUNTIME_DIR", self.root.join("run"))
+            .env("XDG_DATA_HOME", self.root.join("data"))
+            .env("XDG_STATE_HOME", self.root.join("state"))
+            .env("XDG_CONFIG_HOME", self.root.join("home/.config"))
+            .env("XDG_CACHE_HOME", self.root.join("home/.cache"))
+            .env_remove("TEAPOT_PASS")
+            .env_remove("TEAPOT_FORMAT")
+            .env_remove("FORMAT")
+            .env(ROLE_DIR, &self.root);
+    }
+
+    /// Starts role `name` of this binary; with `fsize_blocks`, through `sh`
+    /// with `SIGXFSZ` ignored and the file size limit `fsize_blocks` (in
+    /// the shell's `ulimit -f` blocks).
+    pub fn spawn_role(&self, name: &str, fsize_blocks: Option<u64>) -> Child {
+        let exe = std::env::current_exe().expect("test binary");
+        let mut command = if let Some(blocks) = fsize_blocks {
+            let mut c = Command::new("sh");
+            c.args([
+                "-c",
+                &format!("trap '' XFSZ; ulimit -f {blocks}; exec \"$0\" \"$@\""),
+            ])
+            .arg(exe);
+            c
+        } else {
+            Command::new(exe)
+        };
+        command
+            .args([
+                name,
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        self.apply(&mut command);
+        command.spawn().expect("spawn role")
+    }
+
+    /// Waits for `name` to appear under the root (written by a role) and
+    /// returns its contents.
+    pub fn wait_file(&self, name: &str, child: &mut Child) -> String {
+        let path = self.root.join(name);
+        let deadline = Instant::now() + GUARD;
+        loop {
+            if let Ok(text) = std::fs::read_to_string(&path)
+                && text.ends_with('\n')
+            {
+                return text;
+            }
+            if let Some(status) = child.try_wait().expect("wait") {
+                let mut err = String::new();
+                if let Some(mut e) = child.stderr.take() {
+                    let _ = e.read_to_string(&mut err);
+                }
+                panic!("the role ended ({status}) before writing {name}: {err}");
+            }
+            assert!(Instant::now() < deadline, "no {name} within {GUARD:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Runs the built `teapot` binary against the project, with `--json`.
+    pub fn teapot(&self, args: &[&str]) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_teapot"));
+        command
+            .args(args)
+            .arg("--project")
+            .arg(self.root.join("p"))
+            .arg("--json")
+            .env("TERM", "xterm")
+            .stdin(Stdio::null());
+        self.apply(&mut command);
+        command.env_remove(ROLE_DIR);
+        command.output().expect("teapot runs")
+    }
+
+    /// `teapot projects verify --json`: its exit code and report.
+    pub fn verify(&self) -> (i32, Value) {
+        let out = self.teapot(&["projects", "verify"]);
+        let text = stdout(&out);
+        let value = serde_json::from_str(text.trim()).unwrap_or(Value::Null);
+        (code(&out), value)
+    }
+
+    /// True when no engine holds the project.
+    pub fn lock_is_free(&self) -> bool {
+        EngineLock::holder(&self.project().lock_path())
+            .expect("holder")
+            .is_none()
+    }
+}
+
+/// Writes `text` to `dir/name` through a temporary file, so a reader never
+/// sees half of it.
+pub fn publish(dir: &Path, name: &str, text: &str) {
+    let tmp = dir.join(format!(".{name}.tmp"));
+    std::fs::write(&tmp, text).expect("write");
+    std::fs::rename(&tmp, dir.join(name)).expect("rename");
+}
+
+/// The response body the upstream sends for `path`: 6 KiB, unique.
+pub fn body_for(path: &str) -> Vec<u8> {
+    let mut body = Vec::with_capacity(6144);
+    while body.len() < 6144 {
+        body.extend_from_slice(path.as_bytes());
+        body.push(b' ');
+    }
+    body.truncate(6144);
+    body
+}
+
+/// A loopback upstream: `/drip` streams a chunked body, a chunk every 20 ms,
+/// until the client goes; any other path gets [`body_for`] and a close.
+pub fn upstream() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind upstream");
+    let addr = listener.local_addr().expect("addr");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { return };
+            std::thread::spawn(move || serve(stream));
+        }
+    });
+    addr
+}
+
+fn read_head(stream: &mut TcpStream) -> Option<String> {
+    let mut head = Vec::new();
+    let mut byte = [0_u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        match stream.read(&mut byte) {
+            Ok(0) | Err(_) => return None,
+            Ok(_) => head.push(byte[0]),
+        }
+        if head.len() > 64 * 1024 {
+            return None;
+        }
+    }
+    Some(String::from_utf8_lossy(&head).into_owned())
+}
+
+fn serve(mut stream: TcpStream) {
+    let _ = stream.set_read_timeout(Some(GUARD));
+    let Some(head) = read_head(&mut stream) else {
+        return;
+    };
+    let path = head.split_whitespace().nth(1).unwrap_or("/").to_owned();
+    if path == "/drip" {
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n");
+        let deadline = Instant::now() + GUARD;
+        while Instant::now() < deadline {
+            if stream.write_all(b"400\r\n").is_err()
+                || stream.write_all(&[b'd'; 0x400]).is_err()
+                || stream.write_all(b"\r\n").is_err()
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        return;
+    }
+    let body = body_for(&path);
+    let _ = write!(
+        stream,
+        "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(&body);
+}
+
+/// Sends `request` on a new connection to the proxy and reads until it
+/// closes (or 10 s of silence).
+pub fn exchange(proxy: SocketAddr, request: &[u8]) -> Vec<u8> {
+    let Ok(mut stream) = TcpStream::connect(proxy) else {
+        return Vec::new();
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    if stream.write_all(request).is_err() {
+        return Vec::new();
+    }
+    let mut got = Vec::new();
+    let mut buf = [0_u8; 8192];
+    while let Ok(n) = stream.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+        got.extend_from_slice(&buf[..n]);
+    }
+    got
+}
+
+/// A `GET` of `path` on `up` through the proxy, closing after it.
+pub fn get(up: SocketAddr, path: &str) -> Vec<u8> {
+    format!("GET http://{up}{path} HTTP/1.1\r\nhost: {up}\r\nconnection: close\r\n\r\n")
+        .into_bytes()
+}
+
+/// Background traffic: `GET /f/<n>` in a loop until stopped, and one
+/// `/drip` connection kept open. Returns the stop flag and the count of
+/// answered requests.
+pub struct Traffic {
+    stop: Arc<AtomicBool>,
+    pause: Arc<AtomicBool>,
+    answered: Arc<AtomicU64>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Traffic {
+    /// Starts it.
+    pub fn start(proxy: SocketAddr, up: SocketAddr) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let pause = Arc::new(AtomicBool::new(false));
+        let answered = Arc::new(AtomicU64::new(0));
+        let mut threads = Vec::new();
+        for worker in 0..2_u64 {
+            let stop = Arc::clone(&stop);
+            let pause = Arc::clone(&pause);
+            let answered = Arc::clone(&answered);
+            threads.push(std::thread::spawn(move || {
+                let mut n = 0;
+                while !stop.load(Ordering::SeqCst) {
+                    if pause.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    let reply = exchange(proxy, &get(up, &format!("/f/{worker}-{n}")));
+                    if reply.starts_with(b"HTTP/1.1 200") {
+                        answered.fetch_add(1, Ordering::SeqCst);
+                    }
+                    n += 1;
+                }
+            }));
+        }
+        let drip_stop = Arc::clone(&stop);
+        threads.push(std::thread::spawn(move || {
+            let Ok(mut stream) = TcpStream::connect(proxy) else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+            let _ = stream.write_all(&get(up, "/drip"));
+            let mut buf = [0_u8; 8192];
+            while !drip_stop.load(Ordering::SeqCst) {
+                if matches!(stream.read(&mut buf), Ok(0)) {
+                    return;
+                }
+            }
+        }));
+        Self {
+            stop,
+            pause,
+            answered,
+            threads,
+        }
+    }
+
+    /// Pauses or resumes the request loops (the streamed response goes on).
+    pub fn pause(&self, paused: bool) {
+        self.pause.store(paused, Ordering::SeqCst);
+    }
+
+    /// Requests answered `200` so far.
+    pub fn answered(&self) -> u64 {
+        self.answered.load(Ordering::SeqCst)
+    }
+
+    /// Stops and joins it.
+    pub fn stop(self) {
+        self.stop.store(true, Ordering::SeqCst);
+        for thread in self.threads {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Complete flows in the project as a reader sees them: id to (path,
+/// response body hash). Only committed rows are visible to a reader.
+pub fn committed(dir: &ProjectDir) -> BTreeMap<i64, (String, Vec<u8>)> {
+    let Ok(conn) = teapot_store::open::open_read(dir) else {
+        return BTreeMap::new();
+    };
+    let mut stmt = conn
+        .prepare(
+            "SELECT f.id, f.path, m.body_hash FROM flows f \
+             JOIN messages m ON m.flow_id = f.id AND m.kind = 'response' \
+             WHERE f.state = 'complete' AND m.body_hash IS NOT NULL AND f.path LIKE '/f/%'",
+        )
+        .expect("prepare");
+    stmt.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows")
+}
+
+/// Every flow of `before` is still there, with the bytes the upstream sent.
+pub fn assert_still_whole(dir: &ProjectDir, before: &BTreeMap<i64, (String, Vec<u8>)>) {
+    let after = committed(dir);
+    let conn = teapot_store::open::open_read(dir).expect("reader");
+    let store = BlobStore::open(dir, BlobConfig::default()).expect("blobs");
+    for (id, (path, hash)) in before {
+        assert_eq!(
+            after.get(id),
+            Some(&(path.clone(), hash.clone())),
+            "flow {id} {path}"
+        );
+        let hash = teapot_core::flow::BodyHash(hash.clone().try_into().expect("32 bytes"));
+        let mut bytes = Vec::new();
+        store
+            .open_blob(&conn, &hash, Verify::Rehash)
+            .expect("blob")
+            .read_to_end(&mut bytes)
+            .expect("read");
+        assert!(
+            bytes == body_for(path),
+            "flow {id} {path}: not the bytes sent"
+        );
+    }
+}
+
+// ---------------------------------------------------------------- the roles
+
+/// The engine, as `teapot proxy start` runs it: signals handled, logging on.
+/// Writes `ready` (`<listener> <pid>`) once it accepts.
+#[test]
+#[ignore = "a role of the kill tests, run by them"]
+fn role_engine() {
+    let Some(scratch) = Scratch::of_role() else {
+        return;
+    };
+    let options = EngineOptions::new(scratch.project(), scratch.env());
+    let result = engine::run(options, |started| {
+        publish(
+            &scratch.root,
+            "ready",
+            &format!("{} {}\n", started.listener, std::process::id()),
+        );
+    });
+    println!("\nENGINE ENDED {result:?}");
+    result.expect("the engine stopped cleanly");
+}
+
+/// Starts [`role_engine`] and waits until it accepts.
+pub fn start_engine(scratch: &Scratch) -> (Child, SocketAddr) {
+    let mut child = scratch.spawn_role("kill::role_engine", None);
+    let ready = scratch.wait_file("ready", &mut child);
+    let listener = ready
+        .split_whitespace()
+        .next()
+        .expect("listener")
+        .parse()
+        .expect("address");
+    (child, listener)
+}
+
+/// Waits (hang guard) for at least `n` complete flows visible to a reader.
+fn wait_committed(dir: &ProjectDir, n: usize) -> BTreeMap<i64, (String, Vec<u8>)> {
+    let deadline = Instant::now() + GUARD;
+    loop {
+        let seen = committed(dir);
+        if seen.len() >= n {
+            return seen;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "only {} flows committed",
+            seen.len()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+pub fn wait_exit(child: &mut Child) -> std::process::ExitStatus {
+    let deadline = Instant::now() + GUARD;
+    loop {
+        if let Some(status) = child.try_wait().expect("wait") {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "the engine did not end");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// playpen's sequence: SIGTERM, then SIGKILL exactly 3 s later if the
+/// process is still there. True when the SIGKILL was sent.
+fn sigterm_then_sigkill(child: &mut Child) -> bool {
+    let pid = child.id().to_string();
+    let status = Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .expect("kill");
+    assert!(status.success(), "kill -TERM {pid}");
+    // The sequence under test, not a bound on anything.
+    std::thread::sleep(Duration::from_secs(3));
+    if child.try_wait().expect("wait").is_none() {
+        child.kill().expect("SIGKILL");
+        true
+    } else {
+        false
+    }
+}
+
+/// `projects verify --json` must exit 0 with `clean: true`.
+fn assert_verifies(scratch: &Scratch, when: &str) {
+    let (exit, report) = scratch.verify();
+    assert_eq!(exit, 0, "{when}: {report:#}");
+    assert_eq!(report["verify"]["clean"], true, "{when}: {report:#}");
+}
+
+/// What a killed engine may leave before the next start's recovery: blob
+/// files no row names (recovery removes them). Nothing else.
+fn assert_only_orphans(scratch: &Scratch) {
+    let (_, report) = scratch.verify();
+    let counts = report["verify"]["counts"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    for (kind, n) in &counts {
+        assert!(
+            kind == "extra_file",
+            "a killed engine left {n} {kind} findings: {report:#}"
+        );
+    }
+}
+
+/// The next start's recovery: what `engine::run` does first.
+pub fn recover(scratch: &Scratch) {
+    let dir = scratch.project();
+    let acquired = dir.acquire("next-start").expect("acquire");
+    teapot_store::recovery::recover(&dir, &acquired.lock).expect("recover");
+}
+
+fn playpen_sequence(stall_the_drain: bool) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let scratch = Scratch::new(tmp.path(), "[proxy]\nport = 0\n[writer]\nbatch-ms = 5\n");
+    let (mut child, proxy) = start_engine(&scratch);
+    let up = upstream();
+    let traffic = Traffic::start(proxy, up);
+    let dir = scratch.project();
+    let before = wait_committed(&dir, 20);
+    // Another process holds the write lock: the writer's next BEGIN waits.
+    let stall = stall_the_drain.then(|| {
+        // The writer commits every few milliseconds under load and an
+        // outside writer starves; take the lock in a lull.
+        traffic.pause(true);
+        let held = WriteLockHolder::hold(&dir);
+        traffic.pause(false);
+        // Records keep coming while the writer waits.
+        let seen = traffic.answered();
+        let deadline = Instant::now() + GUARD;
+        while traffic.answered() < seen + 10 {
+            assert!(Instant::now() < deadline, "traffic stopped");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        held
+    });
+
+    let killed = sigterm_then_sigkill(&mut child);
+    let status = wait_exit(&mut child);
+    drop(stall);
+    traffic.stop();
+    let mut err = String::new();
+    if let Some(mut e) = child.stderr.take() {
+        let _ = e.read_to_string(&mut err);
+    }
+    assert!(
+        err.contains("SIGTERM received, shutting down"),
+        "the engine saw the SIGTERM: {err}"
+    );
+    assert!(scratch.lock_is_free(), "the lock is released");
+    if stall_the_drain {
+        assert!(
+            killed,
+            "the drain cannot finish while the database is locked: {status}: {err}"
+        );
+        assert_eq!(status.signal(), Some(9), "{status}");
+        assert_only_orphans(&scratch);
+        recover(&scratch);
+    } else if killed {
+        // A slow machine: the graceful shutdown did not finish in 3 s.
+        assert_eq!(status.signal(), Some(9), "{status}");
+        recover(&scratch);
+    } else {
+        assert!(status.success(), "a graceful stop: {status}: {err}");
+        // The per-user directory may stay; no socket or file does.
+        let left: Vec<_> = walk(&scratch.root.join("run"))
+            .into_iter()
+            .filter(|p| !p.is_dir())
+            .collect();
+        assert!(
+            left.is_empty(),
+            "a graceful stop removes its socket: {left:?}"
+        );
+    }
+    assert_verifies(&scratch, "after the sequence");
+    assert_still_whole(&dir, &before);
+    // The next engine starts on it.
+    let (mut child, _) = {
+        std::fs::remove_file(scratch.root.join("ready")).expect("ready");
+        start_engine(&scratch)
+    };
+    assert!(
+        !sigterm_then_sigkill(&mut child),
+        "an idle engine stops in time"
+    );
+    assert!(wait_exit(&mut child).success());
+    assert_verifies(&scratch, "after a restart");
+}
+
+/// Holds the database's write lock from another process: the `sqlite3`
+/// shell (this crate has no SQLite binding of its own), inside
+/// `BEGIN IMMEDIATE` until it is dropped.
+struct WriteLockHolder(Child);
+
+impl WriteLockHolder {
+    fn hold(dir: &ProjectDir) -> Self {
+        let mut child = Command::new("sqlite3")
+            .arg(dir.db_path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the sqlite3 shell runs");
+        let stdin = child.stdin.as_mut().expect("stdin");
+        stdin
+            .write_all(b".bail on\n.timeout 30000\nBEGIN IMMEDIATE;\nSELECT 'held';\n")
+            .expect("write");
+        stdin.flush().expect("flush");
+        let mut line = [0_u8; 5];
+        if child
+            .stdout
+            .as_mut()
+            .expect("stdout")
+            .read_exact(&mut line)
+            .is_err()
+        {
+            let mut err = String::new();
+            let _ = child
+                .stderr
+                .as_mut()
+                .expect("stderr")
+                .read_to_string(&mut err);
+            panic!("sqlite3 could not take the write lock: {err}");
+        }
+        assert_eq!(&line, b"held\n", "the write lock is held");
+        Self(child)
+    }
+}
+
+impl Drop for WriteLockHolder {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Acceptance: SIGTERM then SIGKILL 3 s later, mid-capture, leaves a project
+/// that passes verify.
+#[test]
+fn sigterm_then_sigkill_3s_later_mid_capture_leaves_a_project_that_verifies() {
+    playpen_sequence(false);
+}
+
+/// The same sequence when the final drain cannot commit: the SIGKILL lands
+/// mid-drain.
+#[test]
+fn sigterm_then_sigkill_mid_drain_leaves_a_project_that_verifies() {
+    playpen_sequence(true);
+}
+
+/// SIGKILL at three moments of traffic (after 5, 25 and 60 committed
+/// flows): a few runs, because the store-level loop
+/// (`crates/teapot-store/tests/durability/crash.rs`) covers the writer's
+/// phases; these prove the engine's own start-up path recovers.
+#[test]
+fn a_sigkill_during_traffic_loses_nothing_committed() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let scratch = Scratch::new(tmp.path(), "[proxy]\nport = 0\n[writer]\nbatch-ms = 5\n");
+    let dir = scratch.project();
+    let up = upstream();
+    let mut all = BTreeMap::new();
+    for after in [5, 25, 60] {
+        let _ = std::fs::remove_file(scratch.root.join("ready"));
+        let (mut child, proxy) = start_engine(&scratch);
+        let traffic = Traffic::start(proxy, up);
+        let seen = wait_committed(&dir, all.len() + after);
+        child.kill().expect("SIGKILL");
+        assert_eq!(wait_exit(&mut child).signal(), Some(9));
+        traffic.stop();
+        assert!(scratch.lock_is_free());
+        assert_only_orphans(&scratch);
+        all.extend(seen);
+        // The next start recovers (engine::run step 6).
+    }
+    recover(&scratch);
+    assert_verifies(&scratch, "after three kills");
+    assert_still_whole(&dir, &all);
+}
+
+// ------------------------------------------------------------ a full disk
+
+/// The engine on a disk that fills: everything in this process (engine,
+/// upstream, client), so it can read the engine's health directly.
+#[test]
+#[ignore = "a role of a_full_disk_stops_capture_and_the_proxy_keeps_relaying"]
+fn role_full_disk() {
+    let Some(scratch) = Scratch::of_role() else {
+        return;
+    };
+    let mut options = EngineOptions::new(scratch.project(), scratch.env());
+    options.handle_signals = false;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        engine::run(options, |started| {
+            tx.send(started.clone()).expect("started");
+        })
+    });
+    let started = rx.recv_timeout(GUARD).expect("the engine started");
+    let up = upstream();
+    let health = || serde_json::to_value(started.engine.health()).expect("json");
+    let mut n = 0;
+    loop {
+        assert!(n < 5_000, "the disk never filled: {:#}", health());
+        let reply = exchange(started.listener, &get(up, &format!("/f/{n}")));
+        assert!(reply.starts_with(b"HTTP/1.1 200"), "{n}: {reply:?}");
+        n += 1;
+        if health()["capture"]["state"] == "capture-failed" {
+            break;
+        }
+    }
+    let failed = health();
+    println!("\ncapture failed after {n} flows: {:#}", failed["capture"]);
+    let before = failed["capture"]["flows_not_captured"]
+        .as_u64()
+        .expect("count");
+    // The proxy keeps relaying; each flow is counted uncaptured.
+    for i in 0..10 {
+        let reply = exchange(started.listener, &get(up, &format!("/after/{i}")));
+        assert!(reply.starts_with(b"HTTP/1.1 200"), "relayed: {reply:?}");
+        assert!(
+            reply.ends_with(&body_for(&format!("/after/{i}"))),
+            "the whole body"
+        );
+    }
+    let after = health();
+    assert_eq!(after["capture"]["state"], "capture-failed", "{after:#}");
+    let uncaptured = after["capture"]["flows_not_captured"]
+        .as_u64()
+        .expect("count");
+    assert!(uncaptured >= before + 10, "{before} -> {uncaptured}");
+    started.shutdown.request();
+    let stopped = thread.join().expect("engine thread").expect("stopped");
+    assert!(
+        stopped.capture_error.is_some(),
+        "the failure is reported at stop"
+    );
+    println!("CHILD DONE");
+}
+
+#[test]
+fn a_full_disk_stops_capture_and_the_proxy_keeps_relaying() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let scratch = Scratch::new(
+        tmp.path(),
+        "[proxy]\nport = 0\n[budget]\nmin-free-mib = 16\n[log]\nlevel = \"warn\"\n",
+    );
+    // 2,048 blocks: 1 MiB (POSIX sh) or 2 MiB (1 KiB blocks); the fresh
+    // project is about 200 KiB, the CA and log a few KiB.
+    let child = scratch.spawn_role("kill::role_full_disk", Some(2048));
+    let out = child.wait_with_output().expect("role");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("CHILD DONE"), "{text}");
+    assert!(scratch.lock_is_free());
+    recover(&scratch);
+    assert_verifies(&scratch, "after the full disk");
+}
+
+/// Every path under `dir`, depth first.
+pub fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            out.extend(walk(&path));
+        }
+        out.push(path);
+    }
+    out
+}
