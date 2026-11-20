@@ -28,9 +28,8 @@
 //!   pass file), so nothing is repaired.
 //! - `--target <url>`: M6.
 //! - The browser checks (a Chromium found, its version, and that its sandbox
-//!   starts: renderer seccomp mode and namespaces from `/proc`, plan 9.1)
-//!   need the browser discovery and launcher of bn-1a5. The seam is the
-//!   `bn-1a5` line in [`CHECKS`].
+//!   starts: renderer seccomp mode from `/proc`, plan 9.1) are bn-1a5's,
+//!   in `commands/browser.rs`, listed in [`CHECKS`].
 //! - `playpen doctor --format json` and the verdict on whether enforcement
 //!   will be on: bn-wzw owns the launcher. [`Playpen`] reports presence and
 //!   version only.
@@ -194,6 +193,20 @@ pub trait System: Sync {
     ///
     /// Why it could not be read.
     fn version_of(&self, exe: &Path) -> Result<String, String>;
+
+    /// bn-1a5: starts `exe` headless with a throwaway profile and reports
+    /// its renderers' seccomp mode (`browser-sandbox` check).
+    ///
+    /// # Errors
+    ///
+    /// Why the browser did not run with its sandbox.
+    fn browser_sandbox(
+        &self,
+        exe: &Path,
+        env: &Env,
+    ) -> Result<teapot_api::commands::browser::SandboxReport, String> {
+        super::browser::probe_sandbox(exe, env)
+    }
 }
 
 /// This machine.
@@ -387,10 +400,10 @@ pub const CHECKS: &[&dyn Check] = &[
     &Disk,
     &Playpen,
     &Descriptors,
-    // bn-1a5: `browser` (Chromium found, its version) and `browser-sandbox`
-    // (the found Chromium starts its sandbox: `Seccomp:` of the renderers'
-    // /proc/<pid>/status, expect 2, and the /proc/<pid>/ns links) go here once
-    // `browser/discover.rs` and the launcher exist.
+    // bn-1a5: a Chromium found and its version; its sandbox starts
+    // (renderers' `Seccomp:` from /proc/<pid>/status is 2).
+    &super::browser::BrowserCheck,
+    &super::browser::BrowserSandboxCheck,
 ];
 
 /// Runs `checks` and returns their results.

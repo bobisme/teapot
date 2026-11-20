@@ -146,6 +146,9 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     Registry::register::<teapot_api::commands::flows::FlowsShow>,
     Registry::register_streaming::<teapot_api::commands::flows::FlowsTail>,
     Registry::register::<teapot_api::commands::flows::FlowsExport>,
+    // bn-1a5: browser, run.
+    Registry::register_streaming::<teapot_api::commands::browser::Browser>,
+    Registry::register::<teapot_api::commands::run::Run>,
 ];
 
 /// The registry a running engine serves on its control socket. Its audit rows

@@ -153,10 +153,10 @@ pub static SECTIONS: &[SectionEntry] = &[
     entry::<hosts::Hosts>(),        // bn-3as
     entry::<pass::Pass>(),          // bn-3e1
     entry::<ignore::IgnoreHosts>(), // bn-1v0
-    // entry::<browser::Browser>(),    bn-1a5
-    entry::<budget::Budget>(), // bn-ndu
-    entry::<writer::Writer>(), // bn-2m6
-    entry::<log::Log>(),       // bn-1du
+    entry::<browser::Browser>(),    // bn-1a5
+    entry::<budget::Budget>(),      // bn-ndu
+    entry::<writer::Writer>(),      // bn-2m6
+    entry::<log::Log>(),            // bn-1du
 ];
 
 /// `config.toml` could not be read, validated or written.

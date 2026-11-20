@@ -1,3 +1,518 @@
-//! `browser` handler.
+//! `browser` handler, and doctor's `browser` and `browser-sandbox` checks.
+//!
+//! The engine starts the browser (plan 9.1: so that under enforcement it is
+//! inside the sandbox): it picks the executable, makes the throwaway
+//! profile, builds the flags from its own listener and CA, and runs a
+//! [`Session`]. The command streams the launch and returns when the browser
+//! is gone and its profile removed. A cancelled command (the client went
+//! away, the engine is stopping) ends the browser.
+//!
+//! The browser's sandbox is never turned off: when it cannot start, or a
+//! renderer runs without its seccomp filter, the command fails with the fix
+//! (`browser-sandbox-unavailable`, `browser-sandbox-off`). There is no
+//! `--unsafe-no-sandbox` in M1.
 //!
 //! Owner: bn-1a5.
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use asupersync::Cx;
+use asupersync::time::sleep;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use sha2::{Digest as _, Sha256};
+use teapot_api::commands::browser::{
+    Browser, BrowserArgs, BrowserClosed, BrowserLaunched, SandboxReport,
+};
+use teapot_api::commands::doctor::CheckStatus;
+use teapot_api::registry::{
+    Advice, AdviceLevel, CommandError, Items, Reply, StreamHandler, reason,
+};
+use teapot_core::dirs::{self, Env};
+use teapot_store::config::Config;
+use teapot_store::config::browser::Browser as BrowserConfig;
+
+use super::doctor::{Check, DoctorCx, Outcome};
+use crate::browser::approval;
+use crate::browser::discover::{self, Found, NOT_FOUND_FIX};
+use crate::browser::flags::{self, FlagInput};
+use crate::browser::launch::{LaunchError, Session, SessionEvent, SessionSpec};
+use crate::browser::profile::{self, Profile};
+use crate::browser::sandbox::SANDBOX_FIX;
+use crate::clock::{SharedClock, SystemClock};
+use crate::engine::EngineCtx;
+
+/// How often the handler looks at its session.
+const POLL: Duration = Duration::from_millis(50);
+
+/// How long doctor's sandbox probe may take.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The fix for a refused `browser.path`/`browser.args`.
+pub const APPROVE_FIX: &str =
+    "teapot browser --approve-config (at a terminal: it asks you to type 'browser')";
+
+/// The base64 SHA-256 of a DER `SubjectPublicKeyInfo`: what
+/// `--ignore-certificate-errors-spki-list` takes.
+#[must_use]
+pub fn spki_pin(spki_der: &[u8]) -> String {
+    STANDARD.encode(Sha256::digest(spki_der))
+}
+
+fn process_env() -> Env {
+    std::env::vars_os().collect()
+}
+
+fn system(reason: &'static str, message: impl Into<String>, fix: &str) -> CommandError {
+    CommandError::system(reason, message).with_fix(fix)
+}
+
+/// The browser to start: `browser.path` when set, else discovery.
+fn executable(env: &Env, config: &BrowserConfig) -> Result<Found, CommandError> {
+    if let Some(path) = &config.path {
+        return discover::configured(Path::new(path)).map_err(|e| {
+            CommandError::usage("browser-path-invalid", e.to_string())
+                .with_fix("teapot config set browser.path /path/to/chrome, or teapot config unset browser.path")
+        });
+    }
+    discover::discover(env).ok_or_else(|| {
+        system(
+            "browser-not-found",
+            "no Chromium, Chrome, Brave or Edge was found (PATH, then ~/.cache/ms-playwright)",
+            NOT_FOUND_FIX,
+        )
+    })
+}
+
+fn check_url(args: &BrowserArgs) -> Result<(), CommandError> {
+    if args.headless && args.url.is_none() {
+        return Err(CommandError::usage(
+            "headless-needs-url",
+            "a headless browser has no window: give the page to load",
+        )
+        .with_fix("teapot browser --headless https://example.com"));
+    }
+    if let Some(url) = &args.url
+        && !(url.starts_with("http://") || url.starts_with("https://") || url == "about:blank")
+    {
+        return Err(CommandError::usage(
+            "invalid-url",
+            format!("{url:?} is not an http:// or https:// URL"),
+        )
+        .with_fix("teapot browser https://example.com"));
+    }
+    if args.timeout == 0 {
+        return Err(
+            CommandError::usage("invalid-timeout", "--timeout must be at least 1 second")
+                .with_fix("teapot browser --headless --timeout 30 URL"),
+        );
+    }
+    Ok(())
+}
+
+/// `browser.path`/`browser.args` are used only once approved (plan 13).
+/// Returns advice when this call recorded the approval.
+fn approved(
+    ctx: &EngineCtx,
+    env: &Env,
+    config: &BrowserConfig,
+    args: &BrowserArgs,
+) -> Result<Option<Advice>, CommandError> {
+    if !config.is_set() {
+        return Ok(args.approve_config.then(|| {
+            Advice::new(
+                AdviceLevel::Info,
+                "nothing-to-approve",
+                "browser.path and browser.args are not set; there was nothing to approve",
+            )
+        }));
+    }
+    let state = dirs::state_dir(env).map_err(|e| {
+        system(
+            "state-dir-unknown",
+            e.to_string(),
+            "set HOME or XDG_STATE_HOME",
+        )
+    })?;
+    let project = ctx.project_id.to_string();
+    if args.approve_config {
+        approval::approve(&state, &project, config).map_err(|e| {
+            system(
+                "approval-not-saved",
+                format!("cannot record the approval: {e}"),
+                "teapot doctor",
+            )
+        })?;
+        return Ok(Some(Advice::new(
+            AdviceLevel::Info,
+            "browser-config-approved",
+            format!(
+                "approved for this project: browser.path {}, browser.args {:?}",
+                config.path.as_deref().unwrap_or("(discovery)"),
+                config.args
+            ),
+        )));
+    }
+    if approval::is_approved(&state, &project, config) {
+        Ok(None)
+    } else {
+        Err(CommandError::refused(
+            "browser-config-not-approved",
+            format!(
+                "this project's config.toml sets browser.path {} and browser.args {:?}, which choose the program teapot runs; they are used only once you approve them",
+                config.path.as_deref().unwrap_or("(unset)"),
+                config.args
+            ),
+        )
+        .with_fix(APPROVE_FIX))
+    }
+}
+
+/// A headed browser needs a display in the engine's environment.
+fn check_display(env: &Env, headless: bool, enforced: bool) -> Result<(), CommandError> {
+    if headless || env.get("DISPLAY").is_some() || env.get("WAYLAND_DISPLAY").is_some() {
+        return Ok(());
+    }
+    // bn-wzw: the enforced launcher passes no --display to playpen yet.
+    let why = if enforced {
+        "the engine runs under playpen without the display socket"
+    } else {
+        "the engine has no DISPLAY or WAYLAND_DISPLAY"
+    };
+    Err(CommandError::usage(
+        "no-display",
+        format!("a browser window needs a display, and {why}"),
+    )
+    .with_fix("teapot browser --headless URL"))
+}
+
+/// Everything up to a running [`Session`].
+fn prepare(ctx: &EngineCtx, args: &BrowserArgs) -> Result<(Session, Vec<Advice>), CommandError> {
+    check_url(args)?;
+    let env = process_env();
+    let config = Config::load(&ctx.project.config_path())
+        .and_then(|c| c.section::<BrowserConfig>())
+        .map_err(|e| {
+            CommandError::usage("config-invalid", e.to_string()).with_fix("teapot config list")
+        })?;
+    let mut advice: Vec<Advice> = approved(ctx, &env, &config, args)?.into_iter().collect();
+    let found = executable(&env, &config)?;
+    check_display(&env, args.headless, ctx.enforced)?;
+    let minter = ctx.minter.get().ok_or_else(|| {
+        system(
+            "ca-unavailable",
+            "the engine runs without a CA, so the browser could not trust it",
+            "teapot ca show",
+        )
+    })?;
+    let pin = spki_pin(&minter.authority().spki_der());
+    let cache = dirs::cache_dir(&env).map_err(|e| {
+        system(
+            "cache-dir-unknown",
+            e.to_string(),
+            "set HOME or XDG_CACHE_HOME",
+        )
+    })?;
+    let swept = profile::sweep(&cache);
+    if !swept.is_empty() {
+        tracing::info!(count = swept.len(), "removed stale browser profiles");
+    }
+    let profile = Profile::create(&cache).map_err(|e| {
+        system(
+            "browser-profile",
+            format!(
+                "cannot make the browser profile under {}: {e}",
+                cache.display()
+            ),
+            "teapot doctor",
+        )
+    })?;
+    let browser_args = flags::chromium_args(&FlagInput {
+        profile: &profile.user_data_dir(),
+        proxy: ctx.listener,
+        spki_pin: &pin,
+        headless: args.headless,
+        extra: &config.args,
+        url: args.url.as_deref(),
+    })
+    .map_err(|e| {
+        CommandError::usage("browser-args-refused", e.to_string())
+            .with_fix("teapot config get browser.args")
+    })?;
+    let mut extra_env = Vec::new();
+    if !args.headless
+        && env.get("XAUTHORITY").is_none()
+        && let Some(home) = env.get("HOME").map(PathBuf::from)
+        && home.join(".Xauthority").is_file()
+    {
+        // The profile's HOME would hide the X cookie.
+        extra_env.push(("XAUTHORITY".to_owned(), home.join(".Xauthority")));
+    }
+    if found.found_by == discover::FoundBy::Playwright {
+        advice.push(Advice::new(
+            AdviceLevel::Info,
+            "playwright-browser",
+            format!(
+                "using Playwright's Chromium at {}",
+                found.executable.display()
+            ),
+        ));
+    }
+    let session = Session::start(SessionSpec {
+        executable: found.executable,
+        found_by: found.found_by,
+        args: browser_args,
+        profile,
+        headless: args.headless,
+        url: args.url.clone(),
+        timeout: Duration::from_secs(args.timeout),
+        proxy: flags::proxy_url(ctx.listener),
+        spki_pin: pin,
+        extra_env,
+        clock: ctx.clock.clone(),
+    });
+    Ok((session, advice))
+}
+
+/// A failed session as the command's error.
+fn launch_error(error: &LaunchError, removed: bool) -> CommandError {
+    let mut message = error.to_string();
+    if !removed {
+        message.push_str("; the profile directory could not be removed");
+    }
+    match error {
+        LaunchError::SandboxUnavailable { .. } => {
+            system("browser-sandbox-unavailable", message, SANDBOX_FIX)
+        }
+        LaunchError::SandboxOff(_) => system("browser-sandbox-off", message, SANDBOX_FIX),
+        LaunchError::Spawn { .. } => system("browser-start-failed", message, "teapot doctor"),
+        LaunchError::Exited { .. } => system("browser-exited", message, "teapot doctor"),
+        LaunchError::Cdp(_) => system("browser-devtools", message, "teapot doctor"),
+    }
+}
+
+fn finish(
+    result: Result<BrowserClosed, (LaunchError, bool)>,
+    advice: Vec<Advice>,
+) -> Result<Reply<BrowserClosed>, CommandError> {
+    let closed = result.map_err(|(e, removed)| launch_error(&e, removed))?;
+    if let Some(error) = closed.page.as_ref().and_then(|p| p.error.clone()) {
+        let url = closed.page.as_ref().map_or("", |p| p.url.as_str());
+        return Err(system(
+            "page-load-failed",
+            format!("the browser did not load {url}: {error}"),
+            "teapot proxy status (is the target reachable through the proxy?)",
+        ));
+    }
+    let mut reply = Reply::new(closed);
+    for a in advice {
+        reply = reply.advise(a);
+    }
+    if !reply.value.profile_removed {
+        let line = format!(
+            "the profile {} could not be removed; the next launch sweeps it",
+            reply.value.launched.profile
+        );
+        reply = reply.advise(Advice::new(AdviceLevel::Warn, "profile-left", line));
+    }
+    if !reply.value.sandbox.verified {
+        let detail = reply.value.sandbox.detail.clone();
+        reply = reply.advise(Advice::new(AdviceLevel::Info, "sandbox-unverified", detail));
+    }
+    Ok(reply.next("teapot proxy status"))
+}
+
+impl StreamHandler<EngineCtx> for Browser {
+    fn run(
+        ctx: &EngineCtx,
+        args: BrowserArgs,
+        mut items: Items<'_, BrowserLaunched>,
+    ) -> impl Future<Output = Result<Reply<BrowserClosed>, CommandError>> + Send {
+        let prepared = prepare(ctx, &args);
+        async move {
+            let (mut session, advice) = prepared?;
+            let cx = Cx::current().ok_or_else(|| {
+                CommandError::system(
+                    reason::INTERNAL,
+                    "the browser handler has no runtime context",
+                )
+            })?;
+            loop {
+                while let Some(event) = session.try_next() {
+                    match event {
+                        SessionEvent::Launched(launched) => {
+                            // A gone client cancels this future; nothing to do here.
+                            let _ = items.send(&launched);
+                        }
+                        SessionEvent::Done(result) => return finish(*result, advice),
+                    }
+                }
+                if session.vanished() {
+                    return Err(CommandError::system(
+                        "browser-thread-lost",
+                        "the browser's thread ended without a result",
+                    ));
+                }
+                sleep(cx.now(), POLL).await;
+            }
+        }
+    }
+}
+
+// ---- doctor ---------------------------------------------------------------
+
+fn outcome(status: CheckStatus, detail: impl Into<String>, fix: Option<&str>) -> Outcome {
+    Outcome {
+        status,
+        detail: detail.into(),
+        fix: fix.map(str::to_owned),
+    }
+}
+
+/// Doctor's `browser`: a Chromium-based browser was found, and its version.
+#[derive(Debug, Clone, Copy)]
+pub struct BrowserCheck;
+
+impl Check for BrowserCheck {
+    fn id(&self) -> &'static str {
+        "browser"
+    }
+
+    fn run(&self, cx: &DoctorCx) -> Outcome {
+        let Some(found) = discover::discover(&cx.env) else {
+            return outcome(
+                CheckStatus::Warn,
+                "no Chromium, Chrome, Brave or Edge found; teapot browser and the browser crawl cannot run (HTTP mode works)",
+                Some(NOT_FOUND_FIX),
+            );
+        };
+        let exe = found.executable.display();
+        match cx.system.version_of(&found.executable) {
+            Ok(version) => outcome(
+                CheckStatus::Ok,
+                format!("{version} at {exe} (found by {})", found.found_by.as_str()),
+                None,
+            ),
+            Err(why) => outcome(
+                CheckStatus::Warn,
+                format!("{exe} was found but `--version` failed: {why}"),
+                Some("check that it runs: <browser> --version"),
+            ),
+        }
+    }
+}
+
+/// Doctor's `browser-sandbox`: the found browser starts its sandbox. A
+/// headless start on `about:blank`; every renderer must run seccomp mode 2.
+#[derive(Debug, Clone, Copy)]
+pub struct BrowserSandboxCheck;
+
+impl Check for BrowserSandboxCheck {
+    fn id(&self) -> &'static str {
+        "browser-sandbox"
+    }
+
+    fn run(&self, cx: &DoctorCx) -> Outcome {
+        let Some(found) = discover::discover(&cx.env) else {
+            return outcome(
+                CheckStatus::Warn,
+                "not checked: no browser found",
+                Some(NOT_FOUND_FIX),
+            );
+        };
+        match cx.system.browser_sandbox(&found.executable, &cx.env) {
+            Ok(report) if report.verified => outcome(
+                CheckStatus::Ok,
+                format!("{}: {}", found.executable.display(), report.detail),
+                None,
+            ),
+            Ok(report) => outcome(
+                CheckStatus::Warn,
+                format!(
+                    "{}: {}; teapot browser launches it, but the sandbox was not confirmed",
+                    found.executable.display(),
+                    report.detail
+                ),
+                Some("run teapot doctor again; if it stays, report it"),
+            ),
+            Err(why) => outcome(
+                CheckStatus::Warn,
+                format!(
+                    "{} did not start with its sandbox, so teapot browser will refuse to run it: {why}",
+                    found.executable.display()
+                ),
+                Some(SANDBOX_FIX),
+            ),
+        }
+    }
+}
+
+/// Directories that do not exist yet, from `leaf` up: what a probe made and
+/// must remove again, so doctor changes nothing on disk.
+fn missing_dirs(leaf: &Path) -> Vec<PathBuf> {
+    leaf.ancestors()
+        .take_while(|p| std::fs::symlink_metadata(p).is_err())
+        .map(Path::to_owned)
+        .collect()
+}
+
+/// Starts `executable` headless on `about:blank` with a throwaway profile
+/// and reports its renderers' sandbox. Nothing is left on disk: the profile
+/// is removed, and so is every directory the probe had to make.
+///
+/// # Errors
+///
+/// Why the browser did not run with its sandbox.
+pub fn probe_sandbox(executable: &Path, env: &Env) -> Result<SandboxReport, String> {
+    let cache = dirs::cache_dir(env).map_err(|e| e.to_string())?;
+    let made = missing_dirs(&profile::profiles_dir(&cache));
+    let result = probe_in(executable, &cache, SystemClock::shared());
+    for dir in made {
+        let _ = std::fs::remove_dir(dir);
+    }
+    result
+}
+
+fn probe_in(executable: &Path, cache: &Path, clock: SharedClock) -> Result<SandboxReport, String> {
+    let profile = Profile::create(cache).map_err(|e| e.to_string())?;
+    // Nothing is fetched: about:blank, and a proxy port nothing listens on
+    // (9, discard), so a background request goes nowhere.
+    let proxy = std::net::SocketAddr::from(([127, 0, 0, 1], 9));
+    let pin = spki_pin(b"teapot doctor");
+    let args = flags::chromium_args(&FlagInput {
+        profile: &profile.user_data_dir(),
+        proxy,
+        spki_pin: &pin,
+        headless: true,
+        extra: &[],
+        url: None,
+    })
+    .map_err(|e| e.to_string())?;
+    let session = Session::start(SessionSpec {
+        executable: executable.to_owned(),
+        found_by: discover::FoundBy::Path,
+        args,
+        profile,
+        headless: true,
+        url: Some("data:text/html,<title>teapot</title>".to_owned()),
+        timeout: PROBE_TIMEOUT,
+        proxy: flags::proxy_url(proxy),
+        spki_pin: pin,
+        extra_env: Vec::new(),
+        clock,
+    });
+    for event in session.wait() {
+        if let SessionEvent::Done(result) = event {
+            return match *result {
+                Ok(closed) => Ok(closed.sandbox),
+                Err((e, _)) => Err(e.to_string()),
+            };
+        }
+    }
+    Err("the probe ended without a result".to_owned())
+}
+
+#[cfg(test)]
+mod tests;

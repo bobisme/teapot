@@ -7,6 +7,7 @@ Intercepting proxy and web security testing from the terminal
 Usage: teapot [OPTIONS] <COMMAND>
 
 Commands:
+  browser   Launch a browser that uses the proxy and trusts the CA
   ca        export, install, regenerate, show
   config    get, list, path, reload, set, unset
   doctor    Check the installation and say what is wrong
@@ -15,6 +16,7 @@ Commands:
   pass      attach, check, detach, show
   projects  backup, init, list, remove, show, verify
   proxy     capture, start, status, stop
+  run       Run a command with the proxy and CA variables set
   version   Show the version and build details for bug reports
   help      Print this message or the help of the given subcommand(s)
 

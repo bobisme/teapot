@@ -32,13 +32,16 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 
 use serde_json::Value;
+use teapot_api::commands::browser as browser_api;
 use teapot_api::commands::proxy::{self as proxy_api, ProxyStartArgs};
+use teapot_api::commands::run as run_api;
 use teapot_api::registry::{
     Client, ClientKind, CommandError, CommandInfo, Confirmation, Envelope, ItemSink, Registry,
     Request, reason,
 };
 use teapot_api::socket::discovery::DiscoveryConfig;
 use teapot_engine::commands::proxy::{self, FoundEngine, StartRequest};
+use teapot_engine::commands::run as engine_run;
 use teapot_store::project::{ProjectDir, ProjectError};
 use time::OffsetDateTime;
 
@@ -160,6 +163,34 @@ impl Backend for SocketBackend {
         call: &Call,
         items: &mut (dyn ItemSink + Send),
     ) -> Result<Envelope, CommandError> {
+        call_engine(&self.dir, &mut self.found, call, items)
+    }
+}
+
+/// bn-1a5: `browser` and `run` start an engine when none runs.
+#[must_use]
+pub fn starts_engine(command: &str) -> bool {
+    command == browser_api::NAME || command == run_api::NAME
+}
+
+/// One call to the engine over its socket.
+fn call_engine(
+    dir: &ProjectDir,
+    found: &mut FoundEngine,
+    call: &Call,
+    items: &mut (dyn ItemSink + Send),
+) -> Result<Envelope, CommandError> {
+    // bn-1a5: `--pass`/`--enforce` on `browser` and `run` are checked
+    // against the running engine; `run` runs its command in this process.
+    if starts_engine(&call.command) {
+        let (pass, enforce) = engine_run::start_flags(&call.args);
+        engine_run::check_start_flags(found, pass.as_deref(), enforce)?;
+    }
+    if call.command == run_api::NAME {
+        let env: teapot_core::dirs::Env = std::env::vars_os().collect();
+        return engine_run::execute(found, &call.args, call.confirmation, &env, items);
+    }
+    {
         // The engine runs elsewhere: a relative `--pass` means the caller's
         // working directory, so `proxy start` compares it absolute.
         let mut args = call.args.clone();
@@ -181,15 +212,53 @@ impl Backend for SocketBackend {
         {
             *output = cwd.join(output.as_str()).to_string_lossy().into_owned();
         }
-        let envelope =
-            self.found
-                .connection
-                .call(&call.command, &args, call.confirmation, items)?;
+        let envelope = found
+            .connection
+            .call(&call.command, &args, call.confirmation, items)?;
         if call.command == proxy_api::STOP {
-            proxy::finish_stop(&self.dir, &self.found, &call.args, envelope)
+            proxy::finish_stop(dir, found, &call.args, envelope)
         } else {
             Ok(envelope)
         }
+    }
+}
+
+/// bn-1a5: `browser` or `run` with no engine running: one is started
+/// through `proxy start --detach`, used, and stopped again.
+#[derive(Debug, Clone)]
+pub struct Launching {
+    project: Option<PathBuf>,
+}
+
+impl Launching {
+    /// For `--project` `project`.
+    #[must_use]
+    pub const fn new(project: Option<PathBuf>) -> Self {
+        Self { project }
+    }
+}
+
+impl Backend for Launching {
+    fn invoke(
+        &mut self,
+        call: &Call,
+        items: &mut (dyn ItemSink + Send),
+    ) -> Result<Envelope, CommandError> {
+        let env: teapot_core::dirs::Env = std::env::vars_os().collect();
+        let (pass, enforce) = engine_run::start_flags(&call.args);
+        let mut engine = engine_run::EngineFor::reach(&engine_run::Reach {
+            project: self.project.as_deref(),
+            env: &env,
+            pass,
+            enforce,
+        })?;
+        let result = call_engine(&engine.dir, &mut engine.found, call, items);
+        let started = engine.started;
+        let stop_failed = engine.finish();
+        result.map(|mut envelope| {
+            engine_run::mark_engine_started(&mut envelope, started, stop_failed);
+            envelope
+        })
     }
 }
 
@@ -251,7 +320,7 @@ pub fn select(
     if let Some(engine) = engines.connect(project)? {
         return Ok(engine);
     }
-    if info.spec().runs_offline() || info.name() == proxy_api::START {
+    if info.spec().runs_offline() || info.name() == proxy_api::START || starts_engine(info.name()) {
         offline()
     } else {
         Err(CommandError::system(

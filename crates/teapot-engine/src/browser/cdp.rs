@@ -1,3 +1,515 @@
 //! CDP over `--remote-debugging-pipe` (NUL-separated JSON on fds 3 and 4).
 //!
+//! Chromium reads commands on its fd 3 and writes replies and events on its
+//! fd 4, each message one JSON object followed by a NUL byte (plan 9.1;
+//! `spikes/s5/cdp.py` is the reference). No WebSocket client and no
+//! automation crate. Everything here blocks, and runs on a plain thread: a
+//! reader thread splits the incoming stream into messages, and [`Cdp`]
+//! sends commands and waits for their replies with a deadline read from the
+//! engine's clock.
+//!
+//! The child's fds 3 and 4 are set by the launcher (see `launch.rs`): the
+//! pipe ends arrive as its standard input and output and a `/bin/sh`
+//! trampoline moves them, so no `unsafe` `pre_exec` is needed.
+//!
+//! Bounds: one message is at most [`MAX_MESSAGE`] bytes; at most
+//! [`MAX_EVENTS`] unrequested events are kept (the oldest go first).
+//!
 //! Owner: bn-1a5.
+
+use std::collections::VecDeque;
+use std::io::{self, PipeReader, PipeWriter, Read as _, Write as _};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use teapot_api::commands::browser::PageLoad;
+
+use crate::clock::SharedClock;
+
+/// The largest message read from the browser.
+pub const MAX_MESSAGE: usize = 32 * 1024 * 1024;
+
+/// Events kept while waiting for a reply.
+pub const MAX_EVENTS: usize = 1024;
+
+/// A CDP exchange failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CdpError {
+    /// The browser closed its end (it exited).
+    #[error("the browser closed the DevTools pipe")]
+    Closed,
+    /// No reply in time.
+    #[error("the browser did not answer {0} in time")]
+    Timeout(String),
+    /// A message was too large or not JSON.
+    #[error("the browser sent a bad DevTools message: {0}")]
+    BadMessage(String),
+    /// The command failed in the browser.
+    #[error("{method} failed: {message}")]
+    Failed {
+        /// The command.
+        method: String,
+        /// The browser's error.
+        message: String,
+    },
+    /// Writing to the pipe failed.
+    #[error("writing to the DevTools pipe failed: {0}")]
+    Write(String),
+}
+
+/// Splits NUL-separated messages off `reader` and sends each, parsed, to
+/// `tx`, until the pipe ends or a message breaks the bound.
+fn read_loop(mut reader: PipeReader, tx: &mpsc::Sender<Result<Value, CdpError>>) {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = vec![0_u8; 64 * 1024];
+    loop {
+        let n = match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => {
+                let _ = tx.send(Err(CdpError::Closed));
+                return;
+            }
+            Ok(n) => n,
+        };
+        buf.extend_from_slice(&chunk[..n]);
+        while let Some(end) = buf.iter().position(|b| *b == 0) {
+            let message: Vec<u8> = buf.drain(..=end).collect();
+            let parsed = serde_json::from_slice::<Value>(&message[..end])
+                .map_err(|e| CdpError::BadMessage(e.to_string()));
+            if tx.send(parsed).is_err() {
+                return;
+            }
+        }
+        if buf.len() > MAX_MESSAGE {
+            let _ = tx.send(Err(CdpError::BadMessage(format!(
+                "a message is larger than {MAX_MESSAGE} bytes"
+            ))));
+            return;
+        }
+    }
+}
+
+/// A `DevTools` session over the pipe.
+pub struct Cdp {
+    writer: Option<PipeWriter>,
+    rx: Receiver<Result<Value, CdpError>>,
+    events: VecDeque<Value>,
+    next_id: u64,
+    clock: SharedClock,
+    reader: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for Cdp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cdp")
+            .field("next_id", &self.next_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Cdp {
+    /// A session writing commands to `writer` (the browser's fd 3) and
+    /// reading from `reader` (its fd 4).
+    #[must_use]
+    pub fn new(writer: PipeWriter, reader: PipeReader, clock: SharedClock) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let reader = std::thread::Builder::new()
+            .name("teapot-cdp-reader".to_owned())
+            .spawn(move || read_loop(reader, &tx))
+            .ok();
+        Self {
+            writer: Some(writer),
+            rx,
+            events: VecDeque::new(),
+            next_id: 0,
+            clock,
+            reader,
+        }
+    }
+
+    /// Sends one command; returns its ID.
+    ///
+    /// # Errors
+    ///
+    /// [`CdpError::Write`] when the pipe is gone.
+    pub fn send(
+        &mut self,
+        method: &str,
+        params: &Value,
+        session: Option<&str>,
+    ) -> Result<u64, CdpError> {
+        self.next_id += 1;
+        let mut message = json!({"id": self.next_id, "method": method, "params": params});
+        if let (Some(session), Value::Object(map)) = (session, &mut message) {
+            map.insert("sessionId".to_owned(), Value::String(session.to_owned()));
+        }
+        let mut bytes = message.to_string().into_bytes();
+        bytes.push(0);
+        let writer = self.writer.as_mut().ok_or(CdpError::Closed)?;
+        writer
+            .write_all(&bytes)
+            .map_err(|e| CdpError::Write(e.to_string()))?;
+        Ok(self.next_id)
+    }
+
+    fn remaining(&self, deadline: Duration) -> Option<Duration> {
+        deadline
+            .checked_sub(self.clock.monotonic())
+            .filter(|d| !d.is_zero())
+    }
+
+    fn recv(&self, deadline: Duration, what: &str) -> Result<Value, CdpError> {
+        let left = self
+            .remaining(deadline)
+            .ok_or_else(|| CdpError::Timeout(what.to_owned()))?;
+        match self.rx.recv_timeout(left) {
+            Ok(message) => message,
+            Err(RecvTimeoutError::Timeout) => Err(CdpError::Timeout(what.to_owned())),
+            Err(RecvTimeoutError::Disconnected) => Err(CdpError::Closed),
+        }
+    }
+
+    fn keep_event(&mut self, event: Value) {
+        if self.events.len() >= MAX_EVENTS {
+            self.events.pop_front();
+        }
+        self.events.push_back(event);
+    }
+
+    /// Sends a command and waits up to `timeout` for its result.
+    ///
+    /// # Errors
+    ///
+    /// [`CdpError`]: the pipe closed, the time ran out, or the browser
+    /// answered with an error.
+    pub fn call(
+        &mut self,
+        method: &str,
+        params: &Value,
+        session: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Value, CdpError> {
+        let deadline = self.clock.monotonic() + timeout;
+        let id = self.send(method, params, session)?;
+        loop {
+            let message = self.recv(deadline, method)?;
+            if message.get("id").and_then(Value::as_u64) == Some(id) {
+                if let Some(error) = message.get("error") {
+                    return Err(CdpError::Failed {
+                        method: method.to_owned(),
+                        message: error
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .map_or_else(|| error.to_string(), str::to_owned),
+                    });
+                }
+                return Ok(message.get("result").cloned().unwrap_or(Value::Null));
+            }
+            if message.get("method").is_some() {
+                self.keep_event(message);
+            }
+        }
+    }
+
+    /// Waits up to `timeout` for the event `method` of `session`.
+    ///
+    /// # Errors
+    ///
+    /// [`CdpError::Timeout`] or [`CdpError::Closed`].
+    pub fn wait_event(
+        &mut self,
+        method: &str,
+        session: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Value, CdpError> {
+        let matches = |m: &Value| {
+            m.get("method").and_then(Value::as_str) == Some(method)
+                && (session.is_none() || m.get("sessionId").and_then(Value::as_str) == session)
+        };
+        if let Some(at) = self.events.iter().position(matches) {
+            return Ok(self.events.remove(at).unwrap_or(Value::Null));
+        }
+        let deadline = self.clock.monotonic() + timeout;
+        loop {
+            let message = self.recv(deadline, method)?;
+            if matches(&message) {
+                return Ok(message);
+            }
+            if message.get("method").is_some() {
+                self.keep_event(message);
+            }
+        }
+    }
+
+    /// Asks the browser to close (`Browser.close`), without waiting.
+    pub fn close_browser(&mut self) {
+        let _ = self.send("Browser.close", &json!({}), None);
+    }
+}
+
+impl Drop for Cdp {
+    fn drop(&mut self) {
+        // Closing our write end is what a browser sees as the end of the
+        // session; the reader thread ends when the browser's end closes.
+        self.writer = None;
+        if let Some(reader) = self.reader.take()
+            && reader.is_finished()
+        {
+            let _ = reader.join();
+        }
+    }
+}
+
+/// The script that reads the loaded page.
+const PAGE_SCRIPT: &str = "JSON.stringify({href: location.href, title: document.title})";
+
+/// Opens `url` in a new tab and reads its final address and title.
+///
+/// The spike sequence (plan 9.1): create target, attach with `flatten`,
+/// navigate, wait for the load event, evaluate. A navigation the browser
+/// refused (a certificate error, an unreachable host) is a [`PageLoad`]
+/// with `error` set, not an `Err`.
+///
+/// # Errors
+///
+/// [`CdpError`] when the session itself fails.
+pub fn load_page(cdp: &mut Cdp, url: &str, timeout: Duration) -> Result<PageLoad, CdpError> {
+    let step = timeout;
+    let target = cdp.call(
+        "Target.createTarget",
+        &json!({"url": "about:blank"}),
+        None,
+        step,
+    )?;
+    let target_id = target
+        .get("targetId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| CdpError::BadMessage("Target.createTarget gave no targetId".to_owned()))?
+        .to_owned();
+    let attached = cdp.call(
+        "Target.attachToTarget",
+        &json!({"targetId": target_id, "flatten": true}),
+        None,
+        step,
+    )?;
+    let session = attached
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| CdpError::BadMessage("Target.attachToTarget gave no sessionId".to_owned()))?
+        .to_owned();
+    cdp.call("Page.enable", &json!({}), Some(&session), step)?;
+    let navigated = cdp.call("Page.navigate", &json!({"url": url}), Some(&session), step)?;
+    let mut page = PageLoad {
+        url: url.to_owned(),
+        href: None,
+        title: None,
+        error: navigated
+            .get("errorText")
+            .and_then(Value::as_str)
+            .filter(|e| !e.is_empty())
+            .map(str::to_owned),
+    };
+    if page.error.is_some() {
+        return Ok(page);
+    }
+    cdp.wait_event("Page.loadEventFired", Some(&session), timeout)?;
+    let evaluated = cdp.call(
+        "Runtime.evaluate",
+        &json!({"expression": PAGE_SCRIPT, "returnByValue": true}),
+        Some(&session),
+        step,
+    )?;
+    let facts = evaluated
+        .pointer("/result/value")
+        .and_then(Value::as_str)
+        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .unwrap_or(Value::Null);
+    page.href = facts.get("href").and_then(Value::as_str).map(str::to_owned);
+    page.title = facts
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Ok(page)
+}
+
+/// A connected pair of pipes for one browser.
+#[derive(Debug)]
+pub struct Pipes {
+    /// The browser's fd 3 (it reads commands): its standard input at spawn.
+    pub child_commands: PipeReader,
+    /// The browser's fd 4 (it writes messages): its standard output at
+    /// spawn.
+    pub child_messages: PipeWriter,
+    /// Our end for commands.
+    pub commands: PipeWriter,
+    /// Our end for messages.
+    pub messages: PipeReader,
+}
+
+/// Two fresh pipes.
+///
+/// # Errors
+///
+/// The system's error.
+pub fn pipes() -> io::Result<Pipes> {
+    let (child_commands, commands) = io::pipe()?;
+    let (messages, child_messages) = io::pipe()?;
+    Ok(Pipes {
+        child_commands,
+        child_messages,
+        commands,
+        messages,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead as _, BufReader};
+
+    use super::*;
+    use crate::clock::SystemClock;
+
+    /// A scripted browser on the other ends of the pipes: answers each
+    /// command by method, and fires the load event after `Page.navigate`.
+    fn fake_browser(pipes: Pipes, nav_error: Option<&'static str>) -> JoinHandle<Vec<String>> {
+        let Pipes {
+            child_commands,
+            mut child_messages,
+            ..
+        } = pipes;
+        std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let mut reader = BufReader::new(child_commands);
+            loop {
+                let mut raw = Vec::new();
+                if reader.read_until(0, &mut raw).unwrap_or(0) == 0 {
+                    return seen;
+                }
+                raw.pop();
+                let msg: Value = serde_json::from_slice(&raw).expect("json");
+                let method = msg["method"].as_str().expect("method").to_owned();
+                seen.push(method.clone());
+                let id = msg["id"].clone();
+                let session = msg.get("sessionId").cloned();
+                let mut out = Vec::new();
+                let result = match method.as_str() {
+                    "Target.createTarget" => json!({"targetId": "T1"}),
+                    "Target.attachToTarget" => json!({"sessionId": "S1"}),
+                    "Page.navigate" => {
+                        // An unrelated event first, to be kept aside.
+                        out.push(json!({"method": "Page.frameStartedLoading", "sessionId": "S1"}));
+                        nav_error.map_or_else(
+                            || json!({"frameId": "F"}),
+                            |e| json!({"frameId": "F", "errorText": e}),
+                        )
+                    }
+                    "Runtime.evaluate" => json!({"result": {"type": "string",
+                        "value": "{\"href\":\"https://t.test/\",\"title\":\"Hi\"}"}}),
+                    "Browser.close" => return seen,
+                    _ => json!({}),
+                };
+                let mut reply = json!({"id": id, "result": result});
+                if let Some(s) = session {
+                    reply["sessionId"] = s;
+                }
+                out.push(reply);
+                if method == "Page.navigate" && nav_error.is_none() {
+                    out.push(
+                        json!({"method": "Page.loadEventFired", "sessionId": "S1", "params": {}}),
+                    );
+                }
+                for m in out {
+                    let mut bytes = m.to_string().into_bytes();
+                    bytes.push(0);
+                    child_messages.write_all(&bytes).expect("write");
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn a_page_load_follows_the_spike_sequence() {
+        let pipes = pipes().expect("pipes");
+        let mut cdp = Cdp::new(
+            pipes.commands.try_clone().expect("w"),
+            pipes.messages.try_clone().expect("r"),
+            SystemClock::shared(),
+        );
+        let browser = fake_browser(pipes, None);
+        let page = load_page(&mut cdp, "https://t.test/", Duration::from_secs(30)).expect("load");
+        assert_eq!(page.title.as_deref(), Some("Hi"));
+        assert_eq!(page.href.as_deref(), Some("https://t.test/"));
+        assert_eq!(page.error, None);
+        cdp.close_browser();
+        drop(cdp);
+        let seen = browser.join().expect("join");
+        assert_eq!(
+            seen,
+            [
+                "Target.createTarget",
+                "Target.attachToTarget",
+                "Page.enable",
+                "Page.navigate",
+                "Runtime.evaluate",
+                "Browser.close"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_refused_navigation_is_reported_not_failed() {
+        let pipes = pipes().expect("pipes");
+        let mut cdp = Cdp::new(
+            pipes.commands.try_clone().expect("w"),
+            pipes.messages.try_clone().expect("r"),
+            SystemClock::shared(),
+        );
+        let browser = fake_browser(pipes, Some("net::ERR_CERT_AUTHORITY_INVALID"));
+        let page = load_page(&mut cdp, "https://t.test/", Duration::from_secs(30)).expect("load");
+        assert_eq!(
+            page.error.as_deref(),
+            Some("net::ERR_CERT_AUTHORITY_INVALID")
+        );
+        assert_eq!(page.title, None);
+        cdp.close_browser();
+        drop(cdp);
+        browser.join().expect("join");
+    }
+
+    #[test]
+    fn a_closed_pipe_and_a_silent_browser_are_errors() {
+        let pipes = pipes().expect("pipes");
+        let Pipes {
+            child_commands,
+            child_messages,
+            commands,
+            messages,
+        } = pipes;
+        let mut cdp = Cdp::new(commands, messages, SystemClock::shared());
+        // Silent: nobody answers.
+        let err = cdp
+            .call(
+                "Browser.getVersion",
+                &json!({}),
+                None,
+                Duration::from_millis(50),
+            )
+            .expect_err("timeout");
+        assert!(matches!(err, CdpError::Timeout(_)), "{err:?}");
+        // The browser goes away.
+        drop((child_commands, child_messages));
+        let err = cdp
+            .call(
+                "Browser.getVersion",
+                &json!({}),
+                None,
+                Duration::from_secs(30),
+            )
+            .expect_err("closed");
+        assert!(
+            matches!(err, CdpError::Closed | CdpError::Write(_)),
+            "{err:?}"
+        );
+    }
+}

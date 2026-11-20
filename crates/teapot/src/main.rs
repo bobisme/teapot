@@ -36,7 +36,7 @@ use crate::globals::Env;
 #[cfg(test)]
 use crate::route::NoEngine;
 use crate::route::{
-    Backend, Call, Engines, InProcess, Prompt, SocketEngines, Start, TerminalPrompt,
+    Backend, Call, Engines, InProcess, Launching, Prompt, SocketEngines, Start, TerminalPrompt,
 };
 
 fn main() -> ExitCode {
@@ -54,7 +54,8 @@ fn main() -> ExitCode {
         prompt.as_mut().map(|p| p as &mut dyn Prompt),
     );
     drop(prompt);
-    ExitCode::from(exit)
+    // bn-1a5: `teapot run` exits with its command's status.
+    ExitCode::from(teapot_engine::commands::run::child_exit_code().unwrap_or_else(|| exit.code()))
 }
 
 /// Every command the CLI shows, plus the hidden `debug` noun in debug builds.
@@ -136,6 +137,9 @@ fn run(
         // bn-6vy: with no engine, `proxy start` runs one from here.
         if info.name() == teapot_api::commands::proxy::START {
             Ok(Box::new(Start::new(project.clone(), args.to_vec())) as Box<dyn Backend>)
+        } else if route::starts_engine(info.name()) {
+            // bn-1a5: `browser` and `run` start an engine for themselves.
+            Ok(Box::new(Launching::new(project.clone())) as Box<dyn Backend>)
         } else {
             offline(project.clone())
         }
@@ -161,6 +165,14 @@ fn run(
         // The engine under playpen: its launcher prints the result.
         Ok(envelope) if !backend.prints_result() => envelope.exit,
         Err(e) if !backend.prints_result() => e.exit(),
+        // bn-1a5: `teapot run`'s command owns standard output and the
+        // terminal: its result goes to standard error, and only as JSON.
+        Ok(envelope) if info.name() == teapot_api::commands::run::NAME => {
+            if style.format == format::Format::Json {
+                let _ = format::write_envelope(stderr, &envelope, &style);
+            }
+            envelope.exit
+        }
         Ok(envelope) => {
             let document = info
                 .spec()

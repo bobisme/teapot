@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::exit_codes::{code, stderr, stdout};
 
-const IDS: [&str; 11] = [
+const IDS: [&str; 13] = [
     "platform",
     "reactor",
     "directories",
@@ -23,6 +23,8 @@ const IDS: [&str; 11] = [
     "disk",
     "playpen",
     "fds",
+    "browser",
+    "browser-sandbox",
 ];
 
 struct World {
