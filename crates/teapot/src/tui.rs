@@ -11,8 +11,16 @@
 //!    its log to the file and the in-app buffer only, never the terminal.
 //! 3. Either way the TUI then talks to the engine only through its control
 //!    socket (`teapot_tui::app::attach`), so both modes run the same code.
-//! 4. On quit, an engine started here is stopped (bn-1cq decides more:
-//!    leaving it running in the background, a lost terminal).
+//! 4. On quit (bn-1cq, plan 5.1): an attached TUI just detaches, and says how
+//!    many flows stay paused in the engine. An engine started here is
+//!    stopped when nothing was active; with paused flows, work in flight or
+//!    browsers the person chose: *stop everything* (paused flows are
+//!    forwarded unchanged, then the engine stops, with a `proxy.stop` audit
+//!    row from client `tui`), or *leave running*: the terminal is given
+//!    back and this process goes on as the headless engine (the paused
+//!    flows live in its memory, so it cannot be handed to another process)
+//!    until `teapot proxy stop` or SIGINT/SIGTERM. A lost terminal (SIGHUP)
+//!    is the same as leaving it running, without a question or a message.
 //!
 //! Under enforcement (plan 9.5) the supported way is the second one the
 //! plan names: `teapot proxy start --enforce --detach`, then `teapot`
@@ -30,12 +38,12 @@ use std::time::Duration;
 
 use teapot_api::commands::clients as clients_api;
 use teapot_api::commands::proxy::ProxyStartArgs;
-use teapot_api::registry::{ClientKind, CommandError, Exit};
+use teapot_api::registry::{ClientKind, CommandError, Confirmation, Exit, NoItems};
 use teapot_api::socket::dir::ProjectKey;
 use teapot_api::socket::discovery::DiscoveryConfig;
 use teapot_core::dirs::Env;
 use teapot_engine::commands::proxy::audit_start;
-use teapot_engine::commands::proxy::find_engine;
+use teapot_engine::commands::proxy::{engine_error, find_engine};
 use teapot_engine::engine::{self, EngineError, EngineOptions, Started, Stopped};
 use teapot_engine::obs::log::{Installer, LogError, LogOptions};
 use teapot_engine::policy_lock::StartPolicy;
@@ -46,6 +54,7 @@ use teapot_tui::app::App;
 use teapot_tui::app::attach::{Attachment, Endpoint};
 use teapot_tui::app::client::SharedClient;
 use teapot_tui::app::keymap::Keymap;
+use teapot_tui::app::quit::{Choice, QuitHandle};
 use teapot_tui::bridge::Bridge;
 use teapot_tui::bridge::store::DEFAULT_CAPACITY;
 use teapot_tui::overlays::command_values::CommandValues;
@@ -147,8 +156,47 @@ impl InProcess {
     /// # Errors
     ///
     /// The engine's own error when it stopped with one.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "the quit path stops through the socket; tests stop directly"
+        )
+    )]
     pub fn stop(mut self) -> Result<(), CommandError> {
         self.started.shutdown.request();
+        self.join()
+    }
+
+    /// Stops the engine through its control socket as this TUI, so the
+    /// engine's own command path writes the `proxy.stop` audit row (client
+    /// `tui`), then waits for it. When the socket refuses (a policy lock, a
+    /// busy engine) it asks for the shutdown directly and says so in the log.
+    ///
+    /// # Errors
+    ///
+    /// The engine's own error when it stopped with one.
+    pub fn stop_audited(mut self, endpoint: &Endpoint) -> Result<(), CommandError> {
+        let stopped = endpoint.call(
+            teapot_api::commands::proxy::STOP,
+            &serde_json::json!({}),
+            Confirmation::None,
+            &mut NoItems,
+        );
+        if let Err(e) = stopped {
+            tracing::warn!("proxy.stop through the control socket failed ({e}); stopping directly");
+            self.started.shutdown.request();
+        }
+        self.join()
+    }
+
+    /// Waits for the engine to stop on its own (`proxy stop`, SIGINT,
+    /// SIGTERM): the process is the headless engine until then.
+    ///
+    /// # Errors
+    ///
+    /// The engine's own error when it stopped with one.
+    pub fn wait(mut self) -> Result<(), CommandError> {
         self.join()
     }
 
@@ -290,11 +338,13 @@ fn start_here(
         })
         .map_err(|e| CommandError::system("thread-failed", e.to_string()))?;
     let Ok(started) = rx.recv_timeout(START_GUARD) else {
-        let why = match thread.join() {
-            Ok(Err(e)) => e.to_string(),
-            _ => "the engine did not start".to_owned(),
-        };
-        return Err(CommandError::system("engine-start-failed", why).with_fix("teapot doctor"));
+        // The engine's own error with its fix (an unwritable log, a bad
+        // config), as `proxy start` reports it; the terminal is not open yet.
+        return Err(match thread.join() {
+            Ok(Err(e)) => engine_error(e),
+            _ => CommandError::system("engine-start-failed", "the engine did not start")
+                .with_fix("teapot doctor"),
+        });
     };
     if let Some(buffer) = start.log {
         // The start-up summary `proxy start` prints, in the in-app log.
@@ -321,13 +371,13 @@ fn buffer_installer(buffer: &LogBuffer) -> Installer {
 
 /// Opens the TUI for `args`; returns the exit code.
 pub fn run(args: &TuiArgs, env: &Env, stderr: &mut dyn Write, style: &Style) -> Exit {
-    match run_inner(args, env) {
+    match run_inner(args, env, stderr) {
         Ok(()) => Exit::Success,
         Err(e) => crate::errors::report(stderr, &e, style),
     }
 }
 
-fn run_inner(args: &TuiArgs, env: &Env) -> Result<(), CommandError> {
+fn run_inner(args: &TuiArgs, env: &Env, stderr: &mut dyn Write) -> Result<(), CommandError> {
     let cwd = std::env::current_dir().map_err(|e| {
         CommandError::system(
             "no-working-directory",
@@ -357,19 +407,138 @@ fn run_inner(args: &TuiArgs, env: &Env) -> Result<(), CommandError> {
     let (bridge, feed) = Bridge::new(DEFAULT_CAPACITY);
     let attachment = Attachment::start(reached.endpoint.clone(), feed)?;
     let client = SharedClient::new(attachment.command_client());
-    let app = App::new(buffer)
+    let answer = QuitHandle::new();
+    watch_signals(&answer)?;
+    let mut app = App::new(buffer)
         .with_keymap(Keymap::load_user(teapot_tui::app::actions::ACTIONS, env))
         .with_bridge(bridge)
         .with_client(client.clone())
         .with_filter_values(CommandValues::new(client))
         .with_selection(attachment.selection())
         .with_tail_filter(attachment.tail_filter());
-    let shown = render_backend::run(app)
-        .map_err(|e| CommandError::system("terminal-failed", e.to_string()));
+    app = if reached.engine.is_some() {
+        // The engine is ours: quitting asks what to do with it (bn-1cq).
+        app.with_owned_engine(answer.clone())
+    } else {
+        app.with_quit_handle(answer.clone())
+    };
+    let shown = render_backend::run(app);
     drop(attachment);
-    // bn-1cq: ask before stopping an engine with work in flight; keep it on SIGHUP.
-    let stopped = reached.engine.map_or(Ok(()), InProcess::stop);
-    shown.and(stopped)
+    // A lost terminal or a termination signal ended the loop: whatever the
+    // terminal library said about its own restore does not matter.
+    let signalled = answer.lost() || answer.terminated();
+    let shown = if signalled { Ok(()) } else { shown };
+    let Some(engine) = reached.engine else {
+        // Attached: the engine and the other clients are untouched.
+        if !signalled {
+            say_paused_stay(&reached.endpoint, stderr);
+        }
+        return finish(shown, Ok(()));
+    };
+    if answer.lost() {
+        // The terminal is gone: nothing to ask or restore. The engine goes on.
+        tracing::info!(
+            "terminal lost (SIGHUP): the TUI detached and the engine keeps running headless"
+        );
+        return finish(shown, engine.wait());
+    }
+    if answer.terminated() {
+        // SIGINT or SIGTERM: the engine's own handler is shutting it down.
+        return finish(shown, engine.wait());
+    }
+    if shown.is_ok() && answer.choice() == Some(Choice::Leave) {
+        let paused = engine.started.engine.intercept.queue().len();
+        let _ = writeln!(
+            stderr,
+            "teapot: leaving the engine running in this process (pid {}, {paused} paused flows stay paused); \
+             stop it with `teapot proxy stop` or Ctrl-C",
+            std::process::id()
+        );
+        return finish(shown, engine.wait());
+    }
+    // Stop everything, or nothing was active, or the terminal failed.
+    let stopped = stop_everything(engine, &reached.endpoint, stderr);
+    finish(shown, stopped)
+}
+
+/// Has the signals the TUI must not die of set the handle's flags (the
+/// terminal library's own handling is off, see `render_backend::run`). The
+/// flags stay registered for the life of the process, so a SIGHUP after the
+/// TUI has ended does not kill an engine that goes on without a terminal.
+fn watch_signals(handle: &QuitHandle) -> Result<(), CommandError> {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    let failed = |e: std::io::Error| CommandError::system("signals-failed", e.to_string());
+    signal_hook::flag::register(SIGHUP, handle.hangup_flag()).map_err(failed)?;
+    signal_hook::flag::register(SIGINT, handle.terminate_flag()).map_err(failed)?;
+    signal_hook::flag::register(SIGTERM, handle.terminate_flag()).map_err(failed)?;
+    Ok(())
+}
+
+/// Quitting an engine this TUI owns: paused flows are forwarded unchanged
+/// (a quit must not leave a client hanging, and a dropped request would be
+/// lost work), then the engine stops through its control path, which writes
+/// the `proxy.stop` audit row for client `tui`.
+fn stop_everything(
+    engine: InProcess,
+    endpoint: &Endpoint,
+    stderr: &mut dyn Write,
+) -> Result<(), CommandError> {
+    let ctx = &engine.started.engine;
+    let before = flows_finished(ctx);
+    let released = ctx.intercept.queue().release_all(true);
+    if released > 0 {
+        // Let the released flows finish their exchange: stopping at once
+        // would cut them off. Bounded, so a stuck upstream cannot hold the
+        // quit for long.
+        let began = std::time::Instant::now();
+        while flows_finished(ctx) < before + released as u64 && began.elapsed() < RELEASE_DRAIN {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = writeln!(
+            stderr,
+            "teapot: {released} paused flows were forwarded unchanged"
+        );
+    }
+    engine.stop_audited(endpoint)
+}
+
+/// How long a quit waits for released flows to finish.
+const RELEASE_DRAIN: Duration = Duration::from_secs(10);
+
+/// Flows that have ended, whatever the outcome.
+fn flows_finished(ctx: &teapot_engine::engine::EngineCtx) -> u64 {
+    let flows = ctx.health().counters.flows;
+    flows.completed + flows.client_gone + flows.upstream_failed + flows.timed_out + flows.refused
+}
+
+/// The terminal's error comes first.
+fn finish(
+    shown: Result<(), render_backend::ProgramError>,
+    stopped: Result<(), CommandError>,
+) -> Result<(), CommandError> {
+    shown
+        .map_err(|e| CommandError::system("terminal-failed", e.to_string()))
+        .and(stopped)
+}
+
+/// Says how many flows stay paused in the engine this TUI only attached to.
+fn say_paused_stay(endpoint: &Endpoint, stderr: &mut dyn Write) {
+    let paused = endpoint
+        .call(
+            "intercept.status",
+            &serde_json::json!({}),
+            Confirmation::None,
+            &mut NoItems,
+        )
+        .ok()
+        .and_then(|e| e.value.get("paused")?.as_u64())
+        .unwrap_or(0);
+    if paused > 0 {
+        let _ = writeln!(
+            stderr,
+            "teapot: {paused} flows stay paused in the engine (teapot intercept queue list)"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -378,7 +547,7 @@ mod tests {
     use std::net::{SocketAddr, TcpStream};
 
     use serde_json::json;
-    use teapot_api::registry::{CollectItems, Confirmation};
+    use teapot_api::registry::CollectItems;
     use teapot_testbed::server::Testbed;
     use teapot_tui::bridge::Bridge;
 
@@ -590,6 +759,116 @@ mod tests {
         assert_eq!(row.client, "tui");
         assert_eq!(row.exit_code, 0);
         here.engine.expect("engine").stop().expect("stopped");
+    }
+
+    fn call(endpoint: &Endpoint, command: &str, args: &serde_json::Value) -> serde_json::Value {
+        endpoint
+            .call(
+                command,
+                args,
+                Confirmation::None,
+                &mut CollectItems::default(),
+            )
+            .unwrap_or_else(|e| panic!("{command}: {e}"))
+            .value
+    }
+
+    /// bn-1cq: quitting with "stop everything" forwards the paused flow
+    /// unchanged (the client gets the origin's answer), stops the engine
+    /// and leaves a `proxy.stop` audit row for client `tui`.
+    #[test]
+    fn stop_everything_forwards_paused_flows_and_audits_the_stop() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let env = env_in(tmp.path());
+        let dir = project_in(tmp.path());
+        let testbed = Testbed::start().expect("testbed");
+        let origin = testbed.http_addr();
+        let here = reach(&dir, &env, None, &QUIET).expect("started here");
+        let proxy = here.engine.as_ref().expect("engine").started.listener;
+        call(
+            &here.endpoint,
+            "intercept.rules.add",
+            &json!({"filter": "method:GET"}),
+        );
+        call(&here.endpoint, "intercept.on", &json!({}));
+        let sender = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(proxy).expect("connect");
+            stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+            write!(
+                stream,
+                "GET http://{origin}/held HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"
+            )
+            .expect("write");
+            let mut reply = Vec::new();
+            let _ = stream.read_to_end(&mut reply);
+            String::from_utf8_lossy(&reply).into_owned()
+        });
+        let began = std::time::Instant::now();
+        while call(&here.endpoint, "intercept.status", &json!({}))["paused"] != 1 {
+            assert!(began.elapsed() < GUARD, "nothing was paused");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let mut said = Vec::new();
+        stop_everything(here.engine.expect("engine"), &here.endpoint, &mut said).expect("stopped");
+        assert!(
+            String::from_utf8_lossy(&said).contains("1 paused flows were forwarded"),
+            "{}",
+            String::from_utf8_lossy(&said)
+        );
+        let reply = sender.join().expect("sender");
+        // The origin answered (the testbed has no `/held`: 404 is its answer).
+        assert!(
+            reply.starts_with("HTTP/1.1 404"),
+            "forwarded unchanged: {reply}"
+        );
+        let conn = teapot_store::open::open_read(&dir).expect("open");
+        let rows = teapot_store::audit::recent(&conn, 50).expect("rows");
+        let row = rows
+            .iter()
+            .find(|r| r.command == "proxy.stop")
+            .unwrap_or_else(|| panic!("no proxy.stop row in {rows:?}"));
+        assert_eq!(row.client, "tui");
+        assert_eq!(row.exit_code, 0);
+        assert!(
+            teapot_store::lock::EngineLock::holder(&dir.lock_path())
+                .expect("lock")
+                .is_none(),
+            "the engine is gone"
+        );
+    }
+
+    /// bn-x5q6, bn-1cq: an in-process engine that cannot open its log does
+    /// not start; the error comes back (the terminal is not open yet) as a
+    /// failure with a fix, so the binary exits non-zero.
+    #[test]
+    fn a_start_that_cannot_open_its_log_fails_with_a_fix() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let env = env_in(tmp.path());
+        let dir = project_in(tmp.path());
+        // The state directory is a file, so no log file can be made in it.
+        std::fs::write(tmp.path().join("state"), b"not a directory").expect("file");
+        let buffer = LogBuffer::new(10);
+        let start = StartHere {
+            pass: None,
+            handle_signals: false,
+            log: Some(&buffer),
+        };
+        let err = reach(&dir, &env, None, &start).expect_err("no engine");
+        assert_ne!(err.exit(), Exit::Success);
+        assert!(err.fix().is_some(), "{err:?}");
+        assert!(
+            err.message().to_lowercase().contains("log"),
+            "the message names the log: {}",
+            err.message()
+        );
+        assert!(
+            teapot_store::lock::EngineLock::holder(&dir.lock_path())
+                .ok()
+                .flatten()
+                .is_none(),
+            "nothing runs"
+        );
     }
 
     #[test]

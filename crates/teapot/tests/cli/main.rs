@@ -30,3 +30,4 @@ mod rules;
 mod scope;
 mod snapshots;
 mod stop;
+mod tui_quit;

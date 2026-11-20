@@ -29,7 +29,7 @@ use std::time::Duration;
 use ftui_core::event::Event as FtuiEvent;
 use ftui_render::frame::Frame;
 use ftui_runtime::subscription::Subscription as RuntimeSubscription;
-use ftui_runtime::{App, ScreenMode};
+use ftui_runtime::{Program, ProgramConfig};
 
 use super::event::{self, Event};
 use super::subscription::{Adapted, Subscription};
@@ -126,10 +126,15 @@ pub enum ProgramError {
 ///
 /// [`ProgramError::Terminal`] when there is no usable terminal.
 pub fn run<M: Model>(model: M) -> Result<(), ProgramError> {
-    App::new(Adapter::new(model))
-        .screen_mode(ScreenMode::AltScreen)
+    // The terminal library's own signal handling is off: on SIGHUP, SIGINT or
+    // SIGTERM it restores the terminal and then exits the whole process, which
+    // would take an in-process engine (and its paused flows) with it. The
+    // binary registers the signals itself and the model quits on its own
+    // terms (`app::quit`, bn-1cq).
+    let config = ProgramConfig::fullscreen()
         .with_mouse()
-        .run()?;
+        .with_signal_interception(false);
+    Program::open(Adapter::new(model), config)?.run()?;
     Ok(())
 }
 
