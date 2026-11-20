@@ -19,12 +19,13 @@
 //!   revocation, playpen at the window end, the launcher passing on the
 //!   operator's SIGTERM;
 //! - stops itself [`SELF_STOP_LEAD`] before the pass's `valid_until`
-//!   ([`stop_before_window_end`]). playpen's window end is a timer (SIGTERM
-//!   38 ms after `valid_until` in spike 5), so a stop at `valid_until` would
-//!   race it; 2 s early plus the capped grace ends the engine before
-//!   playpen acts. bn-33l (M2) makes the self-stop engine-wide, enforced or
-//!   not, and reschedules it when a re-read moves `valid_until` earlier; it
-//!   reuses [`self_stop_delay`].
+//!   (`crate::gate::window::Window::self_stop`, bn-33l). playpen's window
+//!   end is a timer (SIGTERM 38 ms after `valid_until` in spike 5), so a
+//!   stop at `valid_until` would race it; 2 s early plus the capped grace
+//!   ends the engine before playpen acts. The self-stop of originated
+//!   traffic is engine-wide, enforced or not, and follows a re-read that
+//!   moves `valid_until` earlier; only under playpen does it also shut the
+//!   engine down.
 //!
 //! The marker only ever makes an engine stricter (relay forced to `block`,
 //! sandbox errors read as `egress-blocked`, an earlier stop), so an engine
@@ -32,20 +33,13 @@
 //!
 //! Owner: bn-wzw.
 
-use std::future::poll_fn;
 use std::path::{Path, PathBuf};
-use std::pin::pin;
-use std::task::Poll;
 use std::time::Duration;
 
-use asupersync::Cx;
-use asupersync::signal::ShutdownReceiver;
 use teapot_api::registry::Exit;
 use teapot_core::dirs::Env;
 use thiserror::Error;
 use time::OffsetDateTime;
-
-use crate::engine::EngineShutdown;
 
 /// Set by the launcher in the sandbox's environment: the socket directory it
 /// exposed. Its presence means "this process runs under playpen".
@@ -195,35 +189,6 @@ pub fn self_stop_message(valid_until: OffsetDateTime) -> String {
         "the pass's window ends at {at}; teapot stops itself {} s early, before playpen's SIGTERM",
         SELF_STOP_LEAD.as_secs()
     )
-}
-
-/// Waits `delay` of the runtime's time, then asks `shutdown` and returns the
-/// reason ([`self_stop_message`]). Returns `None` without asking when `stop`
-/// completes first (the engine is stopping for another reason).
-pub async fn stop_before_window_end(
-    cx: &Cx,
-    delay: Duration,
-    valid_until: OffsetDateTime,
-    shutdown: EngineShutdown,
-    mut stop: ShutdownReceiver,
-) -> Option<String> {
-    let mut sleep = pin!(asupersync::time::sleep(cx.now(), delay));
-    let mut stopped = pin!(async move { stop.wait().await });
-    let fired = poll_fn(|task| {
-        if stopped.as_mut().poll(task).is_ready() {
-            return Poll::Ready(false);
-        }
-        sleep.as_mut().poll(task).map(|()| true)
-    })
-    .await;
-    if !fired || shutdown.is_requested() {
-        return None;
-    }
-    let message = self_stop_message(valid_until);
-    tracing::warn!("{message}");
-    eprintln!("teapot: {message}");
-    shutdown.request();
-    Some(message)
 }
 
 #[cfg(test)]

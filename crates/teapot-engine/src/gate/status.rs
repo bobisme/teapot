@@ -13,6 +13,7 @@ use serde::Serialize;
 
 use super::decide::{Gate, GateSettings, State, Stop, Waiting};
 use super::refusal::Refusal;
+use super::window::WindowStatus;
 use crate::stop::StopReason;
 
 /// The gate's state, as one word.
@@ -88,6 +89,9 @@ pub struct GateStatus {
     pub stop: Option<Stop>,
     /// A newer pass on disk that would widen: ignored until restart.
     pub newer_pass_waiting: Option<Waiting>,
+    /// The window end in force and the engine's self-stop before it
+    /// (bn-33l, `super::window`); `None` with no pass loaded.
+    pub window: Option<WindowStatus>,
     /// Refusals by code.
     pub refusals: BTreeMap<String, u64>,
     /// All refusals.
@@ -151,6 +155,7 @@ impl Gate {
             failed_path: None,
             stop: None,
             newer_pass_waiting: None,
+            window: None,
             refusals_total: refusals.values().sum(),
             refusals,
             off_pass: self.inner.off_pass.load(Ordering::Relaxed),
@@ -195,6 +200,7 @@ impl Gate {
                 status.watch = Some(bound.watch.status());
             }
         }
+        status.window = self.window_end().map(|until| WindowStatus::at(until, now));
         status.stop_reason = status
             .stop
             .as_ref()
