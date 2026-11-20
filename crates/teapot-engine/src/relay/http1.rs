@@ -78,6 +78,11 @@
 //! which is recorded as truncated; the flow stays captured
 //! (`streaming::BodyCapture`).
 //!
+//! The request body as sent (`request_sent`) is recorded as far as it was
+//! written upstream, not as far as the exchange asked (bn-1mko, `sent`): a
+//! piece an early answer, a failure or a timeout cut is recorded cut, and
+//! the body's end says the length written.
+//!
 //! Owner: bn-2g9.
 
 use std::future::Future;
@@ -136,6 +141,7 @@ use crate::upstream::pool::{RetryCheck, is_idempotent, may_retry_on_fresh};
 use crate::upstream::resolve::Resolve;
 use crate::websocket::{self, WsEnd};
 
+mod sent;
 mod upload;
 
 /// Most request bytes kept for a retry on a fresh connection; a longer
@@ -538,6 +544,9 @@ struct Flight<St> {
     /// A final response arrived while the request body was still being
     /// streamed: the client connection closes with a lingering close.
     upload_cut: bool,
+    /// bn-1mko: the request body bytes written upstream, so the request as
+    /// sent records exactly those (`sent`).
+    sent: sent::SentBody,
 }
 
 struct Http1<'a, S, R, D: Dial> {
@@ -644,6 +653,7 @@ where
             cause: Cause::None,
             unsent: Vec::new(),
             upload_cut: false,
+            sent: sent::SentBody::default(),
         };
         loop {
             let got = match fl.ex.wants() {
@@ -661,6 +671,12 @@ where
                 Got::Connect(head) if !self.inside_tunnel => return Next::Connect(head),
                 Got::Connect(_) => return self.connect_inside_tunnel().await,
             };
+            // bn-1mko: a write that settled (its rest written or dropped)
+            // lets the events held for it be recorded, before the input
+            // that settled it.
+            if fl.unsent.is_empty() && fl.sent.holds() {
+                Self::record_sent(self.cx, self.ctx.relay.capture_give_up, &mut fl).await;
+            }
             let mut actions = fl.ex.handle(input);
             loop {
                 match self.perform(&mut fl, actions).await {
@@ -1166,6 +1182,7 @@ where
             other => return Some(other),
         }
         let bytes = std::mem::take(&mut fl.written);
+        fl.sent.resend();
         let written = self.write_upstream(fl, &bytes).await;
         fl.written = bytes;
         match written {
@@ -1192,7 +1209,8 @@ where
                     Self::capture(self.cx, self.ctx.relay.capture_give_up, fl, event).await;
                 }
                 Action::Dial(dial) => fl.dial = Some(*dial),
-                Action::WriteUpstream(bytes) => {
+                Action::WriteUpstream { bytes, body } => {
+                    fl.sent.queued(bytes.len(), &body);
                     fl.written_total += bytes.len() as u64;
                     if fl.written.len() + bytes.len() <= RETRY_KEEP {
                         fl.written.extend_from_slice(&bytes);
@@ -1287,6 +1305,7 @@ where
             upload::write_or_read(&mut leg.conn.stream, bytes, &mut written, &mut chunk, read),
         );
         let got = watched(self.cx, watch, Some(limit), write).await;
+        fl.sent.wrote(written);
         let rest = bytes.get(written..).unwrap_or_default();
         match got {
             Watched::Done(Err(revoked)) => match self.revoked(fl, &revoked).await {
@@ -1374,8 +1393,32 @@ where
         {
             fl.cause = Cause::Refused;
         }
+        // bn-1mko: the request as sent holds what was written. While the
+        // write in progress waits on the answer, its body events wait too;
+        // the flow's end settles them (nothing more is written after it).
+        if sent::SentBody::applies(&event) && !fl.unsent.is_empty() {
+            fl.sent.hold(event);
+            return;
+        }
+        if fl.sent.holds() && (fl.unsent.is_empty() || matches!(event, CaptureEvent::End(_))) {
+            Self::record_sent(cx, give_up, fl).await;
+        }
+        let Some(event) = fl.sent.settle(event) else {
+            return;
+        };
         let give_up = asupersync::time::sleep(cx.now(), give_up);
         let _ = fl.bodies.record(&mut fl.recorder, event, give_up).await;
+    }
+
+    /// Records the `request_sent` events held for a write, as far as it went
+    /// (`sent`).
+    async fn record_sent(cx: &Cx, give_up: Duration, fl: &mut Flight<D::Stream>) {
+        for event in fl.sent.take_held() {
+            if let Some(event) = fl.sent.settle(event) {
+                let give_up = asupersync::time::sleep(cx.now(), give_up);
+                let _ = fl.bodies.record(&mut fl.recorder, event, give_up).await;
+            }
+        }
     }
 
     // ----- early ends --------------------------------------------------------
@@ -1394,8 +1437,13 @@ where
             reason: "the connection was cancelled (teapot is stopping)".to_owned(),
             reply: None,
         });
-        for action in actions {
-            if let Action::Capture(event) = action {
+        let held = fl.sent.take_held().into_iter();
+        let events = actions.into_iter().filter_map(|action| match action {
+            Action::Capture(event) => Some(event),
+            _ => None,
+        });
+        for event in held.chain(events) {
+            if let Some(event) = fl.sent.settle(event) {
                 let _ = fl.recorder.record(event, std::future::ready(())).await;
             }
         }

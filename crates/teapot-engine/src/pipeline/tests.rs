@@ -135,7 +135,7 @@ impl Run {
         self.actions
             .iter()
             .filter_map(|a| match a {
-                Action::WriteUpstream(b) => Some(b.as_slice()),
+                Action::WriteUpstream { bytes, .. } => Some(bytes.as_slice()),
                 _ => None,
             })
             .flatten()
@@ -786,6 +786,53 @@ fn a_body_past_the_buffer_limit_cuts_over_to_streaming() {
     assert_eq!(run.end_state(), Some(FlowState::Complete));
 }
 
+/// bn-1mko: every upstream write says where its body data sits, and the
+/// data so marked, write after write, is the body as sent (framing, the
+/// head and the last chunk excluded), buffered, streamed by length,
+/// streamed chunked, and cut over from the buffer to streaming.
+#[test]
+fn every_upstream_write_marks_exactly_its_body_data() {
+    let chunked = b"POST / HTTP/1.1\r\nHost: h.test\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n";
+    let length = b"POST / HTTP/1.1\r\nHost: h.test\r\nContent-Length: 6\r\n\r\nabcdef";
+    let cases: [(&[u8], u64, bool); 4] = [
+        (length, 1024, true),
+        (length, 4, false),
+        (chunked, 4, false),
+        (chunked, 1024, true),
+    ];
+    for (request, buffer_limit, wants) in cases {
+        let stages = if wants {
+            one(Recording(Arc::new(Log::default())))
+        } else {
+            Stages::default()
+        };
+        let mut p = parts(stages, Arc::new(AllowAll), relayed());
+        p.limits = BodyLimits {
+            buffer_limit,
+            capture_cap: 1024,
+        };
+        let mut ex = Exchange::new(p);
+        let run = drive_cut(&mut ex, request, OK, 1);
+        let marked: Vec<u8> = run
+            .actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::WriteUpstream { bytes, body } => bytes.get(body.clone()),
+                _ => None,
+            })
+            .flatten()
+            .copied()
+            .collect();
+        let case = String::from_utf8_lossy(request);
+        assert_eq!(marked, b"abcdef", "{case} (buffer {buffer_limit})");
+        let sent = run
+            .body(MessageKind::RequestSent)
+            .and_then(|b| b.observed_len);
+        assert_eq!(sent, Some(6), "{case}");
+        assert_eq!(run.end_state(), Some(FlowState::Complete), "{case}");
+    }
+}
+
 #[test]
 fn a_streamed_body_past_the_capture_cap_is_truncated_but_relayed_whole() {
     let mut p = parts(Stages::default(), Arc::new(AllowAll), relayed());
@@ -1324,7 +1371,7 @@ fn check_run(actions: &[Action], gate_calls_before: impl Fn(usize) -> usize) {
                 assert!(gate_calls_before(i) >= 1, "dial before the gate");
                 dialled = true;
             }
-            Action::WriteUpstream(_) => assert!(dialled, "upstream write before the dial"),
+            Action::WriteUpstream { .. } => assert!(dialled, "upstream write before the dial"),
             Action::Capture(CaptureEvent::Start(_)) => {
                 assert!(!started, "a second flow start");
                 started = true;

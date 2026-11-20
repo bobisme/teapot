@@ -216,6 +216,25 @@ fn hop_by_hop_headers_are_removed_and_connection_written_back() {
         text(&req(plain, &close)),
         "GET / HTTP/1.1\\r\\nHost: h\\r\\nConnection: close\\r\\n\\r\\n"
     );
+
+    // bn-1mko: an HTTP/1.1 response to an HTTP/1.0 client that stays open
+    // says so, with or without a Connection header of its own; a
+    // Connection header it had is replaced, not repeated.
+    let announced = fwd(NextHop::Origin, Persistence::AnnouncedKeepAlive, NO_BODY);
+    assert_eq!(
+        text(&resp(
+            b"HTTP/1.1 204 No Content\r\nX: y\r\n\r\n",
+            &announced
+        )),
+        "HTTP/1.1 204 No Content\\r\\nX: y\\r\\nConnection: keep-alive\\r\\n\\r\\n"
+    );
+    assert_eq!(
+        text(&resp(
+            b"HTTP/1.1 204 No Content\r\nConnection: close\r\nX: y\r\n\r\n",
+            &announced
+        )),
+        "HTTP/1.1 204 No Content\\r\\nConnection: keep-alive\\r\\nX: y\\r\\n\\r\\n"
+    );
 }
 
 #[test]
@@ -946,6 +965,7 @@ fn any_forwarding() -> impl Strategy<Value = Forwarding> {
         prop::sample::select(vec![NextHop::Origin, NextHop::Proxy]),
         prop::sample::select(vec![
             Persistence::KeepAlive,
+            Persistence::AnnouncedKeepAlive,
             Persistence::Close,
             Persistence::Upgrade,
         ]),

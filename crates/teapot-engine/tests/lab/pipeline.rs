@@ -117,7 +117,7 @@ fn the_default_gate_relays_a_client_request_through_the_driver() {
     let upstream: Vec<u8> = actions
         .iter()
         .filter_map(|a| match a {
-            Action::WriteUpstream(b) => Some(b.clone()),
+            Action::WriteUpstream { bytes, .. } => Some(bytes.clone()),
             _ => None,
         })
         .flatten()
