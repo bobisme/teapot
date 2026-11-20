@@ -52,7 +52,7 @@ Agent workflow:
   # See what it sent
   teapot flows list host:example.com
 
-Changes state; needs a running engine.
+Changes state; uses the running engine, or starts one for this command and stops it after.
 Up to level 3 (human only): some uses need a typed confirmation at a terminal; no flag skips it.
 Streams one item per line (JSON Lines with --json), then the result.
 Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

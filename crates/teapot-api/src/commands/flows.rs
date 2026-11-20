@@ -210,7 +210,10 @@ impl Command for FlowsList {
              work is bounded per call, and when it stops early the reply says so \
              (`scan-stopped`) with the command that continues. Text shows the columns \
              of `--fields` (default: id method host path status size type time refused); \
-             --json has every field. Read-only; works with no engine running.\n\n\
+             --json has every field. With the engine running, the list first waits \
+             (at most one store batch) for what the engine has already captured, so a \
+             flow whose client has its answer is there; one still in flight shows as \
+             `state:live`. Read-only; works with no engine running.\n\n\
              Filter grammar: terms separated by a space must all match; `or`, `not` (or a \
              leading `-`) and parentheses combine them; a bare word or \"quoted phrase\" \
              searches the URL, headers and bodies; `field:value` tests one field; \
@@ -248,6 +251,10 @@ impl Command for FlowsList {
             Example::new("Flows teapot refused to send", "teapot flows list is:refused"),
             Example::new("The browser's own refused calls", "teapot flows list tag:browser-own"),
             Example::new("Flows still in flight", "teapot flows list state:live"),
+            Example::new(
+                "The first complete flow (skips error flows)",
+                "teapot flows list state:complete --order oldest --limit 1",
+            ),
             Example::new("How many flows logged in", "teapot flows list path:/login --count"),
             Example::new(
                 "Pick the columns",
@@ -467,9 +474,13 @@ pub const SHOW_COLUMNS: &[&str] = &[
     "request_head",
     "request_body",
     "request_body_base64",
+    "request_sent_body",
+    "request_sent_body_base64",
     "response_head",
     "response_body",
     "response_body_base64",
+    "response_sent_body",
+    "response_sent_body_base64",
 ];
 
 /// `teapot flows show <flow>`.
@@ -486,8 +497,12 @@ impl Command for FlowsShow {
              capped or interrupted body is never presented as whole (`whole` is \
              false, a warning says why, and `rest` gives the command for more). \
              Binary bodies are described, not printed, unless --binary (base64). \
-             Captured data is escaped in text output unless the global --raw is given. Read-only; \
-             works with no engine running.",
+             When teapot changed a message before passing it on (an intercept edit, a \
+             rule), `request_body` is what the client sent and `request_sent_body` what \
+             the server received (`response_sent_body`: what the client received), and \
+             a note says so; --json also has the heads as sent (`request_sent_head`, \
+             `response_sent_head`). Captured data is escaped in text output unless the \
+             global --raw is given. Read-only; works with no engine running.",
         )
         .args(&[ArgHint::positional("flow").value_name("FLOW")])
         .columns(SHOW_COLUMNS)
@@ -507,7 +522,10 @@ impl Command for FlowsShow {
             Example::new("Read it", "teapot flows show 412 --json").output(
                 r#"{"flow":{"id":412,"state":"complete","method":"POST","url":"https://api.example.com/v1/orders","status":500,...,"response_body":"{\"error\":\"...\"}","response_body_info":{"kind":"json","whole":true,...}},"advice":[...]}"#,
             ),
-            Example::new("Take it elsewhere", "teapot flows export 412 --as curl"),
+            Example::new(
+                "Take it elsewhere, redacted (--as curl keeps credentials)",
+                "teapot flows export 412 --as har",
+            ),
         ]);
 }
 
@@ -675,11 +693,12 @@ pub enum ExportFormat {
     /// HTTP Archive 1.2 (JSON), redacted by default: for sharing.
     #[default]
     Har,
-    /// `curl` command lines, complete: for running again.
+    /// `curl` command lines, complete (never redacted: credentials kept):
+    /// for running again.
     Curl,
-    /// `HTTPie` command lines, complete.
+    /// `HTTPie` command lines, complete (never redacted: credentials kept).
     Httpie,
-    /// The captured bytes of one message, complete.
+    /// The captured bytes of one message, complete (never redacted).
     Raw,
 }
 
@@ -777,10 +796,12 @@ impl Command for FlowsExport {
         "export",
     )
     .about(
-        "Writes flows for use elsewhere. A HAR is meant to be shared, so it is \
-         redacted by default (cookies, authorization, configured sensitive fields \
-         and URL parameters, secret formats); --no-redact keeps everything. curl, \
-         HTTPie and raw exist to be run again, so they are complete. A complete \
+        "Writes flows for use elsewhere. Redaction by format: --as har (the \
+         default) is meant to be shared, so it is redacted (cookies, authorization, \
+         configured sensitive fields and URL parameters, secret formats) unless \
+         --no-redact; --as curl, --as httpie and --as raw are never redacted: they \
+         exist to be run again, so they keep cookies, Authorization and every other \
+         credential (do not paste them where others read). A complete \
          export says so on standard error. With --output the file is created mode \
          0600; without it, text output prints the export alone on standard output \
          (escaped when that is a terminal) and the notes on standard error. Bodies \
@@ -799,7 +820,10 @@ impl Command for FlowsExport {
     ])
     .document("content")
     .examples(&[
-        Example::new("The newest flow as a curl command", "teapot flows export @last --as curl"),
+        Example::new(
+            "The newest flow as a curl command (complete: keeps credentials)",
+            "teapot flows export @last --as curl",
+        ),
         Example::new(
             "A redacted HAR of every login flow",
             "teapot flows export path:/login --output login.har",

@@ -510,6 +510,14 @@ impl Gate {
         self.inner.clock.now_utc()
     }
 
+    /// Counts a refusal decided outside the gate's own checks: an
+    /// intercept edit the scope refused at `intercept queue resume`
+    /// (bn-3akz), so `health.gate.refusals` has every refused send.
+    #[must_use]
+    pub fn count_refusal(&self, refusal: Refusal) -> Refusal {
+        self.refuse(refusal)
+    }
+
     /// Counts `refusal` by code and returns it.
     pub(super) fn refuse(&self, refusal: Refusal) -> Refusal {
         if let Some(counters) = self.inner.counters.get() {

@@ -26,7 +26,7 @@ Options:
 
 Global options: --project, --format/--json, --fields, --raw, --quiet and --no-color apply; the engine flags (--pass, --enforce, --lock-policy), --yes and --dry-run do not (see `teapot --help`).
 
-Shows a flow's summary, heads and bodies. Bodies are decoded (gzip, br, zstd, deflate) unless --stored, and cut at --max-body bytes: a cut, capped or interrupted body is never presented as whole (`whole` is false, a warning says why, and `rest` gives the command for more). Binary bodies are described, not printed, unless --binary (base64). Captured data is escaped in text output unless the global --raw is given. Read-only; works with no engine running.
+Shows a flow's summary, heads and bodies. Bodies are decoded (gzip, br, zstd, deflate) unless --stored, and cut at --max-body bytes: a cut, capped or interrupted body is never presented as whole (`whole` is false, a warning says why, and `rest` gives the command for more). Binary bodies are described, not printed, unless --binary (base64). When teapot changed a message before passing it on (an intercept edit, a rule), `request_body` is what the client sent and `request_sent_body` what the server received (`response_sent_body`: what the client received), and a note says so; --json also has the heads as sent (`request_sent_head`, `response_sent_head`). Captured data is escaped in text output unless the global --raw is given. Read-only; works with no engine running.
 
 Examples:
   # One flow
@@ -55,8 +55,8 @@ Agent workflow:
   teapot flows show 412 --json
   {"flow":{"id":412,"state":"complete","method":"POST","url":"https://api.example.com/v1/orders","status":500,...,"response_body":"{\"error\":\"...\"}","response_body_info":{"kind":"json","whole":true,...}},"advice":[...]}
 
-  # Take it elsewhere
-  teapot flows export 412 --as curl
+  # Take it elsewhere, redacted (--as curl keeps credentials)
+  teapot flows export 412 --as har
 
 Read-only; runs without an engine when none is running.
 Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

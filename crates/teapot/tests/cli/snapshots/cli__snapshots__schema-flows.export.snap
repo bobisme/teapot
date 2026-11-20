@@ -15,17 +15,17 @@ expression: pretty(schema)
           },
           {
             "const": "curl",
-            "description": "`curl` command lines, complete: for running again.",
+            "description": "`curl` command lines, complete (never redacted: credentials kept):\nfor running again.",
             "type": "string"
           },
           {
             "const": "httpie",
-            "description": "`HTTPie` command lines, complete.",
+            "description": "`HTTPie` command lines, complete (never redacted: credentials kept).",
             "type": "string"
           },
           {
             "const": "raw",
-            "description": "The captured bytes of one message, complete.",
+            "description": "The captured bytes of one message, complete (never redacted).",
             "type": "string"
           }
         ]

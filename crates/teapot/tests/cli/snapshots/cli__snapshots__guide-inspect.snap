@@ -7,41 +7,44 @@ Read what was captured
 1. The newest flows, filtered
    teapot flows list host:app.example.test status:5xx --limit 20
 
-2. One flow in full; bodies are cut with the command to get the rest
+2. The first flow that completed (an error flow has no response to work from)
+   teapot flows list state:complete --order oldest --limit 1
+
+3. One flow in full; bodies are cut with the command to get the rest
    teapot flows show 412
 
-3. Only the response headers of the newest flow
+4. Only the response headers of the newest flow
    teapot flows show @last --part headers
 
-4. Follow new flows as they finish (needs the engine)
+5. Follow new flows as they finish (needs the engine)
    teapot flows tail host:app.example.test
 
-5. A curl command to replay it
+6. A curl command to replay it (complete: it keeps cookies and Authorization)
    teapot flows export 412 --as curl
 
-6. A redacted HAR to share
+7. A redacted HAR to share
    teapot flows export host:app.example.test --output ./app.har
 
-7. The shape of what `flows list --json` prints
+8. The shape of what `flows list --json` prints
    teapot schema flows list --json
 
-8. See which tags, sessions or hosts the project holds
+9. See which tags, sessions or hosts the project holds
    teapot flows values tag
 
-9. Read a HAR from a browser or another tool as flows (nothing is sent)
+10. Read a HAR from a browser or another tool as flows (nothing is sent)
    teapot flows import ./capture.har --tag browser
 
-10. Tag flows to come back to (then `flows list tag:todo`)
+11. Tag flows to come back to (then `flows list tag:todo`)
    teapot flows tag 412 todo
 
-11. Write down what you found
+12. Write down what you found
    teapot flows note 412 'token is reflected in the error page'
 
-12. See what a delete would remove, then delete (off a terminal it needs --yes)
+13. See what a delete would remove, then delete (off a terminal it needs --yes)
    teapot flows delete host:ads.example.com --dry-run
 
-13. Find out what an encoded value is
+14. Find out what an encoded value is
    teapot decode eyJ1c2VyIjoiYWxpY2UifQ==
 
-14. Encode a changed value again
+15. Encode a changed value again
    teapot encode '{"user":"bob"}' --as base64

@@ -55,6 +55,6 @@ Agent workflow:
   # Stop it
   teapot proxy stop
 
-Changes state; needs a running engine.
+Changes state; starts the engine, so none needs to be running.
 Streams one item per line (JSON Lines with --json), then the result.
 Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

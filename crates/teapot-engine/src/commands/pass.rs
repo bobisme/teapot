@@ -109,9 +109,9 @@ pub trait PassCtx: ProjectCtx {
     /// for the project, or an unlocked one.
     fn lock_status(&self) -> LockStatus;
 
-    /// The `requests` units the running engine's allocator can still hand
-    /// out (bn-ppz), or `None` offline, unmetered, or with the ledger unread.
-    fn requests_left(&self) -> Option<u64> {
+    /// The running engine's `requests` accounts (bn-ppz, bn-3akz), or
+    /// `None` offline or unmetered.
+    fn requests_status(&self) -> Option<crate::allocator::RequestsStatus> {
         None
     }
 }
@@ -177,8 +177,8 @@ impl PassCtx for EngineCtx {
         self.policy.status(pass_in_force(&self.gate))
     }
 
-    fn requests_left(&self) -> Option<u64> {
-        self.allocator.left()
+    fn requests_status(&self) -> Option<crate::allocator::RequestsStatus> {
+        self.allocator.status()
     }
 }
 
@@ -631,6 +631,53 @@ fn names_statement(destinations: &[DestinationInfo]) -> String {
     text
 }
 
+/// The ceilings of `loaded`: the running engine's account for `requests`,
+/// else the ledger less what this project's engines noted as never used
+/// (bn-3akz).
+fn ceilings_of<C: PassCtx>(ctx: &C, dir: &ProjectDir, loaded: &LoadedPass) -> Vec<CeilingInfo> {
+    let tally = hallpass::tally(loaded).ok();
+    let engine = ctx.requests_status();
+    loaded
+        .pass
+        .ceilings
+        .iter()
+        .map(|(counter, total)| {
+            let ledger = tally.as_ref().map(|t| t.spent(counter));
+            let requests = counter == crate::allocator::COUNTER;
+            match engine.as_ref().filter(|_| requests) {
+                // The engine's own accounts: units in hand are left,
+                // not spent.
+                Some(status) if status.spent.is_some() => CeilingInfo {
+                    counter: safe(counter),
+                    total: *total,
+                    spent: status.spent,
+                    left: status.left,
+                    unused: status.unused,
+                },
+                _ => {
+                    // Offline: the ledger, less what this project's
+                    // engines noted they drew and never used.
+                    let unused = if requests {
+                        ledger.map_or(0, |l| {
+                            crate::allocator::stranded::read(dir, &loaded.path, &loaded.pass.id)
+                                .min(l)
+                        })
+                    } else {
+                        0
+                    };
+                    CeilingInfo {
+                        counter: safe(counter),
+                        total: *total,
+                        spent: ledger.map(|l| l - unused),
+                        left: ledger.map(|l| total.saturating_sub(l)),
+                        unused,
+                    }
+                }
+            }
+        })
+        .collect()
+}
+
 fn show<C: PassCtx>(
     ctx: &C,
     doctor: &dyn Fn() -> Doctor,
@@ -655,25 +702,7 @@ fn show<C: PassCtx>(
     let (destinations, ceilings, newer) = start.as_deref().map_or_else(
         || (Vec::new(), Vec::new(), None),
         |loaded| {
-            let tally = hallpass::tally(loaded).ok();
-            let ceilings = loaded
-                .pass
-                .ceilings
-                .iter()
-                .map(|(counter, total)| {
-                    let spent = tally.as_ref().map(|t| t.spent(counter));
-                    let left = ctx
-                        .requests_left()
-                        .filter(|_| counter == crate::allocator::COUNTER)
-                        .or_else(|| spent.map(|s| total.saturating_sub(s)));
-                    CeilingInfo {
-                        counter: safe(counter),
-                        total: *total,
-                        spent,
-                        left,
-                    }
-                })
-                .collect();
+            let ceilings = ceilings_of(ctx, &dir, loaded);
             (
                 destination_infos(&loaded.pass),
                 ceilings,

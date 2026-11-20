@@ -217,7 +217,7 @@ expression: pretty(schema)
             "type": "integer"
           },
           "request": {
-            "description": "With `--dry-run` and an edit: the request as it would be sent,\n`Content-Length` corrected (captured bytes and your edits).",
+            "description": "With an edit of a paused request: the request as it is sent (with\n`--dry-run`, as it would be), `Content-Length` corrected (captured\nbytes and your edits). Null when the request goes on unchanged or is\ndropped. `teapot flows show <flow>` shows what was written upstream\n(`request_sent_head`, `request_sent_body`).",
             "type": [
               "string",
               "null"

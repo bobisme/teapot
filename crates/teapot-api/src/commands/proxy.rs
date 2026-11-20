@@ -281,7 +281,9 @@ pub struct ProxyStatus {
     pub engine: Option<EngineInfo>,
     /// The engine's health snapshot (listener counters, flows, capture,
     /// store writer, index backlog, pass, policy lock, browser listeners,
-    /// process), when one runs.
+    /// process): always present when `running` is true, null when it is
+    /// false. Should the snapshot ever fail to serialize, it is
+    /// `{"unavailable": "<why>"}`, never left out.
     #[serde(default)]
     pub health: Option<Value>,
 }
@@ -305,7 +307,17 @@ impl Command for ProxyStatusCommand {
          the disk budget, the full-text index backlog, the pass state, the policy lock, \
          the `ignore-hosts` pass-through report (hosts switched, findings), the \
          `teapot browser` sessions' own listeners with the browser's own requests they \
-         refused, and the process. With no engine running it says so and succeeds.",
+         refused, and the process. With no engine running it says so and succeeds; \
+         `health` is there whenever `running` is true. `health.requests` (a pass with a \
+         `requests` ceiling) is the engine's unit account: `spent` units used by requests \
+         sent (a refused request costs none), `left` what the ceiling still allows, \
+         `in_hand` units drawn from hallpass and not used yet (part of `left`), `unused` \
+         units an earlier engine drew and never used (hallpass has no refund, so they \
+         count against the ceiling), `ledger` the ledger's tally (spent + in_hand + \
+         unused), `drawn` and `blocks` the units and block spends this engine drew \
+         (blocks save a ledger write per request), `handed` the units its requests \
+         took. `health.gate.refusals` counts every request the gate refused, by code: \
+         proxied, replayed, sent and resumed after an intercept edit.",
     )
     .examples(&[
         Example::new("Show the engine", "teapot proxy status"),

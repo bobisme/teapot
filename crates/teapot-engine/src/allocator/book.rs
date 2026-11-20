@@ -48,6 +48,10 @@ pub struct Book {
     drawn: u64,
     blocks: u64,
     handed: u64,
+    /// Units earlier engines of this project drew for this pass and never
+    /// used, as they recorded when they stopped (`super::stranded`): in the
+    /// ledger's tally, so not left, but no request used them either.
+    stranded: u64,
 }
 
 impl Book {
@@ -64,6 +68,33 @@ impl Book {
             drawn: 0,
             blocks: 0,
             handed: 0,
+            stranded: 0,
+        }
+    }
+
+    /// Records that `n` units of the ledger's tally were drawn by earlier
+    /// engines and never used (`super::stranded`); never more than the
+    /// tally holds.
+    pub fn set_stranded(&mut self, n: u64) {
+        self.stranded = self.spent.map_or(0, |spent| n.min(spent));
+    }
+
+    /// Units of the ledger's tally that no request used: drawn by earlier
+    /// engines and never used.
+    #[must_use]
+    pub const fn stranded(&self) -> u64 {
+        self.stranded
+    }
+
+    /// Units used: the ledger's tally less the units in hand and those
+    /// earlier engines drew and never used. That is every request this
+    /// engine and earlier ones sent, plus anything spent on the ledger
+    /// outside teapot. `None` while the ledger is unknown.
+    #[must_use]
+    pub const fn used(&self) -> Option<u64> {
+        match self.spent {
+            Some(spent) => Some(spent.saturating_sub(self.in_hand + self.stranded)),
+            None => None,
         }
     }
 
@@ -214,7 +245,9 @@ impl Book {
             counter: COUNTER,
             total_at_start: self.total_at_start,
             total: self.total,
-            spent: self.spent,
+            spent: self.used(),
+            ledger: self.spent,
+            unused: self.stranded,
             in_hand: self.in_hand,
             left: self.left(),
             drawn: self.drawn,

@@ -432,7 +432,11 @@ impl Handler<EngineCtx> for ProxyStatusCommand {
             running: true,
             project: ctx.project.root().display().to_string(),
             engine: Some(engine_info(ctx)),
-            health: serde_json::to_value(&health).ok(),
+            // bn-3akz: never left out while the engine runs.
+            health: Some(serde_json::to_value(&health).unwrap_or_else(|error| {
+                tracing::warn!(%error, "the health snapshot did not serialize");
+                serde_json::json!({ "unavailable": error.to_string() })
+            })),
         });
         if let Some(failure) = ctx.capture.state().failure() {
             reply = reply

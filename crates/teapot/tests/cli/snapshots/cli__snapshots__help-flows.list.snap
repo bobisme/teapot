@@ -22,7 +22,7 @@ Options:
 
 Global options: --project, --format/--json, --fields, --raw, --quiet and --no-color apply; the engine flags (--pass, --enforce, --lock-policy), --yes and --dry-run do not (see `teapot --help`).
 
-Lists the project's flows, newest first, filtered by the filter language (plan 6.4). Pages are cut by a keyset cursor: the `next-page` advice gives the cursor and the command for the next page, and paging visits every matching flow once even while flows are being captured. Filters on bodies and other terms the index cannot answer are checked flow by flow; that work is bounded per call, and when it stops early the reply says so (`scan-stopped`) with the command that continues. Text shows the columns of `--fields` (default: id method host path status size type time refused); --json has every field. Read-only; works with no engine running.
+Lists the project's flows, newest first, filtered by the filter language (plan 6.4). Pages are cut by a keyset cursor: the `next-page` advice gives the cursor and the command for the next page, and paging visits every matching flow once even while flows are being captured. Filters on bodies and other terms the index cannot answer are checked flow by flow; that work is bounded per call, and when it stops early the reply says so (`scan-stopped`) with the command that continues. Text shows the columns of `--fields` (default: id method host path status size type time refused); --json has every field. With the engine running, the list first waits (at most one store batch) for what the engine has already captured, so a flow whose client has its answer is there; one still in flight shows as `state:live`. Read-only; works with no engine running.
 
 Filter grammar: terms separated by a space must all match; `or`, `not` (or a leading `-`) and parentheses combine them; a bare word or "quoted phrase" searches the URL, headers and bodies; `field:value` tests one field; `field~/regex/i` is a regular expression (`i`: ignore case). Fields: host, status, method, path, url, scheme, port, type, size, req.size, res.size, time, header, req.header, res.header, body, req.body, res.body, is, has, state, tag, session, in. `host:example.com` includes its subdomains. `path:/admin` is a prefix on a segment boundary (/admin, /admin/x; not /administrator) and `path:/api/*` is a glob over the whole path. `status:` is the HTTP status (`404`, `5xx`, `>=400`), never the flow's state: use `state:` (live, intercepted, complete, error, passthrough, malformed, interrupted). `is:` takes intercepted, replay, websocket, error, refused, noise, tls; `has:` takes finding, response, body, cookie. `tag:` takes a tag name or glob: the browser's own service calls that teapot refused carry `tag:browser-own`; every refused flow, with its code in the `refused` field, matches `is:refused`. Sizes take kb/mb, times take ms/s (`size:>1mb time:>2s`).
 
@@ -44,6 +44,9 @@ Examples:
 
   # Flows still in flight
   teapot flows list state:live
+
+  # The first complete flow (skips error flows)
+  teapot flows list state:complete --order oldest --limit 1
 
   # How many flows logged in
   teapot flows list path:/login --count

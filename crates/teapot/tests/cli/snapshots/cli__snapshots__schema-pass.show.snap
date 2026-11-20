@@ -185,7 +185,7 @@ expression: pretty(schema)
           },
           "left": {
             "default": null,
-            "description": "Units still to use, or null when the ledger cannot be read. For\n`requests` in a running engine (bn-ppz): what the ledger has left\nunder the total the engine started with, plus units it drew and has\nnot used yet; otherwise the total less what is spent.",
+            "description": "Units the ceiling still allows, or null when the ledger cannot be\nread. For `requests` in a running engine (bn-ppz): what the ledger\nhas left under the total the engine started with, plus units it drew\nand has not used yet; otherwise the total less the ledger's tally.",
             "format": "uint64",
             "minimum": 0,
             "type": [
@@ -194,7 +194,7 @@ expression: pretty(schema)
             ]
           },
           "spent": {
-            "description": "Recorded spend, or null when the ledger cannot be read.",
+            "description": "Units used, or null when the ledger cannot be read. For `requests`:\nrequests teapot sent, plus anything spent on the ledger outside\nteapot. A refused request is never counted, and neither is a unit\nteapot drew in a block and did not use (see `unused`).",
             "format": "uint64",
             "minimum": 0,
             "type": [
@@ -204,6 +204,13 @@ expression: pretty(schema)
           },
           "total": {
             "description": "The total the owner approved.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unused": {
+            "default": 0,
+            "description": "`requests` only (bn-3akz): units an engine of this project drew from\nhallpass in a block and never used before it stopped. hallpass\nspends are final (no refund), so they count against the ceiling but\nare not `spent` and not `left`: `spent + unused + left` is the total.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
