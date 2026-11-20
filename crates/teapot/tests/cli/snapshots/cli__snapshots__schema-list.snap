@@ -310,6 +310,22 @@ expression: pretty(&listing)
       "summary": "Print the JSON schema of a command's arguments and result"
     },
     {
+      "command": "stop",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "stop",
+      "streaming": false,
+      "summary": "Halt every job and all traffic teapot originates, now"
+    },
+    {
+      "command": "resume",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "resume",
+      "streaming": false,
+      "summary": "Lift a pass stop once the pass file is valid again"
+    },
+    {
       "command": "decode",
       "destructive": 1,
       "effect": "read-only",

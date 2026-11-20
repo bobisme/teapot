@@ -224,6 +224,10 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
     // (`resume` above is bn-1ih's.)
     // bn-3hf: scope add|remove|list|clear.
     // bn-1ih: stop, resume.
+    (
+        "stop",
+        "halts originated traffic and jobs; it only narrows and changes no policy",
+    ),
     // bn-21q: flows replay.
     // bn-2tc: requests send.
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.

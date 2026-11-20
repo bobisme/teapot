@@ -1,0 +1,320 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "NoArgs": {
+        "additionalProperties": false,
+        "description": "Arguments of a command that takes none.",
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/NoArgs"
+  },
+  "command": "stop",
+  "destructive": 1,
+  "effect": "mutating",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "description": "The command that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "stop",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "CancelledWork": {
+        "description": "One piece of originated work a stop cancelled.",
+        "properties": {
+          "id": {
+            "description": "The work's number in the engine.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "job": {
+            "default": null,
+            "description": "The job it belonged to, if any.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "kind": {
+            "description": "`replay`, `send`, `intercept-resume`, `rule` or `job`.",
+            "type": "string"
+          },
+          "label": {
+            "description": "What it was (`replay of flow 412`).",
+            "type": "string"
+          },
+          "sent_before_stop": {
+            "description": "Originated bytes it had sent before the stop; its flow is\n`interrupted` and is never retried.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "label",
+          "sent_before_stop"
+        ],
+        "type": "object"
+      },
+      "LatchedStop": {
+        "description": "A latched pass stop.",
+        "properties": {
+          "at": {
+            "description": "When it latched, RFC 3339 (empty for a pass that could not be loaded\nat start).",
+            "type": "string"
+          },
+          "fix": {
+            "description": "The fixing step.",
+            "type": "string"
+          },
+          "message": {
+            "description": "The gate's refusal line.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "`pass-revoked`, `pass-expired`, `pass-changed`, `pass-unreadable` or\n`pass-invalid`.",
+            "type": "string"
+          },
+          "resumable": {
+            "description": "Whether `teapot resume` can lift it once the pass is valid again.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "reason",
+          "message",
+          "at",
+          "resumable",
+          "fix"
+        ],
+        "type": "object"
+      },
+      "Stopped": {
+        "description": "The result of `teapot stop`.",
+        "properties": {
+          "cancelled": {
+            "description": "The originated work cancelled; empty when nothing was running.",
+            "items": {
+              "$ref": "#/$defs/CancelledWork"
+            },
+            "type": "array"
+          },
+          "generation": {
+            "description": "The engine's stop generation after this stop (0 with no engine).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "latched": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/LatchedStop"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "A pass stop that was already latched and stays latched."
+          },
+          "reason": {
+            "description": "The stop reason: `operator`.",
+            "type": "string"
+          },
+          "running": {
+            "description": "Whether an engine runs for the project (nothing to stop without one).",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "running",
+          "reason",
+          "generation",
+          "cancelled"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "stop": {
+        "$ref": "#/$defs/Stopped"
+      }
+    },
+    "required": [
+      "stop",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Halt every job and all traffic teapot originates, now"
+}

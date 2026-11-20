@@ -1,0 +1,45 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Lift a pass stop once the pass file is valid again
+
+Usage: teapot resume [OPTIONS]
+
+Options:
+  -h, --help  Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+
+A pass stop (the pass revoked, unreadable, invalid or holding another approval) holds until the pass is valid again and this command is run; no restart is needed. It re-reads and re-checks the pass file and widens nothing: the pass the engine started with still bounds every request. Refused with exit 4 and the reason while the pass is still not valid; the stop stays. A stop at the end of the window cannot be resumed, even if valid_until was moved later: start the engine again. Accepted while the policy is locked. With nothing stopped it succeeds and changes nothing.
+
+Examples:
+  # Lift the stop
+  teapot resume
+
+  # As JSON
+  teapot resume --json
+
+Agent workflow:
+  # Why traffic stopped
+  teapot proxy status --json
+
+  # After the owner lifted the revocation
+  teapot resume --json
+  {"resume":{"running":true,"lifted":{"reason":"pass-revoked",...}},"advice":[]}
+
+Changes state; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

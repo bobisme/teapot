@@ -386,6 +386,9 @@ pub struct EngineCtx {
     pub browser: Arc<crate::browser::listener::BrowserListeners>,
     // M2 fields (notes/m2-layout.md), one per bone under its slot.
     // bn-1ih: the stop controller (`crate::stop`).
+    /// The stop path (bn-1ih): originated work registers here; `teapot
+    /// stop` and `teapot resume` act here.
+    pub stop: crate::stop::StopController,
     // bn-1xl: the scope snapshot (`gate::scope`).
     // bn-ppz: the request allocator (`crate::allocator`).
     // bn-33l: the window self-stop (`gate::window`).
@@ -464,6 +467,7 @@ impl EngineCtx {
         health.pending.pass = Some(pass_line(&self.gate));
         health.passthrough = Some(self.interception.passthrough().status());
         health.browser = Some(self.browser.status());
+        health.stop = Some(self.stop.status());
         health.pending.index_backlog = self
             .control
             .upgrade()
@@ -786,6 +790,13 @@ pub fn run(
     let log_file = log.as_ref().map(|l| l.file().path.clone());
     // M2 start-up steps (notes/m2-layout.md): one call per bone under its slot.
     // bn-1ih: the stop controller (`crate::stop`).
+    let stop = crate::stop::start(
+        &gate,
+        &clock,
+        &capture,
+        &rt.runtime.handle(),
+        shutdown.receiver(),
+    );
     // bn-1xl: the scope snapshot (`gate::scope`).
     // bn-ppz: the request allocator (`crate::allocator`).
     // bn-33l: the window self-stop (`gate::window`).
@@ -824,6 +835,7 @@ pub fn run(
         browser: Arc::default(),
         // M2 fields (notes/m2-layout.md), as in the struct.
         // bn-1ih: the stop controller (`crate::stop`).
+        stop,
         // bn-1xl: the scope snapshot (`gate::scope`).
         // bn-ppz: the request allocator (`crate::allocator`).
         // bn-33l: the window self-stop (`gate::window`).

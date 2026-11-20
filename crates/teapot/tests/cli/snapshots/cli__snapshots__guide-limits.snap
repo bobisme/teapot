@@ -30,3 +30,9 @@ Keep testing inside an engagement
 
 9. Detach the pass (refused while the policy is locked)
    teapot pass detach --yes
+
+10. Halt every job and all traffic teapot sends, at once
+   teapot stop --json
+
+11. After a revoked pass is lifted, let originated traffic go again
+   teapot resume

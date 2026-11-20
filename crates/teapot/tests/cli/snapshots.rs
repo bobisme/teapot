@@ -556,6 +556,8 @@ fn real_output_validates_against_the_published_schema() {
     // M2 (notes/m2-layout.md): each bone adds its lines directly under its own slot. Real-output cases (`seen.case`).
     // bn-3hf: scope add|remove|list|clear.
     // bn-1ih: stop, resume.
+    seen.case(&lab, &["stop"], &[0]);
+    seen.case(&lab, &["resume"], &[0]);
     // bn-21q: flows replay.
     // bn-2tc: requests send.
     // bn-1w9: flows diff.
@@ -932,6 +934,14 @@ const NO_CAPTURED: &[(&str, &str)] = &[
     // M2 (notes/m2-layout.md): each bone adds its lines directly under its own slot.
     // bn-3hf: scope add|remove|list|clear.
     // bn-1ih: stop, resume.
+    (
+        "stop",
+        "the stop, its generation and the work cancelled (kind, label, byte counts)",
+    ),
+    (
+        "resume",
+        "the lifted stop: its reason and the gate's refusal line",
+    ),
     // bn-21q: flows replay.
     // bn-2tc: requests send.
     // bn-1w9: flows diff.

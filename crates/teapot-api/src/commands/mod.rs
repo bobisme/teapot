@@ -92,6 +92,8 @@ pub const ALL: &[Describe] = &[
     // M2 (notes/m2-layout.md): each bone adds its lines directly under its own slot.
     // bn-3hf: scope add|remove|list|clear.
     // bn-1ih: stop, resume.
+    CommandInfo::of::<stop::StopCommand>,
+    CommandInfo::of::<stop::ResumeCommand>,
     // bn-21q: flows replay.
     // bn-2tc: requests send.
     // bn-1w9: flows diff.

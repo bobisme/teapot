@@ -13,6 +13,7 @@ use serde::Serialize;
 
 use super::decide::{Gate, GateSettings, State, Stop, Waiting};
 use super::refusal::Refusal;
+use crate::stop::StopReason;
 
 /// The gate's state, as one word.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -98,6 +99,10 @@ pub struct GateStatus {
     /// Long-lived connections the gate closed, by reason tag
     /// (`pass-window-ended`, `pass-stopped`, `pass-narrowed`; bn-2iq).
     pub closed: BTreeMap<String, u64>,
+    /// The latched stop as a stop reason (`pass-revoked`, `pass-expired`,
+    /// `pass-changed`, `pass-unreadable`, `pass-invalid`; bn-1ih,
+    /// `crate::stop::StopReason`), or `None` when nothing is latched.
+    pub stop_reason: Option<&'static str>,
 }
 
 impl Gate {
@@ -147,6 +152,7 @@ impl Gate {
             off_pass: self.inner.off_pass.load(Ordering::Relaxed),
             questions: self.inner.questions.load(Ordering::Relaxed),
             closed: self.inner.leases.closed(),
+            stop_reason: None,
         };
         match &*self.lock() {
             State::Unbound => {}
@@ -181,7 +187,46 @@ impl Gate {
                 status.newer_pass_waiting.clone_from(&bound.waiting);
             }
         }
+        status.stop_reason = status
+            .stop
+            .as_ref()
+            .map(|stop| StopReason::of_gate_stop(stop).as_str());
         status
+    }
+
+    /// The latched stop now, after latching the end of the window or a
+    /// revocation the clock has reached (bn-1ih: the stop controller reads
+    /// the one stop state here). A pass that could not be loaded at start is
+    /// a stop that cannot be resumed. `None`: nothing latched, or no pass.
+    #[must_use]
+    pub fn latched_stop(&self) -> Option<Stop> {
+        let now = self.now();
+        match &mut *self.lock() {
+            State::Unbound => None,
+            State::Failed { refusal, .. } => Some(failed_stop(refusal)),
+            State::Bound(bound) => {
+                bound.observe_window(now);
+                bound.stop.clone()
+            }
+        }
+    }
+
+    /// The earliest `valid_until` of the start and the current pass: when
+    /// the window ends by the clock (bn-1ih arms its timer here). `None`
+    /// with no pass loaded.
+    #[must_use]
+    pub fn window_end(&self) -> Option<hallpass::time::OffsetDateTime> {
+        match &*self.lock() {
+            State::Bound(bound) => Some(
+                bound
+                    .start
+                    .pass
+                    .approval
+                    .valid_until
+                    .min(bound.current.pass.approval.valid_until),
+            ),
+            State::Unbound | State::Failed { .. } => None,
+        }
     }
 }
 

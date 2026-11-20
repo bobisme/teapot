@@ -117,6 +117,8 @@ pub const OFFLINE: &[Register<Offline>] = &[
     // M2 (notes/m2-layout.md): each bone adds its lines directly under its own slot. Offline-capable commands only.
     // bn-3hf: scope add|remove|list|clear.
     // bn-1ih: stop, resume.
+    Registry::register::<teapot_api::commands::stop::StopCommand>,
+    Registry::register::<teapot_api::commands::stop::ResumeCommand>,
     // bn-21q: flows replay.
     // bn-2tc: requests send.
     // bn-1w9: flows diff.
@@ -183,6 +185,8 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     // M2 (notes/m2-layout.md): each bone adds its lines directly under its own slot.
     // bn-3hf: scope add|remove|list|clear.
     // bn-1ih: stop, resume.
+    Registry::register::<teapot_api::commands::stop::StopCommand>,
+    Registry::register::<teapot_api::commands::stop::ResumeCommand>,
     // bn-21q: flows replay.
     // bn-2tc: requests send.
     // bn-1w9: flows diff.

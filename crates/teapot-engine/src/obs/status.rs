@@ -64,6 +64,10 @@ pub struct HealthSnapshot {
     /// requests they refused (bn-2bfz); set by the engine, `None` in a bare
     /// snapshot.
     pub browser: Option<crate::browser::listener::BrowserListenersStatus>,
+    /// The stop path (bn-1ih): the latched pass stop, the generation, the
+    /// originated work in flight and the last stops with their reasons;
+    /// set by the engine, `None` in a bare snapshot.
+    pub stop: Option<crate::stop::StopStatus>,
 }
 
 /// Numbers whose source is not built yet; each is `null` until its bone
@@ -299,6 +303,7 @@ impl HealthSnapshot {
             policy_lock: None,
             passthrough: None,
             browser: None,
+            stop: None,
         }
     }
 }
