@@ -58,6 +58,7 @@ pub struct App {
     // (end of bn-3tu's fields)
 
     // bn-381: tick state (last input, current period).
+    tick: tick::Tick,
 
     // bn-1vd: the keymap (defaults plus the user's) with the key dispatcher,
     // the command client, and the last command's reply.
@@ -84,6 +85,7 @@ impl App {
             // bn-3tu: the view store and bridge handle.
 
             // bn-381: tick state.
+            tick: tick::Tick::new(),
 
             // bn-1vd: the default keys; the flow table has the focus.
             keymap: Self::home_keymap(keymap::Keymap::defaults(actions::ACTIONS)),
@@ -262,7 +264,8 @@ impl App {
             }
 
             Event::Tick => {
-                // bn-381: tick — adapt the period.
+                // bn-381: tick — the keymap's chord timeout and the period
+                // switch run in `tick::around`, which wraps every event.
 
                 // bn-2kd: age toasts, poll the engine's status.
                 let now = std::time::Instant::now();
@@ -290,7 +293,6 @@ impl Model for App {
 
     fn init(&mut self) -> Cmd<Msg> {
         // bn-381: the first tick period.
-
         // bn-2kd: a keymap file that was not used is said once.
         if let Some(problem) = self.keymap_problem() {
             self.shell.toast(
@@ -298,12 +300,13 @@ impl Model for App {
                 &format!("keymap: {problem}"),
             );
         }
-        Cmd::None
+        Cmd::Tick(tick::IDLE)
     }
 
     fn update(&mut self, msg: Msg) -> Cmd<Msg> {
         match msg {
-            Msg::Event(event) => self.on_event(event),
+            // bn-381: tick bookkeeping around every event.
+            Msg::Event(event) => tick::around(self, event, Self::on_event),
             Msg::Quit => Cmd::Quit,
             // bn-1vd: actions and their replies.
             msg @ (Msg::Action(_) | Msg::ActionConfirmed(_) | Msg::CommandDone(_)) => {
