@@ -1582,3 +1582,10 @@
 1795216141044439	teapot-gyf0rt	itc:AQ		item.move	bn-2xer	{"reopen":true,"state":"open"}	blake3:OHfBvjdR-qe5U5smn_BsE3KhaJ72CKd3-L0_qTVXMF8
 1795216141070367	teapot-gyf0rt	itc:AQ		item.move	bn-hg6e	{"reopen":true,"state":"open"}	blake3:AqHqY_s91YiYLyJdU_FFDYGeV_GmOBgo2DilElM4KvU
 1795216141095612	teapot-gyf0rt	itc:AQ		item.move	bn-2zj	{"reopen":true,"state":"open"}	blake3:kv8rW9syE-XZQk1P4MhhRy7Ylyrs1CWkRsmZxvzgSeE
+1795216633618041	teapot-gyf0rt	itc:AQ		item.move	bn-hg6e	{"reason":"Merged 089203e; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:RIhbhcla-qAhrn8xT_JQH89u0t4_nRE77w7U1wyb3Tk
+1795217168088927	teapot-gyf0rt	itc:AQ		item.move	bn-2xer	{"reason":"Merged 253e171; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:XukpDsPOxqPce3HiG-XVq4EXN1S6ZIyxenOyxC1x0vY
+1795217173290523	teapot-gyf0rt	itc:AQ		item.create	bn-cr8v	{"description":"Record in notes/m2-exit.md that bn-2xer and bn-hg6e were closed without their merges landing (lead's merge script took a bones commit for the merge), were found by their leftover workspaces, rebased and merged after the exit sessions.","kind":"task","labels":["m2","docs"],"parent":"bn-3gk","size":"xs","title":"M2 exit addendum 2: bn-2xer and bn-hg6e landed after the exit sessions"}	blake3:tEq4BvtDZj0fZT4kwR8tHTgKsToLNujwujZpb1Sd_I0
+1795217184605013	teapot-gyf0rt	itc:AQ		item.move	bn-cr8v	{"state":"doing"}	blake3:q5XdSC96V_pBIo_6P7LNaGiWtjJpv7jXtUV4SjO7UdA
+1795217184614730	teapot-gyf0rt	itc:AQ		item.assign	bn-cr8v	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:vXGDCNrrQ4uo-Qpu1xkVxoVlMPQGMK8Ht9q2uTXWr6o
+1795217490361503	teapot-gyf0rt	itc:AQ		item.move	bn-cr8v	{"reason":"Merged 158726e; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:O57dKJNVFQtxkWEttnAZGLLpwRW3MUGv_BRSk5zDo7w
+1795217498474749	teapot-gyf0rt	itc:AQ		item.move	bn-2zj	{"reason":"All M2 bones merged and audited against their merge commits on main; exit recorded in notes/m2-exit.md with two addenda.","state":"done"}	blake3:NZ1MaZ2xDffDFrLHsczN_9XHrc_GhoOyxMqGmEUOeWw
