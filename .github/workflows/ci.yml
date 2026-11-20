@@ -28,3 +28,27 @@ jobs:
       - run: just check
 
       - run: just deny
+
+  # The fuzz targets of teapot-core (their own Cargo workspace, so `just check`
+  # never builds them). Build all, replay the seed corpus and fuzz each target
+  # for a few seconds on the stable toolchain without a sanitizer. Long runs
+  # are by hand: crates/teapot-core/fuzz/README.md.
+  fuzz:
+    name: fuzz targets
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.100.0
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just,cargo-fuzz@0.13.1
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/teapot-core/fuzz
+
+      - run: just fuzz-build
+
+      - run: just fuzz-smoke 10

@@ -8,6 +8,18 @@ check:
     cargo clippy --workspace --all-targets --locked -- -D warnings
     cargo test --workspace --locked
 
+# Build every fuzz target (stable toolchain, no sanitizer) so they cannot rot. Needs cargo-fuzz.
+fuzz-build:
+    cd crates/teapot-core && cargo fuzz build -s none
+
+# Copy tests/corpus into the (gitignored) fuzz corpus; see crates/teapot-core/fuzz/README.md.
+fuzz-seed:
+    crates/teapot-core/fuzz/seed-corpus.sh
+
+# Replay the seed corpus through every target, then fuzz each for SECONDS (default 10).
+fuzz-smoke seconds="10": fuzz-seed
+    cd crates/teapot-core && for t in head framing chunked filter_parse serialize roundtrip raw; do cargo fuzz run -s none "$t" -- -max_total_time={{seconds}} -timeout=10 -rss_limit_mb=2048 || exit 1; done
+
 # Licence, advisory, ban and source policy from deny.toml; see docs/licensing.md.
 deny:
     cargo deny check

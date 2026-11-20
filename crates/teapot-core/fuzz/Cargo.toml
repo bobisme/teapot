@@ -17,6 +17,8 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4.13"
 teapot-core = { path = ".." }
+# The shared checks in tests/codec_props/cross.rs build timestamps for flow messages.
+time = "0.3.55"
 
 [[bin]]
 name = "head"
@@ -42,6 +44,27 @@ bench = false
 [[bin]]
 name = "filter_parse"
 path = "fuzz_targets/filter_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "serialize"
+path = "fuzz_targets/serialize.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "roundtrip"
+path = "fuzz_targets/roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "raw"
+path = "fuzz_targets/raw.rs"
 test = false
 doc = false
 bench = false
