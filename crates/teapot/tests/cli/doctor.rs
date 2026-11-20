@@ -285,3 +285,58 @@ fn without_a_project_it_works_and_creates_nothing() {
     assert_eq!(check(&json(&out), "database")["status"], "ok");
     assert_eq!(before, listing(world.home()));
 }
+
+#[test]
+fn a_long_runtime_directory_fails_the_socket_path_check_and_text_fits_100_columns() {
+    let world = World::new();
+    world.init();
+    let project = world.project();
+    // Over 107 bytes once teapot/<id>/control.sock is added; need not exist.
+    let long = world.home().join("r".repeat(110));
+    let run = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_teapot"))
+            .arg("doctor")
+            .args(extra)
+            .arg("--project")
+            .arg(&project)
+            .env("HOME", world.home())
+            .env("PATH", world.home().join("bin"))
+            .env("XDG_RUNTIME_DIR", &long)
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("TEAPOT_PASS")
+            .env_remove("TEAPOT_FORMAT")
+            .env_remove("FORMAT")
+            .stdin(Stdio::null())
+            .output()
+            .expect("runs")
+    };
+    let out = run(&["--json"]);
+    assert_eq!(code(&out), 3, "{}{}", stdout(&out), stderr(&out));
+    let value = json(&out);
+    let dirs = check(&value, "directories");
+    assert_eq!(dirs["status"], "fail", "{dirs}");
+    assert!(dirs["detail"].as_str().expect("detail").contains("107"));
+    assert!(
+        dirs["fix"]
+            .as_str()
+            .expect("fix")
+            .contains("XDG_RUNTIME_DIR")
+    );
+
+    for format in ["text", "pretty"] {
+        let out = run(&["--format", format]);
+        assert_eq!(code(&out), 3, "{}{}", stdout(&out), stderr(&out));
+        let text = stdout(&out);
+        for line in text.lines() {
+            assert!(line.chars().count() <= 100, "{format}: {line}");
+        }
+        assert!(text.contains("XDG_RUNTIME_DIR"), "{text}");
+        for id in IDS {
+            assert!(
+                text.lines().any(|l| l.starts_with(&format!("{id} "))),
+                "{id}"
+            );
+        }
+    }
+}

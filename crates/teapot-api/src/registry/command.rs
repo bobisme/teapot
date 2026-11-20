@@ -489,6 +489,11 @@ pub struct CommandSpec {
     /// Empty: every field, `id` first. JSON is not affected.
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     pub columns: &'static [&'static str],
+    /// Text and pretty output lays a table wider than 100 columns out as one
+    /// wrapped block per record instead of one line per row. Off by default,
+    /// so a list keeps one line per row whatever its data. Not in JSON.
+    #[serde(skip)]
+    pub wide_as_blocks: bool,
     /// The result field that is a document (bn-30v: `flows export`'s
     /// `content`). When the result has it as a string, text and pretty
     /// output print it alone on stdout, as a file would hold it (escaped at a
@@ -513,6 +518,7 @@ impl CommandSpec {
             workflow: &[],
             args: &[],
             columns: &[],
+            wide_as_blocks: false,
             document: None,
         }
     }
@@ -578,6 +584,13 @@ impl CommandSpec {
     #[must_use]
     pub const fn columns(mut self, columns: &'static [&'static str]) -> Self {
         self.columns = columns;
+        self
+    }
+
+    /// Lays a too-wide table out as blocks; see [`CommandSpec::wide_as_blocks`].
+    #[must_use]
+    pub const fn wide_as_blocks(mut self) -> Self {
+        self.wide_as_blocks = true;
         self
     }
 

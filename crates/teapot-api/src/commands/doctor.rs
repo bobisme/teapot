@@ -84,6 +84,8 @@ impl Command for Doctor {
          an engine. Exits 0 when no check failed and 3 when one did (warnings do not \
          fail). With --json each check has `id`, `status`, `ok`, `detail` and `fix`.",
     )
+    .columns(&["id", "status", "detail", "fix"])
+    .wide_as_blocks()
     .examples(&[
         Example::new("Check everything", "teapot doctor"),
         Example::new("As JSON for a script", "teapot doctor --json"),

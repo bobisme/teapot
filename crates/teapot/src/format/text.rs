@@ -14,6 +14,12 @@
 //! - Advice follows: `Next: <command>` for `next`, `Warn: <message>` and the
 //!   like for the rest. `--quiet` drops the info-level lines.
 //!
+//! - A command that opts in (`CommandSpec::wide_as_blocks`) gets, for a table
+//!   whose lines would pass [`WIDTH`] columns, one block per
+//!   record instead: the first two columns on a line, then each further
+//!   column as an indented `name  value` line, wrapped to [`WIDTH`]. Empty
+//!   cells are left out.
+//!
 //! `pretty` is the same layout with a header row and colour when colour is on.
 //! Every data string is escaped ([`super::escape`], line mode) unless `--raw`.
 
@@ -25,6 +31,9 @@ use teapot_api::registry::{Advice, AdviceLevel, CommandError, Envelope};
 
 use super::escape::{Mode, escape_str};
 use super::{Format, Style};
+
+/// The widest line a table may have before it is laid out as blocks.
+pub const WIDTH: usize = 100;
 
 const BOLD: &str = "\u{1b}[1m";
 const DIM: &str = "\u{1b}[2m";
@@ -176,6 +185,11 @@ fn table(out: &mut String, items: &[Value], style: &Style) {
     let widths: Vec<usize> = (0..columns.len())
         .map(|i| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0))
         .collect();
+    let total = widths.iter().sum::<usize>() + 2 * widths.len().saturating_sub(1);
+    if style.blocks && total > WIDTH {
+        blocks(out, &columns, &rows[usize::from(header)..]);
+        return;
+    }
     for (n, row) in rows.iter().enumerate() {
         let (on, off) = if header && n == 0 {
             paint(style, BOLD)
@@ -187,6 +201,70 @@ fn table(out: &mut String, items: &[Value], style: &Style) {
         out.push_str(off);
         out.push('\n');
     }
+}
+
+/// Lays rows out as blocks that fit [`WIDTH`]: see the module notes.
+fn blocks(out: &mut String, columns: &[String], rows: &[Vec<Cow<'_, str>>]) {
+    let label = columns
+        .iter()
+        .skip(2)
+        .map(|c| c.chars().count())
+        .max()
+        .unwrap_or(0);
+    let indent = 2 + label + 2;
+    for (n, row) in rows.iter().enumerate() {
+        if n > 0 {
+            out.push('\n');
+        }
+        let head: Vec<&str> = row.iter().take(2).map(AsRef::as_ref).collect();
+        out.push_str(&head.join("  "));
+        out.push('\n');
+        for (name, value) in columns.iter().zip(row).skip(2) {
+            if value == "-" {
+                continue;
+            }
+            let gap = " ".repeat(label - name.chars().count() + 2);
+            let mut lines = wrap(value, WIDTH.saturating_sub(indent).max(20)).into_iter();
+            let _ = writeln!(out, "  {name}{gap}{}", lines.next().unwrap_or_default());
+            for line in lines {
+                let _ = writeln!(out, "{}{line}", " ".repeat(indent));
+            }
+        }
+    }
+}
+
+/// Breaks `text` at spaces into lines of at most `width` characters; a word
+/// longer than that is cut.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for mut word in text.split(' ') {
+        loop {
+            let used = line.chars().count();
+            let len = word.chars().count();
+            if used == 0 && len <= width {
+                line.push_str(word);
+                break;
+            }
+            if used > 0 && used + 1 + len <= width {
+                line.push(' ');
+                line.push_str(word);
+                break;
+            }
+            if used > 0 {
+                lines.push(std::mem::take(&mut line));
+                continue;
+            }
+            let cut = word
+                .char_indices()
+                .nth(width)
+                .map_or(word.len(), |(i, _)| i);
+            lines.push(word[..cut].to_owned());
+            word = &word[cut..];
+        }
+    }
+    lines.push(line);
+    lines
 }
 
 fn push_row(out: &mut String, row: &[Cow<'_, str>], widths: &[usize]) {
@@ -267,6 +345,7 @@ mod tests {
             quiet: false,
             raw: false,
             fields: Vec::new(),
+            blocks: false,
         }
     }
 
@@ -293,6 +372,25 @@ mod tests {
         398  api.example.com  GET   502  -
         Next: teapot flows show 412
         ");
+    }
+
+    #[test]
+    fn a_wide_table_is_one_line_per_row_unless_the_command_opted_in() {
+        let url = "u".repeat(150);
+        let e = env(
+            json!([{"id": 1, "kind": "a", "url": url}, {"id": 2, "kind": "b", "url": "x"}]),
+            vec![],
+        );
+        let plain = envelope(&e, &style(Format::Text));
+        assert_eq!(plain.lines().count(), 2, "{plain}");
+        let mut s = style(Format::Text);
+        s.blocks = true;
+        let blocks = envelope(&e, &s);
+        assert!(
+            blocks.lines().all(|l| l.chars().count() <= WIDTH),
+            "{blocks}"
+        );
+        assert!(blocks.lines().count() > 2, "{blocks}");
     }
 
     #[test]

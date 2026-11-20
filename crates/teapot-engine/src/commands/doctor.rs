@@ -47,7 +47,7 @@ use std::time::Duration;
 use teapot_api::commands::doctor::{CheckStatus, Doctor, DoctorCheck};
 use teapot_api::registry::ClientKind;
 use teapot_api::registry::{CommandError, Handler, NoArgs, Reply};
-use teapot_api::socket::dir::{ProjectKey, SocketPaths};
+use teapot_api::socket::dir::{ProjectKey, SocketDirError, SocketPaths};
 use teapot_api::socket::discovery::{Discovered, DiscoveryConfig, LockHolder, discover};
 use teapot_core::dirs::{self, Env};
 use teapot_store::config::Config;
@@ -600,6 +600,9 @@ impl Check for Directories {
             match path {
                 Ok(path) => {
                     let mut part = directory(label, &path, uid, Privacy::Shared);
+                    if label == "runtime" {
+                        parts.extend(socket_path_too_long(&path));
+                    }
                     if let (Some(note), CheckStatus::Ok) = (note, part.status) {
                         part = Outcome::warn(
                             format!("{} ({note})", part.detail),
@@ -628,6 +631,24 @@ impl Check for Directories {
             )),
         }
         Outcome::worst(&parts)
+    }
+}
+
+/// A failure when a project's control socket path under `runtime` would
+/// pass the Unix limit. Every project ID is 32 characters, so a placeholder
+/// ID gives the real length without opening a database.
+fn socket_path_too_long(runtime: &Path) -> Option<Outcome> {
+    let placeholder = ProjectKey::parse(&"0".repeat(32)).ok()?;
+    match SocketPaths::new(runtime, &placeholder) {
+        Err(SocketDirError::PathTooLong { len, max, .. }) => Some(Outcome::fail(
+            format!(
+                "the control socket path under {} would be {len} bytes, over the {max} a Unix \
+                 socket allows, so no engine can start",
+                shown(runtime)
+            ),
+            "set XDG_RUNTIME_DIR to a shorter directory you own, such as /run/user/$(id -u)",
+        )),
+        _ => None,
     }
 }
 

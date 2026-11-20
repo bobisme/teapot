@@ -281,6 +281,25 @@ fn directories_that_do_not_exist_yet_are_fine() {
 }
 
 #[test]
+fn a_runtime_directory_too_long_for_the_socket_fails_with_a_fix() {
+    let world = World::new();
+    let mut cx = world.cx();
+    // teapot/<32 hex>/control.sock adds 52 bytes, so 56 more is over 107.
+    let long = world.root().join("r".repeat(56));
+    cx.env = cx.env.with("XDG_RUNTIME_DIR", &long);
+    let outcome = run(&Directories, &cx);
+    assert_status(&outcome, CheckStatus::Fail);
+    assert!(outcome.detail.contains("107"), "{outcome:?}");
+    assert!(
+        outcome
+            .fix
+            .as_deref()
+            .is_some_and(|f| f.contains("XDG_RUNTIME_DIR")),
+        "{outcome:?}"
+    );
+}
+
+#[test]
 fn directories_warn_when_wide_and_fail_when_others_can_write() {
     let world = World::new();
     let mut cx = world.cx();

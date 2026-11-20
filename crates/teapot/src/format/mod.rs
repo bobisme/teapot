@@ -45,6 +45,8 @@ impl Format {
 
 /// How to print: the format and the output switches.
 #[derive(Debug, Clone, PartialEq, Eq)]
+// Independent output switches, each one a flag on the command line or spec.
+#[allow(clippy::struct_excessive_bools)]
 pub struct Style {
     /// The format.
     pub format: Format,
@@ -56,6 +58,9 @@ pub struct Style {
     pub raw: bool,
     /// `--fields`: the columns to show, in order.
     pub fields: Vec<String>,
+    /// The command opted in to blocks for a table wider than
+    /// [`text::WIDTH`] (`CommandSpec::wide_as_blocks`).
+    pub blocks: bool,
 }
 
 /// Writes a finished result.
@@ -205,6 +210,7 @@ mod tests {
             quiet: false,
             raw: false,
             fields: vec!["id".into()],
+            blocks: false,
         }
     }
 
