@@ -23,7 +23,12 @@
 //!    upstream idle timeout on every read), watching the client; write what
 //!    the exchange writes to the client. A streamed request body and the
 //!    response are read together, so an interim `100` (or an early final
-//!    answer) reaches the client before the body is read.
+//!    answer) reaches the client before the body is read. Every upstream
+//!    write also reads the upstream (`upload`, bn-22q): a server that
+//!    answers early and stops reading is seen at once, not at the idle
+//!    timeout; after a final answer the rest of the request is not sent,
+//!    the upstream is closed, and the client connection closes in stages
+//!    (RFC 9112 9.6, `upload::linger`).
 //! 5. On [`Action::Finish`]: the upstream goes back to the pool only when the
 //!    exchange says so and nothing was read past the response; the client
 //!    connection reads the next request only when the exchange says so.
@@ -130,6 +135,8 @@ use crate::upstream::gate_hook::{Admission, Admit};
 use crate::upstream::pool::{RetryCheck, is_idempotent, may_retry_on_fresh};
 use crate::upstream::resolve::Resolve;
 use crate::websocket::{self, WsEnd};
+
+mod upload;
 
 /// Most request bytes kept for a retry on a fresh connection; a longer
 /// request is not retried.
@@ -346,8 +353,10 @@ where
         pending: info.first,
         client_ended: false,
         inside_tunnel: info.inside_tunnel,
+        shut: false,
     };
     match conn.run().await {
+        RunEnd::Ended(Ended::Clean) if conn.shut => Served::Ended(Ended::Clean),
         RunEnd::Ended(Ended::Clean) => {
             // A clean end shuts the stream down (`close_notify` inside TLS).
             let limit = ctx.settings.idle_timeout;
@@ -519,6 +528,14 @@ struct Flight<St> {
     retried: bool,
     client_failed: bool,
     cause: Cause,
+    /// bn-22q: request bytes not written yet because the upstream answered
+    /// while they were being written; at most the piece being written (no
+    /// request event is read while this holds bytes). Written once the
+    /// answer was looked at, dropped when it was a final response.
+    unsent: Vec<u8>,
+    /// A final response arrived while the request body was still being
+    /// streamed: the client connection closes with a lingering close.
+    upload_cut: bool,
 }
 
 struct Http1<'a, S, R, D: Dial> {
@@ -534,6 +551,8 @@ struct Http1<'a, S, R, D: Dial> {
     client_ended: bool,
     /// Already inside a `CONNECT` tunnel.
     inside_tunnel: bool,
+    /// The client stream was already shut down (a lingering close).
+    shut: bool,
 }
 
 impl<S, R, D> Http1<'_, S, R, D>
@@ -621,6 +640,8 @@ where
             retried: false,
             client_failed: false,
             cause: Cause::None,
+            unsent: Vec::new(),
+            upload_cut: false,
         };
         loop {
             let got = match fl.ex.wants() {
@@ -687,6 +708,15 @@ where
             && self.reader.resume()
         {
             return Next::Again;
+        }
+        if fl.upload_cut && fl.cause == Cause::None && !fl.client_failed && !self.client_ended {
+            // bn-22q: the client may still be sending the body the server
+            // did not want; close in stages (RFC 9112 9.6). The upstream is
+            // already closed.
+            self.pending.clear();
+            let (idle, piece) = (self.settings().idle_timeout, self.ctx.streaming.piece);
+            upload::linger(self.cx, &mut self.client, idle, piece).await;
+            self.shut = true;
         }
         Next::End(ended_for(&fl.cause, finish.state))
     }
@@ -938,7 +968,9 @@ where
     async fn response_input(&mut self, fl: &mut Flight<D::Stream>, both: bool) -> Got {
         let mut chunk = vec![0_u8; self.ctx.streaming.piece];
         loop {
-            if both {
+            // bn-22q: while request bytes wait unsent, no more of the request
+            // is read (one piece at most in flight).
+            if both && fl.unsent.is_empty() {
                 if let Some(got) = self.feed_request(fl) {
                     return got;
                 }
@@ -949,6 +981,10 @@ where
             let Some(leg) = fl.leg.as_mut() else {
                 return Got::Input(Input::UpstreamClosed);
             };
+            if leg.eof {
+                // Nothing more can be written.
+                fl.unsent = Vec::new();
+            }
             match leg.reader.feed(&leg.pending) {
                 ReadStep::Event {
                     event, consumed, ..
@@ -962,6 +998,13 @@ where
                     {
                         fl.resp_head_seen = true;
                         fl.event_stream = streaming::is_event_stream(head);
+                        // bn-22q: a final answer before the request was all
+                        // sent: the rest is not sent, the upstream not reused.
+                        if !fl.unsent.is_empty() {
+                            fl.unsent = Vec::new();
+                            leg.broken = true;
+                        }
+                        fl.upload_cut |= both;
                     }
                     return Got::Input(Input::Response(event));
                 }
@@ -985,6 +1028,20 @@ where
                     return Got::Input(Input::UpstreamClosed);
                 }
                 continue;
+            }
+            if !fl.unsent.is_empty() {
+                // The answer so far was interim (or not a whole head yet):
+                // write the rest of the piece, still reading the upstream.
+                let bytes = std::mem::take(&mut fl.unsent);
+                match self.send(fl, &bytes).await {
+                    Ok(None) => {
+                        // The response timer counts from the last write.
+                        fl.resp_since = self.cx.now();
+                        continue;
+                    }
+                    Ok(Some(input)) => return Got::Input(input),
+                    Err(()) => return Got::Cancelled,
+                }
             }
             let timeouts = self.ctx.relay;
             let limit = if fl.resp_head_seen {
@@ -1168,9 +1225,37 @@ where
         Ok(follow)
     }
 
-    /// Writes `bytes` upstream, watching the client. A failed write marks the
-    /// connection broken (the response side then sees its end).
+    /// Writes `bytes` upstream, watching the client and the upstream
+    /// ([`Self::send`]). Behind bytes still unsent, or an answer not looked
+    /// at yet, `bytes` waits in [`Flight::unsent`] (the caller's batch, one
+    /// piece at most).
     async fn write_upstream(
+        &mut self,
+        fl: &mut Flight<D::Stream>,
+        bytes: &[u8],
+    ) -> Result<Option<Input>, ()> {
+        let Some(leg) = fl.leg.as_ref() else {
+            return Ok(None);
+        };
+        if leg.eof {
+            return Ok(None);
+        }
+        if !fl.unsent.is_empty() || !leg.pending.is_empty() {
+            fl.unsent.extend_from_slice(bytes);
+            return Ok(None);
+        }
+        self.send(fl, bytes).await
+    }
+
+    /// Writes `bytes` upstream, watching the client, and reading the
+    /// upstream at the same time (`upload`, bn-22q): when an answer byte
+    /// comes first, the write stops, the byte goes to the response reader's
+    /// pending bytes and the unwritten rest to [`Flight::unsent`]. A failed
+    /// write or read marks the connection broken (the response side then
+    /// sees its end), and the rest is dropped. The timer is the upstream
+    /// idle timeout. `Ok(Some(input))` is an input to deliver next; `Err` is
+    /// cancellation.
+    async fn send(
         &mut self,
         fl: &mut Flight<D::Stream>,
         bytes: &[u8],
@@ -1178,9 +1263,6 @@ where
         let Some(leg) = fl.leg.as_mut() else {
             return Ok(None);
         };
-        if leg.eof {
-            return Ok(None);
-        }
         let watch = Watch {
             client: &mut self.client,
             pending: &mut self.pending,
@@ -1189,19 +1271,52 @@ where
             ended: self.client_ended,
         };
         let limit = self.ctx.relay.upstream_idle;
-        let write = leg
-            .lease
-            .cut(self.cx, write_all(&mut leg.conn.stream, bytes));
-        match watched(self.cx, watch, Some(limit), write).await {
+        let mut chunk = vec![0_u8; self.ctx.streaming.piece];
+        let mut written = 0;
+        let read = leg.pending.is_empty();
+        let write = leg.lease.cut(
+            self.cx,
+            upload::write_or_read(&mut leg.conn.stream, bytes, &mut written, &mut chunk, read),
+        );
+        let got = watched(self.cx, watch, Some(limit), write).await;
+        let rest = bytes.get(written..).unwrap_or_default();
+        match got {
             Watched::Done(Err(revoked)) => match self.revoked(fl, &revoked).await {
                 Got::Input(input) => Ok(Some(input)),
                 _ => Err(()),
             },
-            Watched::Done(Ok(Ok(()))) | Watched::ClientData => Ok(None),
-            Watched::Done(Ok(Err(e))) if is_cancelled(&e) => Err(()),
-            Watched::Done(Ok(Err(_))) => {
+            Watched::Done(Ok(upload::Sent::Written(Ok(())))) => Ok(None),
+            Watched::Done(Ok(upload::Sent::Written(Err(e)) | upload::Sent::Answer(Err(e))))
+                if is_cancelled(&e) =>
+            {
+                Err(())
+            }
+            Watched::Done(Ok(upload::Sent::Written(Err(_)))) => {
                 leg.eof = true;
                 leg.broken = true;
+                Ok(None)
+            }
+            Watched::Done(Ok(upload::Sent::Answer(Err(_)))) => {
+                leg.eof = true;
+                leg.broken = true;
+                leg.read_failed = true;
+                Ok(None)
+            }
+            Watched::Done(Ok(upload::Sent::Answer(Ok(0)))) => {
+                // The server ended its stream unanswered: what was not
+                // written is not sent (the response side sees the end).
+                leg.eof = true;
+                Ok(None)
+            }
+            Watched::Done(Ok(upload::Sent::Answer(Ok(n)))) => {
+                leg.got_bytes = true;
+                leg.pending.extend_from_slice(&chunk[..n]);
+                fl.unsent = rest.to_vec();
+                Ok(None)
+            }
+            Watched::ClientData => {
+                // Not asked for (`wake_on_data` is off); keep the order.
+                fl.unsent = rest.to_vec();
                 Ok(None)
             }
             Watched::Gone(ClientGone::Cancelled) => Err(()),
