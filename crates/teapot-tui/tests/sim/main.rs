@@ -1,0 +1,27 @@
+//! TUI simulator and snapshot tests (`ProgramSimulator`, `ftui-harness`).
+//!
+//! One test binary, one module per bone, so each bone edits only its own file
+//! (notes/m2-layout.md). Snapshots go under `tests/snapshots/`.
+
+mod attach;
+mod backend;
+mod bridge;
+mod command;
+mod diff;
+mod filter;
+mod flow_table;
+mod help;
+mod hex;
+mod intercept;
+mod keymap;
+mod m2_path;
+mod message;
+mod mouse;
+mod pass_line;
+mod quit;
+mod request_editor;
+mod scope;
+mod shell;
+mod stall;
+mod support;
+mod tick;

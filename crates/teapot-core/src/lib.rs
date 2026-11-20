@@ -8,9 +8,13 @@
 //! module your bone owns; do not add modules here unless your bone's row says so.
 
 pub mod codec;
+pub mod codec_text;
 pub mod decode;
+pub mod diff;
 pub mod dirs;
+pub mod edit;
 pub mod filter;
 pub mod flow;
 pub mod names;
+pub mod scope;
 pub mod sniff;

@@ -32,6 +32,8 @@ teapot-api = { path = "crates/teapot-api" }
 teapot-engine = { path = "crates/teapot-engine" }
 teapot-lab = { path = "crates/teapot-lab" }
 teapot-testbed = { path = "crates/teapot-testbed" }
+# bn-1apv (for bn-1nb): the binary opens the TUI.
+teapot-tui = { path = "crates/teapot-tui" }
 
 # Engagement rules. Vendored snapshot (vendor/README.md) until hallpass has a remote;
 # default-features = false drops clap and the hallpass binary.

@@ -164,6 +164,8 @@ pub const LOCKED: &[Locked] = &[
     ),
     Locked::new("scripts.trust", Rule::Always, "scripts trust"),
     Locked::new("lua.eval", Rule::UnlessAllowEval, "lua eval"),
+    // M2 (notes/m2-layout.md): each bone adds its lines directly under its own slot.
+    // bn-2us: a command that approves a map-local rule (bn-1f9: refused while locked).
 ];
 
 /// Mutating commands in the policy nouns that the lock deliberately lets
@@ -218,6 +220,17 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
         "run",
         "runs a command through the proxy; its traffic meets the same gate; widens nothing",
     ),
+    // M2 (notes/m2-layout.md): each bone adds its lines directly under its own slot.
+    // (`resume` above is bn-1ih's.)
+    // bn-3hf: scope add|remove|list|clear.
+    // bn-1ih: stop, resume.
+    // bn-21q: flows replay.
+    // bn-2tc: requests send.
+    // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
+    // bn-2us: rules add|list|remove|toggle.
+    // bn-2p7: flows import.
+    // bn-pfv: flows tag|note|delete.
+    // bn-1nb: clients (provisional).
 ];
 
 /// The [`LOCKED`] entry for `command`.
