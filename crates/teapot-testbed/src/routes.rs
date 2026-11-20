@@ -35,11 +35,20 @@
 //! | `/malformed/bare-lf` | Status line and fields ending in a bare LF | none |
 //! | `/malformed/obs-fold` | A field value folded over three lines | none |
 //! | `/malformed/no-framing` | `200` with neither length nor chunking, body ends at close | none |
+//! | `/interop/page` | A page for a real browser: reports how it was fetched, fetches `/hello`; with `decoy`, points at that origin every way a page can | `decoy` (none) |
+//! | `/interop/ws` | A page that opens a `WebSocket` to `/ws` and reports the echo | none |
+//! | `/interop/large` | A page that streams `/large` and counts it, then downloads it through a `download` link | `bytes` (8388608), `settle_ms` (2000) |
+//! | `/interop/sw` | A page that registers a service worker, which fetches `/hello` while it installs | none |
+//! | `/interop/sw.js` | That service worker | none |
+//! | `/interop/altsvc` | A page with `Alt-Svc: h3` on the given UDP port that fetches `/hello` three times and reports each protocol | `port` |
+//! | `/interop/webrtc` | A page that gathers WebRTC candidates with the given STUN server | `stun` (host:port), `wait_ms` (5000) |
+//! | `/interop/poll` | A page that fetches `/hello` again and again and never finishes | `interval_ms` (250) |
+//! | `/interop/hold` | Answers after a delay; the interop pages hold their load event with it | `ms` (15000, at most 30000) |
 
 use std::fmt::Write as _;
 use std::io;
 
-use crate::endpoints::{bomb, chunked, malformed, plain, slow, sse, websocket};
+use crate::endpoints::{bomb, chunked, interop, malformed, plain, slow, sse, websocket};
 use crate::server::{Conn, Next, Request, Stream};
 
 /// Which endpoint a path belongs to.
@@ -99,6 +108,8 @@ pub enum Kind {
     ObsFold,
     /// [`malformed::no_framing`]
     NoFraming,
+    /// [`interop::serve`]: the pages a real browser loads (bn-3mn).
+    Interop,
 }
 
 /// One row of the path table.
@@ -282,6 +293,55 @@ pub const ROUTES: &[Route] = &[
         "200 with neither length nor chunking; the body ends at close",
         "",
     ),
+    route(
+        "/interop/page",
+        Kind::Interop,
+        "a page for a real browser: how it was fetched, plus a fetch of /hello; decoy points at another origin every way a page can",
+        "decoy=host:port",
+    ),
+    route(
+        "/interop/ws",
+        Kind::Interop,
+        "a page that opens a WebSocket to /ws and reports the echo",
+        "",
+    ),
+    route(
+        "/interop/large",
+        Kind::Interop,
+        "a page that streams /large and counts it, then downloads it",
+        "bytes=8388608 settle_ms=2000",
+    ),
+    route(
+        "/interop/sw",
+        Kind::Interop,
+        "a page that registers a service worker, which fetches /hello while it installs",
+        "",
+    ),
+    route("/interop/sw.js", Kind::Interop, "that service worker", ""),
+    route(
+        "/interop/altsvc",
+        Kind::Interop,
+        "a page with Alt-Svc h3 on a UDP port that fetches /hello three times",
+        "port",
+    ),
+    route(
+        "/interop/webrtc",
+        Kind::Interop,
+        "a page that gathers WebRTC candidates with the given STUN server",
+        "stun=host:port wait_ms=5000",
+    ),
+    route(
+        "/interop/poll",
+        Kind::Interop,
+        "a page that fetches /hello again and again and never finishes",
+        "interval_ms=250",
+    ),
+    route(
+        "/interop/hold",
+        Kind::Interop,
+        "answers after a delay; the interop pages hold their load event with it",
+        "ms=15000 (max 30000)",
+    ),
 ];
 
 /// Look up the endpoint for an exact path.
@@ -346,6 +406,7 @@ where
         Kind::BareLf => malformed::bare_lf(conn, req).await,
         Kind::ObsFold => malformed::obs_fold(conn, req).await,
         Kind::NoFraming => malformed::no_framing(conn, req).await,
+        Kind::Interop => interop::serve(conn, req).await,
     }
 }
 

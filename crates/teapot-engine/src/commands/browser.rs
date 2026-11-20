@@ -171,11 +171,18 @@ fn approved(
 }
 
 /// A headed browser needs a display in the engine's environment.
+///
+/// Under enforcement a headed browser is refused whatever the variables say:
+/// playpen keeps the environment, so `DISPLAY` is still set inside, but
+/// without `--display` (bn-wzw: the launcher passes none yet) the display
+/// socket is not reachable from the sandbox and the browser would fail to
+/// start instead of being refused with the fix (bn-3mn).
 fn check_display(env: &Env, headless: bool, enforced: bool) -> Result<(), CommandError> {
-    if headless || env.get("DISPLAY").is_some() || env.get("WAYLAND_DISPLAY").is_some() {
+    if headless
+        || (!enforced && (env.get("DISPLAY").is_some() || env.get("WAYLAND_DISPLAY").is_some()))
+    {
         return Ok(());
     }
-    // bn-wzw: the enforced launcher passes no --display to playpen yet.
     let why = if enforced {
         "the engine runs under playpen without the display socket"
     } else {
@@ -235,7 +242,14 @@ fn prepare(ctx: &EngineCtx, args: &BrowserArgs) -> Result<(Session, Vec<Advice>)
         spki_pin: &pin,
         headless: args.headless,
         extra: &config.args,
-        url: args.url.as_deref(),
+        // Headless, the session loads the page itself over CDP in a tab of
+        // its own; the page on the command line as well would open a second
+        // tab and fetch everything twice (bn-3mn, seen with Chromium 147).
+        url: if args.headless {
+            None
+        } else {
+            args.url.as_deref()
+        },
     })
     .map_err(|e| {
         CommandError::usage("browser-args-refused", e.to_string())

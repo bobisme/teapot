@@ -1,0 +1,711 @@
+//! Interoperability runs (bn-3mn, plan 14 "Interoperability"): real clients
+//! through the built `teapot` binary against the testbed on loopback, each
+//! request checked at both ends: the client got the testbed's answer, the
+//! flow is in the project's store, and the testbed saw no request the proxy
+//! did not record (so nothing went around it).
+//!
+//! - **CLI clients, in CI:** curl, Python (`urllib`, and `requests` when it
+//!   is installed), Node (built-in `fetch`) and Bun (built-in `fetch`), each
+//!   with a plain and a TLS request through `teapot run`. A client that is
+//!   not installed is skipped with the reason printed.
+//! - **Fake browser and fake playpen, in CI:** what can be asserted from the
+//!   browser's arguments and environment alone: a headed browser under
+//!   enforcement is refused (`no-display`) before anything starts, a headless
+//!   one gets the zero-drop flags; an engine killed with SIGKILL leaves its
+//!   browser and profile behind, and the next launch sweeps the profile.
+//! - **Real Chromium, `#[ignore]`d** (see [`super::interop_lab`]): headless
+//!   Chromium in a private network namespace, and under the real playpen.
+//!
+//! Every wait has a hang guard of at least 30 s; nothing asserts a
+//! wall-clock duration. Each test ends by checking that no process it
+//! started is left.
+
+use std::fs;
+use std::io::{BufRead as _, BufReader};
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use teapot_store::lock::EngineLock;
+use teapot_store::project::ProjectDir;
+use teapot_testbed::endpoints::plain::HELLO;
+use teapot_testbed::server::Testbed;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
+use crate::exit_codes::{code, stderr, stdout};
+
+/// Hang guard for one wait.
+pub const GUARD: Duration = Duration::from_secs(45);
+
+/// Polls `done` until it holds, failing after [`GUARD`].
+pub fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let began = Instant::now();
+    while !done() {
+        assert!(began.elapsed() < GUARD, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Every JSON line of `text`.
+pub fn json_lines(text: &str) -> Vec<Value> {
+    text.lines()
+        .filter(|l| l.starts_with('{'))
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
+        .collect()
+}
+
+/// A scratch HOME, XDG directories and project, as `browser.rs` uses.
+pub struct World {
+    root: PathBuf,
+    runtime: PathBuf,
+    scratch: Option<tempfile::TempDir>,
+}
+
+impl World {
+    pub fn new() -> Self {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut world = Self::at(tmp.path());
+        world.scratch = Some(tmp);
+        world
+    }
+
+    /// A world in the existing directory `root` (a lab run's scratch
+    /// directory), which outlives it.
+    pub fn at(root: &Path) -> Self {
+        for dir in ["bin", "run", "p", "log"] {
+            fs::create_dir_all(root.join(dir)).expect("dir");
+        }
+        fs::set_permissions(root.join("run"), fs::Permissions::from_mode(0o700)).expect("chmod");
+        let world = Self {
+            root: root.to_owned(),
+            runtime: root.join("run"),
+            scratch: None,
+        };
+        world.config("[proxy]\nport = 0\n");
+        world
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Uses `dir` (mode 0700, made by the caller) as `XDG_RUNTIME_DIR`: a
+    /// socket path under a deep directory is longer than a Unix socket
+    /// allows.
+    pub fn with_runtime(mut self, dir: &Path) -> Self {
+        dir.clone_into(&mut self.runtime);
+        self
+    }
+
+    pub fn project(&self) -> PathBuf {
+        self.root().join("p")
+    }
+
+    pub fn dir(&self) -> ProjectDir {
+        ProjectDir::new(self.project())
+    }
+
+    /// The binary with the scratch HOME and XDG directories, `PATH` the
+    /// test's own `bin` then the caller's (so the clients are found), and
+    /// nothing inherited that would steer teapot or the clients.
+    pub fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_teapot"));
+        let path = format!(
+            "{}:{}",
+            self.root().join("bin").display(),
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned())
+        );
+        cmd.arg("--project")
+            .arg(self.project())
+            .args(args)
+            .env("HOME", self.root())
+            .env("PATH", path)
+            .env("XDG_RUNTIME_DIR", &self.runtime)
+            .env("XDG_DATA_HOME", self.root().join("data"))
+            .env("XDG_STATE_HOME", self.root().join("state"))
+            .env("FAKE_BROWSER_LOG", self.root().join("log"))
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("PLAYWRIGHT_BROWSERS_PATH")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("TEAPOT_PASS")
+            .env_remove("TEAPOT_FORMAT")
+            .env_remove("TEAPOT_PLAYPEN")
+            .env_remove("TEAPOT_ENFORCED")
+            .env_remove("TEAPOT_DETACHED")
+            .env_remove("SSL_CERT_FILE")
+            .env_remove("NODE_USE_ENV_PROXY")
+            .env_remove("NODE_OPTIONS")
+            .env_remove("NO_COLOR")
+            .current_dir(self.root())
+            .stdin(Stdio::null());
+        for proxy in [
+            "http_proxy",
+            "HTTP_PROXY",
+            "https_proxy",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "all_proxy",
+        ] {
+            cmd.env_remove(proxy);
+        }
+        cmd
+    }
+
+    pub fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().expect("teapot runs")
+    }
+
+    pub fn config(&self, text: &str) {
+        let store = self.project().join(".teapot");
+        fs::create_dir_all(&store).expect("store dir");
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).expect("chmod");
+        fs::write(store.join("config.toml"), text).expect("config");
+    }
+
+    pub fn profiles(&self) -> PathBuf {
+        self.root().join(".cache/teapot/browser-profiles")
+    }
+
+    pub fn engine_gone(&self) {
+        assert_eq!(
+            EngineLock::holder(&self.dir().lock_path()).expect("lock readable"),
+            None,
+            "an engine still holds the project"
+        );
+    }
+
+    /// Processes whose command line names this world's directory.
+    pub fn leftovers(&self) -> Vec<(u32, String)> {
+        processes_mentioning(self.root())
+    }
+
+    pub fn assert_no_leftovers(&self) {
+        wait_for("no process of the test left", || {
+            self.leftovers().is_empty()
+        });
+    }
+
+    /// `proxy start --detach --json` with `env`; the engine object.
+    pub fn start_engine(&self, env: &[(&str, &Path)], extra: &[&str]) -> Value {
+        let mut args = vec!["proxy", "start", "--detach", "--json"];
+        args.extend_from_slice(extra);
+        let mut cmd = self.command(&args);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().expect("proxy start");
+        assert_eq!(code(&out), 0, "{}\n{}", stdout(&out), stderr(&out));
+        let value = json_lines(&stdout(&out)).pop().expect("envelope");
+        assert_eq!(value["proxy"]["state"], "running", "{value:#}");
+        value["proxy"]["engine"].clone()
+    }
+
+    pub fn stop_engine(&self) {
+        let out = self.run(&["proxy", "stop", "--json"]);
+        assert_eq!(code(&out), 0, "{}\n{}", stdout(&out), stderr(&out));
+        self.engine_gone();
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        // After a failed assertion: nothing of the test may outlive it. A
+        // lab's world (`at`) is left to the lab, whose own processes name
+        // its directory too.
+        if self.scratch.is_none() || self.leftovers().is_empty() {
+            return;
+        }
+        let _ = self.run(&["proxy", "stop"]);
+        for (pid, _) in self.leftovers() {
+            let _ = Command::new("kill")
+                .args(["-KILL", &pid.to_string()])
+                .status();
+        }
+    }
+}
+
+/// Processes (other than this one) whose command line contains `dir`.
+pub fn processes_mentioning(dir: &Path) -> Vec<(u32, String)> {
+    let needle = dir.to_string_lossy().into_owned();
+    let me = std::process::id();
+    let mut out = Vec::new();
+    for entry in fs::read_dir("/proc").expect("proc").flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == me {
+            continue;
+        }
+        let Ok(raw) = fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let line = String::from_utf8_lossy(&raw).replace('\0', " ");
+        if line.contains(&needle) && !line.trim().is_empty() {
+            out.push((pid, line));
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------ CLI clients
+
+/// One client: a name, the program it needs, and the command line that
+/// fetches a URL (appended) and prints the body.
+struct Client {
+    name: &'static str,
+    program: &'static str,
+    args: &'static [&'static str],
+    /// A command that must succeed for the client to count as installed.
+    probe: &'static [&'static str],
+}
+
+/// Node's and Bun's fetch: prints the body, exits 1 on an error.
+const FETCH_JS: &str = "fetch(process.argv[process.argv.length-1]).then(r=>r.text()).then(t=>process.stdout.write(t)).catch(e=>{console.error(String(e),e&&e.cause?String(e.cause):'');process.exit(1)})";
+
+const CLIENTS: &[Client] = &[
+    Client {
+        name: "curl",
+        program: "curl",
+        args: &["-sS", "--fail", "--max-time", "30"],
+        probe: &["--version"],
+    },
+    Client {
+        name: "python-urllib",
+        program: "python3",
+        args: &[
+            "-I",
+            "-c",
+            "import sys,urllib.request;sys.stdout.write(urllib.request.urlopen(sys.argv[1],timeout=30).read().decode())",
+        ],
+        probe: &[
+            "-I",
+            "-c",
+            "import sys,urllib.request;print('Python '+sys.version.split()[0])",
+        ],
+    },
+    Client {
+        name: "python-requests",
+        program: "python3",
+        args: &[
+            "-I",
+            "-c",
+            "import sys,requests;r=requests.get(sys.argv[1],timeout=30);r.raise_for_status();sys.stdout.write(r.text)",
+        ],
+        probe: &[
+            "-I",
+            "-c",
+            "import requests;print('requests '+requests.__version__)",
+        ],
+    },
+    Client {
+        name: "node-fetch",
+        program: "node",
+        args: &["-e", FETCH_JS],
+        probe: &["--version"],
+    },
+    Client {
+        name: "bun-fetch",
+        program: "bun",
+        args: &["-e", FETCH_JS],
+        probe: &["--version"],
+    },
+];
+
+fn installed(client: &Client) -> Result<String, String> {
+    let out = Command::new(client.program)
+        .args(client.probe)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("{} is not installed ({e})", client.program))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{} {:?} failed: {}",
+            client.program,
+            client.probe,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let version = String::from_utf8_lossy(&out.stdout);
+    Ok(version.lines().next().unwrap_or("").trim().to_owned())
+}
+
+/// Flows the store holds for `port`: `(scheme, path, query, status)`.
+fn flows_for(dir: &ProjectDir, port: u16) -> Vec<(String, String, String, i64)> {
+    let conn = teapot_store::open::open_read(dir).expect("open");
+    let mut stmt = conn
+        .prepare(
+            "SELECT coalesce(scheme,''), coalesce(path,''), coalesce(query,''), coalesce(status,0) \
+             FROM flows WHERE port = ?1 ORDER BY id",
+        )
+        .expect("prepare");
+    stmt.query_map([i64::from(port)], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+    })
+    .expect("query")
+    .map(|r| r.expect("row"))
+    .collect()
+}
+
+/// Every installed client fetches `/hello` from the testbed over plain HTTP
+/// and over TLS through `teapot run`; each answer is the testbed's, each
+/// request is a captured flow with the right scheme and status, and the
+/// testbed saw exactly the requests teapot recorded.
+#[test]
+fn curl_python_node_and_bun_through_teapot_run_plain_and_tls_are_captured() {
+    let world = World::new();
+    let testbed = Testbed::start().expect("testbed");
+    let testbed_ca = world.root().join("testbed-ca.pem");
+    fs::write(&testbed_ca, testbed.ca_pem()).expect("ca");
+    // The engine verifies the testbed against its CA.
+    world.start_engine(&[("SSL_CERT_FILE", &testbed_ca)], &[]);
+
+    let (http, https) = (testbed.http_addr(), testbed.https_addr());
+    let mut ran = Vec::new();
+    for client in CLIENTS {
+        let version = match installed(client) {
+            Ok(v) => v,
+            Err(why) => {
+                eprintln!("SKIP {}: {why}", client.name);
+                continue;
+            }
+        };
+        eprintln!("interop: {} ({version})", client.name);
+        for (scheme, addr) in [("http", http), ("https", https)] {
+            let url = format!("{scheme}://{addr}/hello?client={}", client.name);
+            let mut args = vec!["run", "--", client.program];
+            args.extend_from_slice(client.args);
+            args.push(&url);
+            let out = world.run(&args);
+            assert_eq!(
+                code(&out),
+                0,
+                "{} {url}: {}\n{}",
+                client.name,
+                stdout(&out),
+                stderr(&out)
+            );
+            assert_eq!(
+                stdout(&out).as_bytes(),
+                HELLO,
+                "{} {url}: {}",
+                client.name,
+                stderr(&out)
+            );
+            ran.push((client.name, scheme, addr.port()));
+        }
+    }
+    world.stop_engine();
+    testbed.shutdown_and_check(&world, &ran);
+    world.assert_no_leftovers();
+}
+
+/// Checks after the clients ran: one flow per request, and nothing the
+/// testbed answered that teapot did not record.
+trait CheckTestbed {
+    fn shutdown_and_check(self, world: &World, ran: &[(&str, &str, u16)]);
+}
+
+impl CheckTestbed for Testbed {
+    fn shutdown_and_check(self, world: &World, ran: &[(&str, &str, u16)]) {
+        let seen: u64 = self.recorder().request_count();
+        let tls_alpn: Vec<Option<String>> = self
+            .recorder()
+            .connections()
+            .iter()
+            .filter(|c| c.tls)
+            .map(|c| c.alpn.clone())
+            .collect();
+        let (http, https) = (self.http_addr().port(), self.https_addr().port());
+        self.shutdown();
+        assert!(!ran.is_empty(), "no client is installed");
+        let mut recorded = 0;
+        for (scheme, port) in [("http", http), ("https", https)] {
+            let flows = flows_for(&world.dir(), port);
+            recorded += flows.len();
+            for (name, s, p) in ran.iter().filter(|r| r.2 == port) {
+                assert_eq!(*s, scheme);
+                let query = format!("client={name}");
+                let hits: Vec<_> = flows.iter().filter(|f| f.2 == query).collect();
+                assert_eq!(hits.len(), 1, "{name} over {scheme} (port {p}): {flows:?}");
+                assert_eq!(
+                    (hits[0].0.as_str(), hits[0].1.as_str(), hits[0].3),
+                    (scheme, "/hello", 200),
+                    "{name}"
+                );
+            }
+        }
+        // Every request the testbed answered came through teapot.
+        assert_eq!(
+            seen, recorded as u64,
+            "the testbed saw requests teapot did not record (a client went around the proxy)"
+        );
+        // teapot speaks HTTP/1.1 upstream (plan 1.3).
+        assert!(
+            tls_alpn.iter().all(|a| a.as_deref() == Some("http/1.1")),
+            "{tls_alpn:?}"
+        );
+    }
+}
+
+// ----------------------------------------------- fake browser, fake playpen
+
+/// A fake playpen (as `proxy.rs`): `--version`, `run --help`, `doctor`, and
+/// `run ... --report R ... -- CMD`, which runs CMD with the environment kept
+/// (as the real one does), passes SIGTERM on and writes a report.
+const FAKE_PLAYPEN: &str = r#"#!/bin/sh
+case "$1" in
+--version) echo "playpen 0.1.0"; exit 0 ;;
+doctor) echo '{"ok":true,"checks":[{"name":"namespaces","ok":true,"detail":"fine"}]}'; exit 0 ;;
+run)
+  if [ "$2" = "--help" ]; then echo "Usage: playpen run --pass P --only L --host H --expose D --report R --display -- CMD"; exit 0; fi
+  shift
+  report=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --report) report="$2"; shift 2 ;;
+      --display) echo "--display" >> "$FAKE_BROWSER_LOG/playpen-display"; shift ;;
+      --) shift; break ;;
+      *) shift 2 ;;
+    esac
+  done
+  "$@" &
+  pid=$!
+  trap 'kill -TERM $pid 2>/dev/null' TERM
+  while :; do
+    wait $pid
+    code=$?
+    kill -0 $pid 2>/dev/null || break
+  done
+  printf '{"outcome":"ran","exit_code":%d,"playpen_exit_status":%d,"dropped":{"packets":0,"destinations":[]}}' $code $code > "$report"
+  exit $code ;;
+esac
+exit 1
+"#;
+
+/// The fake browser: records its argv and environment under
+/// `$FAKE_BROWSER_LOG/<pid>/`, answers `DevTools` headless. With
+/// `FAKE_BROWSER_HANG=1` it never sends the load event, and when its
+/// `DevTools` pipe closes (the engine is gone) it records whether its proxy
+/// still answers and stays alive, as an orphan, until killed.
+const FAKE_BROWSER: &str = r#"#!/bin/bash
+log="$FAKE_BROWSER_LOG/$$"
+mkdir -p "$log"
+printf '%s\n' "$0" "$@" > "$log/argv"
+env > "$log/env"
+proxy=""
+for a in "$@"; do case "$a" in --proxy-server=http://*) proxy="${a#--proxy-server=http://}";; esac; done
+while IFS= read -r -d '' msg <&3; do
+  id=$(printf '%s' "$msg" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  method=$(printf '%s' "$msg" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+  case "$method" in
+    Browser.close) exit 0;;
+    Page.navigate)
+      if [ -n "$FAKE_BROWSER_HANG" ]; then
+        printf '{"id":%s,"result":{"frameId":"F"}}\0' "$id" >&4
+        touch "$log/navigated"
+      else
+        printf '{"id":%s,"result":{"frameId":"F"}}\0{"method":"Page.loadEventFired","sessionId":"S1","params":{}}\0' "$id" >&4
+      fi;;
+    Runtime.evaluate) printf '{"id":%s,"result":{"result":{"type":"string","value":"{\\"href\\":\\"https://fake.test/\\",\\"title\\":\\"fake page\\"}"}}}\0' "$id" >&4;;
+    *) printf '{"id":%s,"result":{"targetId":"T1","sessionId":"S1"}}\0' "$id" >&4;;
+  esac
+done
+# The DevTools pipe is closed: the engine went away.
+if [ -n "$FAKE_BROWSER_HANG" ]; then
+  host="${proxy%:*}"; port="${proxy##*:}"
+  if (exec 5<>"/dev/tcp/$host/$port") 2>/dev/null; then echo connected; else echo refused; fi > "$log/proxy-after"
+  touch "$log/orphaned"
+  exec sleep 300
+fi
+exit 0
+"#;
+
+fn install(world: &World, name: &str, text: &str) -> PathBuf {
+    let path = world.root().join("bin").join(name);
+    fs::write(&path, text).expect("write");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+    path
+}
+
+/// The runs of the fake browser so far, oldest first.
+fn browser_runs(world: &World) -> Vec<PathBuf> {
+    let mut runs: Vec<PathBuf> = fs::read_dir(world.root().join("log"))
+        .expect("log")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    runs.sort_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok());
+    runs
+}
+
+fn attach_pass(world: &World) {
+    let now = OffsetDateTime::now_utc();
+    let stamp = |at: OffsetDateTime| {
+        at.replace_nanosecond(0)
+            .expect("ns")
+            .format(&Rfc3339)
+            .expect("format")
+    };
+    let text = format!(
+        "format = 1\nid = \"teapot-interop\"\nname = \"teapot interop tests\"\n\n[approval]\n\
+         owner = \"teapot tests\"\nreference = \"bn-3mn\"\noperator = \"teapot tests\"\n\
+         valid_from = {}\nvalid_until = {}\nrevoked = false\n\n\
+         [[destination]]\nlabel = \"local\"\naddress = \"127.0.0.1\"\nprotocol = \"tcp\"\nports = 8080\n",
+        stamp(now - time::Duration::hours(1)),
+        stamp(now + time::Duration::days(1)),
+    );
+    let path = world.root().join("interop.pass.toml");
+    fs::write(&path, text).expect("pass");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod");
+    world.config(&format!(
+        "[proxy]\nport = 0\n[pass]\npath = \"{}\"\n",
+        path.display()
+    ));
+}
+
+/// Under enforcement the engine keeps the `DISPLAY` it inherited (playpen
+/// keeps the environment) but the sandbox cannot reach the display: a
+/// headed browser is refused with `no-display` before anything starts, and
+/// playpen is not asked for `--display`. A headless one starts, with the
+/// display variables cleared and every zero-drop and no-bypass flag.
+#[test]
+fn under_enforcement_a_headed_browser_is_refused_and_a_headless_one_gets_every_flag() {
+    let world = World::new();
+    install(&world, "playpen", FAKE_PLAYPEN);
+    install(&world, "chromium", FAKE_BROWSER);
+    attach_pass(&world);
+    let mut cmd = world.command(&["proxy", "start", "--detach", "--json"]);
+    cmd.env("DISPLAY", ":99")
+        .env("WAYLAND_DISPLAY", "wayland-99");
+    let out = cmd.output().expect("start");
+    assert_eq!(code(&out), 0, "{}\n{}", stdout(&out), stderr(&out));
+    let engine = json_lines(&stdout(&out)).pop().expect("envelope")["proxy"]["engine"].clone();
+    assert_eq!(engine["enforced"], true, "{engine:#}");
+
+    let out = world.run(&["browser", "https://fake.test/", "--json"]);
+    assert_eq!(code(&out), 1, "{}\n{}", stdout(&out), stderr(&out));
+    let error = json_lines(&stderr(&out)).pop().expect("error");
+    assert_eq!(error["error"]["reason"], "no-display", "{error:#}");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("playpen")),
+        "{error:#}"
+    );
+    assert!(browser_runs(&world).is_empty(), "a browser was started");
+    assert!(!world.root().join("log/playpen-display").exists());
+
+    let out = world.run(&["browser", "--headless", "https://fake.test/", "--json"]);
+    assert_eq!(code(&out), 0, "{}\n{}", stdout(&out), stderr(&out));
+    let runs = browser_runs(&world);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let argv = fs::read_to_string(runs[0].join("argv")).expect("argv");
+    for flag in [
+        "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+        "--disable-quic",
+        "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
+        "--proxy-bypass-list=<-loopback>",
+        "--disable-background-networking",
+        "--disable-component-update",
+        "--disable-features=DnsOverHttps,OptimizationHints,MediaRouter,Translate,WebRtcHideLocalIpsWithMdns",
+    ] {
+        assert!(argv.lines().any(|l| l == flag), "{flag} not in {argv}");
+    }
+    let proxy = format!(
+        "--proxy-server=http://{}",
+        engine["listener"].as_str().expect("listener")
+    );
+    assert!(argv.lines().any(|l| l == proxy), "{proxy} not in {argv}");
+    assert!(
+        !argv.lines().any(|l| l == "--no-sandbox"),
+        "sandbox off: {argv}"
+    );
+    let env = fs::read_to_string(runs[0].join("env")).expect("env");
+    assert!(
+        !env.lines()
+            .any(|l| l.starts_with("DISPLAY=") || l.starts_with("WAYLAND_DISPLAY=")),
+        "{env}"
+    );
+    world.stop_engine();
+    world.assert_no_leftovers();
+}
+
+/// SIGKILL to the engine while its browser runs: teapot cannot end the
+/// browser (no parent-death signal without `unsafe`), so what is left is the
+/// browser, now an orphan, and its profile. The orphan's proxy is gone
+/// (connection refused). The next launch sweeps the profile; the orphan is
+/// then killed by the test. (With a real Chromium, see `interop_lab`.)
+#[test]
+fn an_engine_killed_with_sigkill_leaves_its_browser_and_the_next_launch_sweeps_the_profile() {
+    let world = World::new();
+    install(&world, "chromium", FAKE_BROWSER);
+    // The browser gets the engine's environment.
+    let engine = world.start_engine(&[("FAKE_BROWSER_HANG", Path::new("1"))], &[]);
+    let pid = engine["pid"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("no pid in {engine:#}"));
+
+    let mut client: Child = world
+        .command(&["browser", "--headless", "https://fake.test/", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("browser");
+    let mut lines = BufReader::new(client.stdout.take().expect("stdout")).lines();
+    let launched: Value =
+        serde_json::from_str(&lines.next().expect("a launch line").expect("read")).expect("json");
+    let profile = PathBuf::from(launched["profile"].as_str().expect("profile"));
+    let browser_pid = launched["pid"].as_u64().expect("browser pid");
+    wait_for("the browser to navigate", || {
+        browser_runs(&world)
+            .first()
+            .is_some_and(|r| r.join("navigated").exists())
+    });
+
+    let killed = Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .expect("kill");
+    assert!(killed.success());
+    let run = browser_runs(&world).remove(0);
+    wait_for("the browser to see its pipe close", || {
+        run.join("orphaned").exists()
+    });
+    let status = client.wait().expect("client");
+    assert!(!status.success(), "the client of a killed engine succeeded");
+
+    // What is left: the browser (alive) and its profile.
+    assert!(
+        Path::new(&format!("/proc/{browser_pid}")).exists(),
+        "the orphan exited"
+    );
+    assert!(profile.exists(), "the profile is gone already");
+    assert_eq!(
+        fs::read_to_string(run.join("proxy-after"))
+            .expect("proxy-after")
+            .trim(),
+        "refused",
+        "the dead engine's proxy port still answers"
+    );
+
+    // The next launch (a new engine) sweeps the dead engine's profile.
+    let out = world.run(&["browser", "--headless", "https://fake.test/", "--json"]);
+    assert_eq!(code(&out), 0, "{}\n{}", stdout(&out), stderr(&out));
+    assert!(!profile.exists(), "the stale profile was not swept");
+    assert_eq!(fs::read_dir(world.profiles()).expect("profiles").count(), 0);
+    world.engine_gone();
+    let _ = Command::new("kill")
+        .args(["-KILL", &browser_pid.to_string()])
+        .status();
+    world.assert_no_leftovers();
+}

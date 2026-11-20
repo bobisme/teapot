@@ -8,6 +8,8 @@ mod enforce;
 mod exit_codes;
 mod flows;
 mod front_end;
+mod interop;
+mod interop_lab;
 mod json_schema;
 mod kill;
 mod leakage;

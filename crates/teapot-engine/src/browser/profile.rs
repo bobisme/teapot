@@ -59,6 +59,13 @@ fn start_time(stat: &str) -> Option<u64> {
     rest.split_whitespace().nth(19)?.parse().ok()
 }
 
+/// Field 3 of `/proc/<pid>/stat` is `Z` (exited, not yet reaped) or `X`.
+fn is_zombie(stat: &str) -> bool {
+    stat.rfind(')')
+        .and_then(|i| stat[i + 1..].split_whitespace().next())
+        .is_some_and(|state| state == "Z" || state == "X")
+}
+
 impl Owner {
     /// This process.
     #[must_use]
@@ -66,10 +73,15 @@ impl Owner {
         Self::of(std::process::id())
     }
 
-    /// Process `pid`, as `/proc` shows it now; `None` when it is gone.
+    /// Process `pid`, as `/proc` shows it now; `None` when it is gone,
+    /// a zombie included (an engine killed with SIGKILL whose parent has not
+    /// reaped it yet is dead: bn-3mn).
     #[must_use]
     pub fn of(pid: u32) -> Option<Self> {
         let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        if is_zombie(&stat) {
+            return None;
+        }
         let pid_ns = fs::read_link(format!("/proc/{pid}/ns/pid"))
             .map_or_else(|_| String::new(), |p| p.display().to_string());
         Some(Self {
@@ -302,5 +314,30 @@ mod tests {
     fn start_time_survives_odd_process_names() {
         let stat = "42 (a) b (c) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 777 19";
         assert_eq!(start_time(stat), Some(777));
+        assert!(!is_zombie(stat));
+        assert!(is_zombie("42 (a) Z) Z 1 2 3"));
+        assert!(!is_zombie("42 (Z) S 1"));
+    }
+
+    #[test]
+    fn a_zombie_owner_is_gone() {
+        // A child that has exited and is not reaped yet.
+        let mut child = std::process::Command::new("/bin/true")
+            .spawn()
+            .expect("spawn");
+        let pid = child.id();
+        // Bounded by steps, not the clock (engine code never reads it):
+        // 3000 steps of 10 ms is a 30 s hang guard.
+        let mut steps = 0;
+        while Owner::of(pid).is_some() {
+            steps += 1;
+            assert!(steps < 3000, "never seen as a zombie");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            fs::metadata(format!("/proc/{pid}")).is_ok(),
+            "reaped too early"
+        );
+        let _ = child.wait();
     }
 }

@@ -1,0 +1,1043 @@
+//! Real headless Chromium through teapot (bn-3mn), `#[ignore]`d: run with
+//! `cargo test -p teapot --test cli interop_lab -- --ignored --nocapture`
+//! (or `scripts/interop/chromium.sh`).
+//!
+//! # A private network
+//!
+//! Without a pass teapot relays whatever the browser asks for, and Chromium
+//! asks for some Google hosts on its own (spike 5: accounts.google.com,
+//! android.clients.google.com). So the run happens where nothing can leave
+//! the machine: a private user, network, PID and mount namespace with only
+//! loopback up, made unprivileged with `unshare`:
+//!
+//! ```text
+//! host (this test)
+//!  └ unshare -Urnpm --fork --kill-child --mount-proc sh lab.sh
+//!     └ ip link set lo up; unshare -U --map-user=UID role      uid UID again
+//!        ├ testbed (127.0.0.1, TLS offering h2) and a decoy testbed
+//!        ├ UDP sinks for STUN and for the Alt-Svc QUIC port
+//!        └ teapot proxy start / browser --headless ... / proxy stop
+//! ```
+//!
+//! The PID namespace ends everything when the role ends (an orphaned
+//! browser included). The role writes what it saw to `result.json`; this
+//! test asserts on it and then checks that no process and no profile is left.
+//!
+//! # What is checked
+//!
+//! - HTTPS (and plain HTTP by a pinned name) loads with no certificate error
+//!   and is captured; the sandbox is on (seccomp 2); the Chromium build is
+//!   recorded.
+//! - The testbed's TLS offers `h2` first: teapot negotiates `http/1.1`
+//!   upstream, and the browser reports `http/1.1` too (plan 1.3, M1).
+//! - A WebSocket page works over `ws://` and `wss://`, and its messages are
+//!   captured (`ws_messages`).
+//! - An 8 MiB streamed response and a download work and are captured whole.
+//! - A service worker's own fetch goes through the proxy.
+//! - `Alt-Svc: h3`: no UDP reaches the advertised port and every fetch is
+//!   `http/1.1` (QUIC off).
+//! - WebRTC with a loopback STUN server: no datagram reaches it.
+//! - A pinned name the browser cannot resolve loads: names are resolved by
+//!   the proxy (the browser's resolver rule maps every name to nothing).
+//! - Loopback targets are proxied, and no request reached the testbed or
+//!   the decoy (which the page points at by preconnect, image, beacon and
+//!   `no-cors` fetch) without teapot recording it.
+//! - SIGKILL to the engine while the browser polls: what is left, that no
+//!   request reaches the testbed after the proxy is gone (no direct
+//!   fallback), the proxy port refuses, and the next launch sweeps the
+//!   profile.
+
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::fs;
+use std::io::{BufRead as _, BufReader};
+use std::net::{SocketAddr, TcpStream, UdpSocket};
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use teapot_testbed::server::{Options, Testbed};
+
+use crate::exit_codes::{code, stderr, stdout};
+use crate::interop::{World, json_lines, processes_mentioning, wait_for};
+
+/// Set to `interop-lab` in the role process.
+const ROLE_ENV: &str = "TEAPOT_INTEROP_ROLE";
+
+/// Hang guard for the whole lab run.
+const RUN_GUARD: Duration = Duration::from_secs(400);
+
+/// How long the orphan is watched after the engine is killed (a window for
+/// it to try, not an assertion on time).
+const ORPHAN_WATCH: Duration = Duration::from_secs(4);
+
+/// Where Playwright keeps its browsers for this user.
+fn playwright_dir() -> Option<PathBuf> {
+    std::env::var_os("PLAYWRIGHT_BROWSERS_PATH")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/ms-playwright")))
+}
+
+/// The newest Playwright Chromium, as teapot's discovery finds it.
+fn chromium() -> Option<PathBuf> {
+    let dir = playwright_dir()?;
+    let env = teapot_core::dirs::Env::new()
+        .with("PLAYWRIGHT_BROWSERS_PATH", &dir)
+        .with("PATH", std::env::var_os("PATH").unwrap_or_default());
+    teapot_engine::browser::discover::discover(&env).map(|f| f.executable)
+}
+
+/// Why the lab cannot run here.
+pub fn unavailable() -> Option<String> {
+    if chromium().is_none() {
+        return Some("no Chromium found (PATH or Playwright's)".to_owned());
+    }
+    for tool in ["unshare", "ip"] {
+        if Command::new(tool)
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_err()
+        {
+            return Some(format!("{tool} is not installed"));
+        }
+    }
+    let ok = Command::new("unshare")
+        .args(["-Urnpm", "--fork", "--mount-proc", "true"])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    (!ok).then(|| "unprivileged user, network, PID and mount namespaces are refused".to_owned())
+}
+
+fn id_of(flag: &str) -> String {
+    let out = Command::new("id").arg(flag).output().expect("id");
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn quote(args: &[OsString]) -> String {
+    args.iter()
+        .map(|a| format!("'{}'", a.to_string_lossy().replace('\'', "'\\''")))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Runs `entry` of this binary as a role in a fresh lab directory under
+/// `name`, inside a private network; returns the directory once the role
+/// wrote `result.json`.
+pub fn run_lab(
+    name: &str,
+    entry: &str,
+    outer: &[&str],
+    inner_script: impl FnOnce(&dyn Fn(&str) -> String) -> String,
+) -> PathBuf {
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join("interop-lab");
+    fs::create_dir_all(&base).expect("mkdir");
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("{name}-"))
+        .tempdir_in(&base)
+        .expect("tempdir")
+        .keep();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod");
+    let exe = std::env::current_exe().expect("exe");
+    let role_of = |entry: &str| {
+        quote(&[
+            exe.clone().into(),
+            "--exact".into(),
+            entry.into(),
+            "--ignored".into(),
+            "--nocapture".into(),
+            "--test-threads=1".into(),
+            dir.clone().into(),
+        ])
+    };
+    let role = role_of(entry);
+    let inner_script = inner_script(&role_of);
+    let script = format!(
+        // Not `exec`: the shell stays, so its EXIT trap (the playpen lab's
+        // origin) runs, and in a PID namespace it is init and reaps.
+        "set -eu\n{inner_script}\nunshare -U --map-user={} --map-group={} {role}\n",
+        id_of("-u"),
+        id_of("-g"),
+    );
+    fs::write(dir.join("lab.sh"), script).expect("script");
+    let mut child = Command::new("unshare")
+        .args(outer)
+        .arg("sh")
+        .arg(dir.join("lab.sh"))
+        .current_dir(&dir)
+        .env(ROLE_ENV, "lab")
+        .env("TEAPOT_INTEROP_DIR", &dir)
+        .env(
+            "PLAYWRIGHT_BROWSERS_PATH",
+            playwright_dir().unwrap_or_default(),
+        )
+        .stdin(Stdio::null())
+        .stdout(fs::File::create(dir.join("lab.out")).expect("log"))
+        .stderr(fs::File::create(dir.join("lab.err")).expect("log"))
+        .spawn()
+        .expect("unshare");
+    let began = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait") {
+            break status;
+        }
+        if began.elapsed() > RUN_GUARD {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the lab run did not end: see {}", dir.display());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let log = |f: &str| fs::read_to_string(dir.join(f)).unwrap_or_default();
+    eprintln!("--- lab.err (tail)\n{}", tail(&log("lab.err"), 4000));
+    assert!(
+        dir.join("result.json").exists(),
+        "the role wrote no result ({status}); see {}\n{}",
+        dir.display(),
+        tail(&log("lab.err"), 4000)
+    );
+    dir
+}
+
+fn tail(text: &str, n: usize) -> &str {
+    let cut = text.len().saturating_sub(n);
+    let cut = (cut..text.len())
+        .find(|i| text.is_char_boundary(*i))
+        .unwrap_or(text.len());
+    &text[cut..]
+}
+
+/// The lab directory when this process is the role.
+pub fn role_dir() -> Option<PathBuf> {
+    (std::env::var_os(ROLE_ENV)? == "lab")
+        .then(|| std::env::args_os().last().map(PathBuf::from))
+        .flatten()
+}
+
+/// Counts datagrams arriving on a loopback UDP port until stopped.
+struct UdpSink {
+    addr: SocketAddr,
+    count: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl UdpSink {
+    fn start() -> Self {
+        let socket = UdpSocket::bind("127.0.0.1:0").expect("udp");
+        socket
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .expect("timeout");
+        let addr = socket.local_addr().expect("addr");
+        let count = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (c, s) = (Arc::clone(&count), Arc::clone(&stop));
+        let thread = std::thread::spawn(move || {
+            let mut buf = [0_u8; 2048];
+            while !s.load(Ordering::SeqCst) {
+                if socket.recv_from(&mut buf).is_ok() {
+                    c.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+        Self {
+            addr,
+            count,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn finish(mut self) -> u64 {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        self.count.load(Ordering::SeqCst)
+    }
+}
+
+/// One `teapot browser --headless URL` run: what the command said.
+fn browse(world: &World, url: &str) -> Value {
+    let out = world
+        .command(&["browser", "--headless", url, "--timeout", "60", "--json"])
+        // For an engine this command starts itself.
+        .env(
+            "PLAYWRIGHT_BROWSERS_PATH",
+            playwright_dir().unwrap_or_default(),
+        )
+        .env("SSL_CERT_FILE", world.root().join("testbed-ca.pem"))
+        .output()
+        .expect("browser");
+    let result = json_lines(&stdout(&out))
+        .pop()
+        .map_or(Value::Null, |v| v["browser"].clone());
+    json!({
+        "url": url,
+        "exit": code(&out),
+        "title": result["page"]["title"],
+        "href": result["page"]["href"],
+        "error": result["page"]["error"],
+        "sandbox_verified": result["sandbox"]["verified"],
+        "profile_removed": result["profile_removed"],
+        "stderr": tail(&stderr(&out), 2000),
+    })
+}
+
+/// Rows of `sql`, whose one column is a `json_array(...)` of the values.
+fn query_rows(dir: &teapot_store::project::ProjectDir, sql: &str) -> Vec<Value> {
+    let conn = teapot_store::open::open_read(dir).expect("open");
+    let mut stmt = conn.prepare(sql).expect("prepare");
+    stmt.query_map([], |r| r.get::<_, String>(0))
+        .expect("query")
+        .map(|r| serde_json::from_str(&r.expect("row")).expect("json row"))
+        .collect()
+}
+
+/// Requests per listener port, as the testbed saw them.
+fn requests_by_port(testbed: &Testbed) -> Value {
+    let mut out = serde_json::Map::new();
+    for c in testbed.recorder().connections() {
+        let e = out.entry(c.local.port().to_string()).or_insert(json!(0));
+        *e = json!(e.as_u64().unwrap_or(0) + c.requests);
+    }
+    Value::Object(out)
+}
+
+/// The role: everything inside the private network.
+#[test]
+#[ignore = "a role of interop_lab::real_chromium_in_a_private_network, run by it"]
+fn role_browser_lab() {
+    let Some(dir) = role_dir() else { return };
+    let result = std::panic::catch_unwind(|| lab_body(&dir));
+    let value = match result {
+        Ok(v) => v,
+        Err(e) => {
+            json!({"panic": e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| (*s).to_owned()))})
+        }
+    };
+    fs::write(dir.join("result.json"), value.to_string()).expect("result");
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one lab run, step by step, reads best in one place"
+)]
+fn lab_body(dir: &Path) -> Value {
+    let runtime = tempfile::Builder::new()
+        .prefix("tpi-")
+        .tempdir()
+        .expect("runtime dir");
+    fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o700)).expect("chmod");
+    let world = World::at(dir).with_runtime(runtime.path());
+    let chrome = chromium().expect("chromium");
+    let version = Command::new(&chrome).arg("--version").output().map_or_else(
+        |_| String::new(),
+        |o| String::from_utf8_lossy(&o.stdout).trim().to_owned(),
+    );
+    let testbed = Testbed::start_with(Options {
+        offer_h2: true,
+        ..Options::default()
+    })
+    .expect("testbed");
+    let decoy = Testbed::start().expect("decoy");
+    let ca = dir.join("testbed-ca.pem");
+    fs::write(&ca, testbed.ca_pem()).expect("ca");
+    let pw = playwright_dir().expect("playwright");
+    let stun = UdpSink::start();
+    let quic = UdpSink::start();
+    let (http, https) = (testbed.http_addr(), testbed.https_addr());
+    let project = world.project();
+    let out = world.run(&["projects", "init", project.to_str().expect("utf-8")]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let out = world.run(&["hosts", "add", "interop.teapot.test=127.0.0.1"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let engine = world.start_engine(
+        &[("SSL_CERT_FILE", &ca), ("PLAYWRIGHT_BROWSERS_PATH", &pw)],
+        &[],
+    );
+
+    let cases = [
+        (
+            "https",
+            format!("https://{https}/interop/page?decoy={}", decoy.http_addr()),
+        ),
+        (
+            "http-by-name",
+            format!("http://interop.teapot.test:{}/interop/page", http.port()),
+        ),
+        ("wss", format!("https://{https}/interop/ws")),
+        ("ws", format!("http://{http}/interop/ws")),
+        (
+            "large",
+            format!("https://{https}/interop/large?bytes=8388608"),
+        ),
+        ("sw", format!("https://{https}/interop/sw")),
+        (
+            "altsvc",
+            format!("https://{https}/interop/altsvc?port={}", quic.addr.port()),
+        ),
+        (
+            "webrtc",
+            format!("https://{https}/interop/webrtc?stun={}", stun.addr),
+        ),
+    ];
+    let mut runs = serde_json::Map::new();
+    for (name, url) in &cases {
+        let run = browse(&world, url);
+        eprintln!("lab: {name}: {run}");
+        runs.insert((*name).to_owned(), run);
+    }
+    world.stop_engine();
+
+    let project = world.dir();
+    let flows = query_rows(
+        &project,
+        "SELECT json_array(f.id, f.state, coalesce(f.scheme,''), coalesce(f.host,''), coalesce(f.port,0), coalesce(f.path,''), coalesce(f.query,''), coalesce(f.status,0), \
+         (SELECT body_observed FROM messages m WHERE m.flow_id = f.id AND m.kind = 'response'), \
+         (SELECT body_completeness FROM messages m WHERE m.flow_id = f.id AND m.kind = 'response'), \
+         (SELECT count(*) FROM ws_messages w WHERE w.flow_id = f.id), \
+         (SELECT group_concat(tag) FROM flow_tags t WHERE t.flow_id = f.id)) FROM flows f ORDER BY f.id",
+    );
+    let ws_payloads = query_rows(
+        &project,
+        "SELECT json_array(w.flow_id, w.direction, w.opcode, lower(hex(coalesce(b.inline, '')))) FROM ws_messages w JOIN blobs b ON b.hash = w.payload_hash ORDER BY w.flow_id, w.seq",
+    );
+    let alpn: Vec<Value> = testbed
+        .recorder()
+        .connections()
+        .iter()
+        .filter(|c| c.tls)
+        .map(|c| json!(c.alpn))
+        .collect();
+    let seen = requests_by_port(&testbed);
+    let decoy_seen = requests_by_port(&decoy);
+
+    // ---- SIGKILL to the engine while the browser polls.
+    let engine2 = world.start_engine(
+        &[("SSL_CERT_FILE", &ca), ("PLAYWRIGHT_BROWSERS_PATH", &pw)],
+        &[],
+    );
+    let engine_pid = engine2["pid"].as_u64().expect("pid");
+    let listener: SocketAddr = engine2["listener"]
+        .as_str()
+        .expect("listener")
+        .parse()
+        .expect("addr");
+    let mut client = world
+        .command(&[
+            "browser",
+            "--headless",
+            &format!("https://{https}/interop/poll?interval_ms=200"),
+            "--timeout",
+            "120",
+            "--json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("browser");
+    let mut lines = BufReader::new(client.stdout.take().expect("stdout")).lines();
+    let launched: Value = lines
+        .next()
+        .and_then(Result::ok)
+        .and_then(|l| serde_json::from_str(&l).ok())
+        .unwrap_or(Value::Null);
+    let profile = PathBuf::from(launched["profile"].as_str().unwrap_or("/nonexistent"));
+    let browser_pid = launched["pid"].as_u64().unwrap_or(0);
+    let ticks_before = testbed.recorder().request_count();
+    wait_for("the page to poll through the proxy", || {
+        testbed.recorder().request_count() >= ticks_before + 5
+    });
+    let killed = Command::new("kill")
+        .args(["-KILL", &engine_pid.to_string()])
+        .status()
+        .is_ok_and(|s| s.success());
+    let _ = client.wait();
+    let at_kill = testbed.recorder().request_count();
+    let watch_began = Instant::now();
+    // The role is PID 1 of the lab's PID namespace, so an orphan that
+    // exits stays a zombie here: "gone" is absent or state Z.
+    let gone = || {
+        fs::read_to_string(format!("/proc/{browser_pid}/stat")).map_or(true, |s| {
+            s.rsplit_once(')')
+                .is_some_and(|(_, r)| r.trim_start().starts_with('Z'))
+        })
+    };
+    let mut browser_exited_by_itself = false;
+    while watch_began.elapsed() < ORPHAN_WATCH {
+        browser_exited_by_itself |= gone();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let after_watch = testbed.recorder().request_count();
+    let left_processes: Vec<String> = processes_mentioning(&profile)
+        .into_iter()
+        .map(|(pid, line)| format!("{pid}: {}", tail(&line, 160)))
+        .collect();
+    let proxy_after = match TcpStream::connect_timeout(&listener, Duration::from_secs(5)) {
+        Ok(_) => "connected".to_owned(),
+        Err(e) => format!("{:?}", e.kind()),
+    };
+    let profile_left = profile.exists();
+    let swept_run = browse(&world, &format!("https://{https}/interop/page"));
+    let profile_after_next_launch = profile.exists();
+    for (pid, _) in processes_mentioning(&profile) {
+        let _ = Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status();
+    }
+    world.engine_gone();
+
+    let stun_count = stun.finish();
+    let quic_count = quic.finish();
+    let decoy_port = decoy.http_addr().port();
+    testbed.shutdown();
+    decoy.shutdown();
+    json!({
+        "chromium": chrome.display().to_string(),
+        "version": version,
+        "engine_listener": engine["listener"],
+        "ports": {"http": http.port(), "https": https.port(), "decoy": decoy_port},
+        "runs": runs,
+        "flows": flows,
+        "ws_payloads": ws_payloads,
+        "alpn": alpn,
+        "testbed_requests": seen,
+        "decoy_requests": decoy_seen,
+        "stun_datagrams": stun_count,
+        "quic_datagrams": quic_count,
+        "orphan": {
+            "killed": killed,
+            "browser_pid": browser_pid,
+            "requests_at_kill": at_kill,
+            "requests_after_watch": after_watch,
+            "browser_exited_by_itself": browser_exited_by_itself,
+            "left_processes": left_processes,
+            "proxy_after": proxy_after,
+            "profile_left": profile_left,
+            "next_launch": swept_run,
+            "profile_after_next_launch": profile_after_next_launch,
+        },
+    })
+}
+
+fn flows_where<'a>(result: &'a Value, f: impl Fn(&[Value]) -> bool + 'a) -> Vec<&'a Vec<Value>> {
+    result["flows"]
+        .as_array()
+        .expect("flows")
+        .iter()
+        .filter_map(Value::as_array)
+        .filter(|r| f(r))
+        .collect()
+}
+
+#[test]
+#[ignore = "drives a real Chromium in a private network namespace"]
+#[allow(
+    clippy::too_many_lines,
+    reason = "every check of one lab run, in the order of the module docs"
+)]
+fn real_chromium_in_a_private_network() {
+    if let Some(why) = unavailable() {
+        eprintln!("SKIP interop_lab: {why}");
+        return;
+    }
+    let dir = run_lab(
+        "chromium",
+        "interop_lab::role_browser_lab",
+        &["-Urnpm", "--fork", "--kill-child", "--mount-proc"],
+        |_| "ip link set lo up".to_owned(),
+    );
+    let result: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("result.json")).expect("result"))
+            .expect("json");
+    fs::write(dir.join("result.pretty.json"), format!("{result:#}")).expect("pretty");
+    assert_eq!(result["panic"], Value::Null, "the role failed: {result:#}");
+    eprintln!(
+        "Chromium used: {} ({})",
+        result["version"], result["chromium"]
+    );
+    eprintln!("full result: {}", dir.join("result.pretty.json").display());
+    assert!(
+        result["version"]
+            .as_str()
+            .is_some_and(|v| v.contains("Chrom")),
+        "{result:#}"
+    );
+
+    let runs = &result["runs"];
+    let title = |name: &str| runs[name]["title"].as_str().unwrap_or("").to_owned();
+    for (name, run) in runs.as_object().expect("runs") {
+        assert_eq!(run["exit"], 0, "{name}: {run:#}");
+        assert_eq!(run["error"], Value::Null, "{name}: {run:#}");
+        assert_eq!(run["sandbox_verified"], true, "{name}: {run:#}");
+        assert_eq!(run["profile_removed"], true, "{name}: {run:#}");
+    }
+    // HTTPS with teapot's CA by key pin, HTTP/1.1 on both sides.
+    assert!(
+        title("https").starts_with("page:ok:proto=http/1.1:scheme=https:"),
+        "{}",
+        title("https")
+    );
+    assert!(
+        title("http-by-name").starts_with("page:ok:proto=http/1.1:scheme=http:"),
+        "{}",
+        title("http-by-name")
+    );
+    let alpn = result["alpn"].as_array().expect("alpn");
+    assert!(!alpn.is_empty(), "no TLS connection reached the testbed");
+    assert!(
+        alpn.iter().all(|a| a == "http/1.1"),
+        "teapot chose another ALPN upstream: {alpn:?}"
+    );
+    // WebSocket, both schemes, messages captured.
+    assert_eq!(
+        title("ws"),
+        format!("ws:ok:{}", teapot_testbed::endpoints::interop::WS_MESSAGE)
+    );
+    assert_eq!(title("wss"), title("ws"));
+    let ws_flows = flows_where(&result, |r| r[5] == "/ws");
+    assert_eq!(
+        ws_flows.len(),
+        2,
+        "one WebSocket per page load: {ws_flows:?}"
+    );
+    for flow in &ws_flows {
+        assert!(
+            flow[10].as_i64().unwrap_or(0) >= 2,
+            "messages not captured: {flow:?}"
+        );
+    }
+    let payloads = result["ws_payloads"].as_array().expect("payloads");
+    let ws_hex: String =
+        teapot_testbed::endpoints::interop::WS_MESSAGE
+            .bytes()
+            .fold(String::new(), |mut out, b| {
+                let _ = write!(out, "{b:02x}");
+                out
+            });
+    assert!(
+        payloads.iter().filter(|p| p[3] == ws_hex).count() >= 4,
+        "{payloads:?}"
+    );
+    // Large streamed response and the download, whole.
+    assert_eq!(title("large"), "large:ok:streamed=8388608");
+    for from in ["from=stream", "from=download"] {
+        let hits = flows_where(&result, |r| {
+            r[5] == "/large" && r[6].as_str().is_some_and(|q| q.contains(from))
+        });
+        assert_eq!(hits.len(), 1, "{from}: {hits:?}");
+        assert_eq!(hits[0][8], 8_388_608, "{from}: {:?}", hits[0]);
+        assert_eq!(hits[0][9], "complete", "{from}: {:?}", hits[0]);
+    }
+    // The service worker's own fetch went through the proxy.
+    assert!(title("sw").starts_with("sw:ok"), "{}", title("sw"));
+    assert_eq!(flows_where(&result, |r| r[6] == "from=sw-install").len(), 1);
+    // QUIC off; WebRTC sends nothing.
+    assert_eq!(
+        title("altsvc"),
+        "altsvc:ok:http/1.1,http/1.1,http/1.1,http/1.1"
+    );
+    assert_eq!(result["quic_datagrams"], 0);
+    assert!(
+        title("webrtc").starts_with("webrtc:done:"),
+        "{}",
+        title("webrtc")
+    );
+    assert_eq!(result["stun_datagrams"], 0, "STUN went around the proxy");
+    // Loopback is proxied; nothing reached the testbed or the decoy that
+    // teapot did not record.
+    let ports = &result["ports"];
+    for (key, seen_key) in [
+        ("http", "testbed_requests"),
+        ("https", "testbed_requests"),
+        ("decoy", "decoy_requests"),
+    ] {
+        let port = ports[key].as_u64().expect("port");
+        let seen = result[seen_key][port.to_string()].as_u64().unwrap_or(0);
+        // A flow in state `error` never reached the origin (the browser
+        // dropped its tunnel before the TLS handshake ended).
+        let recorded =
+            flows_where(&result, |r| r[4].as_u64() == Some(port) && r[1] != "error").len() as u64;
+        assert!(seen > 0, "{key}: nothing reached it");
+        assert_eq!(
+            seen, recorded,
+            "{key} (port {port}): the testbed saw {seen} requests, teapot recorded {recorded}"
+        );
+    }
+    let decoy_froms: Vec<&str> = flows_where(&result, |r| r[4] == ports["decoy"])
+        .iter()
+        .filter_map(|r| r[6].as_str())
+        .collect();
+    eprintln!("decoy requests through the proxy: {decoy_froms:?}");
+    let background: Vec<String> = flows_where(&result, |r| {
+        r[3] != "127.0.0.1" && r[3] != "interop.teapot.test"
+    })
+    .iter()
+    .map(|r| format!("{} {}:{} {}", r[1], r[3], r[4], r[11]))
+    .collect();
+    eprintln!("the browser's own requests, all through the proxy: {background:?}");
+
+    // SIGKILL to the engine.
+    let orphan = &result["orphan"];
+    eprintln!("after SIGKILL: {orphan:#}");
+    assert_eq!(orphan["killed"], true);
+    assert_eq!(
+        orphan["requests_at_kill"], orphan["requests_after_watch"],
+        "the orphaned browser reached the testbed without the proxy"
+    );
+    assert_ne!(orphan["proxy_after"], "connected");
+    assert_eq!(orphan["next_launch"]["exit"], 0, "{orphan:#}");
+    assert_eq!(
+        orphan["profile_after_next_launch"], false,
+        "the next launch did not sweep the profile"
+    );
+
+    // Nothing left: no process of the run, no profile.
+    wait_for("no process of the lab left", || {
+        processes_mentioning(&dir).is_empty()
+    });
+    let profiles = dir.join(".cache/teapot/browser-profiles");
+    assert_eq!(
+        fs::read_dir(&profiles).map_or(0, Iterator::count),
+        0,
+        "profiles left in {}",
+        profiles.display()
+    );
+    assert!(
+        !dir.join(".config").exists(),
+        "the browser wrote the HOME's .config"
+    );
+    // Passed: the scratch directory goes (a failed run keeps it to look at).
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------------------- under the real playpen
+
+/// The origin in the enforce lab: the interop pages on 10.99.1.1:8080.
+const LAB_ORIGIN: &str = "10.99.1.1:8080";
+
+/// A STUN server address the pass does not list (nothing listens there).
+const LAB_STUN: &str = "10.99.1.2:3478";
+
+/// An address off the pass, for a refused navigation.
+const LAB_OFF_PASS: &str = "10.99.1.3:8080";
+
+/// Answers one request with an interop page, `/hello`, or `404`.
+fn answer(mut conn: TcpStream) {
+    use std::io::{Read as _, Write as _};
+    let mut head = Vec::new();
+    let mut buf = [0_u8; 2048];
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < 16 * 1024 {
+        match conn.read(&mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => head.extend_from_slice(&buf[..n]),
+        }
+    }
+    let line = String::from_utf8_lossy(&head);
+    let target = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+    let page = teapot_testbed::endpoints::interop::render(path, query).unwrap_or_else(|| {
+        let (status, body) = if path == "/hello" {
+            (200, teapot_testbed::endpoints::plain::HELLO.to_vec())
+        } else {
+            (404, b"not found\n".to_vec())
+        };
+        teapot_testbed::endpoints::interop::Page {
+            status,
+            headers: vec![("Content-Type".into(), "text/plain".into())],
+            body,
+            delay: Duration::ZERO,
+        }
+    });
+    std::thread::sleep(page.delay);
+    let mut out = teapot_testbed::server::status_line(page.status);
+    for (n, v) in &page.headers {
+        let _ = write!(out, "{n}: {v}\r\n");
+    }
+    let _ = write!(
+        out,
+        "Content-Length: {}
+Connection: close
+
+",
+        page.body.len()
+    );
+    let _ = conn.write_all(out.as_bytes());
+    let _ = conn.write_all(&page.body);
+}
+
+/// The enforce lab's origin role.
+#[test]
+#[ignore = "a role of interop_lab::real_chromium_under_playpen, run by it"]
+fn role_playpen_origin() {
+    let Some(dir) = role_dir() else { return };
+    let listener = std::net::TcpListener::bind(LAB_ORIGIN).expect("bind the origin");
+    fs::write(dir.join("origin.ready"), "").expect("ready");
+    for conn in listener.incoming().flatten() {
+        std::thread::spawn(move || answer(conn));
+    }
+}
+
+/// The enforce lab's client role: `teapot browser` under the real playpen.
+#[test]
+#[ignore = "a role of interop_lab::real_chromium_under_playpen, run by it"]
+fn role_playpen_client() {
+    let Some(dir) = role_dir() else { return };
+    let result = std::panic::catch_unwind(|| playpen_body(&dir));
+    let value = match result {
+        Ok(v) => v,
+        Err(e) => {
+            json!({"panic": e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| (*s).to_owned()))})
+        }
+    };
+    fs::write(dir.join("result.json"), value.to_string()).expect("result");
+}
+
+fn write_lab_pass(dir: &Path) -> PathBuf {
+    use time::OffsetDateTime;
+    use time::format_description::well_known::Rfc3339;
+    let now = OffsetDateTime::now_utc();
+    let stamp = |at: OffsetDateTime| {
+        at.replace_nanosecond(0)
+            .expect("ns")
+            .format(&Rfc3339)
+            .expect("format")
+    };
+    let text = format!(
+        "format = 1\nid = \"teapot-interop-lab\"\nname = \"teapot interop lab\"\n\n[approval]\n\
+         owner = \"teapot tests (lab namespace only)\"\nreference = \"bn-3mn\"\n\
+         operator = \"teapot tests\"\nvalid_from = {}\nvalid_until = {}\nrevoked = false\n\n\
+         [[destination]]\nlabel = \"origin\"\naddress = \"10.99.1.1\"\nprotocol = \"tcp\"\nports = 8080\n",
+        stamp(now - time::Duration::hours(1)),
+        stamp(now + time::Duration::hours(2)),
+    );
+    let path = dir.join("lab.pass.toml");
+    fs::write(&path, text).expect("pass");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod");
+    path
+}
+
+fn playpen_body(dir: &Path) -> Value {
+    let runtime = tempfile::Builder::new()
+        .prefix("tpp-")
+        .tempdir()
+        .expect("runtime dir");
+    fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o700)).expect("chmod");
+    let world = World::at(dir).with_runtime(runtime.path());
+    let playpen = std::env::var_os("TEAPOT_PLAYPEN").expect("TEAPOT_PLAYPEN");
+    let pw = playwright_dir().expect("playwright");
+    let pass = write_lab_pass(dir);
+    let project = world.project();
+    let out = world.run(&["projects", "init", project.to_str().expect("utf-8")]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    world.config(&format!(
+        "[proxy]\nport = 0\n[pass]\npath = \"{}\"\n",
+        pass.display()
+    ));
+    let out = world.run(&["hosts", "add", "origin.lab.test=10.99.1.1"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let report_path = project.join(".teapot/playpen-report.json");
+    let run = |args: &[&str], display: bool| {
+        let _ = fs::remove_file(&report_path);
+        let mut cmd = world.command(args);
+        cmd.env("TEAPOT_PLAYPEN", &playpen)
+            .env("PLAYWRIGHT_BROWSERS_PATH", &pw);
+        if display {
+            // A display nothing serves: a mistake here cannot open a window.
+            cmd.env("DISPLAY", ":99");
+        }
+        let out = cmd.output().expect("teapot");
+        let result = json_lines(&stdout(&out))
+            .pop()
+            .map_or(Value::Null, |v| v["browser"].clone());
+        // The detached launcher keeps playpen's report after the engine it
+        // ran has stopped, which can be just after this command returns.
+        let began = Instant::now();
+        while !report_path.exists() && began.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let report: Value = fs::read_to_string(&report_path)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or(Value::Null);
+        let value = json!({
+            "args": args,
+            "exit": code(&out),
+            "title": result["page"]["title"],
+            "error": result["page"]["error"],
+            "sandbox_verified": result["sandbox"]["verified"],
+            "engine_started": result["engine_started"],
+            "stderr": tail(&stderr(&out), 3000),
+            "report": report,
+        });
+        eprintln!("lab: {value}");
+        value
+    };
+    let webrtc = format!("http://origin.lab.test:8080/interop/webrtc?stun={LAB_STUN}&wait_ms=8000");
+    let clean = "http://origin.lab.test:8080/interop/page".to_owned();
+    let off = format!("http://{LAB_OFF_PASS}/interop/page");
+    let runs = json!({
+        "clean": run(&["--enforce", "browser", "--headless", &clean, "--timeout", "60", "--json"], false),
+        "webrtc": run(&["--enforce", "browser", "--headless", &webrtc, "--timeout", "60", "--json"], false),
+        "off_pass": run(&["--enforce", "browser", "--headless", &off, "--timeout", "60", "--json"], false),
+        "headed": run(&["--enforce", "browser", &clean, "--json"], true),
+    });
+    let flows = query_rows(
+        &world.dir(),
+        "SELECT json_array(f.id, f.state, coalesce(f.host,''), coalesce(f.port,0), coalesce(f.path,''), coalesce(f.status,0), \
+         (SELECT group_concat(tag) FROM flow_tags t WHERE t.flow_id = f.id)) FROM flows f ORDER BY f.id",
+    );
+    let off_body = query_rows(
+        &world.dir(),
+        "SELECT json_array(f.id, CAST(coalesce(b.inline,'') AS TEXT)) FROM flows f JOIN messages m ON m.flow_id = f.id AND m.kind = 'response_sent' \
+         LEFT JOIN blobs b ON b.hash = m.body_hash WHERE f.host = '10.99.1.3'",
+    );
+    world.engine_gone();
+    let playpen_version = Command::new(&playpen)
+        .arg("--version")
+        .output()
+        .map_or_else(
+            |_| String::new(),
+            |o| String::from_utf8_lossy(&o.stdout).trim().to_owned(),
+        );
+    json!({"runs": runs, "flows": flows, "off_pass_bodies": off_body, "playpen": playpen_version})
+}
+
+/// Why the playpen lab cannot run here.
+fn playpen_unavailable() -> Option<String> {
+    if let Some(why) = unavailable() {
+        return Some(why);
+    }
+    let Some(program) = std::env::var_os("TEAPOT_PLAYPEN") else {
+        return Some("TEAPOT_PLAYPEN is not set".to_owned());
+    };
+    let ok = Command::new(&program)
+        .args(["doctor", "--format", "json"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    (!ok).then(|| format!("{} doctor fails", program.to_string_lossy()))
+}
+
+/// Real Chromium under the real playpen (the bn-1a5 hand-over): the WebRTC
+/// page gathers with a STUN server off the pass and playpen drops nothing;
+/// a clean page load drops nothing (background traffic included); an
+/// off-pass navigation is refused by teapot with its page, the flow is
+/// recorded, and nothing is dropped; a headed browser is refused
+/// (`no-display`). The lab is `enforce.rs`'s: a private network with the
+/// origin on 10.99.1.1. Needs `TEAPOT_PLAYPEN`.
+#[test]
+#[ignore = "drives a real Chromium under the real playpen"]
+fn real_chromium_under_playpen() {
+    if let Some(why) = playpen_unavailable() {
+        eprintln!("SKIP interop_lab playpen: {why}");
+        return;
+    }
+    let dir = run_lab(
+        "playpen",
+        "interop_lab::role_playpen_client",
+        &["-Urn", "--kill-child"],
+        |role_of| {
+            format!(
+                "ip link set lo up\n\
+             ip link add d0 type dummy\nip addr add 10.99.0.1/24 dev d0\nip link set d0 up\n\
+             ip link add d1 type dummy\nip addr add 10.99.1.1/32 dev d1\nip link set d1 up\n\
+             ip route add default via 10.99.0.254 dev d0 onlink\n\
+             {origin} > \"$TEAPOT_INTEROP_DIR/origin.log\" 2>&1 &\n\
+             opid=$!\n\
+             trap 'kill $opid 2>/dev/null; wait $opid 2>/dev/null || true' EXIT\n\
+             i=0; while [ ! -e \"$TEAPOT_INTEROP_DIR/origin.ready\" ] && [ $i -lt 450 ]; do sleep 0.1; i=$((i+1)); done",
+                origin = role_of("interop_lab::role_playpen_origin"),
+            )
+        },
+    );
+    let result: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("result.json")).expect("result"))
+            .expect("json");
+    fs::write(dir.join("result.pretty.json"), format!("{result:#}")).expect("pretty");
+    eprintln!("full result: {}", dir.join("result.pretty.json").display());
+    assert_eq!(result["panic"], Value::Null, "the role failed: {result:#}");
+    let runs = &result["runs"];
+    for name in ["clean", "webrtc", "off_pass"] {
+        let run = &runs[name];
+        assert_eq!(run["exit"], 0, "{name}: {run:#}");
+        assert_eq!(run["sandbox_verified"], true, "{name}: {run:#}");
+        let report = &run["report"];
+        assert_ne!(*report, Value::Null, "{name}: no playpen report: {run:#}");
+        assert_eq!(
+            report["dropped"]["packets"], 0,
+            "{name}: playpen dropped packets: {report:#}"
+        );
+    }
+    assert!(
+        runs["clean"]["title"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("page:ok:")),
+        "{:#}",
+        runs["clean"]
+    );
+    assert!(
+        runs["webrtc"]["title"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("webrtc:done:")),
+        "{:#}",
+        runs["webrtc"]
+    );
+    // Off the pass: teapot answered the browser itself, and recorded it.
+    let off: Vec<&Value> = result["flows"]
+        .as_array()
+        .expect("flows")
+        .iter()
+        .filter(|f| f[2] == "10.99.1.3")
+        .collect();
+    assert!(
+        !off.is_empty(),
+        "no flow for the off-pass navigation: {result:#}"
+    );
+    // The browser was sent teapot's own 403 naming the refused address;
+    // nothing reached any origin (no response was received).
+    let bodies = result["off_pass_bodies"].as_array().expect("bodies");
+    assert!(
+        bodies.iter().any(|b| b[1]
+            .as_str()
+            .is_some_and(|t| t.starts_with("teapot: 403 Forbidden")
+                && t.contains("address-not-listed")
+                && t.contains("10.99.1.3"))),
+        "{bodies:?}"
+    );
+    for f in &off {
+        assert_eq!(f[5], 0, "a response was received from off the pass: {f}");
+    }
+    eprintln!(
+        "off-pass page title: {}; flows: {off:?}",
+        runs["off_pass"]["title"]
+    );
+    // Headed under enforcement: refused before anything starts.
+    let headed = &runs["headed"];
+    assert_eq!(headed["exit"], 1, "{headed:#}");
+    assert!(
+        headed["stderr"]
+            .as_str()
+            .is_some_and(|e| e.contains("no-display")),
+        "{headed:#}"
+    );
+    wait_for("no process of the lab left", || {
+        processes_mentioning(&dir).is_empty()
+    });
+    let profiles = dir.join(".cache/teapot/browser-profiles");
+    assert_eq!(
+        fs::read_dir(&profiles).map_or(0, Iterator::count),
+        0,
+        "profiles left"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

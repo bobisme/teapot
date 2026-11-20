@@ -557,6 +557,7 @@ where
             match tls {
                 Some(acceptor) => {
                     if let Ok(stream) = acceptor.accept(io).await {
+                        handle.alpn(stream.alpn_protocol());
                         serve_connection(cx, stream, &handle).await;
                     }
                 }

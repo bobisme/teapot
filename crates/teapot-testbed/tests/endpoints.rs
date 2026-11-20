@@ -427,6 +427,20 @@ fn catalogue() -> Vec<Case> {
             get_keep("/malformed/no-framing"),
             malformed::NO_FRAMING.to_vec(),
         ),
+        // The interop pages (bn-3mn): the same bytes `interop::render` makes.
+        exact("/interop/page", get("/interop/page"), interop_bytes("/interop/page", "")),
+        exact("/interop/ws", get("/interop/ws"), interop_bytes("/interop/ws", "")),
+        exact("/interop/large", get("/interop/large?bytes=9"), interop_bytes("/interop/large", "bytes=9")),
+        exact("/interop/sw", get("/interop/sw"), interop_bytes("/interop/sw", "")),
+        exact("/interop/sw.js", get("/interop/sw.js"), interop_bytes("/interop/sw.js", "")),
+        exact("/interop/altsvc", get("/interop/altsvc?port=4433"), interop_bytes("/interop/altsvc", "port=4433")),
+        exact(
+            "/interop/webrtc",
+            get("/interop/webrtc?stun=192.0.2.7:3478"),
+            interop_bytes("/interop/webrtc", "stun=192.0.2.7:3478"),
+        ),
+        exact("/interop/poll", get("/interop/poll"), interop_bytes("/interop/poll", "")),
+        exact("/interop/hold", get("/interop/hold?ms=5"), interop_bytes("/interop/hold", "ms=5")),
         // Keep-alive: two requests on one connection, then a malformed head.
         exact(
             "/hello",
@@ -440,6 +454,22 @@ fn catalogue() -> Vec<Case> {
             ]),
         ),
     ]
+}
+
+/// The response the testbed sends for an interop page, `Connection: close`.
+fn interop_bytes(path: &str, query: &str) -> Vec<u8> {
+    use std::fmt::Write as _;
+    let page = teapot_testbed::endpoints::interop::render(path, query).expect("an interop page");
+    let mut head = teapot_testbed::server::status_line(page.status);
+    for (n, v) in &page.headers {
+        let _ = write!(head, "{n}: {v}\r\n");
+    }
+    let _ = write!(
+        head,
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        page.body.len()
+    );
+    cat(&[head.as_bytes(), &page.body])
 }
 
 fn check_bomb(got: &[u8]) -> Result<(), String> {

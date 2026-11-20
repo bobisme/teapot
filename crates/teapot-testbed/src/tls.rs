@@ -91,11 +91,30 @@ fn fixed_len_serial(key: &KeyPair) -> SerialNumber {
     SerialNumber::from(serial)
 }
 
-/// Mint a CA and a leaf for loopback names and build the acceptor.
+/// Mint a CA and a leaf for loopback names and build the acceptor, which
+/// offers `http/1.1` only.
 ///
 /// # Errors
 /// Fails if rcgen or rustls refuses the material.
 pub fn mint(alg: KeyAlg) -> Result<TestbedTls, TlsError> {
+    mint_offering(alg, &[HTTP1])
+}
+
+/// ALPN `http/1.1`.
+pub const HTTP1: &[u8] = b"http/1.1";
+
+/// ALPN `h2`.
+pub const H2: &[u8] = b"h2";
+
+/// As [`mint`], with the acceptor offering `alpn` in that order of preference.
+///
+/// rustls picks the server's first protocol the client also offered. The
+/// testbed speaks HTTP/1 only, so offering `h2` is for checking that a client
+/// does not choose it (bn-3mn: teapot negotiates `http/1.1` upstream in M1).
+///
+/// # Errors
+/// Fails if rcgen or rustls refuses the material.
+pub fn mint_offering(alg: KeyAlg, alpn: &[&[u8]]) -> Result<TestbedTls, TlsError> {
     let ca_key = KeyPair::generate_for(alg.rcgen())?;
     let mut ca = CertificateParams::new(Vec::<String>::new())?;
     ca.distinguished_name
@@ -137,7 +156,7 @@ pub fn mint(alg: KeyAlg) -> Result<TestbedTls, TlsError> {
             vec![leaf_cert.der().clone(), ca_cert.der().clone()],
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
         )?;
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     Ok(TestbedTls {
         acceptor: TlsAcceptor::new(config),
         ca_der: ca_cert.der().clone(),
