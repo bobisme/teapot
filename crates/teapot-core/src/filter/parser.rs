@@ -529,6 +529,7 @@ fn word_term(info: &'static FieldInfo, text: String, span: Span) -> Result<Term,
         }),
         FieldKind::Is => Term::Is(pick(info, &text, fields::IS_FLAGS, span)?),
         FieldKind::Has => Term::Has(pick(info, &text, fields::HAS_FLAGS, span)?),
+        FieldKind::State => Term::State(pick(info, &text, fields::STATE_VALUES, span)?),
         FieldKind::Tag => Term::Tag(Pattern::new(text)),
         FieldKind::Session => Term::Session(Pattern::new(text)),
         FieldKind::In => {

@@ -45,7 +45,7 @@ pub const MAX_EXPORT_LIMIT: u32 = 1000;
 /// The columns `flows list` and `flows tail` show in text, in order (plan
 /// 7.3); every other field is in `--json` and can be picked with `--fields`.
 pub const LIST_COLUMNS: &[&str] = &[
-    "id", "method", "host", "path", "status", "size", "type", "time",
+    "id", "method", "host", "path", "status", "size", "type", "time", "refused",
 ];
 
 /// What rows are ordered by, before the flow ID.
@@ -82,7 +82,8 @@ const fn default_list_limit() -> u32 {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct FlowsListArgs {
     /// Filter terms (`host:api.example.com status:5xx`); every term must
-    /// match. No filter lists every flow. See `teapot guide filters`.
+    /// match. No filter lists every flow. The grammar is in this command's
+    /// help.
     #[serde(default)]
     pub filter: Vec<String>,
     /// What to order by: `id`, `time`, `size` or `status`.
@@ -120,17 +121,19 @@ pub struct FlowRow {
     pub path: Option<String>,
     /// Response status.
     pub status: Option<u16>,
-    /// Response body size for people (`1.2kb`); `length` is the number.
+    /// Response body size, display form (`1.2kb`), for the text columns.
+    /// Machine readers use `length` (bytes).
     pub size: Option<String>,
-    /// Short response type (`json`, `html`, `png`); `content_type` is the
-    /// whole media type.
+    /// Short response type, display form (`json`, `html`, `png`), for the
+    /// text columns. Machine readers use `content_type`.
     #[serde(rename = "type")]
     pub kind: Option<String>,
-    /// Response time for people (`83ms`, `30s`); `time_ms` is the number.
+    /// Response time, display form (`83ms`, `30s`), for the text columns.
+    /// Machine readers use `time_ms`.
     pub time: Option<String>,
-    /// Response body size in bytes.
+    /// Response body size in bytes (the machine form of `size`).
     pub length: Option<u64>,
-    /// Response time in milliseconds.
+    /// Response time in milliseconds (the machine form of `time`).
     pub time_ms: Option<u64>,
     /// `live`, `complete`, `error`, `passthrough`, `malformed`,
     /// `interrupted` or `intercepted`.
@@ -149,6 +152,12 @@ pub struct FlowRow {
     pub started_at: String,
     /// Why the flow failed.
     pub error: Option<String>,
+    /// The refusal code when teapot refused to send this flow (for example
+    /// `browser-own-traffic`, `address-not-listed`); null for every other
+    /// flow. A refused flow has state `error`, no status and no response.
+    /// Filter them with `is:refused`.
+    #[serde(default)]
+    pub refused: Option<String>,
     /// A WebSocket flow.
     pub websocket: bool,
     /// The flow this one was derived from (a replay).
@@ -192,8 +201,24 @@ impl Command for FlowsList {
              and other terms the index cannot answer are checked flow by flow; that \
              work is bounded per call, and when it stops early the reply says so \
              (`scan-stopped`) with the command that continues. Text shows the columns \
-             of `--fields` (default: id method host path status size type time); \
-             --json has every field. Read-only; works with no engine running.",
+             of `--fields` (default: id method host path status size type time refused); \
+             --json has every field. Read-only; works with no engine running.\n\n\
+             Filter grammar: terms separated by a space must all match; `or`, `not` (or a \
+             leading `-`) and parentheses combine them; a bare word or \"quoted phrase\" \
+             searches the URL, headers and bodies; `field:value` tests one field; \
+             `field~/regex/i` is a regular expression (`i`: ignore case). Fields: host, \
+             status, method, path, url, scheme, port, type, size, req.size, res.size, time, \
+             header, req.header, res.header, body, req.body, res.body, is, has, state, tag, \
+             session, in. `host:example.com` includes its subdomains. `path:/admin` is a \
+             prefix on a segment boundary (/admin, /admin/x; not /administrator) and \
+             `path:/api/*` is a glob over the whole path. `status:` is the HTTP status \
+             (`404`, `5xx`, `>=400`), never the flow's state: use `state:` (live, \
+             intercepted, complete, error, passthrough, malformed, interrupted). \
+             `is:` takes intercepted, replay, websocket, error, refused, noise, tls; \
+             `has:` takes finding, response, body, cookie. `tag:` takes a tag name or glob: \
+             the browser's own service calls that teapot refused carry `tag:browser-own`; \
+             every refused flow, with its code in the `refused` field, matches \
+             `is:refused`. Sizes take kb/mb, times take ms/s (`size:>1mb time:>2s`).",
         )
         .args(&[
             ArgHint::positional("filter").value_name("FILTER"),
@@ -207,11 +232,14 @@ impl Command for FlowsList {
                 "teapot flows list host:api.example.com status:5xx --limit 2",
             )
             .output(
-                "412  POST  api.example.com  /v1/orders       500  1.2kb  json  83ms\n\
-                 398  GET   api.example.com  /v1/users/17     502  0      -     30s\n\
+                "412  POST  api.example.com  /v1/orders       500  1.2kb  json  83ms  -\n\
+                 398  GET   api.example.com  /v1/users/17     502  0      -     30s   -\n\
                  Next: teapot flows show 412",
             ),
             Example::new("The slowest flows", "teapot flows list --sort time"),
+            Example::new("Flows teapot refused to send", "teapot flows list is:refused"),
+            Example::new("The browser's own refused calls", "teapot flows list tag:browser-own"),
+            Example::new("Flows still in flight", "teapot flows list state:live"),
             Example::new("How many flows logged in", "teapot flows list path:/login --count"),
             Example::new(
                 "Pick the columns",
@@ -283,8 +311,8 @@ pub struct BodyInfo {
     pub observed: Option<u64>,
     /// Bytes included in the reply (of the decoded body, unless `--stored`).
     pub shown: u64,
-    /// `complete`, `truncated` (the capture cap cut it) or `interrupted` (it
-    /// ended early).
+    /// `complete`, `truncated` (the capture cap cut it), `interrupted` (it
+    /// ended early) or `none` (no body was captured: see `omitted`).
     pub capture: String,
     /// `as-stored`, `decoded` (with the codings, as `decoded:gzip`),
     /// `decode-stopped:<why>` or `unsupported:<why>`.
@@ -319,8 +347,13 @@ pub struct FlowDetail {
     pub url: Option<String>,
     /// Response status.
     pub status: Option<u16>,
-    /// Response reason phrase.
+    /// Response reason phrase; for a flow teapot refused to send (no
+    /// response), the refusal code.
     pub reason: Option<String>,
+    /// The refusal code when teapot refused to send this flow; null
+    /// otherwise.
+    #[serde(default)]
+    pub refused: Option<String>,
     /// When the request started (RFC 3339).
     pub started_at: String,
     /// Request start to response end, in milliseconds.
@@ -340,7 +373,8 @@ pub struct FlowDetail {
     /// The request body as base64, when binary and `--binary` was given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_body_base64: Option<String>,
-    /// About the request body, when it has one.
+    /// About the request body: present whenever bodies were asked for;
+    /// `captured` is 0 and `omitted` says why when there is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_body_info: Option<BodyInfo>,
     /// The status line and headers as received, one per line.
@@ -352,7 +386,8 @@ pub struct FlowDetail {
     /// The response body as base64, when binary and `--binary` was given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_body_base64: Option<String>,
-    /// About the response body, when it has one.
+    /// About the response body: present whenever bodies were asked for;
+    /// `captured` is 0 and `omitted` says why when there is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_body_info: Option<BodyInfo>,
 }
@@ -367,6 +402,7 @@ pub const SHOW_COLUMNS: &[&str] = &[
     "url",
     "status",
     "reason",
+    "refused",
     "time_ms",
     "error",
     "tags",
@@ -565,11 +601,18 @@ pub struct FlowsExportArgs {
     /// matching flows, newest first, at most --limit.
     #[serde(default)]
     pub flows: Vec<String>,
+    /// Export every flow in the project (newest first, at most --limit)
+    /// instead of naming flows or a filter.
+    #[serde(default)]
+    pub all: bool,
     /// `har` (default, redacted), `curl`, `httpie` or `raw` (complete).
     #[serde(rename = "as", default)]
     pub format: ExportFormat,
     /// Write to this file (created or replaced, mode 0600) instead of
-    /// standard output. An engine takes an absolute path only.
+    /// standard output. A relative path is relative to where you run teapot
+    /// when no engine is running; a running engine (the background
+    /// `teapot proxy` process) works in another directory, so give it an
+    /// absolute path.
     #[serde(default)]
     pub output: Option<String>,
     /// Do not redact: the export keeps cookies, tokens and other credentials.
@@ -634,7 +677,10 @@ impl Command for FlowsExport {
          0600; without it, text output prints the export alone on standard output \
          (escaped when that is a terminal) and the notes on standard error. Bodies \
          longer than 20 MB are cut, and the notes say so. Read-only; works with no \
-         engine running.",
+         engine running. Name the flows by ID or selector, by a filter (see `teapot flows \
+         list --help` for the grammar), or `--all`. The engine is the background process \
+         `teapot proxy start` runs; when one is running it writes --output files itself \
+         from its own working directory, so give it an absolute path.",
     )
     .args(&[
         ArgHint::positional("flows").value_name("FLOW|FILTER"),
@@ -650,6 +696,7 @@ impl Command for FlowsExport {
             "A redacted HAR of every login flow",
             "teapot flows export path:/login --output login.har",
         ),
+        Example::new("Every flow, as a redacted HAR", "teapot flows export --all -o all.har"),
         Example::new("The raw response bytes", "teapot flows export 412 --as raw --part response -o 412.http"),
         Example::new(
             "A complete HAR (credentials included)",

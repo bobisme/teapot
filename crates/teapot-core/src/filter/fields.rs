@@ -11,6 +11,8 @@
 //! The value parsers at the bottom (status, size, duration) are pure functions
 //! so they can be tested on their own.
 
+use crate::flow::FlowState;
+
 use super::ast::{CmpOp, Compare, HasFlag, IsFlag, Side, StatusTest};
 
 /// What kind of term a field name produces.
@@ -44,6 +46,8 @@ pub enum FieldKind {
     Is,
     /// `has:`.
     Has,
+    /// `state:`: the flow's state (`live`, `complete`, ...), not a status.
+    State,
     /// `tag:`.
     Tag,
     /// `session:`.
@@ -335,6 +339,12 @@ pub static FIELDS: &[FieldInfo] = &[
         "something the flow carries",
         "finding",
     ),
+    field(
+        "state",
+        FieldKind::State,
+        "the flow's own state (live, intercepted, complete, error, passthrough, malformed, interrupted); not the HTTP status",
+        "live",
+    ),
     field("tag", FieldKind::Tag, "the flow has a tag, glob", "todo"),
     field(
         "session",
@@ -362,8 +372,23 @@ pub static IS_FLAGS: &[(&str, IsFlag)] = &[
     ("replay", IsFlag::Replay),
     ("websocket", IsFlag::Websocket),
     ("error", IsFlag::Error),
+    ("refused", IsFlag::Refused),
     ("noise", IsFlag::Noise),
     ("tls", IsFlag::Tls),
+];
+
+/// How the error text of a refused flow starts: `refused (<code>): <message>`.
+pub const REFUSED_PREFIX: &str = "refused (";
+
+/// The `state:` values: every flow state.
+pub static STATE_VALUES: &[(&str, FlowState)] = &[
+    ("live", FlowState::Live),
+    ("intercepted", FlowState::Intercepted),
+    ("complete", FlowState::Complete),
+    ("error", FlowState::Error),
+    ("passthrough", FlowState::Passthrough),
+    ("malformed", FlowState::Malformed),
+    ("interrupted", FlowState::Interrupted),
 ];
 
 /// The `has:` values.

@@ -107,6 +107,8 @@ pub enum Term {
     Is(IsFlag),
     /// `has:finding`.
     Has(HasFlag),
+    /// `state:live`, `state:complete`: the flow's state, not an HTTP status.
+    State(crate::flow::FlowState),
     /// `tag:todo`. Tags arrive in a later milestone; the node is final.
     Tag(Pattern),
     /// `session:admin`. Sessions arrive in a later milestone; the node is final.
@@ -343,6 +345,9 @@ pub enum IsFlag {
     Websocket,
     /// The flow ended in an error.
     Error,
+    /// The gate or the browser guard refused to send it (its error text
+    /// starts `refused (`). Every refused flow is also `is:error`.
+    Refused,
     /// The flow was hidden as noise.
     Noise,
     /// The flow used TLS.

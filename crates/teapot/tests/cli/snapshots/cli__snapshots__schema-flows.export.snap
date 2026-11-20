@@ -58,6 +58,11 @@ expression: pretty(schema)
       "FlowsExportArgs": {
         "description": "Arguments of `teapot flows export`.",
         "properties": {
+          "all": {
+            "default": false,
+            "description": "Export every flow in the project (newest first, at most --limit)\ninstead of naming flows or a filter.",
+            "type": "boolean"
+          },
           "as": {
             "$ref": "#/$defs/ExportFormat",
             "default": "har",
@@ -90,7 +95,7 @@ expression: pretty(schema)
           },
           "output": {
             "default": null,
-            "description": "Write to this file (created or replaced, mode 0600) instead of\nstandard output. An engine takes an absolute path only.",
+            "description": "Write to this file (created or replaced, mode 0600) instead of\nstandard output. A relative path is relative to where you run teapot\nwhen no engine is running; a running engine (the background\n`teapot proxy` process) works in another directory, so give it an\nabsolute path.",
             "type": [
               "string",
               "null"

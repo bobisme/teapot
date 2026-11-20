@@ -71,6 +71,7 @@ use teapot_core::filter::ast::{
     BodyTerm, BodyTest, CmpOp, Compare, Expr, ExprKind, HasFlag, HeaderTerm, IsFlag, Pattern, Side,
     SizeTerm, StatusTest, StrField, StrTerm, StrTest, Term, TextTerm,
 };
+use teapot_core::filter::fields::REFUSED_PREFIX;
 use teapot_core::flow::{FlowState, Origin, Scheme};
 
 use crate::index::{BACKLOG_SQL, NOT_COVERED_SQL, fts_is_exact, fts_match, fts_match_in};
@@ -383,6 +384,10 @@ impl Builder {
             Term::Body(BodyTerm { side, test }) => self.body(*side, test),
             Term::Is(flag) => self.is(*flag),
             Term::Has(flag) => self.has(*flag),
+            Term::State(state) => {
+                let p = self.param(state.as_str().to_owned());
+                Cond::exact(Sql::expr(format!("flows.state = {p}")))
+            }
             Term::Tag(pattern) => {
                 let p = self.param(like_pattern(&pattern.text));
                 Cond::exact(Sql::expr(format!(
@@ -794,6 +799,10 @@ impl Builder {
                 Cond::exact(Sql::expr(format!(
                     "(flows.state = {p} OR flows.error IS NOT NULL)"
                 )))
+            }
+            IsFlag::Refused => {
+                let p = self.param(format!("{REFUSED_PREFIX}%"));
+                Cond::exact(Sql::expr(format!("flows.error LIKE {p}")))
             }
             // M3: noise comes from the context, which answers "no" (bn-55p seam).
             IsFlag::Noise => Cond::exact(Sql::False),

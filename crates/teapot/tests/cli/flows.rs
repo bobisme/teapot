@@ -33,6 +33,11 @@ pub struct Spec {
     pub request_headers: Vec<(Vec<u8>, Vec<u8>)>,
     pub content_type: &'static [u8],
     pub body: Vec<u8>,
+    /// A flow that ended in this error with no response (a refusal reads
+    /// `refused (<code>): <message>`).
+    pub error: Option<&'static str>,
+    /// A response with no body.
+    pub no_body: bool,
 }
 
 /// Shared with `snapshots.rs` (bn-2nv).
@@ -45,6 +50,8 @@ pub fn spec(path: &str) -> Spec {
         request_headers: vec![(b"host".to_vec(), b"api.example.com".to_vec())],
         content_type: b"text/plain",
         body: b"ok\n".to_vec(),
+        error: None,
+        no_body: false,
     }
 }
 
@@ -57,6 +64,20 @@ fn headers(pairs: &[(Vec<u8>, Vec<u8>)]) -> Headers {
 }
 
 fn flow(s: Spec) -> Flow {
+    let (error, no_body) = (s.error, s.no_body);
+    let mut flow = full_flow(s);
+    if let Some(error) = error {
+        flow.state = FlowState::Error;
+        flow.response = None;
+        flow.error = Some(error.to_owned());
+    }
+    if no_body && let Some(r) = flow.response.as_mut() {
+        r.body = None;
+    }
+    flow
+}
+
+fn full_flow(s: Spec) -> Flow {
     let mut done = Timing::starting(T0);
     done.body_done = Some(T0 + time::Duration::milliseconds(83));
     Flow {
@@ -122,26 +143,29 @@ fn put(tx: &Sender, flow: &Flow) {
             &flow.request,
         ))),
     );
-    let res = flow.response.as_ref().expect("response");
-    send(
-        tx,
-        Record::Head(Box::new(MessageHead::from_response(
-            id,
-            MessageKind::Response,
-            res,
-        ))),
-    );
-    let body = res.body.as_ref().expect("body");
-    let end = BodyEnd::from_body(id, MessageKind::Response, body, res.timing.body_done, None)
-        .expect("body");
-    send(tx, Record::Body(Box::new(end)));
+    if let Some(res) = flow.response.as_ref() {
+        send(
+            tx,
+            Record::Head(Box::new(MessageHead::from_response(
+                id,
+                MessageKind::Response,
+                res,
+            ))),
+        );
+        if let Some(body) = res.body.as_ref() {
+            let end =
+                BodyEnd::from_body(id, MessageKind::Response, body, res.timing.body_done, None)
+                    .expect("body");
+            send(tx, Record::Body(Box::new(end)));
+        }
+    }
     send(
         tx,
         Record::FlowEnd(FlowEnd {
             flow: id,
             state: flow.state,
             ended_at: T0 + time::Duration::seconds(1),
-            error: None,
+            error: flow.error.clone(),
             tunnel: None,
         }),
     );
@@ -223,7 +247,7 @@ fn list_prints_the_plan_example_row_and_the_next_command() {
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     assert_eq!(
         stdout(&out),
-        "1  POST  api.example.com  /v1/orders  500  1.2kb  json  83ms\nNext: teapot flows show 1\n"
+        "1  POST  api.example.com  /v1/orders  500  1.2kb  json  83ms  -\nNext: teapot flows show 1\n"
     );
     // `--fields` picks columns; JSON carries every field.
     let out = run(&root, &["flows", "list", "--fields", "id,status"]);
@@ -233,6 +257,7 @@ fn list_prints_the_plan_example_row_and_the_next_command() {
     let row = &v["flows"][0];
     for key in [
         "id", "method", "host", "path", "status", "size", "type", "time", "length", "time_ms",
+        "refused",
     ] {
         assert!(row.get(key).is_some(), "{key}: {row}");
     }
@@ -509,4 +534,156 @@ fn through_a_running_engine() {
         .join()
         .expect("engine thread")
         .expect("engine stopped cleanly");
+}
+
+const REFUSAL: &str = "refused (browser-own-traffic): clients2.google.com is the browser's own service call; fix: expected";
+
+#[test]
+fn a_refused_flow_is_marked_filterable_and_explained() {
+    let (_tmp, root) = project(vec![
+        spec("/ok"),
+        Spec {
+            path: b"/time".to_vec(),
+            error: Some(REFUSAL),
+            ..spec("/")
+        },
+    ]);
+    let v = json(&run(&root, &["flows", "list", "--json"]));
+    let rows = v["flows"].as_array().expect("rows");
+    assert_eq!(rows[0]["refused"], "browser-own-traffic", "{v}");
+    assert!(rows[1]["refused"].is_null(), "{v}");
+    let v = json(&run(&root, &["flows", "list", "is:refused", "--json"]));
+    assert_eq!(v["flows"].as_array().expect("rows").len(), 1, "{v}");
+    assert_eq!(v["flows"][0]["id"], 2);
+    let text = stdout(&run(&root, &["flows", "list", "is:refused"]));
+    assert!(text.contains("browser-own-traffic"), "{text}");
+    // `is:error` still finds it; a plain flow is not refused.
+    let v = json(&run(
+        &root,
+        &["flows", "list", "is:error", "--count", "--json"],
+    ));
+    assert_eq!(v["flows"]["matched"], 1, "{v}");
+    let v = json(&run(&root, &["flows", "show", "2", "--json"]));
+    assert_eq!(v["flow"]["refused"], "browser-own-traffic", "{v}");
+    assert_eq!(v["flow"]["reason"], "browser-own-traffic", "{v}");
+}
+
+#[test]
+fn state_is_a_filter_field_and_status_is_not_state() {
+    let (_tmp, root) = project(vec![
+        spec("/ok"),
+        Spec {
+            error: Some(REFUSAL),
+            ..spec("/e")
+        },
+    ]);
+    for (filter, ids) in [
+        ("state:complete", vec![1]),
+        ("state:error", vec![2]),
+        ("state:live", vec![]),
+        ("not state:error", vec![1]),
+    ] {
+        let v = json(&run(&root, &["flows", "list", filter, "--json"]));
+        let got: Vec<u64> = v["flows"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|r| r["id"].as_u64().expect("id"))
+            .collect();
+        assert_eq!(got, ids, "{filter}");
+    }
+    // `status:live` is an HTTP-status test and says so.
+    let out = run(&root, &["flows", "list", "status:live"]);
+    assert_eq!(code(&out), 1);
+    let out = run(&root, &["flows", "list", "state:nope"]);
+    assert!(stderr(&out).contains("one of live"), "{}", stderr(&out));
+}
+
+#[test]
+fn show_states_a_missing_body_and_why() {
+    let (_tmp, root) = project(vec![
+        Spec {
+            status: 204,
+            no_body: true,
+            ..spec("/")
+        },
+        Spec {
+            error: Some(REFUSAL),
+            ..spec("/e")
+        },
+    ]);
+    let text = stdout(&run(&root, &["flows", "show", "1"]));
+    assert!(
+        text.contains("no response body captured (state complete: a 204 response has no body)"),
+        "{text}"
+    );
+    let v = json(&run(&root, &["flows", "show", "1", "--json"]));
+    let info = &v["flow"]["response_body_info"];
+    assert_eq!(info["captured"], 0, "{v}");
+    assert_eq!(info["whole"], false);
+    assert!(info["omitted"].as_str().expect("omitted").contains("204"));
+    let v = json(&run(&root, &["flows", "show", "2", "--json"]));
+    assert_eq!(v["flow"]["response_body_info"]["captured"], 0, "{v}");
+    let text = stdout(&run(&root, &["flows", "show", "2"]));
+    assert!(
+        text.contains("teapot refused to send this flow (browser-own-traffic)"),
+        "{text}"
+    );
+    // Asking for headers only does not claim anything about bodies.
+    let v = json(&run(
+        &root,
+        &["flows", "show", "1", "--part", "headers", "--json"],
+    ));
+    assert!(v["flow"].get("response_body_info").is_none(), "{v}");
+}
+
+#[test]
+fn export_all_and_the_redaction_count() {
+    let (_tmp, root) = project(vec![
+        Spec {
+            request_headers: vec![
+                (b"host".to_vec(), b"api.example.com".to_vec()),
+                (b"authorization".to_vec(), b"Bearer sekrit".to_vec()),
+            ],
+            ..spec("/a")
+        },
+        spec("/b"),
+    ]);
+    let out = run(&root, &["flows", "export"]);
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    assert!(stderr(&out).contains("--all"), "{}", stderr(&out));
+    let out = run(&root, &["flows", "export", "--all", "--json"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let v = json(&out);
+    assert_eq!(
+        v["export"]["flows"].as_array().expect("flows").len(),
+        2,
+        "{v}"
+    );
+    let note = v["advice"]
+        .as_array()
+        .expect("advice")
+        .iter()
+        .find(|a| a["type"] == "redacted")
+        .unwrap_or_else(|| panic!("no redacted advice: {v}"));
+    let message = note["message"].as_str().expect("message");
+    assert!(message.starts_with("redacted: "), "{message}");
+    let masked: u64 = message["redacted: ".len()..]
+        .split(' ')
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
+    assert!(masked >= 1, "{message}");
+    let out = run(&root, &["flows", "export", "--all", "1"]);
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+}
+
+#[test]
+fn flows_help_collapses_the_global_options() {
+    let (_tmp, root) = project(vec![spec("/")]);
+    let help = stdout(&run(&root, &["flows", "list", "--help"]));
+    assert!(help.contains("Global options: --project"), "{help}");
+    assert!(!help.contains("--lock-policy  "), "{help}");
+    assert!(help.contains("state:"), "{help}");
+    assert!(help.contains("tag:browser-own"), "{help}");
 }

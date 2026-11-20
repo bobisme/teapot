@@ -31,7 +31,7 @@ expression: pretty(schema)
           },
           "filter": {
             "default": [],
-            "description": "Filter terms (`host:api.example.com status:5xx`); every term must\nmatch. No filter lists every flow. See `teapot guide filters`.",
+            "description": "Filter terms (`host:api.example.com status:5xx`); every term must\nmatch. No filter lists every flow. The grammar is in this command's\nhelp.",
             "items": {
               "type": "string"
             },
@@ -321,7 +321,7 @@ expression: pretty(schema)
             "type": "integer"
           },
           "length": {
-            "description": "Response body size in bytes.",
+            "description": "Response body size in bytes (the machine form of `size`).",
             "format": "uint64",
             "minimum": 0,
             "type": [
@@ -369,6 +369,14 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "refused": {
+            "default": null,
+            "description": "The refusal code when teapot refused to send this flow (for example\n`browser-own-traffic`, `address-not-listed`); null for every other\nflow. A refused flow has state `error`, no status and no response.\nFilter them with `is:refused`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "request_length": {
             "description": "Request body size in bytes.",
             "format": "uint64",
@@ -386,7 +394,7 @@ expression: pretty(schema)
             ]
           },
           "size": {
-            "description": "Response body size for people (`1.2kb`); `length` is the number.",
+            "description": "Response body size, display form (`1.2kb`), for the text columns.\nMachine readers use `length` (bytes).",
             "type": [
               "string",
               "null"
@@ -411,14 +419,14 @@ expression: pretty(schema)
             ]
           },
           "time": {
-            "description": "Response time for people (`83ms`, `30s`); `time_ms` is the number.",
+            "description": "Response time, display form (`83ms`, `30s`), for the text columns.\nMachine readers use `time_ms`.",
             "type": [
               "string",
               "null"
             ]
           },
           "time_ms": {
-            "description": "Response time in milliseconds.",
+            "description": "Response time in milliseconds (the machine form of `time`).",
             "format": "uint64",
             "minimum": 0,
             "type": [
@@ -427,7 +435,7 @@ expression: pretty(schema)
             ]
           },
           "type": {
-            "description": "Short response type (`json`, `html`, `png`); `content_type` is the\nwhole media type.",
+            "description": "Short response type, display form (`json`, `html`, `png`), for the\ntext columns. Machine readers use `content_type`.",
             "type": [
               "string",
               "null"
