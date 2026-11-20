@@ -1,5 +1,7 @@
 # teapot
 
+![Teapot — Intercept, inspect, and replay HTTP traffic. A hooded figure catches the stream from a giant floral teapot in a bowl above a vaulted cistern.](docs/teapot.webp)
+
 teapot is a terminal intercepting proxy for testing the security of web
 applications: a command-line tool and a TUI that sit between a client and a
 server, record the traffic, and let you inspect, replay and modify it.
