@@ -81,6 +81,7 @@ use crate::ca::authority::{CaError, CaStore, CaSubject, CertificateAuthority};
 use crate::ca::mint::RingKeys;
 use crate::ca::resolver::{Minter, MinterParts};
 use crate::ca::serial::OsRandom;
+use crate::capture::bus::{BusConfig, EngineEvent, EventBus};
 use crate::clock::{SharedClock, SystemClock};
 use crate::commands::ca::CaHost;
 use crate::dispatch::{ConnContext, ConnSettings, Dispatcher, MinterSlot};
@@ -293,6 +294,8 @@ pub struct EngineCtx {
     pub started_at: OffsetDateTime,
     /// Health counters, shared with every connection.
     pub counters: Arc<Counters>,
+    /// Live events (bn-32s): `flows tail` subscribes here.
+    pub bus: EventBus,
     /// Capture to the store: state, writer numbers, senders.
     pub capture: CaptureHandle,
     /// The connections' minter, swapped by `ca regenerate`.
@@ -612,6 +615,8 @@ pub fn run(
     let shutdown = EngineShutdown::new();
     let stats = Arc::new(ListenerStats::default());
     let counters = Counters::shared();
+    // bn-32s: the event bus, shared by the connections and the commands.
+    let bus = EventBus::new(BusConfig::default(), Arc::clone(&counters));
     let log_file = log.as_ref().map(|l| l.file().path.clone());
     let engine_ctx = Arc::new(EngineCtx {
         instance: instance.clone(),
@@ -623,6 +628,7 @@ pub fn run(
         clock: clock.clone(),
         started_at: clock.now_utc(),
         counters: Arc::clone(&counters),
+        bus: bus.clone(),
         capture: capture.clone(),
         minter: Arc::clone(&minter),
         ca_store: ca_store.clone(),
@@ -637,6 +643,7 @@ pub fn run(
         minter,
         capture: Some(capture),
         counters,
+        bus: bus.clone(),
         ..ConnContext::new(
             clock.clone(),
             resolver,
@@ -678,6 +685,8 @@ pub fn run(
         Arc::new(move || clock.now_utc())
     };
     let linger = linger_before_teardown;
+    let listen_addr = bound.addr;
+    bus.publish_engine(EngineEvent::ListenerUp(listen_addr));
     let result = rt.runtime.block_on(async move {
         let Some(cx) = Cx::current() else {
             return Err(EngineError::Serve(ServeError::Region(
@@ -719,6 +728,7 @@ pub fn run(
             async move { wait.wait().await },
         )
         .await;
+        bus.publish_engine(EngineEvent::ListenerDown(listen_addr));
         if let Some(linger) = linger {
             asupersync::time::sleep(cx.now(), linger).await;
         }
@@ -731,6 +741,9 @@ pub fn run(
                 Some(e.to_string())
             }
         };
+        // bn-32s: the writer has finished, so every held event is out; end
+        // the subscriptions so streaming commands finish before the socket.
+        bus.close();
         control_stop.request();
         let control_error = match control {
             Ok(mut handle) => match handle.join(&cx).await {

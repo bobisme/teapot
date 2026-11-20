@@ -37,13 +37,28 @@
 //! records and wakes the waiting senders at once, then the writer drains what
 //! was already accepted and exits.
 //!
-//! Owner: bn-2m6.
+//! # Commit marks (bn-32s)
+//!
+//! The event bus publishes a flow's event only once the record behind it is
+//! committed, so a client that sees "flow N" can read flow N. The queue
+//! numbers every record it accepts (1, 2, 3, ...) and the writer publishes
+//! the number of the last record it has committed. [`Sender::mark`] taken
+//! right after a send covers that send (it may also cover a few records other
+//! tasks queued meanwhile, which commit in the same or the next batch);
+//! [`CommitMark::state`] says whether it is committed, still pending, or
+//! never will be (the writer failed or finished first). A [`CommitWatch`]
+//! added with [`Sender::watch_commits`] is called on the writer thread after
+//! every commit, when the writer fails, and when it finishes. A record
+//! rejected on its own inside a committed batch counts as committed: that is
+//! a sender bug, logged and counted by the writer.
+//!
+//! Owner: bn-2m6. Commit marks added by bn-32s.
 
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
@@ -138,6 +153,9 @@ struct State {
     /// A control call waiting to run between batches (bn-ndu: garbage
     /// collection). At most one.
     control: Option<Control>,
+    /// Number of the last item the writer has taken (items are numbered
+    /// from 1 in acceptance order; bn-32s).
+    taken: u64,
 }
 
 /// Counters the writer updates; read by [`crate::writer::WriterStats`].
@@ -165,6 +183,12 @@ pub(crate) struct Shared {
     pub(crate) last_rejection: Mutex<Option<String>>,
     /// Set when the writer thread has finished (cleanly or not).
     pub(crate) finished: AtomicBool,
+    /// Items accepted so far; the number of the last one (bn-32s).
+    accepted: AtomicU64,
+    /// Number of the last item committed (bn-32s).
+    committed_seq: AtomicU64,
+    /// Called after a commit, a failure and the end (bn-32s).
+    watchers: Mutex<Vec<Weak<dyn CommitWatch>>>,
 }
 
 /// A snapshot of the queue for status.
@@ -207,6 +231,7 @@ impl Shared {
                 room_waiters: Vec::new(),
                 in_flight_since: None,
                 control: None,
+                taken: 0,
             }),
             work: Condvar::new(),
             max_records,
@@ -214,6 +239,9 @@ impl Shared {
             counters: Counters::default(),
             last_rejection: Mutex::new(None),
             finished: AtomicBool::new(false),
+            accepted: AtomicU64::new(0),
+            committed_seq: AtomicU64::new(0),
+            watchers: Mutex::new(Vec::new()),
         }
     }
 
@@ -254,6 +282,8 @@ impl Shared {
             at: Instant::now(),
         });
         state.bytes = state.bytes.saturating_add(cost);
+        // Under the lock, so numbers follow queue order.
+        self.accepted.fetch_add(1, Ordering::Release);
         let first = state.items.len() == 1;
         drop(state);
         if first {
@@ -278,6 +308,7 @@ impl Shared {
             state.bytes = state.bytes.saturating_sub(queued.cost);
             out.push(queued);
         }
+        state.taken = state.taken.saturating_add(n as u64);
         let waiters = std::mem::take(&mut state.room_waiters);
         drop(guard);
         for waker in waiters {
@@ -344,7 +375,25 @@ impl Shared {
 
     /// The writer committed everything it had taken.
     pub(crate) fn committed(&self) {
-        lock(&self.state).in_flight_since = None;
+        let taken = {
+            let mut state = lock(&self.state);
+            state.in_flight_since = None;
+            state.taken
+        };
+        self.committed_seq.store(taken, Ordering::Release);
+        self.notify_watchers();
+    }
+
+    /// Calls every live [`CommitWatch`], outside every queue lock.
+    pub(crate) fn notify_watchers(&self) {
+        let live: Vec<Arc<dyn CommitWatch>> = {
+            let mut watchers = lock(&self.watchers);
+            watchers.retain(|w| w.strong_count() > 0);
+            watchers.iter().filter_map(Weak::upgrade).collect()
+        };
+        for watch in live {
+            watch.commits_changed();
+        }
     }
 
     /// Refuses new records and wakes everyone. Already queued records stay
@@ -385,6 +434,7 @@ impl Shared {
         for waker in waiters {
             waker.wake();
         }
+        self.notify_watchers();
         discarded
     }
 
@@ -418,6 +468,29 @@ pub struct Sender {
 }
 
 impl Sender {
+    /// A mark covering every record this queue has accepted so far: taken
+    /// right after a send, it covers that send (module docs, "Commit
+    /// marks"). Lock-free.
+    #[must_use]
+    pub fn mark(&self) -> CommitMark {
+        CommitMark {
+            shared: Arc::clone(&self.shared),
+            seq: self.shared.accepted.load(Ordering::Acquire),
+        }
+    }
+
+    /// Calls `watch` after every commit of this writer, when it fails and
+    /// when it finishes, on the writer thread. Held weakly; adding the same
+    /// watch twice adds it once.
+    pub fn watch_commits(&self, watch: &Arc<dyn CommitWatch>) {
+        let mut watchers = lock(&self.shared.watchers);
+        watchers.retain(|w| w.strong_count() > 0);
+        let new = Arc::downgrade(watch);
+        if !watchers.iter().any(|w| Weak::ptr_eq(w, &new)) {
+            watchers.push(new);
+        }
+    }
+
     /// Queues `record` if it fits, without blocking.
     ///
     /// # Errors
@@ -479,6 +552,60 @@ impl Sender {
     /// [`SendError`] when the writer stopped or failed.
     pub fn start_flow_blocking(&self, start: FlowStart) -> Result<FlowId, SendError<FlowStart>> {
         block_on(self.start_flow(start))
+    }
+}
+
+/// Told when a writer's commits move (bn-32s). Called on the writer
+/// thread: it must return quickly and must not block.
+pub trait CommitWatch: std::marker::Send + Sync {
+    /// A commit landed, or the writer failed or finished: check the marks.
+    fn commits_changed(&self);
+}
+
+/// Where a [`CommitMark`] stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkState {
+    /// Everything the mark covers is committed (readable by other
+    /// connections).
+    Committed,
+    /// Not yet; a [`CommitWatch`] call follows when it is, or when it never
+    /// will be.
+    Pending,
+    /// It never will be: the writer failed or finished first.
+    Lost,
+}
+
+/// A point in one writer's queue ([`Sender::mark`]). Cheap to clone.
+#[derive(Clone)]
+pub struct CommitMark {
+    shared: Arc<Shared>,
+    seq: u64,
+}
+
+impl std::fmt::Debug for CommitMark {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommitMark")
+            .field("seq", &self.seq)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CommitMark {
+    /// Whether the records it covers are committed.
+    #[must_use]
+    pub fn state(&self) -> MarkState {
+        let committed = || self.shared.committed_seq.load(Ordering::Acquire) >= self.seq;
+        if committed() {
+            return MarkState::Committed;
+        }
+        let over = matches!(self.shared.intake(), Intake::Failed(_))
+            || self.shared.finished.load(Ordering::Acquire);
+        // A commit may have landed between the two reads.
+        match (over, committed()) {
+            (_, true) => MarkState::Committed,
+            (true, false) => MarkState::Lost,
+            (false, false) => MarkState::Pending,
+        }
     }
 }
 
@@ -644,6 +771,55 @@ mod tests {
         tx.shared.take(10, &mut out);
         assert_eq!(tx.try_start_flow(start()).expect("b"), FlowId(43));
         assert_eq!(tx.shared.last_flow(), 43);
+    }
+
+    #[derive(Default)]
+    struct CountWatch(AtomicU64);
+
+    impl CommitWatch for CountWatch {
+        fn commits_changed(&self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn marks_follow_commits_and_are_lost_on_failure() {
+        let tx = sender(10, usize::MAX);
+        let watch = Arc::new(CountWatch::default());
+        let dyn_watch: Arc<dyn CommitWatch> = watch.clone();
+        tx.watch_commits(&dyn_watch);
+        tx.watch_commits(&dyn_watch);
+
+        let empty = tx.mark();
+        assert_eq!(empty.state(), MarkState::Committed, "nothing to wait for");
+        tx.try_send(note(1, 0)).expect("a");
+        let a = tx.mark();
+        tx.try_send(note(1, 0)).expect("b");
+        let b = tx.mark();
+        assert_eq!(a.state(), MarkState::Pending);
+
+        // The writer takes only the first, then commits it.
+        let mut out = Vec::new();
+        tx.shared.take(1, &mut out);
+        assert_eq!(a.state(), MarkState::Pending, "taken is not committed");
+        tx.shared.committed();
+        assert_eq!(a.state(), MarkState::Committed);
+        assert_eq!(b.state(), MarkState::Pending);
+        assert_eq!(
+            watch.0.load(Ordering::Relaxed),
+            1,
+            "added once, called once"
+        );
+
+        tx.shared.fail(Arc::new(WriteError::Panicked));
+        assert_eq!(b.state(), MarkState::Lost);
+        assert_eq!(a.state(), MarkState::Committed);
+        assert_eq!(watch.0.load(Ordering::Relaxed), 2, "told of the failure");
+
+        // A dropped watch is not called.
+        drop(dyn_watch);
+        drop(watch);
+        tx.shared.committed();
     }
 
     #[test]

@@ -530,6 +530,7 @@ impl Drop for PanicGuard {
         if let Some(shared) = self.0.take() {
             shared.fail(Arc::new(WriteError::Panicked));
             shared.finished.store(true, Ordering::Release);
+            shared.notify_watchers();
         }
     }
 }
@@ -650,6 +651,8 @@ impl<S: BlobSink> Run<S> {
             err
         });
         self.shared.finished.store(true, Ordering::Release);
+        // bn-32s: marks still pending are now lost; tell the watchers.
+        self.shared.notify_watchers();
         out
     }
 

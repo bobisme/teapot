@@ -57,6 +57,7 @@ use teapot_store::budget::CaptureHandle;
 use teapot_store::queue::Sender;
 
 use crate::ca::resolver::Minter;
+use crate::capture::bus::{BusConfig, EventBus};
 use crate::clock::SharedClock;
 use crate::obs::counters::Counters;
 use crate::obs::mask;
@@ -161,6 +162,10 @@ pub struct ConnContext<R, D> {
     pub capture: Option<CaptureHandle>,
     /// Health counters (bn-1du).
     pub counters: Arc<Counters>,
+    /// Live events for subscribers (bn-32s): each flow publishes through a
+    /// `capture::FlowCapture` made with it. Counts drops in `counters`, so
+    /// set both together.
+    pub bus: EventBus,
     /// Timeouts and bounds.
     pub settings: ConnSettings,
 }
@@ -174,13 +179,15 @@ impl<R, D> ConnContext<R, D> {
         dialer: Arc<D>,
         settings: ConnSettings,
     ) -> Self {
+        let counters = Counters::shared();
         Self {
             clock,
             resolver,
             dialer,
             minter: Arc::default(),
             capture: None,
-            counters: Counters::shared(),
+            bus: EventBus::new(BusConfig::default(), Arc::clone(&counters)),
+            counters,
             settings,
         }
     }
