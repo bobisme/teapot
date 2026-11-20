@@ -21,7 +21,7 @@
 //! does nothing when it is reached any other way (the palette).
 //!
 //! After a change the app asks `scope.list` again ([`SYNC`]) and gives the
-//! reply to the flow table (`set_scope`) and to an open scope list.
+//! reply to an open scope list (rows carry the engine's own in-scope flag).
 //!
 //! Owner: bn-2to.
 
@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::{Value, json};
 use teapot_api::commands::scope::ScopeRow;
-use teapot_core::scope::{EntryError, HostPattern, Scope, ScopeEntry};
+use teapot_core::scope::{EntryError, HostPattern, ScopeEntry};
 
 use crate::app::actions::{self, CommandDone};
 use crate::app::client::Call;
@@ -383,41 +383,8 @@ pub fn apply(app: &mut App) -> Cmd<Msg> {
     }
 }
 
-/// The scope as the table needs it, from the rows `scope list` gave. Entries
-/// that do not read back are left out (and logged).
-fn scope_of(rows: &[ScopeRow]) -> Scope {
-    let mut scope = Scope::default();
-    for row in rows {
-        let entry = ScopeEntry::parse(&row.entry)
-            .and_then(|e| {
-                if row.subdomains {
-                    e.with_subdomains()
-                } else {
-                    Ok(e)
-                }
-            })
-            .and_then(|e| {
-                if row.path == "/*" {
-                    Ok(e)
-                } else {
-                    e.with_path(&row.path)
-                }
-            });
-        match entry {
-            Ok(entry) => {
-                // A duplicate or a full scope cannot come from the config.
-                if let Err(e) = scope.add(entry) {
-                    tracing::warn!("scope entry `{}` not used: {e}", row.entry);
-                }
-            }
-            Err(e) => tracing::warn!("scope entry `{}` does not read back: {e}", row.entry),
-        }
-    }
-    scope
-}
-
 /// Takes the rows of a `scope.list` reply; false when it was not one.
-fn take_list(app: &mut App, done: &CommandDone) -> bool {
+fn take_list(app: &App, done: &CommandDone) -> bool {
     let Ok(envelope) = &done.result else {
         return false;
     };
@@ -429,7 +396,6 @@ fn take_list(app: &mut App, done: &CommandDone) -> bool {
         tracing::warn!("scope.list: the reply is not a list of entries");
         return false;
     };
-    app.flows_mut().table_mut().set_scope(scope_of(&rows));
     app.scope.lock().rows = rows;
     true
 }

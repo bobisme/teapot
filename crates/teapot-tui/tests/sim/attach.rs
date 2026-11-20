@@ -121,11 +121,16 @@ impl Running {
     }
 
     fn get(&self, origin: SocketAddr, path: &str) {
+        self.get_as(origin, path, &origin.to_string());
+    }
+
+    /// A GET to `origin` whose Host header says `host`.
+    fn get_as(&self, origin: SocketAddr, path: &str, host: &str) {
         let mut stream = TcpStream::connect(self.started.listener).expect("connect");
         stream.set_read_timeout(Some(HANG)).expect("hang guard");
         write!(
             stream,
-            "GET http://{origin}{path} HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"
+            "GET http://{origin}{path} HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\n\r\n"
         )
         .expect("write");
         let mut reply = Vec::new();
@@ -486,4 +491,87 @@ fn a_gap_frame_is_seen_when_it_arrives_not_only_at_done() {
     // The final result still carries the warning.
     assert!(result.advice.iter().any(|a| a.kind == "stream-gap"));
     engine.join().expect("fake engine");
+}
+
+/// bn-2lre: a scope change from the CLI re-marks the rows already in the
+/// view store; a flow whose Host header is out of scope is not marked even
+/// when its connection's host is in scope.
+#[test]
+fn a_scope_add_marks_the_rows_already_in_the_view() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // The second request is refused by the engine (its Host header disagrees
+    // with its target), so the origin sees one.
+    let (origin, served) = origin(1);
+    let engine = Running::start(tmp.path());
+    engine.get(origin, "/plain");
+    engine.get_as(origin, "/odd-host", "evil.test");
+    let ids = engine.stored(2);
+    let (bridge, feed) = Bridge::new(100);
+    let attached = Attachment::start(engine.endpoint(), feed).expect("attach");
+    let app = App::new(LogBuffer::default()).with_bridge(bridge);
+    let mut sim = Simulator::new(app);
+    until("every stored flow is shown", || shown(&mut sim) == ids);
+    let marks = |sim: &mut Simulator<App>| -> Vec<Option<bool>> {
+        sim.event(&Event::Dirty);
+        sim.model()
+            .bridge()
+            .rows()
+            .iter()
+            .map(|r| r.in_scope)
+            .collect()
+    };
+    assert_eq!(marks(&mut sim), [None, None], "no scope, no marker");
+
+    engine
+        .cli("scope.add", &json!({"target": origin.ip().to_string()}))
+        .expect("scope add");
+    let began = Instant::now();
+    while marks(&mut sim) != [Some(true), Some(false)] {
+        assert!(
+            began.elapsed() < Duration::from_secs(10),
+            "{:?} {:?} {:?}",
+            marks(&mut sim),
+            engine.cli("scope.list", &json!({})),
+            engine.cli("flows.list", &json!({})).map(|e| e.value)
+        );
+        thread::sleep(Duration::from_millis(500));
+    }
+    let screen = sim.screen(160, 24);
+    assert!(screen.contains("●"), "{}", screen.text());
+    drop(attached);
+    served.join().expect("origin");
+}
+
+/// bn-2lre: the flow table publishes its cursor, so `@sel` resolves to the
+/// flow it is on.
+#[test]
+fn moving_the_cursor_makes_sel_resolve_to_that_flow() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (origin, served) = origin(2);
+    let engine = Running::start(tmp.path());
+    engine.get(origin, "/one");
+    engine.get(origin, "/two");
+    let ids = engine.stored(2);
+    let (bridge, feed) = Bridge::new(100);
+    let attached = Attachment::start(engine.endpoint(), feed).expect("attach");
+    let app = App::new(LogBuffer::default())
+        .with_bridge(bridge)
+        .with_selection(attached.selection());
+    let mut sim = Simulator::new(app);
+    until("every stored flow is shown", || shown(&mut sim) == ids);
+    // Following: the newest is selected. Move up one.
+    sim.key(Key::new(KeyCode::Up));
+    assert_eq!(sim.model().selected_flow(), Some(ids[0]));
+    until("the selection is published", || {
+        engine
+            .clients()
+            .iter()
+            .any(|(c, sel)| c == attached.client() && *sel == Some(ids[0]))
+    });
+    let mut args = json!({"flow": "@sel"});
+    bind_selection(&mut args, attached.client());
+    let shown = engine.cli("flows.show", &args).expect("resolves");
+    assert_eq!(shown_id(&shown), ids[0]);
+    drop(attached);
+    served.join().expect("origin");
 }

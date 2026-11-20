@@ -128,6 +128,8 @@ const ROW_FIELDS: &[&str] = &[
     "refused",
     "websocket",
     "parent",
+    "origin",
+    "in_scope",
 ];
 
 // ---- Errors -------------------------------------------------------------------
@@ -332,7 +334,7 @@ fn refused_code(error: &str) -> Option<String> {
     (!code.is_empty() && code.len() <= 64).then(|| code.to_owned())
 }
 
-fn row(s: &Summary) -> FlowRow {
+fn row(s: &Summary, in_scope: Option<bool>) -> FlowRow {
     let time_ms = s.time_ns.map(|ns| ns / 1_000_000);
     FlowRow {
         id: s.id.0,
@@ -356,6 +358,8 @@ fn row(s: &Summary) -> FlowRow {
         refused: s.error.as_deref().and_then(refused_code),
         websocket: s.websocket,
         parent: s.parent.map(|p| p.0),
+        origin: s.origin.clone(),
+        in_scope,
     }
 }
 
@@ -462,7 +466,11 @@ fn list(ctx: &impl ProjectCtx, args: &FlowsListArgs) -> Result<Reply<FlowsListed
     } else {
         None
     };
-    let rows: Vec<FlowRow> = page.flows.iter().map(row).collect();
+    let mut rows: Vec<FlowRow> = Vec::with_capacity(page.flows.len());
+    for s in &page.flows {
+        let marked = reader.id_in_scope(s.id).map_err(query_error)?;
+        rows.push(row(s, marked));
+    }
     let first = rows.first().map(|r| r.id);
     let mut reply = Reply::new(FlowsListed::Rows(rows));
     if let Some(stop) = page.scan.stopped {
@@ -1664,7 +1672,8 @@ impl<'a> Tail<'a> {
                 return Ok(None);
             }
         }
-        Ok(summary_of(&self.reader, id)?.map(|s| row(&s)))
+        let marked = self.reader.flow_in_scope(&flow);
+        Ok(summary_of(&self.reader, id)?.map(|s| row(&s, marked)))
     }
 
     fn send(&mut self, id: FlowId, items: &mut impl TailOut) -> Result<Sent, CommandError> {

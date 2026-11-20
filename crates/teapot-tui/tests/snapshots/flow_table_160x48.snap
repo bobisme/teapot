@@ -3,7 +3,7 @@
 *●           2 POST    api.example.com   /v1/orders                  500   1.2kb json      83ms│Not loaded: no engine is connected
              3 GET     cdn.other.net     /app.js                     200   1.2kb js        83ms│
  ●         4↻2 POST    api.example.com   /v1/orders                  201   1.2kb json      83ms│
- ●‖          5 GET     example.com       /login                                  json          │
+  ‖          5 GET     example.com       /login                                  json          │
              6 GET     tracker.other.net /p�[2J                      err   1.2kb json      83ms│
                                                                                                │
                                                                                                │

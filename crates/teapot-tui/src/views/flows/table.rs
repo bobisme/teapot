@@ -21,10 +21,11 @@
 //!   pane shows (bn-2un). **Marks** are a set of flow ids (`Space`), for
 //!   views that act on two flows (bn-3lf diff).
 //! - **Look.** A three-cell marker column: `*` marked, `●` in scope, `‖`
-//!   intercepted. In-scope rows have their host in the success colour
-//!   (scope from [`FlowTable::set_scope`]); intercepted rows are drawn in
-//!   the warning style; a replay shows its parent in the `#` cell
-//!   (`431↻12`). Statuses are coloured by class. Captured text is drawn
+//!   intercepted. In-scope rows (the row's `in_scope`, which the engine
+//!   answers with the same test as `in:scope`) have their host in the
+//!   success colour; intercepted rows are drawn in the warning style; a
+//!   replay shows its parent in the `#` cell (`431↻12`), and a flow from
+//!   another origin (`requests send`, a script) shows it (`432·script`). Statuses are coloured by class. Captured text is drawn
 //!   with control and bidirectional-override characters replaced.
 //! - **Drawing** is O(rows on screen): the header, then
 //!   `render_backend::list::VirtualList` asks for the visible rows only.
@@ -36,11 +37,6 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
 use teapot_api::commands::flows::FlowRow;
-use teapot_core::flow::{
-    ConnectionFacts, Destination, Headers, HttpVersion, Request, RequestLine, Scheme, Timing,
-    WireBytes,
-};
-use teapot_core::scope::Scope;
 
 use crate::bridge::store::{Row, ViewStore};
 use crate::render_backend::list::{ListCell, ListRow, VirtualList, draw_row};
@@ -275,55 +271,6 @@ fn clean(text: &str) -> Cow<'_, str> {
     }
 }
 
-/// Whether the summary `row` is in `scope`: the scope's own check
-/// (`Scope::check`) on the request the summary describes (its method,
-/// destination, path and query). The summary has no wire names (Host
-/// header, SNI), so this is the destination's answer; `in:scope` in a filter
-/// asks about the whole flow.
-fn in_scope(scope: &Scope, row: &FlowRow) -> bool {
-    if scope.is_empty() {
-        return false;
-    }
-    let (Some(host), Some(scheme)) = (row.host.as_deref(), row.scheme.as_deref()) else {
-        return false;
-    };
-    let scheme = match scheme {
-        "https" => Scheme::Https,
-        "http" => Scheme::Http,
-        _ => return false,
-    };
-    let port = row.port.unwrap_or(match scheme {
-        Scheme::Https => 443,
-        _ => 80,
-    });
-    let mut target = row.path.clone().unwrap_or_else(|| "/".to_owned());
-    if let Some(query) = row.query.as_deref() {
-        target.push('?');
-        target.push_str(query);
-    }
-    let request = Request {
-        line: Some(RequestLine {
-            method: WireBytes::new(row.method.as_deref().unwrap_or("GET").as_bytes().to_vec()),
-            target: WireBytes::new(target.into_bytes()),
-            version: HttpVersion::Http11,
-        }),
-        headers: Headers::new(),
-        body: None,
-        trailers: None,
-        raw_head: WireBytes::default(),
-        anomalies: Vec::new(),
-        timing: Timing::starting(time::OffsetDateTime::UNIX_EPOCH),
-    };
-    let destination = Destination {
-        scheme,
-        host: host.to_owned(),
-        port,
-    };
-    scope
-        .check(&request, &ConnectionFacts::default(), Some(&destination))
-        .is_ok()
-}
-
 fn status_role(row: &FlowRow) -> Role {
     match row.status {
         Some(200..=299) => Role::Success,
@@ -358,7 +305,6 @@ pub struct FlowTable {
     selected: Option<Selected>,
     follow: bool,
     marked: BTreeSet<u64>,
-    scope: Scope,
 }
 
 impl Default for FlowTable {
@@ -381,7 +327,6 @@ impl FlowTable {
             selected: None,
             follow: true,
             marked: BTreeSet::new(),
-            scope: Scope::default(),
         }
     }
 
@@ -438,12 +383,6 @@ impl FlowTable {
     #[must_use]
     pub const fn rows_built(&self) -> usize {
         self.list.built()
-    }
-
-    /// The scope in-scope rows are coloured by (bn-2to and the attach code
-    /// set it from `scope list`; empty until then: no row is in scope).
-    pub fn set_scope(&mut self, scope: Scope) {
-        self.scope = scope;
     }
 
     // --- the store -------------------------------------------------------
@@ -738,7 +677,7 @@ impl FlowTable {
 
     fn row<'a>(&self, row: &'a FlowRow, cols: &[(Column, u16)], selected: bool) -> ListRow<'a> {
         let intercepted = row.state == "intercepted";
-        let scoped = in_scope(&self.scope, row);
+        let scoped = row.in_scope == Some(true);
         let mut style = if intercepted {
             Role::Warning.style()
         } else {
@@ -767,11 +706,12 @@ impl FlowTable {
                         (Cow::Owned(marks), Role::Accent)
                     }
                     Column::Id => (
-                        Cow::Owned(row.parent.map_or_else(
-                            || row.id.to_string(),
-                            |parent| format!("{}↻{parent}", row.id),
-                        )),
-                        if row.parent.is_some() {
+                        Cow::Owned(match (row.parent, row.origin.as_str()) {
+                            (Some(parent), _) => format!("{}↻{parent}", row.id),
+                            (None, "" | "proxy") => row.id.to_string(),
+                            (None, origin) => format!("{}·{}", row.id, clean(origin)),
+                        }),
+                        if row.parent.is_some() || !matches!(row.origin.as_str(), "" | "proxy") {
                             Role::Accent
                         } else {
                             Role::Muted

@@ -14,7 +14,6 @@
 use std::time::{Duration, Instant};
 
 use teapot_api::commands::flows::FlowRow;
-use teapot_core::scope::{Scope, ScopeEntry};
 use teapot_tui::app::{App, Msg};
 use teapot_tui::bridge::{Bridge, Feed};
 use teapot_tui::render_backend::{
@@ -54,6 +53,7 @@ fn flow(id: u64) -> serde_json::Value {
         "websocket": false, "method": "GET", "scheme": "https", "host": "example.com",
         "port": 443, "path": format!("/item/{id}"), "status": 200, "size": "1.2kb",
         "length": 1234, "type": "json", "time": "83ms", "time_ms": 83,
+        "in_scope": false, "origin": "proxy",
     })
 }
 
@@ -137,15 +137,10 @@ fn a_click_on_the_status_header_sorts_by_status_as_a_number() {
 #[test]
 fn snapshot_with_in_scope_replay_and_intercepted_rows() {
     let (mut sim, feed) = sim(100);
-    let mut scope = Scope::default();
-    let entry = ScopeEntry::parse("example.com")
-        .and_then(ScopeEntry::with_subdomains)
-        .expect("an entry");
-    assert!(scope.add(entry).expect("room"));
-    sim.model_mut().0.flows_mut().table_mut().set_scope(scope);
     let rows = vec![
-        with(1, |_| {}),
+        with(1, |v| v["in_scope"] = true.into()),
         with(2, |v| {
+            v["in_scope"] = true.into();
             v["host"] = "api.example.com".into();
             v["method"] = "POST".into();
             v["path"] = "/v1/orders".into();
@@ -158,6 +153,8 @@ fn snapshot_with_in_scope_replay_and_intercepted_rows() {
         }),
         with(4, |v| {
             v["parent"] = 2.into();
+            v["origin"] = "replay".into();
+            v["in_scope"] = true.into();
             v["host"] = "api.example.com".into();
             v["method"] = "POST".into();
             v["path"] = "/v1/orders".into();
@@ -351,4 +348,17 @@ fn key_to_paint() {
     let (p50, p95, p99) = run(&mut sim, &cursor, 400);
     println!("sorted by status: p50 {p50:?} p95 {p95:?} p99 {p99:?}");
     assert!(p95 < Duration::from_millis(50));
+}
+
+#[test]
+fn the_cursor_moving_publishes_the_selection_and_origin_shows() {
+    let (mut sim, feed) = sim(100);
+    arrive(
+        &mut sim,
+        &feed,
+        vec![with(1, |_| {}), with(2, |v| v["origin"] = "script".into())],
+    );
+    let screen = sim.screen(LARGE.0, LARGE.1);
+    assert!(screen.contains("2·script"), "{}", screen.text());
+    assert_eq!(sim.model().0.selected_flow(), Some(2));
 }

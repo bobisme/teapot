@@ -162,6 +162,14 @@ pub struct FlowRow {
     pub websocket: bool,
     /// The flow this one was derived from (a replay).
     pub parent: Option<u64>,
+    /// How the flow came to be: `proxy`, `replay`, `requests-send` and so on
+    /// (the provenance origin).
+    #[serde(default)]
+    pub origin: String,
+    /// In scope, by the same test as `in:scope` (the connection and
+    /// destination, not only the Host header). Absent when no scope is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_scope: Option<bool>,
 }
 
 /// How many flows match.

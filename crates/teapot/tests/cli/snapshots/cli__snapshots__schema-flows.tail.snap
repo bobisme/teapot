@@ -195,6 +195,13 @@ expression: pretty(schema)
             "minimum": 0,
             "type": "integer"
           },
+          "in_scope": {
+            "description": "In scope, by the same test as `in:scope` (the connection and\ndestination, not only the Host header). Absent when no scope is set.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "length": {
             "description": "Response body size in bytes (the machine form of `size`).",
             "format": "uint64",
@@ -210,6 +217,11 @@ expression: pretty(schema)
               "string",
               "null"
             ]
+          },
+          "origin": {
+            "default": "",
+            "description": "How the flow came to be: `proxy`, `replay`, `requests-send` and so on\n(the provenance origin).",
+            "type": "string"
           },
           "parent": {
             "description": "The flow this one was derived from (a replay).",
