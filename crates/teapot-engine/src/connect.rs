@@ -116,6 +116,8 @@ use crate::obs::counters::TlsSide;
 use crate::obs::mask;
 use crate::pipeline::capture::{CaptureSource, RecordSink};
 use crate::prefixed::Prefixed;
+use crate::relay::local_reply as relay_reply;
+use crate::relay::loop_guard;
 use crate::stream::{ConnStream, Position, ReadVerdict, classify_read_error, read_some, write_all};
 use crate::tls::intercept::{FailureKind, HandshakeFailure, Interception};
 use crate::tunnel::{self, TunnelEnd, TunnelReport};
@@ -825,6 +827,32 @@ where
         }
     };
     tracing::debug!(connection = ?req.facts.id, target = %mask::host(target.raw.as_bytes()), "CONNECT");
+
+    // bn-1jg: a tunnel to teapot's own listener would loop; refused like a
+    // request to it (`relay::loop_guard`), before anything is answered. A
+    // name that resolves to it is caught by the connector when dialled.
+    if let WireHost::Address(ip) = &target.host {
+        let own = SocketAddr::new(*ip, target.port);
+        if loop_guard::is_own_listener(own, &ctx.listeners) {
+            let message = format!(
+                "{own} is teapot's own listener; a tunnel to it would loop; fix: {}",
+                loop_guard::LOOP_FIX
+            );
+            let line = format!("refused ({}): {message}", loop_guard::LOOP_DETECTED);
+            let reply =
+                relay_reply::to_bytes(&relay_reply::refused(loop_guard::LOOP_DETECTED, &message));
+            let ended = reply_and_end(stream, &reply, Ended::Clean).await;
+            record_once(
+                cx,
+                &ctx.clock,
+                env.capture,
+                req,
+                ending(FlowState::Error, line),
+            )
+            .await;
+            return Err(outcome(Route::Refused(loop_guard::LOOP_DETECTED), ended));
+        }
+    }
 
     let admitted = match admit(
         cx,

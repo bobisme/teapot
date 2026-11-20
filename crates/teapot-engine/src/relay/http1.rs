@@ -275,10 +275,12 @@ impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
     #[must_use]
     pub fn with_relay(self, parts: RelayParts) -> Self {
         let gate = Arc::clone(&parts.gate);
+        let listeners = parts.listeners.clone();
         let connector = parts.connector(&self.clock, &self.resolver, &self.dialer, &self.settings);
         Self {
             gate,
             connector: Arc::new(connector),
+            listeners,
             ..self
         }
     }
@@ -1024,7 +1026,11 @@ where
                 if !both && let Some(got) = self.retry(fl).await {
                     return got;
                 }
-                if !both && fl.leg.is_some() {
+                // bn-1jg: a retry that went out leaves a fresh leg to read.
+                // Otherwise the server closed without answering, also while
+                // a streamed upload was being written (its closed reader is
+                // never fed again).
+                if fl.leg.as_ref().is_some_and(|leg| leg.eof) {
                     return Got::Input(Input::UpstreamClosed);
                 }
                 continue;
@@ -1130,7 +1136,9 @@ where
 
     /// A pooled connection that closed without answering: send the request
     /// once more on a fresh connection, when that is safe. `None` when no
-    /// retry was made (the caller reports the close).
+    /// retry was made (the caller reports the close), or when it was made
+    /// and the request went out on the fresh connection (the caller reads
+    /// it).
     async fn retry(&mut self, fl: &mut Flight<D::Stream>) -> Option<Got> {
         let leg = fl.leg.as_ref()?;
         let check = RetryCheck {
