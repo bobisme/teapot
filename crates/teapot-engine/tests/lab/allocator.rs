@@ -26,7 +26,7 @@ use proptest::prelude::*;
 use teapot_api::registry::{ErrorClass, Failure};
 use teapot_engine::allocator::{
     AllocError, Allocator, BLOCK, Book, COUNTER, Draw, Origin, Plan, SpendOn, Spender,
-    StateDirSpender, block_size,
+    StateDirSpender, block_size, stranded,
 };
 use teapot_engine::clock::SharedClock;
 use teapot_engine::gate::load::{self, PassLocation, PassSource};
@@ -38,6 +38,7 @@ use teapot_lab::clock::{LabClock, ManualClock};
 use teapot_lab::driver::Lab;
 use teapot_lab::peer::Peer;
 use teapot_lab::vnet::VirtualNet;
+use teapot_store::project::ProjectDir;
 use time::macros::datetime;
 
 const SINK: &str = "192.0.2.20:81";
@@ -432,12 +433,19 @@ proptest! {
         drop(rt);
     }
 
-    /// The book's counts stay consistent under any order of operations.
+    /// The book's counts stay consistent under any order of operations,
+    /// starting with units an earlier engine noted (bn-isq4).
     #[test]
-    fn the_book_keeps_its_counts(ops in proptest::collection::vec((0_u8..5, 1_u64..60), 1..80)) {
+    fn the_book_keeps_its_counts(
+        ops in proptest::collection::vec((0_u8..5, 1_u64..60), 1..80),
+        prespent in 0_u64..40,
+        noted in 0_u64..50,
+    ) {
         let total = 500;
-        let mut book = Book::new(total, Some(0));
-        let mut ledger = 0_u64;
+        let mut book = Book::new(total, Some(prespent));
+        let carried = book.carry(noted);
+        prop_assert_eq!(carried, noted.min(prespent), "capped by the ledger");
+        let mut ledger = prespent;
         let mut claimed = 0_u64;
         for (op, n) in ops {
             match op {
@@ -456,15 +464,95 @@ proptest! {
                 },
                 _ => book.give_back(n),
             }
-            prop_assert_eq!(book.in_hand() + book.handed() + claimed, book.drawn());
-            prop_assert_eq!(book.drawn(), ledger);
+            prop_assert_eq!(book.in_hand() + book.handed() + claimed, book.drawn() + carried);
+            prop_assert_eq!(book.drawn(), ledger - prespent);
             prop_assert_eq!(book.left(), Some(book.in_hand() + total - ledger));
-            // bn-3akz: used + in hand + unused is the ledger's tally, so
-            // used + unused + left is the total.
+            // Handed out never exceeds what the ledger records.
+            prop_assert!(book.handed() + claimed <= ledger);
+            // bn-3akz: used + in hand + unused is the ledger's tally;
+            // bn-isq4: used + left is the total.
             let status = book.status();
             prop_assert_eq!(status.spent.map(|s| s + status.in_hand + status.unused), Some(ledger));
+            prop_assert_eq!(status.spent.zip(status.left).map(|(s, l)| s + l), Some(total));
         }
     }
+
+    /// bn-isq4: engines one after another on one pass, in one or two
+    /// projects, each taking over its project's note at start, using some
+    /// units, then stopping cleanly (noting what is in hand) or killed
+    /// (noting nothing). At every step the units handed to requests, over
+    /// all engines, never exceed the ledger, and the ledger never exceeds
+    /// the ceiling. At the end, every unit of the ceiling was used except
+    /// exactly those in hand at a kill.
+    #[test]
+    fn handed_never_exceeds_the_ledger_across_engines_and_kills(
+        total in 1_u64..60,
+        lives in proptest::collection::vec((0_usize..2, 0_u64..8, any::<bool>()), 1..10),
+    ) {
+        let world = World::manual(&pass_text(Some(&format!("requests = {total}")), false, ""));
+        let start = world.gate.start_pass().expect("pass");
+        let projects: Vec<(tempfile::TempDir, ProjectDir)> = (0..2)
+            .map(|_| {
+                let tmp = tempfile::tempdir().expect("tempdir");
+                let dir = ProjectDir::new(tmp.path());
+                std::fs::create_dir_all(dir.store()).expect("store");
+                (tmp, dir)
+            })
+            .collect();
+        with_cx(|cx| -> Result<(), TestCaseError> {
+            let mut handed = 0_u64;
+            let mut lost = 0_u64;
+            let mut life = |project: &ProjectDir, uses: Option<u64>, killed: bool| -> Result<(), TestCaseError> {
+                let allocator = world.caller();
+                allocator.take_over_noted(project, &start.path, &start.pass.id);
+                prop_assert!(handed <= world.ledger());
+                let mut sent = 0;
+                while uses.is_none_or(|u| sent < u) {
+                    let Ok(mut units) = reserve(cx, &allocator, Draw::one()) else {
+                        break;
+                    };
+                    units.use_one().expect("unit");
+                    sent += 1;
+                    handed += 1;
+                    prop_assert!(handed <= world.ledger(), "handed {} > ledger {}", handed, world.ledger());
+                    prop_assert!(world.ledger() <= total);
+                }
+                let at_stop = allocator.unused_at_stop().expect("metered");
+                if killed {
+                    lost += at_stop;
+                } else {
+                    stranded::write(project, &start.path, &start.pass.id, at_stop).expect("note");
+                }
+                Ok(())
+            };
+            for (which, uses, killed) in lives {
+                life(&projects[which].1, Some(uses), killed)?;
+            }
+            // Last engines, cleanly stopped, use what is left in each project.
+            for (_, project) in &projects {
+                life(project, None, false)?;
+            }
+            prop_assert_eq!(world.ledger(), total, "the ceiling was drawn in full");
+            prop_assert_eq!(handed + lost, total, "only units in hand at a kill are lost");
+            Ok(())
+        })?;
+    }
+}
+
+/// bn-vqs4: a ceiling under 20 draws one unit at a time, so a kill loses at
+/// most one.
+#[test]
+fn a_ceiling_under_20_draws_one_unit_at_a_time() {
+    for total in 1..20 {
+        for drawable in 1..=total {
+            assert_eq!(
+                block_size(1, drawable),
+                1,
+                "ceiling {total}, {drawable} left"
+            );
+        }
+    }
+    assert_eq!(block_size(1, 20), 2);
 }
 
 #[test]
@@ -712,7 +800,8 @@ fn a_job_at_its_ceiling_is_stopped_and_other_work_is_not() {
 }
 
 /// Units an earlier engine noted as never used (bn-3akz) are neither spent
-/// nor left, and the note can never claim more than the ledger holds.
+/// nor left while the engine cannot take them, and the note can never claim
+/// more than the ledger holds.
 #[test]
 fn units_an_earlier_engine_never_used_are_unused_not_spent() {
     let mut book = Book::new(20, Some(2));
@@ -728,6 +817,102 @@ fn units_an_earlier_engine_never_used_are_unused_not_spent() {
     let mut unknown = Book::new(20, None);
     unknown.set_stranded(3);
     assert_eq!(unknown.stranded(), 0, "nothing to cap by");
+}
+
+/// bn-isq4: noted units are carried into hand: left, not spent, not
+/// unused; capped by the ledger, and by a ceiling lowered below them.
+#[test]
+fn noted_units_are_carried_into_hand() {
+    let mut book = Book::new(20, Some(2));
+    assert_eq!(book.carry(1), 1);
+    let status = book.status();
+    assert_eq!(
+        (
+            status.spent,
+            status.unused,
+            status.in_hand,
+            status.carried,
+            status.left
+        ),
+        (Some(1), 0, 1, 1, Some(19))
+    );
+    assert!(book.take(1), "used before any block is drawn");
+    assert_eq!(book.drawn(), 0);
+    let mut forged = Book::new(20, Some(2));
+    assert_eq!(forged.carry(50), 2, "capped by the ledger");
+    // The ceiling was 20 when 10 were drawn (4 used, 6 noted); it is 7 now.
+    let mut lowered = Book::new(7, Some(10));
+    assert_eq!(lowered.carry(6), 3, "4 used + 3 is the new total");
+    let status = lowered.status();
+    assert_eq!(
+        (status.spent, status.unused, status.left),
+        (Some(4), 3, Some(3))
+    );
+    let mut unknown = Book::new(20, None);
+    assert_eq!(unknown.carry(3), 0, "the ledger is unknown");
+}
+
+/// bn-isq4: an allocator takes the note over at start: the note is gone on
+/// disk, the units are in hand and used before a block is drawn.
+#[test]
+fn an_engine_takes_over_the_note_before_drawing() {
+    with_cx(|cx| {
+        let world = World::manual(&pass_text(Some("requests = 20"), false, ""));
+        let (_tmp, project) = project_dir();
+        let start = world.gate.start_pass().expect("pass");
+        let first = world.caller();
+        let mut units = reserve(cx, &first, Draw::one()).expect("one");
+        units.use_one().expect("unit");
+        drop(units);
+        assert_eq!(world.ledger(), 2, "a block of 2");
+        stranded::write(
+            &project,
+            &start.path,
+            &start.pass.id,
+            first.unused_at_stop().expect("metered"),
+        )
+        .expect("note");
+        drop(first);
+        assert_eq!(stranded::read(&project, &start.path, &start.pass.id), 1);
+
+        let second = world.caller();
+        assert_eq!(
+            second.take_over_noted(&project, &start.path, &start.pass.id),
+            1
+        );
+        assert_eq!(
+            stranded::read(&project, &start.path, &start.pass.id),
+            0,
+            "consumed first"
+        );
+        let status = second.status().expect("metered");
+        assert_eq!(
+            (status.carried, status.in_hand, status.left, status.spent),
+            (1, 1, Some(19), Some(1))
+        );
+        let mut units = reserve(cx, &second, Draw::one()).expect("one");
+        units.use_one().expect("unit");
+        drop(units);
+        assert_eq!(world.ledger(), 2, "no block drawn for the carried unit");
+        let status = second.status().expect("metered");
+        assert_eq!(
+            (status.spent, status.left, status.drawn, status.handed),
+            (Some(2), Some(18), 0, 1)
+        );
+        // A third engine finds nothing: the unit was taken once.
+        let third = world.caller();
+        assert_eq!(
+            third.take_over_noted(&project, &start.path, &start.pass.id),
+            0
+        );
+    });
+}
+
+fn project_dir() -> (tempfile::TempDir, ProjectDir) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = ProjectDir::new(tmp.path());
+    std::fs::create_dir_all(dir.store()).expect("store");
+    (tmp, dir)
 }
 
 #[test]

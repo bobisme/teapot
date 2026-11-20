@@ -844,14 +844,12 @@ pub fn run(
     scope.replace(config.section::<teapot_store::config::scope::Scope>()?.0);
     // bn-ppz: the request allocator (`crate::allocator`).
     let allocator = crate::allocator::Allocator::start(&gate, &stop, &clock);
-    // bn-3akz: units earlier engines drew for this pass and never used.
+    // bn-3akz, bn-isq4: units earlier engines of this project drew for this
+    // pass and never used are taken over, before anything can reserve: the
+    // note is rewritten without them and synced, then they are in hand.
     let start_pass = gate.start_pass();
     if let Some(start) = &start_pass {
-        allocator.note_unused(crate::allocator::stranded::read(
-            &project,
-            &start.path,
-            &start.pass.id,
-        ));
+        let _ = allocator.take_over_noted(&project, &start.path, &start.pass.id);
     }
     let stopping_allocator = allocator.clone();
     // bn-33l: the window self-stop (`gate::window`).
@@ -1228,18 +1226,19 @@ pub fn run(
     // runs once another may start.
     drop(rt);
     // bn-3akz: nothing reserves any more; what no request used stays spent
-    // in hallpass's ledger (it has no refund), so the project notes it.
+    // in hallpass's ledger (it has no refund), so the project notes it for
+    // the next engine (bn-isq4). Still under the engine lock (`control`).
     if let (Some(start), Some(unused)) = (&start_pass, stopping_allocator.unused_at_stop()) {
         if unused > 0 {
             tracing::info!(
                 unused,
-                "request units drawn from the pass and never used stay spent in its ledger (hallpass has no refund)"
+                "request units drawn from the pass and never used are noted for the next engine of this project (hallpass has no refund)"
             );
         }
         if let Err(error) =
             crate::allocator::stranded::write(&project, &start.path, &start.pass.id, unused)
         {
-            tracing::warn!(%error, "the unused request units were not noted; `pass show` counts them as spent");
+            tracing::warn!(%error, "the unused request units were not noted; they are lost, and `pass show` counts them as spent");
         }
     }
     drop(policy_marker);
