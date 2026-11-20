@@ -680,6 +680,10 @@ impl Exchange {
                 self.reply_and_finish(&reply, FlowState::Complete, None);
                 false
             }
+            StageOutcome::Refuse(reply, text) => {
+                self.reply_and_finish(&reply, FlowState::Error, Some(text));
+                false
+            }
             StageOutcome::Abort(reason) => {
                 self.finish(
                     FlowState::Error,
@@ -1400,6 +1404,10 @@ impl Exchange {
         match outcome {
             StageOutcome::Reply(reply) => {
                 self.reply_and_finish(&reply, FlowState::Complete, None);
+                false
+            }
+            StageOutcome::Refuse(reply, text) => {
+                self.reply_and_finish(&reply, FlowState::Error, Some(text));
                 false
             }
             StageOutcome::Abort(reason) => {

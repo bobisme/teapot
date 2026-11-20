@@ -94,6 +94,10 @@ pub enum StageOutcome {
     /// Answer the client from teapot. A request answered this way is not
     /// sent; a response answered this way replaces the server's.
     Reply(LocalReply),
+    /// Refuse the request: the client gets the [`LocalReply`] and the flow is
+    /// kept in state `error` with the text (`refused (<reason>)`), the same
+    /// shape as a gate refusal (bn-1vub).
+    Refuse(LocalReply, String),
     /// Stop the exchange: no answer, both connections closed. The text is the
     /// flow's error.
     Abort(String),

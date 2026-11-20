@@ -948,14 +948,14 @@ fn dials(ran: &Ran) -> Vec<SocketAddr> {
     ran.net.dials().iter().map(|d| d.addr).collect()
 }
 
-/// Where a proxy refusal was decided, which sets how the flow is kept.
+/// Where a proxy refusal was decided. Both are kept in one shape (bn-1vub):
+/// state `error` with `refused (out-of-scope)`, nothing written; a rule
+/// refusal also has the rule-refused tag and the local 403 as the response sent.
 #[derive(Debug, Clone, Copy)]
 enum RefusedBy {
-    /// The gate on the final request (intercept edits): state `error`, the
-    /// refusal as its error.
+    /// The gate on the final request (intercept edits).
     Gate,
-    /// The rules stage, before anything is sent: a local answer, so state
-    /// `complete` with the 403 as the response sent and `rule-refused`.
+    /// The rules stage, before anything is sent.
     Rule,
 }
 
@@ -966,28 +966,23 @@ fn assert_refused_flow(flow: &Flow, provenance: Provenance, by: RefusedBy) {
     assert_eq!(flow.origin, Origin::Proxy, "{flow:?}");
     assert_eq!(flow.provenance, provenance, "{flow:?}");
     assert_eq!(flow.request_sent, None, "nothing was written");
-    match by {
-        RefusedBy::Gate => {
-            assert_eq!(flow.state, FlowState::Error, "{flow:?}");
-            assert!(
-                flow.error
-                    .as_deref()
-                    .is_some_and(|e| e.contains("refused (out-of-scope)")),
-                "{:?}",
-                flow.error
-            );
-        }
-        RefusedBy::Rule => {
-            assert_eq!(flow.state, FlowState::Complete, "{flow:?}");
-            assert!(has_tag(flow, RULE_REFUSED_TAG), "{:?}", flow.annotations);
-            assert_eq!(
-                flow.response_sent
-                    .as_ref()
-                    .and_then(teapot_core::flow::Response::status),
-                Some(403),
-                "{flow:?}"
-            );
-        }
+    assert_eq!(flow.state, FlowState::Error, "{flow:?}");
+    assert!(
+        flow.error
+            .as_deref()
+            .is_some_and(|e| e.contains("refused (out-of-scope)")),
+        "{:?}",
+        flow.error
+    );
+    if matches!(by, RefusedBy::Rule) {
+        assert!(has_tag(flow, RULE_REFUSED_TAG), "{:?}", flow.annotations);
+        assert_eq!(
+            flow.response_sent
+                .as_ref()
+                .and_then(teapot_core::flow::Response::status),
+            Some(403),
+            "{flow:?}"
+        );
     }
 }
 

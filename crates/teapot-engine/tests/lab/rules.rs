@@ -27,7 +27,7 @@ use asupersync::signal::ShutdownController;
 use asupersync::time::sleep;
 use asupersync::tls::TlsConnector;
 use hallpass::StateDir;
-use teapot_core::flow::{Flow, FlowId, Provenance};
+use teapot_core::flow::{Flow, FlowId, FlowState, Provenance};
 use teapot_core::scope::{Scope, ScopeEntry};
 use teapot_engine::allocator::{Allocator, COUNTER, SpendOn, StateDirSpender};
 use teapot_engine::approval::{self, ApprovalStore};
@@ -843,6 +843,14 @@ value = "1"
     net.assert_no_peer_reached();
     let flow = &ran.flows[0];
     assert!(has_tag(flow, RULE_REFUSED_TAG) && has_tag(flow, "rule:every-get"));
+    assert_eq!(flow.state, FlowState::Error, "{flow:?}");
+    assert!(
+        flow.error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("refused (out-of-scope)")),
+        "{:?}",
+        flow.error
+    );
     assert_eq!((ran.ledger, ran.handed), (0, 0));
 }
 
