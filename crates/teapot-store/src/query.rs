@@ -70,6 +70,7 @@ use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::io::Read as _;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension as _, Row};
@@ -82,6 +83,7 @@ use teapot_core::flow::{
     Annotations, Body, BodyHash, BodyRef, Completeness, ConnectionFacts, Flow, FlowId, FlowState,
     Headers, Origin, Provenance, Request, Response, Timing, WireBytes,
 };
+use teapot_core::scope::Scope;
 use time::OffsetDateTime;
 
 use crate::blob::{BlobConfig, BlobError, BlobStore, Verify};
@@ -494,6 +496,9 @@ pub struct BodyBytes {
 pub struct FlowReader {
     conn: Connection,
     blobs: BlobStore,
+    /// The scope `in:scope` is answered from (bn-1dh); none: nothing is in
+    /// scope, as the evaluator's default context answers.
+    scope: Option<Arc<Scope>>,
 }
 
 impl FlowReader {
@@ -512,7 +517,25 @@ impl FlowReader {
     #[must_use]
     pub fn new(conn: Connection, blobs: BlobStore) -> Self {
         conn.set_prepared_statement_cache_capacity(64);
-        Self { conn, blobs }
+        Self {
+            conn,
+            blobs,
+            scope: None,
+        }
+    }
+
+    /// The filter compiled for this reader's scope.
+    fn compile(&self, filter: &Filter) -> CompiledFilter {
+        self.scope.as_ref().map_or_else(
+            || filter_sql::compile(filter),
+            |scope| filter_sql::compile_with_scope(filter, scope),
+        )
+    }
+
+    /// Answers `in:scope` from `scope` in every later call (a snapshot: the
+    /// caller swaps it when scope changes). Without one, nothing is in scope.
+    pub fn set_scope(&mut self, scope: Arc<Scope>) {
+        self.scope = Some(scope);
     }
 
     /// The connection, for callers that run their own read queries.
@@ -531,7 +554,7 @@ impl FlowReader {
             return Err(QueryError::BadOption("limit must be 1 to MAX_LIMIT"));
         }
         opts.scan.check()?;
-        let compiled = filter_sql::compile(filter);
+        let compiled = self.compile(filter);
         let mut page = Page {
             flows: Vec::new(),
             next: None,
@@ -542,7 +565,14 @@ impl FlowReader {
         }
         let tx = self.conn.unchecked_transaction()?;
         {
-            let mut residual = Residual::new(filter, &compiled, &tx, &self.blobs, opts.scan);
+            let mut residual = Residual::new(
+                filter,
+                &compiled,
+                &tx,
+                &self.blobs,
+                self.scope.as_deref(),
+                opts.scan,
+            );
             let mut last = opts.after;
             for access in list_plan(&tx, &compiled, opts)? {
                 let (sql, params) = list_sql(&compiled, opts, access);
@@ -597,7 +627,7 @@ impl FlowReader {
     /// SQLite errors.
     pub fn count(&self, filter: &Filter, scan: ScanLimits) -> Result<Count, QueryError> {
         scan.check()?;
-        let compiled = filter_sql::compile(filter);
+        let compiled = self.compile(filter);
         let mut count = Count {
             matched: 0,
             at_most: 0,
@@ -625,7 +655,14 @@ impl FlowReader {
         count.scan.examined = count.matched;
         if candidates > 0 {
             let unsure = format!("({}) AND NOT ({})", compiled.maybe(), compiled.sure());
-            let mut residual = Residual::new(filter, &compiled, &tx, &self.blobs, scan);
+            let mut residual = Residual::new(
+                filter,
+                &compiled,
+                &tx,
+                &self.blobs,
+                self.scope.as_deref(),
+                scan,
+            );
             let mut decided = 0_u64;
             {
                 let mut stmt = tx.prepare_cached(&format!(
@@ -1052,13 +1089,14 @@ impl<'a> Residual<'a> {
         compiled: &CompiledFilter,
         conn: &'a Connection,
         blobs: &'a BlobStore,
+        scope: Option<&'a Scope>,
         limits: ScanLimits,
     ) -> Self {
         Self {
             matcher: (!compiled.is_exact()).then(|| Matcher::new(filter)),
             scratch: Scratch::new(),
             conn,
-            ctx: StoreContext::new(conn, blobs, limits.body_bytes),
+            ctx: StoreContext::new(conn, blobs, scope, limits.body_bytes),
             limits,
             checked: 0,
             unreadable: 0,
@@ -1102,11 +1140,13 @@ impl<'a> Residual<'a> {
 
 /// The evaluator's context over the store: bodies read through the blob
 /// store and read as `filter::eval::inline_body_text` reads an inline body;
-/// scope, noise and findings "no" (as `DefaultContext`, until M2/M3 add them:
-/// `crate::filter_sql` compiles those terms to the same answers).
+/// `in:scope` from the reader's scope (as `filter::eval::ScopedContext`, "no"
+/// without one); noise and findings "no" (as `DefaultContext`, until M3 adds
+/// them: `crate::filter_sql` compiles those terms to the same answers).
 struct StoreContext<'a> {
     conn: &'a Connection,
     blobs: &'a BlobStore,
+    scope: Option<&'a Scope>,
     budget: u64,
     /// Bytes read by flows already decided.
     used: Cell<u64>,
@@ -1119,10 +1159,16 @@ struct StoreContext<'a> {
 }
 
 impl<'a> StoreContext<'a> {
-    const fn new(conn: &'a Connection, blobs: &'a BlobStore, budget: u64) -> Self {
+    const fn new(
+        conn: &'a Connection,
+        blobs: &'a BlobStore,
+        scope: Option<&'a Scope>,
+        budget: u64,
+    ) -> Self {
         Self {
             conn,
             blobs,
+            scope,
             budget,
             used: Cell::new(0),
             this_flow: Cell::new(0),
@@ -1189,6 +1235,10 @@ impl<'a> StoreContext<'a> {
 }
 
 impl FlowContext for StoreContext<'_> {
+    fn in_scope(&self, flow: &Flow) -> bool {
+        self.scope.is_some_and(|s| s.contains_flow(flow))
+    }
+
     fn body_text<'b>(&'b self, flow: &'b Flow, side: BodySide, max: usize) -> BodyText<'b> {
         let (body, headers) = match side {
             BodySide::Request => (flow.request.body.as_ref(), &flow.request.headers),

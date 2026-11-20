@@ -1,0 +1,631 @@
+use proptest::prelude::*;
+use time::OffsetDateTime;
+
+use super::*;
+use crate::filter::eval::{DefaultContext, Matcher, ScopedContext};
+use crate::flow::{
+    Annotations, FlowId, FlowState, Headers, HttpVersion, Origin, Provenance, RequestLine, Timing,
+    TlsFacts, WireBytes,
+};
+use crate::names::canonical::canonicalize_authority;
+use crate::scope::ScopeEntry;
+
+fn request(method: &str, target: &str, hosts: &[&str]) -> Request {
+    let mut headers = Headers::default();
+    for host in hosts {
+        headers.push("Host", *host);
+    }
+    Request {
+        line: Some(RequestLine {
+            method: WireBytes::from(method),
+            target: WireBytes::from(target),
+            version: HttpVersion::Http11,
+        }),
+        headers,
+        body: None,
+        trailers: None,
+        raw_head: WireBytes::from(""),
+        anomalies: Vec::new(),
+        timing: Timing::starting(OffsetDateTime::UNIX_EPOCH),
+    }
+}
+
+fn get(path: &str, host: &str) -> Request {
+    request("GET", path, &[host])
+}
+
+fn dest(scheme: Scheme, host: &str, port: u16) -> Destination {
+    Destination {
+        scheme,
+        host: host.to_owned(),
+        port,
+    }
+}
+
+fn https(host: &str) -> Destination {
+    dest(Scheme::Https, host, 443)
+}
+
+fn scope(entries: &[&str]) -> Scope {
+    let mut s = Scope::default();
+    for text in entries {
+        let e = text.strip_suffix(" +subs").map_or_else(
+            || ScopeEntry::parse(text),
+            |t| ScopeEntry::parse(t).and_then(ScopeEntry::with_subdomains),
+        );
+        let e = match e {
+            Ok(e) => e,
+            Err(err) => panic!("{text}: {err}"),
+        };
+        if let Err(err) = s.add(e) {
+            panic!("{text}: {err}");
+        }
+    }
+    s
+}
+
+fn scope_with_path(entry: &str, path: &str) -> Scope {
+    let mut s = Scope::default();
+    let e = ScopeEntry::parse(entry).and_then(|e| e.with_path(path));
+    match e {
+        Ok(e) => {
+            let _ = s.add(e);
+        }
+        Err(err) => panic!("{entry} {path}: {err}"),
+    }
+    s
+}
+
+/// A plain request to `host` (as destination and `Host`), port 443.
+fn host_in(s: &Scope, host: &str) -> bool {
+    let d = match canonicalize_authority(host.as_bytes()) {
+        Ok(WireHost::Name(n)) => n.as_str().to_owned(),
+        Ok(WireHost::Address(ip)) => ip.to_string(),
+        Err(_) => host.to_owned(),
+    };
+    s.check(
+        &get("/", host),
+        &ConnectionFacts::default(),
+        Some(&https(&d)),
+    )
+    .is_ok()
+}
+
+fn sni(name: &str) -> ConnectionFacts {
+    ConnectionFacts {
+        client_tls: Some(TlsFacts {
+            version: "TLSv1_3".to_owned(),
+            cipher: "TLS13_AES_128_GCM_SHA256".to_owned(),
+            sni: Some(name.to_owned()),
+            alpn: None,
+        }),
+        ..ConnectionFacts::default()
+    }
+}
+
+#[test]
+fn subdomain_entries_never_match_lookalikes() {
+    let s = scope(&["example.com +subs"]);
+    for yes in ["example.com", "app.example.com", "a.b.example.com"] {
+        assert!(host_in(&s, yes), "{yes}");
+    }
+    for no in [
+        "badexample.com",
+        "evilexample.com",
+        "example.com.evil.test",
+        "example.co",
+        "xample.com",
+        "com",
+        "example.com-evil.test",
+        "app.example.com.evil.test",
+        "example.org",
+    ] {
+        assert!(!host_in(&s, no), "{no}");
+    }
+}
+
+#[test]
+fn wildcard_entries_cover_subdomains_only() {
+    let s = scope(&["*.example.com"]);
+    assert!(host_in(&s, "a.example.com"));
+    assert!(host_in(&s, "a.b.example.com"));
+    for no in [
+        "example.com",
+        "evilexample.com",
+        "example.com.evil.test",
+        "a.example.co",
+    ] {
+        assert!(!host_in(&s, no), "{no}");
+    }
+}
+
+#[test]
+fn exact_entries_cover_that_host_only() {
+    let s = scope(&["example.com"]);
+    assert!(host_in(&s, "example.com"));
+    assert!(!host_in(&s, "app.example.com"));
+    assert!(!host_in(&s, "badexample.com"));
+}
+
+#[test]
+fn spellings_give_the_canonical_answer() {
+    for entries in [
+        &["bücher.example"][..],
+        &["xn--bcher-kva.example +subs"],
+        &["*.example.com", "BÜCHER.example."],
+    ] {
+        let s = scope(entries);
+        let canonical = host_in(&s, "xn--bcher-kva.example");
+        for spelling in [
+            "Bücher.Example",
+            "BÜCHER.EXAMPLE.",
+            "bücher.example",
+            "XN--BCHER-KVA.example",
+            "xn--bcher-kva.example.",
+            "bücher。example",
+            "bu\u{308}cher.example",
+            "bücher.example:443",
+        ] {
+            assert_eq!(host_in(&s, spelling), canonical, "{entries:?} {spelling}");
+        }
+        assert!(canonical, "{entries:?}");
+    }
+    // The same in the destination column and the server name.
+    let s = scope(&["app.example.com"]);
+    let r = get("/", "APP.example.com.");
+    assert!(
+        s.check(
+            &r,
+            &sni("App.Example.Com."),
+            Some(&https("app.example.com."))
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn exact_origin_needs_its_port_and_scheme() {
+    let s = scope(&["https://example.com"]);
+    let ok = get("/", "example.com");
+    let facts = ConnectionFacts::default();
+    assert!(s.check(&ok, &facts, Some(&https("example.com"))).is_ok());
+    // Another port on the destination.
+    let r = get("/", "example.com:8443");
+    let e = s
+        .check(&r, &facts, Some(&dest(Scheme::Https, "example.com", 8443)))
+        .expect_err("8443");
+    assert_eq!(e.reason, Reason::NotCovered);
+    // Port 443 on the connection, 8443 in the Host.
+    assert!(s.check(&r, &facts, Some(&https("example.com"))).is_err());
+    // An absolute-form target with another port.
+    let r = request("GET", "https://example.com:8443/x", &["example.com"]);
+    assert!(s.check(&r, &facts, Some(&https("example.com"))).is_err());
+    // Plain HTTP on 443 is another origin.
+    assert!(
+        s.check(&ok, &facts, Some(&dest(Scheme::Http, "example.com", 443)))
+            .is_err()
+    );
+    // `Host: example.com:443` is the same origin.
+    assert!(
+        s.check(
+            &get("/", "example.com:443"),
+            &facts,
+            Some(&https("example.com"))
+        )
+        .is_ok()
+    );
+    // A host entry with a port and no scheme.
+    let s = scope(&["example.com:8443"]);
+    let r = get("/", "example.com:8443");
+    assert!(
+        s.check(&r, &facts, Some(&dest(Scheme::Http, "example.com", 8443)))
+            .is_ok()
+    );
+    assert!(s.check(&ok, &facts, Some(&https("example.com"))).is_err());
+}
+
+#[test]
+fn two_host_headers_are_out_unless_both_match() {
+    let facts = ConnectionFacts::default();
+    let d = https("good.example");
+    let r = request("GET", "/", &["good.example", "evil.example"]);
+    let s = scope(&["good.example"]);
+    let e = s.check(&r, &facts, Some(&d)).expect_err("disagree");
+    assert_eq!(e.source, Some(ScopeSource::Wire(NameSource::HostHeader(1))));
+    assert_eq!(e.reason, Reason::HostNotCovered);
+    assert_eq!(e.advice().as_deref(), Some("teapot scope add evil.example"));
+    // The order does not matter.
+    let r2 = request("GET", "/", &["evil.example", "good.example"]);
+    assert!(s.check(&r2, &facts, Some(&d)).is_err());
+    // Both covered: in.
+    let both = scope(&["good.example", "evil.example"]);
+    assert!(both.check(&r, &facts, Some(&d)).is_ok());
+    // A subdomain entry under one of them does not cover the other.
+    assert!(
+        scope(&["x.good.example +subs", "good.example"])
+            .check(&r, &facts, Some(&d))
+            .is_err()
+    );
+    // Two spellings of one name agree.
+    let r = request("GET", "/", &["good.example", "GOOD.example.:443"]);
+    assert!(s.check(&r, &facts, Some(&d)).is_ok());
+}
+
+#[test]
+fn every_wire_name_and_the_destination_are_checked() {
+    let s = scope(&["good.example"]);
+    let r = get("/", "good.example");
+    // Server name elsewhere.
+    assert!(
+        s.check(&r, &sni("evil.example"), Some(&https("good.example")))
+            .is_err()
+    );
+    // Destination elsewhere: the Host is in scope, the bytes go to evil.
+    let e = s
+        .check(
+            &r,
+            &ConnectionFacts::default(),
+            Some(&https("evil.example")),
+        )
+        .expect_err("destination");
+    assert_eq!(e.source, Some(ScopeSource::Destination));
+    // CONNECT authority elsewhere.
+    let tunnel = ConnectionFacts {
+        connect_authority: Some(WireBytes::from("evil.example:443")),
+        ..ConnectionFacts::default()
+    };
+    assert!(s.check(&r, &tunnel, Some(&https("good.example"))).is_err());
+    // Absolute-form authority elsewhere.
+    let r = request("GET", "https://evil.example/x", &["good.example"]);
+    assert!(
+        s.check(
+            &r,
+            &ConnectionFacts::default(),
+            Some(&https("good.example"))
+        )
+        .is_err()
+    );
+    // No destination: nothing to judge.
+    let e = s
+        .check(&get("/", "good.example"), &ConnectionFacts::default(), None)
+        .expect_err("no destination");
+    assert_eq!(e.reason, Reason::NoDestination);
+}
+
+#[test]
+fn unreadable_names_are_out_never_no_name() {
+    let s = scope(&["good.example +subs"]);
+    let d = https("good.example");
+    for host in [
+        "user@good.example",
+        "good.example@evil.example",
+        "evil.example%2egood.example",
+        "good.example..",
+        "good.example:99999",
+        "good.example:443:443",
+        "",
+        "good .example",
+        "*.good.example",
+    ] {
+        let r = get("/", host);
+        let e = s
+            .check(&r, &ConnectionFacts::default(), Some(&d))
+            .expect_err(host);
+        assert!(matches!(e.reason, Reason::Unreadable(_)), "{host}: {e:?}");
+        assert_eq!(e.advice(), None);
+    }
+    // In the absolute form too.
+    for target in [
+        "http://user@good.example/",
+        "http://good.example@evil.example/",
+        "good.example/x",
+    ] {
+        let r = request("GET", target, &["good.example"]);
+        assert!(
+            s.check(&r, &ConnectionFacts::default(), Some(&d)).is_err(),
+            "{target}"
+        );
+    }
+}
+
+#[test]
+fn addresses_match_only_entries_naming_them() {
+    let facts = ConnectionFacts::default();
+    let s = scope(&["127.0.0.1", "[2001:db8::1]"]);
+    for spelling in [
+        "127.0.0.1",
+        "127.1",
+        "2130706433",
+        "0x7f.0.0.1",
+        "0177.0.0.1",
+    ] {
+        let r = get("/", spelling);
+        assert!(
+            s.check(&r, &facts, Some(&https("127.0.0.1"))).is_ok(),
+            "{spelling}"
+        );
+    }
+    assert!(host_in(&s, "[2001:DB8:0::1]"));
+    assert!(!host_in(&s, "[2001:db8::2]"));
+    assert!(!host_in(&s, "127.0.0.2"));
+    // IPv4-mapped IPv6 is that IPv4 address (the gate unmaps it too).
+    let r = get("/", "[::ffff:127.0.0.1]");
+    assert!(
+        s.check(&r, &facts, Some(&https("::ffff:127.0.0.1")))
+            .is_ok()
+    );
+    // A name never matches an address entry, and an address never matches a
+    // name entry, whatever it resolves to.
+    assert!(!host_in(&s, "localhost"));
+    let names = scope(&["localhost", "example.com +subs", "*.example.com"]);
+    assert!(!host_in(&names, "127.0.0.1"));
+    assert!(!host_in(&names, "[::1]"));
+    // An entry with the mapped form is held as IPv4.
+    let mapped = scope(&["[::ffff:192.0.2.1]"]);
+    assert!(host_in(&mapped, "192.0.2.1"));
+}
+
+#[test]
+fn empty_scope_matches_nothing_and_names_the_fix() {
+    let s = Scope::default();
+    for host in ["example.com", "127.0.0.1", "[::1]", "a.b.c.d.example"] {
+        assert!(!host_in(&s, host), "{host}");
+    }
+    let e = s
+        .check(
+            &get("/", "app.example.com"),
+            &ConnectionFacts::default(),
+            Some(&https("app.example.com")),
+        )
+        .expect_err("empty");
+    assert_eq!(e.reason, Reason::EmptyScope);
+    assert_eq!(
+        e.advice().as_deref(),
+        Some("teapot scope add app.example.com")
+    );
+    assert!(e.to_string().contains("the scope is empty"), "{e}");
+    assert!(!s.covers_host(&WireHost::Address(std::net::Ipv4Addr::LOCALHOST.into())));
+}
+
+#[test]
+fn paths_are_matched_decoded_and_normalised() {
+    let s = scope_with_path("example.com", "/api/*");
+    let facts = ConnectionFacts::default();
+    let d = https("example.com");
+    let at = |target: &str| {
+        s.check(&get(target, "example.com"), &facts, Some(&d))
+            .is_ok()
+    };
+    for yes in [
+        "/api/x",
+        "/api/",
+        "/api/a/b?q=1",
+        "/api/a%20b",
+        "/x/../api/y",
+        "/api/./x",
+    ] {
+        assert!(at(yes), "{yes}");
+    }
+    for no in [
+        "/api",
+        "/apix",
+        "/API/x",
+        "/api/../admin",
+        "/api/%2e%2e/admin",
+        "/api%2f..%2fadmin",
+        "/api/x/../../admin",
+        "/admin/x",
+        "*",
+    ] {
+        assert!(!at(no), "{no}");
+    }
+    // `%2f` read as a separator or not: both readings must be under the glob.
+    assert!(!at("/admin%2f..%2fapi/x"));
+    // Absolute form: the path after the authority, empty is `/`.
+    let r = request("GET", "https://example.com/api/x?y", &["example.com"]);
+    assert!(s.check(&r, &facts, Some(&d)).is_ok());
+    let r = request("GET", "https://example.com", &["example.com"]);
+    assert!(s.check(&r, &facts, Some(&d)).is_err());
+    let root = scope_with_path("example.com", "/");
+    assert!(root.check(&r, &facts, Some(&d)).is_ok());
+    // CONNECT has no path: only an every-path entry covers it.
+    let c = request("CONNECT", "example.com:443", &["example.com:443"]);
+    assert!(s.check(&c, &facts, Some(&d)).is_err());
+    assert!(scope(&["example.com"]).check(&c, &facts, Some(&d)).is_ok());
+}
+
+#[test]
+fn dot_segments() {
+    for (path, want) in [
+        ("/", "/"),
+        ("/a/b/../c", "/a/c"),
+        ("/a/..", "/"),
+        ("/a/.", "/a/"),
+        ("/a/./b/", "/a/b/"),
+        ("/../x", "/x"),
+        ("/a//b", "/a//b"),
+        ("/a/b/..", "/a/"),
+        ("/..", "/"),
+    ] {
+        assert_eq!(remove_dot_segments(path), want, "{path}");
+    }
+    assert_eq!(percent_decode("/a%2Fb%zz%4"), "/a/b%zz%4");
+    assert_eq!(percent_decode("/%ff"), "/\u{fffd}");
+}
+
+#[test]
+fn flows_use_the_request_as_received() {
+    let s = scope(&["good.example"]);
+    let mut flow = Flow {
+        id: FlowId(1),
+        state: FlowState::Complete,
+        origin: Origin::Proxy,
+        parent: None,
+        provenance: Provenance::Relayed,
+        destination: Some(https("good.example")),
+        connection: ConnectionFacts::default(),
+        request: get("/", "good.example"),
+        request_sent: None,
+        response: None,
+        response_sent: None,
+        tunnel: None,
+        websocket: None,
+        error: None,
+        annotations: Annotations::default(),
+    };
+    assert!(s.contains_flow(&flow));
+    // The filter term reads the same answer through the scoped context.
+    let in_scope = |src: &str, flow: &Flow, scope: &Scope| {
+        let filter = crate::filter::parse(src).unwrap_or_else(|e| panic!("{src}: {e:?}"));
+        Matcher::new(&filter).matches(flow, &ScopedContext::new(scope, &DefaultContext))
+    };
+    assert!(in_scope("in:scope", &flow, &s));
+    assert!(!in_scope("not in:scope", &flow, &s));
+    assert!(in_scope("in:scope path:/", &flow, &s));
+    assert!(!in_scope("in:scope", &flow, &Scope::default()));
+    let plain = crate::filter::parse("in:scope").unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(
+        !Matcher::new(&plain).matches_default(&flow),
+        "the default context knows no scope"
+    );
+    // The request as received decides, not the copy sent upstream.
+    flow.request_sent = Some(get("/", "evil.example"));
+    assert!(in_scope("in:scope", &flow, &s));
+    flow.request = get("/", "evil.example");
+    assert!(!in_scope("in:scope", &flow, &s));
+    flow.request = get("/", "good.example");
+    flow.destination = None;
+    assert!(!s.contains_flow(&flow));
+    assert!(!in_scope("in:scope", &flow, &s));
+}
+
+// ---------------------------------------------------------------------------
+// Property tests.
+
+fn name(text: &str) -> Option<WireHost> {
+    canonicalize_authority(text.as_bytes()).ok()
+}
+
+/// Labels over a small alphabet, so generated names often share suffixes.
+fn labels() -> impl Strategy<Value = Vec<String>> {
+    proptest::collection::vec("[ab]{1,2}|x[ab-]{0,2}[ab]", 1..5)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(4096))]
+
+    /// Criterion 1: a name matches a with-subdomains entry iff it equals the
+    /// entry or ends with `.` + entry.
+    #[test]
+    fn with_subdomains_iff_equal_or_dot_suffix(base in labels(), host in labels()) {
+        let base = format!("{}.z", base.join("."));
+        let host = format!("{}.z", host.join("."));
+        let Ok(entry) = ScopeEntry::parse(&base).and_then(ScopeEntry::with_subdomains) else {
+            return Err(TestCaseError::fail(format!("entry {base}")));
+        };
+        let Some(h) = name(&host) else {
+            return Err(TestCaseError::fail(format!("name {host}")));
+        };
+        let want = host == base || host.ends_with(&format!(".{base}"));
+        prop_assert_eq!(entry.host().matches(&h), want, "{} under {}", host, base);
+        // `*.` is the same without the base itself.
+        let wild = ScopeEntry::parse(&format!("*.{base}")).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        prop_assert_eq!(wild.host().matches(&h), want && host != base);
+        // Exact is equality.
+        let exact = ScopeEntry::parse(&base).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        prop_assert_eq!(exact.host().matches(&h), host == base);
+        // A whole request gives the same answer.
+        let mut s = Scope::default();
+        let _ = s.add(entry);
+        let r = get("/", &host);
+        prop_assert_eq!(
+            s.check(&r, &ConnectionFacts::default(), Some(&https(&host))).is_ok(),
+            want
+        );
+    }
+
+    /// Criterion 2: upper case, a trailing dot, a port and the Unicode
+    /// spelling of a name give the canonical form's answer.
+    #[test]
+    fn spelling_does_not_change_the_answer(
+        base in labels(),
+        host in labels(),
+        unicode in proptest::sample::select(vec!["", "ü", "中"]),
+        upper in any::<bool>(),
+        dot in any::<bool>(),
+        port in proptest::option::of(prop_oneof![Just(443_u16), Just(8443)]),
+        form in 0..3_u8,
+    ) {
+        let base = format!("{}.z", base.join("."));
+        let unicode_host = format!("{}{unicode}.z", host.join("."));
+        let Some(canonical) = name(&unicode_host) else { return Ok(()); };
+        let canonical_text = match &canonical {
+            WireHost::Name(n) => n.as_str().to_owned(),
+            WireHost::Address(_) => return Ok(()),
+        };
+        let mut spelled = if upper { unicode_host.to_uppercase() } else { unicode_host };
+        if dot { spelled.push('.'); }
+        if let Some(p) = port { spelled = format!("{spelled}:{p}"); }
+        let entry = match form {
+            0 => ScopeEntry::parse(&base),
+            1 => ScopeEntry::parse(&base).and_then(ScopeEntry::with_subdomains),
+            _ => ScopeEntry::parse(&format!("*.{base}")),
+        };
+        let Ok(entry) = entry else { return Err(TestCaseError::fail(base)); };
+        prop_assert_eq!(name(&spelled).map(|h| entry.host().matches(&h)), Some(entry.host().matches(&canonical)));
+        let mut s = Scope::default();
+        let _ = s.add(entry);
+        let d = https(&canonical_text);
+        let want = s.check(&get("/", &canonical_text), &ConnectionFacts::default(), Some(&d)).is_ok();
+        let got = s.check(&get("/", &spelled), &ConnectionFacts::default(), Some(&d)).is_ok();
+        prop_assert_eq!(got, want, "{} vs {}", spelled, canonical_text);
+    }
+
+    /// Every Host header must be covered: with two, the answer is the AND of
+    /// each alone.
+    #[test]
+    fn two_hosts_are_the_and_of_each(a in labels(), b in labels(), base in labels()) {
+        let base = format!("{}.z", base.join("."));
+        let a = format!("{}.z", a.join("."));
+        let b = format!("{}.z", b.join("."));
+        let s = scope(&[&format!("{base} +subs")]);
+        let facts = ConnectionFacts::default();
+        let d = https(&base);
+        let one = |h: &str| s.check(&get("/", h), &facts, Some(&d)).is_ok();
+        let both = s.check(&request("GET", "/", &[&a, &b]), &facts, Some(&d)).is_ok();
+        prop_assert_eq!(both, one(&a) && one(&b));
+    }
+
+    /// Hostile requests never panic, and an empty scope never says yes.
+    #[test]
+    fn arbitrary_requests_never_panic(
+        target in proptest::collection::vec(any::<u8>(), 0..200),
+        hosts in proptest::collection::vec(proptest::collection::vec(any::<u8>(), 0..80), 0..3),
+        dest_host in "[ -~]{0,40}",
+        method in prop_oneof![Just("GET"), Just("CONNECT")],
+    ) {
+        let mut r = request(method, "/", &[]);
+        if let Some(line) = r.line.as_mut() {
+            line.target = WireBytes::from(target);
+        }
+        for h in hosts {
+            r.headers.push("Host", h);
+        }
+        let d = https(&dest_host);
+        let s = scope(&["example.com +subs", "*.a.test", "https://[::1]", "127.0.0.1:8080"]);
+        let _ = s.check(&r, &ConnectionFacts::default(), Some(&d));
+        prop_assert!(Scope::default().check(&r, &ConnectionFacts::default(), Some(&d)).is_err());
+    }
+
+    /// Entry text never panics, and what parses prints back to itself.
+    #[test]
+    fn entry_text_round_trips(text in "[ -~]{0,40}|\\*\\.[a-z.]{1,20}(:[0-9]{1,5})?|https?://[a-zA-Z.]{1,20}(:[0-9]{1,5})?/?") {
+        if let Ok(e) = ScopeEntry::parse(&text) {
+            let again = ScopeEntry::parse(&e.target_text());
+            prop_assert_eq!(again, Ok(e.clone()), "{}", text);
+            let json = serde_json::to_string(&e).map_err(|x| TestCaseError::fail(x.to_string()))?;
+            let back: Result<ScopeEntry, _> = serde_json::from_str(&json);
+            prop_assert_eq!(back.ok(), Some(e));
+        }
+    }
+}

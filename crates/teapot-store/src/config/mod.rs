@@ -155,6 +155,7 @@ pub static SECTIONS: &[SectionEntry] = &[
     // M2 (notes/m2-layout.md): each bone adds its line directly under its own
     // slot (`entry::<scope::Scope>(), // bn-1dh`).
     // bn-1dh: scope::Scope.
+    entry::<scope::Scope>(), // bn-1dh
     // bn-g4f: rules::Rules.
     // bn-1he: intercept::Intercept.
     entry::<proxy::Proxy>(),        // bn-1kw

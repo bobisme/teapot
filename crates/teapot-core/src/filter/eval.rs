@@ -78,7 +78,9 @@
 //! body that decodes to nothing, and blob references are `Unavailable`, and a
 //! body [`is_binary_body`] classes as binary is `Binary`. It answers "no" to `in:scope`,
 //! `has:finding` and `is:noise`, and reads `session:` from the flow's
-//! annotations.
+//! annotations. [`ScopedContext`] wraps any context to answer `in:scope` from
+//! a scope snapshot ([`crate::scope`]: every wire name, the destination, the
+//! ports, the scheme and the path of the request as received).
 //!
 //! The bare word searches the URL, header names and values of both messages,
 //! then both bodies that are not binary, as plain text without case.
@@ -173,6 +175,59 @@ pub trait FlowContext {
 pub struct DefaultContext;
 
 impl FlowContext for DefaultContext {}
+
+/// A context that answers `in:scope` from a scope snapshot
+/// ([`crate::scope::Scope::contains_flow`]) and everything else from `inner`.
+///
+/// `flows tail`, intercept and rule filters, and the store's residual
+/// evaluation wrap their context in this with the scope in force, so one
+/// definition of `in:scope` holds everywhere (bn-1dh).
+///
+/// ```
+/// use teapot_core::filter::eval::{DefaultContext, Matcher, ScopedContext};
+/// use teapot_core::scope::Scope;
+///
+/// let scope = Scope::default();
+/// let ctx = ScopedContext::new(&scope, &DefaultContext);
+/// let matcher = Matcher::new(&teapot_core::filter::parse("in:scope")?);
+/// # let _ = (&matcher, &ctx);
+/// # Ok::<(), teapot_core::filter::ParseError>(())
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub struct ScopedContext<'a, C: ?Sized> {
+    scope: &'a crate::scope::Scope,
+    inner: &'a C,
+}
+
+impl<'a, C: FlowContext + ?Sized> ScopedContext<'a, C> {
+    /// `inner`, with `in:scope` answered by `scope`.
+    #[must_use]
+    pub const fn new(scope: &'a crate::scope::Scope, inner: &'a C) -> Self {
+        Self { scope, inner }
+    }
+}
+
+impl<C: FlowContext + ?Sized> FlowContext for ScopedContext<'_, C> {
+    fn in_scope(&self, flow: &Flow) -> bool {
+        self.scope.contains_flow(flow)
+    }
+
+    fn session<'a>(&'a self, flow: &'a Flow) -> Option<&'a str> {
+        self.inner.session(flow)
+    }
+
+    fn has_finding(&self, flow: &Flow) -> bool {
+        self.inner.has_finding(flow)
+    }
+
+    fn is_noise(&self, flow: &Flow) -> bool {
+        self.inner.is_noise(flow)
+    }
+
+    fn body_text<'a>(&'a self, flow: &'a Flow, side: BodySide, max: usize) -> BodyText<'a> {
+        self.inner.body_text(flow, side, max)
+    }
+}
 
 /// True when text search treats a decoded body as binary and does not look
 /// inside it.
