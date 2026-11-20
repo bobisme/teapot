@@ -67,11 +67,16 @@ struct Project {
 
 impl Project {
     fn new() -> Self {
+        Self::with_batch_window(Duration::from_millis(5))
+    }
+
+    /// A writer that commits a lone record `window` after it was queued.
+    fn with_batch_window(window: Duration) -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = ProjectDir::new(tmp.path());
         let acquired = dir.acquire("test").expect("acquire");
         let config = WriterConfig {
-            batch_window: Duration::from_millis(5),
+            batch_window: window,
             checkpoint_interval: Duration::from_millis(20),
             ..WriterConfig::default()
         };
@@ -871,6 +876,51 @@ fn tail_filters_on_the_stored_flow_replays_since_and_sends_each_flow_once() {
         reply.advice.last().map(|a| a.message.clone()),
         Some(format!("teapot flows tail --since {}", fourth.0))
     );
+}
+
+/// bn-3g23: a flow that finished before the tail subscribed (its events went
+/// to nobody) and is committed only after the tail's replay would have read
+/// the store. The writer's 2 s batch window holds the commit back, which
+/// forces the order of the CI hang: the replay must wait for that commit.
+#[test]
+fn tail_since_sends_a_flow_queued_before_it_subscribed_and_committed_after() {
+    let p = Project::with_batch_window(Duration::from_secs(2));
+    let id = store(&p.writer.sender(), &plain("/early", 200));
+    assert!(
+        p.writer.stats().oldest_uncommitted.is_some(),
+        "the flow is queued, not committed yet"
+    );
+    let bus = EventBus::new(BusConfig::default(), Arc::new(Counters::default()));
+    // A hang guard of 30 s, not a performance bound: without the fix the
+    // tail waits on the bus for an event that was never published; closing
+    // the bus ends it, and the assertion below fails instead of hanging.
+    let (done, finished_tail) = std::sync::mpsc::channel::<()>();
+    let guard = {
+        let bus = bus.clone();
+        thread::spawn(move || {
+            let _ = finished_tail.recv_timeout(Duration::from_secs(30));
+            bus.close();
+        })
+    };
+    let args = FlowsTailArgs {
+        since: Some("0".to_owned()),
+        max: Some(1),
+        ..FlowsTailArgs::default()
+    };
+    let mut sink = Collect(Vec::new());
+    let reply = block_on(tail_live(
+        &bus,
+        Some(p.writer.sender()),
+        &p.dir,
+        None,
+        args,
+        &mut sink,
+    ))
+    .expect("tail");
+    let _ = done.send(());
+    guard.join().expect("guard");
+    assert_eq!(sent_ids(&sink.0), [id.0]);
+    assert_eq!(reply.value.ended, "max-reached");
 }
 
 #[test]

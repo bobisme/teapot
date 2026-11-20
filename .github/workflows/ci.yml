@@ -18,6 +18,8 @@ jobs:
   check:
     name: just check
     runs-on: ubuntu-latest
+    # A hang guard (bn-3g23): a stuck test once ran this job for 20 minutes.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -43,6 +45,8 @@ jobs:
   fuzz:
     name: fuzz targets
     runs-on: ubuntu-latest
+    # A hang guard: a cold build plus a few seconds per target.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
