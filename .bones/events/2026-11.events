@@ -1323,3 +1323,11 @@
 1795200999753485	teapot-gyf0rt	itc:AQ		item.assign	bn-3lf	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:KA3kbfqw8Psau_NVXeB5EE8ujebGguj071F6GywWBKw
 1795201000033204	teapot-gyf0rt	itc:AQ		item.move	bn-1ti	{"state":"doing"}	blake3:cyItQSMFPQ9qI9FeKGlhJxl8OfKat9jfw1MQXtMTJ4I
 1795201000042077	teapot-gyf0rt	itc:AQ		item.assign	bn-1ti	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:bcXKleupeMGDdJrSLpPw5ZoSGwBplQPdTK2BwPCw2dI
+1795201312620146	teapot-gyf0rt	itc:AQ		item.move	bn-27oj	{"reason":"Merged e45092d; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:ReJhUWr0jz7SVp9dRtmsBuk0iXjavVYuuRA53sHNcQw
+1795201472014566	teapot-gyf0rt	itc:AQ		item.move	bn-2to	{"reason":"Merged c4f5842; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:5BGhPjvOa1BpSMXvvXX4AqKewh7E_I9Yr-Hc1_6i-C4
+1795201607207518	teapot-gyf0rt	itc:AQ		item.move	bn-hg6e	{"state":"doing"}	blake3:_a7xUzOH6E526Kyf7vxIkcmRNzWsmKpl-OelawtGr1E
+1795201607212375	teapot-gyf0rt	itc:AQ		item.assign	bn-hg6e	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:0Z7q6yialBaUXhTol9sI0c65BmWy5YTouXEbrx5NfVo
+1795201607535284	teapot-gyf0rt	itc:AQ		item.move	bn-x5q6	{"state":"doing"}	blake3:Q9zAMFyCOhpThHnBcB4oJO3gFQZq8Y5Jqsqy7RFre40
+1795201607541034	teapot-gyf0rt	itc:AQ		item.assign	bn-x5q6	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:b78y6oaDyKc0nU7EI_0lhtqnCBq-EEu_2pRzVmS0lFg
+1795201621324820	teapot-gyf0rt	itc:AQ		item.move	bn-21q	{"reason":"Merged ffa5f6d; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:6Uw7XRJFujlmUnKa34r6CquWBMuC1fgA2FNSzlaaHsQ
+1795201844121004	teapot-gyf0rt	itc:AQ		item.move	bn-2lre	{"reason":"Merged f377744; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:Lt4SdVNM_QgIyd3q8pPMqxzuR768Yk-zfLlLeTzlqbc
