@@ -9,6 +9,7 @@ use teapot_core::flow::{
 use time::OffsetDateTime;
 
 use super::{BlobSink, BodyKey, Fault, Run};
+use crate::filter_sql::host_key;
 use crate::queue::Item;
 use crate::record::{
     Annotation, AnnotationChange, AuditEvent, BodyChunk, BodyContent, BodyEnd, FlowEnd, FlowStart,
@@ -149,9 +150,9 @@ impl<S: BlobSink> Run<S> {
         self.conn
             .prepare_cached(
                 "INSERT INTO flows (id, state, origin, provenance, parent, started_at, \
-                 scheme, host, port, connection, server_chain_hash) \
+                 scheme, host, port, connection, server_chain_hash, host_rev) \
                  VALUES (?1, 'live', ?2, ?3, (SELECT id FROM flows WHERE id = ?4), ?5, \
-                 ?6, ?7, ?8, ?9, ?10)",
+                 ?6, ?7, ?8, ?9, ?10, ?11)",
             )?
             .execute((
                 int(id.0)?,
@@ -164,6 +165,7 @@ impl<S: BlobSink> Run<S> {
                 dest.map(|d| d.port),
                 connection,
                 chain.as_ref().map(|h| &h.0[..]),
+                dest.map(|d| host_key(&d.host)),
             ))?;
         Ok(())
     }
@@ -188,8 +190,8 @@ impl<S: BlobSink> Run<S> {
                 "UPDATE flows SET scheme = coalesce(?2, scheme), host = coalesce(?3, host), \
                  port = coalesce(?4, port), connection = coalesce(?5, connection), \
                  server_chain_hash = CASE WHEN ?5 IS NULL THEN server_chain_hash ELSE ?6 END, \
-                 provenance = coalesce(?7, provenance), state = coalesce(?8, state) \
-                 WHERE id = ?1",
+                 provenance = coalesce(?7, provenance), state = coalesce(?8, state), \
+                 host_rev = coalesce(?9, host_rev) WHERE id = ?1",
             )?
             .execute((
                 int(update.flow.0)?,
@@ -200,6 +202,7 @@ impl<S: BlobSink> Run<S> {
                 chain.as_ref().map(|h| &h.0[..]),
                 update.provenance.map(Provenance::as_str),
                 update.state.map(FlowState::as_str),
+                dest.map(|d| host_key(&d.host)),
             ))?;
         if changed == 0 {
             return Err(RecordError::UnknownFlow(update.flow).into());
@@ -270,6 +273,7 @@ impl<S: BlobSink> Run<S> {
                         query,
                         media_type(&head.headers),
                     ))?;
+                self.set_duration(flow)?;
             }
             MessageKind::Response => {
                 self.conn
@@ -399,6 +403,7 @@ impl<S: BlobSink> Run<S> {
                 self.conn
                     .prepare_cached("UPDATE flows SET res_size = ?2 WHERE id = ?1")?
                     .execute((flow_id, size))?;
+                self.set_duration(flow_id)?;
             }
             MessageKind::RequestSent | MessageKind::ResponseSent => {}
         }
@@ -448,8 +453,7 @@ impl<S: BlobSink> Run<S> {
         let changed = self
             .conn
             .prepare_cached(
-                "UPDATE flows SET state = ?2, ended_at = ?3, \
-                 duration_ns = max(?3 - started_at, 0), error = ?4, \
+                "UPDATE flows SET state = ?2, ended_at = ?3, error = ?4, \
                  tunnel_up = ?5, tunnel_down = ?6 WHERE id = ?1",
             )?
             .execute((
@@ -463,6 +467,24 @@ impl<S: BlobSink> Run<S> {
         if changed == 0 {
             return Err(RecordError::UnknownFlow(end.flow).into());
         }
+        Ok(())
+    }
+
+    /// Keeps `flows.duration_ns` equal to the filter language's `time:`
+    /// (teapot-core `filter::eval`): the response's body end minus the
+    /// request's start, both as received; NULL until the response body ended.
+    /// A flow with no request head is timed from `flows.started_at`, as the
+    /// query layer (bn-55p) reads it back.
+    fn set_duration(&self, flow: i64) -> Result<(), Fault> {
+        self.conn
+            .prepare_cached(
+                "UPDATE flows SET duration_ns = (SELECT max(r.body_done_at - coalesce(\
+                 (SELECT q.started_at FROM messages AS q WHERE q.flow_id = r.flow_id \
+                 AND q.kind = 'request'), flows.started_at), 0) FROM messages AS r \
+                 WHERE r.flow_id = flows.id AND r.kind = 'response' \
+                 AND r.body_done_at IS NOT NULL) WHERE id = ?1",
+            )?
+            .execute([flow])?;
         Ok(())
     }
 

@@ -266,7 +266,8 @@ fn a_live_flow_is_visible_before_its_response_and_fills_the_filter_columns() {
     assert_eq!(row.0, 200);
     assert_eq!(row.1, "text/html");
     assert_eq!(row.2, 9);
-    assert_eq!(row.3, 25_000_000);
+    // time: is response body end (20 ms) minus request start (0), bn-55p.
+    assert_eq!(row.3, 20_000_000);
     assert_eq!(row.4, b"<p>hi</p>");
     assert!(row.5.contains("bare_lf"), "{}", row.5);
     // Headers read back exactly through the header blob.

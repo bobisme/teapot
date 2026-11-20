@@ -1,4 +1,918 @@
-//! Compile the filter tree (teapot-core `filter::ast`) to SQL where it can; the
-//! rest is evaluated with the in-memory predicate on the selected rows.
+//! Compile a filter tree (teapot-core `filter::ast`) to SQL over `flows`.
 //!
 //! Owner: bn-55p.
+//!
+//! The in-memory evaluator (`teapot_core::filter::eval`) is the definition of
+//! what a filter means. SQL cannot always answer exactly what it answers: a
+//! column may be missing (a header value), lossy (a non-UTF-8 path is stored
+//! with U+FFFD), or not yet filled (the full-text index lags capture). So every
+//! node compiles to **two** SQL conditions over one `flows` row:
+//!
+//! - `maybe`: true for every row the evaluator could match. Never false for a
+//!   match (an over-approximation is fine, an under-approximation is a bug).
+//! - `sure`: true only for rows the evaluator does match. Never true for a
+//!   non-match.
+//!
+//! A query selects `WHERE maybe`, accepts rows where `sure` holds, and runs the
+//! evaluator ([`teapot_core::filter::eval::Matcher`]) on the rest (the
+//! "residual"; `crate::query`). Composition keeps both properties:
+//! `maybe(a and b) = maybe(a) and maybe(b)`, `sure(a and b) = sure(a) and
+//! sure(b)`, the same for `or`, and `not` swaps them: `maybe(not a) = not
+//! sure(a)`, `sure(not a) = not maybe(a)`. Every fragment is two-valued (never
+//! SQL NULL), so `not` is exact. A filter is [`CompiledFilter::is_exact`] when
+//! the two are the same text: no row needs the evaluator.
+//!
+//! **Values are always bound parameters** (`?N`), never written into the
+//! statement: filter text is hostile input. The statement text is made only of
+//! the fixed fragments in this file. FTS5 query strings are built with
+//! [`crate::index::fts_phrase`] (quoted, quotes doubled) and bound too.
+//!
+//! # What each term compiles to
+//!
+//! The columns and their relation to the evaluator, settled here (bn-55p):
+//!
+//! | Term | `sure` / `maybe` | Why not always exact |
+//! |---|---|---|
+//! | `method:` | `method IS ?` (index), then `COLLATE BINARY`: exact | methods are case-sensitive on the wire; the column is `NOCASE` |
+//! | `status:` | `status` comparisons: exact | |
+//! | `host:` plain | `host_rev` index range: exact. `host:example.com` is `example.com` and its subdomains, so the reversed host (`moc.elpmaxe` and `moc.elpmaxe.*`) is a range; trailing dots are trimmed as the evaluator does | a flow with no destination: the evaluator falls back to the target or `Host` header, so the row is unknown |
+//! | `host:` glob | `LIKE` on `host` (literal prefix) or reversed on `host_rev` (literal suffix): exact, ASCII case folded as the evaluator | as above |
+//! | `scheme:`, `port:` | destination columns: exact | as above |
+//! | `path:` plain | `path = p OR path in [p/, p0)`: a prefix ending on a segment boundary, case-sensitive: exact | a path with U+FFFD may be a non-UTF-8 target (the evaluator has no path then): unknown |
+//! | `path:` glob | `GLOB` with `?` and `[` escaped (only `*` is a wildcard): exact | as above |
+//! | `type:` | `res_content_type` (lower-cased media type): `instr`/`LIKE`: exact | U+FFFD as above; a NULL column is an empty media type when the response has a `Content-Type` of only parameters, so a pattern that matches `""` is unknown there |
+//! | `size:` | `req_size`/`res_size`; a message with no body is size 0; the response must exist (`messages` row): exact | |
+//! | `time:` | `duration_ns` (response body end minus request start, ns) against the evaluator's whole microseconds: exact | |
+//! | `is:intercepted/replay/error` | `state`, `origin` (Replay only), `error`: exact | |
+//! | `is:websocket` | `websocket = 1` sure; `status 101` maybe | the `Upgrade` header is not a column |
+//! | `is:tls` | `https` sure; TLS facts in the connection JSON maybe | a hostile JSON shape is decided by the evaluator |
+//! | `has:response/body` | `messages` rows: exact | |
+//! | `tag:`, `session:` | `flow_tags` / `session` with `LIKE`: exact (whole value, ASCII case folded) | |
+//! | bare word, `body:` text | FTS5 (`flow_text`, `body_text`): exact on covered flows | not covered ([`crate::index::NOT_COVERED_SQL`]), needles of 1-2 characters or over 1,024 bytes, needles with a newline or U+FFFD: unknown |
+//! | `url:`, `header:`, `has:cookie` | FTS5 superset (lower-cased text) | case-sensitive or name/value structure the index does not keep: always checked in memory |
+//! | any `~/regex/` | unknown (narrowed where cheap: a body regex needs a body) | SQLite has no regex |
+//! | `in:scope`, `is:noise`, `has:finding` | false, as the evaluator's context answers in M1 | M2/M3 add the columns (bn-55p seam) |
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+
+use rusqlite::types::Value;
+use teapot_core::filter::Filter;
+use teapot_core::filter::ast::{
+    BodyTerm, BodyTest, CmpOp, Compare, Expr, ExprKind, HasFlag, HeaderTerm, IsFlag, Pattern, Side,
+    SizeTerm, StatusTest, StrField, StrTerm, StrTest, Term, TextTerm,
+};
+use teapot_core::flow::{FlowState, Origin, Scheme};
+
+use crate::index::{NOT_COVERED_SQL, fts_phrase};
+
+/// The `host_rev` column value for a host: ASCII lower-cased, then reversed
+/// character by character. The writer stores it beside `host`; the compiler
+/// turns `host:example.com` into a range over it.
+#[must_use]
+pub fn host_key(host: &str) -> String {
+    host.to_ascii_lowercase().chars().rev().collect()
+}
+
+/// A compiled filter: the two conditions of the module docs, the common table
+/// expressions they use, and the parameters they bind (`?1` to `?n`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompiledFilter {
+    with: String,
+    maybe: Sql,
+    sure: Sql,
+    params: Vec<Value>,
+}
+
+impl CompiledFilter {
+    /// `WITH ...` naming the sets the conditions use, followed by a space; or
+    /// empty. Goes before the `SELECT`.
+    #[must_use]
+    pub fn with_clause(&self) -> &str {
+        &self.with
+    }
+
+    /// The condition no match fails (`WHERE`).
+    #[must_use]
+    pub fn maybe(&self) -> &str {
+        self.maybe.text()
+    }
+
+    /// The condition only matches pass.
+    #[must_use]
+    pub fn sure(&self) -> &str {
+        self.sure.text()
+    }
+
+    /// The parameter values, `?1` first.
+    #[must_use]
+    pub fn params(&self) -> &[Value] {
+        &self.params
+    }
+
+    /// True when SQL answers exactly: no row needs the evaluator.
+    #[must_use]
+    pub fn is_exact(&self) -> bool {
+        self.maybe == self.sure
+    }
+
+    /// True when no row can match.
+    #[must_use]
+    pub fn matches_nothing(&self) -> bool {
+        self.maybe == Sql::False
+    }
+
+    /// The full statement text, for tests and `EXPLAIN`: every fragment, so a
+    /// test can check that no filter value is in it.
+    #[must_use]
+    pub fn statement_text(&self) -> String {
+        format!("{}{} | {}", self.with, self.maybe(), self.sure())
+    }
+}
+
+/// Compile `filter`. An empty filter matches every row exactly.
+#[must_use]
+pub fn compile(filter: &Filter) -> CompiledFilter {
+    let mut b = Builder::default();
+    let cond = filter
+        .root
+        .as_ref()
+        .map_or_else(|| Cond::exact(Sql::True), |e| b.expr(e));
+    let with = if b.sets.is_empty() {
+        String::new()
+    } else {
+        let mut w = String::from("WITH ");
+        for (i, (name, sql)) in b.sets.iter().enumerate() {
+            if i > 0 {
+                w.push_str(", ");
+            }
+            let _ = write!(w, "{name} AS MATERIALIZED ({sql})");
+        }
+        w.push(' ');
+        w
+    };
+    CompiledFilter {
+        with,
+        maybe: cond.maybe,
+        sure: cond.sure,
+        params: b.params,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SQL fragments with constant folding.
+
+/// A two-valued SQL expression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Sql {
+    True,
+    False,
+    Expr(String),
+}
+
+impl Sql {
+    fn text(&self) -> &str {
+        match self {
+            Self::True => "1",
+            Self::False => "0",
+            Self::Expr(s) => s,
+        }
+    }
+
+    fn expr(s: impl Into<String>) -> Self {
+        Self::Expr(s.into())
+    }
+
+    fn and(items: impl IntoIterator<Item = Self>) -> Self {
+        let mut parts = Vec::new();
+        for item in items {
+            match item {
+                Self::False => return Self::False,
+                Self::True => {}
+                Self::Expr(s) => parts.push(s),
+            }
+        }
+        match parts.len() {
+            0 => Self::True,
+            1 => Self::Expr(parts.remove(0)),
+            _ => Self::Expr(format!("({})", parts.join(" AND "))),
+        }
+    }
+
+    fn or(items: impl IntoIterator<Item = Self>) -> Self {
+        let mut parts = Vec::new();
+        for item in items {
+            match item {
+                Self::True => return Self::True,
+                Self::False => {}
+                Self::Expr(s) => parts.push(s),
+            }
+        }
+        match parts.len() {
+            0 => Self::False,
+            1 => Self::Expr(parts.remove(0)),
+            _ => Self::Expr(format!("({})", parts.join(" OR "))),
+        }
+    }
+
+    fn not(self) -> Self {
+        match self {
+            Self::True => Self::False,
+            Self::False => Self::True,
+            Self::Expr(s) => Self::Expr(format!("(NOT {s})")),
+        }
+    }
+
+    const fn bool(b: bool) -> Self {
+        if b { Self::True } else { Self::False }
+    }
+}
+
+/// The two conditions of one node.
+#[derive(Debug, Clone)]
+struct Cond {
+    maybe: Sql,
+    sure: Sql,
+}
+
+impl Cond {
+    fn exact(sql: Sql) -> Self {
+        Self {
+            maybe: sql.clone(),
+            sure: sql,
+        }
+    }
+
+    const fn unknown() -> Self {
+        Self {
+            maybe: Sql::True,
+            sure: Sql::False,
+        }
+    }
+
+    /// `cond` decides the row exactly where the flow has a destination
+    /// (`column`, one of the destination columns, is not NULL); without one
+    /// the evaluator falls back to the target or `Host` header, so the row is
+    /// unknown. `column` is the one `cond` searches, so both halves of
+    /// `maybe` use the same index.
+    fn with_destination(column: &str, cond: Sql) -> Self {
+        Self {
+            maybe: Sql::or([Sql::expr(format!("{column} IS NULL")), cond.clone()]),
+            sure: Sql::and([Sql::expr(format!("{column} IS NOT NULL")), cond]),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The compiler.
+
+#[derive(Default)]
+struct Builder {
+    params: Vec<Value>,
+    /// Common table expressions, in order: name and SQL.
+    sets: Vec<(String, String)>,
+    /// Set names by a key that identifies their content.
+    set_names: HashMap<String, String>,
+}
+
+/// Rows with a response as received.
+const HAS_RESPONSE: &str = "EXISTS (SELECT 1 FROM messages AS m WHERE m.flow_id = flows.id \
+     AND m.kind = 'response')";
+
+impl Builder {
+    /// Binds `value`; returns its placeholder.
+    fn param(&mut self, value: impl Into<Value>) -> String {
+        self.params.push(value.into());
+        format!("?{}", self.params.len())
+    }
+
+    /// A named set (a materialized common table expression), made once per
+    /// `key`; `sql` builds its body and may bind parameters.
+    fn set(&mut self, key: &str, sql: impl FnOnce(&mut Self) -> String) -> String {
+        if let Some(name) = self.set_names.get(key) {
+            return name.clone();
+        }
+        let body = sql(self);
+        let name = if key == "nc" {
+            "nc".to_owned()
+        } else {
+            format!("s{}", self.sets.len() + 1)
+        };
+        self.sets.push((name.clone(), body));
+        self.set_names.insert(key.to_owned(), name.clone());
+        name
+    }
+
+    /// Flows the full-text index does not cover yet (or not whole).
+    fn not_covered(&mut self) -> Sql {
+        let nc = self.set("nc", |_| NOT_COVERED_SQL.to_owned());
+        Sql::expr(format!("flows.id IN {nc}"))
+    }
+
+    fn expr(&mut self, expr: &Expr) -> Cond {
+        match &expr.kind {
+            ExprKind::And(items) => {
+                let conds: Vec<Cond> = items.iter().map(|e| self.expr(e)).collect();
+                Cond {
+                    maybe: Sql::and(conds.iter().map(|c| c.maybe.clone())),
+                    sure: Sql::and(conds.into_iter().map(|c| c.sure)),
+                }
+            }
+            ExprKind::Or(items) => {
+                let conds: Vec<Cond> = items.iter().map(|e| self.expr(e)).collect();
+                Cond {
+                    maybe: Sql::or(conds.iter().map(|c| c.maybe.clone())),
+                    sure: Sql::or(conds.into_iter().map(|c| c.sure)),
+                }
+            }
+            ExprKind::Not(inner) => {
+                let c = self.expr(inner);
+                Cond {
+                    maybe: c.sure.not(),
+                    sure: c.maybe.not(),
+                }
+            }
+            ExprKind::Term(term) => self.term(term),
+        }
+    }
+
+    fn term(&mut self, term: &Term) -> Cond {
+        match term {
+            Term::Text(TextTerm { text, .. }) => self.text(text),
+            Term::Str(StrTerm { field, test }) => self.str_term(*field, test),
+            Term::Method(method) => {
+                let p = self.param(method.clone());
+                Cond::exact(Sql::expr(format!(
+                    "(flows.method IS {p} AND flows.method IS {p} COLLATE BINARY)"
+                )))
+            }
+            Term::Port(cmp) => {
+                let cond = self.cmp_int("flows.port", cmp.op, u64::from(cmp.value));
+                Cond::with_destination("flows.port", cond)
+            }
+            Term::Status(test) => Cond::exact(self.status(*test)),
+            Term::Size(size) => Cond::exact(self.size(*size)),
+            Term::Time(cmp) => Cond::exact(self.time(*cmp)),
+            Term::Header(header) => self.header(header),
+            Term::Body(BodyTerm { side, test }) => self.body(*side, test),
+            Term::Is(flag) => self.is(*flag),
+            Term::Has(flag) => self.has(*flag),
+            Term::Tag(pattern) => {
+                let p = self.param(like_pattern(&pattern.text));
+                Cond::exact(Sql::expr(format!(
+                    "flows.id IN (SELECT flow_id FROM flow_tags WHERE tag LIKE {p} ESCAPE '\\')"
+                )))
+            }
+            Term::Session(pattern) => {
+                let p = self.param(like_pattern(&pattern.text));
+                Cond::exact(Sql::expr(format!(
+                    "(flows.session IS NOT NULL AND flows.session LIKE {p} ESCAPE '\\')"
+                )))
+            }
+            // M2 adds scope to the store and the evaluator's context; until
+            // then both answer "no" (bn-55p seam).
+            Term::InScope => Cond::exact(Sql::False),
+        }
+    }
+
+    /// `column op value` for a non-NULL integer column, with values beyond
+    /// SQLite's range folded to constants.
+    fn cmp_int(&mut self, column: &str, op: CmpOp, value: u64) -> Sql {
+        let Ok(v) = i64::try_from(value) else {
+            // Every stored value is below `value`.
+            return Sql::and([
+                Sql::expr(format!("{column} IS NOT NULL")),
+                Sql::bool(matches!(op, CmpOp::Lt | CmpOp::Le)),
+            ]);
+        };
+        let p = self.param(v);
+        // A one-sided range gets the other side too (always true), so the
+        // planner, which has no statistics on a read-only file, rates it as
+        // selective as a two-sided one and uses the column's index.
+        let (op, other) = match op {
+            CmpOp::Eq => return Sql::expr(format!("{column} IS {p}")),
+            CmpOp::Lt => ("<", (">=", i64::MIN)),
+            CmpOp::Le => ("<=", (">=", i64::MIN)),
+            CmpOp::Gt => (">", ("<=", i64::MAX)),
+            CmpOp::Ge => (">=", ("<=", i64::MAX)),
+        };
+        let q = self.param(other.1);
+        Sql::expr(format!(
+            "({column} IS NOT NULL AND {column} {op} {p} AND {column} {} {q})",
+            other.0
+        ))
+    }
+
+    fn status(&mut self, test: StatusTest) -> Sql {
+        match test {
+            StatusTest::Exact(code) => self.cmp_int("flows.status", CmpOp::Eq, u64::from(code)),
+            StatusTest::Class(c) => {
+                let lo = self.param(i64::from(c) * 100);
+                let hi = self.param(i64::from(c) * 100 + 100);
+                Sql::expr(format!(
+                    "(flows.status IS NOT NULL AND flows.status >= {lo} AND flows.status < {hi})"
+                ))
+            }
+            StatusTest::Cmp(Compare { op, value }) => {
+                self.cmp_int("flows.status", op, u64::from(value))
+            }
+        }
+    }
+
+    /// `size:`: the observed (else captured) length; a message without a body
+    /// section is 0, a missing response has no size.
+    fn size(&mut self, term: SizeTerm) -> Sql {
+        let side = |b: &mut Self, column: &str, present: Sql| {
+            let stored = b.cmp_int(column, term.cmp.op, term.cmp.value);
+            let empty = if term.cmp.test(&0) {
+                Sql::and([Sql::expr(format!("{column} IS NULL")), present])
+            } else {
+                Sql::False
+            };
+            Sql::or([stored, empty])
+        };
+        match term.side {
+            Side::Request => side(self, "flows.req_size", Sql::True),
+            Side::Response => side(self, "flows.res_size", Sql::expr(HAS_RESPONSE)),
+            Side::Either => {
+                let req = side(self, "flows.req_size", Sql::True);
+                let res = side(self, "flows.res_size", Sql::expr(HAS_RESPONSE));
+                Sql::or([req, res])
+            }
+        }
+    }
+
+    /// `time:` in whole microseconds (truncated) against `duration_ns`.
+    fn time(&mut self, cmp: Compare<u64>) -> Sql {
+        let at = |us: u64| i128::from(us) * 1000;
+        let x = cmp.value;
+        // floor(ns / 1000) op x, as ns ranges.
+        let (lo, hi) = match cmp.op {
+            CmpOp::Eq => (Some(at(x)), Some(at(x) + 1000)),
+            CmpOp::Gt => (Some(at(x) + 1000), None),
+            CmpOp::Ge => (Some(at(x)), None),
+            CmpOp::Lt => (None, Some(at(x))),
+            CmpOp::Le => (None, Some(at(x) + 1000)),
+        };
+        let mut parts = vec![Sql::expr("flows.duration_ns IS NOT NULL")];
+        // Both sides always, as in `cmp_int`.
+        match lo.map(i64::try_from) {
+            Some(Err(_)) => return Sql::False,
+            Some(Ok(lo)) => {
+                let p = self.param(lo);
+                parts.push(Sql::expr(format!("flows.duration_ns >= {p}")));
+            }
+            None => {
+                let p = self.param(i64::MIN);
+                parts.push(Sql::expr(format!("flows.duration_ns >= {p}")));
+            }
+        }
+        let hi = hi.and_then(|hi| i64::try_from(hi).ok());
+        let p = self.param(hi.unwrap_or(i64::MAX));
+        parts.push(Sql::expr(format!(
+            "flows.duration_ns {} {p}",
+            if hi.is_some() { "<" } else { "<=" }
+        )));
+        Sql::and(parts)
+    }
+
+    /// A bare word: the URL, header names and values, and both bodies.
+    fn text(&mut self, needle: &str) -> Cond {
+        let Some(phrase) = fts_phrase(needle) else {
+            return Cond::unknown();
+        };
+        let hits = self.set(&format!("text\0{phrase}"), |b| {
+            let p = b.param(phrase.clone());
+            format!(
+                "SELECT rowid FROM flow_text WHERE flow_text MATCH {p} \
+                 UNION SELECT l.flow_id FROM body_text AS t JOIN body_links AS l \
+                 ON l.body_id = (t.rowid >> 20) WHERE body_text MATCH {p}"
+            )
+        });
+        self.indexed(&hits, reliable(needle))
+    }
+
+    /// An FTS hit set: exact on covered flows when `reliable`, a superset
+    /// otherwise; flows not covered are unknown.
+    fn indexed(&mut self, hits: &str, reliable: bool) -> Cond {
+        let hit = Sql::expr(format!("flows.id IN {hits}"));
+        let nc = self.not_covered();
+        Cond {
+            maybe: Sql::or([hit.clone(), nc.clone()]),
+            sure: if reliable {
+                Sql::and([hit, nc.not()])
+            } else {
+                Sql::False
+            },
+        }
+    }
+
+    /// A superset from `flow_text` (a column-filtered FTS5 query): never
+    /// sure.
+    fn flow_text_superset(&mut self, query: Option<String>) -> Cond {
+        let Some(query) = query else {
+            return Cond::unknown();
+        };
+        let hits = self.set(&format!("flow_text\0{query}"), |b| {
+            let p = b.param(query.clone());
+            format!("SELECT rowid FROM flow_text WHERE flow_text MATCH {p}")
+        });
+        self.indexed(&hits, false)
+    }
+
+    fn body(&mut self, side: Side, test: &BodyTest) -> Cond {
+        match test {
+            BodyTest::Contains(needle) => {
+                let Some(phrase) = fts_phrase(needle) else {
+                    return Cond::unknown();
+                };
+                let kind = match side {
+                    Side::Request => " AND l.kind = 'request'",
+                    Side::Response => " AND l.kind = 'response'",
+                    Side::Either => "",
+                };
+                let hits = self.set(&format!("body\0{kind}\0{phrase}"), |b| {
+                    let p = b.param(phrase.clone());
+                    format!(
+                        "SELECT l.flow_id FROM body_text AS t JOIN body_links AS l \
+                         ON l.body_id = (t.rowid >> 20) WHERE body_text MATCH {p}{kind}"
+                    )
+                });
+                self.indexed(&hits, reliable(needle))
+            }
+            // A regular expression needs a body to look at; which bodies it
+            // matches, only the evaluator knows.
+            BodyTest::Regex(_) => {
+                let req = Sql::expr("flows.req_size IS NOT NULL");
+                let res = Sql::expr("flows.res_size IS NOT NULL");
+                Cond {
+                    maybe: match side {
+                        Side::Request => req,
+                        Side::Response => res,
+                        Side::Either => Sql::or([req, res]),
+                    },
+                    sure: Sql::False,
+                }
+            }
+        }
+    }
+
+    fn header(&mut self, term: &HeaderTerm) -> Cond {
+        let columns = match term.side {
+            Side::Request => "{req_headers}",
+            Side::Response => "{res_headers}",
+            Side::Either => "{req_headers res_headers}",
+        };
+        let parts: Vec<String> = std::iter::once(term.name.as_str())
+            .chain(term.value.as_deref())
+            .filter_map(fts_phrase)
+            .map(|phrase| format!("{columns} : {phrase}"))
+            .collect();
+        let query = (!parts.is_empty()).then(|| parts.join(" AND "));
+        self.flow_text_superset(query)
+    }
+
+    fn str_term(&mut self, field: StrField, test: &StrTest) -> Cond {
+        let pattern = match test {
+            StrTest::Glob(p) => p,
+            StrTest::Regex(_) => {
+                return match field {
+                    // The evaluator has no path where the column is NULL.
+                    StrField::Path => Cond {
+                        maybe: Sql::expr("flows.path IS NOT NULL"),
+                        sure: Sql::False,
+                    },
+                    _ => Cond::unknown(),
+                };
+            }
+        };
+        match field {
+            StrField::Url => self.url(pattern),
+            StrField::Scheme => {
+                let cond = if pattern.has_wildcards {
+                    let p = self.param(like_pattern(&pattern.text));
+                    Sql::expr(format!("flows.scheme LIKE {p} ESCAPE '\\'"))
+                } else {
+                    let p = self.param(pattern.text.clone());
+                    Sql::expr(format!("flows.scheme = {p} COLLATE NOCASE"))
+                };
+                Cond::with_destination("flows.scheme", cond)
+            }
+            StrField::Host => {
+                let (column, cond) = self.host(pattern);
+                Cond::with_destination(column, cond)
+            }
+            StrField::Path => self.path(pattern),
+            StrField::ContentType => self.content_type(pattern),
+        }
+    }
+
+    /// `host:` on a row with a destination (`host` and `host_rev` not NULL), and
+    /// the column it searches.
+    fn host(&mut self, pattern: &Pattern) -> (&'static str, Sql) {
+        if pattern.has_wildcards {
+            let text = &pattern.text;
+            return if !text.starts_with('*') || text.ends_with('*') {
+                let p = self.param(like_pattern(text));
+                (
+                    "flows.host",
+                    Sql::expr(format!("flows.host LIKE {p} ESCAPE '\\'")),
+                )
+            } else {
+                let reversed: String = text.chars().rev().collect();
+                let p = self.param(like_pattern(&reversed));
+                (
+                    "flows.host_rev",
+                    Sql::expr(format!("flows.host_rev LIKE {p} ESCAPE '\\'")),
+                )
+            };
+        }
+        // The host or a subdomain of it, trailing dots trimmed on both sides.
+        let lower = pattern.text.to_ascii_lowercase();
+        let trimmed = lower.trim_end_matches('.');
+        if trimmed.is_empty() {
+            return (
+                "flows.host_rev",
+                Sql::expr("ltrim(flows.host_rev, '.') = ''"),
+            );
+        }
+        let rev: String = trimmed.chars().rev().collect();
+        let a = self.param(rev.clone());
+        let b = self.param(format!("{rev}."));
+        let c = self.param(format!("{rev}/"));
+        let at = |col: &str| format!("({col} = {a} OR ({col} >= {b} AND {col} < {c}))");
+        let trimmed_col = "ltrim(flows.host_rev, '.')";
+        (
+            "flows.host_rev",
+            Sql::expr(format!(
+                "({} OR (flows.host_rev >= '.' AND flows.host_rev < '/' AND {}))",
+                at("flows.host_rev"),
+                at(trimmed_col)
+            )),
+        )
+    }
+
+    /// `path:`; a NULL path is no path (false), U+FFFD may be a lossy copy of
+    /// a non-UTF-8 target (unknown).
+    fn path(&mut self, pattern: &Pattern) -> Cond {
+        let cond = if pattern.has_wildcards {
+            let p = self.param(glob_pattern(&pattern.text));
+            Sql::expr(format!("flows.path GLOB {p}"))
+        } else {
+            let trimmed = pattern.text.trim_end_matches('/');
+            let a = self.param(trimmed.to_owned());
+            let b = self.param(format!("{trimmed}/"));
+            let c = self.param(format!("{trimmed}0"));
+            Sql::expr(format!(
+                "(flows.path = {a} OR (flows.path >= {b} AND flows.path < {c}))"
+            ))
+        };
+        let present = Sql::expr("flows.path IS NOT NULL");
+        // Written as the expression index `flows_path_lossy` is, so the
+        // planner can use it for this branch.
+        // Bounded on both sides, as in `cmp_int`, or the planner scans.
+        let lossy = Sql::expr(
+            "(instr(flows.path, char(65533)) > 0 \
+             AND instr(flows.path, char(65533)) < 9223372036854775807)",
+        );
+        Cond {
+            maybe: Sql::and([present.clone(), Sql::or([lossy.clone(), cond.clone()])]),
+            sure: Sql::and([present, lossy.not(), cond]),
+        }
+    }
+
+    /// `type:` over the lower-cased media type column.
+    fn content_type(&mut self, pattern: &Pattern) -> Cond {
+        let lower = pattern.text.to_ascii_lowercase();
+        let matches_empty = if pattern.has_wildcards {
+            lower.chars().all(|c| c == '*')
+        } else {
+            lower.is_empty()
+        };
+        let cond = if pattern.has_wildcards {
+            let p = self.param(like_pattern(&lower));
+            Sql::expr(format!("flows.res_content_type LIKE {p} ESCAPE '\\'"))
+        } else {
+            let p = self.param(lower);
+            Sql::expr(format!("instr(flows.res_content_type, {p}) > 0"))
+        };
+        let present = Sql::expr("flows.res_content_type IS NOT NULL");
+        let lossy = Sql::expr("instr(flows.res_content_type, char(65533)) > 0");
+        let absent = if matches_empty {
+            // NULL is also an empty media type, which this pattern matches.
+            Sql::expr("flows.res_content_type IS NULL")
+        } else {
+            Sql::False
+        };
+        Cond {
+            maybe: Sql::or([
+                Sql::and([present.clone(), Sql::or([lossy.clone(), cond.clone()])]),
+                absent,
+            ]),
+            sure: Sql::and([present, lossy.not(), cond]),
+        }
+    }
+
+    /// `url:` (case-sensitive) from the lower-cased URL index: a superset.
+    fn url(&mut self, pattern: &Pattern) -> Cond {
+        // Every literal run of a glob is in a matching URL; take the longest
+        // the index can look up.
+        let piece = pattern
+            .text
+            .split('*')
+            .filter(|s| fts_phrase(s).is_some())
+            .max_by_key(|s| s.len());
+        let query = piece
+            .and_then(fts_phrase)
+            .map(|phrase| format!("{{url}} : {phrase}"));
+        self.flow_text_superset(query)
+    }
+
+    fn is(&mut self, flag: IsFlag) -> Cond {
+        match flag {
+            IsFlag::Intercepted => {
+                let p = self.param(FlowState::Intercepted.as_str().to_owned());
+                Cond::exact(Sql::expr(format!("flows.state = {p}")))
+            }
+            // Origin `replay` only: crawl, scan and fuzz traffic is not a
+            // replay (teapot-core filter::eval).
+            IsFlag::Replay => {
+                let p = self.param(Origin::Replay.as_str().to_owned());
+                Cond::exact(Sql::expr(format!("flows.origin = {p}")))
+            }
+            IsFlag::Websocket => {
+                let sure = Sql::expr("flows.websocket = 1");
+                let p = self.param(101_i64);
+                Cond {
+                    maybe: Sql::or([sure.clone(), Sql::expr(format!("flows.status IS {p}"))]),
+                    sure,
+                }
+            }
+            IsFlag::Error => {
+                let p = self.param(FlowState::Error.as_str().to_owned());
+                Cond::exact(Sql::expr(format!(
+                    "(flows.state = {p} OR flows.error IS NOT NULL)"
+                )))
+            }
+            // M3: noise comes from the context, which answers "no" (bn-55p seam).
+            IsFlag::Noise => Cond::exact(Sql::False),
+            IsFlag::Tls => {
+                let p = self.param(Scheme::Https.as_str().to_owned());
+                let sure = Sql::expr(format!("flows.scheme IS {p}"));
+                Cond {
+                    maybe: Sql::or([
+                        sure.clone(),
+                        Sql::expr(
+                            "CASE WHEN json_valid(flows.connection) THEN \
+                             (json_extract(flows.connection, '$.client_tls') IS NOT NULL \
+                             OR json_extract(flows.connection, '$.server_tls') IS NOT NULL) \
+                             ELSE 1 END",
+                        ),
+                    ]),
+                    sure,
+                }
+            }
+        }
+    }
+
+    fn has(&mut self, flag: HasFlag) -> Cond {
+        match flag {
+            // M3: findings come from the context, which answers "no" (bn-55p seam).
+            HasFlag::Finding => Cond::exact(Sql::False),
+            HasFlag::Response => Cond::exact(Sql::expr(HAS_RESPONSE)),
+            HasFlag::Body => Cond::exact(Sql::expr(
+                "EXISTS (SELECT 1 FROM messages AS m WHERE m.flow_id = flows.id \
+                 AND m.kind IN ('request', 'response') AND m.body_captured > 0)",
+            )),
+            HasFlag::Cookie => self.flow_text_superset(Some(
+                "{req_headers} : \"cookie\" OR {res_headers} : \"set-cookie\"".to_owned(),
+            )),
+        }
+    }
+}
+
+/// True when an FTS phrase match for `needle` is exactly the evaluator's
+/// answer on a covered flow (`crate::index`, "What a query can rely on").
+fn reliable(needle: &str) -> bool {
+    !needle.contains('\n') && !needle.contains('\u{FFFD}')
+}
+
+/// A filter glob (`*` the only wildcard) as a `LIKE` pattern with `\` as the
+/// escape character. `LIKE` folds ASCII case, as the evaluator's
+/// case-insensitive fields do.
+fn like_pattern(glob: &str) -> String {
+    let mut out = String::with_capacity(glob.len() + 4);
+    for c in glob.chars() {
+        match c {
+            '*' => out.push('%'),
+            '%' | '_' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// A filter glob as a case-sensitive `GLOB` pattern: `?` and `[` are literal
+/// in the filter language.
+fn glob_pattern(glob: &str) -> String {
+    let mut out = String::with_capacity(glob.len() + 4);
+    for c in glob.chars() {
+        match c {
+            '?' => out.push_str("[?]"),
+            '[' => out.push_str("[[]"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::Connection;
+
+    use super::*;
+
+    fn compiled(src: &str) -> CompiledFilter {
+        compile(&teapot_core::filter::parse(src).expect("parse"))
+    }
+
+    #[test]
+    fn host_keys_reverse_and_fold() {
+        assert_eq!(host_key("API.Example.com"), "moc.elpmaxe.ipa");
+        assert_eq!(host_key("é.x"), "x.é");
+    }
+
+    #[test]
+    fn exact_terms_need_no_evaluator() {
+        for src in [
+            "",
+            "status:5xx",
+            "method:post",
+            "size:>1mb",
+            "time:>2s",
+            "is:replay",
+            "tag:todo session:admin",
+            "not (status:404 or method:get)",
+            "has:body has:response",
+        ] {
+            assert!(compiled(src).is_exact(), "{src}");
+        }
+        // Destination terms are exact where the flow has a destination; the
+        // rest fall back to the target or Host header in the evaluator.
+        for src in [
+            "login",
+            "header:authorization",
+            "url:login",
+            "body~/x/",
+            "host:example.com",
+            "port:443",
+            // A path or type with U+FFFD may be a lossy copy of bytes that
+            // were not UTF-8, which the evaluator reads as no value.
+            "path:/admin/*",
+            "type:json",
+        ] {
+            assert!(!compiled(src).is_exact(), "{src}");
+        }
+        assert!(compiled("in:scope").matches_nothing());
+        assert!(compiled("status:200 is:noise").matches_nothing());
+    }
+
+    #[test]
+    fn like_and_glob_patterns_escape_their_own_wildcards() {
+        assert_eq!(like_pattern("a*b%c_d\\e"), "a%b\\%c\\_d\\\\e");
+        assert_eq!(glob_pattern("/a?b[c]*"), "/a[?]b[[]c]*");
+        let conn = Connection::open_in_memory().expect("db");
+        let like = |v: &str, p: &str| -> bool {
+            conn.query_row("SELECT ?1 LIKE ?2 ESCAPE '\\'", (v, like_pattern(p)), |r| {
+                r.get(0)
+            })
+            .expect("like")
+        };
+        assert!(like("A%B", "a%b"));
+        assert!(!like("AxB", "a%b"));
+        assert!(like("AxyB", "a*b"));
+        assert!(!like("aXb", "a_b"));
+        let glob = |v: &str, p: &str| -> bool {
+            conn.query_row("SELECT ?1 GLOB ?2", (v, glob_pattern(p)), |r| r.get(0))
+                .expect("glob")
+        };
+        assert!(glob("/a?x=1&y", "/a?x=1*"));
+        assert!(!glob("/ab?x=1", "/a?x=1*"));
+        assert!(glob("/[x]", "/[x]"));
+        assert!(!glob("/x", "/[x]"));
+        assert!(!glob("/A", "/a*"));
+    }
+
+    #[test]
+    fn values_are_parameters() {
+        let c = compiled("host:evil.example path:/x method:post body:\"needle-text\"");
+        let text = c.statement_text();
+        for value in ["evil", "/x", "POST", "needle"] {
+            assert!(!text.contains(value), "{value} in {text}");
+        }
+        assert_ne!(c.params().len(), 0);
+    }
+}
