@@ -48,6 +48,8 @@ use std::collections::{HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::future::{Future, ready};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Poll, Waker};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -71,21 +73,24 @@ use teapot_core::flow::{
     Annotations, Body, BodyRef, Completeness, ConnectionFacts, Flow, FlowId, FlowState, Headers,
     Origin, Provenance, Request, Response, Timing, WireBytes,
 };
+use teapot_core::scope::Scope;
 use teapot_core::sniff;
 use teapot_store::export::{
     self, BodyPolicy, ExportError, ExportItem, ExportOptions, RawPart, write_private_file,
 };
+use teapot_store::project::ProjectDir;
 use teapot_store::query::{
     BodyRead, Cursor, Decoding, FlowReader, ListOptions, MAX_BODY_READ, QueryError, ScanLimits,
     SortKey, Stop, Summary,
 };
+use teapot_store::queue::{CommitMark, CommitWatch, MarkState, Sender};
 use teapot_store::record::MessageKind;
 use teapot_store::selector::{self, Selector, SelectorError};
 use time::format_description::well_known::Rfc3339;
 
 use super::Offline;
 use super::projects::{ProjectCtx, existing};
-use crate::capture::bus::{EventKind, FlowEvent, FlowRef, FlowTransition, Gap, Item};
+use crate::capture::bus::{EventBus, EventKind, FlowEvent, FlowRef, FlowTransition, Gap, Item};
 use crate::engine::EngineCtx;
 
 /// Most finished flows `tail --since` sends from the store before the live
@@ -1837,15 +1842,104 @@ async fn tail_engine(
     args: FlowsTailArgs,
     items: Items<'_, TailItem>,
 ) -> Result<Reply<TailEnd>, CommandError> {
+    tail_live(
+        &ctx.bus,
+        ctx.capture.audit_sender(),
+        &ctx.project,
+        Some(ctx.scope.current()),
+        args,
+        items,
+    )
+    .await
+}
+
+/// `flows tail` against a live bus and the store `writer` fills (`None`
+/// while capture is off), answering `in:scope` from `scope`.
+///
+/// It subscribes first, so every flow event published from then on reaches
+/// it. A flow that finished just before had its events published to nobody
+/// (the bus keeps nothing while it has no subscribers), and its records may
+/// still wait for the writer's next batch, so a `--since` replay read at once
+/// would not see it either and the tail would never send it (bn-3g23). So
+/// the replay waits until everything the writer had accepted when the tail
+/// subscribed is committed ([`committed_so_far`], at most one batch window);
+/// flows queued after that point are published after the subscription. A
+/// flow seen both ways is sent once.
+async fn tail_live(
+    bus: &EventBus,
+    writer: Option<Sender>,
+    project: &ProjectDir,
+    scope: Option<Arc<Scope>>,
+    args: FlowsTailArgs,
+    items: impl TailOut,
+) -> Result<Reply<TailEnd>, CommandError> {
     let (filter, since) = tail_args(&args)?;
-    // Subscribe first, so nothing that finishes from here on is missed;
-    // what finished before is in the store for `--since`.
-    let mut subscription = ctx.bus.subscribe();
-    let mut reader = FlowReader::open(&ctx.project).map_err(query_error)?;
+    let mut subscription = bus.subscribe();
+    if since.is_some()
+        && let Some(writer) = writer
+    {
+        committed_so_far(&writer).await;
+    }
+    let mut reader = FlowReader::open(project).map_err(query_error)?;
     // bn-3hf: `in:scope` answers from the scope the engine enforces. A scope
     // changed while the tail runs applies to the next `flows tail`.
-    reader.set_scope(ctx.scope.current());
+    if let Some(scope) = scope {
+        reader.set_scope(scope);
+    }
     run_tail(&mut subscription, reader, &args, &filter, since, items).await
+}
+
+/// Waits until every record `writer` has accepted so far is committed, or
+/// never will be (the writer failed or finished): the writer calls back
+/// after each commit, failure and finish, so this waits at most one batch
+/// window. Cancel-safe.
+async fn committed_so_far(writer: &Sender) {
+    let watch = Arc::new(MarkWatch {
+        mark: writer.mark(),
+        waker: Mutex::new(None),
+    });
+    let as_watch: Arc<dyn CommitWatch> = watch.clone();
+    writer.watch_commits(&as_watch);
+    std::future::poll_fn(|cx| {
+        if watch.settled() {
+            return Poll::Ready(());
+        }
+        *watch.waker.lock().unwrap_or_else(PoisonError::into_inner) = Some(cx.waker().clone());
+        // A commit between the first check and storing the waker found no
+        // waker to wake; it is visible now.
+        if watch.settled() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+}
+
+/// Wakes [`committed_so_far`] once its mark is settled.
+struct MarkWatch {
+    mark: CommitMark,
+    waker: Mutex<Option<Waker>>,
+}
+
+impl MarkWatch {
+    fn settled(&self) -> bool {
+        !matches!(self.mark.state(), MarkState::Pending)
+    }
+}
+
+impl CommitWatch for MarkWatch {
+    fn commits_changed(&self) {
+        if self.settled()
+            && let Some(waker) = self
+                .waker
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+        {
+            waker.wake();
+        }
+    }
 }
 
 impl StreamHandler<EngineCtx> for FlowsTail {

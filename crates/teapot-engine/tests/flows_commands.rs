@@ -352,8 +352,10 @@ fn tail_receives_flows_as_they_happen_and_ends_when_the_engine_stops() {
         engine.get(origin, "/status?code=204");
         // The tail sends each matching flow when it finishes, before the
         // next request is made.
+        // Fail here, never join the tail: it ends only when the engine stops,
+        // so a join while the engine runs never returns (bn-3g23).
         let Ok(item) = items.recv_timeout(GUARD) else {
-            panic!("no live item: {:?}", handle.join());
+            panic!("no live item for flow {} within the guard", n * 2 - 1);
         };
         assert_eq!(item["item"], "flow", "{item}");
         assert_eq!(item["id"], n * 2 - 1, "{item}");
