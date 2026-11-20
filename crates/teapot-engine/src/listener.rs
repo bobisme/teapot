@@ -48,7 +48,7 @@ use std::time::Duration;
 
 use asupersync::Cx;
 use asupersync::cx::{ChildRegionCloseOutcome, ChildRegionSpec};
-use asupersync::net::tcp::TcpListenerApi;
+use asupersync::net::tcp::{TcpListenerApi, TcpStreamApi as _};
 use asupersync::net::{TcpListener, TcpSocket};
 use asupersync::types::CancelReason;
 use serde::Serialize;
@@ -511,6 +511,12 @@ where
             }
         };
         stats.accepted.fetch_add(1, Ordering::Relaxed);
+        // bn-191: a response goes out in more than one write (head, body);
+        // with Nagle on, the later write waits for the client's delayed ACK
+        // (40 ms on Linux) on every keep-alive request, which held the proxy
+        // near 25 requests a second per connection. Failing to set it only
+        // costs latency, so it is not an error.
+        let _ = stream.set_nodelay(true);
         let id = stats.next_id();
         let facts = ConnectionFacts {
             id: Some(id),

@@ -17,11 +17,12 @@ use teapot_engine::commands::{Offline, offline_registry};
 use teapot_store::audit;
 use teapot_store::open;
 use teapot_store::project::ProjectDir;
-use teapot_tui::app::App;
+use teapot_tui::app::actions::ActionDef;
 use teapot_tui::app::client::{Call, RegistryClient, SharedClient};
 use teapot_tui::app::keymap::Keymap;
+use teapot_tui::app::{App, Msg};
 use teapot_tui::overlays::{command_line, palette};
-use teapot_tui::render_backend::{Key, KeyCode, LogBuffer, Simulator};
+use teapot_tui::render_backend::{Cmd, Key, KeyCode, LogBuffer, Simulator};
 use time::macros::datetime;
 
 use super::support::{FakeClient, app_with, assert_snapshot, small};
@@ -101,13 +102,72 @@ fn an_action_chosen_in_the_palette_runs() {
     assert!(sim.model().overlays().is_empty(), "Escape closes it");
 }
 
+/// bn-191: the palette snapshot's own small table, so the snapshot does not
+/// move when another bone adds an action (it broke four merges when it
+/// showed the real table's fuzzy matches).
+const fn noop(_: &mut App) -> Cmd<Msg> {
+    Cmd::None
+}
+
+static FIXTURE: &[ActionDef] = &[
+    ActionDef::ui("palette.open", palette::open)
+        .keys(&[("", "Ctrl+p")])
+        .hint("palette")
+        .help("Open the command palette"),
+    ActionDef::ui("app.quit", noop)
+        .keys(&[("", "q")])
+        .hint("quit")
+        .help("Quit teapot"),
+    ActionDef::ui("fixture.sort", noop)
+        .keys(&[("flows", "z")])
+        .hint("sort")
+        .help("Zebra quokka: sort the flows"),
+    ActionDef::ui("fixture.mark", noop)
+        .keys(&[("flows", "Z")])
+        .hint("mark")
+        .help("Zebra quokka: mark the flow"),
+    ActionDef::ui("fixture.keyless", noop).help("Zebra quokka: an action with no key"),
+];
+
 #[test]
 fn snapshot_of_the_palette() {
+    let mut sim =
+        Simulator::new(App::new(LogBuffer::default()).with_keymap(Keymap::defaults(FIXTURE)));
+    sim.key(Key::ctrl('p'));
+    // A query only the fixture's actions match: no registry command has
+    // these words, so the rows are the three this test defines.
+    sim.type_text("zebra quokka");
+    let screen = small(&mut sim);
+    assert!(!screen.contains("[cmd]"), "{}", screen.text());
+    assert!(
+        screen.contains("Zebra quokka: sort the flows"),
+        "{}",
+        screen.text()
+    );
+    assert!(
+        screen.contains("Zebra quokka: an action with no key"),
+        "{}",
+        screen.text()
+    );
+    assert_snapshot("command_palette_fixture_80x24", &screen);
+}
+
+#[test]
+fn the_palette_finds_the_scope_commands_by_name() {
+    // The real table, asserted by content: what other bones add may join
+    // the list, but these stay in it.
     let mut sim = Simulator::new(App::new(LogBuffer::default()));
     sim.key(Key::ctrl('p'));
-    // A query whose matches do not grow with every new `flows` verb.
     sim.type_text("scope");
-    assert_snapshot("command_palette_scope_80x24", &small(&mut sim));
+    let screen = small(&mut sim);
+    for row in [
+        "[cmd] scope add",
+        "[cmd] scope list",
+        "[cmd] scope clear",
+        "[cmd] scope remove",
+    ] {
+        assert!(screen.contains(row), "{row}: {}", screen.text());
+    }
 }
 
 // ---- the command line ---------------------------------------------------------------

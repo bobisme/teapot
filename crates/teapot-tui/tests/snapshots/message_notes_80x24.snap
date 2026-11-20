@@ -1,0 +1,24 @@
+ teapot  proxy ?  intercept -  session -
+ Flows
+             # Host       Path               St│ Request   Response   Timing   N
+             7 api.exampl /v1/orders/7      200│#7 GET https://api.example.com/v
+                                               │tags       checkout
+                                               │note       check the Origin head
+                                               │er, then the CSRF token
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+
+
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move
