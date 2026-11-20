@@ -416,3 +416,31 @@ fn a_long_report_scrolls_and_draws_only_what_fits() {
     sim.key(Key::new(KeyCode::Home));
     assert!(sim.screen(SMALL.0, SMALL.1).contains("old 0"));
 }
+
+/// bn-2u5o: the diff of an edited flow says which form of the request it
+/// compared and how to see the other.
+#[test]
+fn a_diff_of_an_edited_flow_says_the_request_is_as_sent_upstream() {
+    let engine = Engine::default();
+    let a = flow(1, BASE, 500, JSON, json_body(r#"{"items":[{"qty":-1}]}"#));
+    let b = flow(2, BASE, 200, JSON, json_body(r#"{"items":[{"qty":2}]}"#));
+    let mut reply = reply(&a, &b);
+    reply["request_form"] = json!("sent");
+    reply["a_edited"] = json!(true);
+    reply["b_edited"] = json!(false);
+    reply["request_note"] = json!(
+        "requests as sent upstream; flow 1 was edited and the client's original differs: teapot flows diff 1 2 --original"
+    );
+    *engine.diff.lock().expect("lock") = Some(reply);
+    let (mut sim, _feed) = app_with(&engine, None);
+    mark_first(&mut sim);
+    sim.key(Key::char('d'));
+    let screen = sim.screen(LARGE.0, LARGE.1);
+    assert!(
+        screen.contains("requests as sent upstream"),
+        "{}",
+        screen.text()
+    );
+    assert!(screen.contains("--original"), "{}", screen.text());
+    assert_snapshot("diff_edited_flow_as_sent", &screen);
+}

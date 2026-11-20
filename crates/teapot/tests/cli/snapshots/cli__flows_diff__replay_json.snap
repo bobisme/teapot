@@ -23,7 +23,9 @@ expression: value
   ],
   "diff": {
     "a": 1,
+    "a_edited": false,
     "b": 2,
+    "b_edited": false,
     "request": {
       "body": {
         "a": {
@@ -68,6 +70,8 @@ expression: value
         "removed": []
       }
     },
+    "request_form": "sent",
+    "request_note": null,
     "response": {
       "diff": {
         "body": {

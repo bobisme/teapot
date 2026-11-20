@@ -47,6 +47,22 @@ pub struct FlowsDiffArgs {
     /// 100.
     #[serde(default = "default_context")]
     pub context: u32,
+    /// Compare each flow's request as the client sent it, not as it went
+    /// upstream. For a flow whose request was edited (an intercept edit or
+    /// a rule) the default is the request as sent upstream.
+    #[serde(default)]
+    pub original: bool,
+}
+
+/// Which form of the request `flows diff` compared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestForm {
+    /// The request as sent upstream (the default for an edited flow; a flow
+    /// that was not edited has one form).
+    Sent,
+    /// The request as the client sent it (`--original`).
+    Original,
 }
 
 /// `flows diff`: the two flows compared.
@@ -56,6 +72,16 @@ pub struct FlowsDiffed {
     pub a: u64,
     /// The second flow's ID.
     pub b: u64,
+    /// Which form of each request was compared: `sent` (as written
+    /// upstream, for an edited flow) or `original` (as the client sent it).
+    pub request_form: RequestForm,
+    /// Whether flow `a`'s request was edited (the two forms differ).
+    pub a_edited: bool,
+    /// Whether flow `b`'s request was edited.
+    pub b_edited: bool,
+    /// One line saying which form was compared and how to see the other,
+    /// when either flow was edited; null otherwise.
+    pub request_note: Option<String>,
     /// The comparison: summary, request and response.
     #[serde(flatten)]
     pub diff: FlowDiff,
@@ -88,7 +114,9 @@ impl Command for FlowsDiff {
              line up is shown as one replaced block, and a long report ends with a \
              line that says changes were left out. Captured data is escaped in text \
              output unless the global --raw is given. Read-only; works with no \
-             engine running.",
+             engine running. For a flow whose request was edited (an intercept edit \
+             or a rule) the request is compared as sent upstream, and the output says \
+             so; `--original` compares the requests as the client sent them.",
         )
         .args(&[
             ArgHint::positional("a").value_name("A"),
@@ -100,6 +128,10 @@ impl Command for FlowsDiff {
             Example::new(
                 "The two newest flows' responses",
                 "teapot flows diff @-2 @last --part response",
+            ),
+            Example::new(
+                "An edited flow as the client sent it",
+                "teapot flows diff 412 431 --original",
             ),
             Example::new(
                 "Headers only",

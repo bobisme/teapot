@@ -164,12 +164,21 @@ pub enum NotEditable {
 /// whole.
 pub fn request_text(detail: &FlowDetail) -> Result<String, NotEditable> {
     let id = detail.id;
-    let head = detail
-        .request_head
-        .as_deref()
+    // bn-2u5o: an edited flow starts from the request as sent upstream (the
+    // one that got the response), each part only where it differs.
+    let sent = opens_as_sent(detail);
+    let head = sent
+        .then_some(detail.request_sent_head.as_deref())
+        .flatten()
+        .or(detail.request_head.as_deref())
         .ok_or(NotEditable::NoHead(id))?;
+    let (body_text, body_info) = if sent && detail.request_sent_body_info.is_some() {
+        (&detail.request_sent_body, &detail.request_sent_body_info)
+    } else {
+        (&detail.request_body, &detail.request_body_info)
+    };
     let mut decoded = false;
-    let body = match &detail.request_body_info {
+    let body = match body_info {
         None => "",
         Some(info) if info.binary => return Err(NotEditable::Binary(id)),
         Some(info) if info.captured == 0 && info.observed.unwrap_or(0) == 0 => "",
@@ -181,7 +190,7 @@ pub fn request_text(detail: &FlowDetail) -> Result<String, NotEditable> {
         }
         Some(info) => {
             decoded = info.decoding.starts_with("decoded:");
-            detail.request_body.as_deref().unwrap_or("")
+            body_text.as_deref().unwrap_or("")
         }
     };
     let mut lines: Vec<&str> = head
@@ -203,6 +212,18 @@ pub fn request_text(detail: &FlowDetail) -> Result<String, NotEditable> {
     text.push_str("\n\n");
     text.push_str(body);
     Ok(text)
+}
+
+/// Whether the editor opens `detail` as the request was sent upstream: the
+/// flow was edited (a stage changed its content or destination) and the
+/// message has a sent form.
+#[must_use]
+pub fn opens_as_sent(detail: &FlowDetail) -> bool {
+    let edited = detail
+        .tags
+        .iter()
+        .any(|t| t == "edited-content" || t == "edited-destination");
+    edited && (detail.request_sent_head.is_some() || detail.request_sent_body_info.is_some())
 }
 
 /// Whether `line` is a header named `name` (any case).
@@ -506,6 +527,8 @@ struct Session {
     flow: u64,
     /// Where its request went (`flows show`'s URL).
     url: String,
+    /// Whether it opened the request as sent upstream (the flow was edited).
+    opened_sent: bool,
     /// The text it started with; `None` until loaded.
     original: Option<String>,
     /// Why it cannot be edited.
@@ -630,6 +653,15 @@ impl Session {
                 self.flow
             ),
         )];
+        if self.opened_sent {
+            self.banner.push((
+                Role::Warning,
+                format!(
+                    "Opened as sent upstream; the client's original differs (message view, u: teapot flows show {} --json)",
+                    self.flow
+                ),
+            ));
+        }
     }
 
     /// Starts sending `text`.
@@ -674,6 +706,7 @@ impl Session {
         match arrival {
             Arrival::Loaded(Ok(detail)) => {
                 self.url = detail.url.clone().unwrap_or_default();
+                self.opened_sent = opens_as_sent(&detail);
                 match request_text(&detail) {
                     Ok(text) => {
                         self.text.set_text(&text);
@@ -1037,6 +1070,7 @@ pub fn open(app: &mut App) -> Cmd<Msg> {
         client: client.clone(),
         flow,
         url: String::new(),
+        opened_sent: false,
         original: None,
         failure: None,
         text: RequestText::default(),
