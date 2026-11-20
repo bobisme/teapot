@@ -459,6 +459,10 @@ proptest! {
             prop_assert_eq!(book.in_hand() + book.handed() + claimed, book.drawn());
             prop_assert_eq!(book.drawn(), ledger);
             prop_assert_eq!(book.left(), Some(book.in_hand() + total - ledger));
+            // bn-3akz: used + in hand + unused is the ledger's tally, so
+            // used + unused + left is the total.
+            let status = book.status();
+            prop_assert_eq!(status.spent.map(|s| s + status.in_hand + status.unused), Some(ledger));
         }
     }
 }
@@ -707,6 +711,25 @@ fn a_job_at_its_ceiling_is_stopped_and_other_work_is_not() {
     });
 }
 
+/// Units an earlier engine noted as never used (bn-3akz) are neither spent
+/// nor left, and the note can never claim more than the ledger holds.
+#[test]
+fn units_an_earlier_engine_never_used_are_unused_not_spent() {
+    let mut book = Book::new(20, Some(2));
+    book.set_stranded(1);
+    let status = book.status();
+    assert_eq!(
+        (status.spent, status.unused, status.left, status.ledger),
+        (Some(1), 1, Some(18), Some(2))
+    );
+    book.set_stranded(50);
+    assert_eq!(book.stranded(), 2, "capped by the ledger");
+    assert_eq!(book.status().spent, Some(0));
+    let mut unknown = Book::new(20, None);
+    unknown.set_stranded(3);
+    assert_eq!(unknown.stranded(), 0, "nothing to cap by");
+}
+
 #[test]
 fn units_not_used_go_back_and_status_counts_them_as_left() {
     with_cx(|cx| {
@@ -721,11 +744,16 @@ fn units_not_used_go_back_and_status_counts_them_as_left() {
         drop(units);
         let status = allocator.status().expect("metered");
         // Drawn 99 (a tenth of 993), used 5: 94 in hand, and the ledger's 894
-        // under the total.
+        // under the total. `spent` is units used (7 earlier, 5 now), never
+        // the units in hand (bn-3akz); the ledger's tally is `ledger`.
         assert_eq!(status.drawn, 99);
         assert_eq!(status.in_hand, 94);
-        assert_eq!(status.spent, Some(106));
+        assert_eq!(status.spent, Some(12));
+        assert_eq!(status.ledger, Some(106));
+        assert_eq!(status.unused, 0);
         assert_eq!(status.left, Some(988));
+        // At stop the 94 in hand are what no request used.
+        assert_eq!(allocator.unused_at_stop(), Some(94));
         assert_eq!(world.ledger(), 106);
     });
 }

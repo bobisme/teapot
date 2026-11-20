@@ -261,7 +261,7 @@ expression: pretty(schema)
           },
           "health": {
             "default": null,
-            "description": "The engine's health snapshot (listener counters, flows, capture,\nstore writer, index backlog, pass, policy lock, browser listeners,\nprocess), when one runs."
+            "description": "The engine's health snapshot (listener counters, flows, capture,\nstore writer, index backlog, pass, policy lock, browser listeners,\nprocess): always present when `running` is true, null when it is\nfalse. Should the snapshot ever fail to serialize, it is\n`{\"unavailable\": \"<why>\"}`, never left out."
           },
           "project": {
             "description": "The project directory.",

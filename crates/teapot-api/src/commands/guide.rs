@@ -282,6 +282,10 @@ pub const TOPICS: &[Topic] = &[
                 "teapot flows list host:app.example.test status:5xx --limit 20",
             ),
             step(
+                "The first flow that completed (an error flow has no response to work from)",
+                "teapot flows list state:complete --order oldest --limit 1",
+            ),
+            step(
                 "One flow in full; bodies are cut with the command to get the rest",
                 "teapot flows show 412",
             ),
@@ -294,7 +298,7 @@ pub const TOPICS: &[Topic] = &[
                 "teapot flows tail host:app.example.test",
             ),
             step(
-                "A curl command to replay it",
+                "A curl command to replay it (complete: it keeps cookies and Authorization)",
                 "teapot flows export 412 --as curl",
             ),
             step(

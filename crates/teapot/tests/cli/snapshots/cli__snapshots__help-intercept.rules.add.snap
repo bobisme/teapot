@@ -32,7 +32,7 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Adds an intercept rule: a request (or response, with --direction) that matches the filter is paused before it goes on, and waits in the queue until it is resumed (with or without edits) or dropped. The filter is the filter language; `-` means none, and a rule with no filter pauses in-scope traffic only (listed as `in:scope`). Adding a rule that is there already (same filter and direction) changes nothing and says `already-present`. The rule is written to `[intercept]` in config.toml atomically and a running engine uses it from the next message. A streamed body is never paused; the flow is tagged `intercept-skipped`. Works with no engine running. Recorded in the audit log.
+Adds an intercept rule: a request (or response, with --direction) that matches the filter is paused before it goes on, and waits in the queue until it is resumed (with or without edits) or dropped. Rules pause only while intercepting is on (`teapot intercept status`, `teapot intercept on`). The filter is the filter language; `-` means none, and a rule with no filter pauses in-scope traffic only (listed as `in:scope`). Adding a rule that is there already (same filter and direction) changes nothing and says `already-present`. The rule is written to `[intercept]` in config.toml atomically and a running engine uses it from the next message. A streamed body is never paused; the flow is tagged `intercept-skipped`. Works with no engine running. Recorded in the audit log.
 
 Examples:
   # Pause one host's POST requests

@@ -203,11 +203,18 @@ pub fn out_of_scope(out: &OutOfScope, destination: &Destination) -> Refusal {
         Cow::Borrowed("name the host plainly, then add it with `teapot scope add <host>`"),
         |command| Cow::Owned(safe(&command)),
     );
+    // bn-3akz: the fix widens the scope; say so, and to whom it applies.
+    let widen = out.host.as_ref().map_or_else(String::new, |host| {
+        format!(
+            "; adding it to the scope (the fix) is right only if {} belongs to the engagement",
+            host_text(host)
+        )
+    });
     Refusal {
         code: RefusalCode::OutOfScope,
         message: safe(&format!(
             "teapot sends its own requests, and requests it changed, only to hosts in scope; \
-             {out}, so the request to {} was not sent",
+             {out}, so the request to {} was not sent{widen}",
             destination_text(destination)
         )),
         fix: Some(fix),
@@ -511,6 +518,11 @@ mod tests {
         let r = check(&s, &get("/", &["app.example.test"]), "third.example.net")
             .expect_err("destination");
         assert!(r.message.contains("(destination)"), "{r}");
+        assert!(
+            r.message
+                .contains("right only if third.example.net belongs to the engagement"),
+            "{r}"
+        );
         // A path glob binds the path.
         let mut entry = ScopeEntry::parse("app.example.test").expect("entry");
         entry = entry.with_path("/api/*").expect("path");

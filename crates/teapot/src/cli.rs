@@ -282,11 +282,7 @@ fn command_help(info: &CommandInfo) -> String {
     out.push_str("\nAgent workflow:\n");
     push_examples(&mut out, spec.workflow);
     out.push('\n');
-    out.push_str(match (spec.effect, spec.runs_offline()) {
-        (Effect::ReadOnly, _) => "Read-only; runs without an engine when none is running.",
-        (Effect::Mutating, true) => "Changes state; runs without an engine when none is running.",
-        (Effect::Mutating, false) => "Changes state; needs a running engine.",
-    });
+    out.push_str(effect_line(info));
     match spec.destructive {
         Destructive::Reversible => {}
         Destructive::Confirm => out.push_str(
@@ -302,6 +298,25 @@ fn command_help(info: &CommandInfo) -> String {
     out.push('\n');
     out.push_str(EXIT_CODES);
     out
+}
+
+/// The help's line on what the command changes and whether it needs an
+/// engine, as `route::select` routes it: `proxy start` starts the engine,
+/// and `browser` and `run` start one for themselves when none runs
+/// (bn-3akz).
+fn effect_line(info: &CommandInfo) -> &'static str {
+    let spec = info.spec();
+    if info.name() == teapot_api::commands::proxy::START {
+        return "Changes state; starts the engine, so none needs to be running.";
+    }
+    if crate::route::starts_engine(info.name()) {
+        return "Changes state; uses the running engine, or starts one for this command and stops it after.";
+    }
+    match (spec.effect, spec.runs_offline()) {
+        (Effect::ReadOnly, _) => "Read-only; runs without an engine when none is running.",
+        (Effect::Mutating, true) => "Changes state; runs without an engine when none is running.",
+        (Effect::Mutating, false) => "Changes state; needs a running engine.",
+    }
 }
 
 fn push_examples(out: &mut String, examples: &[Example]) {

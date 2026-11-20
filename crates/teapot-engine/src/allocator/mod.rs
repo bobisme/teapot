@@ -41,6 +41,19 @@
 //! requester; they are never refunded to hallpass, so the ledger's count
 //! errs high by at most what is in hand.
 //!
+//! # What the operator sees (bn-3akz)
+//!
+//! hallpass counts a block as spent when it is drawn, and its spends are
+//! final: it has no refund or release (its DESIGN.md, "Recorded spends are
+//! final"). So the ledger's tally is not "units used". The status splits it:
+//! `spent` is units used (requests sent, plus anything spent outside
+//! teapot), `in_hand` is drawn and not used yet (still in `left`), and
+//! `unused` is what earlier engines drew and never used. When the engine
+//! stops, whatever is in hand is recorded in the project ([`stranded`]) so
+//! that `pass show` keeps telling it apart from units used after the engine
+//! is gone. `spent + unused + left` is the total. A refused request never
+//! reserves: every check runs before [`Allocator::reserve`].
+//!
 //! # Rules the allocator keeps
 //!
 //! - **No `requests` ceiling, or no pass: nothing is spent.** That is decided
@@ -79,6 +92,7 @@
 
 pub mod book;
 pub mod spender;
+pub mod stranded;
 pub mod thread;
 
 use std::ops::ControlFlow;
@@ -315,19 +329,34 @@ pub struct RequestsStatus {
     pub total_at_start: u64,
     /// The total in force: the start total, or a lower one an edit brought.
     pub total: u64,
-    /// The ledger's tally as last seen (includes units in hand); `None` until
-    /// the ledger could be read.
+    /// Units used: requests teapot sent (this engine and earlier ones), plus
+    /// anything spent on the ledger outside teapot. The ledger's tally less
+    /// `in_hand` and `unused`, so a unit drawn in a block and not used yet
+    /// is never counted here. `None` until the ledger could be read.
     pub spent: Option<u64>,
-    /// Units drawn and not yet handed out.
+    /// The ledger's tally as last seen: `spent` + `in_hand` + `unused`
+    /// (hallpass counts a block as spent when it is drawn). `None` until
+    /// the ledger could be read.
+    pub ledger: Option<u64>,
+    /// Units earlier engines of this project drew for this pass and never
+    /// used, as they recorded when they stopped. hallpass spends are final
+    /// (it has no refund), so these count against the ceiling: not in
+    /// `left`, and not in `spent` either, because no request used them.
+    pub unused: u64,
+    /// Units drawn and not yet handed out: counted in `left`, not in
+    /// `spent`. Whatever is still in hand when the engine stops becomes
+    /// `unused`.
     pub in_hand: u64,
     /// Units teapot can still send: what the ledger has left under `total`,
     /// plus `in_hand`. `None` until the ledger could be read.
     pub left: Option<u64>,
-    /// Units this engine drew from hallpass.
+    /// Units this engine drew from hallpass, in blocks: `handed` + `in_hand`.
     pub drawn: u64,
-    /// Block spends this engine made.
+    /// Block spends this engine made (each one hallpass spend of several
+    /// units, so that a request does not pay for a ledger write).
     pub blocks: u64,
-    /// Units handed to requesters (less those given back).
+    /// Units this engine handed to requests (less those given back unused):
+    /// the requests this engine sent, or is sending now.
     pub handed: u64,
 }
 
@@ -671,6 +700,23 @@ impl Allocator {
             Err(oneshot::RecvError::Cancelled) => Err(AllocError::Cancelled),
             Err(_) => Err(AllocError::Closed),
         }
+    }
+
+    /// Records `n` units earlier engines of this project drew for this pass
+    /// and never used ([`stranded::read`]), so `spent` does not count them.
+    /// Nothing when requests are not metered.
+    pub fn note_unused(&self, n: u64) {
+        if let Mode::On { meter, .. } = &*self.mode {
+            meter.book().set_stranded(n);
+        }
+    }
+
+    /// At engine stop, once nothing can reserve any more: the units no
+    /// request used (earlier engines' and those still in hand), for
+    /// [`stranded::write`]. `None` when nothing is metered.
+    #[must_use]
+    pub fn unused_at_stop(&self) -> Option<u64> {
+        self.status().map(|s| s.unused + s.in_hand)
     }
 
     /// Units teapot can still send, or `None` when nothing is metered or

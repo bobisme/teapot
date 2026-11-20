@@ -139,7 +139,9 @@ impl Command for InterceptRulesAdd {
     .about(
         "Adds an intercept rule: a request (or response, with --direction) that \
          matches the filter is paused before it goes on, and waits in the queue \
-         until it is resumed (with or without edits) or dropped. The filter is \
+         until it is resumed (with or without edits) or dropped. Rules pause \
+         only while intercepting is on (`teapot intercept status`, \
+         `teapot intercept on`). The filter is \
          the filter language; `-` means none, and a rule with no filter pauses \
          in-scope traffic only (listed as `in:scope`). Adding a rule that is \
          there already (same filter and direction) changes nothing and says \
@@ -563,8 +565,11 @@ pub struct QueueDecision {
     /// Where the request goes: `scheme://host:port` (an edit of `Host` can
     /// change it).
     pub destination: String,
-    /// With `--dry-run` and an edit: the request as it would be sent,
-    /// `Content-Length` corrected (captured bytes and your edits).
+    /// With an edit of a paused request: the request as it is sent (with
+    /// `--dry-run`, as it would be), `Content-Length` corrected (captured
+    /// bytes and your edits). Null when the request goes on unchanged or is
+    /// dropped. `teapot flows show <flow>` shows what was written upstream
+    /// (`request_sent_head`, `request_sent_body`).
     pub request: Option<String>,
     /// With `--dry-run` and an edit of a paused response: the response as it
     /// would be written to the client, `Content-Length` corrected.

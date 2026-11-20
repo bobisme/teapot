@@ -21,6 +21,7 @@ mod json_schema;
 mod kill;
 mod leakage;
 mod m2_surface;
+mod m2_trial;
 mod pass_gate_m2;
 mod pass_hosts;
 mod projects_config;

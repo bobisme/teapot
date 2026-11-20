@@ -166,14 +166,23 @@ pub struct CeilingInfo {
     pub counter: String,
     /// The total the owner approved.
     pub total: u64,
-    /// Recorded spend, or null when the ledger cannot be read.
+    /// Units used, or null when the ledger cannot be read. For `requests`:
+    /// requests teapot sent, plus anything spent on the ledger outside
+    /// teapot. A refused request is never counted, and neither is a unit
+    /// teapot drew in a block and did not use (see `unused`).
     pub spent: Option<u64>,
-    /// Units still to use, or null when the ledger cannot be read. For
-    /// `requests` in a running engine (bn-ppz): what the ledger has left
-    /// under the total the engine started with, plus units it drew and has
-    /// not used yet; otherwise the total less what is spent.
+    /// Units the ceiling still allows, or null when the ledger cannot be
+    /// read. For `requests` in a running engine (bn-ppz): what the ledger
+    /// has left under the total the engine started with, plus units it drew
+    /// and has not used yet; otherwise the total less the ledger's tally.
     #[serde(default)]
     pub left: Option<u64>,
+    /// `requests` only (bn-3akz): units an engine of this project drew from
+    /// hallpass in a block and never used before it stopped. hallpass
+    /// spends are final (no refund), so they count against the ceiling but
+    /// are not `spent` and not `left`: `spent + unused + left` is the total.
+    #[serde(default)]
+    pub unused: u64,
 }
 
 /// One destination playpen dropped packets for.
@@ -318,8 +327,15 @@ impl Command for PassShow {
          and who holds names to a rule. playpen does not enforce a destination's \
          `names`; name rules are teapot's alone. When the pass file was edited so \
          that it would widen what the engine allows, says a newer pass is waiting and \
-         what would change at the next start. Read-only; works with no engine \
-         running.",
+         what would change at the next start. Each ceiling has `spent` (units \
+         used: requests teapot sent, never a refused one), `left` (what the \
+         ceiling still allows) and, for `requests`, `unused`: the engine draws \
+         units from hallpass in blocks, hallpass spends are final, so units an \
+         engine drew and never used before it stopped stay counted against the \
+         ceiling (`spent + unused + left` is the total). A clean stop notes them in \
+         the project; an engine killed without one (kill -9, a crash) notes nothing, \
+         and its unused units then show as spent. Read-only; works with no \
+         engine running.",
     )
     .examples(&[
         Example::new("The pass and how it is applied", "teapot pass show"),

@@ -59,6 +59,7 @@ use super::Offline;
 use super::flows::shell_word;
 use super::projects::{ProjectCtx, existing, located};
 use crate::engine::EngineCtx;
+use crate::gate::refusal::Refusal;
 use crate::intercept::queue::{
     Decision, Direction as Held, HeldFlow, HoldId, Paused, QueueError, RequestChange,
     ResponseChange,
@@ -93,6 +94,11 @@ trait InterceptCtx: ProjectCtx {
     fn now_utc(&self) -> Option<time::OffsetDateTime> {
         None
     }
+
+    /// Counts an edit the scope refused at the gate (bn-3akz).
+    fn refused(&self, refusal: Refusal) -> Refusal {
+        refusal
+    }
 }
 
 impl InterceptCtx for Offline {}
@@ -112,6 +118,10 @@ impl InterceptCtx for EngineCtx {
 
     fn now_utc(&self) -> Option<time::OffsetDateTime> {
         Some(self.clock.now_utc())
+    }
+
+    fn refused(&self, refusal: Refusal) -> Refusal {
+        self.gate.count_refusal(refusal)
     }
 }
 
@@ -731,13 +741,69 @@ fn show(
     let held = held(live, args.id)?;
     let reply = Reply::new(detail(&held, ctx.now_utc()));
     Ok(if held.snapshot.direction == Held::Request {
+        // bn-3akz: a command that runs as printed, built from this body.
+        let edit = held
+            .snapshot
+            .request_body
+            .as_deref()
+            .and_then(json_edit_example)
+            .map_or_else(
+                || format!("--header {}", shell_word("X-Teapot-Edit: 1")),
+                |set| format!("--set {}", shell_word(&set)),
+            );
         reply.next(format!(
-            "teapot intercept queue resume {} --set json:path=value --dry-run",
+            "teapot intercept queue resume {} {edit} --dry-run",
             args.id
         ))
     } else {
         reply.next(format!("teapot intercept queue resume {}", args.id))
     })
+}
+
+/// A `--set` edit that runs as printed against a JSON `body`: its first
+/// scalar value, set to itself (`json:items[0].qty=1`), for the operator to
+/// change. `None` when the body is not JSON or has no short scalar.
+fn json_edit_example(body: &[u8]) -> Option<String> {
+    use serde_json::Value;
+    fn leaf(value: &Value, path: &mut String, depth: usize) -> Option<String> {
+        if depth > 8 {
+            return None;
+        }
+        match value {
+            Value::Object(map) => map.iter().find_map(|(key, v)| {
+                let simple = key.len() <= 64
+                    && key
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                if !simple {
+                    return None;
+                }
+                let mark = path.len();
+                if !path.is_empty() {
+                    path.push('.');
+                }
+                path.push_str(key);
+                let found = leaf(v, path, depth + 1);
+                path.truncate(mark);
+                found
+            }),
+            Value::Array(items) => items.first().and_then(|v| {
+                let mark = path.len();
+                path.push_str("[0]");
+                let found = (mark > 0).then(|| leaf(v, path, depth + 1)).flatten();
+                path.truncate(mark);
+                found
+            }),
+            scalar => {
+                let text = scalar.to_string();
+                (!path.is_empty() && text.len() <= 64).then(|| format!("json:{path}={text}"))
+            }
+        }
+    }
+    let value: Value = serde_json::from_slice(body).ok()?;
+    leaf(&value, &mut String::new(), 0)
 }
 
 /// Reads an `@FILE` value of `--body` or `--set`: an absolute path (the
@@ -1007,7 +1073,12 @@ fn resume(
     let destination = destination_of(&held, &change);
     live.check_edit(id, &change).map_err(|e| match e {
         CheckError::Queue(q) => not_held(&q),
-        CheckError::Refused(refusal) => CommandError::from(&*refusal).with_advice(Advice::new(
+        CheckError::Refused(refusal) => CommandError::from(&if args.dry_run {
+            *refusal
+        } else {
+            ctx.refused(*refusal)
+        })
+        .with_advice(Advice::new(
             AdviceLevel::Info,
             "still-paused",
             format!(
@@ -1027,10 +1098,14 @@ fn resume(
             )));
     }
     let moved = destination != held.snapshot.destination;
+    // bn-3akz: the reply says what was handed on to be sent.
+    let handed_on = wire_text(&change);
     live.queue()
         .resume(id, Decision::Request(Box::new(change)))
         .map_err(|e| not_held(&e))?;
-    let mut reply = Reply::new(decision(&held, "edited", &destination));
+    let mut shown = decision(&held, "edited", &destination);
+    shown.request = handed_on;
+    let mut reply = Reply::new(shown);
     if moved {
         reply = reply.advise(Advice::new(
             AdviceLevel::Info,

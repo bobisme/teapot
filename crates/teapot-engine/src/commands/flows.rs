@@ -1106,6 +1106,29 @@ fn sent_forms(
     Ok(head_cut)
 }
 
+/// Says which body is which when teapot changed a message, so the client's
+/// is not read as the one sent (bn-3akz).
+fn changed_advice(detail: &FlowDetail, id: FlowId, advice: &mut Vec<Advice>) {
+    if detail.request_sent_body_info.is_some() {
+        advice.push(Advice::new(
+            AdviceLevel::Info,
+            "request-changed",
+            format!(
+                "flow {id}: teapot changed the request before sending it: `request_sent_body` is what the server received, `request_body` what the client sent (--json has the head as sent, `request_sent_head`)"
+            ),
+        ));
+    }
+    if detail.response_sent_body_info.is_some() {
+        advice.push(Advice::new(
+            AdviceLevel::Info,
+            "response-changed",
+            format!(
+                "flow {id}: teapot changed the response before passing it on: `response_sent_body` is what the client received, `response_body` what the server sent"
+            ),
+        ));
+    }
+}
+
 fn show(ctx: &impl ProjectCtx, args: &FlowsShowArgs) -> Result<Reply<FlowDetail>, CommandError> {
     check_max_body(args)?;
     let selector: Selector = args.flow.parse().map_err(|e| selector_error(&e, "show"))?;
@@ -1155,8 +1178,8 @@ fn show(ctx: &impl ProjectCtx, args: &FlowsShowArgs) -> Result<Reply<FlowDetail>
         advice.extend(v.advice);
     }
     // bn-2un: what went upstream (or back to the client), where it differs.
-    let sent_cut = sent_forms(&reader, &flow, id, args, &mut detail, &mut advice)?;
-    head_cut |= sent_cut;
+    head_cut |= sent_forms(&reader, &flow, id, args, &mut detail, &mut advice)?;
+    changed_advice(&detail, id, &mut advice);
     if let Some(response) = &flow.response {
         if want_response && heads {
             detail.response_head = Some(head_text(
@@ -1208,7 +1231,8 @@ fn show(ctx: &impl ProjectCtx, args: &FlowsShowArgs) -> Result<Reply<FlowDetail>
     for a in advice {
         reply = reply.advise(a);
     }
-    Ok(reply.next(format!("teapot flows export {id} --as curl")))
+    // bn-3akz: the next step is the redacted export; curl keeps credentials.
+    Ok(reply.next(format!("teapot flows export {id} --as har")))
 }
 
 // ---- export ---------------------------------------------------------------------
@@ -2175,7 +2199,10 @@ macro_rules! flows_handlers {
                 ctx: &$ctx,
                 args: FlowsListArgs,
             ) -> impl Future<Output = Result<Reply<FlowsListed>, CommandError>> + Send {
-                ready(list(ctx, &args))
+                async move {
+                    ctx.settled().await;
+                    list(ctx, &args)
+                }
             }
         }
         impl Handler<$ctx> for FlowsShow {
@@ -2183,7 +2210,10 @@ macro_rules! flows_handlers {
                 ctx: &$ctx,
                 args: FlowsShowArgs,
             ) -> impl Future<Output = Result<Reply<FlowDetail>, CommandError>> + Send {
-                ready(show(ctx, &args))
+                async move {
+                    ctx.settled().await;
+                    show(ctx, &args)
+                }
             }
         }
         impl Handler<$ctx> for FlowsExport {
@@ -2195,6 +2225,31 @@ macro_rules! flows_handlers {
             }
         }
     };
+}
+
+/// What `flows list` and `flows show` wait for before they read (bn-3akz):
+/// in a running engine, every record its store writer has accepted so far,
+/// so a flow whose client already has its answer is listed (at most one
+/// batch window). Offline there is nothing to wait for.
+trait Settle {
+    fn settled(&self) -> impl Future<Output = ()> + Send;
+}
+
+impl Settle for Offline {
+    fn settled(&self) -> impl Future<Output = ()> + Send {
+        ready(())
+    }
+}
+
+impl Settle for EngineCtx {
+    fn settled(&self) -> impl Future<Output = ()> + Send {
+        let writer = self.capture.audit_sender();
+        async move {
+            if let Some(writer) = writer {
+                committed_so_far(&writer).await;
+            }
+        }
+    }
 }
 
 flows_handlers!(Offline);
