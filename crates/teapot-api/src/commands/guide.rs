@@ -161,6 +161,10 @@ pub const TOPICS: &[Topic] = &[
             // bn-21q: flows replay.
             // bn-2tc: requests send.
             // bn-1w9: flows diff.
+            step(
+                "Compare two flows, such as a flow and its replay",
+                "teapot flows diff 412 431",
+            ),
             // bn-2p7: flows import.
             step(
                 "Read a HAR from a browser or another tool as flows (nothing is sent)",

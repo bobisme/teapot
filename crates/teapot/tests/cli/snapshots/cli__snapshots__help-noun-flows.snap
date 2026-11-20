@@ -2,12 +2,13 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: help
 ---
-delete, export, import, list, note, show, tag, tail
+delete, diff, export, import, list, note, show, tag, tail
 
 Usage: teapot flows [OPTIONS] <COMMAND>
 
 Commands:
   delete  Delete flows and the bodies only they hold
+  diff    Compare two flows
   export  Export flows as HAR, curl, HTTPie or raw
   import  Import a HAR file as flows
   list    List captured flows

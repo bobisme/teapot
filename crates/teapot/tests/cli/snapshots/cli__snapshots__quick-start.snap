@@ -31,6 +31,7 @@ Commands:
   teapot doctor                Check the installation and say what is wrong
   teapot encode                Encode text as base64, URL, hex or HTML
   teapot flows delete          Delete flows and the bodies only they hold
+  teapot flows diff            Compare two flows
   teapot flows export          Export flows as HAR, curl, HTTPie or raw
   teapot flows import          Import a HAR file as flows
   teapot flows list            List captured flows

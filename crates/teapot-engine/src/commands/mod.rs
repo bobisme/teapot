@@ -122,6 +122,7 @@ pub const OFFLINE: &[Register<Offline>] = &[
     // bn-21q: flows replay.
     // bn-2tc: requests send.
     // bn-1w9: flows diff.
+    Registry::register::<teapot_api::commands::flows_diff::FlowsDiff>,
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
     // bn-2us: rules add|list|remove|toggle.
     // bn-3g0: decode, encode.
@@ -193,6 +194,7 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     // bn-21q: flows replay.
     // bn-2tc: requests send.
     // bn-1w9: flows diff.
+    Registry::register::<teapot_api::commands::flows_diff::FlowsDiff>,
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
     // bn-2us: rules add|list|remove|toggle.
     // bn-3g0: decode, encode.

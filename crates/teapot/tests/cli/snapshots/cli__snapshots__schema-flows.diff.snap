@@ -1,0 +1,1198 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "FlowsDiffArgs": {
+        "description": "Arguments of `teapot flows diff`.",
+        "properties": {
+          "a": {
+            "description": "The first flow: an ID, `@last` or `@-n`.",
+            "type": "string"
+          },
+          "b": {
+            "description": "The second flow: an ID, `@last` or `@-n`.",
+            "type": "string"
+          },
+          "context": {
+            "default": 3,
+            "description": "Unchanged lines shown around each changed run of a text body, 0 to\n100.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "part": {
+            "$ref": "#/$defs/Part",
+            "default": "all",
+            "description": "What the text shows: `all` (default), `request`, `response`,\n`headers` (both messages' start lines and headers) or `body`\n(both bodies). `--json` always carries the whole diff."
+          }
+        },
+        "required": [
+          "a",
+          "b"
+        ],
+        "type": "object"
+      },
+      "Part": {
+        "description": "Which parts of a flow `flows show` returns.",
+        "oneOf": [
+          {
+            "const": "all",
+            "description": "Summary, both heads and both bodies.",
+            "type": "string"
+          },
+          {
+            "const": "request",
+            "description": "Summary, the request head and body.",
+            "type": "string"
+          },
+          {
+            "const": "response",
+            "description": "Summary, the response head and body.",
+            "type": "string"
+          },
+          {
+            "const": "headers",
+            "description": "Summary and both heads, no bodies.",
+            "type": "string"
+          },
+          {
+            "const": "body",
+            "description": "Summary and both bodies, no heads.",
+            "type": "string"
+          }
+        ]
+      }
+    },
+    "$ref": "#/$defs/FlowsDiffArgs"
+  },
+  "command": "flows diff",
+  "destructive": 1,
+  "effect": "read-only",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "description": "The command that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "flows.diff",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "BodyDetail": {
+        "description": "The detail that goes with a [`CompareMode`].",
+        "oneOf": [
+          {
+            "description": "No detail: the bodies were identical, binary, hashed or unavailable.",
+            "properties": {
+              "type": {
+                "const": "none",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "$ref": "#/$defs/JsonDiff",
+            "description": "Structural JSON changes.",
+            "properties": {
+              "type": {
+                "const": "json",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "$ref": "#/$defs/TextDiff",
+            "description": "Line changes.",
+            "properties": {
+              "type": {
+                "const": "text",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "BodyDiff": {
+        "description": "The difference between two bodies.",
+        "properties": {
+          "a": {
+            "$ref": "#/$defs/BodyInfo",
+            "description": "Side `a`."
+          },
+          "b": {
+            "$ref": "#/$defs/BodyInfo",
+            "description": "Side `b`."
+          },
+          "detail": {
+            "$ref": "#/$defs/BodyDetail",
+            "description": "The detail for `mode`."
+          },
+          "equality": {
+            "$ref": "#/$defs/Equality",
+            "description": "What may be claimed."
+          },
+          "incomplete": {
+            "description": "Sides that could not be judged whole.",
+            "items": {
+              "$ref": "#/$defs/Incomplete"
+            },
+            "type": "array"
+          },
+          "mode": {
+            "$ref": "#/$defs/CompareMode",
+            "description": "How they were compared."
+          },
+          "similarity": {
+            "description": "0 to 1, defined in [`super::similarity`]; 1.0 only for identical decoded\ncontent.",
+            "format": "double",
+            "type": "number"
+          },
+          "similarity_basis": {
+            "$ref": "#/$defs/SimilarityBasis",
+            "description": "How `similarity` was reached."
+          },
+          "steps": {
+            "description": "Steps of work taken (see [`DiffLimits::step_bound`]).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "equality",
+          "mode",
+          "a",
+          "b",
+          "similarity",
+          "similarity_basis",
+          "incomplete",
+          "detail",
+          "steps"
+        ],
+        "type": "object"
+      },
+      "BodyInfo": {
+        "description": "Facts about one side's body.",
+        "properties": {
+          "captured_len": {
+            "description": "Captured bytes, as stored (still content-encoded).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "completeness": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Completeness"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Completeness as recorded."
+          },
+          "decode_note": {
+            "description": "A `Content-Encoding` that could not be undone, so the stored bytes\nwere compared as they are.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decoded_len": {
+            "description": "Bytes after decoding, when decoding ran.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "hash": {
+            "description": "Fingerprint of the compared bytes: `blake3:<hex>` for a stored body\ncompared by its store hash, else `fnv1a64:<hex>` (not cryptographic;\nfor display and quick checks, never used to claim equality). Filled in\nbinary and hashed modes.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "description": "What the content is (`json`, `text`, `binary`, ...), when sniffed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "present": {
+            "description": "The message has a body section (an empty body is present; a missing\none is not).",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "present",
+          "captured_len"
+        ],
+        "type": "object"
+      },
+      "Change": {
+        "description": "`same` or `changed`.",
+        "oneOf": [
+          {
+            "const": "same",
+            "description": "Equal.",
+            "type": "string"
+          },
+          {
+            "const": "changed",
+            "description": "Different.",
+            "type": "string"
+          }
+        ]
+      },
+      "CompareMode": {
+        "description": "How the bodies were compared.",
+        "oneOf": [
+          {
+            "const": "identical",
+            "description": "Identical stored bytes and codings and whole: nothing was decoded.",
+            "type": "string"
+          },
+          {
+            "const": "json",
+            "description": "Structurally, as JSON ([`BodyDetail::Json`]).",
+            "type": "string"
+          },
+          {
+            "const": "text",
+            "description": "By line ([`BodyDetail::Text`]).",
+            "type": "string"
+          },
+          {
+            "const": "binary",
+            "description": "By length and hash of the decoded bytes.",
+            "type": "string"
+          },
+          {
+            "const": "hashed",
+            "description": "By stored length and hash only: over the decode cap.",
+            "type": "string"
+          },
+          {
+            "const": "unavailable",
+            "description": "A body could not be fetched.",
+            "type": "string"
+          }
+        ]
+      },
+      "Completeness": {
+        "enum": [
+          "complete",
+          "truncated",
+          "interrupted"
+        ],
+        "type": "string"
+      },
+      "DiffSummary": {
+        "description": "The stable summary of a flow diff (plan 7.3).",
+        "properties": {
+          "body": {
+            "$ref": "#/$defs/Equality",
+            "description": "The response bodies' verdict."
+          },
+          "body_similarity": {
+            "description": "Similarity of the response bodies, 0 to 1, defined in [`similarity`].\n1.0 only for identical decoded content. Without responses: 1.0 when\nneither flow has one, else 0.0.",
+            "format": "double",
+            "type": "number"
+          },
+          "identical": {
+            "description": "Everything compared equal and nothing is undetermined.",
+            "type": "boolean"
+          },
+          "incomplete": {
+            "description": "Bodies that could not be judged whole.",
+            "items": {
+              "$ref": "#/$defs/IncompleteBody"
+            },
+            "type": "array"
+          },
+          "request_length": {
+            "$ref": "#/$defs/Pair2",
+            "description": "Captured request body length in bytes (as stored, so still encoded)."
+          },
+          "response_length": {
+            "$ref": "#/$defs/Pair2",
+            "description": "Captured response body length in bytes (as stored)."
+          },
+          "status": {
+            "$ref": "#/$defs/Change",
+            "description": "Whether the response status code is the same. Absent on both sides is\n`same`; absent on one is `changed`."
+          },
+          "status_code": {
+            "$ref": "#/$defs/Pair",
+            "description": "The status codes compared."
+          },
+          "time_ms": {
+            "$ref": "#/$defs/Pair3",
+            "description": "Request start to response end, in milliseconds."
+          }
+        },
+        "required": [
+          "status",
+          "status_code",
+          "body_similarity",
+          "body",
+          "identical",
+          "request_length",
+          "response_length",
+          "time_ms",
+          "incomplete"
+        ],
+        "type": "object"
+      },
+      "Equality": {
+        "description": "What can be said about two bodies being the same.",
+        "oneOf": [
+          {
+            "const": "equal",
+            "description": "Whole on both sides and equal (JSON: equal as values; text: equal as\ndecoded text; otherwise equal bytes).",
+            "type": "string"
+          },
+          {
+            "const": "different",
+            "description": "Known to differ.",
+            "type": "string"
+          },
+          {
+            "const": "undetermined",
+            "description": "Not known: a side is truncated, interrupted, partly decoded or\nunavailable, and what is there does not already differ.",
+            "type": "string"
+          }
+        ]
+      },
+      "FieldChange": {
+        "description": "A start-line field that differs.",
+        "properties": {
+          "after": {
+            "$ref": "#/$defs/WireBytes",
+            "description": "Value in `b`."
+          },
+          "before": {
+            "$ref": "#/$defs/WireBytes",
+            "description": "Value in `a` (empty when that side has no parsed start line)."
+          },
+          "field": {
+            "description": "`method`, `target`, `version`, `status` or `reason`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "field",
+          "before",
+          "after"
+        ],
+        "type": "object"
+      },
+      "FlowsDiffed": {
+        "description": "`flows diff`: the two flows compared.",
+        "properties": {
+          "a": {
+            "description": "The first flow's ID (what `a` resolved to).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "b": {
+            "description": "The second flow's ID.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "request": {
+            "$ref": "#/$defs/MessageDiff",
+            "description": "Request comparison."
+          },
+          "response": {
+            "$ref": "#/$defs/ResponseDiff",
+            "description": "Response comparison."
+          },
+          "summary": {
+            "$ref": "#/$defs/DiffSummary",
+            "description": "The stable summary."
+          },
+          "text": {
+            "description": "The comparison as text for people: the summary, then each message's\nstart line, header and body changes, `-` for what only `a` has and\n`+` for what only `b` has. Holds captured bytes; the CLI escapes it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "a",
+          "b",
+          "summary",
+          "request",
+          "response",
+          "text"
+        ],
+        "type": "object"
+      },
+      "HeaderChange": {
+        "description": "A header present on both sides whose values differ.",
+        "properties": {
+          "after": {
+            "description": "Values only side `b` has, sorted.",
+            "items": {
+              "$ref": "#/$defs/WireBytes"
+            },
+            "type": "array"
+          },
+          "before": {
+            "description": "Values only side `a` has, sorted.",
+            "items": {
+              "$ref": "#/$defs/WireBytes"
+            },
+            "type": "array"
+          },
+          "name": {
+            "$ref": "#/$defs/WireBytes",
+            "description": "Name, in the casing of side `a` (or `b` when only `b` has it)."
+          }
+        },
+        "required": [
+          "name",
+          "before",
+          "after"
+        ],
+        "type": "object"
+      },
+      "HeaderDiff": {
+        "description": "The difference between two header lists.",
+        "properties": {
+          "added": {
+            "description": "Lines only side `b` has.",
+            "items": {
+              "$ref": "#/$defs/HeaderLine"
+            },
+            "type": "array"
+          },
+          "changed": {
+            "description": "Names whose values differ.",
+            "items": {
+              "$ref": "#/$defs/HeaderChange"
+            },
+            "type": "array"
+          },
+          "order_changed": {
+            "description": "Whether the common headers appear in a different order. `None` when\norder was not asked about.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "removed": {
+            "description": "Lines only side `a` has.",
+            "items": {
+              "$ref": "#/$defs/HeaderLine"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "added",
+          "removed",
+          "changed"
+        ],
+        "type": "object"
+      },
+      "HeaderLine": {
+        "description": "One header line that exists on one side only.",
+        "properties": {
+          "name": {
+            "$ref": "#/$defs/WireBytes",
+            "description": "Name, in the casing it first appeared in."
+          },
+          "value": {
+            "$ref": "#/$defs/WireBytes",
+            "description": "Value."
+          }
+        },
+        "required": [
+          "name",
+          "value"
+        ],
+        "type": "object"
+      },
+      "Hunk": {
+        "description": "A run of changed lines.",
+        "properties": {
+          "a_count": {
+            "description": "Lines removed from `a`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "a_start": {
+            "description": "First line of the run in `a` (1-based; the line before which the added\nlines go when `a_count` is 0).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "added": {
+            "description": "The added lines, as `removed`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "b_count": {
+            "description": "Lines added from `b`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "b_start": {
+            "description": "First line of the run in `b` (1-based).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "removed": {
+            "description": "The removed lines, without their line end, cut short. May be fewer\nthan `a_count` when the output limit applied.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "a_start",
+          "a_count",
+          "b_start",
+          "b_count",
+          "removed",
+          "added"
+        ],
+        "type": "object"
+      },
+      "Incomplete": {
+        "description": "A side of the pair that could not be judged whole.",
+        "properties": {
+          "reason": {
+            "$ref": "#/$defs/IncompleteReason",
+            "description": "Why."
+          },
+          "side": {
+            "$ref": "#/$defs/Side",
+            "description": "Which flow."
+          }
+        },
+        "required": [
+          "side",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "IncompleteBody": {
+        "description": "A body that could not be judged whole, in the summary.",
+        "properties": {
+          "message": {
+            "$ref": "#/$defs/MessageKind",
+            "description": "Request or response."
+          },
+          "reason": {
+            "$ref": "#/$defs/IncompleteReason",
+            "description": "Why."
+          },
+          "side": {
+            "$ref": "#/$defs/Side",
+            "description": "Which flow."
+          }
+        },
+        "required": [
+          "message",
+          "side",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "IncompleteReason": {
+        "description": "Why a side could not be judged whole.",
+        "oneOf": [
+          {
+            "const": "truncated",
+            "description": "Only a prefix was captured (over the cap).",
+            "type": "string"
+          },
+          {
+            "const": "interrupted",
+            "description": "The body ended early.",
+            "type": "string"
+          },
+          {
+            "const": "decode_truncated",
+            "description": "Decoding stopped at a limit.",
+            "type": "string"
+          },
+          {
+            "const": "decode_malformed",
+            "description": "The coded bytes are corrupt, or ask for too much memory.",
+            "type": "string"
+          },
+          {
+            "const": "unavailable",
+            "description": "The body's bytes are not in the store.",
+            "type": "string"
+          }
+        ]
+      },
+      "JsonChange": {
+        "description": "One difference between two JSON documents.",
+        "properties": {
+          "after": {
+            "description": "The value in `b` as compact JSON, cut short; `null` when absent.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "before": {
+            "description": "The value in `a` as compact JSON, cut short; `null` when absent.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/$defs/JsonChangeKind",
+            "description": "What happened."
+          },
+          "path": {
+            "description": "Where, as `$.a[0].b`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "JsonChangeKind": {
+        "description": "What happened at a path.",
+        "oneOf": [
+          {
+            "const": "added",
+            "description": "Present in `b` only.",
+            "type": "string"
+          },
+          {
+            "const": "removed",
+            "description": "Present in `a` only.",
+            "type": "string"
+          },
+          {
+            "const": "changed",
+            "description": "Present in both with a different value or type.",
+            "type": "string"
+          }
+        ]
+      },
+      "JsonDiff": {
+        "description": "The structural difference between two JSON documents.",
+        "properties": {
+          "changes": {
+            "description": "The first changes found, in document order (object keys in the map's\norder, which is sorted).",
+            "items": {
+              "$ref": "#/$defs/JsonChange"
+            },
+            "type": "array"
+          },
+          "total_changes": {
+            "description": "Every change found, including those not listed.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "truncated": {
+            "description": "`changes` is shorter than `total_changes`, or nesting went past the\nwalk's depth limit.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "changes",
+          "total_changes",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "MessageDiff": {
+        "description": "The difference between two requests or two responses.",
+        "properties": {
+          "body": {
+            "$ref": "#/$defs/BodyDiff",
+            "description": "Body difference."
+          },
+          "headers": {
+            "$ref": "#/$defs/HeaderDiff",
+            "description": "Header differences."
+          },
+          "start_line": {
+            "description": "Start-line fields that differ.",
+            "items": {
+              "$ref": "#/$defs/FieldChange"
+            },
+            "type": "array"
+          },
+          "trailers": {
+            "$ref": "#/$defs/HeaderDiff",
+            "description": "Trailer differences (an absent trailer section counts as empty)."
+          }
+        },
+        "required": [
+          "start_line",
+          "headers",
+          "trailers",
+          "body"
+        ],
+        "type": "object"
+      },
+      "MessageKind": {
+        "description": "Which message an incomplete body belongs to.",
+        "oneOf": [
+          {
+            "const": "request",
+            "description": "The request.",
+            "type": "string"
+          },
+          {
+            "const": "response",
+            "description": "The response.",
+            "type": "string"
+          }
+        ]
+      },
+      "Pair": {
+        "description": "A value for each side.",
+        "properties": {
+          "a": {
+            "description": "First flow.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "b": {
+            "description": "Second flow.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "Pair2": {
+        "description": "A value for each side.",
+        "properties": {
+          "a": {
+            "description": "First flow.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "b": {
+            "description": "Second flow.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "Pair3": {
+        "description": "A value for each side.",
+        "properties": {
+          "a": {
+            "description": "First flow.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "b": {
+            "description": "Second flow.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "Presence": {
+        "description": "Whether each flow has a response.",
+        "oneOf": [
+          {
+            "const": "neither",
+            "description": "Neither flow has a response.",
+            "type": "string"
+          },
+          {
+            "const": "only_a",
+            "description": "Only `a` has one.",
+            "type": "string"
+          },
+          {
+            "const": "only_b",
+            "description": "Only `b` has one.",
+            "type": "string"
+          },
+          {
+            "const": "both",
+            "description": "Both do; `diff` holds the comparison.",
+            "type": "string"
+          }
+        ]
+      },
+      "ResponseDiff": {
+        "description": "The response comparison.",
+        "properties": {
+          "diff": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/MessageDiff"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The comparison, when both have one."
+          },
+          "presence": {
+            "$ref": "#/$defs/Presence",
+            "description": "Which flows have a response."
+          }
+        },
+        "required": [
+          "presence"
+        ],
+        "type": "object"
+      },
+      "Side": {
+        "description": "Which flow of the pair.",
+        "oneOf": [
+          {
+            "const": "a",
+            "description": "The first flow (`flows diff <a> <b>`).",
+            "type": "string"
+          },
+          {
+            "const": "b",
+            "description": "The second flow.",
+            "type": "string"
+          }
+        ]
+      },
+      "SimilarityBasis": {
+        "description": "How good the `similarity` number is.",
+        "oneOf": [
+          {
+            "const": "identical",
+            "description": "The decoded content is identical: 1.0.",
+            "type": "string"
+          },
+          {
+            "const": "tokens",
+            "description": "Token similarity over all tokens.",
+            "type": "string"
+          },
+          {
+            "const": "tokens_partial",
+            "description": "Token similarity over the first tokens only (a body had more than the\nlimit).",
+            "type": "string"
+          },
+          {
+            "const": "bytes",
+            "description": "Binary: 1.0 or 0.0 by equal bytes.",
+            "type": "string"
+          },
+          {
+            "const": "not_computed",
+            "description": "Not computed (hashed or unavailable bodies): 0.0 when not identical.",
+            "type": "string"
+          }
+        ]
+      },
+      "TextDiff": {
+        "description": "The line difference between two texts.",
+        "properties": {
+          "aligned": {
+            "description": "False when a bound stopped the alignment: there is then one hunk for\nthe whole differing middle and the counts are upper bounds.",
+            "type": "boolean"
+          },
+          "hunks": {
+            "description": "The changed runs, in order, until the output limit.",
+            "items": {
+              "$ref": "#/$defs/Hunk"
+            },
+            "type": "array"
+          },
+          "lines_a": {
+            "description": "Lines in `a`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "lines_added": {
+            "description": "Lines added in total.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "lines_b": {
+            "description": "Lines in `b`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "lines_removed": {
+            "description": "Lines removed in total (a shortest script when `aligned`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "truncated": {
+            "description": "Hunks or lines were left out of `hunks`.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "aligned",
+          "lines_a",
+          "lines_b",
+          "lines_removed",
+          "lines_added",
+          "hunks",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "WireBytes": {
+        "anyOf": [
+          {
+            "description": "The bytes, when they are valid UTF-8.",
+            "type": "string"
+          },
+          {
+            "description": "Bytes that are not valid UTF-8, as standard padded base64.",
+            "properties": {
+              "base64": {
+                "description": "Standard alphabet, with padding.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "base64"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "Raw bytes: a string when they are valid UTF-8, otherwise {\"base64\": <standard padded base64>}."
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "diff": {
+        "$ref": "#/$defs/FlowsDiffed"
+      }
+    },
+    "required": [
+      "diff",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Compare two flows"
+}
