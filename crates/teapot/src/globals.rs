@@ -278,6 +278,7 @@ impl Globals {
             quiet: self.quiet,
             raw: self.raw,
             fields: self.fields.clone(),
+            blocks: false,
         }
     }
 }
