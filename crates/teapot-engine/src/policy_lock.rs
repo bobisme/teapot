@@ -186,6 +186,15 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
         "proxy.capture.resume",
         "restarts capture to the store after a disk or writer failure; widens nothing",
     ),
+    // bn-1a5.
+    (
+        "browser",
+        "starts a browser through the proxy, sandbox on; its traffic meets the same gate; --approve-config is kept outside the project and changes no pass",
+    ),
+    (
+        "run",
+        "runs a command through the proxy; its traffic meets the same gate; widens nothing",
+    ),
 ];
 
 /// The [`LOCKED`] entry for `command`.

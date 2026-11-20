@@ -1,0 +1,657 @@
+//! Process tests of `teapot browser` and `teapot run` (bn-1a5): the built
+//! binary, real engines on loopback, a private HOME and XDG directories in a
+//! temporary directory, and a fake browser on `PATH` that records its
+//! arguments, environment, pipe wiring and profile modes and exits (headed)
+//! or answers `DevTools` until `Browser.close` (headless). One `#[ignore]`d
+//! test drives a real Chromium.
+//!
+//! Every wait has a hang guard of at least 30 s; nothing asserts a
+//! wall-clock duration. Each test ends by checking that no process it
+//! started is left.
+
+use std::fs;
+use std::io::Read as _;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use teapot_store::lock::EngineLock;
+use teapot_store::project::ProjectDir;
+
+use crate::exit_codes::{code, stderr, stdout};
+
+/// Hang guard for one wait.
+const GUARD: Duration = Duration::from_secs(45);
+
+/// Switches that turn Chromium's sandbox off: none may ever be passed.
+const SANDBOX_OFF: &[&str] = &[
+    "--no-sandbox",
+    "--disable-setuid-sandbox",
+    "--disable-namespace-sandbox",
+    "--disable-seccomp-filter-sandbox",
+    "--disable-gpu-sandbox",
+    "--no-zygote-sandbox",
+    "--no-zygote",
+    "--single-process",
+];
+
+/// The fake browser: records under `$FAKE_BROWSER_LOG/<pid>/`, then exits
+/// (headed) or answers `DevTools` on fds 3 and 4 (headless).
+const FAKE_BROWSER: &str = r#"#!/bin/bash
+log=/dev/null
+if [ -n "$FAKE_BROWSER_LOG" ]; then
+  log="$FAKE_BROWSER_LOG/$$"
+  mkdir -p "$log"
+  printf '%s\n' "$0" "$@" > "$log/argv"
+  env > "$log/env"
+  { readlink /proc/$$/fd/3; readlink /proc/$$/fd/4; } > "$log/fds"
+  udd=""
+  for a in "$@"; do case "$a" in --user-data-dir=*) udd="${a#--user-data-dir=}";; esac; done
+  root="$(dirname "$udd")"
+  stat -c '%a %n' "$root" "$root"/* > "$log/modes"
+fi
+if printf '%s\n' "$@" | grep -qx -- '--headless=new'; then
+  while IFS= read -r -d '' msg <&3; do
+    id=$(printf '%s' "$msg" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+    method=$(printf '%s' "$msg" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+    case "$method" in
+      Browser.close) exit 0;;
+      Page.navigate) printf '{"id":%s,"result":{"frameId":"F"}}\0{"method":"Page.loadEventFired","sessionId":"S1","params":{}}\0' "$id" >&4;;
+      Runtime.evaluate) printf '{"id":%s,"result":{"result":{"type":"string","value":"{\\"href\\":\\"https://fake.test/\\",\\"title\\":\\"fake page\\"}"}}}\0' "$id" >&4;;
+      *) printf '{"id":%s,"result":{"targetId":"T1","sessionId":"S1"}}\0' "$id" >&4;;
+    esac
+  done
+  exit 0
+fi
+exit 0
+"#;
+
+struct World {
+    tmp: tempfile::TempDir,
+}
+
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let began = Instant::now();
+    while !done() {
+        assert!(began.elapsed() < GUARD, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+impl World {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        for dir in ["bin", "run", "p", "log"] {
+            fs::create_dir(tmp.path().join(dir)).expect("dir");
+        }
+        fs::set_permissions(tmp.path().join("run"), fs::Permissions::from_mode(0o700))
+            .expect("chmod");
+        let world = Self { tmp };
+        // Any free port: tests run in parallel.
+        world.config("[proxy]\nport = 0\n");
+        world
+    }
+
+    fn root(&self) -> &Path {
+        self.tmp.path()
+    }
+
+    fn project(&self) -> PathBuf {
+        self.root().join("p")
+    }
+
+    fn dir(&self) -> ProjectDir {
+        ProjectDir::new(self.project())
+    }
+
+    fn fake_browser(&self) -> PathBuf {
+        let path = self.root().join("bin/chromium");
+        fs::write(&path, FAKE_BROWSER).expect("write");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+        path
+    }
+
+    /// The binary with a private HOME and XDG directories (no
+    /// `XDG_CACHE_HOME`: profiles go under `$HOME/.cache/teapot`), `PATH`
+    /// the test's own `bin` then the system's (for `sh`, `sed`, `curl`),
+    /// and the project given.
+    fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_teapot"));
+        let path = format!("{}:/usr/bin:/bin", self.root().join("bin").display());
+        // `--project` first: after `run --` it would be the command's.
+        cmd.arg("--project")
+            .arg(self.project())
+            .args(args)
+            .env("HOME", self.root())
+            .env("PATH", path)
+            .env("XDG_RUNTIME_DIR", self.root().join("run"))
+            .env("XDG_DATA_HOME", self.root().join("data"))
+            .env("XDG_STATE_HOME", self.root().join("state"))
+            .env("FAKE_BROWSER_LOG", self.root().join("log"))
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("PLAYWRIGHT_BROWSERS_PATH")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("TEAPOT_PASS")
+            .env_remove("TEAPOT_FORMAT")
+            .env_remove("TEAPOT_PLAYPEN")
+            .env_remove("TEAPOT_ENFORCED")
+            .env_remove("TEAPOT_DETACHED")
+            .env_remove("SSL_CERT_FILE")
+            .env_remove("NO_COLOR")
+            .current_dir(self.root())
+            .stdin(Stdio::null());
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().expect("teapot runs")
+    }
+
+    fn config(&self, text: &str) {
+        let store = self.project().join(".teapot");
+        fs::create_dir_all(&store).expect("store dir");
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).expect("chmod");
+        fs::write(store.join("config.toml"), text).expect("config");
+    }
+
+    /// The one recorded run of the fake browser.
+    fn log(&self, file: &str) -> String {
+        let runs: Vec<PathBuf> = fs::read_dir(self.root().join("log"))
+            .expect("log")
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        fs::read_to_string(runs[0].join(file)).unwrap_or_default()
+    }
+
+    fn profiles(&self) -> PathBuf {
+        self.root().join(".cache/teapot/browser-profiles")
+    }
+
+    fn engine_gone(&self) {
+        assert_eq!(
+            EngineLock::holder(&self.dir().lock_path()).expect("lock readable"),
+            None,
+            "an engine still holds the project"
+        );
+    }
+
+    fn leftovers(&self) -> Vec<String> {
+        let needle = self.root().to_string_lossy().into_owned();
+        let me = std::process::id().to_string();
+        let mut out = Vec::new();
+        for entry in fs::read_dir("/proc").expect("proc").flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.bytes().all(|b| b.is_ascii_digit()) || name == me {
+                continue;
+            }
+            let Ok(raw) = fs::read(entry.path().join("cmdline")) else {
+                continue;
+            };
+            let line = String::from_utf8_lossy(&raw).replace('\0', " ");
+            if line.contains(&needle) && !line.trim().is_empty() {
+                out.push(format!("{name}: {line}"));
+            }
+        }
+        out
+    }
+
+    fn assert_no_leftovers(&self) {
+        wait_for("no process of the test left", || {
+            self.leftovers().is_empty()
+        });
+    }
+}
+
+/// Every JSON line of `text`.
+fn json_lines(text: &str) -> Vec<Value> {
+    text.lines()
+        .filter(|l| l.starts_with('{'))
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
+        .collect()
+}
+
+fn ca_pin(world: &World) -> String {
+    let out = world.run(&["ca", "show", "--json"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let value = json_lines(&stdout(&out)).pop().expect("envelope");
+    let pin = value
+        .pointer("/ca/spki_pin")
+        .or_else(|| value.pointer("/ca/certificate/spki_pin"))
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("no spki_pin in {value:#}"));
+    pin.to_owned()
+}
+
+#[test]
+fn headless_browser_starts_an_engine_loads_through_it_and_leaves_nothing() {
+    let world = World::new();
+    let exe = world.fake_browser();
+    let out = world.run(&["browser", "--headless", "https://fake.test/", "--json"]);
+    assert_eq!(code(&out), 0, "{}\n{}", stdout(&out), stderr(&out));
+    // One stream item (the launch), then the one final envelope.
+    let lines = json_lines(&stdout(&out));
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    let launched = &lines[0];
+    let result = &lines[1]["browser"];
+    assert_eq!(result["launched"], *launched);
+    assert_eq!(result["page"]["title"], "fake page");
+    assert_eq!(result["page"]["error"], Value::Null);
+    assert_eq!(result["ended_by"], "teapot");
+    assert_eq!(result["profile_removed"], true);
+    assert_eq!(result["engine_started"], true);
+    assert_eq!(launched["found_by"], "path");
+    assert_eq!(launched["executable"], exe.display().to_string());
+
+    // The exact flags, recorded by the browser itself.
+    let argv: Vec<String> = world.log("argv").lines().map(str::to_owned).collect();
+    assert_eq!(argv[0], exe.display().to_string(), "exec'd, not wrapped");
+    let launch_args: Vec<String> = serde_json::from_value(launched["args"].clone()).expect("args");
+    assert_eq!(argv[1..], launch_args[..]);
+    let profile = PathBuf::from(launched["profile"].as_str().expect("profile"));
+    assert!(
+        profile.starts_with(world.profiles()),
+        "{}",
+        profile.display()
+    );
+    let proxy = launched["proxy"].as_str().expect("proxy");
+    assert!(proxy.starts_with("http://127.0.0.1:"), "{proxy}");
+    let pin = ca_pin(&world);
+    assert_eq!(launched["spki_pin"], pin);
+    let expected: Vec<String> = [
+        "--remote-debugging-pipe".to_owned(),
+        format!("--user-data-dir={}", profile.join("profile").display()),
+        format!("--proxy-server={proxy}"),
+        "--proxy-bypass-list=<-loopback>".to_owned(),
+        format!("--ignore-certificate-errors-spki-list={pin}"),
+        "--webrtc-ip-handling-policy=disable_non_proxied_udp".to_owned(),
+        "--disable-background-networking".to_owned(),
+        "--disable-component-update".to_owned(),
+        "--disable-sync".to_owned(),
+        "--no-first-run".to_owned(),
+        "--no-default-browser-check".to_owned(),
+        "--disable-default-apps".to_owned(),
+        "--disable-domain-reliability".to_owned(),
+        "--disable-client-side-phishing-detection".to_owned(),
+        "--metrics-recording-only".to_owned(),
+        "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1".to_owned(),
+        "--disable-quic".to_owned(),
+        "--disable-features=DnsOverHttps,OptimizationHints,MediaRouter,Translate,WebRtcHideLocalIpsWithMdns".to_owned(),
+        "--headless=new".to_owned(),
+        "--disable-gpu".to_owned(),
+        "https://fake.test/".to_owned(),
+    ]
+    .into();
+    assert_eq!(argv[1..], expected[..]);
+    for arg in &argv {
+        let name = arg.split('=').next().unwrap_or("");
+        assert!(!SANDBOX_OFF.contains(&name), "{arg}");
+    }
+
+    // fds 3 and 4 are the DevTools pipes; the profile tree was 0700; the
+    // browser's HOME and XDG directories are inside it; no display.
+    let fds = world.log("fds");
+    assert_eq!(
+        fds.lines().filter(|l| l.starts_with("pipe:")).count(),
+        2,
+        "{fds}"
+    );
+    for line in world.log("modes").lines() {
+        let (mode, path) = line.split_once(' ').expect("mode path");
+        if !path.ends_with("/owner") {
+            assert_eq!(mode, "700", "{line}");
+        }
+    }
+    let env = world.log("env");
+    for (name, sub) in [
+        ("HOME", "home"),
+        ("XDG_CONFIG_HOME", "config"),
+        ("XDG_CACHE_HOME", "cache"),
+        ("XDG_DATA_HOME", "data"),
+    ] {
+        let want = format!("{name}={}", profile.join(sub).display());
+        assert!(env.lines().any(|l| l == want), "{want} not in {env}");
+    }
+    assert!(!env.lines().any(|l| l.starts_with("DISPLAY=")));
+
+    // The profile is gone, the engine this command started is stopped, and
+    // no process is left.
+    assert!(fs::symlink_metadata(&profile).is_err(), "profile left");
+    assert_eq!(
+        fs::read_dir(world.profiles()).expect("profiles").count(),
+        0,
+        "profiles left"
+    );
+    world.engine_gone();
+    world.assert_no_leftovers();
+}
+
+#[test]
+fn headed_browser_reuses_a_running_engine_and_keeps_it() {
+    let world = World::new();
+    world.fake_browser();
+    // The engine has a display (the browser takes the engine's).
+    let out = world
+        .command(&["proxy", "start", "--detach", "--json"])
+        .env("DISPLAY", ":99")
+        .output()
+        .expect("start");
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let engine = json_lines(&stdout(&out)).pop().expect("envelope")["proxy"]["engine"].clone();
+
+    let out = world.run(&["browser", "https://fake.test/", "--json"]);
+    assert_eq!(code(&out), 0, "{}\n{}", stdout(&out), stderr(&out));
+    let result = json_lines(&stdout(&out)).pop().expect("envelope")["browser"].clone();
+    assert_eq!(result["ended_by"], "browser");
+    assert_eq!(result["engine_started"], false);
+    assert_eq!(result["profile_removed"], true);
+    assert_eq!(
+        result["launched"]["proxy"],
+        format!("http://{}", engine["listener"].as_str().expect("listener"))
+    );
+    let argv = world.log("argv");
+    assert!(!argv.lines().any(|l| l.starts_with("--headless")), "{argv}");
+    assert_eq!(argv.lines().last(), Some("https://fake.test/"));
+    assert!(world.log("env").lines().any(|l| l == "DISPLAY=:99"));
+
+    // The engine is still there; stop it.
+    assert!(
+        EngineLock::holder(&world.dir().lock_path())
+            .expect("lock")
+            .is_some()
+    );
+    let out = world.run(&["proxy", "stop"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    world.engine_gone();
+    world.assert_no_leftovers();
+}
+
+#[test]
+fn project_browser_config_needs_approval_and_sandbox_switches_are_refused() {
+    let world = World::new();
+    let exe = world.fake_browser();
+    world.config(&format!(
+        "[proxy]\nport = 0\n[browser]\npath = \"{}\"\n",
+        exe.display()
+    ));
+    let out = world.run(&["browser", "--headless", "https://fake.test/", "--json"]);
+    assert_eq!(code(&out), 4, "{}\n{}", stdout(&out), stderr(&out));
+    let error = json_lines(&stderr(&out)).pop().expect("error");
+    assert_eq!(
+        error["error"]["reason"], "browser-config-not-approved",
+        "{error:#}"
+    );
+    assert!(
+        error["error"]["fix"]
+            .as_str()
+            .is_some_and(|f| f.contains("--approve-config")),
+        "{error:#}"
+    );
+    // Approving needs a person: with no terminal it is refused.
+    let out = world.run(&[
+        "browser",
+        "--headless",
+        "--approve-config",
+        "https://fake.test/",
+    ]);
+    assert_eq!(code(&out), 4, "{}", stderr(&out));
+    assert!(!world.root().join("state/teapot/approvals").exists());
+    // Nothing ran, and the engine started for the attempts is gone.
+    assert_eq!(
+        fs::read_dir(world.root().join("log")).expect("log").count(),
+        0
+    );
+    world.engine_gone();
+
+    // A sandbox switch in browser.args is refused by config itself.
+    world.config("[proxy]\nport = 0\n[browser]\nargs = [\"--no-sandbox\"]\n");
+    let out = world.run(&["browser", "--headless", "https://fake.test/", "--json"]);
+    assert_ne!(code(&out), 0);
+    assert!(stderr(&out).contains("sandbox"), "{}", stderr(&out));
+    assert_eq!(
+        fs::read_dir(world.root().join("log")).expect("log").count(),
+        0
+    );
+    world.engine_gone();
+    world.assert_no_leftovers();
+}
+
+#[test]
+fn no_browser_found_is_exit_2_with_the_fix() {
+    let world = World::new();
+    let out = world
+        .command(&["browser", "--headless", "https://fake.test/", "--json"])
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .expect("runs");
+    // This machine may have a browser in /usr/bin; only check when not.
+    let error = json_lines(&stderr(&out)).pop();
+    if let Some(error) = error.filter(|e| e["error"]["reason"] == "browser-not-found") {
+        assert_eq!(code(&out), 2);
+        assert!(
+            error["error"]["fix"]
+                .as_str()
+                .is_some_and(|f| f.contains("browser.path"))
+        );
+    }
+    world.engine_gone();
+    world.assert_no_leftovers();
+}
+
+/// The run envelope `teapot run --json` leaves on standard error.
+fn run_result(out: &Output) -> Value {
+    json_lines(&stderr(out))
+        .into_iter()
+        .rev()
+        .find(|v| v.get("run").is_some())
+        .unwrap_or_else(|| panic!("no run envelope: {}", stderr(out)))["run"]
+        .clone()
+}
+
+#[test]
+fn run_sets_the_variables_for_the_child_only_and_passes_its_exit_status() {
+    let world = World::new();
+    let dump = world.root().join("child.env");
+    let script = format!("env > {}; echo out; exit 7", dump.display());
+    let out = world
+        .command(&["run", "--json", "--", "/bin/sh", "-c", &script])
+        .env("NO_PROXY", "example.com")
+        .env("no_proxy", "example.com")
+        .output()
+        .expect("runs");
+    assert_eq!(code(&out), 7, "{}", stderr(&out));
+    // The child owns standard output; teapot's result is on standard error.
+    assert_eq!(stdout(&out), "out\n");
+    let result = run_result(&out);
+    assert_eq!(result["exit_code"], 7);
+    assert_eq!(result["engine_started"], true);
+    let proxy = result["proxy"].as_str().expect("proxy").to_owned();
+    let ca = result["ca_file"].as_str().expect("ca").to_owned();
+    assert!(proxy.starts_with("http://127.0.0.1:"), "{proxy}");
+    assert_eq!(
+        Path::new(&ca),
+        world.root().join("data/teapot/ca/teapot-ca.pem")
+    );
+
+    let env = fs::read_to_string(&dump).expect("child env");
+    for name in ["http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY"] {
+        assert!(
+            env.lines().any(|l| l == format!("{name}={proxy}")),
+            "{name} in {env}"
+        );
+    }
+    for name in [
+        "SSL_CERT_FILE",
+        "CURL_CA_BUNDLE",
+        "REQUESTS_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+    ] {
+        assert!(
+            env.lines().any(|l| l == format!("{name}={ca}")),
+            "{name} in {env}"
+        );
+    }
+    assert!(
+        !env.lines()
+            .any(|l| l.starts_with("NO_PROXY=") || l.starts_with("no_proxy=")),
+        "{env}"
+    );
+    // teapot's own environment is untouched: the engine it started is gone
+    // and the child's variables named nothing teapot uses afterwards.
+    world.engine_gone();
+    world.assert_no_leftovers();
+}
+
+#[test]
+fn run_reports_signals_as_128_plus_and_passes_sigterm_on() {
+    let world = World::new();
+    let out = world.run(&["run", "--", "/bin/sh", "-c", "kill -TERM $$"]);
+    assert_eq!(code(&out), 143, "{}", stderr(&out));
+
+    // A long command, and SIGTERM to teapot: passed on, the command ends.
+    let marker = world.root().join("started");
+    let script = format!("touch {}; exec sleep 30", marker.display());
+    let mut child = world
+        .command(&["run", "--json", "--", "/bin/sh", "-c", &script])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    wait_for("the command to start", || marker.exists());
+    let pid = child.id().to_string();
+    let killed = Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .expect("kill");
+    assert!(killed.success());
+    let began = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait") {
+            break status;
+        }
+        assert!(began.elapsed() < GUARD, "teapot run did not end");
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let mut err = String::new();
+    if let Some(mut e) = child.stderr.take() {
+        let _ = e.read_to_string(&mut err);
+    }
+    assert_eq!(status.code(), Some(143), "{err}");
+    assert!(err.contains("\"signal\":15"), "{err}");
+    world.engine_gone();
+    world.assert_no_leftovers();
+}
+
+#[test]
+fn run_curl_over_https_is_captured() {
+    if Command::new("curl").arg("--version").output().is_err() {
+        eprintln!("curl is not installed; skipped");
+        return;
+    }
+    let world = World::new();
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let origin = testbed.https_addr();
+    // The engine verifies the origin against the testbed's CA.
+    let testbed_ca = world.root().join("testbed-ca.pem");
+    fs::write(&testbed_ca, testbed.ca_pem()).expect("ca");
+    let url = format!("https://{origin}/hello");
+    let out = world
+        .command(&["run", "--", "curl", "-sS", "--max-time", "30", &url])
+        .env("SSL_CERT_FILE", &testbed_ca)
+        .output()
+        .expect("runs");
+    assert_eq!(code(&out), 0, "{}\n{}", stdout(&out), stderr(&out));
+    assert!(!stdout(&out).is_empty(), "{}", stderr(&out));
+    testbed.shutdown();
+
+    // The flow is in the store.
+    let conn = teapot_store::open::open_read(&world.dir()).expect("open");
+    let (count, scheme, status): (i64, Option<String>, Option<i64>) = conn
+        .query_row(
+            "SELECT count(*), max(scheme), max(status) FROM flows WHERE port = ?1",
+            [i64::from(origin.port())],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .expect("query");
+    assert_eq!(
+        (count, scheme.as_deref(), status),
+        (1, Some("https"), Some(200))
+    );
+    world.engine_gone();
+    world.assert_no_leftovers();
+}
+
+/// A real Chromium, headless: the page loads through the proxy with no
+/// certificate error, the renderers run seccomp mode 2, the profile is
+/// gone, and nothing is written under `$HOME/.config`. Run with
+/// `cargo test -p teapot --test cli browser::real -- --ignored`; it uses
+/// Playwright's Chromium (`$PLAYWRIGHT_BROWSERS_PATH` or
+/// `~/.cache/ms-playwright`) or one on `PATH`.
+#[test]
+#[ignore = "drives a real Chromium"]
+fn real_chromium_loads_a_page_with_its_sandbox_on() {
+    let world = World::new();
+    let real_home = std::env::var_os("HOME").map(PathBuf::from).expect("HOME");
+    let playwright = std::env::var_os("PLAYWRIGHT_BROWSERS_PATH")
+        .map_or_else(|| real_home.join(".cache/ms-playwright"), PathBuf::from);
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let testbed_ca = world.root().join("testbed-ca.pem");
+    fs::write(&testbed_ca, testbed.ca_pem()).expect("ca");
+    let url = format!("https://{}/hello", testbed.https_addr());
+    let path = format!(
+        "{}:{}",
+        world.root().join("bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = world
+        .command(&["browser", "--headless", &url, "--json"])
+        .env("PATH", path)
+        .env("PLAYWRIGHT_BROWSERS_PATH", &playwright)
+        .env("SSL_CERT_FILE", &testbed_ca)
+        .env_remove("FAKE_BROWSER_LOG")
+        .output()
+        .expect("runs");
+    testbed.shutdown();
+    assert_eq!(code(&out), 0, "{}\n{}", stdout(&out), stderr(&out));
+    let result = json_lines(&stdout(&out)).pop().expect("envelope")["browser"].clone();
+    eprintln!("{result:#}");
+    assert_eq!(result["page"]["error"], Value::Null, "{result:#}");
+    assert!(
+        result["page"]["href"]
+            .as_str()
+            .is_some_and(|h| h.starts_with("https://"))
+    );
+    assert_eq!(result["sandbox"]["verified"], true, "{result:#}");
+    assert!(
+        result["sandbox"]["renderers"]
+            .as_array()
+            .is_some_and(|r| !r.is_empty() && r.iter().all(|r| r["seccomp"] == 2)),
+        "{result:#}"
+    );
+    assert_eq!(result["profile_removed"], true);
+    let profile = PathBuf::from(result["launched"]["profile"].as_str().expect("profile"));
+    assert!(fs::symlink_metadata(&profile).is_err());
+    // Nothing under the test HOME's .config (crashpad, NSS) or .pki.
+    assert!(
+        !world.root().join(".config").exists(),
+        ".config was written"
+    );
+    assert!(!world.root().join(".pki").exists(), ".pki was written");
+    // The flow of the page is captured.
+    let conn = teapot_store::open::open_read(&world.dir()).expect("open");
+    let count: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM flows WHERE scheme = 'https'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("query");
+    assert!(count >= 1, "no https flow captured");
+    world.engine_gone();
+    world.assert_no_leftovers();
+}

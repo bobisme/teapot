@@ -729,7 +729,9 @@ fn every_check_has_a_distinct_name_and_the_ids_are_the_documented_ones() {
             "pass",
             "disk",
             "playpen",
-            "fds"
+            "fds",
+            "browser",
+            "browser-sandbox"
         ]
     );
 }

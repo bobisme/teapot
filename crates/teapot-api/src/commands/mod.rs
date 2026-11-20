@@ -71,7 +71,8 @@ pub const ALL: &[Describe] = &[
     CommandInfo::of::<projects::ProjectsBackup>,
     CommandInfo::of::<projects::ProjectsVerify>,
     // bn-1a5: browser, run.
-
+    CommandInfo::of_streaming::<browser::Browser>,
+    CommandInfo::of::<run::Run>,
     // bn-2sw: doctor.
     CommandInfo::of::<doctor::Doctor>,
     // bn-2nv: guide, schema.

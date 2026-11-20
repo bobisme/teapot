@@ -344,10 +344,15 @@ impl Parsed<'_> {
                     .with_fix(format!("teapot {words} --help")));
                 }
                 _ => {
-                    let fix = catalog.taking(name).next().map_or_else(
-                        || format!("teapot {words} --help"),
-                        |i| format!("teapot {} {flag} ...", i.spec().words()),
-                    );
+                    // `proxy start` first: `browser` and `run` (bn-1a5)
+                    // take these flags too but are not what to suggest.
+                    let fix = catalog
+                        .taking(name)
+                        .min_by_key(|i| i.name() != teapot_api::commands::proxy::START)
+                        .map_or_else(
+                            || format!("teapot {words} --help"),
+                            |i| format!("teapot {} {flag} ...", i.spec().words()),
+                        );
                     return Err(CommandError::usage(
                         reason::UNKNOWN_ARGUMENT,
                         format!(
