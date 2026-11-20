@@ -1,0 +1,48 @@
+ teapot  proxy ?  intercept -  session -
+ Flows
+
+
+
+
+
+
+
+                                      ┌Help──────────────────────────────────────────────────────────────────────────────┐
+                                      │ Keys                                                                             │
+                                      │ q       Quit teapot                                                              │
+                                      │ Ctrl+c  Quit teapot                                                              │
+                                      │ Ctrl+x  Stop every job and send teapot started                                   │
+                                      │ r       Replay the selected flow                                                 │
+                                      │ f       Filter the flow list                                                     │
+                                      │ /       Search flows                                                             │
+                                      │ :       Open the command line                                                    │
+                                      │ Ctrl+p  Open the command palette                                                 │
+                                      │ ?       Show the keys that work here                                             │
+                                      │ L       Show the in-app log                                                      │
+                                      │ e       Edit the selected request and send it                                    │
+                                      │ i       Open the intercept queue                                                 │
+                                      │                                                                                  │
+                                      │ The same from a shell or an agent                                                │
+                                      │ teapot flows list         the same table; --filter, --limit                      │
+                                      │ teapot flows show <id>    one flow's request and response                        │
+                                      │ teapot flows tail         stream new flows as they finish                        │
+                                      │ teapot flows replay <id>  send a flow again                                      │
+                                      │ teapot guide inspect      the walkthrough for reading traffic                    │
+                                      │ teapot stop               halt every job and send                                │
+                                      │ teapot guide              all walkthroughs                                       │
+                                      │                                                                                  │
+                                      │ Terminals                                                                        │
+                                      │ Under tmux, screen, zellij and the WezTerm mux synchronized output is            │
+                                      │ off, so some tearing is expected.                                                │
+                                      │                                                                                  │
+                                      │ Esc closes                                                                       │
+                                      └──────────────────────────────────────────────────────────────────────────────────┘
+
+
+
+
+
+
+
+
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  : command  Ctrl+p palette  ? help  L log  e edit  i intercept

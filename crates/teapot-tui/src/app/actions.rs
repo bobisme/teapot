@@ -216,10 +216,14 @@ pub const ACTIONS: &[ActionDef] = &[
         .hint("palette")
         .help("Open the command palette"),
     // bn-pcp: help and log view.
-    ActionDef::pending("help.open", "bn-pcp")
+    ActionDef::ui("help.open", crate::overlays::help::open)
         .keys(&[(GLOBAL, "?")])
         .hint("help")
         .help("Show the keys that work here"),
+    ActionDef::ui("log.open", crate::overlays::log_view::open)
+        .keys(&[(GLOBAL, "L")])
+        .hint("log")
+        .help("Show the in-app log"),
     // bn-14o: request editor.
     ActionDef::pending("editor.open", "bn-14o")
         .keys(&[(FLOWS, "e")])
