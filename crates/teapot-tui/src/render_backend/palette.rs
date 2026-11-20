@@ -1,3 +1,207 @@
-//! `CommandPalette`, `ActionItem`, `PaletteAction`.
+//! The command palette widget (`CommandPalette`, `ActionItem`,
+//! `PaletteAction`) behind teapot's types.
 //!
-//! Owner: bn-fh0. Stub from bn-1apv (notes/m2-layout.md); nothing is implemented yet.
+//! [`Palette`] holds a list of [`PaletteItem`]s and a query; typing narrows
+//! and ranks them (fuzzy: exact, prefix, word starts, substring, then
+//! scattered letters), Up/Down/PageUp/PageDown/Home/End move the selection,
+//! Enter gives [`PaletteChoice::Execute`] with the selected item's id and
+//! Escape gives [`PaletteChoice::Dismiss`]. What the ids mean is the owner's
+//! business (`overlays::palette` maps them to registry commands and UI
+//! actions).
+//!
+//! Owner: bn-fh0.
+
+use ftui_widgets::Widget as _;
+use ftui_widgets::command_palette::{ActionItem, CommandPalette, PaletteAction};
+
+use super::event::{self, Event};
+use super::surface::{Rect, Surface};
+
+/// One entry of the palette.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaletteItem {
+    /// What [`PaletteChoice::Execute`] returns for it.
+    pub id: String,
+    /// What is shown and searched.
+    pub title: String,
+    /// A muted note (a command's summary, a key).
+    pub description: String,
+    /// A short badge in front of the title (`cmd`, `key`).
+    pub category: String,
+}
+
+/// What a key in the palette decided.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaletteChoice {
+    /// Enter on the item with this id.
+    Execute(String),
+    /// Escape.
+    Dismiss,
+}
+
+/// Most characters a query keeps (a paste is cut there).
+pub const MAX_QUERY: usize = 256;
+
+/// An open palette. See the module docs.
+#[derive(Debug)]
+pub struct Palette {
+    inner: CommandPalette,
+}
+
+impl Palette {
+    /// A palette titled `title` over `items`, open, with an empty query and
+    /// at most `rows` results shown at a time.
+    #[must_use]
+    pub fn new(title: &str, items: Vec<PaletteItem>, rows: usize) -> Self {
+        let mut inner = CommandPalette::new()
+            .with_title(format!(" {title} "))
+            .with_max_visible(rows.max(1));
+        inner.replace_actions(
+            items
+                .into_iter()
+                .map(|i| {
+                    let mut item = ActionItem::new(i.id, i.title);
+                    if !i.description.is_empty() {
+                        item = item.with_description(i.description);
+                    }
+                    if !i.category.is_empty() {
+                        item = item.with_category(i.category);
+                    }
+                    item
+                })
+                .collect(),
+        );
+        inner.open();
+        Self { inner }
+    }
+
+    /// Gives a key or paste event to the palette. `None` while it stays open.
+    pub fn handle(&mut self, event: &Event) -> Option<PaletteChoice> {
+        match event {
+            Event::Paste(text) => {
+                let mut query = self.inner.query().to_owned();
+                query.extend(text.chars().filter(|c| !c.is_control()));
+                let query: String = query.chars().take(MAX_QUERY).collect();
+                self.inner.set_query(query);
+                None
+            }
+            Event::Key(_) => {
+                if self.inner.query().chars().count() >= MAX_QUERY
+                    && matches!(event, Event::Key(k) if k.typed().is_some())
+                {
+                    return None;
+                }
+                let raw = event::to_ftui(event)?;
+                match self.inner.handle_event(&raw)? {
+                    PaletteAction::Execute(id) => Some(PaletteChoice::Execute(id)),
+                    PaletteAction::Dismiss => Some(PaletteChoice::Dismiss),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The query typed so far.
+    #[must_use]
+    pub fn query(&self) -> &str {
+        self.inner.query()
+    }
+
+    /// Replaces the query.
+    pub fn set_query(&mut self, query: &str) {
+        self.inner
+            .set_query(query.chars().take(MAX_QUERY).collect::<String>());
+    }
+
+    /// How many items the palette holds.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner.action_count()
+    }
+
+    /// Whether the palette holds no items.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The ids of the items that match the query, best first.
+    #[must_use]
+    pub fn results(&self) -> Vec<String> {
+        self.inner.results().map(|m| m.action.id.clone()).collect()
+    }
+
+    /// The id of the selected item.
+    #[must_use]
+    pub fn selected(&self) -> Option<&str> {
+        self.inner.selected_action().map(|a| a.id.as_str())
+    }
+
+    /// Draws the palette centred in `area` (a box about three fifths as wide,
+    /// a sixth of the way down), with the cursor in the query.
+    pub fn draw(&self, surface: &mut Surface<'_, '_>, area: Rect) {
+        let area = area.intersection(surface.area());
+        if area.is_empty() {
+            return;
+        }
+        self.inner.render(area.to_ftui(), surface.frame());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render_backend::{Key, KeyCode};
+
+    fn item(id: &str, title: &str) -> PaletteItem {
+        PaletteItem {
+            id: id.into(),
+            title: title.into(),
+            description: String::new(),
+            category: String::new(),
+        }
+    }
+
+    fn palette() -> Palette {
+        Palette::new(
+            "Commands",
+            vec![
+                item("a", "flows list"),
+                item("b", "flows show"),
+                item("c", "scope add"),
+            ],
+            8,
+        )
+    }
+
+    #[test]
+    fn typing_ranks_and_enter_executes_the_selection() {
+        let mut p = palette();
+        assert_eq!(p.len(), 3);
+        assert_eq!(p.results().len(), 3, "an empty query lists everything");
+        for c in "scope".chars() {
+            assert_eq!(p.handle(&Event::Key(Key::char(c))), None);
+        }
+        assert_eq!(p.query(), "scope");
+        assert_eq!(p.selected(), Some("c"));
+        assert_eq!(
+            p.handle(&Event::Key(Key::new(KeyCode::Enter))),
+            Some(PaletteChoice::Execute("c".into()))
+        );
+    }
+
+    #[test]
+    fn down_moves_escape_dismisses_and_paste_is_cleaned() {
+        let mut p = palette();
+        p.handle(&Event::Paste("flows\u{1b}[2J".into()));
+        assert_eq!(p.query(), "flows[2J");
+        p.set_query("flows");
+        let first = p.selected().map(str::to_owned);
+        p.handle(&Event::Key(Key::new(KeyCode::Down)));
+        assert_ne!(p.selected().map(str::to_owned), first);
+        assert_eq!(
+            p.handle(&Event::Key(Key::new(KeyCode::Esc))),
+            Some(PaletteChoice::Dismiss)
+        );
+    }
+}

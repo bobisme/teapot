@@ -430,6 +430,24 @@ pub fn refresh(app: &mut App) -> Cmd<Msg> {
     Cmd::Batch(cmds)
 }
 
+/// Makes `text` the filter in force, as if typed into the bar and kept: for
+/// `:flows list <filter>` (bn-fh0). The text goes into the bar's history.
+///
+/// # Errors
+///
+/// The parse error when `text` is not a filter; nothing changes then.
+pub fn apply(app: &mut App, text: &str) -> Result<Cmd<Msg>, ParseError> {
+    Filter::parse(text)?;
+    {
+        let mut s = app.filter.state.borrow_mut();
+        s.input.set_value(text);
+        s.input.push_history();
+        s.error = None;
+        s.wanted = Some(text.to_owned());
+    }
+    Ok(refresh(app))
+}
+
 /// After each Dirty (`App::update`): learn the hosts of the newest rows and
 /// note how many rows the store holds.
 pub fn on_dirty(app: &mut App) {

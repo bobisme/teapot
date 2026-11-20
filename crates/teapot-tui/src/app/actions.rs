@@ -213,14 +213,29 @@ pub const ACTIONS: &[ActionDef] = &[
     .hint("refilter")
     .help("Run the filter again and rebuild the flow list"),
     // bn-fh0: command line and palette.
-    ActionDef::pending("command.open", "bn-fh0")
-        .keys(&[(GLOBAL, ":")])
-        .hint("command")
-        .help("Open the command line"),
-    ActionDef::pending("palette.open", "bn-fh0")
+    ActionDef::ui(
+        crate::overlays::command_line::OPEN,
+        crate::overlays::command_line::open,
+    )
+    .keys(&[(GLOBAL, ":")])
+    .hint("command")
+    .help("Open the command line"),
+    ActionDef::ui("palette.open", crate::overlays::palette::open)
         .keys(&[(GLOBAL, "Ctrl+p")])
         .hint("palette")
         .help("Open the command palette"),
+    ActionDef::ui(
+        crate::overlays::command_line::RUN,
+        crate::overlays::command_line::run,
+    )
+    .hint("run")
+    .help("Run what the command line sent"),
+    ActionDef::ui(
+        crate::overlays::command_line::CANCEL,
+        crate::overlays::command_line::cancel,
+    )
+    .hint("cancel")
+    .help("Drop the command a dialog was told no about"),
     // bn-pcp: help and log view.
     ActionDef::ui("help.open", crate::overlays::help::open)
         .keys(&[(GLOBAL, "?")])
@@ -414,6 +429,12 @@ pub fn run_call(app: &App, action: ActionId, call: Call) -> Cmd<Msg> {
 /// again with a confirm dialog; everything else is kept for the shell
 /// (`App::last_command`) and logged.
 fn on_done(app: &mut App, done: CommandDone) -> Cmd<Msg> {
+    // bn-fh0: a `:` line's reply opens the result overlay, or asks first.
+    if done.action == crate::overlays::command_line::RUN
+        && crate::overlays::result::on_done(app, &done)
+    {
+        return Cmd::None;
+    }
     if let Err(error) = &done.result
         && error.reason() == reason::CONFIRMATION_REQUIRED
         && done.call.confirmation == Confirmation::None
@@ -430,7 +451,7 @@ fn on_done(app: &mut App, done: CommandDone) -> Cmd<Msg> {
         Ok(_) => tracing::info!("{}: done", done.call.command),
         Err(e) => tracing::warn!("{}: {} ({})", done.call.command, e.message(), e.reason()),
     }
-    // bn-2kd: show it as a toast; bn-fh0: the result overlay for `:`.
+    // bn-2kd: show it as a toast; bn-fh0: the result overlay for `:` (above).
     app.last_command = Some(done);
     Cmd::None
 }

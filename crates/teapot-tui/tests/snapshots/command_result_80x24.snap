@@ -1,0 +1,24 @@
+ teapot  proxy ?  intercept -  session -
+ Flows
+             # Host       Path               St│No flow selected
+                                               │
+                                               │
+  ┌ config set ──────────────────────────────────────────────────────────────┐
+  │ ok                                                                       │
+  │ config:                                                                  │
+  │ {                                                                        │
+  │   "key": "log.level",                                                    │
+  │   "scope": "project",                                                    │
+  │   "value": "warn"                                                        │
+  │ }                                                                        │
+  │                                                                          │
+  │ next:                                                                    │
+  │   Read it back                                                           │
+  │     teapot config get log.level                                          │
+  │ Enter :config get log.level  Esc close  Up/Down scroll                   │
+  └──────────────────────────────────────────────────────────────────────────┘
+                                               │
+                                               │
+
+ config.set: done
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help
