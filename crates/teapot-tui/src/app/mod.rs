@@ -19,7 +19,7 @@ pub mod quit;
 pub mod tick;
 
 use crate::render_backend::{
-    Cmd, Confirm, Event, Key, LogBuffer, Modal, ModalStack, Model, Role, Routed, Surface,
+    Cmd, Confirm, Event, LogBuffer, Modal, ModalStack, Model, Role, Routed, Surface,
 };
 
 /// The app's messages.
@@ -29,7 +29,13 @@ pub enum Msg {
     Event(Event),
     /// Leave the TUI (bn-1cq decides what happens to paused flows first).
     Quit,
-    // bn-1vd: `Action(actions::Action)`, a UI action from a key or the palette.
+    // bn-1vd: a UI action from a key, the palette or the command line.
+    /// Run the action with this id (`actions::ACTIONS`).
+    Action(actions::ActionId),
+    /// The person said yes to the question a destructive command asked.
+    ActionConfirmed(actions::ActionId),
+    /// A registry command an action sent has finished.
+    CommandDone(Box<actions::CommandDone>),
 }
 
 impl From<Event> for Msg {
@@ -49,8 +55,11 @@ pub struct App {
 
     // bn-381: tick state (last input, current period).
 
-    // bn-1vd: the key dispatcher and keymap.
-
+    // bn-1vd: the keymap (defaults plus the user's) with the key dispatcher,
+    // the command client, and the last command's reply.
+    keymap: keymap::Keymap,
+    client: Option<client::SharedClient>,
+    last_command: Option<actions::CommandDone>,
     // bn-2ws: mouse state (drag in progress).
 
     // bn-2kd: shell state (focused view, toasts).
@@ -64,7 +73,69 @@ impl App {
         Self {
             overlays: ModalStack::new(),
             log,
+            // bn-3tu: the view store and bridge handle.
+
+            // bn-381: tick state.
+
+            // bn-1vd: the default keys; the flow table has the focus.
+            keymap: Self::home_keymap(keymap::Keymap::defaults(actions::ACTIONS)),
+            client: None,
+            last_command: None,
+            // bn-2ws: mouse state.
+
+            // bn-2kd: shell state.
         }
+    }
+
+    // bn-1vd: keymap and commands.
+
+    fn home_keymap(mut keymap: keymap::Keymap) -> keymap::Keymap {
+        keymap.keys_mut().set_active(&[actions::FLOWS]);
+        keymap
+    }
+
+    /// Uses `keymap` (the defaults with the user's file on top, see
+    /// [`keymap::Keymap::load_user`]) from now on.
+    #[must_use]
+    pub fn with_keymap(mut self, keymap: keymap::Keymap) -> Self {
+        self.keymap = Self::home_keymap(keymap);
+        self
+    }
+
+    /// Sends the commands of keys and actions through `client`.
+    #[must_use]
+    pub fn with_client(mut self, client: client::SharedClient) -> Self {
+        self.client = Some(client);
+        self
+    }
+
+    /// The keymap: bindings for help and the footer, `resolve` for overlays.
+    #[must_use]
+    pub const fn keymap(&self) -> &keymap::Keymap {
+        &self.keymap
+    }
+
+    /// Why the user's keymap file was not used, if it was not (the shell
+    /// shows it once).
+    #[must_use]
+    pub fn keymap_problem(&self) -> Option<String> {
+        self.keymap.problem().map(|(path, error)| {
+            path.map_or_else(
+                || error.to_string(),
+                |path| format!("{}: {error}", path.display()),
+            )
+        })
+    }
+
+    /// Names the view that has the focus; its keys are active with the
+    /// global ones.
+    pub fn set_context(&mut self, context: &str) {
+        self.keymap.keys_mut().set_active(&[context]);
+    }
+
+    /// The reply of the last command an action sent, once.
+    pub const fn take_command(&mut self) -> Option<actions::CommandDone> {
+        self.last_command.take()
     }
 
     /// Opens an overlay on top of the stack.
@@ -95,6 +166,10 @@ impl App {
         reason = "one arm per bone's slot; each bone fills its own"
     )]
     fn on_event(&mut self, event: Event) -> Cmd<Msg> {
+        // bn-1vd: the stop key works in every state, over any overlay.
+        if let Some(cmd) = actions::stop_key(self, &event) {
+            return cmd;
+        }
         match self.overlays.handle(&event) {
             Routed::ToApp => {}
             Routed::Taken(None) => return Cmd::None,
@@ -102,11 +177,13 @@ impl App {
         }
         match event {
             Event::Key(key) => {
-                // bn-1vd: keys — feed the dispatcher; the fallback below goes
-                // when the keymap binds quit.
-                if key == Key::ctrl('c') {
-                    return Cmd::Quit;
+                // bn-1vd: keys — a bound key runs its action; Ctrl-C is
+                // bound to quit in the table.
+                if let Some(cmd) = actions::on_key(self, key) {
+                    return cmd;
                 }
+                // bn-2kd: a key nothing is bound to reaches here, for the
+                // view with the focus.
             }
 
             Event::Mouse(_mouse) => {
@@ -139,6 +216,10 @@ impl Model for App {
         match msg {
             Msg::Event(event) => self.on_event(event),
             Msg::Quit => Cmd::Quit,
+            // bn-1vd: actions and their replies.
+            msg @ (Msg::Action(_) | Msg::ActionConfirmed(_) | Msg::CommandDone(_)) => {
+                actions::update(self, msg)
+            }
         }
     }
 
