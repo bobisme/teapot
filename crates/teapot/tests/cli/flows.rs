@@ -732,3 +732,24 @@ fn flows_help_collapses_the_global_options() {
     assert!(help.contains("state:"), "{help}");
     assert!(help.contains("tag:browser-own"), "{help}");
 }
+
+const RULE_REFUSAL: &str = "refused (out-of-scope): third.example.net is not in scope; fix: teapot scope add third.example.net";
+
+/// bn-1vub: a flow a rule's edit took out of scope is stored in state
+/// `error` with the refusal (as a gate refusal is), so `state:error` finds it.
+#[test]
+fn a_rule_refused_flow_is_in_state_error() {
+    let (_tmp, root) = project(vec![
+        spec("/ok"),
+        Spec {
+            host: "third.example.net",
+            error: Some(RULE_REFUSAL),
+            ..spec("/")
+        },
+    ]);
+    let v = json(&run(&root, &["flows", "list", "state:error", "--json"]));
+    let rows = v["flows"].as_array().expect("rows");
+    assert_eq!(rows.len(), 1, "{v}");
+    assert_eq!(rows[0]["id"], 2, "{v}");
+    assert_eq!(rows[0]["refused"], "out-of-scope", "{v}");
+}

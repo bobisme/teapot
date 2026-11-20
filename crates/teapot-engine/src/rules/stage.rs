@@ -16,7 +16,8 @@
 //! (`gate::scope::check_originated`: spelling, then scope, on every wire
 //! name, the destination and the path). Out of scope, the client gets the
 //! local `403` naming the rule, the host and the `teapot scope add` that
-//! fixes it; the flow is tagged [`RULE_REFUSED_TAG`] and nothing is sent.
+//! fixes it; the flow is tagged [`RULE_REFUSED_TAG`], kept in state `error` with
+//! `refused (<reason>)` as a gate refusal is (bn-1vub), and nothing is sent.
 //! The gate runs the same check again at write time (and the pass check,
 //! which this stage cannot make: the pass's address check needs the
 //! resolved address). What is checked is what would be sent, so a
@@ -140,7 +141,8 @@ impl RulesStage {
                 check_originated(&scope, edit.request(), &facts, edit.destination())
             {
                 edit.tag(RULE_REFUSED_TAG);
-                return StageOutcome::Reply(refuse_edit(&rule.name, &refusal));
+                let text = format!("refused ({}): {}", refusal.code(), refusal.message);
+                return StageOutcome::Refuse(refuse_edit(&rule.name, &refusal), text);
             }
         }
         StageOutcome::Continue
