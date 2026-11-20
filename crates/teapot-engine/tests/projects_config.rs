@@ -61,7 +61,7 @@ impl Running {
         let started = rx
             .recv_timeout(Duration::from_secs(60))
             .expect("the engine started");
-        let registry = engine_registry(started.engine.capture.clone()).expect("registry");
+        let registry = engine_registry(&started.engine).expect("registry");
         Self {
             started,
             thread,

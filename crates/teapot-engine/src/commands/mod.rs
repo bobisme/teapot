@@ -30,8 +30,6 @@ use std::sync::Arc;
 
 use teapot_api::registry::{AuditLog, Registry, RegistryError};
 
-use teapot_store::budget::CaptureHandle;
-
 use crate::engine::EngineCtx;
 
 /// The context of handlers the CLI runs in its own process when no engine runs.
@@ -115,20 +113,26 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     Registry::register::<teapot_api::commands::projects::ProjectsVerify>,
 ];
 
-/// The registry a running engine serves on its control socket. `capture` is
-/// where its audit rows go.
+/// The registry a running engine serves on its control socket. Its audit rows
+/// go through `engine.capture`, carrying the pass in force at `engine.gate`.
 ///
 /// # Errors
 ///
 /// As [`offline_registry`].
-pub fn engine_registry(capture: CaptureHandle) -> Result<Registry<EngineCtx>, RegistryError> {
+pub fn engine_registry(engine: &EngineCtx) -> Result<Registry<EngineCtx>, RegistryError> {
     let mut registry = Registry::new();
     for register in ENGINE {
         register(&mut registry)?;
     }
+    // bn-3p1: while the policy is locked, policy changes are refused (plan 13).
+    registry.add_middleware(engine.policy.middleware(engine.project.clone()));
     // Every state-changing command is recorded in the `events` table, through
     // the store writer (plan 13).
-    registry.add_middleware(AuditLog::new(Arc::new(projects::EngineAudit::new(capture))));
+    let gate = engine.gate.clone();
+    registry.add_middleware(
+        AuditLog::new(Arc::new(projects::EngineAudit::new(engine.capture.clone())))
+            .with_pass(move || crate::policy_lock::pass_in_force(&gate)),
+    );
     Ok(registry)
 }
 
@@ -144,10 +148,15 @@ pub fn offline_registry(project: Option<PathBuf>) -> Result<Registry<Offline>, R
     for register in OFFLINE {
         register(&mut registry)?;
     }
+    // bn-3p1: while a locked engine runs for the project, the same policy
+    // changes are refused here as in the engine (plan 13).
+    registry.add_middleware(crate::policy_lock::offline_middleware(project.clone()));
     // Every mutating command that runs offline is audited into the project's
     // `events` table, whichever bone declared it (plan 13).
-    registry.add_middleware(AuditLog::new(Arc::new(projects::ProjectAudit::new(
-        project,
-    ))));
+    let lookup = project.clone();
+    registry.add_middleware(
+        AuditLog::new(Arc::new(projects::ProjectAudit::new(project)))
+            .with_pass(move || crate::policy_lock::offline_pass(lookup.as_deref())),
+    );
     Ok(registry)
 }

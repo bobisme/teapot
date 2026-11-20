@@ -54,6 +54,9 @@ pub struct HealthSnapshot {
     pub log: Option<LogStatus>,
     /// Numbers other bones add.
     pub pending: Pending,
+    /// The policy lock (bn-3p1); set by the engine, `None` in a bare
+    /// snapshot.
+    pub policy_lock: Option<crate::policy_lock::LockStatus>,
 }
 
 /// Numbers whose source is not built yet; each is `null` until its bone
@@ -286,6 +289,7 @@ impl HealthSnapshot {
             },
             log: sources.log,
             pending: Pending::default(),
+            policy_lock: None,
         }
     }
 }

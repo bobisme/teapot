@@ -6,7 +6,10 @@
 //! no socket file and no held lock behind:
 //!
 //! 1. Read `[proxy]`, `[hosts]`, `[writer]`, `[budget]` and `[log]` from `config.toml`
-//!    (a plain read; nothing is created).
+//!    (a plain read; nothing is created). Then the pass this run names
+//!    (`--pass`, `TEAPOT_PASS`, `[pass] path`), its gate, and the policy lock
+//!    they set (`crate::policy_lock`, bn-3p1): fixed here for the engine's
+//!    life.
 //! 2. Build the runtime with the configured worker count and refuse the
 //!    timer-fallback reactor (`runtime::build`).
 //! 3. Load the per-install CA, or create it on first start
@@ -15,7 +18,9 @@
 //!    mode, foreign owner) stops start-up with nothing to undo, and a CA
 //!    created here is kept for the next start.
 //! 4. Take the project: [`ProjectDir::acquire`] under the engine lock, with a
-//!    fresh random engine instance ID. Migrations run under the lock.
+//!    fresh random engine instance ID. Migrations run under the lock. A locked
+//!    engine then writes `.teapot/policy-lock.json`, so the CLI refuses
+//!    policy changes offline too; it is removed just before the lock goes.
 //! 5. Logging, when [`EngineOptions::log`] asks for it (bn-1du): the file is
 //!    keyed by project ID, so only the lock holder writes it, and everything
 //!    after this step is logged.
@@ -70,6 +75,7 @@ use teapot_store::budget::{
 use teapot_store::config::budget::{BadBudgetConfig, Budget};
 use teapot_store::config::hosts::Hosts;
 use teapot_store::config::log::{BadLogConfig, Log};
+use teapot_store::config::pass::Pass as PassConfig;
 use teapot_store::config::proxy::{Proxy, ProxyConfigError, ProxySettings};
 use teapot_store::config::writer::{BadWriterConfig, Writer};
 use teapot_store::config::{Config, ConfigError};
@@ -85,6 +91,7 @@ use crate::capture::bus::{BusConfig, EngineEvent, EventBus};
 use crate::clock::{SharedClock, SystemClock};
 use crate::commands::ca::CaHost;
 use crate::dispatch::{ConnContext, ConnSettings, Dispatcher, MinterSlot};
+use crate::gate::{self, Gate, GateSettings};
 use crate::listener::{
     self, Exposure, ListenError, ListenSpec, ListenerStats, RegionMode, ServeConfig, ServeError,
     ServeReport,
@@ -92,6 +99,7 @@ use crate::listener::{
 use crate::obs::counters::Counters;
 use crate::obs::log::{LogError, LogHandle, LogOptions};
 use crate::obs::status::{self, HealthSnapshot};
+use crate::policy_lock::{PolicyLock, StartPolicy, pass_in_force};
 use crate::runtime::{self, RuntimeError, RuntimeReport, RuntimeSettings};
 use crate::upstream::dial::TcpDialer;
 use crate::upstream::resolve::{Resolve, ResolveError, Resolved};
@@ -121,6 +129,9 @@ pub struct EngineOptions {
     /// down. For tests of the second-signal path only.
     #[doc(hidden)]
     pub linger_before_teardown: Option<Duration>,
+    /// `--pass`, `--enforce`, `--lock-policy` and `--allow-eval`: what the
+    /// policy lock is set from (bn-3p1).
+    pub policy: StartPolicy,
 }
 
 impl EngineOptions {
@@ -138,6 +149,12 @@ impl EngineOptions {
                 stderr: false,
             }),
             linger_before_teardown: None,
+            policy: StartPolicy {
+                pass: None,
+                enforce: false,
+                lock_policy: false,
+                allow_eval: false,
+            },
         }
     }
 }
@@ -264,6 +281,14 @@ impl Started {
         if let Some(log) = &self.log_file {
             lines.push(format!("log {}", log.display()));
         }
+        let policy = &self.engine.policy;
+        if policy.is_locked() {
+            let why: Vec<&str> = policy.reasons().iter().map(|r| r.describe()).collect();
+            lines.push(format!(
+                "policy locked for this engine's life ({})",
+                why.join(", ")
+            ));
+        }
         lines
     }
 }
@@ -312,6 +337,12 @@ pub struct EngineCtx {
     pub log: Option<LogHandle>,
     /// The runtime, for live task counts.
     pub tasks: TaskSource,
+    /// The policy lock, fixed at start (bn-3p1).
+    pub policy: PolicyLock,
+    /// The pass gate loaded at start. bn-3p1 reads it for the pass in force
+    /// (audit rows, the lock report); handing it to connections is the proxy
+    /// loop's (bn-2g9).
+    pub gate: Gate,
 }
 
 /// The runtime handle the task counts of `proxy status` come from.
@@ -362,7 +393,7 @@ impl EngineCtx {
     /// (bn-1du; bn-6vy prints it).
     #[must_use]
     pub fn health(&self) -> HealthSnapshot {
-        HealthSnapshot::new(status::Sources {
+        let mut health = HealthSnapshot::new(status::Sources {
             now: self.clock.now_utc(),
             started_at: self.started_at,
             connections: self.stats.snapshot(),
@@ -371,7 +402,9 @@ impl EngineCtx {
             runtime: &self.runtime,
             tasks: status::task_counts(&self.tasks.0),
             log: self.log.as_ref().map(LogHandle::status),
-        })
+        });
+        health.policy_lock = Some(self.policy.status(pass_in_force(&self.gate)));
+        health
     }
 }
 
@@ -468,6 +501,10 @@ pub enum EngineError {
     /// The capture supervisor (store writer, disk monitor) could not start.
     #[error(transparent)]
     Capture(#[from] SuperviseError),
+    /// A locked engine could not write `.teapot/policy-lock.json`, so the
+    /// CLI could not see the lock (bn-3p1).
+    #[error("cannot record the policy lock for other teapot processes: {0}")]
+    PolicyLock(io::Error),
 }
 
 /// A resolver that knows no name, for tests that must not resolve. The
@@ -519,6 +556,7 @@ pub fn run(
         platform_reactor,
         log,
         linger_before_teardown,
+        policy,
     } = options;
     let clock = SystemClock::shared();
 
@@ -530,6 +568,16 @@ pub fn run(
     let writer = config.section::<Writer>()?.resolve()?;
     let budget = config.section::<Budget>()?.resolve()?;
     let log_config = config.section::<Log>()?.resolve()?;
+    // bn-3p1: the pass this run names, its gate, and the policy lock.
+    let pass_config = config.section::<PassConfig>()?;
+    let pass_location =
+        gate::load::locate(policy.pass.as_deref(), &env, &pass_config, project.root());
+    let gate = gate::load::open(
+        pass_location.as_ref(),
+        GateSettings::from_config(&pass_config, policy.enforce),
+        clock.clone(),
+    );
+    let policy_lock = PolicyLock::at_start(&policy, pass_location.as_ref(), &pass_config);
 
     // 2. Runtime, refusing the fallback reactor.
     let rt = runtime::build(RuntimeSettings {
@@ -555,6 +603,10 @@ pub fn run(
     // 4. The project, under the engine lock.
     let instance = instance_id()?;
     let acquired = project.acquire(&instance)?;
+    // bn-3p1: tell the CLI's own process that this engine's policy is locked.
+    let policy_marker = policy_lock
+        .publish(&project, &instance, pass_in_force(&gate))
+        .map_err(EngineError::PolicyLock)?;
 
     // 5. Logging, keyed by the project, written only by the lock holder.
     let log = log
@@ -637,8 +689,10 @@ pub fn run(
         gc_gate,
         log,
         tasks: TaskSource(rt.runtime.handle()),
+        policy: policy_lock,
+        gate,
     });
-    let registry = Arc::new(crate::commands::engine_registry(capture.clone())?);
+    let registry = Arc::new(crate::commands::engine_registry(&engine_ctx)?);
     let conn_ctx = Arc::new(ConnContext {
         minter,
         capture: Some(capture),
@@ -770,6 +824,7 @@ pub fn run(
     // The runtime stops before the lock is released: nothing of this engine
     // runs once another may start.
     drop(rt);
+    drop(policy_marker);
     drop(acquired);
     result
 }
