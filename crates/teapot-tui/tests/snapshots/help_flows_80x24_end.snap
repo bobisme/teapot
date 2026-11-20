@@ -1,0 +1,24 @@
+ teapot  proxy ?  intercept -  session -
+ ┌Help────────────────────────────────────────────────────────────────────────┐
+ │ f       Filter the flow list                                               │N
+ │                                                                            │
+ │ Everywhere                                                                 │
+ │ q       Quit teapot                                                        │
+ │ Ctrl+x  Stop every job and send teapot started                             │
+ │ ?       Show the keys that work here                                       │
+ │                                                                            │
+ │ The same from a shell or an agent                                          │
+ │ teapot flows list         the same table; --filter, --limit                │
+ │ teapot flows show <id>    one flow's request and response                  │
+ │ teapot flows tail         stream new flows as they finish                  │
+ │ teapot flows replay <id>  send a flow again                                │
+ │ teapot guide inspect      the walkthrough for reading traffic              │
+ │ teapot stop               halt every job and send                          │
+ │ teapot guide              all walkthroughs                                 │
+ │                                                                            │
+ │ Terminals                                                                  │
+ │ Under tmux, screen, zellij and the WezTerm mux synchronized output is      │
+ │ off, so some tearing is expected.                                          │
+ │ ▲ more above  j/k PgUp/PgDn scroll  Esc closes                             │
+ └────────────────────────────────────────────────────────────────────────────┘
+ q quit  Ctrl+x stop  ? help  r replay  f filter
