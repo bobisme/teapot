@@ -1,0 +1,24 @@
+ teapot  proxy ?  intercept -  session -
+ Flows
+             # Host       Path               St│ Request   Response   Timing   N
+                                               │No flow selected
+                                               │
+                                               │
+                                               │
+                                               │
+  ┌Quit teapot───────────────────────────────────────────────────────────────┐
+  │                                                                          │
+  │ Active: 1 paused flow. Stop everything (paused flows are forwarded       │
+  │ unchanged), or leave the engine running in the background?               │
+  │                                                                          │
+  │ [ Stop everything ]  [ Leave running ]                                   │
+  └──────────────────────────────────────────────────────────────────────────┘
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+
+
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move

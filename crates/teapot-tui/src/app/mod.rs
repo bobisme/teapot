@@ -28,8 +28,13 @@ use crate::render_backend::{
 pub enum Msg {
     /// A terminal or engine event.
     Event(Event),
-    /// Leave the TUI (bn-1cq decides what happens to paused flows first).
+    /// Leave the TUI now (`quit` asks first when this TUI owns its engine).
     Quit,
+    // bn-1cq: what the engine has active, for the quit question.
+    /// What is active in the engine this TUI owns arrived.
+    QuitActive(Box<quit::Active>),
+    /// The person answered the quit question.
+    QuitChoice(quit::Choice),
     // bn-1vd: a UI action from a key, the palette or the command line.
     /// Run the action with this id (`actions::ACTIONS`).
     Action(actions::ActionId),
@@ -84,6 +89,9 @@ pub struct App {
 
     // bn-2to: the scope as last listed and the change a dialog confirmed.
     pub(crate) scope: crate::overlays::scope::ScopeHandle,
+
+    // bn-1cq: quit state (does this TUI own its engine, is a check running).
+    quit: quit::State,
 }
 
 impl App {
@@ -120,6 +128,9 @@ impl App {
 
             // bn-2to: the scope dialogs' shared state.
             scope: crate::overlays::scope::ScopeHandle::default(),
+
+            // bn-1cq: an attached TUI until told it owns the engine.
+            quit: quit::State::default(),
         }
     }
 
@@ -296,6 +307,10 @@ impl App {
                 // switch run in `tick::around`, which wraps every event.
 
                 // bn-2kd: age toasts, poll the engine's status.
+                // bn-1cq: a lost terminal or a termination signal quits.
+                if let Some(cmd) = quit::on_tick(self) {
+                    return cmd;
+                }
                 let now = std::time::Instant::now();
                 let dt = self.last_tick.map_or(std::time::Duration::ZERO, |last| {
                     now.saturating_duration_since(last)
@@ -343,6 +358,9 @@ impl Model for App {
             // bn-381: tick bookkeeping around every event.
             Msg::Event(event) => tick::around(self, event, Self::on_event),
             Msg::Quit => Cmd::Quit,
+            // bn-1cq: the quit question and its answer.
+            Msg::QuitActive(active) => quit::on_active(self, &active),
+            Msg::QuitChoice(choice) => quit::on_choice(self, choice),
             // bn-1vd: actions and their replies.
             msg @ (Msg::Action(_) | Msg::ActionConfirmed(_) | Msg::CommandDone(_)) => {
                 // bn-2kd: refusals and the stop report become toasts; the

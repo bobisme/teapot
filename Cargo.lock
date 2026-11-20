@@ -2761,6 +2761,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "signal-hook 0.3.18",
  "teapot-api",
  "teapot-core",
  "teapot-engine",
@@ -2770,6 +2771,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "time",
+ "tracing",
 ]
 
 [[package]]

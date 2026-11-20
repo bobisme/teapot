@@ -24,7 +24,11 @@ teapot-engine.workspace = true
 teapot-store.workspace = true
 # bn-1nb: `teapot` on a terminal opens the TUI (pre-declared by bn-1apv).
 teapot-tui.workspace = true
+# bn-1cq: flags for SIGHUP, SIGINT and SIGTERM, so the TUI survives them.
+signal-hook = "=0.3.18"
 thiserror.workspace = true
+# bn-1cq: the lost-terminal and stop notes go to the engine's log.
+tracing.workspace = true
 time.workspace = true
 
 [dev-dependencies]

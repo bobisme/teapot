@@ -508,8 +508,9 @@ pub const ACTIONS: &[ActionDef] = &[
 pub const PENDING_COMMANDS: &[(&str, &str)] = &[];
 
 /// Quit the program.
-const fn quit(_app: &mut App) -> Cmd<Msg> {
-    Cmd::Msg(Msg::Quit)
+fn quit(app: &mut App) -> Cmd<Msg> {
+    // bn-1cq: an owner TUI asks what is active before it leaves.
+    super::quit::request(app)
 }
 
 /// A command action's result, as `update` receives it.
@@ -530,7 +531,7 @@ pub(super) fn update(app: &mut App, msg: Msg) -> Cmd<Msg> {
         Msg::Action(id) => run(app, id, false),
         Msg::ActionConfirmed(id) => run(app, id, true),
         Msg::CommandDone(done) => on_done(app, *done),
-        Msg::Event(_) | Msg::Quit => Cmd::None,
+        Msg::Event(_) | Msg::Quit | Msg::QuitActive(_) | Msg::QuitChoice(_) => Cmd::None,
     }
 }
 

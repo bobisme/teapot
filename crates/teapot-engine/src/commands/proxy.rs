@@ -880,8 +880,10 @@ fn start_project_error(error: ProjectError) -> CommandError {
     }
 }
 
-/// An engine start failure as a command error, with the fix.
-fn engine_error(error: EngineError) -> CommandError {
+/// An engine start failure as a command error, with the fix (the TUI's
+/// in-process start reports its failures the same way, bn-1cq).
+#[must_use]
+pub fn engine_error(error: EngineError) -> CommandError {
     let message = error.to_string();
     match error {
         EngineError::Project(e) => start_project_error(e),
