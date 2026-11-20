@@ -60,6 +60,7 @@ pub mod browser;
 pub mod budget;
 pub mod hosts;
 pub mod ignore;
+pub mod log;
 pub mod pass;
 pub mod proxy;
 pub mod writer;
@@ -136,6 +137,7 @@ pub static SECTIONS: &[SectionEntry] = &[
     // entry::<browser::Browser>(),    bn-1a5
     entry::<budget::Budget>(), // bn-ndu
     entry::<writer::Writer>(), // bn-2m6
+    entry::<log::Log>(),       // bn-1du
 ];
 
 /// `config.toml` could not be read, validated or written.

@@ -6,6 +6,7 @@ mod connect;
 mod connector;
 mod dispatch;
 mod gate;
+mod obs;
 mod pass_gate;
 mod passthrough;
 mod proxy_behaviour;

@@ -44,7 +44,7 @@
 use std::future::{Future, poll_fn};
 use std::net::SocketAddr;
 use std::pin::pin;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -53,9 +53,13 @@ use teapot_core::codec::event::Event;
 use teapot_core::codec::head::{Feed, Head, HeadParser, MessageKind, TargetForm};
 use teapot_core::codec::limits::Limits;
 use teapot_core::flow::{ConnectionFacts, HttpVersion};
+use teapot_store::budget::CaptureHandle;
+use teapot_store::queue::Sender;
 
 use crate::ca::resolver::Minter;
 use crate::clock::SharedClock;
+use crate::obs::counters::Counters;
+use crate::obs::mask;
 use crate::stream::{
     ClientGone, ConnStream, Position, ReadVerdict, classify_read_error, poll_client_gone,
     read_some, write_all,
@@ -92,12 +96,57 @@ impl ConnSettings {
     }
 }
 
+/// The leaf minter connections use, swappable while they run.
+///
+/// `ca regenerate` puts a minter for the new root here (bn-1du), and every TLS
+/// handshake after that mints under it. Read it once per handshake with
+/// [`MinterSlot::get`] (a read lock and one `Arc` clone); a connection keeps
+/// the minter it took for its whole handshake.
+#[derive(Default)]
+pub struct MinterSlot(RwLock<Option<Arc<Minter>>>);
+
+impl MinterSlot {
+    /// A slot holding `minter`.
+    #[must_use]
+    pub const fn new(minter: Arc<Minter>) -> Self {
+        Self(RwLock::new(Some(minter)))
+    }
+
+    /// The current minter; `None` when the engine runs without a CA (lab
+    /// tests that do not intercept).
+    #[must_use]
+    pub fn get(&self) -> Option<Arc<Minter>> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Puts `minter` in; returns the one it replaces. Connections already
+    /// in a handshake finish with the old one.
+    pub fn replace(&self, minter: Arc<Minter>) -> Option<Arc<Minter>> {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(minter)
+    }
+}
+
+impl std::fmt::Debug for MinterSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("MinterSlot")
+            .field(&self.get().is_some())
+            .finish()
+    }
+}
+
 /// Everything a connection task works with, shared by all connections of a
 /// listener.
 ///
-/// Later bones add their collaborator here as a field: bn-2m6 the store
-/// sender, bn-32s the event bus, bn-3e1 the gate, bn-3as the connector and
-/// pool (which use `resolver` and `dialer`).
+/// Later bones add their collaborator here as a field: bn-32s the event bus,
+/// bn-3e1 the gate, bn-3as the connector and pool (which use `resolver` and
+/// `dialer`). Build it with [`ConnContext::new`] and set the optional parts
+/// with struct update syntax (`ConnContext { capture, ..ConnContext::new(..) }`).
 pub struct ConnContext<R, D> {
     /// The engine's clock (virtual in the lab).
     pub clock: SharedClock,
@@ -105,18 +154,54 @@ pub struct ConnContext<R, D> {
     pub resolver: Arc<R>,
     /// Checked addresses to streams.
     pub dialer: Arc<D>,
-    /// The leaf minter for TLS interception; `None` until the CA is loaded
-    /// at start-up (bn-3cn).
-    pub minter: Option<Arc<Minter>>,
+    /// The leaf minter for TLS interception (bn-3cn takes it per handshake).
+    pub minter: Arc<MinterSlot>,
+    /// Capture to the store: take a sender per flow with
+    /// [`ConnContext::capture_sender`]. `None` in tests without a store.
+    pub capture: Option<CaptureHandle>,
+    /// Health counters (bn-1du).
+    pub counters: Arc<Counters>,
     /// Timeouts and bounds.
     pub settings: ConnSettings,
+}
+
+impl<R, D> ConnContext<R, D> {
+    /// A context with an empty minter slot, no capture and fresh counters.
+    #[must_use]
+    pub fn new(
+        clock: SharedClock,
+        resolver: Arc<R>,
+        dialer: Arc<D>,
+        settings: ConnSettings,
+    ) -> Self {
+        Self {
+            clock,
+            resolver,
+            dialer,
+            minter: Arc::default(),
+            capture: None,
+            counters: Counters::shared(),
+            settings,
+        }
+    }
+
+    /// A sender to the store writer for one new flow; take one per flow,
+    /// never per connection. `None` (no store, or capture is off: budget
+    /// reached, writer failed) means relay the flow uncaptured; a sender
+    /// whose send fails (`Failed`) means the same for the rest of the flow.
+    /// bn-3ad uses it.
+    #[must_use]
+    pub fn capture_sender(&self) -> Option<Sender> {
+        self.capture.as_ref().and_then(CaptureHandle::sender)
+    }
 }
 
 impl<R, D> std::fmt::Debug for ConnContext<R, D> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConnContext")
             .field("settings", &self.settings)
-            .field("minter", &self.minter.is_some())
+            .field("minter", &self.minter)
+            .field("capture", &self.capture.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -362,6 +447,9 @@ where
             let _ = write_all(&mut stream, &local_reply("400 Bad Request", true)).await;
             return Ended::Failed(Failure::Unusable("bad-request-line"));
         };
+        // bn-1du: what the plan allows per level (obs::mask), escaped.
+        tracing::debug!(host = %mask::host(head.headers.get(b"host").unwrap_or_default()), "request");
+        tracing::trace!(method = %mask::escaped(line.method.as_bytes()), path = %mask::path(line.target.as_bytes()), "request target");
         let has_body = head
             .headers
             .get(b"content-length")
@@ -468,10 +556,12 @@ where
     let limit = settings.upstream_timeout;
     let max = settings.max_pipelined;
     let dial = ctx.dialer.dial(cx, addr, limit);
+    ctx.counters.dial_started();
     let mut upstream = match watched(cx, client, pipelined, max, limit, dial).await {
         Watched::Done(Ok(upstream)) => upstream,
         Watched::Done(Err(DialError::Cancelled { .. })) => return Ended::Cancelled,
         Watched::Done(Err(e)) => {
+            ctx.counters.dial_failed();
             let _ = write_all(client, &local_reply("502 Bad Gateway", true)).await;
             return Ended::Failed(Failure::Upstream(e.to_string()));
         }

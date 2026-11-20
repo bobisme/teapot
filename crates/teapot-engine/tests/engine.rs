@@ -24,6 +24,15 @@ const LINGER_VAR: &str = "TEAPOT_ENGINE_TEST_LINGER";
 const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nhost: example.test\r\n\r\n";
 const REPLY_END: &[u8] = b"does not relay requests yet\n";
 
+/// The runtime, data (CA) and state (log) directories, all under `dir`, so
+/// no test touches the real `~/.local`.
+fn scratch_env(dir: &Path) -> Env {
+    Env::new()
+        .with("XDG_RUNTIME_DIR", dir.join("run"))
+        .with("XDG_DATA_HOME", dir.join("data"))
+        .with("XDG_STATE_HOME", dir.join("state"))
+}
+
 struct Scratch {
     _dir: tempfile::TempDir,
     project: PathBuf,
@@ -48,9 +57,12 @@ impl Scratch {
     fn options(&self) -> EngineOptions {
         let mut options = EngineOptions::new(
             ProjectDir::new(&self.project),
-            Env::new().with("XDG_RUNTIME_DIR", &self.runtime),
+            scratch_env(self.project.parent().expect("parent")),
         );
         options.handle_signals = false;
+        // Several engines run in this process; a process-wide subscriber
+        // can be installed once (bn-1du's tests/obs.rs covers logging).
+        options.log = None;
         options
     }
 
@@ -266,10 +278,7 @@ fn signal_child() {
         return;
     };
     let dir = PathBuf::from(dir);
-    let mut options = EngineOptions::new(
-        ProjectDir::new(dir.join("p")),
-        Env::new().with("XDG_RUNTIME_DIR", dir.join("run")),
-    );
+    let mut options = EngineOptions::new(ProjectDir::new(dir.join("p")), scratch_env(&dir));
     options.linger_before_teardown = std::env::var(LINGER_VAR)
         .ok()
         .map(|s| Duration::from_secs(s.parse().expect("linger")));
@@ -475,13 +484,12 @@ fn with_listener(mode: teapot_engine::listener::RegionMode, f: impl FnOnce(Socke
         let rt = runtime::build(RuntimeSettings::new(4)).expect("runtime");
         rt.runtime.block_on(async move {
             let cx = asupersync::Cx::current().expect("cx");
-            let ctx = Arc::new(ConnContext {
-                clock: teapot_engine::clock::SystemClock::shared(),
-                resolver: Arc::new(engine::NoResolver),
-                dialer: Arc::new(teapot_engine::upstream::dial::TcpDialer),
-                minter: None,
-                settings: ConnSettings::new(Duration::from_secs(30), Duration::from_secs(60)),
-            });
+            let ctx = Arc::new(ConnContext::new(
+                teapot_engine::clock::SystemClock::shared(),
+                Arc::new(engine::NoResolver),
+                Arc::new(teapot_engine::upstream::dial::TcpDialer),
+                ConnSettings::new(Duration::from_secs(30), Duration::from_secs(60)),
+            ));
             let config = ServeConfig {
                 max_connections: 512,
                 shutdown_grace: Duration::from_secs(5),
