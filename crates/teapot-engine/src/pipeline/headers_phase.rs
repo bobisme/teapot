@@ -17,10 +17,12 @@
 //! - the response is `text/event-stream`;
 //! - its declared length is above the buffer limit;
 //! - a headers hook asks for it ([`super::stage::RequestEdit::stream_body`]);
-//! - the request carries `Expect: 100-continue`: the client sends the body
-//!   only after the server's `100`, so holding the head back for the body
-//!   would wait forever (plan 6.2: `100-continue` "relayed before the body is
-//!   read").
+//! - the request carries `Expect: 100-continue` (HTTP/1.1 only): the client
+//!   sends the body only after the server's `100`, so holding the head back
+//!   for the body would wait forever (plan 6.2: `100-continue` "relayed
+//!   before the body is read"). The expectation is forwarded with the head and
+//!   the server's `100` relayed to the client (`driver`); an HTTP/1.0
+//!   request's expectation is ignored, as RFC 9110 10.1.1 says.
 //!
 //! A buffered body that passes the buffer limit part-way switches to
 //! streaming at that point and the flow says the body stages were skipped
@@ -104,7 +106,7 @@ pub fn request_plan(
     }
     if declared_over(framing, limits) {
         BodyPlan::Stream(StreamReason::DeclaredOverLimit)
-    } else if value_is(&request.headers, b"expect", b"100-continue") {
+    } else if expects_continue(request) {
         BodyPlan::Stream(StreamReason::ExpectContinue)
     } else if stage_asked {
         BodyPlan::Stream(StreamReason::StageAsked)
@@ -144,6 +146,18 @@ pub fn response_plan(
     } else {
         BodyPlan::Buffer
     }
+}
+
+/// True for an HTTP/1.1 request that carries `Expect: 100-continue`. An
+/// HTTP/1.0 request's expectation is ignored (RFC 9110 10.1.1: HTTP/1.0 has
+/// no `100`, and a server must not send one to an HTTP/1.0 client), so its
+/// body is planned like any other.
+fn expects_continue(request: &Request) -> bool {
+    request
+        .line
+        .as_ref()
+        .is_none_or(|line| line.version != HttpVersion::Http10)
+        && value_is(&request.headers, b"expect", b"100-continue")
 }
 
 const fn has_body(framing: &Framing) -> bool {
@@ -485,6 +499,14 @@ mod tests {
         assert_eq!(
             request_plan(&Framing::Chunked, &expect, true, false, &limits),
             BodyPlan::Stream(StreamReason::ExpectContinue)
+        );
+        if let Some(line) = expect.line.as_mut() {
+            line.version = HttpVersion::Http10;
+        }
+        assert_eq!(
+            request_plan(&Framing::FixedLength(5), &expect, true, false, &limits),
+            BodyPlan::Buffer,
+            "an HTTP/1.0 expectation is ignored"
         );
         let response = Response {
             line: None,

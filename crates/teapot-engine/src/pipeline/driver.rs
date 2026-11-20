@@ -1012,6 +1012,10 @@ impl Exchange {
             return None;
         }
         self.in_interim = true;
+        if is_http10(self.received.as_ref()) {
+            // No 1xx to an HTTP/1.0 client (RFC 9110 15.2): taken, not sent.
+            return Some(true);
+        }
         Some(self.forward_interim(head))
     }
 

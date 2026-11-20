@@ -60,6 +60,9 @@ use asupersync::types::{Budget, TaskId};
 /// seconds a 20,000,000-step budget costs.
 pub const DEFAULT_MAX_STEPS: u64 = 50_000;
 
+/// Trace events a run keeps by default: asupersync's own default.
+pub const DEFAULT_TRACE_CAPACITY: usize = 4096;
+
 /// Environment variable with which asupersync's own runner replaces the seed.
 pub const SEED_VAR: &str = "ASUPERSYNC_LAB_TEST_SEED";
 /// Environment variable with which asupersync's own runner replaces the worker count.
@@ -78,6 +81,7 @@ pub struct Lab {
     name: String,
     workers: usize,
     max_steps: u64,
+    trace_capacity: usize,
 }
 
 impl Lab {
@@ -89,6 +93,7 @@ impl Lab {
             name: name.into(),
             workers: 1,
             max_steps: DEFAULT_MAX_STEPS,
+            trace_capacity: DEFAULT_TRACE_CAPACITY,
         }
     }
 
@@ -109,6 +114,15 @@ impl Lab {
     #[must_use]
     pub const fn max_steps(mut self, max_steps: u64) -> Self {
         self.max_steps = max_steps;
+        self
+    }
+
+    /// Trace events kept for the oracles (default
+    /// [`DEFAULT_TRACE_CAPACITY`]). A run that pushes more fails, so a long
+    /// scenario (a 1 GiB body, say) raises it instead of being split.
+    #[must_use]
+    pub const fn trace_capacity(mut self, capacity: usize) -> Self {
+        self.trace_capacity = capacity;
         self
     }
 
@@ -156,7 +170,8 @@ impl Lab {
 
         let mut config = LabConfig::new(seed)
             .worker_count(self.workers)
-            .max_steps(self.max_steps);
+            .max_steps(self.max_steps)
+            .trace_capacity(self.trace_capacity);
         config.auto_advance_time = true;
 
         let names = NamesScope::enter();

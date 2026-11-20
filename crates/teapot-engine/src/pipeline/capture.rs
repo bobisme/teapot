@@ -27,7 +27,11 @@
 //!   releases every waiting sender. bn-2g9 passes a timer of that stall limit
 //!   as `give_up`, so the bound holds even if the writer is wedged in a way
 //!   the store does not notice. A wait that gives up drops capture for the
-//!   rest of the flow and is counted ([`CaptureCounts::gave_up`]).
+//!   rest of the flow and is counted ([`CaptureCounts::gave_up`]);
+//! - except for a piece of a streamed body sent with
+//!   [`FlowRecorder::record_chunk`] (bn-25s): a wait that gives up drops the
+//!   rest of that body only, the flow goes on captured, and the body is
+//!   recorded as truncated ([`CaptureCounts::truncated`]).
 //!
 //! A flow whose capture stopped part-way keeps its row `live` in the store
 //! until the next start-up recovery (or `resume`, bn-ndu) marks it
@@ -283,6 +287,7 @@ pub struct CaptureCounters {
     not_captured: AtomicU64,
     lost: AtomicU64,
     gave_up: AtomicU64,
+    truncated: AtomicU64,
 }
 
 /// A reading of [`CaptureCounters`].
@@ -294,6 +299,11 @@ pub struct CaptureCounts {
     pub lost: u64,
     /// Flows whose capture stopped because a wait for room gave up.
     pub gave_up: u64,
+    /// Streamed bodies whose capture stopped part-way because a wait for room
+    /// gave up ([`FlowRecorder::record_chunk`]); the flow went on, captured
+    /// apart from the rest of that body, which is recorded as truncated
+    /// (bn-25s).
+    pub truncated: u64,
 }
 
 impl CaptureCounters {
@@ -304,6 +314,7 @@ impl CaptureCounters {
             not_captured: self.not_captured.load(Ordering::Relaxed),
             lost: self.lost.load(Ordering::Relaxed),
             gave_up: self.gave_up.load(Ordering::Relaxed),
+            truncated: self.truncated.load(Ordering::Relaxed),
         }
     }
 }
@@ -316,6 +327,10 @@ pub enum Recorded {
     /// Not captured: capture is off for this flow (from the start, or from
     /// now on).
     Uncaptured,
+    /// A piece of a streamed body not captured because the wait for room gave
+    /// up; capture stays on for the flow's later records
+    /// ([`FlowRecorder::record_chunk`]).
+    Skipped,
 }
 
 #[derive(Debug)]
@@ -412,6 +427,42 @@ impl<S: RecordSink> FlowRecorder<S> {
         };
         self.state = next;
         recorded
+    }
+}
+
+impl<S: RecordSink> FlowRecorder<S> {
+    /// Sends one piece of a streamed body ([`CaptureEvent::Chunk`]) as
+    /// [`record`](Self::record) does, except that a wait that gives up skips
+    /// this piece and leaves capture on ([`Recorded::Skipped`], counted in
+    /// [`CaptureCounts::truncated`]): the relay goes on at once, and the
+    /// body's end and the flow's end are still sent, so the store records the
+    /// body as truncated (captured length below the observed length) rather
+    /// than leaving the flow `live`. The caller must send no later piece of
+    /// the same body, or the captured bytes would have a hole (bn-25s's
+    /// streaming path does this).
+    pub async fn record_chunk<G: Future<Output = ()>>(
+        &mut self,
+        event: CaptureEvent,
+        give_up: G,
+    ) -> Recorded {
+        let State::Capturing { sink, flow } = &self.state else {
+            return self.record(event, give_up).await;
+        };
+        let Some(record) = event.into_record(*flow) else {
+            return Recorded::Uncaptured;
+        };
+        match race(sink.send(record), give_up).await {
+            Some(Ok(())) => Recorded::Captured,
+            Some(Err(_)) => {
+                let (next, recorded) = lose(&self.counters.lost);
+                self.state = next;
+                recorded
+            }
+            None => {
+                self.counters.truncated.fetch_add(1, Ordering::Relaxed);
+                Recorded::Skipped
+            }
+        }
     }
 }
 
