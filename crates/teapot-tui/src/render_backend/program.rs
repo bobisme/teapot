@@ -1,4 +1,204 @@
-//! Running the program: `App::new(model).screen_mode(AltScreen).with_mouse().run()`,
-//! and the adapter from teapot's model to ftui's `Model`. Alt-screen only.
+//! Running the program: teapot's [`Model`] trait, [`Cmd`], and [`run`], which
+//! does `App::new(model).screen_mode(AltScreen).with_mouse().run()` through
+//! an adapter from teapot's model to ftui's `Model`.
 //!
-//! Owner: bn-12r. Stub from bn-1apv (notes/m2-layout.md); nothing is implemented yet.
+//! The loop is Elm-style. `update` takes a message and returns a [`Cmd`]
+//! (something for the runtime to do); `view` draws the model on a
+//! [`Surface`]. Terminal input reaches `update` as `Msg::from(Event)`.
+//!
+//! Facts about the 0.7.0 loop that views must know (spike 2):
+//!
+//! - The loop wakes on terminal input, on its tick, or every 100 ms. A
+//!   message from a subscription or a [`Cmd::Task`] result does **not** wake
+//!   it, so it is handled at the next wake. The tick period is therefore the
+//!   delay before an engine event shows (bn-381 sets it).
+//! - Every tick calls `update(Tick)` and redraws.
+//! - Alt-screen only: inline mode has scrollback bugs upstream. ftui turns
+//!   off synchronized output (DEC 2026) inside tmux, screen, zellij and the
+//!   `WezTerm` mux, so expect some tearing there; it is cosmetic.
+//!
+//! Before [`run`], route logging away from the terminal
+//! ([`super::log_sink::install`]).
+//!
+//! Owner: bn-12r.
+
+use std::cell::RefCell;
+use std::fmt;
+use std::time::Duration;
+
+use ftui_core::event::Event as FtuiEvent;
+use ftui_render::frame::Frame;
+use ftui_runtime::{App, ScreenMode};
+
+use super::event::{self, Event};
+use super::surface::{HitTable, Surface};
+
+/// A teapot screen program. See the module docs.
+pub trait Model: Sized + 'static {
+    /// The model's messages. Terminal and engine events arrive as
+    /// `Msg::from(Event)`.
+    type Msg: From<Event> + Send + 'static;
+
+    /// Runs once, before the first frame.
+    fn init(&mut self) -> Cmd<Self::Msg> {
+        Cmd::None
+    }
+
+    /// Handles one message.
+    fn update(&mut self, msg: Self::Msg) -> Cmd<Self::Msg>;
+
+    /// Draws the model. Takes `&self`: state a widget changes while drawing
+    /// lives in a [`super::cells::RenderCell`].
+    fn view(&self, surface: &mut Surface<'_, '_>);
+
+    // bn-3tu: `fn subscriptions(&self) -> Vec<..>` with a default of none,
+    // over the `Subscription` type in `subscription.rs`; the adapter's
+    // `subscriptions` below forwards it.
+}
+
+/// Something for the runtime to do after `init` or `update`.
+pub enum Cmd<M> {
+    /// Nothing.
+    None,
+    /// Stop the program: restore the terminal and return from [`run`].
+    Quit,
+    /// Deliver a message to `update`.
+    Msg(M),
+    /// Run these, in order.
+    Batch(Vec<Self>),
+    /// Set the tick period: `update` gets `Event::Tick` this often until the
+    /// next `Tick` command. Each tick redraws.
+    Tick(Duration),
+    /// Run `f` on a worker thread; its result goes to `update` (at the next
+    /// wake of the loop, see the module docs). For fetching flow details.
+    Task(Box<dyn FnOnce() -> M + Send>),
+}
+
+impl<M> Cmd<M> {
+    /// Runs `f` on a worker thread ([`Cmd::Task`]).
+    #[must_use]
+    pub fn task(f: impl FnOnce() -> M + Send + 'static) -> Self {
+        Self::Task(Box::new(f))
+    }
+
+    /// Whether this is [`Cmd::None`].
+    #[must_use]
+    pub const fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+}
+
+impl<M> fmt::Debug for Cmd<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => f.write_str("None"),
+            Self::Quit => f.write_str("Quit"),
+            Self::Msg(_) => f.write_str("Msg(..)"),
+            Self::Batch(cmds) => f.debug_tuple("Batch").field(cmds).finish(),
+            Self::Tick(d) => f.debug_tuple("Tick").field(d).finish(),
+            Self::Task(_) => f.write_str("Task(..)"),
+        }
+    }
+}
+
+/// The program could not run.
+#[derive(Debug, thiserror::Error)]
+pub enum ProgramError {
+    /// The terminal could not be opened, set up or restored (no controlling
+    /// terminal, I/O error).
+    #[error("terminal: {0}")]
+    Terminal(#[from] std::io::Error),
+}
+
+/// Runs `model` on the controlling terminal in the alternate screen with the
+/// mouse on, until it returns [`Cmd::Quit`]. Blocks.
+///
+/// # Errors
+///
+/// [`ProgramError::Terminal`] when there is no usable terminal.
+pub fn run<M: Model>(model: M) -> Result<(), ProgramError> {
+    App::new(Adapter::new(model))
+        .screen_mode(ScreenMode::AltScreen)
+        .with_mouse()
+        .run()?;
+    Ok(())
+}
+
+/// ftui's message for an adapted model: a raw terminal event (converted and
+/// hit-tested in `update`) or one of the model's own messages.
+pub(in crate::render_backend) enum Envelope<T> {
+    Raw(FtuiEvent),
+    App(T),
+}
+
+impl<T> From<FtuiEvent> for Envelope<T> {
+    fn from(e: FtuiEvent) -> Self {
+        Self::Raw(e)
+    }
+}
+
+/// teapot's model as ftui's.
+pub(in crate::render_backend) struct Adapter<M: Model> {
+    pub(in crate::render_backend) model: M,
+    /// The regions the last frame recorded, for mouse hit testing.
+    hits: RefCell<HitTable>,
+}
+
+impl<M: Model> Adapter<M> {
+    pub(in crate::render_backend) fn new(model: M) -> Self {
+        Self {
+            model,
+            hits: RefCell::new(HitTable::default()),
+        }
+    }
+
+    fn convert(&self, raw: &FtuiEvent) -> Option<Event> {
+        let mut ev = event::from_ftui(raw)?;
+        if let Event::Mouse(m) = &mut ev {
+            m.hit = self.hits.try_borrow().ok().and_then(|h| h.at(m.x, m.y));
+        }
+        Some(ev)
+    }
+}
+
+pub(in crate::render_backend) fn cmd_to_ftui<T: Send + 'static>(
+    cmd: Cmd<T>,
+) -> ftui_runtime::Cmd<Envelope<T>> {
+    match cmd {
+        Cmd::None => ftui_runtime::Cmd::none(),
+        Cmd::Quit => ftui_runtime::Cmd::quit(),
+        Cmd::Msg(m) => ftui_runtime::Cmd::msg(Envelope::App(m)),
+        Cmd::Batch(cmds) => ftui_runtime::Cmd::batch(cmds.into_iter().map(cmd_to_ftui).collect()),
+        Cmd::Tick(d) => ftui_runtime::Cmd::tick(d),
+        Cmd::Task(f) => ftui_runtime::Cmd::task(move || Envelope::App(f())),
+    }
+}
+
+impl<M: Model> ftui_runtime::Model for Adapter<M> {
+    type Message = Envelope<M::Msg>;
+
+    fn init(&mut self) -> ftui_runtime::Cmd<Self::Message> {
+        cmd_to_ftui(self.model.init())
+    }
+
+    fn update(&mut self, msg: Self::Message) -> ftui_runtime::Cmd<Self::Message> {
+        let msg = match msg {
+            Envelope::App(m) => m,
+            Envelope::Raw(raw) => match self.convert(&raw) {
+                Some(ev) => M::Msg::from(ev),
+                None => return ftui_runtime::Cmd::none(),
+            },
+        };
+        cmd_to_ftui(self.model.update(msg))
+    }
+
+    fn view(&self, frame: &mut Frame) {
+        let mut hits = HitTable::default();
+        self.model.view(&mut Surface::new(frame, &mut hits));
+        if let Ok(mut last) = self.hits.try_borrow_mut() {
+            *last = hits;
+        }
+    }
+
+    // bn-3tu: `fn subscriptions(&self)` forwarding the model's.
+}

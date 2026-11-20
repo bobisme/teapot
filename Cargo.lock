@@ -2915,7 +2915,15 @@ dependencies = [
  "ftui-style",
  "ftui-text",
  "ftui-widgets",
+ "teapot-api",
+ "teapot-core",
+ "teapot-engine",
+ "teapot-store",
+ "tempfile",
+ "thiserror",
  "toml",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
