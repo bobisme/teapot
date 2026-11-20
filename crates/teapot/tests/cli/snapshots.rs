@@ -575,6 +575,8 @@ fn real_output_validates_against_the_published_schema() {
     // bn-2tc: requests send.
     // bn-1w9: flows diff.
     seen.case(&lab, &["flows", "diff", "1", "2"], &[0]);
+    // bn-24ts: flows values.
+    seen.case(&lab, &["flows", "values", "tag"], &[0]);
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
     // bn-2us: rules add|list|remove|toggle.
     // bn-3g0: decode, encode.
@@ -910,6 +912,8 @@ const SHOWS_CAPTURED: &[&str] = &[
     // bn-2tc: requests send.
     // bn-1w9: flows diff.
     "flows.diff",
+    // bn-24ts: flows values.
+    "flows.values",
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
     // bn-2us: rules add|list|remove|toggle.
     // bn-3g0: decode, encode.

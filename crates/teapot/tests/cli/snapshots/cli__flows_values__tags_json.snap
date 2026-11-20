@@ -1,0 +1,22 @@
+---
+source: crates/teapot/tests/cli/flows_values.rs
+expression: "serde_json::to_string_pretty(&value[\"values\"]).expect(\"json\")"
+---
+[
+  {
+    "count": 3,
+    "value": "todo"
+  },
+  {
+    "count": 1,
+    "value": "\u001b[2Jevil"
+  },
+  {
+    "count": 1,
+    "value": "50%_off"
+  },
+  {
+    "count": 1,
+    "value": "login"
+  }
+]

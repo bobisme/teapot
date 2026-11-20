@@ -62,6 +62,8 @@
 //! mode readers do not block the writer.
 
 mod load;
+mod values;
+pub use values::{DistinctField, MAX_DISTINCT};
 #[cfg(test)]
 mod tests;
 

@@ -165,6 +165,11 @@ pub const TOPICS: &[Topic] = &[
                 "Compare two flows, such as a flow and its replay",
                 "teapot flows diff 412 431",
             ),
+            // bn-24ts: flows values.
+            step(
+                "See which tags, sessions or hosts the project holds",
+                "teapot flows values tag",
+            ),
             // bn-2p7: flows import.
             step(
                 "Read a HAR from a browser or another tool as flows (nothing is sent)",

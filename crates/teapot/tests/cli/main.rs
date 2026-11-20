@@ -12,6 +12,7 @@ mod flows;
 mod flows_annotate;
 mod flows_diff;
 mod flows_import;
+mod flows_values;
 mod front_end;
 mod intercept;
 mod interop;
