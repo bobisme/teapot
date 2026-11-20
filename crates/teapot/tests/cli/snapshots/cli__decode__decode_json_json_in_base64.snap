@@ -1,0 +1,20 @@
+---
+source: crates/teapot/tests/cli/decode.rs
+expression: "serde_json::to_string_pretty(&v).expect(\"json\")"
+---
+{
+  "advice": [],
+  "decoded": [
+    {
+      "bytes": 30,
+      "chain": [
+        "base64"
+      ],
+      "confidence": 95,
+      "format": "base64",
+      "id": 1,
+      "kind": "json",
+      "output": "{\"user\":\"alice\",\"admin\":false}"
+    }
+  ]
+}

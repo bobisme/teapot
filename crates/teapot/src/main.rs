@@ -144,6 +144,16 @@ fn run(
         Ok(b) => b,
         Err(e) => return errors::report(stderr, &e, &style),
     };
+    // bn-3g0: `decode` and `encode` take `-` (standard input) and `@FILE`; the
+    // CLI reads them here so that an engine, which has neither, gets the text.
+    if matches!(
+        info.name(),
+        teapot_api::commands::decode::DECODE | teapot_api::commands::decode::ENCODE
+    ) && let Err(e) =
+        teapot_api::commands::decode::resolve_input(&mut parsed.args, &mut std::io::stdin().lock())
+    {
+        return errors::report(stderr, &e, &style);
+    }
     let call = Call {
         command: info.name().to_owned(),
         args: parsed.args,

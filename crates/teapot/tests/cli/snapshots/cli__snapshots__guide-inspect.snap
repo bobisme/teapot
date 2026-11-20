@@ -24,3 +24,9 @@ Read what was captured
 
 7. The shape of what `flows list --json` prints
    teapot schema flows list --json
+
+8. Find out what an encoded value is
+   teapot decode eyJ1c2VyIjoiYWxpY2UifQ==
+
+9. Encode a changed value again
+   teapot encode '{"user":"bob"}' --as base64

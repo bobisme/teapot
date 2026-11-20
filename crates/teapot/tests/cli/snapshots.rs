@@ -550,6 +550,8 @@ fn real_output_validates_against_the_published_schema() {
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
     // bn-2us: rules add|list|remove|toggle.
     // bn-3g0: decode, encode.
+    seen.case(&lab, &["decode", "eyJ1c2VyIjoiYWxpY2UifQ=="], &[0]);
+    seen.case(&lab, &["encode", "a b", "--as", "url"], &[0]);
     // bn-2p7: flows import.
     // bn-pfv: flows tag|note|delete.
     // bn-1nb: clients (provisional).
@@ -915,6 +917,11 @@ const NO_CAPTURED: &[(&str, &str)] = &[
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
     // bn-2us: rules add|list|remove|toggle.
     // bn-3g0: decode, encode.
+    (
+        "decode",
+        "decodes text the caller typed; output is escaped like any data",
+    ),
+    ("encode", "encodes text the caller typed"),
     // bn-2p7: flows import.
     // bn-pfv: flows tag|note|delete.
     // bn-1nb: clients (provisional).

@@ -1,0 +1,280 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "CodecFormat": {
+        "description": "A format `decode --as` and `encode --as` take.",
+        "oneOf": [
+          {
+            "const": "base64",
+            "description": "Base64, standard alphabet, padded. Decoding takes either alphabet,\npadded or not.",
+            "type": "string"
+          },
+          {
+            "const": "base64url",
+            "description": "Base64, URL-safe alphabet; encoded without padding, as JWTs are.",
+            "type": "string"
+          },
+          {
+            "const": "url",
+            "description": "URL percent-encoding.",
+            "type": "string"
+          },
+          {
+            "const": "hex",
+            "description": "Hexadecimal.",
+            "type": "string"
+          },
+          {
+            "const": "html",
+            "description": "HTML entities (the five markup characters when encoding).",
+            "type": "string"
+          },
+          {
+            "const": "jwt",
+            "description": "JSON Web Token. Decode only: shows the header, payload, `alg` and\nexpiry without verifying anything.",
+            "type": "string"
+          }
+        ]
+      },
+      "EncodeArgs": {
+        "description": "Arguments of `teapot encode`.",
+        "properties": {
+          "as": {
+            "$ref": "#/$defs/CodecFormat",
+            "description": "The format: `base64`, `base64url`, `url`, `hex` or `html`. A JWT is not\nmade here."
+          },
+          "text": {
+            "description": "The text to encode; `-` reads standard input, `@FILE` reads a file (one\ntrailing newline is dropped), `@@` starts literal text that begins\nwith `@`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "text",
+          "as"
+        ],
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/EncodeArgs"
+  },
+  "command": "encode",
+  "destructive": 1,
+  "effect": "read-only",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "description": "The command that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "encode",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "Encoded": {
+        "description": "The result of `teapot encode`.",
+        "properties": {
+          "bytes_in": {
+            "description": "Size of the input in bytes.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "bytes_out": {
+            "description": "Size of the output in bytes.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "format": {
+            "description": "The format.",
+            "type": "string"
+          },
+          "output": {
+            "description": "The encoded text.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "format",
+          "bytes_in",
+          "bytes_out",
+          "output"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "encoded": {
+        "$ref": "#/$defs/Encoded"
+      }
+    },
+    "required": [
+      "encoded",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Encode text as base64, URL, hex or HTML"
+}

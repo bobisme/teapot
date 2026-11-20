@@ -1,0 +1,399 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "CodecFormat": {
+        "description": "A format `decode --as` and `encode --as` take.",
+        "oneOf": [
+          {
+            "const": "base64",
+            "description": "Base64, standard alphabet, padded. Decoding takes either alphabet,\npadded or not.",
+            "type": "string"
+          },
+          {
+            "const": "base64url",
+            "description": "Base64, URL-safe alphabet; encoded without padding, as JWTs are.",
+            "type": "string"
+          },
+          {
+            "const": "url",
+            "description": "URL percent-encoding.",
+            "type": "string"
+          },
+          {
+            "const": "hex",
+            "description": "Hexadecimal.",
+            "type": "string"
+          },
+          {
+            "const": "html",
+            "description": "HTML entities (the five markup characters when encoding).",
+            "type": "string"
+          },
+          {
+            "const": "jwt",
+            "description": "JSON Web Token. Decode only: shows the header, payload, `alg` and\nexpiry without verifying anything.",
+            "type": "string"
+          }
+        ]
+      },
+      "DecodeArgs": {
+        "description": "Arguments of `teapot decode`.",
+        "properties": {
+          "as": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CodecFormat"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Decode as this format only: `base64`, `base64url`, `url`, `hex`,\n`html` or `jwt`. Without it, every format is tried and the plausible\ndecodings are listed, most likely first."
+          },
+          "text": {
+            "description": "The text to decode; `-` reads standard input, `@FILE` reads a file (one\ntrailing newline is dropped), `@@` starts literal text that begins\nwith `@`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/DecodeArgs"
+  },
+  "command": "decode",
+  "destructive": 1,
+  "effect": "read-only",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "description": "The command that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "decode",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "Decoding": {
+        "description": "One way to read the input.",
+        "properties": {
+          "bytes": {
+            "description": "Size of the decoded data in bytes.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "chain": {
+            "description": "The same as a list.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "confidence": {
+            "description": "How likely this reading is, 0 to 100. 100 when `--as` was given.",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "format": {
+            "description": "The formats peeled off, outermost first, joined by `>`: `base64>url`.",
+            "type": "string"
+          },
+          "hex": {
+            "description": "The decoded data as hex, for binary results only.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "Rank, 1 for the most likely.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "jwt": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/JwtSummary"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The token's header and claims, when the last layer is a JWT."
+          },
+          "kind": {
+            "description": "`json`, `text` or `binary`.",
+            "type": "string"
+          },
+          "output": {
+            "description": "The decoded data. Bytes that are not UTF-8 are written `\\xNN`, so a\nbinary result is a preview; `hex` holds it exactly.",
+            "type": "string"
+          },
+          "stopped": {
+            "description": "`depth-limit` or `size-limit` when a limit ended the chain early:\nthe output is not fully decoded.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "format",
+          "chain",
+          "confidence",
+          "kind",
+          "bytes",
+          "output"
+        ],
+        "type": "object"
+      },
+      "JwtSummary": {
+        "description": "The unverified claims of a decoded token.",
+        "properties": {
+          "alg": {
+            "description": "The `alg` header, if any. Nothing was verified: any party can write it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "exp": {
+            "description": "The `exp` claim, seconds since the epoch.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "expires_at": {
+            "description": "`exp` as a UTC date and time.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "issued_at": {
+            "description": "The `iat` claim as a UTC date and time.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "not_before": {
+            "description": "The `nbf` claim as a UTC date and time.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "signature_bytes": {
+            "description": "Size of the signature in bytes (0: none).",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "typ": {
+            "description": "The `typ` header, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "verified": {
+            "description": "Always false: this command never checks a signature.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "signature_bytes",
+          "verified"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "decoded": {
+        "items": {
+          "$ref": "#/$defs/Decoding"
+        },
+        "type": "array"
+      }
+    },
+    "required": [
+      "decoded",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Decode text, detecting the encoding unless told"
+}

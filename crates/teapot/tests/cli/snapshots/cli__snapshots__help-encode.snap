@@ -1,0 +1,55 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Encode text as base64, URL, hex or HTML
+
+Usage: teapot encode [OPTIONS] --as <AS> <TEXT|-|@FILE>
+
+Arguments:
+  <TEXT|-|@FILE>  The text to encode; `-` reads standard input, `@FILE` reads a file (one
+                  trailing newline is dropped), `@@` starts literal text that begins
+                  with `@`.
+
+Options:
+      --as <AS>  The format: `base64`, `base64url`, `url`, `hex` or `html`. A JWT is not
+                 made here. [possible values: base64, base64url, url, hex, html, jwt]
+  -h, --help     Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+
+Encodes with --as base64 (standard, padded), base64url (URL-safe, unpadded), url (every byte but A-Z a-z 0-9 - . _ ~ is escaped), hex (lowercase) or html (& < > " ' are escaped). Output is limited to 20 MB. A JWT is not made here: signing is the token workbench's job (1.1). Text output prints the result alone. The text may be `-` for standard input or `@FILE`. Read-only; works with no engine running.
+
+Examples:
+  # Base64
+  teapot encode 'user:secret' --as base64
+
+  # A query value
+  teapot encode 'a b&c' --as url
+
+  # Markup characters
+  teapot encode '<b>x</b>' --as html
+
+Agent workflow:
+  # Decode
+  teapot decode dXNlcjpzZWNyZXQ= --json
+
+  # Encode the edited value
+  teapot encode 'admin:secret' --as base64 --json
+  {"encoded":{"format":"base64","bytes_in":12,"bytes_out":16,"output":"YWRtaW46c2VjcmV0"},"advice":[]}
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.
