@@ -86,6 +86,7 @@ use super::client_watch::{Watch, Watched, watched};
 use super::local_reply;
 use super::loop_guard::LoopGuard;
 use super::timeouts::{remaining, secs};
+use crate::ca::resolver::Minter;
 use crate::capture::flow::FlowCapture;
 use crate::clock::SharedClock;
 use crate::connect::{self, ConnectEnv, ConnectRequest, InnerConn, InnerHttp};
@@ -103,6 +104,7 @@ use crate::pipeline::gate::{GateQuery, Refusal as PipelineRefusal, RequestGate};
 use crate::pipeline::headers_phase::BodyLimits;
 use crate::pipeline::provenance::{FlowProvenance, ListenerRole};
 use crate::pipeline::stage::Stages;
+use crate::setup_page;
 use crate::stream::{
     ClientGone, ConnStream, Position, ReadVerdict, classify_read_error, is_cancelled, read_some,
     write_all,
@@ -438,6 +440,8 @@ enum Got {
     HeadTimeout,
     /// A `CONNECT` head (bn-3cn's).
     Connect(Box<Head>),
+    /// teapot answers itself: the setup page (bn-ra2).
+    Setup(Box<setup_page::Answer>),
 }
 
 /// The upstream side of one exchange.
@@ -601,6 +605,7 @@ where
                 Got::Input(input) => input,
                 Got::Cancelled => return self.cancelled(&mut fl).await,
                 Got::HeadTimeout => return self.head_timeout().await,
+                Got::Setup(answer) => return self.setup_reply(&answer).await,
                 Got::Connect(head) if !self.inside_tunnel => return Next::Connect(head),
                 Got::Connect(_) => return self.connect_inside_tunnel().await,
             };
@@ -718,6 +723,11 @@ where
                     fl.head_seen = true;
                     if let Event::Head(head) = event {
                         log_request(&head);
+                        // bn-ra2: the reserved setup name is answered here,
+                        // before the gate, any dial or any lookup.
+                        if let Some(answer) = self.setup_answer(&head) {
+                            return Some(Got::Setup(Box::new(answer)));
+                        }
                         if is_connect(&head) {
                             return Some(Got::Connect(head));
                         }
@@ -1222,6 +1232,37 @@ where
         let write = write_all(&mut self.client, &bytes);
         let _ = asupersync::time::timeout(self.cx.now(), limit, write).await;
         Next::End(Ended::Clean)
+    }
+
+    /// bn-ra2: the setup page's answer for `head`, if it is about the
+    /// reserved name. A `CONNECT` inside a tunnel keeps its own refusal.
+    fn setup_answer(&self, head: &Head) -> Option<setup_page::Answer> {
+        if self.inside_tunnel && is_connect(head) {
+            return None;
+        }
+        let minter = self.ctx.minter.get();
+        let env = setup_page::PageEnv {
+            served_here: self.role == ListenerRole::Main
+                && !self.inside_tunnel
+                && self.facts.client_tls.is_none()
+                && self.facts.connect_authority.is_none(),
+            ca: minter.as_deref().map(Minter::authority),
+        };
+        setup_page::answer(head, &env)
+    }
+
+    /// bn-ra2: writes the setup page's answer and ends the connection. Not
+    /// captured; counted as a local reply (`setup_page` module docs).
+    async fn setup_reply(&mut self, answer: &setup_page::Answer) -> Next {
+        self.ctx.counters.flow(FlowOutcome::LocalReply);
+        tracing::debug!(status = answer.status(), "setup page");
+        let bytes = answer.to_bytes();
+        let limit = self.settings().idle_timeout;
+        let write = write_all(&mut self.client, &bytes);
+        match asupersync::time::timeout(self.cx.now(), limit, write).await {
+            Err(_) if self.cx.is_cancel_requested() => Next::End(Ended::Cancelled),
+            _ => Next::End(Ended::Clean),
+        }
     }
 
     /// After a `101`: copy bytes both ways until either side ends.

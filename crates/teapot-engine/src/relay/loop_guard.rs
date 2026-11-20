@@ -16,8 +16,8 @@
 //! its IPv4 address).
 //!
 //! The setup page (`http://teapot.invalid/`, bn-ra2) is answered locally
-//! before any dial, so it never reaches this check: `// bn-ra2` adds its
-//! stage in front of the gate.
+//! before any dial, so it never reaches this check (`crate::setup_page`, called
+//! from `http1`).
 //!
 //! Owner: bn-2g9.
 
