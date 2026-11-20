@@ -5,8 +5,36 @@
 //! (StageSlot::Intercept, intercept)     bn-1he
 //! ```
 //!
-//! bn-g4f writes the function and passes its result into the engine's connection
-//! context (one line in `engine.rs`). bn-1he adds its one line here; if it lands
-//! first, it writes the function in this shape and bn-g4f adds the rules line.
+//! [`stages`] builds them from [`Installed`]; the engine passes the result
+//! into its connection context (`engine.rs`, `ConnContext::streaming`), and
+//! every listener of the engine (the browser's too) shares it. bn-1he adds
+//! its field and its line under its slots.
 //!
-//! Owner: bn-g4f. Stub from bn-1apv (notes/m2-layout.md); nothing is implemented yet.
+//! Owner: bn-g4f (bn-1he adds one field and one line).
+
+use std::sync::Arc;
+
+use super::stage::{Stage, StageSlot, Stages};
+use crate::rules::stage::RulesStage;
+
+/// The built-in stages, one field each.
+#[derive(Debug, Clone)]
+pub struct Installed {
+    // bn-g4f: the rules stage.
+    /// Match-and-replace rules (`crate::rules`).
+    pub rules: RulesStage,
+    // bn-1he: the intercept stage.
+}
+
+/// The listener's stages, in slot order (`Stages::new` sorts them).
+#[must_use]
+pub fn stages(installed: &Installed) -> Stages {
+    Stages::new(vec![
+        // bn-g4f: the rules stage.
+        (
+            StageSlot::Rules,
+            Arc::new(installed.rules.clone()) as Arc<dyn Stage>,
+        ),
+        // bn-1he: the intercept stage.
+    ])
+}

@@ -10,7 +10,7 @@
 //!
 //! Owner: bn-3ad.
 
-use teapot_core::flow::{Destination, Request, Response};
+use teapot_core::flow::{ConnectionFacts, Destination, Request, Response};
 
 use super::provenance::EditScope;
 use super::stage::{RequestEdit, ResponseEdit, StageOutcome, Stages};
@@ -111,6 +111,7 @@ pub(crate) fn run_request_body(
     body: &mut Option<Vec<u8>>,
     destination: &mut Destination,
     tags: &mut Vec<String>,
+    facts: &ConnectionFacts,
 ) -> StageOutcome {
     for stage in stages.request_order() {
         let mut edit = RequestEdit {
@@ -119,6 +120,7 @@ pub(crate) fn run_request_body(
             destination,
             tags,
             stream: None,
+            facts,
         };
         let outcome = stage.request_body(&mut edit);
         if outcome != StageOutcome::Continue {
@@ -135,6 +137,7 @@ pub(crate) fn run_response_body(
     response: &mut Response,
     body: &mut Option<Vec<u8>>,
     tags: &mut Vec<String>,
+    (facts, destination): (&ConnectionFacts, Option<&Destination>),
 ) -> StageOutcome {
     for stage in stages.response_order() {
         let mut edit = ResponseEdit {
@@ -143,6 +146,8 @@ pub(crate) fn run_response_body(
             body: Some(body),
             tags,
             stream: None,
+            facts,
+            destination,
         };
         let outcome = stage.response_body(&mut edit);
         if outcome != StageOutcome::Continue {
