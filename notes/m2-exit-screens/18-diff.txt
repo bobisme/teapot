@@ -1,0 +1,48 @@
+ teapot p  proxy :18480  intercept off  session -
+ ┌Diff #6 and #7 · side by side───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+ │ A #6 500   B #7 200   status changed                                                                                                                       │
+ │ body 6% similar · response time 21294 ms → 0 ms · different                                                                                                │
+ │ A  #6                                                                         B  #7                                                                        │E
+ │ == request ==                                                                                                                                              │
+ │ start line and headers: no changes                                                                                                                         │
+ │ request body: different (json)                                                                                                                             │
+ │ - $.items[0].qty: 1                                                         │ + $.items[0].qty: 2                                                          │
+ │ == response ==                                                                                                                                             │
+ │ - status 500                                                                │ + status 200                                                                 │
+ │ - reason Internal Server Error                                              │ + reason OK                                                                  │
+ │ - Content-Length: 438                                                       │ + Content-Length: 39                                                         │
+ │ - Content-Type: text/plain                                                  │ + Content-Type: application/json                                             │
+ │ response body: different (text)                                                                                                                            │
+ │ @@ -1,6 +1,1 @@                                                                                                                                            │
+ │ - java.lang.IllegalStateException: quantity -1 below zero for items[0]      │ + {"items":1,"status":"ok","total_qty":2}                                    │
+ │ -     at com.example.orders.OrderValidator.checkQuantity(OrderValidator.ja… │                                                                              │
+ │ -     at com.example.orders.OrderValidator.validate(OrderValidator.java:51) │                                                                              │
+ │ -     at com.example.orders.OrderService.create(OrderService.java:132)      │                                                                              │
+ │ -     at com.example.web.OrdersController.post(OrdersController.java:41)    │                                                                              │
+ │ -     at org.springframework.web.servlet.FrameworkServlet.service(Framewor… │                                                                              │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │ s layout  j/k scroll  PgUp/PgDn  Esc close   lines 1-40                                                                                                    │
+ └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  : command  Ctrl+p palette  ? help  L log  e edit  i intercept  ↑↓ move  Space mark  o sort

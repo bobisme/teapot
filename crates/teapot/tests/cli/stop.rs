@@ -418,3 +418,78 @@ fn a_stop_at_the_end_of_the_window_cannot_be_resumed_with_a_later_valid_until() 
     );
     w.assert_no_leftovers();
 }
+
+/// Replaces what changes between runs: the test's directory, timestamps
+/// (`2026-11-20T10:00:00Z` and the rest of the stamp) and stop generations.
+fn steady(root: &Path, text: &str) -> String {
+    const KEYS: [&str; 2] = ["\"generation\":", "generation  "];
+    let text = text.replace(&root.to_string_lossy().into_owned(), "<root>");
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(c) = rest.chars().next() {
+        let b = rest.as_bytes();
+        let stamp = b.len() >= 19
+            && b[..4].iter().all(u8::is_ascii_digit)
+            && b[4] == b'-'
+            && b[10] == b'T'
+            && b[13] == b':';
+        if stamp && let Some(tail) = rest.get(19..) {
+            out.push_str("<time>");
+            rest = &tail[tail.find([' ', '"', ',', '\n', ')']).unwrap_or(tail.len())..];
+        } else if let Some(key) = KEYS.into_iter().find(|k| rest.starts_with(k)) {
+            out.push_str(key);
+            out.push_str("<n>");
+            rest = rest[key.len()..].trim_start_matches(|d: char| d.is_ascii_digit());
+        } else {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    out
+}
+
+/// bn-1mg (from bn-1c0): the text and JSON of `stop` and `resume` against a
+/// live latched pass stop, then after the owner lifts it, as an agent or a
+/// person reads them.
+#[test]
+fn stop_and_resume_output_against_a_latched_pass_stop() {
+    let w = World::new();
+    w.write_pass(false, day());
+    let pass = w.pass_path().to_string_lossy().into_owned();
+    w.start(&["--pass", &pass]);
+    w.write_pass(true, day());
+    w.wait_latched("pass-revoked");
+    let shown = |args: &[&str]| {
+        let out = w.run(args);
+        format!(
+            "$ teapot {}\nexit {}\n--- stdout\n{}--- stderr\n{}",
+            args.join(" "),
+            code(&out),
+            stdout(&out),
+            stderr(&out)
+        )
+    };
+    let latched = [
+        shown(&["stop"]),
+        shown(&["stop", "--json"]),
+        shown(&["resume"]),
+        shown(&["resume", "--json"]),
+    ]
+    .join("\n");
+    insta::assert_snapshot!("stop-resume-latched", steady(w.root(), &latched));
+    w.write_pass(false, day());
+    let text = shown(&["resume"]);
+    // Latched again, so the JSON form lifts a stop too; then nothing is left.
+    w.write_pass(true, day());
+    w.wait_latched("pass-revoked");
+    w.write_pass(false, day());
+    let lifted = [
+        text,
+        shown(&["resume", "--json"]),
+        shown(&["resume", "--json"]),
+    ]
+    .join("\n");
+    insta::assert_snapshot!("stop-resume-lifted", steady(w.root(), &lifted));
+    w.stop_engine();
+    w.assert_no_leftovers();
+}

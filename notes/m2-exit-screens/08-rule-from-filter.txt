@@ -1,0 +1,48 @@
+ teapot p  proxy :18480  intercept on  session -
+ ┌Intercept───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+ │ Intercept on · 0 rule(s), 0 active · paused flows wait for a decision                                                                                      │
+ │                                                                                                                                                            │
+ │ Paused (0)                                                                                                                                                 │
+ │   Nothing is paused. Flows the rules match wait here.                                                                                                      │
+ │                                                                                                                                                            │
+ │ Rules (0)                                                                                                                                                  │
+ │   No rule: a adds one from the filter or the selected flow.                                                                                                │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                ┌Intercept rule────────────────────────────────────────────┐                                                │
+ │                                                │                                                          │                                                │
+ │                                                │ Pause requests that match `method:POST path:/v1/orders`? │                                                │
+ │                                                │                                                          │                                                │
+ │                                                │ [ Add rule ]  [ Cancel ]                                 │                                                │
+ │                                                └──────────────────────────────────────────────────────────┘                                                │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │ Enter edit  f forward  d drop  F all  i on/off  a rule+  Tab rules  ? help  Esc close                                                                      │
+ └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  : command  Ctrl+p palette  ? help  L log  e edit  i intercept  ↑↓ move  Space mark  o sort

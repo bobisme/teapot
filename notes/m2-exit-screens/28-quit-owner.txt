@@ -1,0 +1,48 @@
+ teapot p  proxy :18480  intercept on, 1 held  session -
+ pass m2-exit-session-a  26 h left  19 of 20 requests left
+ Flows
+             # Method  Host              Path                         St    Size Type      Time│ Request   Response   Timing   Notes
+ ●           6 POST    127.0.0.1         /v1/orders                  500     438 text     21.3s│#7 POST http://127.0.0.1:18481/v1/orders → 200 OK · 0 ms
+ ●         7↻6 POST    127.0.0.1         /v1/orders                  200      39 json       0ms│[as the client sent it]  u: as sent upstream
+ ●           8 POST    127.0.0.1         /v1/orders                  err                       │POST http://127.0.0.1:18481/v1/orders HTTP/1.1
+ ●‖          9 POST    127.0.0.1         /v1/orders                                            │Host: 127.0.0.1:18481
+                                                                                               │User-Agent: curl/8.22.0
+                                                                                               │Accept: */*
+                                                                                               │Proxy-Connection: Keep-Alive
+                                                                                               │Content-Type: application/json
+                                                                                               │Content-Length: 33
+                                                                                               │
+                                                                                               │body: json · 33 bytes · application/json
+                                                                                               │{
+                                                                                               │  "items": [
+                                                                                               │    {
+                                                                                               │      "sku": "tea",
+                                                                                               │      "qty": 2
+                                                                                               │    }
+               ┌Quit teapot────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+               │                                                                                                                               │
+               │ Active: 1 paused flow. Stop everything (paused flows are forwarded unchanged), or leave the engine running in the background? │
+               │                                                                                                                               │
+               │ [ Stop everything ]  [ Leave running ]                                                                                        │
+               └───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                             Paused #3 POST http://127.0.0.1:18481/v1/orders: i opens the queue
+ filter: method:POST path:/v1/orders                                                                                                         4 shown · 5 hidden
+ scope.list: done
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  : command  Ctrl+p palette  ? help  L log  e edit  i intercept  ↑↓ move  Space mark  o sort

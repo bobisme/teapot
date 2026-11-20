@@ -1,0 +1,7 @@
+Error: cannot listen on 127.0.0.1:18481: the address is in use; stop what uses it or set another [proxy] port in config.toml (listen-failed)
+Fix: teapot proxy start --listen 127.0.0.1:0
+[exit 2]
+speed 38400 baud; rows 68; columns 166; line = 0;
+intr = ^C; quit = ^\; erase = ^?; kill = ^U; eof = ^D; eol = <undef>;
+eol2 = <undef>; swtch = <undef>; start = ^Q; stop = ^S; susp = ^Z; rprnt = ^R;
+werase = ^W; lnext = ^V; discard = ^O; min = 1; time = 0;

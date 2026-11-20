@@ -1,0 +1,22 @@
+---
+source: crates/teapot/tests/cli/stop.rs
+expression: "steady(w.root(), &lifted)"
+---
+$ teapot resume
+exit 0
+--- stdout
+lifted   {"at":"<time>","fix":"nothing: the owner withdrew the approval. Only a new approval from the owner allows more; then teapot resume","message":"refused (revoked): the owner revoked this pass; stop. Nothing more is permitted under it; fix: nothing: the owner withdrew the approval. Only a new approval from the owner allows more","reason":"pass-revoked","resumable":true}
+running  true
+--- stderr
+
+$ teapot resume --json
+exit 0
+--- stdout
+{"resume":{"lifted":{"at":"<time>","fix":"nothing: the owner withdrew the approval. Only a new approval from the owner allows more; then teapot resume","message":"refused (revoked): the owner revoked this pass; stop. Nothing more is permitted under it; fix: nothing: the owner withdrew the approval. Only a new approval from the owner allows more","reason":"pass-revoked","resumable":true},"running":true},"advice":[]}
+--- stderr
+
+$ teapot resume --json
+exit 0
+--- stdout
+{"resume":{"lifted":null,"running":true},"advice":[{"level":"info","type":"nothing-stopped","message":"no pass stop is latched; nothing changed"}]}
+--- stderr

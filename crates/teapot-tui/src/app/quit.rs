@@ -244,7 +244,7 @@ pub(super) fn on_active(app: &mut App, active: &Active) -> Cmd<Msg> {
     }
     let message = format!(
         "Active: {}. Stop everything (paused flows are forwarded unchanged), \
-         or leave the engine running in the background?",
+         or leave the engine running headless in this terminal until it is stopped?",
         active.describe()
     );
     app.confirm(

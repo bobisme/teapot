@@ -1,0 +1,48 @@
+ teapot p  proxy :18480  intercept on  session -
+ pass m2-exit-session-a  26 h left  20 of 20 requests left
+ Flows
+             # Method  Host              Path                         St    Size Type      Time│ Request   Response   Timing   Notes
+ ●           1 GET     127.0.0.1         /interop/page               200     624 html       0ms│#1 GET http://127.0.0.1:18481/interop/page → 200 OK · 0 ms
+             2 POST    accounts.google.c /ListAccounts               err                       │[as the client sent it]  u: as sent upstream
+ ●           3 GET     127.0.0.1         /hello                      200      23 text       0ms│GET http://127.0.0.1:18481/interop/page HTTP/1.1
+ ●           4 GET     127.0.0.1         /interop/hold                                         │Host: 127.0.0.1:18481
+ ●           5 GET     127.0.0.1         /favicon.ico                404      10 text       0ms│Proxy-Connection: keep-alive
+                                                                                               │sec-ch-ua: "Chromium";v="147", "Not.A/Brand";v="8"
+                                                                                               │sec-ch-ua-mobile: ?0
+                                                                                               │sec-ch-ua-platform: "Linux"
+                                                                                               │Accept-Language: en-US,en;q=0.9
+                                                                                               │Upgrade-Insecure-Requests: 1
+                                                                                               │User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (
+                                                                                               │KHTML, like Gecko) HeadlessChrome/147.0.0.0 Safari/537.36
+                                                                                               │Accept: text/html,application/xhtml+xml,application/xml;q=0.9,im
+                                                                                               │age/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exch
+                                                                                               │ange;v=b3;q=0.7
+                                                                                               │Sec-Fetch-Site: none
+                                          ┌Scope─────────────────────────────────────────────────────────────────────┐te
+                                          │ http://127.0.0.1:18481                                                   │
+                                          │                                                                          │nt
+                                          │                                                                          │ deflate, br, zstd
+                                          │                                                                          │
+                                          │ Up/Down choose   d removes   Esc closes                                  │
+                                          └──────────────────────────────────────────────────────────────────────────┘e complete: the request carried no body by
+                                                                                               │tes)
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+
+ scope.list: done
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  : command  Ctrl+p palette  ? help  L log  e edit  i intercept  ↑↓ move  Space mark  o sort

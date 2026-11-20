@@ -1,0 +1,48 @@
+ teapot p  proxy :18480  intercept on, 1 held  session -
+ ┌Paused request #2 · flow #8 · http://127.0.0.1:18481────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+ │ POST http://127.0.0.2:18483/v1/orders HTTP/1.1                                                                                                             │
+ │ Host: 127.0.0.2:18483                                                                                                                                      │
+ │ User-Agent: curl/8.22.0                                                                                                                                    │E
+ │ Accept: */*                                                                                                                                                │
+ │ Proxy-Connection: Keep-Alive                                                                                                                               │
+ │ Content-Type: application/json                                                                                                                             │
+ │ Content-Length: 33                                                                                                                                         │
+ │                                                                                                                                                            │
+ │ {"items":[{"sku":"tea","qty":3}]}                                                                                                                          │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │ ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── │
+ │ Becomes originated, to a new destination: the scope and the pass check it, and it takes 1 unit of the pass's requests ceiling.                             │
+ │ Not forwarded (out-of-scope, exit 4): teapot sends its own requests, and requests it changed, only to hosts in scope; 127.0.0.2 (destination) is out of sc │
+ │ Fix: teapot scope add 127.0.0.2                                                                                                                            │
+ │ #2 is still paused.                                                                                                                                        │
+ │ Ctrl+s forward edited (1 unit)  Ctrl+r original  F1 help  Esc close                                                                                        │
+ └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  : command  Ctrl+p palette  ? help  L log  e edit  i intercept  ↑↓ move  Space mark  o sort
