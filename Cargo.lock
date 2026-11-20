@@ -2733,6 +2733,7 @@ dependencies = [
 name = "teapot"
 version = "0.1.0"
 dependencies = [
+ "asupersync",
  "clap",
  "insta",
  "proptest",
@@ -2743,6 +2744,7 @@ dependencies = [
  "teapot-core",
  "teapot-engine",
  "teapot-store",
+ "teapot-testbed",
  "tempfile",
  "thiserror",
  "time",

@@ -10,4 +10,5 @@ mod kill;
 mod leakage;
 mod pass_hosts;
 mod projects_config;
+mod proxy;
 mod snapshots;

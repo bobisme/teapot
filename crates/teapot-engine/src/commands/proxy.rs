@@ -1,3 +1,1327 @@
-//! `proxy start|stop|status` and `version` handlers: start is idempotent.
+//! `proxy start|stop|status`, `proxy capture resume` and `version` handlers:
+//! start is idempotent.
 //!
 //! Owner: bn-6vy.
+//!
+//! # Where each command runs
+//!
+//! | Command | Engine running | No engine |
+//! |---|---|---|
+//! | `proxy start` | [`ProxyStart`] handler: the running instance, or a refusal when it runs with other settings | [`start`], in the CLI's own process: the engine runs there (or under playpen) |
+//! | `proxy stop` | asks for the graceful shutdown; the CLI then waits ([`wait_gone`]) | "not running", exit 0 |
+//! | `proxy status` | the engine and [`EngineCtx::health`] | "not running", exit 0 |
+//! | `proxy capture resume` | [`EngineControl::resume`] | needs an engine (exit 2) |
+//! | `version` | the engine's build and instance | the CLI's build |
+//!
+//! # Engine-side pieces
+//!
+//! - [`EngineControl`] owns the engine lock, the capture supervisor and the
+//!   indexer for the engine's life, so `proxy capture resume` can reach
+//!   `CaptureSupervisor::resume` with the lock and status can read the
+//!   index backlog. `engine::run` builds it right after it takes the
+//!   project and drops it last.
+//! - [`watch_capture`] publishes `EngineEvent::CaptureChanged` on the event
+//!   bus whenever the capture state changes.
+//!
+//! # `proxy start` without an engine ([`start`])
+//!
+//! `--detach` re-runs this binary with the same arguments in the
+//! background (marked by [`DETACHED_ENV`]), its standard error in a file
+//! until it answers, and returns once the engine answers on its socket.
+//! Otherwise [`launcher::decide`] chooses: under playpen, the launcher runs
+//! this binary's same command line inside the sandbox, and this process
+//! never opens the store; else the engine runs in this process until it
+//! stops. A run that ended by the pass window's end exits 4
+//! ([`window_end_exit`]).
+
+use std::ffi::OsString;
+use std::fs::File;
+use std::future::{Future, poll_fn, ready};
+use std::io::{Read as _, Write as _};
+use std::net::SocketAddr;
+use std::os::unix::fs::DirBuilderExt as _;
+use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
+use std::pin::pin;
+use std::process::{Child, Stdio};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::task::Poll;
+use std::time::Duration;
+
+use asupersync::Cx;
+use asupersync::signal::ShutdownReceiver;
+use asupersync::time::sleep;
+use serde_json::Value;
+use teapot_api::commands::proxy::{
+    CaptureResumed, EngineInfo, ProxyCaptureResume, ProxyStart, ProxyStartArgs, ProxyStarted,
+    ProxyStatus, ProxyStatusCommand, ProxyStop, ProxyStopArgs, ProxyStopped, StartState,
+    StopSummary,
+};
+use teapot_api::commands::version::{AnsweredBy, Version, VersionInfo};
+use teapot_api::registry::{
+    Advice, AdviceLevel, AuditRecord, AuditSink as _, Client, ClientKind, CommandError,
+    Confirmation, Destructive, Envelope, ErrorClass, Exit, Handler, Items, NoArgs, NoItems, Reply,
+    StreamHandler,
+};
+use teapot_api::socket::client::Connection;
+use teapot_api::socket::dir::{ProjectKey, SocketPaths};
+use teapot_api::socket::discovery::{Discovered, DiscoveryConfig, LockHolder, discover};
+use teapot_api::socket::protocol::BUILD_VERSION;
+use teapot_core::dirs::{self, Env};
+use teapot_store::budget::{CaptureState, CaptureSupervisor, ResumeError, ResumeReport};
+use teapot_store::config::Config;
+use teapot_store::config::hosts::Hosts;
+use teapot_store::config::pass::Pass as PassConfig;
+use teapot_store::config::proxy::{PortChoice, ProxySettings};
+use teapot_store::index::{
+    IndexBatch, IndexReply, IndexSink, IndexStartError, IndexStatus, Indexer, IndexerConfig,
+    SubmitError, WriterLoad,
+};
+use teapot_store::lock::{EngineLock, LockError};
+use teapot_store::open;
+use teapot_store::project::{ProjectDir, ProjectError};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
+use super::Offline;
+use super::projects::{EngineAudit, located};
+use crate::capture::bus::{EngineEvent, EventBus};
+use crate::clock::{SharedClock, SystemClock};
+use crate::enforce::launcher::{
+    self, Choice, Decision, Launch, LaunchSpec, SystemProbe, Unenforced,
+};
+use crate::enforce::shutdown::{Enforced, PASS_WINDOW_ENDED, window_end_exit};
+use crate::engine::{self, EngineCtx, EngineError, EngineOptions, Started};
+use crate::obs::log::LogOptions;
+use crate::policy_lock::{StartPolicy, pass_in_force};
+
+/// Set in the environment of the background process `--detach` starts: it
+/// runs the engine in the foreground of its own process group.
+pub const DETACHED_ENV: &str = "TEAPOT_DETACHED";
+
+/// How long `--detach` waits for the background engine to answer. A hang
+/// guard: start-up takes well under a second.
+pub const DETACH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How often the capture state is looked at for `CaptureChanged`.
+pub const CAPTURE_WATCH_PERIOD: Duration = Duration::from_millis(250);
+
+/// How often a waiting CLI looks again (engine gone, engine up).
+const POLL: Duration = Duration::from_millis(25);
+
+/// Most bytes of a failed background start's standard error shown.
+const STDERR_TAIL: u64 = 8 * 1024;
+
+// ---------------------------------------------------------------------------
+// Engine control: lock, capture supervisor, indexer.
+
+/// What the engine owns for its whole life and commands need to reach: the
+/// engine lock, the capture supervisor and the indexer.
+///
+/// `engine::run` holds the only strong reference; [`EngineCtx`] holds a
+/// weak one, so a context kept by a test or a slow client never keeps the
+/// project locked after the engine stopped.
+pub struct EngineControl {
+    project: ProjectDir,
+    indexer: Mutex<Option<Indexer>>,
+    supervisor: Mutex<Option<CaptureSupervisor>>,
+    // Declared last: dropped after the indexer and the supervisor, whose
+    // connections need it.
+    lock: EngineLock,
+}
+
+impl std::fmt::Debug for EngineControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineControl")
+            .field("project", &self.project.root())
+            .finish_non_exhaustive()
+    }
+}
+
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl EngineControl {
+    /// Control of `project` under the held `lock`.
+    #[must_use]
+    pub const fn new(project: ProjectDir, lock: EngineLock) -> Self {
+        Self {
+            project,
+            indexer: Mutex::new(None),
+            supervisor: Mutex::new(None),
+            lock,
+        }
+    }
+
+    /// The engine lock, for start-up steps that need it.
+    #[must_use]
+    pub const fn lock(&self) -> &EngineLock {
+        &self.lock
+    }
+
+    /// Takes ownership of the started supervisor.
+    pub fn adopt_capture(&self, supervisor: CaptureSupervisor) {
+        *locked(&self.supervisor) = Some(supervisor);
+    }
+
+    /// Starts the full-text indexer (bn-2r0) unless one runs. Its batches go
+    /// to whichever store writer is current, so it survives a resume.
+    ///
+    /// # Errors
+    ///
+    /// [`IndexStartError`]; the engine runs on without search indexing.
+    pub fn start_indexer(&self) -> Result<(), IndexStartError> {
+        let Some(capture) = locked(&self.supervisor)
+            .as_ref()
+            .map(CaptureSupervisor::handle)
+        else {
+            return Ok(());
+        };
+        let mut slot = locked(&self.indexer);
+        if slot.is_none() {
+            *slot = Some(Indexer::start(
+                &self.project,
+                &self.lock,
+                CurrentWriter(capture),
+                IndexerConfig::default(),
+            )?);
+        }
+        drop(slot);
+        Ok(())
+    }
+
+    /// The indexer's numbers, while it runs.
+    #[must_use]
+    pub fn index_status(&self) -> Option<IndexStatus> {
+        locked(&self.indexer).as_ref().map(Indexer::status)
+    }
+
+    /// `proxy capture resume`: `CaptureSupervisor::resume` under the lock.
+    ///
+    /// # Errors
+    ///
+    /// [`ResumeError`]; `NotFailed("stopped")` once the engine is shutting
+    /// down.
+    pub fn resume(&self) -> Result<ResumeReport, ResumeError> {
+        locked(&self.supervisor)
+            .as_ref()
+            .map_or(Err(ResumeError::NotFailed("stopped")), |s| {
+                s.resume(&self.lock)
+            })
+    }
+
+    /// Stops the indexer, then drains and stops the store writer. Returns
+    /// the writer's error, if it had failed.
+    pub fn shutdown_capture(&self) -> Option<String> {
+        let indexer = locked(&self.indexer).take();
+        if let Some(indexer) = indexer {
+            indexer.shutdown();
+        }
+        let supervisor = locked(&self.supervisor).take()?;
+        match supervisor.shutdown() {
+            Ok(_) => None,
+            Err(e) => {
+                tracing::error!(error = %e, "the store writer had failed");
+                Some(e.to_string())
+            }
+        }
+    }
+}
+
+/// The indexer's sink: the current store writer, looked up per batch.
+struct CurrentWriter(teapot_store::budget::CaptureHandle);
+
+impl IndexSink for CurrentWriter {
+    fn submit(
+        &self,
+        batch: IndexBatch,
+    ) -> Result<std::sync::mpsc::Receiver<IndexReply>, SubmitError> {
+        self.0
+            .audit_sender()
+            .ok_or(SubmitError::WriterGone)?
+            .submit(batch)
+    }
+
+    fn writer_load(&self) -> WriterLoad {
+        self.0
+            .audit_sender()
+            .map_or(WriterLoad::Idle, |s| s.writer_load())
+    }
+}
+
+/// The `CaptureChanged` event for a capture state.
+fn capture_event(state: &CaptureState) -> EngineEvent {
+    EngineEvent::CaptureChanged {
+        capturing: matches!(state, CaptureState::Capturing),
+        reason: state.failure().map(|f| f.reason.code().to_owned()),
+    }
+}
+
+/// Publishes `EngineEvent::CaptureChanged` whenever the capture state seen
+/// every [`CAPTURE_WATCH_PERIOD`] differs from the last one. Ends when `stop`
+/// completes or the task is cancelled.
+pub async fn watch_capture(
+    cx: &Cx,
+    capture: teapot_store::budget::CaptureHandle,
+    bus: EventBus,
+    mut stop: ShutdownReceiver,
+) {
+    // Capture is on at start, as far as subscribers know: a supervisor that
+    // started failed is announced at the first look.
+    let mut last = CaptureState::Capturing;
+    let mut stopped = pin!(async move { stop.wait().await });
+    loop {
+        let mut tick = pin!(sleep(cx.now(), CAPTURE_WATCH_PERIOD));
+        let done = poll_fn(|task| {
+            if stopped.as_mut().poll(task).is_ready() {
+                return Poll::Ready(true);
+            }
+            tick.as_mut().poll(task).map(|()| false)
+        })
+        .await;
+        if done || cx.is_cancel_requested() {
+            return;
+        }
+        let now = capture.state();
+        // Same state and same reason: nothing to say.
+        if now.as_str() != last.as_str()
+            || now.failure().map(|f| f.reason.code()) != last.failure().map(|f| f.reason.code())
+        {
+            tracing::info!(state = now.as_str(), "capture state changed");
+            bus.publish_engine(capture_event(&now));
+            last = now;
+        }
+    }
+}
+
+/// Applies `--listen` to the `[proxy]` settings: the address and exactly
+/// that port.
+#[must_use]
+pub const fn apply_listen(mut proxy: ProxySettings, listen: Option<SocketAddr>) -> ProxySettings {
+    if let Some(addr) = listen {
+        proxy.address = addr.ip();
+        proxy.port = PortChoice::Exact(addr.port());
+    }
+    proxy
+}
+
+// ---------------------------------------------------------------------------
+// Engine-side handlers.
+
+fn rfc3339(at: OffsetDateTime) -> String {
+    at.format(&Rfc3339)
+        .unwrap_or_else(|_| at.unix_timestamp().to_string())
+}
+
+/// The running engine as commands show it.
+#[must_use]
+pub fn engine_info(ctx: &EngineCtx) -> EngineInfo {
+    let lock = ctx.policy.status(pass_in_force(&ctx.gate));
+    EngineInfo {
+        instance: ctx.instance.clone(),
+        pid: std::process::id(),
+        project_id: ctx.project_id.to_string(),
+        project: ctx.project.root().display().to_string(),
+        listener: ctx.listener.to_string(),
+        control_socket: ctx.control_socket.display().to_string(),
+        started_at: rfc3339(ctx.started_at),
+        policy_locked: lock.locked,
+        enforced: ctx.enforced,
+        pass: lock.pass_path,
+        build: BUILD_VERSION.to_owned(),
+    }
+}
+
+/// What a second `proxy start` asked for that the running engine does not
+/// have, one phrase each.
+fn conflicts(ctx: &EngineCtx, info: &EngineInfo, args: &ProxyStartArgs) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(listen) = &args.listen {
+        match listen.parse::<SocketAddr>() {
+            Ok(want)
+                if want == ctx.listener || (want.port() == 0 && want.ip() == ctx.listener.ip()) => {
+            }
+            _ => out.push(format!(
+                "--listen {listen} (it listens on {})",
+                ctx.listener
+            )),
+        }
+    }
+    if let Some(pass) = &args.pass {
+        let same = info
+            .pass
+            .as_deref()
+            .is_some_and(|p| Path::new(p) == Path::new(pass));
+        if !same {
+            out.push(format!(
+                "--pass {pass} (it runs with {})",
+                info.pass.as_deref().unwrap_or("no pass")
+            ));
+        }
+    }
+    match args.enforce {
+        Some(true) if !info.enforced => out.push("--enforce (it is not under playpen)".to_owned()),
+        Some(false) if info.enforced => {
+            out.push("--no-enforce (it runs under playpen)".to_owned());
+        }
+        _ => {}
+    }
+    if args.lock_policy && !info.policy_locked {
+        out.push("--lock-policy (its policy is not locked)".to_owned());
+    }
+    if args.allow_eval && !ctx.policy.status(None).allow_eval {
+        out.push("--allow-eval (it was started without it)".to_owned());
+    }
+    out
+}
+
+impl StreamHandler<EngineCtx> for ProxyStart {
+    fn run(
+        ctx: &EngineCtx,
+        args: ProxyStartArgs,
+        _items: Items<'_, EngineInfo>,
+    ) -> impl Future<Output = Result<Reply<ProxyStarted>, CommandError>> + Send {
+        let info = engine_info(ctx);
+        let differ = conflicts(ctx, &info, &args);
+        ready(if differ.is_empty() {
+            Ok(Reply::new(ProxyStarted {
+                state: StartState::AlreadyRunning,
+                engine: Some(info),
+                stopped: None,
+            })
+            .next("teapot proxy status"))
+        } else {
+            Err(CommandError::system(
+                "engine-running",
+                format!(
+                    "an engine (pid {}, instance {}) already runs for this project with other settings: {}",
+                    info.pid,
+                    info.instance,
+                    differ.join("; ")
+                ),
+            )
+            .with_fix("teapot proxy stop, then teapot proxy start with the settings wanted"))
+        })
+    }
+}
+
+impl Handler<EngineCtx> for ProxyStop {
+    fn run(
+        ctx: &EngineCtx,
+        _args: ProxyStopArgs,
+    ) -> impl Future<Output = Result<Reply<ProxyStopped>, CommandError>> + Send {
+        tracing::info!("shutdown asked for by proxy stop");
+        ctx.shutdown.request();
+        ready(Ok(Reply::new(ProxyStopped {
+            was_running: true,
+            instance: Some(ctx.instance.clone()),
+            pid: Some(std::process::id()),
+            stopped: false,
+        })))
+    }
+}
+
+impl Handler<EngineCtx> for ProxyStatusCommand {
+    fn run(
+        ctx: &EngineCtx,
+        _args: NoArgs,
+    ) -> impl Future<Output = Result<Reply<ProxyStatus>, CommandError>> + Send {
+        let health = ctx.health();
+        let mut reply = Reply::new(ProxyStatus {
+            running: true,
+            project: ctx.project.root().display().to_string(),
+            engine: Some(engine_info(ctx)),
+            health: serde_json::to_value(&health).ok(),
+        });
+        if let Some(failure) = ctx.capture.state().failure() {
+            reply = reply
+                .advise(Advice::new(
+                    AdviceLevel::Warn,
+                    "capture-failed",
+                    format!("capture has stopped: {}", failure.reason),
+                ))
+                .next("teapot proxy capture resume");
+        }
+        ready(Ok(reply))
+    }
+}
+
+fn resume_error(error: &ResumeError) -> CommandError {
+    let message = error.to_string();
+    match error {
+        ResumeError::NotFailed(_) => {
+            CommandError::usage("capture-not-failed", message).with_fix("teapot proxy status")
+        }
+        ResumeError::Busy => {
+            CommandError::system("resume-running", message).with_fix("teapot proxy status")
+        }
+        ResumeError::StillExhausted(_) => CommandError::system("capture-still-exhausted", message)
+            .with_fix(
+                "free space on the store's disk, or raise [budget] (teapot config set budget.max-store-mib N), then teapot proxy capture resume",
+            ),
+        ResumeError::Probe(_) => {
+            CommandError::system("disk-probe-failed", message).with_fix("teapot doctor")
+        }
+        ResumeError::Recovery(_) | ResumeError::Start(_) => {
+            CommandError::system("resume-failed", message).with_fix("teapot doctor")
+        }
+    }
+}
+
+impl Handler<EngineCtx> for ProxyCaptureResume {
+    fn run(
+        ctx: &EngineCtx,
+        _args: NoArgs,
+    ) -> impl Future<Output = Result<Reply<CaptureResumed>, CommandError>> + Send {
+        let result = ctx.control.upgrade().map_or_else(
+            || Err(resume_error(&ResumeError::NotFailed("stopped"))),
+            |control| control.resume().map_err(|e| resume_error(&e)),
+        );
+        ready(result.map(|report| {
+            ctx.bus.publish_engine(capture_event(&ctx.capture.state()));
+            tracing::info!(cleared = report.cleared.reason.code(), "capture resumed");
+            Reply::new(CaptureResumed {
+                cleared: report.cleared.reason.code().to_owned(),
+                cleared_text: report.cleared.reason.to_string(),
+                since: rfc3339(report.cleared.since),
+                store_bytes: report.usage.store_bytes,
+                free_bytes: report.usage.free_bytes,
+                last_flow_id: report.last_flow_id,
+            })
+            .next("teapot proxy status")
+        }))
+    }
+}
+
+impl Handler<EngineCtx> for Version {
+    fn run(
+        ctx: &EngineCtx,
+        _args: NoArgs,
+    ) -> impl Future<Output = Result<Reply<VersionInfo>, CommandError>> + Send {
+        let mut info = VersionInfo::this_build(AnsweredBy::Engine);
+        info.engine = Some(engine_info(ctx));
+        ready(Ok(Reply::new(info)))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Offline handlers: no engine runs.
+
+impl Handler<Offline> for ProxyStatusCommand {
+    fn run(
+        ctx: &Offline,
+        _args: NoArgs,
+    ) -> impl Future<Output = Result<Reply<ProxyStatus>, CommandError>> + Send {
+        ready(located(ctx).map(|found| {
+            Reply::new(ProxyStatus {
+                running: false,
+                project: found.dir.root().display().to_string(),
+                engine: None,
+                health: None,
+            })
+            .next("teapot proxy start")
+        }))
+    }
+}
+
+impl Handler<Offline> for ProxyStop {
+    fn run(
+        _ctx: &Offline,
+        _args: ProxyStopArgs,
+    ) -> impl Future<Output = Result<Reply<ProxyStopped>, CommandError>> + Send {
+        ready(Ok(Reply::new(ProxyStopped {
+            was_running: false,
+            instance: None,
+            pid: None,
+            stopped: true,
+        })
+        .advise(Advice::new(
+            AdviceLevel::Info,
+            "not-running",
+            "no engine runs for this project; nothing to stop",
+        ))))
+    }
+}
+
+impl Handler<Offline> for Version {
+    fn run(
+        _ctx: &Offline,
+        _args: NoArgs,
+    ) -> impl Future<Output = Result<Reply<VersionInfo>, CommandError>> + Send {
+        ready(Ok(Reply::new(VersionInfo::this_build(AnsweredBy::Cli))))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Finding a running engine (the CLI side).
+
+/// A running engine, connected and checked.
+#[derive(Debug)]
+pub struct FoundEngine {
+    /// The handshaken connection.
+    pub connection: Connection,
+    /// Who holds the engine lock.
+    pub holder: LockHolder,
+    /// The control socket.
+    pub socket: PathBuf,
+}
+
+fn lock_unreadable(e: &LockError) -> CommandError {
+    CommandError::system(
+        "lock-unreadable",
+        format!("cannot tell whether an engine runs: {e}"),
+    )
+    .with_fix("teapot doctor")
+}
+
+/// The project ID of a project whose engine runs, read from its database.
+/// While the engine is still creating or migrating it, the read fails;
+/// `None` then.
+fn project_key(dir: &ProjectDir) -> Option<ProjectKey> {
+    let conn = open::open_read(dir).ok()?;
+    let id = open::project_id(&conn).ok()?;
+    ProjectKey::parse(&id.to_string()).ok()
+}
+
+/// Finds and connects to the engine running for `dir`; `None` when none
+/// runs.
+///
+/// No engine holds the lock: `None` without opening anything. An engine
+/// holds it: the project ID is read from the database (the engine has it
+/// open already, so this creates no file), the socket path derived from
+/// it, and the engine that answers checked against the lock
+/// (`teapot_api::socket::discovery`). An engine that holds the lock but
+/// cannot be reached within `config.start_grace` is an error (exit 2),
+/// never `None`.
+///
+/// # Errors
+///
+/// Exit 2 when the lock cannot be read, the runtime directory is unknown, or
+/// the engine is busy, unreachable or not the one the lock names.
+pub fn find_engine(
+    dir: &ProjectDir,
+    env: &Env,
+    config: &DiscoveryConfig,
+) -> Result<Option<FoundEngine>, CommandError> {
+    let lock_path = dir.lock_path();
+    let clock = SystemClock::shared();
+    let began = clock.monotonic();
+    let key = loop {
+        let Some(holder) = EngineLock::holder(&lock_path).map_err(|e| lock_unreadable(&e))? else {
+            return Ok(None);
+        };
+        if let Some(key) = project_key(dir) {
+            break key;
+        }
+        if clock.monotonic().saturating_sub(began) >= config.start_grace {
+            return Err(CommandError::system(
+                "engine-unreachable",
+                format!(
+                    "an engine (pid {}, instance {}) holds this project, but its project ID cannot be read yet",
+                    holder.pid, holder.instance
+                ),
+            )
+            .with_fix("teapot proxy status"));
+        }
+        std::thread::sleep(config.retry);
+    };
+    let runtime = dirs::runtime_dir(env).map_err(|e| {
+        CommandError::system("runtime-dir-unknown", e.to_string())
+            .with_fix("set XDG_RUNTIME_DIR to your runtime directory")
+    })?;
+    let paths = SocketPaths::new(&runtime, &key)?;
+    let probe = || {
+        EngineLock::holder(&lock_path).map(|h| {
+            h.map(|h| LockHolder {
+                pid: h.pid,
+                instance: h.instance,
+            })
+        })
+    };
+    match discover(&paths, &key, ClientKind::Cli, probe, config)? {
+        Discovered::NotRunning { .. } => Ok(None),
+        Discovered::Running(connection) => {
+            let welcome = connection.welcome();
+            let holder = LockHolder {
+                pid: welcome.pid,
+                instance: welcome.instance.clone(),
+            };
+            Ok(Some(FoundEngine {
+                connection: *connection,
+                holder,
+                socket: paths.socket().to_owned(),
+            }))
+        }
+    }
+}
+
+/// Waits until the engine `instance` is gone from `dir`: it no longer holds
+/// the engine lock, which its graceful shutdown releases last (after its
+/// socket is removed). True when it went within `timeout`.
+#[must_use]
+pub fn wait_gone(dir: &ProjectDir, instance: &str, timeout: Duration) -> bool {
+    let clock = SystemClock::shared();
+    let began = clock.monotonic();
+    loop {
+        let held = matches!(
+            EngineLock::holder(&dir.lock_path()),
+            Ok(Some(h)) if h.instance == instance
+        );
+        if !held {
+            return true;
+        }
+        if clock.monotonic().saturating_sub(began) >= timeout {
+            return false;
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// `proxy stop` after the engine accepted it: waits for the engine to be
+/// gone and completes the result.
+///
+/// # Errors
+///
+/// Exit 2 (`engine-stop-timeout`) when it is still there after the
+/// timeout, with the command that ends it.
+pub fn finish_stop(
+    dir: &ProjectDir,
+    found: &FoundEngine,
+    args: &Value,
+    mut envelope: Envelope,
+) -> Result<Envelope, CommandError> {
+    let timeout = serde_json::from_value::<ProxyStopArgs>(args.clone()).map_or(
+        teapot_api::commands::proxy::DEFAULT_STOP_TIMEOUT_SECS,
+        |a| a.timeout,
+    );
+    if !wait_gone(dir, &found.holder.instance, Duration::from_secs(timeout)) {
+        return Err(CommandError::system(
+            "engine-stop-timeout",
+            format!(
+                "the engine (pid {}) accepted the stop but was still running after {timeout} s",
+                found.holder.pid
+            ),
+        )
+        .with_fix(format!(
+            "teapot proxy stop --timeout {}, or kill -TERM {}",
+            timeout.saturating_mul(2).max(1),
+            found.holder.pid
+        )));
+    }
+    if let Value::Object(map) = &mut envelope.value {
+        map.insert("stopped".to_owned(), Value::Bool(true));
+    }
+    Ok(envelope)
+}
+
+// ---------------------------------------------------------------------------
+// `proxy start` with no engine running: the CLI's own process.
+
+/// What [`start`] needs from the CLI.
+#[derive(Debug, Clone)]
+pub struct StartRequest {
+    /// The parsed arguments (global flags applied).
+    pub args: ProxyStartArgs,
+    /// `--project`.
+    pub project: Option<PathBuf>,
+    /// This process's command line, for `--detach` and for playpen.
+    pub argv: Vec<OsString>,
+    /// This process's environment.
+    pub env: Env,
+}
+
+fn cwd() -> Result<PathBuf, CommandError> {
+    std::env::current_dir().map_err(|e| {
+        CommandError::system(
+            "no-working-directory",
+            format!("cannot read the working directory: {e}"),
+        )
+    })
+}
+
+fn stderr_line(line: &str) {
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+fn envelope(reply: Reply<ProxyStarted>) -> Result<Envelope, CommandError> {
+    let value = serde_json::to_value(&reply.value)
+        .map_err(|e| CommandError::system("internal", format!("cannot encode the result: {e}")))?;
+    Ok(Envelope {
+        key: std::borrow::Cow::Borrowed("proxy"),
+        value,
+        advice: reply.advice,
+        exit: Exit::Success,
+    })
+}
+
+/// Runs `proxy start` when no engine runs for the project (see the module
+/// docs). `emit` receives the engine once it accepts (foreground only).
+///
+/// # Errors
+///
+/// Usage errors for bad arguments; exit 2 when the engine cannot start
+/// (another engine took the project meanwhile: `engine-running`); exit 4
+/// when the pass's window ended the run; the launcher's errors when
+/// enforcement was asked for and cannot be established.
+pub fn start(
+    request: &StartRequest,
+    emit: &mut dyn FnMut(&EngineInfo),
+) -> Result<Envelope, CommandError> {
+    let StartRequest {
+        args,
+        project,
+        argv,
+        env,
+    } = request;
+    let listen = args
+        .listen
+        .as_deref()
+        .map(|l| {
+            l.parse::<SocketAddr>().map_err(|_| {
+                CommandError::usage(
+                    "invalid-listen",
+                    format!("--listen {l:?} is not an address and port such as 127.0.0.1:8080"),
+                )
+                .with_fix("teapot proxy start --listen 127.0.0.1:8080")
+            })
+        })
+        .transpose()?;
+    let here = cwd()?;
+    let dir = teapot_store::project::locate(project.as_deref(), &here, env)
+        .map_err(start_project_error)?
+        .dir;
+    let detached_child = env.get(DETACHED_ENV).is_some();
+    if args.detach && !detached_child {
+        return detach(&dir, argv, env).and_then(envelope);
+    }
+    let result = start_in(&dir, &here, listen, request, emit);
+    if Enforced::marker(env).is_some() {
+        // Under playpen: the launcher prints the one final envelope.
+        write_inner_result(&dir, &result);
+    }
+    result
+}
+
+/// [`start`] once the project is found.
+fn start_in(
+    dir: &ProjectDir,
+    here: &Path,
+    listen: Option<SocketAddr>,
+    request: &StartRequest,
+    emit: &mut dyn FnMut(&EngineInfo),
+) -> Result<Envelope, CommandError> {
+    let StartRequest {
+        args, argv, env, ..
+    } = request;
+    let config = Config::load(&dir.config_path()).map_err(config_error)?;
+    let pass_config = config.section::<PassConfig>().map_err(config_error)?;
+    let pass_flag = args.pass.as_deref().map(|p| here.join(p));
+    let location = crate::gate::load::locate(pass_flag.as_deref(), env, &pass_config, dir.root());
+    let decision = launcher::decide(
+        Choice {
+            flag: args.enforce,
+            config: pass_config.enforce,
+        },
+        location.is_some(),
+        env,
+        &SystemProbe::new(env.clone()),
+    )?;
+    match decision {
+        Decision::Enforce(playpen) => {
+            let pass = location.map_or_default(|l| here.join(l.path));
+            let hosts = config.section::<Hosts>().map_err(config_error)?;
+            run_enforced(dir, &playpen, &pass, &hosts, argv, env)
+        }
+        Decision::AlreadyInside => {
+            let pass = location.map(|l| here.join(l.path));
+            let enforced = Enforced::inside(env, pass.as_deref()).map_err(|e| {
+                CommandError::system("enforce-inside", e.to_string()).with_fix("playpen doctor")
+            })?;
+            let policy = StartPolicy {
+                pass: pass_flag,
+                enforce: true,
+                lock_policy: args.lock_policy,
+                allow_eval: args.allow_eval,
+            };
+            run_here(dir, args, listen, policy, enforced, env, emit).and_then(envelope)
+        }
+        Decision::Unenforced(why) => {
+            if why != Unenforced::NoPass {
+                stderr_line(&format!("teapot: {}", why.message()));
+            }
+            let policy = StartPolicy {
+                pass: pass_flag,
+                enforce: false,
+                lock_policy: args.lock_policy,
+                allow_eval: args.allow_eval,
+            };
+            run_here(dir, args, listen, policy, None, env, emit).and_then(envelope)
+        }
+    }
+}
+
+fn config_error(e: impl std::fmt::Display) -> CommandError {
+    CommandError::usage("config-invalid", e.to_string()).with_fix("teapot config list")
+}
+
+fn start_project_error(error: ProjectError) -> CommandError {
+    match error {
+        ProjectError::Lock(LockError::Held { .. }) => CommandError::system(
+            "engine-running",
+            format!("{error}; it was started meanwhile"),
+        )
+        .with_fix("teapot proxy status"),
+        ProjectError::NotOwned { .. } => {
+            CommandError::refused("project-not-owned", error.to_string())
+                .with_fix("teapot projects init --project <your own directory>")
+        }
+        other => CommandError::system("project-error", other.to_string()).with_fix("teapot doctor"),
+    }
+}
+
+/// An engine start failure as a command error, with the fix.
+fn engine_error(error: EngineError) -> CommandError {
+    let message = error.to_string();
+    match error {
+        EngineError::Project(e) => start_project_error(e),
+        EngineError::Config(_)
+        | EngineError::ProxyConfig(_)
+        | EngineError::WriterConfig(_)
+        | EngineError::BudgetConfig(_)
+        | EngineError::LogConfig(_) => config_error(message),
+        EngineError::Listen(_) => CommandError::system("listen-failed", message)
+            .with_fix("teapot proxy start --listen 127.0.0.1:0"),
+        EngineError::Enforce(_) => {
+            CommandError::system("enforce-inside", message).with_fix("playpen doctor")
+        }
+        EngineError::Control(_) | EngineError::SocketDir(_) => {
+            CommandError::system("control-socket", message).with_fix("teapot doctor")
+        }
+        _ => CommandError::system("engine-start-failed", message).with_fix("teapot doctor"),
+    }
+}
+
+/// The audit row for this `proxy start`, written by the engine's own writer
+/// once it runs (plan 13: every state-changing command is recorded).
+fn audit_start(started: &Started, args: &ProxyStartArgs) {
+    let ctx = &started.engine;
+    let record = AuditRecord {
+        at: ctx.clock.now_utc(),
+        command: teapot_api::commands::proxy::START.to_owned(),
+        client: Client::new(ClientKind::Cli),
+        args: serde_json::to_value(args).unwrap_or(Value::Null),
+        destructive: Destructive::Reversible,
+        confirmation: Confirmation::None,
+        pass: pass_in_force(&ctx.gate),
+        exit: Exit::Success,
+        reason: None,
+    };
+    if let Err(e) = EngineAudit::new(ctx.capture.clone()).write(&record) {
+        tracing::warn!(error = %e, "proxy start was not recorded in the audit log");
+    }
+}
+
+/// Runs the engine in this process until it stops.
+fn run_here(
+    dir: &ProjectDir,
+    args: &ProxyStartArgs,
+    listen: Option<SocketAddr>,
+    policy: StartPolicy,
+    enforced: Option<Enforced>,
+    env: &Env,
+    emit: &mut dyn FnMut(&EngineInfo),
+) -> Result<Reply<ProxyStarted>, CommandError> {
+    let mut options = EngineOptions::new(dir.clone(), env.clone());
+    options.policy = policy;
+    options.enforced = enforced;
+    options.listen = listen;
+    options.insecure = args.insecure;
+    // A detached engine has no terminal: its log file is enough.
+    options.log = Some(LogOptions {
+        level: None,
+        stderr: env.get(DETACHED_ENV).is_none(),
+    });
+    let mut info = None;
+    let stopped = engine::run(options, |started| {
+        let shown = engine_info(&started.engine);
+        for line in started.summary() {
+            stderr_line(&line);
+        }
+        audit_start(started, args);
+        emit(&shown);
+        info = Some(shown);
+    })
+    .map_err(engine_error)?;
+    if let Some(exit) = window_end_exit(stopped.self_stop.as_ref()) {
+        let why = stopped.self_stop.unwrap_or_default();
+        return Err(
+            CommandError::new(class_of(exit), PASS_WINDOW_ENDED, why).with_fix("teapot pass show")
+        );
+    }
+    let mut reply = Reply::new(ProxyStarted {
+        state: StartState::Stopped,
+        engine: info,
+        stopped: Some(StopSummary {
+            quiescent: stopped.proxy.quiescent,
+            control_error: stopped.control_error.clone(),
+            capture_error: stopped.capture_error.clone(),
+            self_stop: None,
+            lines: Vec::new(),
+        }),
+    });
+    if let Some(e) = &stopped.capture_error {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Warn,
+            "capture-error",
+            format!("the store writer had failed: {e}"),
+        ));
+    }
+    Ok(reply)
+}
+
+const fn class_of(exit: Exit) -> ErrorClass {
+    match exit {
+        Exit::Usage => ErrorClass::Usage,
+        Exit::Refused => ErrorClass::Refused,
+        _ => ErrorClass::System,
+    }
+}
+
+/// This binary's command line, for playpen or the background process.
+fn own_command(argv: &[OsString]) -> Result<Vec<OsString>, CommandError> {
+    let exe = std::env::current_exe().map_err(|e| {
+        CommandError::system(
+            "no-executable",
+            format!("cannot find this teapot binary: {e}"),
+        )
+    })?;
+    Ok(std::iter::once(exe.into_os_string())
+        .chain(argv.iter().skip(1).cloned())
+        .collect())
+}
+
+/// Where the engine under playpen leaves its result for the launcher, next
+/// to playpen's report: the launcher alone prints the final envelope.
+pub const INNER_RESULT: &str = "engine-result.json";
+
+/// The largest inner result the launcher reads.
+const MAX_INNER_RESULT: u64 = 1024 * 1024;
+
+/// [`INNER_RESULT`] in the project's store.
+#[must_use]
+pub fn inner_result_path(dir: &ProjectDir) -> PathBuf {
+    dir.store().join(INNER_RESULT)
+}
+
+/// The inner engine's result, as its envelope body, for the launcher.
+fn write_inner_result(dir: &ProjectDir, result: &Result<Envelope, CommandError>) {
+    let body = match result {
+        Ok(envelope) => envelope.to_value(),
+        Err(e) => e.to_envelope().to_value(),
+    };
+    let path = inner_result_path(dir);
+    if let Err(e) = std::fs::write(&path, body.to_string()) {
+        stderr_line(&format!(
+            "teapot: cannot leave the engine's result in {}: {e}",
+            path.display()
+        ));
+    }
+}
+
+/// The inner engine's result, once read (and removed); `None` when it left
+/// none or it does not parse.
+fn take_inner_result(dir: &ProjectDir) -> Option<Result<Envelope, CommandError>> {
+    let path = inner_result_path(dir);
+    let mut text = String::new();
+    let read = File::open(&path).and_then(|f| f.take(MAX_INNER_RESULT).read_to_string(&mut text));
+    let _ = std::fs::remove_file(&path);
+    read.ok()?;
+    let envelope = Envelope::from_value(serde_json::from_str(&text).ok()?).ok()?;
+    Some(CommandError::from_envelope(&envelope).map_or(Ok(envelope), Err))
+}
+
+/// The inner engine's success envelope with the launcher's lines (the stop,
+/// the drop list) and stop reason added to its stop summary.
+fn with_launcher_lines(
+    mut inner: Envelope,
+    finished: &launcher::Finished,
+) -> Result<Envelope, CommandError> {
+    let mut started: ProxyStarted = serde_json::from_value(inner.value).map_err(|e| {
+        CommandError::system(
+            "engine-result-invalid",
+            format!("the enforced engine's result does not parse: {e}"),
+        )
+    })?;
+    let stopped = started.stopped.get_or_insert_with(|| StopSummary {
+        quiescent: true,
+        control_error: None,
+        capture_error: None,
+        self_stop: None,
+        lines: Vec::new(),
+    });
+    stopped.lines.clone_from(&finished.lines);
+    if stopped.self_stop.is_none() {
+        stopped.self_stop.clone_from(&finished.stop_reason);
+    }
+    inner.value = serde_json::to_value(&started)
+        .map_err(|e| CommandError::system("internal", format!("cannot encode the result: {e}")))?;
+    Ok(inner)
+}
+
+/// Runs the engine under playpen: this binary's same command line inside
+/// the sandbox, where it finds the marker and runs the engine itself. This
+/// process does not open the store. The engine inside prints its stream
+/// item and leaves its result in [`INNER_RESULT`]; this process prints the
+/// one final envelope, the engine's result with the launcher's lines.
+fn run_enforced(
+    dir: &ProjectDir,
+    playpen: &launcher::Playpen,
+    pass: &Path,
+    hosts: &Hosts,
+    argv: &[OsString],
+    env: &Env,
+) -> Result<Envelope, CommandError> {
+    let command = own_command(argv)?;
+    let spec = LaunchSpec {
+        project: dir,
+        pass,
+        only: &[],
+        hosts,
+        display: false,
+        command: &command,
+        env,
+    };
+    let launch = Launch::prepare(playpen, &spec)?;
+    stderr_line(&format!(
+        "teapot: running the engine under playpen {} ({})",
+        playpen.version,
+        playpen.program.display()
+    ));
+    for note in launch.notes() {
+        stderr_line(&format!("teapot: {note}"));
+    }
+    // A result left by an earlier run that died is not this run's.
+    let _ = std::fs::remove_file(inner_result_path(dir));
+    let finished = launch.run()?;
+    for line in &finished.lines {
+        stderr_line(&format!("teapot: {line}"));
+    }
+    let inner = take_inner_result(dir);
+    if finished.exit != Exit::Success {
+        // The owner's stop (from playpen's report) names the reason best;
+        // otherwise the engine's own error does.
+        if finished.reason.is_none()
+            && let Some(Err(e)) = inner
+        {
+            return Err(e);
+        }
+        let message = finished
+            .stop_reason
+            .clone()
+            .or_else(|| finished.lines.first().cloned())
+            .unwrap_or_else(|| format!("the enforced engine exited with {}", finished.exit.code()));
+        return Err(CommandError::new(
+            class_of(finished.exit),
+            finished.reason.unwrap_or("engine-failed"),
+            message,
+        )
+        .with_fix("teapot pass show"));
+    }
+    match inner {
+        Some(Ok(envelope)) => with_launcher_lines(envelope, &finished),
+        Some(Err(e)) => Err(e),
+        None => envelope(Reply::new(ProxyStarted {
+            state: StartState::Stopped,
+            engine: None,
+            stopped: Some(StopSummary {
+                quiescent: true,
+                control_error: None,
+                capture_error: None,
+                self_stop: finished.stop_reason,
+                lines: finished.lines,
+            }),
+        })),
+    }
+}
+
+/// Where a background start's standard error goes until it answers.
+fn detach_stderr(env: &Env) -> Result<(PathBuf, File), CommandError> {
+    let fail = |e: &dyn std::fmt::Display| {
+        CommandError::system(
+            "detach-failed",
+            format!("cannot set up the background engine: {e}"),
+        )
+    };
+    let logs = dirs::state_dir(env).map_err(|e| fail(&e))?.join("logs");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&logs)
+        .map_err(|e| fail(&e))?;
+    let path = logs.join(format!("detach-{}.stderr", std::process::id()));
+    let file = File::create(&path).map_err(|e| fail(&e))?;
+    Ok((path, file))
+}
+
+fn tail_of(path: &Path) -> String {
+    let mut text = String::new();
+    if let Ok(file) = File::open(path) {
+        let len = file.metadata().map_or(0, |m| m.len());
+        let mut file = file;
+        let skip = len.saturating_sub(STDERR_TAIL);
+        let _ = std::io::copy(&mut (&mut file).take(skip), &mut std::io::sink());
+        let _ = file.take(STDERR_TAIL).read_to_string(&mut text);
+    }
+    text.trim().to_owned()
+}
+
+/// `--detach`: starts this binary's same command line in the background and
+/// waits until its engine answers.
+fn detach(
+    dir: &ProjectDir,
+    argv: &[OsString],
+    env: &Env,
+) -> Result<Reply<ProxyStarted>, CommandError> {
+    let command = own_command(argv)?;
+    let (stderr_path, stderr) = detach_stderr(env)?;
+    let mut child = std::process::Command::new(&command[0])
+        .args(&command[1..])
+        .env(DETACHED_ENV, "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr)
+        // Its own process group: the terminal's ^C does not reach it.
+        .process_group(0)
+        .spawn()
+        .map_err(|e| {
+            CommandError::system(
+                "detach-failed",
+                format!("cannot start the background engine: {e}"),
+            )
+        })?;
+    let result = wait_up(dir, env, &mut child, &stderr_path);
+    // The background engine keeps the open file; its name is not needed.
+    let _ = std::fs::remove_file(&stderr_path);
+    result
+}
+
+fn wait_up(
+    dir: &ProjectDir,
+    env: &Env,
+    child: &mut Child,
+    stderr_path: &Path,
+) -> Result<Reply<ProxyStarted>, CommandError> {
+    let clock: SharedClock = SystemClock::shared();
+    let began = clock.monotonic();
+    let config = DiscoveryConfig {
+        start_grace: Duration::from_millis(500),
+        ..DiscoveryConfig::default()
+    };
+    loop {
+        let exited = child.try_wait().ok().flatten();
+        // An answer counts even if the process just exited: a racing start
+        // may have found another engine.
+        match find_engine(dir, env, &config) {
+            Ok(Some(mut found)) => {
+                let envelope = found.connection.call(
+                    "proxy.status",
+                    &serde_json::json!({}),
+                    Confirmation::None,
+                    &mut NoItems,
+                )?;
+                let engine = envelope
+                    .value
+                    .get("engine")
+                    .cloned()
+                    .and_then(|e| serde_json::from_value::<EngineInfo>(e).ok());
+                // Under playpen the engine is a grandchild, so its pid says
+                // nothing; a child that already exited found another engine.
+                let state = if exited.is_some() {
+                    StartState::AlreadyRunning
+                } else {
+                    StartState::Running
+                };
+                return Ok(Reply::new(ProxyStarted {
+                    state,
+                    engine,
+                    stopped: None,
+                })
+                .next("teapot proxy status"));
+            }
+            Ok(None) | Err(_) if exited.is_none() => {}
+            Ok(None) | Err(_) => {
+                let status = exited.map_or_else(String::new, |s| s.to_string());
+                let tail = tail_of(stderr_path);
+                return Err(CommandError::system(
+                    "engine-start-failed",
+                    format!(
+                        "the background engine exited ({status}) before it answered{}",
+                        if tail.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {tail}")
+                        }
+                    ),
+                )
+                .with_fix("teapot proxy start (in the foreground, to see why)"));
+            }
+        }
+        if clock.monotonic().saturating_sub(began) >= DETACH_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(CommandError::system(
+                "engine-start-timeout",
+                format!(
+                    "the background engine did not answer within {} s; it was killed",
+                    DETACH_TIMEOUT.as_secs()
+                ),
+            )
+            .with_fix("teapot proxy start (in the foreground, to see why)"));
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn listen_overrides_address_and_port() {
+        let base = teapot_store::config::proxy::Proxy::default()
+            .settings()
+            .expect("defaults");
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9123);
+        let set = apply_listen(base.clone(), Some(addr));
+        assert_eq!(set.address, addr.ip());
+        assert_eq!(set.port, PortChoice::Exact(9123));
+        assert_eq!(apply_listen(base.clone(), None), base);
+    }
+
+    #[test]
+    fn resume_errors_have_reasons_and_fixes() {
+        let still = resume_error(&ResumeError::StillExhausted(
+            teapot_store::budget::BudgetLimit::Store { used: 2, max: 1 },
+        ));
+        assert_eq!(still.exit(), Exit::System);
+        assert_eq!(still.reason(), "capture-still-exhausted");
+        assert!(still.fix().is_some_and(|f| f.contains("[budget]")));
+        assert_eq!(
+            resume_error(&ResumeError::NotFailed("capturing")).exit(),
+            Exit::Usage
+        );
+    }
+
+    #[test]
+    fn capture_events_name_the_reason() {
+        assert_eq!(
+            capture_event(&CaptureState::Capturing),
+            EngineEvent::CaptureChanged {
+                capturing: true,
+                reason: None
+            }
+        );
+    }
+}

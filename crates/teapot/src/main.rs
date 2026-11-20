@@ -33,7 +33,11 @@ use crate::cli::Catalog;
 use crate::errors::StartupError;
 use crate::format::PrintItems;
 use crate::globals::Env;
-use crate::route::{Backend, Call, Engines, InProcess, NoEngine, Prompt, TerminalPrompt};
+#[cfg(test)]
+use crate::route::NoEngine;
+use crate::route::{
+    Backend, Call, Engines, InProcess, Prompt, SocketEngines, Start, TerminalPrompt,
+};
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().collect();
@@ -46,7 +50,7 @@ fn main() -> ExitCode {
         &env,
         &mut std::io::stdout(),
         &mut std::io::stderr(),
-        &NoEngine,
+        &SocketEngines::from_process(),
         prompt.as_mut().map(|p| p as &mut dyn Prompt),
     );
     drop(prompt);
@@ -116,7 +120,12 @@ fn run(
     let info = parsed.info;
     let project = parsed.globals.project.clone();
     let mut backend = match route::select(info, project.as_deref(), engines, || {
-        offline(project.clone())
+        // bn-6vy: with no engine, `proxy start` runs one from here.
+        if info.name() == teapot_api::commands::proxy::START {
+            Ok(Box::new(Start::new(project.clone(), args.to_vec())) as Box<dyn Backend>)
+        } else {
+            offline(project.clone())
+        }
     }) {
         Ok(b) => b,
         Err(e) => return errors::report(stderr, &e, &style),
@@ -136,6 +145,9 @@ fn run(
         route::invoke(&mut *backend, call, &words, prompt, &mut items)
     };
     match result {
+        // The engine under playpen: its launcher prints the result.
+        Ok(envelope) if !backend.prints_result() => envelope.exit,
+        Err(e) if !backend.prints_result() => e.exit(),
         Ok(envelope) => {
             if format::write_envelope(stdout, &envelope, &style).is_err() {
                 // The reader went away (a closed pipe); nothing to report to.

@@ -22,10 +22,11 @@
 //! The roles are this test binary run again with [`ROLE_ENV`] set and an
 //! `--exact` filter for an `#[ignore]`d entry point, which does nothing
 //! unless the variable names it. The launcher role uses
-//! `teapot_engine::enforce::launcher` exactly as `proxy start` (bn-6vy) will;
-//! the engine role runs `teapot_engine::engine::run` with
-//! `Enforced::inside`. Until bn-6vy lands there is no `teapot proxy start` to
-//! run instead.
+//! `teapot_engine::enforce::launcher` as `teapot proxy start` does; the
+//! engine role runs `teapot_engine::engine::run` with `Enforced::inside`.
+//! The roles keep the real playpen's `--only` and drop-list checks here;
+//! `teapot proxy start` itself, under a fake playpen, is tested in
+//! `tests/cli/proxy.rs`.
 //!
 //! The pass lists two destinations, `origin` (10.99.1.1:8080) and `stray`
 //! (10.99.1.2:8080); playpen is started with `--only origin`, so the stray

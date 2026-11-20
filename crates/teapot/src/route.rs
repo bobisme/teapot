@@ -6,8 +6,11 @@
 //! A parsed command line becomes a [`Call`] sent to a [`Backend`]:
 //!
 //! - An engine runs for the project: the call goes to it over the control
-//!   socket, for every command. Discovery and the socket client are bn-2rt;
-//!   until they land [`NoEngine`] reports that none runs.
+//!   socket, for every command ([`SocketEngines`]: discovery and the client
+//!   of bn-2rt, wired by bn-6vy). After `proxy stop` the CLI waits for the
+//!   engine to be gone.
+//! - No engine runs and the command is `proxy start`: [`Start`] runs the
+//!   engine from this process (bn-6vy).
 //! - No engine runs and the command runs offline (`CommandSpec::runs_offline`:
 //!   read-only, or a mutating command declared `.offline()` because it edits
 //!   project files directly): the call runs in this process ([`InProcess`])
@@ -19,19 +22,24 @@
 //! invocation needs one; when it says so and a person is at the terminal, the
 //! CLI asks and sends the call again with the answer.
 
+use std::ffi::OsString;
 use std::future::Future;
 use std::io::{BufRead, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 
 use serde_json::Value;
+use teapot_api::commands::proxy::{self as proxy_api, ProxyStartArgs};
 use teapot_api::registry::{
     Client, ClientKind, CommandError, CommandInfo, Confirmation, Envelope, ItemSink, Registry,
     Request, reason,
 };
+use teapot_api::socket::discovery::DiscoveryConfig;
+use teapot_engine::commands::proxy::{self, FoundEngine, StartRequest};
+use teapot_store::project::{ProjectDir, ProjectError};
 use time::OffsetDateTime;
 
 /// One command to run: what the socket protocol carries (`{command, args}`)
@@ -61,6 +69,13 @@ pub trait Backend {
         call: &Call,
         items: &mut (dyn ItemSink + Send),
     ) -> Result<Envelope, CommandError>;
+
+    /// Whether this process prints the final envelope (or the error). False
+    /// for the engine under playpen: its launcher prints the one final
+    /// envelope for the run (bn-6vy).
+    fn prints_result(&self) -> bool {
+        true
+    }
 }
 
 /// Finds the engine running for a project.
@@ -76,17 +91,136 @@ pub trait Engines {
     fn connect(&self, project: Option<&Path>) -> Result<Option<Box<dyn Backend>>, CommandError>;
 }
 
-/// Engine discovery before the control socket exists: no engine ever runs.
-///
-/// bn-2rt: replace with discovery by project ID (`teapot_api::socket::discovery`)
-/// and a [`Backend`] on `teapot_api::socket::client` that sends the call as
-/// `{id, command, args}` and reads items and the envelope back.
+/// No engine ever runs: for tests of the offline path.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoEngine;
 
+#[cfg(test)]
 impl Engines for NoEngine {
     fn connect(&self, _project: Option<&Path>) -> Result<Option<Box<dyn Backend>>, CommandError> {
         Ok(None)
+    }
+}
+
+/// Finds the engine by project ID over its control socket
+/// (`teapot_engine::commands::proxy::find_engine`).
+#[derive(Debug, Clone)]
+pub struct SocketEngines {
+    env: teapot_core::dirs::Env,
+}
+
+impl SocketEngines {
+    /// Discovery with this process's environment (`XDG_RUNTIME_DIR` names
+    /// where sockets are).
+    #[must_use]
+    pub fn from_process() -> Self {
+        Self {
+            env: std::env::vars_os().collect(),
+        }
+    }
+}
+
+fn locate_error(error: ProjectError) -> CommandError {
+    match error {
+        ProjectError::NotOwned { .. } => {
+            CommandError::refused("project-not-owned", error.to_string())
+                .with_fix("teapot projects init --project <your own directory>")
+        }
+        other => CommandError::system("project-error", other.to_string()).with_fix("teapot doctor"),
+    }
+}
+
+impl Engines for SocketEngines {
+    fn connect(&self, project: Option<&Path>) -> Result<Option<Box<dyn Backend>>, CommandError> {
+        let cwd = std::env::current_dir().map_err(|e| {
+            CommandError::system(
+                "no-working-directory",
+                format!("cannot read the working directory: {e}"),
+            )
+        })?;
+        let dir = teapot_store::project::locate(project, &cwd, &self.env)
+            .map_err(locate_error)?
+            .dir;
+        let found = proxy::find_engine(&dir, &self.env, &DiscoveryConfig::default())?;
+        Ok(found.map(|found| Box::new(SocketBackend { dir, found }) as Box<dyn Backend>))
+    }
+}
+
+/// The running engine, over its control socket.
+#[derive(Debug)]
+pub struct SocketBackend {
+    dir: ProjectDir,
+    found: FoundEngine,
+}
+
+impl Backend for SocketBackend {
+    fn invoke(
+        &mut self,
+        call: &Call,
+        items: &mut (dyn ItemSink + Send),
+    ) -> Result<Envelope, CommandError> {
+        // The engine runs elsewhere: a relative `--pass` means the caller's
+        // working directory, so `proxy start` compares it absolute.
+        let mut args = call.args.clone();
+        if call.command == proxy_api::START
+            && let Some(Value::String(pass)) = args.get_mut("pass")
+            && Path::new(pass.as_str()).is_relative()
+            && let Ok(cwd) = std::env::current_dir()
+        {
+            *pass = cwd.join(pass.as_str()).to_string_lossy().into_owned();
+        }
+        let envelope =
+            self.found
+                .connection
+                .call(&call.command, &args, call.confirmation, items)?;
+        if call.command == proxy_api::STOP {
+            proxy::finish_stop(&self.dir, &self.found, &call.args, envelope)
+        } else {
+            Ok(envelope)
+        }
+    }
+}
+
+/// `proxy start` with no engine running: the engine runs from this process.
+#[derive(Debug, Clone)]
+pub struct Start {
+    project: Option<PathBuf>,
+    argv: Vec<OsString>,
+}
+
+impl Start {
+    /// `proxy start` for `--project` `project`, from the command line `argv`
+    /// (re-run for `--detach` and under playpen).
+    #[must_use]
+    pub const fn new(project: Option<PathBuf>, argv: Vec<OsString>) -> Self {
+        Self { project, argv }
+    }
+}
+
+impl Backend for Start {
+    fn invoke(
+        &mut self,
+        call: &Call,
+        items: &mut (dyn ItemSink + Send),
+    ) -> Result<Envelope, CommandError> {
+        let args: ProxyStartArgs = serde_json::from_value(call.args.clone())
+            .map_err(|e| CommandError::usage(reason::INVALID_ARGUMENTS, e.to_string()))?;
+        let request = StartRequest {
+            args,
+            project: self.project.clone(),
+            argv: self.argv.clone(),
+            env: std::env::vars_os().collect(),
+        };
+        proxy::start(&request, &mut |info| {
+            if let Ok(value) = serde_json::to_value(info) {
+                let _ = items.send(value);
+            }
+        })
+    }
+
+    fn prints_result(&self) -> bool {
+        teapot_engine::enforce::shutdown::Enforced::marker(&std::env::vars_os().collect()).is_none()
     }
 }
 
@@ -106,7 +240,7 @@ pub fn select(
     if let Some(engine) = engines.connect(project)? {
         return Ok(engine);
     }
-    if info.spec().runs_offline() {
+    if info.spec().runs_offline() || info.name() == proxy_api::START {
         offline()
     } else {
         Err(CommandError::system(

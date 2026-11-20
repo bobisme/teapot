@@ -63,8 +63,10 @@ pub type Register<C> = fn(&mut Registry<C>) -> Result<(), RegistryError>;
 /// Add one line per command that runs offline, such as `Registry::register::<teapot_api::commands::flows::FlowsList>,`,
 /// in your bone's block. The handler implements `Handler<Offline>`.
 pub const OFFLINE: &[Register<Offline>] = &[
-    // bn-6vy: proxy status (reports "not running"), version.
-
+    // bn-6vy: proxy status (reports "not running"), proxy stop (nothing to stop), version.
+    Registry::register::<teapot_api::commands::proxy::ProxyStatusCommand>,
+    Registry::register::<teapot_api::commands::proxy::ProxyStop>,
+    Registry::register::<teapot_api::commands::version::Version>,
     // bn-2sh: pass attach|show|detach|check, hosts add|remove|list|suggest (the mutating ones are `.offline()`).
     Registry::register::<teapot_api::commands::pass::PassAttach>,
     Registry::register::<teapot_api::commands::pass::PassShow>,
@@ -102,8 +104,12 @@ pub const OFFLINE: &[Register<Offline>] = &[
 /// line per command, in your bone's block. The handler implements
 /// `Handler<EngineCtx>`.
 pub const ENGINE: &[Register<EngineCtx>] = &[
-    // bn-6vy: proxy status, proxy stop, version.
-
+    // bn-6vy: proxy start (the running instance), stop, status, capture resume, version.
+    Registry::register_streaming::<teapot_api::commands::proxy::ProxyStart>,
+    Registry::register::<teapot_api::commands::proxy::ProxyStop>,
+    Registry::register::<teapot_api::commands::proxy::ProxyStatusCommand>,
+    Registry::register::<teapot_api::commands::proxy::ProxyCaptureResume>,
+    Registry::register::<teapot_api::commands::version::Version>,
     // bn-2sh: pass attach|show|detach|check, hosts add|remove|list|suggest.
     Registry::register::<teapot_api::commands::pass::PassAttach>,
     Registry::register::<teapot_api::commands::pass::PassShow>,

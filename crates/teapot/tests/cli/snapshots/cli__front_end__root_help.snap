@@ -13,6 +13,8 @@ Commands:
   hosts     add, list, remove, suggest
   pass      attach, check, detach, show
   projects  backup, init, list, remove, show, verify
+  proxy     capture, start, status, stop
+  version   Show the version and build details for bug reports
   help      Print this message or the help of the given subcommand(s)
 
 Options:

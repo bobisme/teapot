@@ -168,10 +168,25 @@ pub const LOCKED: &[Locked] = &[
 
 /// Mutating commands in the policy nouns that the lock deliberately lets
 /// through, with the reason.
-pub const NOT_LOCKED: &[(&str, &str)] = &[(
-    "resume",
-    "lifts a pass stop only once the pass is valid again; widens nothing (plan 9.5)",
-)];
+pub const NOT_LOCKED: &[(&str, &str)] = &[
+    (
+        "resume",
+        "lifts a pass stop only once the pass is valid again; widens nothing (plan 9.5)",
+    ),
+    // bn-6vy.
+    (
+        "proxy.start",
+        "returns the running engine, or refuses other settings; changes no policy",
+    ),
+    (
+        "proxy.stop",
+        "stopping is the documented way out of a locked policy (FIX); widens nothing",
+    ),
+    (
+        "proxy.capture.resume",
+        "restarts capture to the store after a disk or writer failure; widens nothing",
+    ),
+];
 
 /// The [`LOCKED`] entry for `command`.
 #[must_use]

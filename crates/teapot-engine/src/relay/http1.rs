@@ -204,6 +204,9 @@ pub struct RelayParts {
     /// `enforced` and the pool bounds; the timeouts come from
     /// [`ConnSettings::upstream_timeout`].
     pub connector: ConnectorSettings,
+    /// Where a failed upstream certificate verification is let through
+    /// (`proxy start --insecure`, bn-6vy); strict by default.
+    pub insecure: InsecurePolicy,
 }
 
 impl RelayParts {
@@ -215,6 +218,7 @@ impl RelayParts {
             listeners,
             tls: None,
             connector: ConnectorSettings::default(),
+            insecure: InsecurePolicy::strict(),
         }
     }
 
@@ -239,7 +243,7 @@ impl RelayParts {
             dialer: Arc::clone(dialer),
             admit,
             tls: self.tls,
-            insecure: InsecurePolicy::strict(),
+            insecure: self.insecure,
             clock: clock.clone(),
             settings: ConnectorSettings {
                 overall_timeout: overall,

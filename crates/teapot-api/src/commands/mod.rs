@@ -32,8 +32,12 @@ pub type Describe = fn() -> Result<CommandInfo, RegistryError>;
 /// Add a line such as `CommandInfo::of::<flows::FlowsList>,` (or
 /// `CommandInfo::of_streaming::<flows::FlowsTail>,`) in your bone's block.
 pub const ALL: &[Describe] = &[
-    // bn-6vy: proxy start|stop|status, version.
-
+    // bn-6vy: proxy start|stop|status, proxy capture resume, version.
+    CommandInfo::of_streaming::<proxy::ProxyStart>,
+    CommandInfo::of::<proxy::ProxyStop>,
+    CommandInfo::of::<proxy::ProxyStatusCommand>,
+    CommandInfo::of::<proxy::ProxyCaptureResume>,
+    CommandInfo::of::<version::Version>,
     // bn-2sh: pass attach|show|detach|check, hosts add|remove|list|suggest.
     CommandInfo::of::<pass::PassAttach>,
     CommandInfo::of::<pass::PassShow>,
