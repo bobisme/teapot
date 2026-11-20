@@ -114,7 +114,7 @@ pub fn refusal(refusal: &Refusal) -> LocalReply {
         &Problem {
             code: refusal.code(),
             message: &message,
-            fix: refusal.fix,
+            fix: refusal.fix.as_deref(),
         },
     )
 }

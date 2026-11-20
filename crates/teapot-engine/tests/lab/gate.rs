@@ -894,10 +894,11 @@ fn unbound_admits_and_required_refuses() {
 fn a_tunnel_with_three_spellings_of_one_name_asks_once_and_two_names_ask_twice() {
     let (out, _net, gate) = bound("questions", |cx, w| async move {
         // An ignore-hosts tunnel: CONNECT authority, client server name and
-        // Host spell one name three ways.
-        let mut tunnel = request("CONNECT", "App.Example.Test:80", &["APP.example.test."]);
+        // Host spell one name three ways (ASCII case only: another spelling
+        // is `name-not-canonical` on this named destination, bn-nto).
+        let mut tunnel = request("CONNECT", "App.Example.Test:80", &["APP.example.test"]);
         tunnel.facts.connect_authority = Some(WireBytes::from("App.Example.Test:80"));
-        tunnel.facts.client_tls = Some(tls("app.example.test."));
+        tunnel.facts.client_tls = Some(tls("app.EXAMPLE.test"));
         let extraction = extract_names(&tunnel.request, &tunnel.facts);
         let permit = w.gate.check_request(&extraction, RELAYED).expect("permit");
         let before = w.gate.status().questions;
@@ -934,6 +935,36 @@ fn a_tunnel_with_three_spellings_of_one_name_asks_once_and_two_names_ask_twice()
     });
     assert_eq!(out, (1, 2));
     assert_eq!(gate.status().refusals_total, 0);
+}
+
+/// bn-nto: a client server name written other than in canonical form (a
+/// trailing dot: SNI is ASCII by protocol, so that is what a client can
+/// still get wrong) is held to the same rule as `Host` on a named
+/// destination, and changes nothing on a destination without names.
+#[test]
+fn a_noncanonical_server_name_is_refused_only_where_names_are_listed() {
+    let (out, _net, _gate) = bound("sni-spelling", |cx, w| async move {
+        let mut named = get(&["app.example.test"]);
+        named.facts.client_tls = Some(tls("app.example.test."));
+        let named = send(&cx, &w, &named, &target("app.example.test", 80), RELAYED).await;
+        let mut upper = get(&["app.example.test"]);
+        upper.facts.client_tls = Some(tls("APP.example.test"));
+        let upper = send(&cx, &w, &upper, &target("app.example.test", 80), RELAYED).await;
+        let mut open = get(&["open.example.test"]);
+        open.facts.client_tls = Some(tls("open.example.test."));
+        let open = send(&cx, &w, &open, &target("open.example.test", 80), RELAYED).await;
+        (named, upper, open)
+    });
+    let (named, upper, open) = out;
+    assert_eq!(named, refused("name-not-canonical"));
+    assert!(
+        matches!(&upper, Outcome::Reached { addr, .. } if *addr == sock(APP, 80)),
+        "{upper:?}"
+    );
+    assert!(
+        matches!(&open, Outcome::Reached { addr, .. } if *addr == sock(OPEN, 80)),
+        "{open:?}"
+    );
 }
 
 fn tls(sni: &str) -> TlsFacts {

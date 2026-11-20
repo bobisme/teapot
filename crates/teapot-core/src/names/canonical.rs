@@ -247,6 +247,27 @@ pub fn canonicalize_server_name(raw: &[u8]) -> Result<WireHost, NameError> {
     canonicalize(raw, false)
 }
 
+/// True when `raw`, the wire host that canonicalized to `name` (a `Host`
+/// value, an authority or a server name, port allowed), writes `name` as it
+/// is, up to ASCII letter case.
+///
+/// False for a trailing dot, a full-stop variant (`。`, `．`, `｡`), a Unicode
+/// (U-label) spelling or anything else UTS 46 mapped. A server may route such
+/// a spelling to another virtual host than the canonical name teapot judged,
+/// so on a destination that lists names the gate refuses it
+/// (`name-not-canonical`, bn-nto) rather than rewrite the bytes. ASCII case
+/// alone is not a difference: DNS names compare case-insensitively (RFC 4343)
+/// and so does every HTTP server's virtual-host match.
+#[must_use]
+pub fn spelled_canonically(raw: &[u8], name: &CanonicalName) -> bool {
+    // A name has no `:`, so a colon starts the port.
+    let host = raw
+        .iter()
+        .position(|&b| b == b':')
+        .map_or(raw, |colon| &raw[..colon]);
+    host.eq_ignore_ascii_case(name.as_str().as_bytes())
+}
+
 fn canonicalize(raw: &[u8], authority: bool) -> Result<WireHost, NameError> {
     if raw.len() > MAX_INPUT_BYTES {
         return Err(NameError::InputTooLong);
@@ -538,6 +559,56 @@ mod tests {
             "bücher．example",
         ] {
             assert_eq!(name(spelling), idn, "{spelling}");
+        }
+    }
+
+    #[test]
+    fn only_ascii_case_counts_as_the_canonical_spelling() {
+        let canon = |text: &str| match canonicalize_authority(text.as_bytes()) {
+            Ok(WireHost::Name(n)) => spelled_canonically(text.as_bytes(), &n),
+            other => panic!("{text:?}: {other:?}"),
+        };
+        for spelling in [
+            "bucher.example",
+            "Bucher.Example",
+            "BUCHER.EXAMPLE:443",
+            "bucher.example:",
+            "xn--bcher-kva.example",
+            "XN--BCHER-KVA.EXAMPLE:8080",
+            "_dmarc.example",
+        ] {
+            assert!(canon(spelling), "{spelling}");
+        }
+        for spelling in [
+            "bucher.example.",
+            "Bucher.Example.:80",
+            "bucher。example",
+            "bucher．example:443",
+            "bücher.example",
+            "BÜCHER.example",
+            "bu\u{308}cher.example",
+            // Fullwidth Latin letters map to ASCII under UTS 46.
+            "ｂucher.example",
+        ] {
+            assert!(!canon(spelling), "{spelling}");
+        }
+        // A server name has no port; the same rule.
+        let sni = |text: &str| match canonicalize_server_name(text.as_bytes()) {
+            Ok(WireHost::Name(n)) => spelled_canonically(text.as_bytes(), &n),
+            other => panic!("{text:?}: {other:?}"),
+        };
+        assert!(sni("App.Example"));
+        assert!(!sni("app.example."));
+    }
+
+    proptest! {
+        /// The canonical text is always its own canonical spelling.
+        #[test]
+        fn canonical_text_is_spelled_canonically(text in "[a-zA-Z0-9.:_-]{1,40}") {
+            if let Ok(WireHost::Name(n)) = canonicalize_authority(text.as_bytes()) {
+                prop_assert!(spelled_canonically(n.as_str().as_bytes(), &n));
+                prop_assert!(spelled_canonically(n.as_str().to_ascii_uppercase().as_bytes(), &n));
+            }
         }
     }
 

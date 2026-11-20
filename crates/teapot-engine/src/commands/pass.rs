@@ -21,7 +21,14 @@
 //!   status`) for each address the host resolves to.
 //!   The host is read by `teapot_core::names::canonical`, the reader the gate
 //!   uses, so upper case, a trailing dot and internationalized spellings
-//!   give the gate's answer.
+//!   give the gate's answer for the name. The gate also refuses a request
+//!   that *writes* a name other than in canonical form (a trailing dot, a
+//!   full-stop variant, Unicode) on a destination that lists names
+//!   (`name-not-canonical`, bn-nto). That rule is about the request's bytes,
+//!   not the name: a browser sends `xn--` for a Unicode URL, so the verdict
+//!   stays the name's, and a typed spelling the rule would refuse on an
+//!   allowed address gets a `name-not-canonical` warning naming the
+//!   canonical spelling.
 //!
 //! # Seams
 //!
@@ -56,7 +63,9 @@ use teapot_api::commands::pass::{
 };
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, NoArgs, Reply};
 use teapot_core::dirs::Env;
-use teapot_core::names::canonical::{CanonicalName, WireHost, canonicalize_server_name};
+use teapot_core::names::canonical::{
+    CanonicalName, WireHost, canonicalize_server_name, spelled_canonically,
+};
 use teapot_store::config::pass::Pass as PassConfig;
 use teapot_store::config::{Config, ConfigError, SECTIONS};
 use teapot_store::project::ProjectDir;
@@ -197,8 +206,8 @@ fn refusal_text(refusal: &Refusal) -> String {
 /// A gate refusal as a command error: exit 4, hallpass's code as the reason.
 fn refusal_error(refusal: &Refusal) -> CommandError {
     let error = CommandError::refused(refusal.code(), refusal_text(refusal));
-    match refusal.fix {
-        Some(fix) => error.with_fix(fix),
+    match &refusal.fix {
+        Some(fix) => error.with_fix(fix.clone()),
         None => error,
     }
 }
@@ -868,6 +877,8 @@ fn parse_target(raw: &str) -> Result<Target, CommandError> {
 /// who answered.
 struct Resolved {
     name: Option<CanonicalName>,
+    /// The host as typed writes the name other than in canonical form.
+    noncanonical: bool,
     addrs: Vec<IpAddr>,
     by: &'static str,
     port: u16,
@@ -915,8 +926,12 @@ fn resolve_target(
             addrs.push(ip);
         }
     }
+    let noncanonical = name
+        .as_ref()
+        .is_some_and(|n| !spelled_canonically(target.host.as_bytes(), n));
     Ok(Resolved {
         name,
+        noncanonical,
         addrs,
         by,
         port: target.port,
@@ -935,6 +950,7 @@ pub(crate) fn check_with(
 ) -> Result<Reply<PassVerdict>, CommandError> {
     let Resolved {
         name,
+        noncanonical,
         addrs,
         by,
         port,
@@ -979,7 +995,7 @@ pub(crate) fn check_with(
                 format!("{} resolved by {by}: {text}", safe(args.target.trim()))
             },
         );
-        if let Some(fix) = first_refusal.as_ref().and_then(|r| r.fix) {
+        if let Some(fix) = first_refusal.as_ref().and_then(|r| r.fix.clone()) {
             error = error.with_fix(fix);
         }
         return Err(error);
@@ -988,6 +1004,11 @@ pub(crate) fn check_with(
         || addrs.first().map_or_else(String::new, ToString::to_string),
         |n| n.as_str().to_owned(),
     );
+    let spelled_refused = verdicts
+        .iter()
+        .filter(|v| v.allowed)
+        .filter_map(|v| v.address.parse::<SocketAddr>().ok())
+        .any(|sock| gate.names_restricted(sock));
     let mut reply = Reply::new(PassVerdict {
         target: safe(args.target.trim()),
         host: shown_host,
@@ -1001,6 +1022,15 @@ pub(crate) fn check_with(
             AdviceLevel::Info,
             "unbound",
             "no pass is attached, so the gate allows everything",
+        ));
+    }
+    if let Some(name) = name.as_ref().filter(|_| noncanonical && spelled_refused) {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Warn,
+            "name-not-canonical",
+            format!(
+                "this destination lists names: a request that writes the host as typed (a trailing dot, a full-stop variant or Unicode) is refused with name-not-canonical; write it as `{name}`"
+            ),
         ));
     }
     if allowed < addrs.len() {

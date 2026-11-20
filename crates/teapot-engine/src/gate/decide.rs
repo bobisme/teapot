@@ -15,7 +15,8 @@
 //!    `Host` headers are never forwarded). Then the pass state: no pass with
 //!    `pass.required`, a latched stop, and the window at `clock.now_utc()`.
 //!    The result is a [`Permit`]: the distinct canonical names, whether an IP
-//!    literal is among the sources, and the request's [`Provenance`].
+//!    literal is among the sources, the first name written other than in
+//!    canonical form (see "Spelling"), and the request's [`Provenance`].
 //! 2. **Address** ([`Gate`] as the connector's [`Admit`]): for every candidate
 //!    socket address (already canonical: IPv4-mapped IPv6 is IPv4) the gate
 //!    asks `Pass::permits_named(&Target { ip, port, protocol: Tcp }, name, now,
@@ -25,6 +26,32 @@
 //!    the answer, with hallpass's code and message verbatim. The allowing
 //!    destination's label goes into [`Admission::Allow`], which the pool keys
 //!    on.
+//!
+//! # Spelling (bn-nto, lead decision)
+//!
+//! The gate judges the canonical form of each name, but teapot never
+//! rewrites relayed bytes: the server sees the name as the client wrote it.
+//! A server may route `app.example.test.`, `app．example.test` or a Unicode
+//! spelling to another virtual host than `app.example.test`. So at the
+//! address check, once every question allowed, an address that a
+//! destination listing names holds ([`Gate::names_restricted`]) is refused
+//! with `name-not-canonical` when any wire name of the request (`Host`, the
+//! absolute-form or `CONNECT` authority, either TLS server name) differs from
+//! its canonical form by more than ASCII letter case
+//! (`teapot_core::names::canonical::spelled_canonically`). The fix names the
+//! canonical spelling. Elsewhere (no pass, a destination with no names, an
+//! address relayed off-pass) nothing changes. hallpass's own refusals come
+//! first: an unlisted name is `name-not-listed` however it is spelled.
+//!
+//! A TLS server name is ASCII by protocol (RFC 6066) but a client can still
+//! send a trailing dot; it is the same rule (refused at the first request
+//! inside the tunnel, as every SNI refusal is).
+//!
+//! An IPv4 address and its IPv4-mapped IPv6 spelling (`192.0.2.20`,
+//! `[::ffff:192.0.2.20]`) in two places of one request stay a
+//! `host-disagrees` conflict (decided on bn-nto: the safe direction, since a
+//! server may read the two spellings differently), although each is asked
+//! about as the one IPv4 address.
 //!
 //! # Two passes (decided 2026-11-19)
 //!
@@ -84,7 +111,7 @@ use hallpass::{
 };
 use serde::Serialize;
 use teapot_core::names::canonical::{CanonicalName, WireHost};
-use teapot_core::names::extract::{Extraction, Finding};
+use teapot_core::names::extract::{Extraction, Finding, NameSource};
 use teapot_store::config::pass::Pass as PassConfig;
 
 use super::refusal::{Refusal, RefusalCode};
@@ -130,6 +157,9 @@ impl Default for GateSettings {
 pub struct Permit {
     names: Vec<CanonicalName>,
     has_address: bool,
+    /// The first name written other than in canonical form, with its
+    /// source (module docs, "Spelling").
+    noncanonical: Option<(NameSource, CanonicalName)>,
     provenance: Provenance,
 }
 
@@ -150,6 +180,14 @@ impl Permit {
     #[must_use]
     pub const fn provenance(&self) -> Provenance {
         self.provenance
+    }
+
+    /// The first wire name written other than in canonical form by more
+    /// than ASCII letter case, as its canonical name: refused on a
+    /// destination that lists names (module docs, "Spelling").
+    #[must_use]
+    pub fn noncanonical(&self) -> Option<&CanonicalName> {
+        self.noncanonical.as_ref().map(|(_, name)| name)
     }
 
     /// The questions the gate asks hallpass for one candidate address of a
@@ -277,6 +315,21 @@ impl Bound {
             .into_iter()
             .find_map(|pass| window_stop(pass, now));
         found.and_then(|(refusal, resumable)| self.latch(refusal, resumable, now))
+    }
+
+    /// True when a destination of either pass that holds `addr` (TCP, its
+    /// port) lists names.
+    fn names_listed(&self, addr: SocketAddr) -> bool {
+        let ip = addr.ip().to_canonical();
+        [&self.start.pass, &self.current.pass]
+            .into_iter()
+            .flat_map(|p| p.destinations.iter())
+            .any(|d| {
+                !d.names.is_empty()
+                    && d.protocol == Protocol::Tcp
+                    && d.ports.contains(addr.port())
+                    && d.network.contains(ip)
+            })
     }
 
     /// True when no destination of either pass contains `ip` and it is not an
@@ -516,6 +569,10 @@ impl Gate {
         let permit = Permit {
             names,
             has_address: extraction.has_address(),
+            noncanonical: extraction
+                .noncanonical()
+                .next()
+                .map(|(source, name)| (source, name.clone())),
             provenance,
         };
 
@@ -641,6 +698,11 @@ impl Gate {
                         }
                     }
                 }
+                if let Some((source, name)) = permit.and_then(|p| p.noncanonical.as_ref())
+                    && bound.names_listed(addr)
+                {
+                    return Err(Refusal::not_canonical(&source.describe(), name.as_str()).at(addr));
+                }
                 Ok(label)
             }
         }
@@ -652,17 +714,8 @@ impl Gate {
     /// through. Unbound and failed gates restrict no names.
     #[must_use]
     pub fn names_restricted(&self, addr: SocketAddr) -> bool {
-        let ip = addr.ip().to_canonical();
         match &*self.lock() {
-            State::Bound(bound) => [&bound.start.pass, &bound.current.pass]
-                .into_iter()
-                .flat_map(|p| p.destinations.iter())
-                .any(|d| {
-                    !d.names.is_empty()
-                        && d.protocol == Protocol::Tcp
-                        && d.ports.contains(addr.port())
-                        && d.network.contains(ip)
-                }),
+            State::Bound(bound) => bound.names_listed(addr),
             State::Unbound | State::Failed { .. } => false,
         }
     }
@@ -767,6 +820,7 @@ mod tests {
         Permit {
             names,
             has_address,
+            noncanonical: None,
             provenance: Provenance::Originated,
         }
     }

@@ -51,7 +51,17 @@
 //!    written (`WireHost::Address`), so extraction compares two different
 //!    addresses, though the gate asks about both as the one IPv4 address. A
 //!    server could read the two spellings differently, so this is the safe
+//!    direction. Decided on bn-nto: kept (`host-disagrees`), the safe
 //!    direction.
+//! 3. [`STRICTER_NOT_CANONICAL`] (bn-nto, lead decision): teapot judges the
+//!    canonical form of a name but never rewrites relayed bytes, so on an
+//!    address that a destination listing names holds, a request whose name
+//!    is written other than in canonical form by more than ASCII letter
+//!    case (a trailing dot, a full-stop variant, a Unicode spelling) is
+//!    refused with `name-not-canonical`: a server may route that spelling
+//!    to another virtual host. The connector skips such an address and may
+//!    dial another candidate the pass allows on a destination with no
+//!    names ([`teapot_allows`]); elsewhere nothing changes.
 //!
 //! Two rules make the oracle itself differ from a bare `permits_named` call,
 //! and are modelled in it rather than excused:
@@ -1268,8 +1278,16 @@ fn two_spellings_of_one_name_in_two_host_headers_are_one_name() {
     allowed_plain(
         33,
         Setup::default(),
-        request("/", &[APP.as_bytes(), b"APP.Example.Test."]),
+        request("/", &[APP.as_bytes(), b"APP.Example.Test"]),
         sock(SHARED_IP, 80),
+    );
+    // On a destination with no names, a trailing dot too (bn-nto: another
+    // spelling is `name-not-canonical` only where names are listed).
+    allowed_plain(
+        341,
+        Setup::default(),
+        request("/", &[OPEN.as_bytes(), b"OPEN.Example.Test."]),
+        sock(OPEN_IP, 80),
     );
 }
 
@@ -1306,7 +1324,7 @@ fn the_same_name_in_the_target_and_the_host_asks_hallpass_once() {
         Setup::default(),
         request(
             "http://APP.example.test:80/",
-            &[b"app.EXAMPLE.test.", b"App.Example.Test"],
+            &[b"app.EXAMPLE.test", b"App.Example.Test"],
         ),
         sock(SHARED_IP, 80),
     );
@@ -1466,26 +1484,133 @@ fn an_unreadable_host_is_refused_on_an_unrestricted_destination_too() {
 // ---- spellings of one name ---------------------------------------------------------------
 
 #[test]
-fn mixed_case_and_one_trailing_dot_are_the_listed_name() {
+fn ascii_letter_case_is_the_listed_name_and_is_forwarded_as_written() {
+    // `allowed_plain` checks the peer got the request byte for byte.
     for (seed, host) in [
         (120, "APP.EXAMPLE.TEST"),
-        (121, "app.example.test."),
-        (122, "App.Example.Test.:80"),
-    ] {
-        allowed_plain(seed, Setup::default(), get(host), sock(SHARED_IP, 80));
-    }
-}
-
-#[test]
-fn internationalized_spellings_are_asked_in_xn_form() {
-    for (seed, host) in [
-        (123, "bücher.example.test"),
-        (124, "BÜCHER.Example.Test."),
+        (121, "app.example.test"),
+        (122, "App.Example.Test:80"),
         (125, "xn--bcher-kva.example.test"),
         (126, "XN--BCHER-KVA.EXAMPLE.TEST"),
     ] {
         allowed_plain(seed, Setup::default(), get(host), sock(SHARED_IP, 80));
     }
+}
+
+/// bn-nto (lead decision): the gate judges the canonical name, teapot does
+/// not rewrite relayed bytes, and a server may route another spelling to
+/// another virtual host. So on a destination that lists names, a name
+/// written other than in canonical form by more than ASCII letter case is
+/// refused with `name-not-canonical`, its fix naming the canonical spelling.
+#[test]
+fn a_noncanonical_spelling_on_a_destination_that_lists_names_reaches_no_peer() {
+    for (seed, bytes, canonical) in [
+        (320, get("app.example.test."), APP),
+        (321, get("App.Example.Test.:80"), APP),
+        (322, get("app\u{ff0e}example.test"), APP),
+        (323, get("app\u{3002}example.test"), APP),
+        (324, get("bücher.example.test"), BUCHER),
+        (325, get("BÜCHER.Example.Test."), BUCHER),
+        (326, get("xn--bcher-kva.example.test."), BUCHER),
+        // The absolute-form authority, with a canonical `Host` and without.
+        (327, request("http://app.example.test./", &[]), APP),
+        (
+            328,
+            request("http://bücher.example.test/", &[BUCHER.as_bytes()]),
+            BUCHER,
+        ),
+        // A second `Host` that spells the same name another way.
+        (
+            329,
+            request("/", &[APP.as_bytes(), b"app.example.test."]),
+            APP,
+        ),
+    ] {
+        let (reply, ran, net) = one(seed, Setup::default(), bytes);
+        assert_refusal(reply.as_ref(), 403, "name-not-canonical");
+        let body = &reply.as_ref().expect("reply").body;
+        assert!(body.contains(&format!("`{canonical}`")), "{body}");
+        assert_no_peer(&net);
+        assert!(
+            ran.flows[0].refused_with("name-not-canonical"),
+            "{:?}",
+            ran.flows
+        );
+    }
+    // Percent-encoding is never decoded, so it has no canonical spelling to
+    // name: it stays `name-unreadable`, refused everywhere (stricter).
+    refused_plain(
+        330,
+        Setup::default(),
+        request("/", &[APP.as_bytes(), b"app%2eexample.test"]),
+        403,
+        "name-unreadable",
+    );
+}
+
+#[test]
+fn a_noncanonical_spelling_is_refused_in_a_tunnel_and_inside_tls_too() {
+    // The CONNECT authority itself.
+    let (reply, _, net) = one(331, Setup::default(), connect("app.example.test.:443"));
+    assert_refusal(reply.as_ref(), 403, "name-not-canonical");
+    assert_no_peer(&net);
+    let (reply, _, net) = one(332, Setup::default(), connect("bücher.example.test:80"));
+    assert_refusal(reply.as_ref(), 403, "name-not-canonical");
+    assert_no_peer(&net);
+    // Plain HTTP inside a canonical CONNECT.
+    let (ran, net, _) = run(333, Setup::default(), |_cx, ctl| async move {
+        send_in_connect(&ctl, "app.example.test:80", &get("app.example.test.")).await
+    });
+    let (established, inner) = ran.out;
+    assert_eq!(established.status, 200);
+    assert_refusal(inner.as_ref(), 403, "name-not-canonical");
+    assert_no_peer(&net);
+    // Intercepted TLS: the request inside.
+    let (ran, net, _) = run(334, Setup::default(), |_cx, ctl| async move {
+        send_in_tls(
+            &ctl,
+            "app.example.test:443",
+            APP,
+            vec![get("App.Example.Test."), get("APP.example.test")],
+        )
+        .await
+    });
+    let (established, replies) = ran.out;
+    assert_eq!(established.status, 200);
+    assert_refusal(replies[0].as_ref(), 403, "name-not-canonical");
+    assert_no_peer(&net);
+}
+
+#[test]
+fn noncanonical_spellings_are_unchanged_where_no_names_are_listed() {
+    // A destination that lists no names: forwarded byte for byte.
+    for (seed, host) in [
+        (335, "open.example.test."),
+        (336, "OPEN\u{ff0e}example.test"),
+    ] {
+        allowed_plain(seed, Setup::default(), get(host), sock(OPEN_IP, 80));
+    }
+    // No pass: unbound, forwarded as written even to the named address.
+    allowed_plain(
+        337,
+        Setup::unbound(),
+        get("app.example.test."),
+        sock(SHARED_IP, 80),
+    );
+    allowed_plain(
+        338,
+        Setup::unbound(),
+        get("bücher.example.test"),
+        sock(SHARED_IP, 80),
+    );
+    // Relayed off-pass under `pass.relay = "allow"`: no destination at all.
+    let ran = allowed_plain(
+        339,
+        Setup::relay(RelayPolicy::Allow),
+        get("third.example.net."),
+        sock(UNLISTED_IP, 80),
+    );
+    assert_eq!(ran.flows[0].tags, ["off-pass"], "{:?}", ran.flows);
 }
 
 #[test]
@@ -2266,20 +2391,20 @@ fn relay_allow_relays_third_party_traffic_off_pass() {
     );
 }
 
-/// FINDING (bn-1fe): plan 9.5 ("What is bound") and decision 1.5: traffic
-/// relayed unchanged to an address the pass does not list is "allowed and
-/// tagged `off-pass`" under `pass.relay = "allow"`. The gate counts it
-/// (`GateStatus::off_pass`) but the flow is stored with no tag: the pipeline
-/// gate returns `GateVerdict::allow()` with no tags for relayed traffic
-/// (off-pass is known only at the connector's address check, as
-/// `Admission::Allow { destination: None }`), and `relay::http1::open` does
-/// not carry that back to the exchange (`pipeline::driver::Upstream` has no
-/// field for it). Expected: the stored flow has the tag `off-pass`.
+/// Plan 9.5 ("What is bound") and decision 1.5: traffic relayed unchanged
+/// to an address the pass does not list is "allowed and tagged `off-pass`"
+/// under `pass.relay = "allow"`. Found by bn-1fe, fixed by bn-nto: off-pass
+/// is known only at the connector's address check (`Admission::Allow {
+/// destination: None }`), so `relay::http1::open` carries it back in
+/// `pipeline::driver::Upstream::off_pass` and the driver tags the flow.
 #[test]
-#[ignore = "FINDING: off-pass relayed flows are not tagged off-pass (see doc comment)"]
 fn relay_allow_tags_third_party_flows_off_pass() {
     let (_, ran, _) = one(293, Setup::relay(RelayPolicy::Allow), get(THIRD));
     assert_eq!(ran.flows[0].tags, ["off-pass"], "{:?}", ran.flows);
+    // A listed address relayed under the same policy is not off-pass.
+    let (_, ran, _) = one(340, Setup::relay(RelayPolicy::Allow), get(APP));
+    assert_eq!(ran.flows[0].status, Some(200), "{:?}", ran.flows);
+    assert!(ran.flows[0].tags.is_empty(), "{:?}", ran.flows);
 }
 
 #[test]
@@ -2651,6 +2776,9 @@ struct Spelled {
     meaning: Meaning,
     /// An IPv4 address written as IPv4-mapped IPv6.
     mapped: bool,
+    /// A name written other than in canonical form by more than ASCII
+    /// letter case (a trailing dot, a Unicode spelling).
+    noncanonical: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2680,27 +2808,31 @@ struct GCase {
     hosts: Vec<(Spelled, Option<u16>)>,
 }
 
-fn spell_name(rng: &mut Rng, i: usize) -> Vec<u8> {
+/// A spelling of name `i`, and whether it is non-canonical (by
+/// construction: the first two options of each list are ASCII case only).
+fn spell_name(rng: &mut Rng, i: usize) -> (Vec<u8>, bool) {
     let name = G_NAMES[i];
     let unicode = "bücher.example.test";
-    let options: Vec<String> = if i == 3 {
+    let options: Vec<(String, bool)> = if i == 3 {
         vec![
-            name.to_owned(),
-            name.to_ascii_uppercase(),
-            format!("{name}."),
-            unicode.to_owned(),
-            "BÜCHER.Example.TEST".to_owned(),
-            format!("{unicode}."),
+            (name.to_owned(), false),
+            (name.to_ascii_uppercase(), false),
+            (format!("{name}."), true),
+            (unicode.to_owned(), true),
+            ("BÜCHER.Example.TEST".to_owned(), true),
+            (format!("{unicode}."), true),
         ]
     } else {
         vec![
-            name.to_owned(),
-            name.to_ascii_uppercase(),
-            format!("{name}."),
-            name.replacen('a', "A", 1),
+            (name.to_owned(), false),
+            (name.to_ascii_uppercase(), false),
+            (format!("{name}."), true),
+            (name.replacen('a', "A", 1), false),
+            (name.replacen('.', "\u{ff0e}", 1), true),
         ]
     };
-    rng.pick(&options).clone().into_bytes()
+    let (text, noncanonical) = rng.pick(&options).clone();
+    (text.into_bytes(), noncanonical)
 }
 
 #[allow(
@@ -2755,15 +2887,22 @@ const G_UNREADABLE: &[&str] = &[
 ];
 
 fn spell(rng: &mut Rng, meaning: Meaning) -> Spelled {
-    let (text, mapped) = match meaning {
-        Meaning::Name(i) => (spell_name(rng, i), false),
-        Meaning::Addr(j) => spell_addr(rng, j),
-        Meaning::Unreadable => (rng.pick(G_UNREADABLE).as_bytes().to_vec(), false),
+    let (text, mapped, noncanonical) = match meaning {
+        Meaning::Name(i) => {
+            let (text, noncanonical) = spell_name(rng, i);
+            (text, false, noncanonical)
+        }
+        Meaning::Addr(j) => {
+            let (text, mapped) = spell_addr(rng, j);
+            (text, mapped, false)
+        }
+        Meaning::Unreadable => (rng.pick(G_UNREADABLE).as_bytes().to_vec(), false, false),
     };
     Spelled {
         text,
         meaning,
         mapped,
+        noncanonical,
     }
 }
 
@@ -2969,6 +3108,11 @@ impl GCase {
         all.insert((self.target.meaning, self.target.mapped));
         all
     }
+
+    /// Some name on the wire is written other than in canonical form.
+    fn noncanonical(&self) -> bool {
+        self.target.noncanonical || self.hosts.iter().any(|(h, _)| h.noncanonical)
+    }
 }
 
 /// hallpass's `Pass::permits_named` for these passes, written from
@@ -2987,6 +3131,13 @@ fn permits_named(dests: &[GDest], addr: usize, port: u16, name: Option<usize>) -
                 .as_ref()
                 .is_none_or(|names| name.is_some_and(|n| names.contains(&n)))
     })
+}
+
+/// True when a destination holding `addr` with this port lists names.
+fn names_listed(dests: &[GDest], addr: usize, port: u16) -> bool {
+    dests
+        .iter()
+        .any(|d| d.addr == addr && d.ports.contains(&port) && d.names.is_some())
 }
 
 /// What the oracle allows: the candidate addresses (in answer order) for
@@ -3022,6 +3173,24 @@ fn oracle_allows(case: &GCase) -> Vec<SocketAddr> {
         .collect()
 }
 
+/// What teapot allows by stricter rule 3 ([`STRICTER_NOT_CANONICAL`]): the
+/// oracle's addresses, less those a destination listing names holds when a
+/// name on the wire is not written in canonical form. The connector skips
+/// those and dials the next allowed candidate.
+fn teapot_allows(case: &GCase) -> Vec<SocketAddr> {
+    let mut allowed = oracle_allows(case);
+    if case.noncanonical() {
+        allowed.retain(|a| {
+            let j = G_ADDRS
+                .iter()
+                .position(|g| ip(g) == a.ip())
+                .expect("generated address");
+            !names_listed(&case.dests, j, case.port)
+        });
+    }
+    allowed
+}
+
 /// Stricter rule 1 (module docs): names that disagree are refused.
 const STRICTER_NAMES_DISAGREE: &str = "names that disagree are refused, whatever the pass says";
 /// Stricter rule 2 (module docs): an IPv4 address and its IPv4-mapped
@@ -3029,12 +3198,20 @@ const STRICTER_NAMES_DISAGREE: &str = "names that disagree are refused, whatever
 const STRICTER_MAPPED_DISAGREES: &str =
     "an IPv4 spelling and an IPv4-mapped spelling of one address disagree";
 
-/// The documented stricter rule that applies to `case`, if any.
+/// Stricter rule 3 (module docs): a name not written in canonical form is
+/// refused where a destination lists names.
+const STRICTER_NOT_CANONICAL: &str =
+    "a name not written in canonical form is refused on a destination that lists names";
+
+/// The documented stricter rule that refuses `case` outright, if any. Rule
+/// 3 can also refuse only some candidates; [`teapot_allows`] models that.
 fn stricter_rule(case: &GCase) -> Option<&'static str> {
     if case.meanings().len() > 1 {
         Some(STRICTER_NAMES_DISAGREE)
     } else if case.forms().len() > 1 {
         Some(STRICTER_MAPPED_DISAGREES)
+    } else if !oracle_allows(case).is_empty() && teapot_allows(case).is_empty() {
+        Some(STRICTER_NOT_CANONICAL)
     } else {
         None
     }
@@ -3107,22 +3284,51 @@ fn judge(case: &GCase, got: &GOutcome) -> Option<String> {
     let last = got.replies.last().and_then(Option::as_ref);
     let status = last.map(|r| r.status);
     let stricter = stricter_rule(case);
+    let teapot = teapot_allows(case);
     match (allowed.first(), stricter) {
-        (Some(first), None) => {
-            // Reverse: the oracle allows and no stricter rule applies, so
-            // the engine must reach the first allowed candidate.
-            if got.dials != [*first] || status != Some(200) {
+        (Some(_), None) => {
+            // Reverse: the oracle allows and no stricter rule refuses, so
+            // the engine must reach the first candidate teapot allows (the
+            // oracle's first unless rule 3 skips it).
+            if got.dials != teapot[..1] || status != Some(200) {
                 return Some(format!(
-                    "WRONG REFUSAL: oracle allows {allowed:?}, engine dialled {:?} and answered {last:?}",
+                    "WRONG REFUSAL: oracle allows {allowed:?}, teapot {teapot:?}, engine dialled {:?} and answered {last:?}",
+                    got.dials
+                ));
+            }
+        }
+        (Some(_), Some(rule)) if rule == STRICTER_NOT_CANONICAL => {
+            // The first candidate's refusal is the one reported: rule 3's
+            // own code when the oracle allows that candidate.
+            let code = last.and_then(Reply::code);
+            let first = match case.target.meaning {
+                Meaning::Name(i) => case.answers[i][0],
+                Meaning::Addr(j) => j,
+                Meaning::Unreadable => unreachable!("the oracle allows nothing"),
+            };
+            let first_allowed = allowed.contains(&sock(G_ADDRS[first], case.port));
+            if !got.dials.is_empty()
+                || status != Some(403)
+                || (first_allowed && code.as_deref() != Some("name-not-canonical"))
+            {
+                return Some(format!(
+                    "stricter rule '{rule}' expected a name-not-canonical refusal, got {last:?} with dials {:?}",
                     got.dials
                 ));
             }
         }
         (Some(_), Some(rule)) => {
             let code = last.and_then(Reply::code);
+            // In `CONNECT` form the tunnel's own names (its target and
+            // `Host`, one spelling) are judged before the request inside
+            // carries the conflict: a non-canonical target may be refused
+            // there by rule 3 first.
+            let rule_3_first = case.form == Form::Connect
+                && case.target.noncanonical
+                && code.as_deref() == Some("name-not-canonical");
             if !got.dials.is_empty()
                 || status != Some(403)
-                || !code.as_deref().is_some_and(|c| CONFLICT_CODES.contains(&c))
+                || !(rule_3_first || code.as_deref().is_some_and(|c| CONFLICT_CODES.contains(&c)))
             {
                 return Some(format!(
                     "stricter rule '{rule}' expected a conflict refusal, got {last:?} with dials {:?}",
@@ -3151,9 +3357,15 @@ fn generated_requests_never_reach_a_peer_the_oracle_refuses() {
     let mut failures = Vec::new();
     let mut allowed = 0;
     let mut stricter = 0;
+    let mut not_canonical = 0;
     for number in 0..CASES {
         let case = generate(number);
         let got = run_case(&case);
+        if stricter_rule(&case).is_none() && teapot_allows(&case) != oracle_allows(&case)
+            || stricter_rule(&case) == Some(STRICTER_NOT_CANONICAL)
+        {
+            not_canonical += 1;
+        }
         if !oracle_allows(&case).is_empty() {
             if stricter_rule(&case).is_some() {
                 stricter += 1;
@@ -3185,6 +3397,11 @@ fn generated_requests_never_reach_a_peer_the_oracle_refuses() {
     assert!(
         stricter >= CASES / 40,
         "only {stricter} stricter-rule cases"
+    );
+    // Rule 3 must be exercised, refusing outright or skipping a candidate.
+    assert!(
+        not_canonical >= CASES / 100,
+        "only {not_canonical} cases where rule 3 applied"
     );
 }
 

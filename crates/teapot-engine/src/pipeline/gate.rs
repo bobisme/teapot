@@ -33,6 +33,14 @@ use super::provenance::FlowProvenance;
 /// Tag on a relayed flow allowed with no pass attached.
 pub const UNBOUND_TAG: &str = "unbound";
 
+/// Tag on a relayed flow sent off-pass (plan 9.5, D1).
+///
+/// Under `pass.relay = "allow"`, an address no destination of the pass
+/// lists. Known only once the connector's address check admitted it, so the
+/// driver adds it on `Input::Connected` (`Upstream::off_pass`), not the
+/// request gate.
+pub const OFF_PASS_TAG: &str = "off-pass";
+
 /// What the gate sees: the final request and everything about where it goes.
 #[derive(Debug, Clone, Copy)]
 pub struct GateQuery<'a> {

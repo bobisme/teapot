@@ -75,7 +75,7 @@ use time::OffsetDateTime;
 
 use super::body_phase::{BodyBuffer, request_edit, run_request_body, run_response_body};
 use super::capture::{BodyRecord, CaptureEvent, FlowChange, FlowFinal};
-use super::gate::{GateQuery, GateVerdict, Refusal, RequestGate};
+use super::gate::{GateQuery, GateVerdict, OFF_PASS_TAG, Refusal, RequestGate};
 use super::headers_phase::{
     BodyLimits, BodyPlan, StreamReason, asks_close, destination_of, request_plan, response_plan,
     run_request_headers, run_response_headers, value_is,
@@ -152,6 +152,10 @@ pub struct Upstream {
     pub server_addr: SocketAddr,
     /// TLS to the server, when the destination is https.
     pub server_tls: Option<ServerTls>,
+    /// The gate admitted the address with a pass attached but no
+    /// destination: relayed off-pass (`pass.relay = "allow"`). The flow is
+    /// tagged [`OFF_PASS_TAG`] (bn-nto).
+    pub off_pass: bool,
 }
 
 /// Why no upstream connection was opened.
@@ -787,6 +791,10 @@ impl Exchange {
             connection: Some(self.parts.facts.clone()),
             ..FlowChange::default()
         })));
+        if upstream.off_pass {
+            self.tag(OFF_PASS_TAG);
+            self.flush_tags();
+        }
         let Some(mut working) = self.working.clone() else {
             return self.fail_closed("connected without a request");
         };

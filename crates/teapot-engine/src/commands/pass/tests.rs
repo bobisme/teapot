@@ -733,6 +733,34 @@ fn check_gives_the_gates_answer_for_every_spelling() {
     }
 }
 
+/// bn-nto: the verdict is the name's, and a typed spelling the gate would
+/// refuse on the wire (`name-not-canonical`, a destination that lists names)
+/// is a warning naming the canonical spelling.
+#[test]
+fn check_warns_when_the_typed_spelling_would_be_refused_on_the_wire() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let clock = FixedClock::at(datetime!(2030-01-01 12:00 UTC));
+    let pass = loaded(tmp.path(), "2030-01-01T00:00:00Z", "2030-01-02T00:00:00Z");
+    let gate = Gate::bound(pass, GateSettings::default(), clock);
+    let warned = |target: &str| {
+        let reply = check_with(&gate, &pins(), &lookup, &check_args(target)).expect(target);
+        assert_eq!(reply.value.verdict, "allowed", "{target}");
+        reply
+            .advice
+            .iter()
+            .find(|a| a.kind == "name-not-canonical")
+            .map(|a| a.message.clone())
+    };
+    let dot = warned("https://APP.Example.TEST./x").expect("trailing dot warned");
+    assert!(dot.contains("`app.example.test`"), "{dot}");
+    let idn = warned("https://bücher.test").expect("unicode warned");
+    assert!(idn.contains("`xn--bcher-kva.test`"), "{idn}");
+    assert_eq!(warned("https://APP.example.test/x"), None);
+    assert_eq!(warned("https://xn--bcher-kva.test"), None);
+    // A destination with no names: nothing to warn about.
+    assert_eq!(warned("sys.example.test.:81"), None);
+}
+
 /// The part of the gate's one-line message after the fix is cut off.
 fn message_core(message: &str) -> String {
     message

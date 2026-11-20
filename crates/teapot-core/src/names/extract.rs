@@ -47,6 +47,7 @@ use serde::Serialize;
 
 use super::canonical::{
     CanonicalName, NameError, WireHost, canonicalize_authority, canonicalize_server_name,
+    spelled_canonically,
 };
 use crate::flow::{ConnectionFacts, HttpVersion, Request};
 
@@ -92,6 +93,28 @@ pub struct WireName {
     /// The canonical host, or why it could not be read. An `Err` is a refusal
     /// for the gate, never "no name".
     pub host: Result<WireHost, NameError>,
+    /// True for a name written other than its canonical form by more than
+    /// ASCII letter case (a trailing dot, a full-stop variant, a Unicode
+    /// spelling: `canonical::spelled_canonically`). False for an address
+    /// and for an error. The gate refuses such a name on a destination that
+    /// lists names (`name-not-canonical`, bn-nto).
+    pub noncanonical: bool,
+}
+
+impl WireName {
+    fn read(source: NameSource, raw: &[u8], authority: bool) -> Self {
+        let host = if authority {
+            canonicalize_authority(raw)
+        } else {
+            canonicalize_server_name(raw)
+        };
+        let noncanonical = matches!(&host, Ok(WireHost::Name(n)) if !spelled_canonically(raw, n));
+        Self {
+            source,
+            host,
+            noncanonical,
+        }
+    }
 }
 
 /// A disagreement or gap between sources that the gate can act on.
@@ -184,6 +207,16 @@ impl Extraction {
             .any(|n| matches!(n.host, Ok(WireHost::Address(_))))
     }
 
+    /// The names written other than in canonical form by more than ASCII
+    /// letter case ([`WireName::noncanonical`]), with their sources, in
+    /// source order.
+    pub fn noncanonical(&self) -> impl Iterator<Item = (NameSource, &CanonicalName)> {
+        self.names.iter().filter_map(|n| match &n.host {
+            Ok(WireHost::Name(name)) if n.noncanonical => Some((n.source, name)),
+            _ => None,
+        })
+    }
+
     /// The sources that could not be read. Any of them is a refusal.
     pub fn errors(&self) -> impl Iterator<Item = (NameSource, &NameError)> {
         self.names
@@ -206,10 +239,11 @@ pub fn extract_names(request: &Request, facts: &ConnectionFacts) -> Extraction {
     let mut findings = Vec::new();
 
     if let Some(authority) = &facts.connect_authority {
-        names.push(WireName {
-            source: NameSource::ConnectAuthority,
-            host: canonicalize_authority(authority.as_bytes()),
-        });
+        names.push(WireName::read(
+            NameSource::ConnectAuthority,
+            authority.as_bytes(),
+            true,
+        ));
     }
 
     let line = request.line.as_ref();
@@ -218,45 +252,49 @@ pub fn extract_names(request: &Request, facts: &ConnectionFacts) -> Extraction {
     }
     let is_connect = line.is_some_and(|l| l.method.as_bytes().eq_ignore_ascii_case(b"CONNECT"));
     if let Some(line) = line.filter(|_| is_connect) {
-        names.push(WireName {
-            source: NameSource::ConnectTarget,
-            host: canonicalize_authority(line.target.as_bytes()),
-        });
+        names.push(WireName::read(
+            NameSource::ConnectTarget,
+            line.target.as_bytes(),
+            true,
+        ));
     }
 
     if let Some(sni) = facts.client_tls.as_ref().and_then(|t| t.sni.as_deref()) {
-        names.push(WireName {
-            source: NameSource::ClientSni,
-            host: canonicalize_server_name(sni.as_bytes()),
-        });
+        names.push(WireName::read(NameSource::ClientSni, sni.as_bytes(), false));
     }
     if let Some(sni) = facts
         .server_tls
         .as_ref()
         .and_then(|t| t.facts.sni.as_deref())
     {
-        names.push(WireName {
-            source: NameSource::UpstreamSni,
-            host: canonicalize_server_name(sni.as_bytes()),
-        });
+        names.push(WireName::read(
+            NameSource::UpstreamSni,
+            sni.as_bytes(),
+            false,
+        ));
     }
 
     let first_host = names.len();
     for (index, value) in request.headers.get_all(b"host").enumerate() {
-        names.push(WireName {
-            source: NameSource::HostHeader(index),
-            host: canonicalize_authority(trim_ows(value)),
-        });
+        names.push(WireName::read(
+            NameSource::HostHeader(index),
+            trim_ows(value),
+            true,
+        ));
     }
     let host_count = names.len() - first_host;
 
-    if let Some(host) = line
+    if let Some(authority) = line
         .filter(|_| !is_connect)
         .and_then(|l| target_authority(l.target.as_bytes()))
     {
-        names.push(WireName {
-            source: NameSource::TargetAuthority,
-            host,
+        names.push(match authority {
+            Ok(raw) => WireName::read(NameSource::TargetAuthority, raw, true),
+            Err(e) => WireName {
+                source: NameSource::TargetAuthority,
+                host: Err(e),
+                noncanonical: false,
+            },
         });
     }
 
@@ -327,8 +365,9 @@ fn trim_ows(value: &[u8]) -> &[u8] {
 /// `None` for origin-form (`/x`) and `*`. For an absolute-form target
 /// (`scheme://authority/...`) the canonical authority, or its error. Any
 /// other shape is an error, not "no authority": a target that is neither
-/// recognized form could be read either way by a server.
-fn target_authority(target: &[u8]) -> Option<Result<WireHost, NameError>> {
+/// recognized form could be read either way by a server. The authority is
+/// returned as written, for `WireName::read`.
+fn target_authority(target: &[u8]) -> Option<Result<&[u8], NameError>> {
     if target.first() == Some(&b'/') || target == b"*" {
         return None;
     }
@@ -340,7 +379,7 @@ fn target_authority(target: &[u8]) -> Option<Result<WireHost, NameError>> {
         .iter()
         .position(|b| matches!(b, b'/' | b'?' | b'#'))
         .unwrap_or(rest.len());
-    Some(canonicalize_authority(&rest[..end]))
+    Some(Ok(&rest[..end]))
 }
 
 /// Index of the `:` of `scheme://` when the target starts with a valid scheme.
@@ -531,6 +570,48 @@ mod tests {
         let e = extract_names(&r, &ConnectionFacts::default());
         assert!(e.findings.is_empty(), "{:?}", e.findings);
         assert_eq!(e.distinct_names().len(), 1);
+    }
+
+    #[test]
+    fn every_source_says_whether_it_wrote_the_canonical_spelling() {
+        // Absolute form, a CONNECT authority and a client server name: each
+        // source is judged on its own bytes, port and OWS aside.
+        let r = request(
+            "GET",
+            "http://App.Example.:8080/x",
+            "HTTP/1.1",
+            &["  APP.example:8080 ", "app．example", "192.0.2.1."],
+        );
+        let e = extract_names(&r, &facts(Some("app.example:443"), Some("app.example.")));
+        let flagged: Vec<NameSource> = e.noncanonical().map(|(s, _)| s).collect();
+        assert_eq!(
+            flagged,
+            [
+                NameSource::ClientSni,
+                NameSource::HostHeader(1),
+                NameSource::TargetAuthority
+            ]
+        );
+        // An address (even with a trailing dot) and an error are never
+        // flagged: the rule is about names.
+        let addr = &e.names[e.names.len() - 2];
+        assert_eq!(addr.source, NameSource::HostHeader(2));
+        assert!(!addr.noncanonical);
+        let bad = extract_names(
+            &request("GET", "/", "HTTP/1.1", &["app%2eexample"]),
+            &ConnectionFacts::default(),
+        );
+        assert_eq!(bad.noncanonical().count(), 0);
+        assert_eq!(bad.errors().count(), 1);
+        // A CONNECT target is judged too.
+        let c = request("CONNECT", "bücher.example:443", "HTTP/1.1", &[]);
+        let e = extract_names(&c, &ConnectionFacts::default());
+        assert_eq!(
+            e.noncanonical()
+                .map(|(s, n)| (s, n.as_str()))
+                .collect::<Vec<_>>(),
+            [(NameSource::ConnectTarget, "xn--bcher-kva.example")]
+        );
     }
 
     #[test]
