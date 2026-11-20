@@ -973,15 +973,35 @@ fn a_crash_mid_batch_loses_that_batch_only() {
 #[test]
 #[ignore = "measurement; run in release mode"]
 fn throughput() {
-    let (_tmp, dir, acquired) = project();
+    // On disk under the workspace `target/`, not the RAM `/tmp`.
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/writer-bench");
+    std::fs::create_dir_all(root).expect("bench dir");
+    let tmp = tempfile::tempdir_in(root).expect("tempdir");
+    let dir = ProjectDir::new(tmp.path());
+    let acquired = dir.acquire("bench").expect("acquire");
+    // `WRITER_BENCH_WAL_KIB` sets the WAL restart threshold (bn-1rq), to
+    // tell the cost of restart checkpoints.
+    let wal_checkpoint_bytes = std::env::var("WRITER_BENCH_WAL_KIB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map_or_else(
+            || WriterConfig::default().wal_checkpoint_bytes,
+            |kib| kib * 1024,
+        );
     let writer = Writer::start(
         &dir,
         &acquired.lock,
-        WriterConfig::default(),
+        WriterConfig {
+            wal_checkpoint_bytes,
+            ..WriterConfig::default()
+        },
         BlobConfig::default(),
     )
     .expect("start");
-    let flows_per_thread = 12_500;
+    let flows_per_thread: u32 = std::env::var("WRITER_BENCH_FLOWS_PER_THREAD")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(12_500);
     let threads = 8;
     let started = Instant::now();
     let handles: Vec<_> = (0..threads)
@@ -1005,13 +1025,16 @@ fn throughput() {
     let rate = f64::from(flows) / elapsed.as_secs_f64();
     println!(
         "writer throughput: {flows} flows ({} records) in {:.2}s = {rate:.0} flows/s; \
-         {} commits, max commit {:?}, {} full events, {} checkpoints",
+         {} commits, max commit {:?}, {} full events, {} checkpoints, {} WAL restarts ({} busy), WAL now {} bytes",
         report.committed_records,
         elapsed.as_secs_f64(),
         stats.committed_batches,
         stats.max_commit,
         stats.full_events,
         stats.checkpoints,
+        stats.wal_restarts,
+        stats.wal_restart_busy,
+        stats.wal_bytes,
     );
     let reader = open_read(&dir).expect("reader");
     assert_eq!(
@@ -1129,4 +1152,266 @@ fn a_websocket_flow_with_no_message_is_still_a_websocket_flow() {
     };
     assert_eq!((flag(id), flag(other)), (1, 0));
     assert_eq!(count(&reader, "SELECT count(*) FROM ws_messages"), 0);
+}
+
+/// Records the `-wal` file length after every commit (on the writer
+/// thread, through the commit watch): the WAL size sampled per batch.
+struct WalSampler {
+    wal: std::path::PathBuf,
+    max: std::sync::atomic::AtomicU64,
+    samples: std::sync::atomic::AtomicU64,
+    shrinks: std::sync::atomic::AtomicU64,
+    last: std::sync::atomic::AtomicU64,
+}
+
+impl crate::queue::CommitWatch for WalSampler {
+    fn commits_changed(&self) {
+        let len = std::fs::metadata(&self.wal).map_or(0, |m| m.len());
+        self.max.fetch_max(len, AtomicOrdering::Relaxed);
+        self.samples.fetch_add(1, AtomicOrdering::Relaxed);
+        if len < self.last.swap(len, AtomicOrdering::Relaxed) {
+            self.shrinks.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+    }
+}
+
+/// bn-1rq: under sustained capture from several senders, with a reader
+/// running short read transactions all the time, the WAL restarts: its size
+/// sampled after every commit never passes the cap of four times the
+/// checkpoint threshold (`crate::writer`, "Checkpoints").
+/// Before the fix it grew without bound (25 KB a flow).
+#[test]
+fn the_wal_stays_under_its_cap_under_sustained_capture_with_a_reader() {
+    const THRESHOLD: u64 = 1024 * 1024;
+    const FLOWS_PER_THREAD: usize = 300;
+    let (_tmp, dir, acquired) = project();
+    let wal = crate::open::side_files(&dir.db_path())[0].clone();
+    let writer = Writer::start(
+        &dir,
+        &acquired.lock,
+        WriterConfig {
+            // About 140 KB of WAL a batch: several busy retries fit under
+            // the cap.
+            batch_records: 25,
+            wal_checkpoint_bytes: THRESHOLD,
+            ..config()
+        },
+        BlobConfig::default(),
+    )
+    .expect("start");
+    let sampler = Arc::new(WalSampler {
+        wal,
+        max: std::sync::atomic::AtomicU64::new(0),
+        samples: std::sync::atomic::AtomicU64::new(0),
+        shrinks: std::sync::atomic::AtomicU64::new(0),
+        last: std::sync::atomic::AtomicU64::new(0),
+    });
+    let watch: Arc<dyn crate::queue::CommitWatch> = sampler.clone();
+    writer.sender().watch_commits(&watch);
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let conn = open_read(&dir).expect("reader");
+            let mut reads = 0_u64;
+            while !stop.load(AtomicOrdering::Relaxed) {
+                let _: i64 = conn
+                    .query_row("SELECT count(*) FROM flows WHERE status = 200", [], |r| {
+                        r.get(0)
+                    })
+                    .expect("read");
+                reads += 1;
+            }
+            reads
+        })
+    };
+    let senders: Vec<_> = (0..4)
+        .map(|_| {
+            let tx = writer.sender();
+            std::thread::spawn(move || {
+                for _ in 0..FLOWS_PER_THREAD {
+                    send_flow(&tx);
+                }
+            })
+        })
+        .collect();
+    for sender in senders {
+        sender.join().expect("sender");
+    }
+    let flows = 4 * FLOWS_PER_THREAD as u64;
+    wait_until("every flow committed", || {
+        writer.stats().committed_records == flows * 5
+    });
+    stop.store(true, AtomicOrdering::Relaxed);
+    let reads = reader.join().expect("reader");
+    let stats = writer.stats();
+    let max = sampler.max.load(AtomicOrdering::Relaxed);
+    eprintln!(
+        "WAL max {max} bytes over {} commits, {} shrinks, {reads} reads, stats {stats:?}",
+        sampler.samples.load(AtomicOrdering::Relaxed),
+        sampler.shrinks.load(AtomicOrdering::Relaxed),
+    );
+    assert!(reads > 0, "the reader ran");
+    assert!(stats.wal_restarts >= 5, "the WAL restarted: {stats:?}");
+    assert!(
+        sampler.samples.load(AtomicOrdering::Relaxed) >= 100,
+        "sampled per batch"
+    );
+    assert!(
+        max <= 4 * THRESHOLD,
+        "WAL reached {max} bytes, over the cap of {}",
+        4 * THRESHOLD
+    );
+    writer.shutdown().expect("shutdown");
+}
+
+/// Environment variable naming the project the checkpoint crash child
+/// writes to.
+const CHECKPOINT_CRASH_CHILD: &str = "TEAPOT_WRITER_CHECKPOINT_CRASH_CHILD";
+
+/// Not a test on its own: the child process of
+/// `a_kill_during_the_writer_checkpoint_loses_nothing_committed`. Commits ten
+/// flows (WAL past the threshold), opens a reader on the newest snapshot,
+/// then sends one more flow: the writer's restart checkpoint copies the WAL
+/// into the database, waits for the reader, and the process aborts in that
+/// wait ([`ABORT_IN_CHECKPOINT`], set by the parent).
+#[test]
+fn checkpoint_crash_child() {
+    let Some(path) = std::env::var_os(CHECKPOINT_CRASH_CHILD) else {
+        return;
+    };
+    let dir = ProjectDir::new(path);
+    let acquired = dir.acquire("child").expect("acquire");
+    let writer = Writer::start(
+        &dir,
+        &acquired.lock,
+        WriterConfig {
+            wal_checkpoint_bytes: 64 * 1024,
+            ..config()
+        },
+        BlobConfig::default(),
+    )
+    .expect("start");
+    let tx = writer.sender();
+    for _ in 0..10 {
+        send_flow(&tx);
+    }
+    wait_until("the first batch", || {
+        let stats = writer.stats();
+        stats.committed_records == 50 && stats.oldest_uncommitted.is_none()
+    });
+    let reader = open_read(&dir).expect("reader");
+    reader.execute_batch("BEGIN").expect("begin");
+    let _: i64 = reader
+        .query_row("SELECT count(*) FROM flows", [], |r| r.get(0))
+        .expect("snapshot");
+    send_flow(&tx);
+    wait_until("the abort", || false);
+}
+
+/// bn-1rq: the process killed inside the writer thread's restart
+/// checkpoint, after it has copied WAL pages into the database file: the
+/// project reopens, recovers and verifies clean with every committed flow.
+#[test]
+fn a_kill_during_the_writer_checkpoint_loses_nothing_committed() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let exe = std::env::current_exe().expect("test binary");
+    let status = Command::new(exe)
+        .args([
+            "writer::tests::checkpoint_crash_child",
+            "--exact",
+            "--test-threads=1",
+        ])
+        .env(CHECKPOINT_CRASH_CHILD, tmp.path())
+        .env(ABORT_IN_CHECKPOINT, "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("child");
+    assert!(!status.success(), "the child should have aborted");
+    // SIGABRT, not the child's own wait timing out (a panic exits with 101).
+    assert_eq!(status.code(), None, "killed by a signal: {status:?}");
+
+    let dir = ProjectDir::new(tmp.path());
+    let wal = crate::open::side_files(&dir.db_path())[0].clone();
+    assert!(
+        std::fs::metadata(&wal).map_or(0, |m| m.len()) > 0,
+        "the WAL was not reset before the kill"
+    );
+    let acquired = dir.acquire("after").expect("reacquire");
+    crate::recovery::recover(&dir, &acquired.lock).expect("recover");
+    let report = crate::verify::verify(&dir, &crate::verify::VerifyOptions::default(), &mut |_| {})
+        .expect("verify");
+    assert!(report.is_clean(), "{report:?}");
+    let reader = open_read(&dir).expect("reader");
+    assert_eq!(count(&reader, "SELECT count(*) FROM flows"), 10);
+    assert_eq!(
+        count(
+            &reader,
+            "SELECT count(*) FROM flows WHERE state = 'complete'"
+        ),
+        10
+    );
+    assert_eq!(count(&reader, "SELECT count(*) FROM messages"), 20);
+    drop(reader);
+    let writer =
+        Writer::start(&dir, &acquired.lock, config(), BlobConfig::default()).expect("restart");
+    let tx = writer.sender();
+    send_flow(&tx);
+    wait_until("a flow after the crash", || {
+        writer.stats().committed_records == 5
+    });
+    writer.shutdown().expect("shutdown");
+}
+
+/// bn-1rq: the budget guard counts the bytes the WAL file grew by, not only
+/// the queue cost of what was committed (a commit writes several times its
+/// queue cost into the WAL).
+#[test]
+fn the_budget_guard_counts_wal_bytes() {
+    let (_tmp, dir, acquired) = project();
+    let guard = Arc::new(BudgetGuard::new(crate::config::budget::BudgetConfig {
+        max_store: 1024 * 1024 * 1024,
+        min_free: 0,
+        warn_percent: 90,
+        check_interval: Duration::from_secs(600),
+        gc_rows: 8,
+        gc_interval: Duration::from_secs(3600),
+    }));
+    guard.measured(crate::budget::Usage {
+        store_bytes: 0,
+        free_bytes: u64::MAX / 2,
+    });
+    let writer = Writer::spawn_supervised(
+        open::open_write(&dir, &acquired.lock).expect("conn"),
+        open::open_write(&dir, &acquired.lock).expect("checkpoint conn"),
+        config(),
+        store_blobs(&dir),
+        Supervision {
+            flow_floor: 0,
+            guard: Some(Arc::clone(&guard)),
+        },
+    )
+    .expect("start");
+    let tx = writer.sender();
+    for _ in 0..10 {
+        send_flow(&tx);
+    }
+    wait_until("the first batch", || writer.stats().committed_records == 50);
+    // The next batch makes the writer look at the WAL first.
+    send_flow(&tx);
+    wait_until("the second batch", || {
+        writer.stats().committed_records == 55
+    });
+    let wal = writer.stats().wal_bytes;
+    let estimate = guard.estimate().store_bytes;
+    // Eleven flows cost about 30 KB in the queue (60 KB counted twice); the
+    // WAL holds several hundred KB.
+    assert!(wal > 100 * 1024, "the WAL grew: {wal}");
+    assert!(
+        estimate >= wal,
+        "the guard's estimate {estimate} counts the WAL's {wal} bytes"
+    );
+    writer.shutdown().expect("shutdown");
 }

@@ -82,7 +82,7 @@ use teapot_store::lock::EngineLock;
 use teapot_store::open::open_read;
 use teapot_store::project::{Acquired, ProjectDir};
 use teapot_store::query::{BodyRead, FlowReader, ListOptions, MAX_LIMIT, ScanLimits};
-use teapot_store::queue::{CommitMark, MarkState, Sender};
+use teapot_store::queue::{CommitMark, CommitWatch, MarkState, Sender};
 use teapot_store::record::{BodyEnd, FlowEnd, FlowStart, MessageHead, MessageKind, Record};
 use teapot_store::verify::{VerifyOptions, verify};
 use teapot_store::writer::{Writer, WriterConfig};
@@ -926,10 +926,29 @@ struct Shared {
     phase: AtomicU8,
     peak_disk: AtomicU64,
     peak_wal: AtomicU64,
+    /// bn-1rq: the `-wal` file's size sampled after every commit, and the
+    /// largest index backlog (flows started minus the watermark) seen
+    /// during capture.
+    peak_wal_commit: AtomicU64,
+    peak_backlog: AtomicU64,
     peak_project: AtomicU64,
     pending: Mutex<Vec<(CommitMark, Instant)>>,
     commit_latency: Mutex<Vec<Duration>>,
     batch_commit: Mutex<Vec<Duration>>,
+}
+
+/// Samples the `-wal` file after every commit (on the writer thread).
+struct WalWatch {
+    wal: PathBuf,
+    shared: Arc<Shared>,
+}
+
+impl CommitWatch for WalWatch {
+    fn commits_changed(&self) {
+        self.shared
+            .peak_wal_commit
+            .fetch_max(file_bytes(&self.wal), Ordering::Relaxed);
+    }
 }
 
 fn parse(src: &str) -> Filter {
@@ -1083,6 +1102,8 @@ fn run(root: &Path, flows: u64, threads: u64, pace: u64, scale: u64) -> u32 {
         phase: AtomicU8::new(0),
         peak_disk: AtomicU64::new(0),
         peak_wal: AtomicU64::new(0),
+        peak_wal_commit: AtomicU64::new(0),
+        peak_backlog: AtomicU64::new(0),
         peak_project: AtomicU64::new(0),
         pending: Mutex::new(Vec::new()),
         commit_latency: Mutex::new(Vec::new()),
@@ -1091,6 +1112,11 @@ fn run(root: &Path, flows: u64, threads: u64, pace: u64, scale: u64) -> u32 {
 
     let writer =
         Writer::start(&dir, lock, WriterConfig::default(), BlobConfig::default()).expect("writer");
+    let wal_watch: Arc<dyn CommitWatch> = Arc::new(WalWatch {
+        wal: dir.db_path().with_extension("db-wal"),
+        shared: Arc::clone(&shared),
+    });
+    writer.sender().watch_commits(&wal_watch);
     // `STORE_BENCH_INDEXER=0` leaves the indexer out (to tell its cost from
     // the writer's); every measurement of the index is then meaningless.
     let indexer = (env_u64("STORE_BENCH_INDEXER", 1) == 1).then(|| {
@@ -1141,6 +1167,16 @@ fn run(root: &Path, flows: u64, threads: u64, pace: u64, scale: u64) -> u32 {
                     shared
                         .peak_wal
                         .fetch_max(file_bytes(&wal), Ordering::Relaxed);
+                    if indexer_on && shared.phase.load(Ordering::Relaxed) == 0 {
+                        let watermark = open_read(&dir_for_progress)
+                            .ok()
+                            .and_then(|c| teapot_store::index::watermark(&c).ok())
+                            .unwrap_or(0);
+                        let started = progress_tx.stats().last_flow_id;
+                        shared
+                            .peak_backlog
+                            .fetch_max(started.saturating_sub(watermark), Ordering::Relaxed);
+                    }
                 }
                 if last_print.elapsed() >= Duration::from_secs(2) {
                     last_print = Instant::now();
@@ -1293,7 +1329,8 @@ fn run(root: &Path, flows: u64, threads: u64, pace: u64, scale: u64) -> u32 {
     let samples: Arc<Mutex<Vec<(FlowId, Kind)>>> = Arc::new(Mutex::new(Vec::new()));
     let t_start = Instant::now();
     // Pauses (see `settle`): `STORE_BENCH_SEGMENT` flows, then wait until the
-    // WAL can restart. Needed because it never restarts under load.
+    // WAL can restart. Needed before bn-1rq, when it never restarted under
+    // load; kept to compare with the earlier figures (default: no pauses).
     let segment = env_u64("STORE_BENCH_SEGMENT", 0);
     let paused_ns = Arc::new(AtomicU64::new(0));
     let capture_ns = Arc::new(AtomicU64::new(0));
@@ -1471,13 +1508,15 @@ fn run(root: &Path, flows: u64, threads: u64, pace: u64, scale: u64) -> u32 {
         sent_mb / active.as_secs_f64(),
     );
     println!(
-        "writer: {} commits ({:.1} records each), max commit {:.1} ms, {} full-queue events, {} busy retries, {} checkpoints",
+        "writer: {} commits ({:.1} records each), max commit {:.1} ms, {} full-queue events, {} busy retries, {} checkpoints, {} WAL restarts ({} busy, retried)",
         ws.committed_batches,
         ws.committed_records as f64 / ws.committed_batches.max(1) as f64,
         ms(ws.max_commit),
         ws.full_events,
         ws.busy_retries,
-        ws.checkpoints
+        ws.checkpoints,
+        ws.wal_restarts,
+        ws.wal_restart_busy
     );
     println!(
         "send-to-commit latency (every 10th flow): {}",
@@ -1496,12 +1535,16 @@ fn run(root: &Path, flows: u64, threads: u64, pace: u64, scale: u64) -> u32 {
         idx_at_commit.backlog_flows
     );
     println!(
+        "indexer backlog during capture (sampled every 250 ms): max {} flows",
+        shared.peak_backlog.load(Ordering::Relaxed)
+    );
+    println!(
         "indexer drain after the last commit: {:.2} s; overall capture-to-searchable {:.2} s",
         drain.as_secs_f64(),
         (t_committed + drain).as_secs_f64()
     );
     println!(
-        "indexer: {} flows, {} bodies indexed, {} shared with an indexed body, {} binary, {} cut, {} unavailable, {} unreadable, {} decode faults, {} batches (max {:.1} ms), {} deferred, {} errors",
+        "indexer: {} flows, {} bodies indexed, {} shared with an indexed body, {} binary, {} cut, {} unavailable, {} unreadable, {} decode faults, {} batches (max {:.1} ms), writer time {:.2} s, build time {:.2} s, {} deferred, {} errors",
         idx.indexed_flows,
         idx.indexed_bodies,
         idx.shared_bodies,
@@ -1512,14 +1555,17 @@ fn run(root: &Path, flows: u64, threads: u64, pace: u64, scale: u64) -> u32 {
         idx.decode_faults,
         idx.batches,
         ms(idx.max_batch),
+        idx.writer_time.as_secs_f64(),
+        idx.build_time.as_secs_f64(),
         idx.deferred,
         idx.errors
     );
     println!(
-        "on disk before shutdown: project.db {:.1} MB, WAL {:.1} MB (peak {:.1} MB), blobs/ {:.1} MB; peak project {:.1} MB",
+        "on disk before shutdown: project.db {:.1} MB, WAL {:.1} MB (peak {:.1} MB; sampled after every commit {:.1} MB), blobs/ {:.1} MB; peak project {:.1} MB",
         mb(sizes_live.0),
         mb(sizes_live.1),
         mb(shared.peak_wal.load(Ordering::Relaxed)),
+        mb(shared.peak_wal_commit.load(Ordering::Relaxed)),
         mb(sizes_live.2),
         mb(shared.peak_project.load(Ordering::Relaxed)),
     );

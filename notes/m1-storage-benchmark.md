@@ -1,3 +1,4 @@
+
 # M1: storage benchmark at 100,000 flows
 
 Bone bn-2js. Plan 6.6 says the store is benchmarked with 100,000 flows, mixing
@@ -267,7 +268,8 @@ problem in the project or the backup. The cost is mostly the blob rows (about
 
 ### 1. The WAL never restarts under load (contradicts the design)
 
-Facts: see "The WAL". Cause, narrowed by measurement, not proved by a fix:
+Facts: see "The WAL". Cause, narrowed by measurement here and proved by the
+fix in bn-1rq (below):
 
 - The writer's group commit opens `BEGIN IMMEDIATE` as soon as a record waits
   and keeps the transaction open for up to 50 ms (writer.rs, "Group commit").
@@ -292,25 +294,100 @@ Facts: see "The WAL". Cause, narrowed by measurement, not proved by a fix:
   about 40,000 flows spends a 1.3 GB WAL on a 300 MB database. Also, the WAL
   being 8 times the database makes a crash recovery replay long.
 
-Proposed fix, for a follow-up (needs the writer restructured, so not done
-here): run a passive checkpoint on the writer thread right after a `COMMIT`
-when the WAL is over a limit (say 32 MB), where no transaction is open and the
-next `BEGIN` restarts the log; and set `journal_size_limit` so the file shrinks.
-A cheaper test of the idea is to make the writer begin its transaction after it
-has collected the batch.
+**Fixed in bn-1rq.** SQLite's rule, from its source (`walRestartLog`, called
+before a transaction's first frame is written): the log is rewound only when
+the writer's read snapshot took read mark 0, which it takes only if, when the
+transaction began, every frame was already checkpointed; and only if no
+reader holds marks 1 to N. sqlite.org/wal.html says the same in words ("the
+writer checks how much progress the checkpointer has made, and if the entire
+WAL has been transferred ... and no readers are making use of the WAL").
+A checkpoint that finishes *during* a write transaction does not help that
+transaction or, under load, the next one. Proved with a test before changing
+the writer (`writer::tests::the_wal_stays_under_its_cap_under_sustained_capture_with_a_reader`:
+4 senders, 1,200 flows, one reader looping, WAL size sampled after every
+commit): the old writer 34.6 MB of WAL, never shrinking; a writer-thread
+`wal_checkpoint(PASSIVE)` just before each `BEGIN` 2.6 MB (restarts, but
+readers often leave it unfinished); `wal_checkpoint(RESTART)` there 1.5 to
+1.8 MB.
 
-### 2. The indexer is 2.4 times slower than the capture target
+What the writer does now (`crate::writer`, "Checkpoints"): before every batch
+and every control call (an index batch, a collection), with no transaction
+open, it looks at the `-wal` file; from 16 MiB (`writer.wal-checkpoint-kib`)
+it runs `wal_checkpoint(RESTART)` on its own connection. No other connection
+writes, so the only wait is for readers still on the WAL: none under 32 MiB
+(a busy attempt costs nothing and is tried again before the next batch), at
+most 100 ms from 32 MiB. `journal_size_limit` is 8 MiB, so the file shrinks
+back after a restart. The passive thread stays: it bounds what a power loss
+can take and does most of the copying ahead of the restart. Collecting the
+batch before `BEGIN` (the other idea above) was not needed: the restart
+depends on when the transaction begins relative to the checkpoint, not on how
+long it stays open. The budget guard now also counts the WAL file's growth,
+which the writer reports before each batch (`writer::tests::the_budget_guard_counts_wal_bytes`).
 
-2,000 flows/s with the writer idle. Per batch (50 flows) the indexer writes
-about 0.3 MB of FTS pages. The throttle (2 % of the writer's time while capture
-is saturated) is deliberate, so a burst makes the backlog grow to nearly the
-whole burst (334 of 44,000 flows in the stock run). The plan says a new flow
-"may take a moment"; at 5,000 flows/s for a minute the body index would be 3 to
-5 minutes behind. Not profiled: the cost per flow (0.5 ms) is what the
-`index::tests::throughput` bench also reports (about 0.2 ms per flow row).
-Proposed follow-up: profile the indexer (batch size, `flow_text` cost of 1.8 KB
-a flow) and decide whether `body:` should say "index N flows behind" in its
-answer (the status line shows `backlog_flows` already).
+Cost: 12,089 against 14,156 flows/s through the writer alone (release, 20,000
+flows, no reader, `writer::tests::throughput` with `WRITER_BENCH_WAL_KIB`),
+WAL 8 MB against 361 MB. Numbers for the 100,000-flow run: "Before and after
+bn-1rq" below.
+
+### 2. The indexer costs the writer more than capture does
+
+Measured in bn-1rq. The 2,000 flows/s were not the indexer thread's limit:
+the writer's time for the FTS5 rows is. `index::tests::index_cost_by_batch_and_merge`
+(release, unique 2 KiB flows, writer idle) splits a round into the writer's
+time and the indexer thread's build time:
+
+| Backlog | Batch | FTS5 merge | Writer, us a flow | Build, us a flow | Flows/s |
+|---|---|---|---|---|---|
+| 8,000 | 50 flows / 64 KiB | default (automerge 4, crisismerge 16) | 174 | 58 | 3,607 |
+| 8,000 | 200 / 256 KiB | default | 163 | 35 | 4,461 |
+| 8,000 | 500 / 1 MiB | default | 156 | 26 | 4,861 |
+| 8,000 | 50 / 64 KiB | automerge 8 | 150 | 60 | 4,147 |
+| 8,000 | 50 / 64 KiB | automerge 16, crisismerge 64 | 165 | 71 | 3,562 |
+| 8,000 | 200 / 256 KiB | automerge 8 | 144 | 36 | 4,947 |
+| 8,000 | 200 / 256 KiB | automerge 2 | 193 | 35 | 4,048 |
+| 40,000 | 200 / 256 KiB | default | 220 | 79 | 2,371 |
+| 40,000 | 200 / 256 KiB | automerge 8 | 196 | 78 | 2,720 |
+| 40,000 | 200 / 256 KiB | automerge 16, crisismerge 64 | 201 | 91 | 2,508 |
+| 40,000 | 200 / 256 KiB | automerge 2 | 285 | 81 | 2,343 |
+
+In the 100,000-flow run the writer spent 27.7 s on index batches (277 us a
+flow) and the indexer thread 6.8 s building them; capture costs the writer
+about 90 to 100 us a flow. The cost grows with the index (FTS5 merges rewrite
+segments; the longest batch is 100 to 260 ms when a merge lands in it), batch
+size changes the build cost more than the writer's, and the merge settings
+move the writer's cost by about 10 %, inside what one run to the next varies
+by, so the defaults stay (changing them is a persistent FTS5 setting, a
+migration-level choice). **So one writer that keeps the index current takes
+at most about 1 / (100 + 277 us) = 2,650 flows a second on this corpus: T1
+(5,000) and "the index keeps up" cannot both be met.**
+
+**Design call (lead): capture comes first.** The index must never throttle
+capture or the proxy. A query stays correct while the index is behind,
+because flows above the watermark go through the residual scan
+(`BACKLOG_SQL`, bounded by `ScanLimits` and reported to the user). So the
+indexer now (`crate::index`, "Capture comes first"):
+
+- under a writer saturated by capture, keeps to a fixed share of the
+  writer's time, `saturated_share_percent`, **10 %** (was 2 %; configurable),
+  in small batches (50 flows / 64 KiB), so no index batch holds capture
+  records for long; the backlog is allowed to grow during a sustained burst
+  and is visible (`IndexStatus::backlog_flows`, `proxy status`
+  `pending.index_backlog`);
+- when the writer is not saturated, takes what is free (25 % of an active
+  writer, everything of an idle one), in batches of 200 flows / 256 KiB while
+  the backlog holds 200 flows or more.
+
+There is no lag bound any more (the `max_lag` control of an earlier version of
+this fix was removed). Test, by counts and the pacing's own inequality, not
+speed: `index::tests::the_index_keeps_to_its_share_of_a_saturated_writer_and_drains_when_idle`
+(against a saturated writer the index's writer time is at most 10 % of the
+span and batches stay small; against an idle writer the backlog drains fully,
+nothing deferred, large batches).
+
+**T3 restated:** after capture stops or drops below saturation, the backlog
+drains at a stated rate; during a sustained burst it grows and is visible.
+Measured drain rate (100,000-flow run, readers running): **1,440 flows/s**
+(92,641 flows in 64.3 s); see "Before and after bn-1rq".
 
 ### 3. Text search decides every binary-body flow in memory (fixed: bn-qui)
 
@@ -431,6 +508,70 @@ same list figures (text list 100 warm 13 to 22 ms, cold 108 to 166 ms).
 - `projects verify` takes 7 s cold for 100,000 flows. It runs offline or on
   the engine's schedule; no target.
 
+## Before and after bn-1rq
+
+Same machine, program and corpus (`STORE_BENCH_BODY_PERCENT=25`), 2026-11-19,
+load average 8 to 16 (other workers building). "Before" is this note's three
+runs above. "After" is the unpaused run (`STORE_BENCH_SEGMENT` unset: 100,000
+flows without a pause) with the final settings; one run each, so the spread is
+not known. Tuning runs A to C used an earlier version of the fix with a lag
+bound that slowed capture to keep the index current; the lead's design call
+(finding 2) removed it. The
+benchmark now also samples the `-wal` file after every commit and the index
+backlog every 250 ms.
+
+| | Before (segmented, 3 runs) | Before (stock, unpaused) | Tuning A | Tuning B | Tuning C | **After (final)** |
+|---|---|---|---|---|---|---|
+| Settings | | | restart at 32 MiB, wait 20 ms always, lag bound 5 s | 16 MiB, wait 20 ms always, lag bound 30 s | 16 MiB, no wait under 32 MiB, 100 ms from 32 MiB, lag bound 10 s | **as C, no lag bound: fixed 10 % share under saturation** |
+| Flows | 100,000 with 99 pauses | stopped by the disk guard at 44,877 to 53,935 | 100,000 | 100,000 | 100,000 | **100,000** |
+| WAL peak (after every commit / every 250 ms) | 259 to 392 MB (every 250 ms) | 1,349 to 1,409 MB, growing | 73 / 85 MB | 163 / 158 MB | 48 / 47 MB | **36 / 50 MB (cap 64 MiB)** |
+| WAL restarts (busy, retried) | | 0 | 115 (176) | 93 (439) | 135 (549) | **95 (315)** |
+| Capture rate (T1, 5,000) | 8,374 to 11,149 flows/s (pauses not counted) | 9,000 to 11,000/s started | 2,187/s | 2,450/s | 2,515/s | **6,480/s: met** |
+| Send to commit p50 / p95 / p99 | 45-51 / 89-174 / 107-389 ms | | 914 / 1,726 / 2,164 ms | 681 / 1,945 / 2,306 ms | 834 / 1,551 / 1,761 ms | **260 / 444 / 969 ms** |
+| Longest commit | 16 to 405 ms | | 303 ms | 454 ms | 17 ms | **17 ms** |
+| Full-queue events | 0 | | 8,099 | 8,167 | 8,167 | **8,157** |
+| Index backlog during capture, max | (drained every 1,000 flows) | 43,500 to 53,600 (334 to 449 indexed) | 28,388 | 85,618 | 40,076 | **94,806** |
+| Backlog when capture ended | 1 % | | 17,404 | 81,442 | 27,825 | **92,641** |
+| Drain after the last commit | 0.6 to 1.0 s | | 8.4 s | 49.7 s | 12.5 s | **64.3 s = 1,440 flows/s** |
+| Index writer time / build time; longest index batch | | | 29.1 / 6.4 s | 31.6 / 9.2 s | 27.7 / 6.8 s | **34.9 / 15.3 s; 865 ms** |
+| Body search p99 during capture (T7) | 65 to 70 ms | | 87 ms | 204 ms | 102 ms | **46 ms** |
+| Project after shutdown; verify | 725 MB; clean | | 725 MB; clean | 725 MB; clean | 725 MB; clean | **726 MB; clean (also the backup)** |
+| Peak disk, project plus backup | 1,450 MB | 1,504 to 1,565 MB (guard) | 1,450 MB | 1,449 MB | 1,450 MB | **1,451 MB** |
+
+Reading it (final run; load average 6 to 10 at the time):
+
+- **WAL: fixed.** It restarts all through the run and stayed at 36 MB (per
+  commit; 50 MB sampled every 250 ms, which also sees index batches) against
+  1.4 GB and growing; the cap is stated as 64 MiB (four times the threshold).
+  Tuning run B shows why the wait had to change: the benchmark's reader holds
+  a body search open 70 to 230 ms, so a 20 ms wait failed nearly every time
+  and cost the writer 20 ms a batch for nothing; not waiting under twice the
+  threshold and waiting up to 100 ms past it fixed both.
+- **T1: met at a 10 % share**, 6,480 flows/s. The tuning runs A to C show what
+  the removed lag bound cost: about 2,500 flows/s.
+- **T2: p95 missed (444 ms), and the cause measured: it is queue time.** The
+  benchmark's 8 senders run flat out, faster than the writer takes them
+  (8,157 full-queue events), so a record waits behind a full queue: 10,000
+  records at about 32,400 records/s (6,480 flows of 5) is 0.31 s, against a
+  p50 of 260 ms. Commits themselves are short (p95 7.5 ms, longest 17 ms). The
+  writer's capacity is below the old run's (no full-queue events there at
+  8,400 to 11,100 flows/s) by the WAL restarts (15 %: `writer::tests::throughput`,
+  12,089 against 14,156 flows/s) and the index share (10 %). No share value
+  brings the p95 of a flat-out run near the window while the writer is the
+  bottleneck; at an offered load below the writer's capacity (T1's 5,000
+  flows/s) the queue stays short. A run paced at 5,000 flows/s
+  (`STORE_BENCH_PACE=5000`) would measure that; it was not run (benchmark
+  runs were limited). The p99 (969 ms) also contains one index batch of
+  865 ms, an FTS5 merge landing in a 50-flow batch.
+- **Index (T3 as restated): the backlog grew with the burst** (94,806 flows
+  at most, 5 % indexed when capture ended) **and drained at 1,440 flows/s**
+  (64.3 s), with the benchmark's reader running throughout. That rate is
+  below the 4,500 to 5,000 flows/s of 200-flow batches on a fresh index
+  (finding 2) because FTS5 merges grow with the index (build time also
+  doubled, to 15.3 s).
+- Readers during capture were faster than before (body search p99 46 ms),
+  because the index is mostly behind and its pages move less.
+
 ## Small fixes made
 
 None to the store. The benchmark's own stand-ins are listed under "Not done".
@@ -443,6 +584,14 @@ None to the store. The benchmark's own stand-ins are listed under "Not done".
 2. **Indexer throughput** (finding 2).
 3. **Binary bodies force in-memory decisions in every text search** (finding 3).
 4. **`host:` and range filters sort all matches** (finding 4).
+5. **M2: a cheaper `flow_text` index** (finding 2, bn-1rq). The index costs
+   the writer about 280 us a flow against about 100 us for capture, so it
+   cannot keep up with a saturated capture and drains at about 1,440
+   flows/s at 100,000 flows. Options: a lower FTS5 detail level
+   (`detail=column` or `none`) for `flow_text` (180 MB, 26 % of the database;
+   trigram phrase queries then need the in-memory check), fewer header bytes
+   indexed (cookies, user agents), `automerge 8` (about 10 % less writer time,
+   measured).
 
 I did not create these bones (worker rules); the lead should.
 

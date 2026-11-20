@@ -1170,7 +1170,7 @@ fn throughput_with_and_without_the_indexer() {
             let s = r.status.as_ref().expect("status");
             println!(
                 "  with indexer: {:.0} flows/s in {:.2}s ({} indexed meanwhile); drained {:.2}s later; \
-                 {} batches (last {:?}, max {:?}), {} deferred, {} bodies, {} shared",
+                 {} batches (last {:?}, max {:?}, writer time {:?}, build time {:?}), {} deferred, {} bodies, {} shared",
                 r.rate,
                 r.elapsed.as_secs_f64(),
                 r.indexed_during,
@@ -1178,6 +1178,8 @@ fn throughput_with_and_without_the_indexer() {
                 s.batches,
                 s.last_batch,
                 s.max_batch,
+                s.writer_time,
+                s.build_time,
                 s.deferred,
                 s.indexed_bodies,
                 s.shared_bodies,
@@ -1488,4 +1490,192 @@ fn a_partial_body_left_by_a_restart_is_finished_without_duplicate_chunks() {
     );
     drop(indexer);
     drop(writer);
+}
+
+/// One variant: name, batch flows, batch text bytes, (automerge, crisismerge).
+type CostVariant = (&'static str, usize, usize, Option<(u32, u32)>);
+
+/// bn-1rq: what an index batch costs the writer per flow, by batch size and
+/// FTS5 merge settings, draining a backlog of 8,000 unique flows with capture
+/// idle. Prints writer time and build time per flow (release mode):
+/// `cargo test -p teapot-store --release --lib -- --ignored index::tests::index_cost_by_batch_and_merge --nocapture`.
+#[test]
+#[ignore = "measurement; run in release mode"]
+#[allow(clippy::too_many_lines)] // reason: one measurement program with its table
+fn index_cost_by_batch_and_merge() {
+    // `INDEX_COST_FLOWS` (default 8,000) and `INDEX_COST_LARGE=1` (only the
+    // batch-200 variants; for a larger backlog, where FTS5 merges cost more).
+    let flows: u64 = std::env::var("INDEX_COST_FLOWS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8_000);
+    let large = std::env::var_os("INDEX_COST_LARGE").is_some();
+    let variants: &[CostVariant] = &[
+        ("50 flows / 64 KiB, default merge", 50, 64 * 1024, None),
+        ("200 flows / 256 KiB, default merge", 200, 256 * 1024, None),
+        ("500 flows / 1 MiB, default merge", 500, 1024 * 1024, None),
+        (
+            "50 flows / 64 KiB, automerge 8",
+            50,
+            64 * 1024,
+            Some((8, 16)),
+        ),
+        (
+            "50 flows / 64 KiB, automerge 16 crisis 64",
+            50,
+            64 * 1024,
+            Some((16, 64)),
+        ),
+        (
+            "200 flows / 256 KiB, automerge 8",
+            200,
+            256 * 1024,
+            Some((8, 16)),
+        ),
+        (
+            "200 flows / 256 KiB, automerge 16 crisis 64",
+            200,
+            256 * 1024,
+            Some((16, 64)),
+        ),
+        (
+            "200 flows / 256 KiB, automerge 2",
+            200,
+            256 * 1024,
+            Some((2, 16)),
+        ),
+    ];
+    for &(name, batch_flows, batch_text_bytes, merge) in variants {
+        if large && batch_flows != 200 {
+            continue;
+        }
+        let (_tmp, dir, acquired) = bench_project();
+        let writer = Writer::start(
+            &dir,
+            &acquired.lock,
+            WriterConfig::default(),
+            BlobConfig::default(),
+        )
+        .expect("start");
+        let tx = writer.sender();
+        for i in 0..flows {
+            store(&tx, &bench_flow(i, false));
+        }
+        wait_until("commit", || {
+            let s = writer.stats();
+            s.queued_records == 0 && s.oldest_uncommitted.is_none()
+        });
+        if let Some((automerge, crisis)) = merge {
+            let conn = crate::open::open_write(&dir, &acquired.lock).expect("conn");
+            for table in ["flow_text", "body_text"] {
+                conn.execute_batch(&format!(
+                    "INSERT INTO {table} ({table}, rank) VALUES ('automerge', {automerge}); \
+                     INSERT INTO {table} ({table}, rank) VALUES ('crisismerge', {crisis});"
+                ))
+                .expect("merge settings");
+            }
+        }
+        let started = Instant::now();
+        let indexer = Indexer::start(
+            &dir,
+            &acquired.lock,
+            writer.sender(),
+            IndexerConfig {
+                batch_text_bytes,
+                batch_flows,
+                ..IndexerConfig::default()
+            },
+        )
+        .expect("indexer");
+        drain_for(&writer, &indexer, Duration::from_secs(600));
+        let took = started.elapsed();
+        let s = indexer.status();
+        drop(indexer);
+        drop(writer);
+        #[allow(clippy::cast_precision_loss)] // reason: printed rates
+        let per = |d: Duration| d.as_secs_f64() * 1e6 / flows as f64;
+        #[allow(clippy::cast_precision_loss)] // reason: printed rates
+        let rate = flows as f64 / took.as_secs_f64();
+        let db = std::fs::metadata(dir.db_path()).map_or(0, |m| m.len());
+        println!(
+            "{name}: {rate:.0} flows/s; writer {:.0} us/flow, build {:.0} us/flow; {} batches, max {:?}; db {} MB",
+            per(s.writer_time),
+            per(s.build_time),
+            s.batches,
+            s.max_batch,
+            db / 1_000_000,
+        );
+    }
+}
+
+/// A sink that writes through the real writer but always reports it
+/// saturated by capture, so the share rules apply to every batch.
+struct SaturatedSink(crate::queue::Sender);
+
+impl IndexSink for SaturatedSink {
+    fn submit(
+        &self,
+        batch: IndexBatch,
+    ) -> Result<std::sync::mpsc::Receiver<IndexReply>, SubmitError> {
+        self.0.submit(batch)
+    }
+    fn writer_load(&self) -> WriterLoad {
+        WriterLoad::Saturated
+    }
+}
+
+/// bn-1rq: capture comes first. Against a writer saturated by capture the
+/// indexer keeps to its share: every index batch but the last is followed by
+/// at least `100 / share - 1` times its writer time before the next one, so
+/// its writer time is at most the share of the span (an inequality the
+/// pacing guarantees on any machine, not a speed bound), and it keeps the
+/// small batches (300 flows take at least six). Against an idle writer the
+/// same backlog drains fully, nothing is deferred, and the large batches are
+/// used (at most three).
+#[test]
+fn the_index_keeps_to_its_share_of_a_saturated_writer_and_drains_when_idle() {
+    for saturated in [true, false] {
+        let (_tmp, dir, acquired) = project();
+        let writer = start_writer(&dir, &acquired);
+        let tx = writer.sender();
+        for i in 0..300 {
+            store(&tx, &bench_flow(i, false));
+        }
+        wait_until("commit", || {
+            let s = writer.stats();
+            s.queued_records == 0 && s.oldest_uncommitted.is_none()
+        });
+        let config = IndexerConfig {
+            // Flow counts, not text, close the batches here.
+            batch_text_bytes: 4 * 1024 * 1024,
+            backlog_batch_text_bytes: 4 * 1024 * 1024,
+            ..fast()
+        };
+        let started = Instant::now();
+        let indexer = if saturated {
+            Indexer::start(&dir, &acquired.lock, SaturatedSink(writer.sender()), config)
+        } else {
+            Indexer::start(&dir, &acquired.lock, writer.sender(), config)
+        }
+        .expect("indexer");
+        drain(&writer, &indexer);
+        let span = started.elapsed();
+        let s = indexer.status();
+        assert_eq!(s.indexed_flows, 300, "{s:?}");
+        assert_eq!(s.watermark, 300, "{s:?}");
+        if saturated {
+            assert!(s.batches >= 6, "small batches under saturation: {s:?}");
+            let share = config.saturated_share_percent;
+            let paced = s.writer_time.saturating_sub(s.last_batch);
+            assert!(
+                paced * 100 <= span * share,
+                "index writer time {paced:?} over {share} % of {span:?}: {s:?}"
+            );
+        } else {
+            assert_eq!(s.deferred, 0, "an idle writer is not paced: {s:?}");
+            assert!(s.batches <= 3, "large batches with an idle writer: {s:?}");
+        }
+        drop(indexer);
+        writer.shutdown().expect("shutdown");
+    }
 }

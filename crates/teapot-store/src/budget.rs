@@ -50,9 +50,11 @@
 //! - **Before every commit**: the writer asks the shared [`BudgetGuard`]
 //!   whether the batch fits, with the batch's bytes. The guard holds the last
 //!   measurement plus what was committed since, each byte counted twice (once
-//!   in the WAL, once in the database it is checkpointed into), so a burst of
-//!   large bodies between two measurements is refused before it is written,
-//!   not after. The refused batch is rolled back whole; the project stays
+//!   in the WAL, once in the database it is checkpointed into), plus what the
+//!   WAL file grew by as the writer sees it before each batch (bn-1rq: a
+//!   commit writes several times its queue cost into the WAL, for the pages
+//!   of every index it touches), so a burst of large bodies between two
+//!   measurements is refused before it is written, not after. The refused batch is rolled back whole; the project stays
 //!   consistent.
 //!
 //! A real `SQLITE_FULL` or `ENOSPC` (another program filled the disk faster
@@ -345,6 +347,19 @@ impl BudgetGuard {
             store_bytes: self.store.load(Ordering::Relaxed),
             free_bytes: self.free.load(Ordering::Relaxed),
         }
+    }
+
+    /// Adds `bytes` the WAL file grew by, as the writer measured it before
+    /// a batch (bn-1rq). A commit writes several times its queue cost into
+    /// the WAL (every index page it touches), so counting the queue cost
+    /// alone under-counts the WAL. Counted on top of what [`Self::admit`]
+    /// added, which over-counts a little; the next measurement corrects
+    /// the estimate either way.
+    pub fn wal_grew(&self, bytes: u64) {
+        self.store.fetch_add(bytes, Ordering::Relaxed);
+        let free = self.free.load(Ordering::Relaxed);
+        self.free
+            .store(free.saturating_sub(bytes), Ordering::Relaxed);
     }
 
     /// Admits a batch of `bytes` (queue cost) about to be committed, and adds
