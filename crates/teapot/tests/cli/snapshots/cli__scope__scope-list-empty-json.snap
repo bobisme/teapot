@@ -1,0 +1,5 @@
+---
+source: crates/teapot/tests/cli/scope.rs
+expression: "text(&root, &[\"scope\", \"list\", \"--json\"], 0)"
+---
+{"scope":[],"advice":[{"level":"info","type":"scope-empty","message":"the scope is empty, so teapot refuses all traffic it originates"},{"level":"info","type":"next","message":"teapot scope add <host>","command":"teapot scope add <host>"}]}

@@ -324,6 +324,18 @@ impl ScopeEntry {
         }
     }
 
+    /// An entry for the origin `scheme://host:port`, any path: the narrow
+    /// fix for a refusal where some entry covers the host but not this
+    /// scheme or port.
+    #[must_use]
+    pub fn origin(host: &WireHost, scheme: Scheme, port: u16) -> Self {
+        Self {
+            scheme: Some(scheme),
+            port: Some(port),
+            ..Self::exact(host)
+        }
+    }
+
     /// Reads an entry as an operator types it: `example.com`,
     /// `example.com:8443`, `*.example.com`, `192.0.2.1`, `[2001:db8::1]:443`,
     /// `https://example.com` (scheme, host and the port, default by scheme).

@@ -1,0 +1,6 @@
+---
+source: crates/teapot/tests/cli/scope.rs
+expression: "text(&root, &[\"scope\", \"add\", \"example.test\", \"--subdomains\"], 0)"
+---
+example.test  -  /*  added  true
+Next: teapot scope list

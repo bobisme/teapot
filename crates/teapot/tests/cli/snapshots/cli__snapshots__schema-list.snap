@@ -310,6 +310,38 @@ expression: pretty(&listing)
       "summary": "Print the JSON schema of a command's arguments and result"
     },
     {
+      "command": "scope add",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "scope.add",
+      "streaming": false,
+      "summary": "Put a host, origin or pattern in scope"
+    },
+    {
+      "command": "scope remove",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "scope.remove",
+      "streaming": false,
+      "summary": "Take an entry out of scope"
+    },
+    {
+      "command": "scope list",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "scope.list",
+      "streaming": false,
+      "summary": "List the scope"
+    },
+    {
+      "command": "scope clear",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "scope.clear",
+      "streaming": false,
+      "summary": "Empty the scope"
+    },
+    {
       "command": "stop",
       "destructive": 1,
       "effect": "mutating",

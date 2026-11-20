@@ -558,6 +558,16 @@ fn real_output_validates_against_the_published_schema() {
 
     // M2 (notes/m2-layout.md): each bone adds its lines directly under its own slot. Real-output cases (`seen.case`).
     // bn-3hf: scope add|remove|list|clear.
+    seen.case(&lab, &["scope", "add", "app.example.test"], &[0]);
+    seen.case(
+        &lab,
+        &["scope", "add", "app.example.test", "--dry-run"],
+        &[0],
+    );
+    seen.case(&lab, &["scope", "list"], &[0]);
+    seen.case(&lab, &["scope", "remove", "app.example.test"], &[0]);
+    seen.case(&lab, &["scope", "remove", "app.example.test"], &[1]);
+    seen.case(&lab, &["scope", "clear"], &[0]);
     // bn-1ih: stop, resume.
     seen.case(&lab, &["stop"], &[0]);
     seen.case(&lab, &["resume"], &[0]);
@@ -682,6 +692,9 @@ const EXAMPLE_EXITS: &[(&str, i32)] = &[
     ("teapot projects verify --project ~/backups/acme", 1),
     // M2 (notes/m2-layout.md): each bone adds its lines directly under its own slot.
     // bn-3hf: scope add|remove|list|clear.
+    // Nothing is in scope in a scratch project, so there is nothing to remove.
+    ("teapot scope remove app.example.com", 1),
+    ("teapot scope remove example.com --subdomains", 1),
     // bn-1ih: stop, resume.
     // bn-21q: flows replay.
     // bn-2tc: requests send.
@@ -729,6 +742,7 @@ const FIXTURES: &[(&str, &[&str])] = &[
     ("hosts.remove", &["pin"]),
     // M2 (notes/m2-layout.md): each bone adds its lines directly under its own slot.
     // bn-3hf: scope add|remove|list|clear.
+    ("scope.add", &["pass"]),
     // bn-1ih: stop, resume.
     // bn-21q: flows replay.
     // bn-2tc: requests send.
@@ -961,6 +975,16 @@ const NO_CAPTURED: &[(&str, &str)] = &[
     ("schema", "schemas written here"),
     // M2 (notes/m2-layout.md): each bone adds its lines directly under its own slot.
     // bn-3hf: scope add|remove|list|clear.
+    (
+        "scope.add",
+        "the entries the caller typed or the attached pass lists, and counts",
+    ),
+    ("scope.remove", "the entry the caller typed"),
+    ("scope.list", "the entries the caller wrote to config.toml"),
+    (
+        "scope.clear",
+        "the entries removed, as the caller wrote them",
+    ),
     // bn-1ih: stop, resume.
     (
         "stop",

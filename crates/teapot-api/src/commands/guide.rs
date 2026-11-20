@@ -228,6 +228,20 @@ pub const TOPICS: &[Topic] = &[
             ),
             // M2 (notes/m2-layout.md): one step per new command, under your slot; bn-1c0 regroups them.
             // bn-3hf: scope.
+            step(
+                "Put a host and its subdomains in scope, so teapot may send to them",
+                "teapot scope add example.com --subdomains",
+            ),
+            step(
+                "Take the names the attached pass lists, after reviewing them",
+                "teapot scope add --from-pass --dry-run",
+            ),
+            step("What is in scope", "teapot scope list"),
+            step(
+                "Take one entry out",
+                "teapot scope remove example.com --subdomains",
+            ),
+            step("Empty the scope", "teapot scope clear"),
             // bn-1ih: stop, resume.
             step(
                 "Halt every job and all traffic teapot sends, at once",

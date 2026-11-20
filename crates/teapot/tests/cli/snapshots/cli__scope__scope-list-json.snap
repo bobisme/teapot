@@ -1,0 +1,5 @@
+---
+source: crates/teapot/tests/cli/scope.rs
+expression: "text(&root, &[\"scope\", \"list\", \"--json\"], 0)"
+---
+{"scope":[{"entry":"example.test","path":"/*","subdomains":true},{"entry":"https://app.example.test:8443","path":"/api/*","subdomains":false}],"advice":[{"level":"info","type":"next","message":"teapot flows list in:scope","command":"teapot flows list in:scope"}]}

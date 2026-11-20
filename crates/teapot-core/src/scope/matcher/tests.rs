@@ -629,3 +629,45 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn a_port_or_scheme_refusal_names_the_narrow_entry() {
+    let s = scope(&["https://example.com"]);
+    let facts = ConnectionFacts::default();
+    let e = s
+        .check(
+            &get("/", "example.com:8443"),
+            &facts,
+            Some(&dest(Scheme::Https, "example.com", 8443)),
+        )
+        .expect_err("8443");
+    assert_eq!(e.reason, Reason::NotCovered);
+    assert_eq!(
+        e.advice().as_deref(),
+        Some("teapot scope add https://example.com:8443")
+    );
+    // The fix is not the bare host, which would open every port.
+    let e = s
+        .check(
+            &get("/", "example.com"),
+            &facts,
+            Some(&dest(Scheme::Http, "example.com", 80)),
+        )
+        .expect_err("http");
+    assert_eq!(
+        e.advice().as_deref(),
+        Some("teapot scope add http://example.com")
+    );
+    // A host no entry covers still gets the bare host.
+    let e = s
+        .check(
+            &get("/", "other.example"),
+            &facts,
+            Some(&https("other.example")),
+        )
+        .expect_err("other");
+    assert_eq!(
+        e.advice().as_deref(),
+        Some("teapot scope add other.example")
+    );
+}
