@@ -476,10 +476,14 @@ fn child_process_numbers() {
     wait_for("20 active connections", || {
         engine.health().connections.active == 20
     });
-    let during = engine.health();
     let fds = |h: &teapot_engine::obs::status::HealthSnapshot| h.process.open_fds.expect("fds");
     let tasks =
         |h: &teapot_engine::obs::status::HealthSnapshot| h.process.tasks.expect("tasks").total;
+    // The runtime's task count trails the connection counter: wait for it.
+    wait_for("20 more tasks", || {
+        tasks(&engine.health()) >= tasks(&before) + 20
+    });
+    let during = engine.health();
     // 20 client ends and 20 accepted ends; 20 connection tasks.
     assert!(
         fds(&during) >= fds(&before) + 40,
