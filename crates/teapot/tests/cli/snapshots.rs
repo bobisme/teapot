@@ -1001,6 +1001,8 @@ const EXAMPLE_EXITS: &[(&str, i32)] = &[
     // bn-2tc: requests send.
     // bn-1w9: flows diff.
     ("teapot flows diff 412 431", 1),
+    // bn-2u5o: no such flow in a scratch project.
+    ("teapot flows diff 412 431 --original", 1),
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
     // A scratch project has no intercept rule to remove, and no engine to wait in.
     ("teapot intercept rules remove 1", 1),

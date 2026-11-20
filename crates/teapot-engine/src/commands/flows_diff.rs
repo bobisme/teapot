@@ -19,7 +19,9 @@ mod render;
 use std::future::{Future, ready};
 
 use teapot_api::commands::flows::Part;
-use teapot_api::commands::flows_diff::{FlowsDiff, FlowsDiffArgs, FlowsDiffed, MAX_CONTEXT};
+use teapot_api::commands::flows_diff::{
+    FlowsDiff, FlowsDiffArgs, FlowsDiffed, MAX_CONTEXT, RequestForm,
+};
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply, reason};
 use teapot_core::diff::{
     BodyDetail, BodyResolver, DiffOptions, FlowDiff, IncompleteReason, MessageDiff, diff_flows,
@@ -46,10 +48,38 @@ pub(super) struct StoreBodies<'a> {
     known: Vec<(BodyHash, FlowId, MessageKind)>,
 }
 
+/// Whether `flow`'s request was edited after it arrived: a stage changed
+/// its content or its destination (the provenance tags), and a sent form
+/// was stored.
+pub(super) fn is_edited(flow: &Flow) -> bool {
+    flow.request_sent.is_some()
+        && flow.annotations.tags.iter().any(|t| {
+            t == crate::pipeline::provenance::EDITED_CONTENT_TAG
+                || t == crate::pipeline::provenance::EDITED_DESTINATION_TAG
+        })
+}
+
+/// `flow` with its request replaced by the request as sent upstream, when it
+/// was edited and `original` is not asked for. The body hashes then belong
+/// to the `RequestSent` message ([`StoreBodies::new_for`]).
+fn compared(flow: &Flow, original: bool) -> (Flow, bool) {
+    let sent = !original && is_edited(flow);
+    let mut out = flow.clone();
+    if sent && let Some(request) = &flow.request_sent {
+        out.request.clone_from(request);
+    }
+    (out, sent)
+}
+
 impl<'a> StoreBodies<'a> {
     pub(super) fn new(reader: &'a FlowReader, flows: [(FlowId, &Flow); 2]) -> Self {
+        Self::new_for(reader, flows.map(|f| (f.0, f.1, false)))
+    }
+
+    /// Like [`Self::new`]; `true` marks a flow whose request is the sent one.
+    pub(super) fn new_for(reader: &'a FlowReader, flows: [(FlowId, &Flow, bool); 2]) -> Self {
         let mut known = Vec::new();
-        for (id, flow) in flows {
+        for (id, flow, sent) in flows {
             let mut add = |body: Option<&BodyRef>, kind| {
                 if let Some(BodyRef::Hash(hash)) = body {
                     known.push((*hash, id, kind));
@@ -57,7 +87,11 @@ impl<'a> StoreBodies<'a> {
             };
             add(
                 flow.request.body.as_ref().map(|b| &b.content),
-                MessageKind::Request,
+                if sent {
+                    MessageKind::RequestSent
+                } else {
+                    MessageKind::Request
+                },
             );
             add(
                 flow.response
@@ -182,6 +216,33 @@ fn warnings(diff: &FlowDiff, a: FlowId, b: FlowId) -> Vec<Advice> {
     advice
 }
 
+/// The one label for an edited flow: which form of the request was
+/// compared and how to see the other. `None` when neither was edited.
+fn request_note(args: &FlowsDiffArgs, flows: [(FlowId, bool); 2]) -> Option<String> {
+    let edited: Vec<String> = flows
+        .iter()
+        .filter(|f| f.1)
+        .map(|f| f.0.to_string())
+        .collect();
+    if edited.is_empty() {
+        return None;
+    }
+    let flows = format!("flow {}", edited.join(" and "));
+    let (a, b) = (
+        super::flows::shell_word(&args.a),
+        super::flows::shell_word(&args.b),
+    );
+    Some(if args.original {
+        format!(
+            "requests as the client sent them; {flows} was edited, the request as sent upstream: teapot flows diff {a} {b}"
+        )
+    } else {
+        format!(
+            "requests as sent upstream; {flows} was edited and the client's original differs: teapot flows diff {a} {b} --original"
+        )
+    })
+}
+
 fn diff(ctx: &impl ProjectCtx, args: &FlowsDiffArgs) -> Result<Reply<FlowsDiffed>, CommandError> {
     if args.context > MAX_CONTEXT {
         return Err(CommandError::usage(
@@ -197,14 +258,23 @@ fn diff(ctx: &impl ProjectCtx, args: &FlowsDiffArgs) -> Result<Reply<FlowsDiffed
     let reader = open_reader(ctx)?;
     let (a_id, a, a_sel) = resolve_flow(&reader, &args.a)?;
     let (b_id, b, b_sel) = resolve_flow(&reader, &args.b)?;
-    let resolver = StoreBodies::new(&reader, [(a_id, &a), (b_id, &b)]);
-    let flow_diff = diff_flows(&a, &b, &resolver, &DiffOptions::default());
+    let (a_edited, b_edited) = (is_edited(&a), is_edited(&b));
+    let (a_cmp, a_sent) = compared(&a, args.original);
+    let (b_cmp, b_sent) = compared(&b, args.original);
+    let resolver = StoreBodies::new_for(&reader, [(a_id, &a_cmp, a_sent), (b_id, &b_cmp, b_sent)]);
+    let flow_diff = diff_flows(&a_cmp, &b_cmp, &resolver, &DiffOptions::default());
+    let request_note = request_note(args, [(a_id, a_edited), (b_id, b_edited)]);
+    let request_kind = if a_sent {
+        MessageKind::RequestSent
+    } else {
+        MessageKind::Request
+    };
 
     let wants_context = args.context > 0 && !matches!(args.part, Part::Headers);
     let context = Context {
         lines: args.context as usize,
         request: wants_context
-            .then(|| context_lines(&reader, a_id, MessageKind::Request, &flow_diff.request))
+            .then(|| context_lines(&reader, a_id, request_kind, &flow_diff.request))
             .flatten(),
         response: wants_context
             .then(|| {
@@ -216,11 +286,22 @@ fn diff(ctx: &impl ProjectCtx, args: &FlowsDiffArgs) -> Result<Reply<FlowsDiffed
             })
             .flatten(),
     };
-    let text = render::render(&flow_diff, a_id.0, b_id.0, args.part, &context);
+    let mut text = render::render(&flow_diff, a_id.0, b_id.0, args.part, &context);
+    if let Some(note) = &request_note {
+        text = format!("{note}\n{text}");
+    }
     let advice = warnings(&flow_diff, a_id, b_id);
     let mut reply = Reply::new(FlowsDiffed {
         a: a_id.0,
         b: b_id.0,
+        request_form: if args.original {
+            RequestForm::Original
+        } else {
+            RequestForm::Sent
+        },
+        a_edited,
+        b_edited,
+        request_note,
         diff: flow_diff,
         text,
     });

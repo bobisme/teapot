@@ -23,6 +23,11 @@ expression: pretty(schema)
             "minimum": 0,
             "type": "integer"
           },
+          "original": {
+            "default": false,
+            "description": "Compare each flow's request as the client sent it, not as it went\nupstream. For a flow whose request was edited (an intercept edit or\na rule) the default is the request as sent upstream.",
+            "type": "boolean"
+          },
           "part": {
             "$ref": "#/$defs/Part",
             "default": "all",
@@ -564,15 +569,34 @@ expression: pretty(schema)
             "minimum": 0,
             "type": "integer"
           },
+          "a_edited": {
+            "description": "Whether flow `a`'s request was edited (the two forms differ).",
+            "type": "boolean"
+          },
           "b": {
             "description": "The second flow's ID.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
           },
+          "b_edited": {
+            "description": "Whether flow `b`'s request was edited.",
+            "type": "boolean"
+          },
           "request": {
             "$ref": "#/$defs/MessageDiff",
             "description": "Request comparison."
+          },
+          "request_form": {
+            "$ref": "#/$defs/RequestForm",
+            "description": "Which form of each request was compared: `sent` (as written\nupstream, for an edited flow) or `original` (as the client sent it)."
+          },
+          "request_note": {
+            "description": "One line saying which form was compared and how to see the other,\nwhen either flow was edited; null otherwise.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "response": {
             "$ref": "#/$defs/ResponseDiff",
@@ -590,6 +614,9 @@ expression: pretty(schema)
         "required": [
           "a",
           "b",
+          "request_form",
+          "a_edited",
+          "b_edited",
           "summary",
           "request",
           "response",
@@ -1025,6 +1052,21 @@ expression: pretty(schema)
           {
             "const": "both",
             "description": "Both do; `diff` holds the comparison.",
+            "type": "string"
+          }
+        ]
+      },
+      "RequestForm": {
+        "description": "Which form of the request `flows diff` compared.",
+        "oneOf": [
+          {
+            "const": "sent",
+            "description": "The request as sent upstream (the default for an edited flow; a flow\nthat was not edited has one form).",
+            "type": "string"
+          },
+          {
+            "const": "original",
+            "description": "The request as the client sent it (`--original`).",
             "type": "string"
           }
         ]

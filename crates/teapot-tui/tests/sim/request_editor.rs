@@ -217,6 +217,33 @@ fn e_opens_the_request_as_text_and_the_footer_says_what_a_send_costs() {
     assert_eq!(top(&sim), None);
 }
 
+/// bn-2u5o: an intercept-edited flow opens as the request that was sent
+/// upstream (qty -1, the one that got the 500), and says so.
+#[test]
+fn an_edited_flow_opens_as_sent_upstream_and_says_so() {
+    let fake = Fake::default();
+    let (mut sim, _feed) = fake_app(&fake);
+    let sent = ORDER.replace("\"qty\":1", "\"qty\":-1");
+    let mut edited = detail(1, HEAD, ORDER, 500, "boom");
+    edited["tags"] = json!(["edited-content", "intercept-edited"]);
+    edited["request_sent_body"] = json!(sent);
+    edited["request_sent_body_info"] = body_info(sent.len());
+    fake.flow(1, edited);
+    sim.key(Key::char('e'));
+    assert_eq!(top(&sim), Some("editor"));
+    assert_eq!(
+        request_editor::open_text().as_deref(),
+        Some(format!("{HEAD}\n\n{sent}").as_str())
+    );
+    let screen = sim.screen(LARGE.0, LARGE.1);
+    assert!(
+        screen.contains("Opened as sent upstream"),
+        "{}",
+        screen.text()
+    );
+    assert_snapshot("request_editor_edited_flow_160x48", &screen);
+}
+
 #[test]
 fn a_send_carries_the_edited_text_and_the_response_and_diff_follow() {
     let fake = Fake::default();

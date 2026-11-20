@@ -193,6 +193,10 @@ fn summary(diff: &Value, a: u64, b: u64) -> Vec<Pieces> {
         )),
         verdict,
     ]);
+    // bn-2u5o: which form of the request was compared, when a flow was edited.
+    if let Some(note) = text(diff, "request_note") {
+        out.push(vec![warning(note.to_owned())]);
+    }
     for item in array(s, "incomplete") {
         let message = text(item, "message").unwrap_or("?");
         let side = side_name(text(item, "side").unwrap_or(""));

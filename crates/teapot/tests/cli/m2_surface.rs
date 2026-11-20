@@ -750,3 +750,66 @@ fn the_guide_topic_refused_runs_against_the_testbed() {
 fn root_of(w: &World) -> PathBuf {
     w.root().to_path_buf()
 }
+
+/// bn-2u5o: `flows diff` of an intercept-edited flow compares the request
+/// as sent upstream (qty -1), labelled; `--original` compares what the
+/// client sent (qty 1).
+#[test]
+fn flows_diff_of_an_edited_flow_compares_the_request_as_sent_upstream() {
+    let w = World::new(b"ok");
+    w.scope_origin();
+    // A flow that was not edited: qty 2.
+    let plain = w.capture(r#"{"items":[{"qty":2}]}"#);
+    let (exit, value) = w.json(&["intercept", "rules", "add", "host:127.0.0.1 method:POST"]);
+    assert_eq!(exit, 0, "{value:#}");
+    let (id, reply) = w.pause(ITEMS.as_bytes());
+    let (exit, resumed) = w.json(&[
+        "intercept",
+        "queue",
+        "resume",
+        &id,
+        "--set",
+        "json:items[0].qty=-1",
+    ]);
+    assert_eq!(exit, 0, "{resumed:#}");
+    reply.recv_timeout(GUARD).expect("the client's reply");
+    let (exit, _) = w.json(&["intercept", "off"]);
+    assert_eq!(exit, 0);
+    let edited = w.newest_flow().expect("the edited flow").to_string();
+
+    // Default: as sent upstream, labelled.
+    let (exit, sent) = w.json(&["flows", "diff", &plain, &edited]);
+    assert_eq!(exit, 0, "{sent:#}");
+    assert_eq!(sent["diff"]["request_form"], "sent", "{sent:#}");
+    assert_eq!(sent["diff"]["b_edited"], true, "{sent:#}");
+    assert_eq!(sent["diff"]["a_edited"], false, "{sent:#}");
+    let text = sent["diff"]["text"].as_str().expect("text");
+    assert!(
+        text.contains("requests as sent upstream")
+            && text.contains(&format!("flow {edited} was edited"))
+            && text.contains("--original"),
+        "{text}"
+    );
+    assert!(text.contains("-1"), "the sent qty is shown: {text}");
+    let flat = sent["diff"]["request"].to_string();
+    assert!(flat.contains("-1"), "{flat}");
+
+    // --original: what the client sent (qty 1), labelled the other way.
+    let (exit, orig) = w.json(&["flows", "diff", &plain, &edited, "--original"]);
+    assert_eq!(exit, 0, "{orig:#}");
+    assert_eq!(orig["diff"]["request_form"], "original", "{orig:#}");
+    let text = orig["diff"]["text"].as_str().expect("text");
+    assert!(
+        text.contains("requests as the client sent them") && text.contains("as sent upstream"),
+        "{text}"
+    );
+    assert!(
+        !orig["diff"]["request"].to_string().contains("-1"),
+        "{orig:#}"
+    );
+
+    // Two flows nobody edited carry no label.
+    let (exit, none) = w.json(&["flows", "diff", &plain, &plain]);
+    assert_eq!(exit, 0, "{none:#}");
+    assert!(none["diff"]["request_note"].is_null(), "{none:#}");
+}

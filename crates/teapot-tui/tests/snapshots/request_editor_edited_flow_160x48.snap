@@ -1,0 +1,48 @@
+ teapot  proxy ?  intercept -  session -
+ ┌Edit request #1 · http://shop.example.test/v1/orders────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+ │ POST /v1/orders HTTP/1.1                                                                                                                                   │
+ │ Host: shop.example.test                                                                                                                                    │
+ │ Content-Type: application/json                                                                                                                             │
+ │ Content-Length: 34                                                                                                                                         │
+ │                                                                                                                                                            │
+ │ {"items":[{"sku":"tea","qty":-1}]}                                                                                                                         │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │ ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── │
+ │ A send takes 1 unit and makes a new flow from #1.                                                                                                          │
+ │ Opened as sent upstream; the client's original differs (message view, u: teapot flows show 1 --json)                                                       │
+ │ Ctrl+s send (1 unit)  Ctrl+d diff  Ctrl+p older  Ctrl+n newer  Ctrl+r original  Ctrl+o focus  F1 help  Esc close                                           │
+ └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  : command  Ctrl+p palette  ? help  L log  e edit  i intercept  ↑↓ move  Space mark  o sort
