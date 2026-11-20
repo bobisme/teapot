@@ -304,6 +304,17 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         }
     }
 
+    /// A copy of this client that waits `wait` for a response head and
+    /// between body reads (`requests send --timeout`, bn-2tc). The window
+    /// check's `needed` follows, since it is the sum of the times.
+    #[must_use]
+    pub fn with_response_timeout(&self, wait: Duration) -> Self {
+        let mut client = self.clone();
+        client.settings.time.head = wait;
+        client.settings.time.body_idle = wait;
+        client
+    }
+
     /// The settings.
     #[must_use]
     pub const fn settings(&self) -> &ReplaySettings {
@@ -321,6 +332,18 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         let prepared = self.prepare(send)?;
         let mut units = None;
         self.one(cx, send, &prepared, &mut units, 1).await
+    }
+
+    /// Waits until every record the store writer has accepted so far is
+    /// committed (at most one batch window), so a command that returns the
+    /// new flow's ID can be followed at once by `flows show` (bn-2tc). Does
+    /// nothing when capture is off. A command calls it after `send` or
+    /// `send_times`; `send` does not, because the writer commits on a real
+    /// thread and a virtual-time lab scenario would deadlock waiting for it.
+    pub async fn committed(&self) {
+        if let Some(writer) = self.capture.as_ref().and_then(CaptureHandle::audit_sender) {
+            crate::commands::flows::committed_so_far(&writer).await;
+        }
     }
 
     /// Sends `send` `times` times, one after another (`--times N`): the

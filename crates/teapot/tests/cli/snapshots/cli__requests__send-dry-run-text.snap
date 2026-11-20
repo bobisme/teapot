@@ -1,0 +1,9 @@
+---
+source: crates/teapot/tests/cli/requests.rs
+expression: dry
+---
+flow           -
+status         -
+destination    http://127.0.0.1:PORT
+request_bytes  137
+Note: nothing was sent or counted; only scope was checked, the pass and the request ceiling are consulted when it is sent

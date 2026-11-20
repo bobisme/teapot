@@ -1,0 +1,445 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "RequestsSendArgs": {
+        "description": "Arguments of `teapot requests send`.",
+        "properties": {
+          "body": {
+            "default": null,
+            "description": "The body: text, `@FILE` (a file) or `-` (standard input).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dry_run": {
+            "default": false,
+            "description": "Show the request that would be sent and send nothing.",
+            "type": "boolean"
+          },
+          "follow": {
+            "default": 0,
+            "description": "Follow up to this many redirects (0: none, at most 20). Each hop is\nchecked and spends a unit like the first request.",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "header": {
+            "default": [],
+            "description": "A header, `'Name: value'`; replaces every header of that name,\n`'Name:'` removes it. Repeatable.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "method": {
+            "default": null,
+            "description": "The method (`GET`, `POST`, ...), as written on the wire. With\n`--raw-file` there is no method: give only the URL.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "raw_file": {
+            "default": null,
+            "description": "Send the bytes of this file exactly as they are, with no correction\n(plan 6.2). The URL gives the destination. Not with `--body`,\n`--header` or `--set`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "set": {
+            "default": [],
+            "description": "An edit of the request, `LOCATION:PATH=VALUE`. Repeatable; see the\nlist in `--help`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "timeout": {
+            "default": null,
+            "description": "Seconds to wait for the response head and between body reads; the\nconfigured upstream timeouts apply when it is not given.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "url": {
+            "default": null,
+            "description": "Where to send it: `http://host[:port]/path?query` or `https://...`.\nWith `--raw-file` only the scheme, host and port are used.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/RequestsSendArgs"
+  },
+  "command": "requests send",
+  "destructive": 1,
+  "effect": "mutating",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "description": "The command that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "requests.send",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "RequestSent": {
+        "description": "`requests send`: what was sent, or with `--dry-run` what would be.",
+        "properties": {
+          "destination": {
+            "description": "Where it goes: `scheme://host:port`.",
+            "type": "string"
+          },
+          "dry_run": {
+            "description": "True when nothing was sent (`--dry-run`).",
+            "type": "boolean"
+          },
+          "flow": {
+            "description": "The flow of the first request; null for `--dry-run`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "hops": {
+            "description": "What each request got, first to last; empty for `--dry-run`.",
+            "items": {
+              "$ref": "#/$defs/SentHop"
+            },
+            "type": "array"
+          },
+          "request": {
+            "description": "The request as written to the wire (head and body), lossy text.\nWith `--raw-file` these are the file's bytes.",
+            "type": "string"
+          },
+          "request_bytes": {
+            "description": "Bytes in that request.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": {
+            "description": "The final response's status; null for `--dry-run` or no response.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "would_refuse": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WouldRefuse"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`--dry-run` only: the scope's verdict on the request. Null when scope\nwould allow it (and for a real send). The pass and the request\nceiling are not consulted by a dry run."
+          }
+        },
+        "required": [
+          "dry_run",
+          "destination",
+          "request",
+          "request_bytes",
+          "hops"
+        ],
+        "type": "object"
+      },
+      "SentHop": {
+        "description": "One request of a send: the first, or a followed redirect.",
+        "properties": {
+          "destination": {
+            "description": "Where it went: `scheme://host:port`.",
+            "type": "string"
+          },
+          "elapsed_ms": {
+            "description": "Milliseconds from the first write to the end of the response.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "flow": {
+            "description": "The new flow's ID; null when nothing was recorded.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "length": {
+            "description": "The response body length in bytes when known.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "location": {
+            "description": "The `Location` header of a redirect, when it has one. Server data.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outcome": {
+            "description": "`complete` (the whole response was read), `unknown` (bytes were\nwritten but no complete response came; the server may have acted) or\n`stopped` (a stop cut it).",
+            "type": "string"
+          },
+          "sent_bytes": {
+            "description": "Bytes written to the server.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "state": {
+            "description": "The flow's state: `complete`, `interrupted`, ...",
+            "type": "string"
+          },
+          "status": {
+            "description": "The response status; null when there is none.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "tags": {
+            "description": "Tags the flow carries (`outcome-unknown`, `host-noncanonical`).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "destination",
+          "outcome",
+          "state",
+          "sent_bytes",
+          "elapsed_ms",
+          "tags"
+        ],
+        "type": "object"
+      },
+      "WouldRefuse": {
+        "description": "What scope would say to a request: the refusal a send would meet first.",
+        "properties": {
+          "fix": {
+            "description": "The command that fixes it, when there is one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "The refusal's message.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "The stable reason, such as `out-of-scope`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "sent": {
+        "$ref": "#/$defs/RequestSent"
+      }
+    },
+    "required": [
+      "sent",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Send a new request"
+}

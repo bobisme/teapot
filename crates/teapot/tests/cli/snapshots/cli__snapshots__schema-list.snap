@@ -358,6 +358,14 @@ expression: pretty(&listing)
       "summary": "Lift a pass stop once the pass file is valid again"
     },
     {
+      "command": "requests send",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "requests.send",
+      "streaming": false,
+      "summary": "Send a new request"
+    },
+    {
       "command": "flows diff",
       "destructive": 1,
       "effect": "read-only",

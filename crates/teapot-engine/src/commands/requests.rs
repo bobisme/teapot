@@ -1,3 +1,644 @@
-//! `requests send` handler over the replay client (origin `replay`, no parent).
+//! `requests send` handler (plan 3.2, 6.2, 7.1): builds a new request, or
+//! reads raw bytes, and hands it to the replay client (`crate::replay`),
+//! which does every check and records the flow.
 //!
-//! Owner: bn-2tc. Stub from bn-1apv (notes/m2-layout.md); nothing is implemented yet.
+//! Owner: bn-2tc.
+//!
+//! Needs the engine: it spends units, checks the live scope and pass, and
+//! writes the flow through the engine's store. The CLI makes file paths
+//! absolute and reads standard input before the call (the engine's working
+//! directory is not the caller's), so `@FILE` here is always absolute.
+//!
+//! The request is built the way plan 6.2 says: a minimal base (`Host` from
+//! the URL, a `teapot/<version>` `User-Agent`), the edits of
+//! `teapot_core::edit` applied to it, and the serializer's `Content-Length`.
+//! The flow's origin is `replay` and it has no parent; its work kind on the
+//! stop path is `send`.
+
+use std::future::Future;
+use std::io::Read as _;
+use std::path::Path;
+use std::time::Duration;
+
+use asupersync::Cx;
+use teapot_api::commands::requests::{
+    RequestSent, RequestsSend, RequestsSendArgs, SentHop, USER_AGENT_PREFIX, WouldRefuse,
+};
+use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply, reason};
+use teapot_core::codec::serialize::{Message as WireMessage, NextHop, Persistence, write_buffered};
+use teapot_core::edit::{
+    ApplyError, ApplyOptions, EditArgs, MAX_VALUE_BYTES, ParseError, Source, parse_edits,
+};
+use teapot_core::flow::{
+    Body, Destination, Headers, HttpVersion, Origin, Request, RequestLine, Scheme, Timing,
+    WireBytes,
+};
+use teapot_core::names::canonical::{WireHost, canonicalize_authority};
+use teapot_core::scope::entry::explicit_port;
+
+use crate::engine::EngineCtx;
+use crate::gate::scope::check_originated;
+use crate::replay::{Message, Replayed, Send as Sending};
+use crate::stop::WorkKind;
+
+/// The work label on the stop path; never request bytes.
+const LABEL: &str = "requests send";
+
+/// A URL read for a send.
+#[derive(Debug, PartialEq, Eq)]
+struct Url {
+    destination: Destination,
+    /// The authority as typed, userinfo-free: the `Host` value.
+    authority: String,
+    /// Path and query: the request target.
+    target: String,
+}
+
+fn bad_url(url: &str, why: &str) -> CommandError {
+    CommandError::usage(
+        "invalid-url",
+        format!(
+            "`{}` is not a URL teapot can send to: {why}",
+            url.chars().take(200).collect::<String>()
+        ),
+    )
+    .with_fix("teapot requests send GET https://app.example.test/path")
+}
+
+/// Reads `scheme://host[:port][/path][?query]`. A fragment is dropped, user
+/// information is refused.
+fn parse_url(url: &str) -> Result<Url, CommandError> {
+    if url.bytes().any(|b| b <= b' ' || b == 0x7f) {
+        return Err(bad_url(url, "it has a space or a control character"));
+    }
+    let (scheme_text, rest) = url
+        .split_once("://")
+        .ok_or_else(|| bad_url(url, "it needs a scheme, http:// or https://"))?;
+    let (scheme, default_port) = match scheme_text.to_ascii_lowercase().as_str() {
+        "http" => (Scheme::Http, 80),
+        "https" => (Scheme::Https, 443),
+        _ => return Err(bad_url(url, "the scheme must be http or https")),
+    };
+    let rest = rest.split('#').next().unwrap_or_default();
+    let end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    if authority.is_empty() {
+        return Err(bad_url(url, "it has no host"));
+    }
+    if authority.contains('@') {
+        return Err(bad_url(url, "user information (user@host) is not sent"));
+    }
+    let host =
+        canonicalize_authority(authority.as_bytes()).map_err(|e| bad_url(url, &e.to_string()))?;
+    let host = match host {
+        WireHost::Name(name) => name.as_str().to_owned(),
+        WireHost::Address(ip) => ip.to_string(),
+        _ => return Err(bad_url(url, "the host is not a name or an address")),
+    };
+    let port = explicit_port(authority.as_bytes()).unwrap_or(default_port);
+    let target = if tail.is_empty() {
+        "/".to_owned()
+    } else if tail.starts_with('?') {
+        format!("/{tail}")
+    } else {
+        tail.to_owned()
+    };
+    Ok(Url {
+        destination: Destination { scheme, host, port },
+        authority: authority.to_owned(),
+        target,
+    })
+}
+
+/// `scheme://host:port`, for results.
+fn show(destination: &Destination) -> String {
+    let host = if destination.host.contains(':') {
+        format!("[{}]", destination.host)
+    } else {
+        destination.host.clone()
+    };
+    format!(
+        "{}://{host}:{}",
+        destination.scheme.as_str(),
+        destination.port
+    )
+}
+
+fn read_error(path: &str, e: &std::io::Error) -> String {
+    format!(
+        "reading `{}`: {e}",
+        path.chars().take(200).collect::<String>()
+    )
+}
+
+/// Reads `path` (absolute), at most `limit` bytes.
+fn read_file(path: &str, limit: usize) -> Result<Vec<u8>, String> {
+    if !Path::new(path).is_absolute() {
+        return Err(format!(
+            "`{}` is relative; the engine runs in another directory, so give an absolute path",
+            path.chars().take(200).collect::<String>()
+        ));
+    }
+    let file = std::fs::File::open(path).map_err(|e| read_error(path, &e))?;
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| read_error(path, &e))?;
+    if bytes.len() > limit {
+        return Err(format!(
+            "`{}` is over {limit} bytes",
+            path.chars().take(200).collect::<String>()
+        ));
+    }
+    Ok(bytes)
+}
+
+fn parse_error(e: &ParseError) -> CommandError {
+    CommandError::usage("invalid-edit", e.to_string()).with_fix("teapot requests send --help")
+}
+
+fn apply_error(e: &ApplyError) -> CommandError {
+    CommandError::usage("edit-failed", e.to_string()).with_fix("teapot requests send --help")
+}
+
+fn usage(reason: &'static str, message: &str) -> CommandError {
+    CommandError::usage(reason, message).with_fix("teapot requests send --help")
+}
+
+/// The positional words, as the method and the URL. With `--raw-file` there
+/// is no method, so one word is the URL.
+fn words(args: &RequestsSendArgs) -> Result<(Option<&str>, &str), CommandError> {
+    match (args.method.as_deref(), args.url.as_deref(), &args.raw_file) {
+        (Some(method), Some(url), None) => Ok((Some(method), url)),
+        (Some(_), Some(_), Some(_)) => Err(usage(
+            "raw-has-no-method",
+            "--raw-file sends the file's own request line, so give only the URL",
+        )),
+        (Some(url), None, Some(_)) | (None, Some(url), Some(_)) => Ok((None, url)),
+        (_, _, Some(_)) => Err(usage(
+            "url-missing",
+            "give the URL the bytes go to: teapot requests send --raw-file FILE URL",
+        )),
+        (Some(_), None, None) => Err(usage(
+            "url-missing",
+            "give the method and the URL: teapot requests send GET https://app.example.test/",
+        )),
+        (None, _, None) => Err(usage(
+            "method-missing",
+            "give the method and the URL: teapot requests send GET https://app.example.test/",
+        )),
+    }
+}
+
+/// The request before any edit: the request line, `Host`, `User-Agent`.
+fn base_request(method: &str, target: &Url, now: time::OffsetDateTime) -> Request {
+    let mut headers = Headers::default();
+    headers.push("Host", target.authority.as_str());
+    headers.push(
+        "User-Agent",
+        format!("{USER_AGENT_PREFIX}{}", env!("CARGO_PKG_VERSION")),
+    );
+    let raw = format!(
+        "{method} {} HTTP/1.1\r\nHost: {}\r\n\r\n",
+        target.target, target.authority
+    );
+    Request {
+        line: Some(RequestLine {
+            method: WireBytes::from(method),
+            target: WireBytes::from(target.target.as_str()),
+            version: HttpVersion::Http11,
+        }),
+        headers,
+        body: None::<Body>,
+        trailers: None,
+        raw_head: WireBytes(raw.into_bytes()),
+        anomalies: Vec::new(),
+        timing: Timing::starting(now),
+    }
+}
+
+/// A request built from the arguments, or the raw bytes, with where to send.
+struct Built {
+    message: Message,
+    destination: Destination,
+}
+
+fn build(ctx: &EngineCtx, args: &RequestsSendArgs) -> Result<Built, CommandError> {
+    let (method, url) = words(args)?;
+    let target = parse_url(url)?;
+    if let Some(file) = &args.raw_file {
+        if args.body.is_some() || !args.header.is_empty() || !args.set.is_empty() {
+            return Err(usage(
+                "raw-takes-no-edits",
+                "--raw-file writes the bytes exactly, so --body, --header and --set do not apply",
+            ));
+        }
+        let bytes =
+            read_file(file, MAX_VALUE_BYTES).map_err(|m| usage("raw-file-unreadable", &m))?;
+        if bytes.is_empty() {
+            return Err(usage("raw-file-empty", "the raw file is empty"));
+        }
+        return Ok(Built {
+            message: Message::Raw(bytes),
+            destination: target.destination,
+        });
+    }
+    let method = method.unwrap_or("GET");
+    let request = base_request(method, &target, ctx.clock.now_utc());
+    let edits = parse_edits(
+        &EditArgs {
+            sets: &args.set,
+            headers: &args.header,
+            body: args.body.as_deref(),
+        },
+        &mut |source: &Source| match source {
+            Source::File(path) => read_file(path, MAX_VALUE_BYTES),
+            Source::Stdin => Err(
+                "standard input is read by the CLI; use `--body -` or `--body @FILE`".to_owned(),
+            ),
+        },
+    )
+    .map_err(|e| parse_error(&e))?;
+    let edited = edits
+        .apply(&request, None, &ApplyOptions::default())
+        .map_err(|e| apply_error(&e))?;
+    let body = edited.body().map(<[u8]>::to_vec);
+    Ok(Built {
+        message: Message::Request {
+            request: Box::new(edited.request),
+            body,
+        },
+        destination: target.destination,
+    })
+}
+
+/// The bytes a dry run shows.
+fn dry_bytes(message: &Message) -> Result<Vec<u8>, CommandError> {
+    match message {
+        Message::Raw(bytes) => Ok(bytes.clone()),
+        Message::Request { request, body } => {
+            let wire = WireMessage::of_request(request)
+                .map_err(|e| CommandError::usage("request-unsendable", e.to_string()))?;
+            let mut bytes = Vec::new();
+            write_buffered(
+                &wire,
+                body.as_deref(),
+                NextHop::Origin,
+                Persistence::KeepAlive,
+                &mut bytes,
+            )
+            .map_err(|e| CommandError::usage("request-unsendable", e.to_string()))?;
+            Ok(bytes)
+        }
+    }
+}
+
+fn hop_of(hop: &crate::replay::Hop) -> SentHop {
+    use crate::replay::Outcome;
+    SentHop {
+        flow: hop.flow.map(|id| id.0),
+        destination: show(&hop.destination),
+        outcome: match &hop.outcome {
+            Outcome::Complete => "complete",
+            Outcome::Unknown { .. } => "unknown",
+            Outcome::Stopped { .. } => "stopped",
+        }
+        .to_owned(),
+        state: hop.state.as_str().to_owned(),
+        status: hop.status,
+        length: hop.length,
+        sent_bytes: hop.sent_bytes,
+        elapsed_ms: u64::try_from(hop.elapsed.as_millis()).unwrap_or(u64::MAX),
+        location: hop.location.clone(),
+        tags: hop.tags.clone(),
+    }
+}
+
+/// The scope's verdict on a request, without counting it: the refusal a send
+/// would meet first, or `None`.
+fn scope_verdict(ctx: &EngineCtx, built: &Built) -> Option<WouldRefuse> {
+    let facts = teapot_core::flow::ConnectionFacts::default();
+    let request = match &built.message {
+        Message::Request { request, .. } => (**request).clone(),
+        Message::Raw(bytes) => crate::replay::raw::record_of(bytes, ctx.clock.now_utc()).request,
+    };
+    let scope = ctx.scope.current();
+    check_originated(&scope, &request, &facts, &built.destination)
+        .err()
+        .map(|refusal| {
+            let error = CommandError::from(&refusal);
+            WouldRefuse {
+                reason: error.reason().to_owned(),
+                message: error.message().to_owned(),
+                fix: error.fix().map(str::to_owned),
+            }
+        })
+}
+
+/// The exit a finished send decides (lead decision 2026-11-20): an unknown
+/// outcome exits 2 `outcome-unknown`, a send a stop cut exits 4 with the
+/// stop's reason. The framework carries no result beside an error, so the
+/// message holds the facts and the advice points at the flow, which is
+/// recorded either way. A refused redirect hop is not an error.
+fn outcome_exit(replayed: &Replayed) -> Result<(), CommandError> {
+    use crate::replay::{Outcome, SendError};
+    let Some(hop) = replayed.hops.iter().find(|h| !h.outcome.is_complete()) else {
+        return Ok(());
+    };
+    let flow = hop.flow.map_or_else(
+        || "no flow was recorded".to_owned(),
+        |id| format!("flow {}", id.0),
+    );
+    let mut error = match &hop.outcome {
+        Outcome::Stopped { interruption } => {
+            CommandError::from(&SendError::Stopped(Box::new(interruption.clone())))
+        }
+        other => CommandError::system(
+            "outcome-unknown",
+            format!(
+                "{other} ({flow}, {} bytes written, state {})",
+                hop.sent_bytes,
+                hop.state.as_str()
+            ),
+        ),
+    };
+    if let Some(id) = hop.flow {
+        error = error.with_advice(Advice::next(format!("teapot flows show {}", id.0)));
+    }
+    Err(error)
+}
+
+fn reply(destination: &Destination, request: &[u8], replayed: &Replayed) -> Reply<RequestSent> {
+    let hops: Vec<SentHop> = replayed.hops.iter().map(hop_of).collect();
+    let first = hops.first().and_then(|h| h.flow);
+    let last = hops.last();
+    let mut out = Reply::new(RequestSent {
+        dry_run: false,
+        destination: show(destination),
+        request: String::from_utf8_lossy(request).into_owned(),
+        request_bytes: request.len() as u64,
+        flow: first,
+        status: last.and_then(|h| h.status),
+        hops,
+        would_refuse: None,
+    });
+    for hop in &replayed.hops {
+        if let crate::replay::Outcome::Unknown { .. } | crate::replay::Outcome::Stopped { .. } =
+            &hop.outcome
+        {
+            out = out.advise(Advice::new(
+                AdviceLevel::Warn,
+                "outcome-unknown",
+                hop.outcome.to_string(),
+            ));
+        }
+    }
+    if let Some(refused) = &replayed.follow_refused {
+        out = out.advise(
+            Advice::new(
+                AdviceLevel::Warn,
+                "follow-refused",
+                format!("a redirect was not followed: {refused}"),
+            )
+            .with_command("teapot scope list"),
+        );
+    }
+    if let Some(flow) = first {
+        out = out.next(format!("teapot flows show {flow}"));
+    }
+    out
+}
+
+impl Handler<EngineCtx> for RequestsSend {
+    fn run(
+        ctx: &EngineCtx,
+        args: RequestsSendArgs,
+    ) -> impl Future<Output = Result<Reply<RequestSent>, CommandError>> + Send {
+        let built = build(ctx, &args);
+        async move {
+            let built = built?;
+            if args.dry_run {
+                let bytes = dry_bytes(&built.message)?;
+                let would_refuse = scope_verdict(ctx, &built);
+                let mut reply = Reply::new(RequestSent {
+                    dry_run: true,
+                    destination: show(&built.destination),
+                    request: String::from_utf8_lossy(&bytes).into_owned(),
+                    request_bytes: bytes.len() as u64,
+                    flow: None,
+                    status: None,
+                    hops: Vec::new(),
+                    would_refuse: would_refuse.clone(),
+                })
+                .advise(Advice::new(
+                    AdviceLevel::Info,
+                    "dry-run",
+                    "nothing was sent or counted; only scope was checked, the pass and the request ceiling are consulted when it is sent",
+                ));
+                if let Some(refusal) = would_refuse {
+                    let mut advice = Advice::new(
+                        AdviceLevel::Warn,
+                        "would-refuse",
+                        format!("scope would refuse this send: {}", refusal.message),
+                    );
+                    if let Some(fix) = refusal.fix {
+                        advice = advice.with_command(fix);
+                    }
+                    reply = reply.advise(advice);
+                }
+                return Ok(reply);
+            }
+            let cx = Cx::current().ok_or_else(|| {
+                CommandError::system(
+                    reason::INTERNAL,
+                    "the requests handler has no runtime context",
+                )
+            })?;
+            let client = args.timeout.map_or_else(
+                || ctx.replay.clone(),
+                |secs| {
+                    ctx.replay
+                        .with_response_timeout(Duration::from_secs(secs.max(1)))
+                },
+            );
+            let mut send = Sending::replay(built.message, built.destination.clone(), None);
+            send.origin = Origin::Replay;
+            send.kind = WorkKind::Send;
+            LABEL.clone_into(&mut send.label);
+            send.follow = args.follow;
+            let replayed = client
+                .send(&cx, &send)
+                .await
+                .map_err(|e| CommandError::from(&e))?;
+            let bytes = match &send.message {
+                Message::Raw(bytes) => bytes.clone(),
+                other @ Message::Request { .. } => dry_bytes(other)?,
+            };
+            client.committed().await;
+            outcome_exit(&replayed)?;
+            Ok(reply(&built.destination, &bytes, &replayed))
+        }
+    }
+}
+
+/// Prepares the arguments of a `requests send` call in the CLI's process.
+///
+/// The engine runs elsewhere, so relative `@FILE` and `--raw-file` paths
+/// become absolute against `cwd`, and `--body -` is replaced by the standard
+/// input `stdin` reads, as literal text.
+///
+/// # Errors
+///
+/// Exit 1 when standard input is not UTF-8 (use `@FILE` for binary bodies)
+/// or `--set` asks for it (`@-`).
+pub fn localize(
+    args: &mut serde_json::Map<String, serde_json::Value>,
+    cwd: &Path,
+    stdin: &mut dyn FnMut() -> std::io::Result<Vec<u8>>,
+) -> Result<(), CommandError> {
+    use serde_json::Value;
+    let absolute = |path: &str| cwd.join(path).to_string_lossy().into_owned();
+    // `@x` is a file, `@@x` the text `@x`; anything else is itself.
+    let file_ref = |text: &str| -> Option<String> {
+        let path = text.strip_prefix('@')?;
+        (!path.starts_with('@') && !Path::new(path).is_absolute())
+            .then(|| format!("@{}", absolute(path)))
+    };
+    if let Some(Value::String(path)) = args.get_mut("raw_file") {
+        *path = absolute(path);
+    }
+    if let Some(Value::String(body)) = args.get_mut("body") {
+        if body == "-" || body == "@-" {
+            let bytes = stdin().map_err(|e| {
+                CommandError::system("stdin-unreadable", format!("reading standard input: {e}"))
+            })?;
+            let text = String::from_utf8(bytes).map_err(|_| {
+                usage(
+                    "stdin-not-text",
+                    "standard input is not UTF-8 text; send a binary body with --body @FILE",
+                )
+            })?;
+            *body = if text.starts_with('@') {
+                format!("@{text}")
+            } else {
+                text
+            };
+        } else if let Some(local) = file_ref(body) {
+            *body = local;
+        }
+    }
+    if let Some(Value::Array(sets)) = args.get_mut("set") {
+        for set in sets {
+            let Value::String(text) = set else { continue };
+            let Some((location, value)) = text.split_once('=') else {
+                continue;
+            };
+            if value == "@-" {
+                return Err(usage(
+                    "stdin-in-set",
+                    "--set cannot read standard input; use --body - or --set LOCATION=@FILE",
+                ));
+            }
+            if let Some(local) = file_ref(value) {
+                *text = format!("{location}={local}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Map, Value, json};
+
+    use super::*;
+
+    fn target(url: &str) -> Url {
+        parse_url(url).expect("parses")
+    }
+
+    #[test]
+    fn urls_give_a_destination_a_host_value_and_a_target() {
+        let t = target("HTTP://Example.COM/a/b?x=1#frag");
+        assert_eq!(t.destination.scheme, Scheme::Http);
+        assert_eq!(t.destination.host, "example.com");
+        assert_eq!(t.destination.port, 80);
+        assert_eq!(t.target, "/a/b?x=1");
+        let t = target("https://[::1]:8443?q=1");
+        assert_eq!(t.destination.host, "::1");
+        assert_eq!(t.destination.port, 8443);
+        assert_eq!(t.authority, "[::1]:8443");
+        assert_eq!(t.target, "/?q=1");
+        assert_eq!(show(&t.destination), "https://[::1]:8443");
+        assert_eq!(target("http://127.0.0.1").target, "/");
+        assert_eq!(target("https://a.test").destination.port, 443);
+    }
+
+    #[test]
+    fn urls_that_cannot_be_sent_are_refused() {
+        for bad in [
+            "a.test/x",
+            "ftp://a.test/",
+            "http:///x",
+            "http://user@a.test/",
+            "http://a.test/a b",
+            "http://a.test/\u{1}",
+            "http://a b.test/",
+        ] {
+            let e = parse_url(bad).expect_err(bad);
+            assert_eq!(e.reason(), "invalid-url", "{bad}");
+        }
+    }
+
+    fn localized(args: Value, stdin: &[u8]) -> Result<Value, CommandError> {
+        let Value::Object(mut map) = args else {
+            panic!("an object")
+        };
+        let stdin = stdin.to_vec();
+        localize(&mut map, Path::new("/work"), &mut || Ok(stdin.clone()))?;
+        Ok(Value::Object(map))
+    }
+
+    #[test]
+    fn localize_makes_paths_absolute_and_reads_stdin() {
+        let out = localized(
+            json!({
+                "raw_file": "req.http",
+                "body": "@item.json",
+                "set": ["json:a=@v.json", "json:b=@@x", "json:c=1", "json:d=@/abs"],
+            }),
+            b"",
+        )
+        .expect("ok");
+        assert_eq!(out["raw_file"], "/work/req.http");
+        assert_eq!(out["body"], "@/work/item.json");
+        assert_eq!(
+            out["set"],
+            json!([
+                "json:a=@/work/v.json",
+                "json:b=@@x",
+                "json:c=1",
+                "json:d=@/abs"
+            ])
+        );
+        let out = localized(json!({"body": "-"}), b"hello").expect("ok");
+        assert_eq!(out["body"], "hello");
+        // Text that starts with @ stays text.
+        let out = localized(json!({"body": "-"}), b"@at").expect("ok");
+        assert_eq!(out["body"], "@@at");
+        assert_eq!(
+            localized(json!({"body": "-"}), &[0xff])
+                .expect_err("binary")
+                .reason(),
+            "stdin-not-text"
+        );
+        assert_eq!(
+            localized(json!({"set": ["json:a=@-"]}), b"")
+                .expect_err("set")
+                .reason(),
+            "stdin-in-set"
+        );
+        let mut empty = Map::new();
+        localize(&mut empty, Path::new("/work"), &mut || Ok(Vec::new())).expect("no args");
+    }
+}

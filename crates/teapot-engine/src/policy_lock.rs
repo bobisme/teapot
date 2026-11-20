@@ -243,6 +243,10 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
     ),
     // bn-21q: flows replay.
     // bn-2tc: requests send.
+    (
+        "requests.send",
+        "originated traffic: scope and the pass decide, a unit is spent; it changes no pass, scope or policy",
+    ),
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
     // bn-2us: rules add|list|remove|toggle|revoke (approve is in LOCKED).
     (

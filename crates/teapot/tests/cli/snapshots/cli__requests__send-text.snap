@@ -1,0 +1,9 @@
+---
+source: crates/teapot/tests/cli/requests.rs
+expression: text
+---
+flow           1
+status         200
+destination    http://127.0.0.1:PORT
+request_bytes  137
+Next: teapot flows show 1

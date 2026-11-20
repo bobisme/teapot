@@ -1,0 +1,37 @@
+---
+source: crates/teapot/tests/cli/requests.rs
+expression: value
+---
+{
+  "advice": [
+    {
+      "command": "teapot flows show 2",
+      "level": "info",
+      "message": "teapot flows show 2",
+      "type": "next"
+    }
+  ],
+  "sent": {
+    "destination": "http://127.0.0.1:PORT",
+    "dry_run": false,
+    "flow": 2,
+    "hops": [
+      {
+        "destination": "http://127.0.0.1:PORT",
+        "elapsed_ms": 0,
+        "flow": 2,
+        "length": 2,
+        "location": null,
+        "outcome": "complete",
+        "sent_bytes": 137,
+        "state": "complete",
+        "status": 200,
+        "tags": []
+      }
+    ],
+    "request": "POST /api/items HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nUser-Agent: teapot/VERSION\r\nContent-Type: application/json\r\nContent-Length: 9\r\n\r\n{\"qty\":1}",
+    "request_bytes": 137,
+    "status": 200,
+    "would_refuse": null
+  }
+}

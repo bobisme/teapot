@@ -1893,7 +1893,7 @@ async fn tail_live(
 /// never will be (the writer failed or finished): the writer calls back
 /// after each commit, failure and finish, so this waits at most one batch
 /// window. Cancel-safe.
-async fn committed_so_far(writer: &Sender) {
+pub(crate) async fn committed_so_far(writer: &Sender) {
     let watch = Arc::new(MarkWatch {
         mark: writer.mark(),
         waker: Mutex::new(None),
