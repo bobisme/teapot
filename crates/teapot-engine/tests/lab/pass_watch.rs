@@ -17,7 +17,9 @@ use std::time::Duration;
 
 use asupersync::signal::ShutdownController;
 use asupersync::time::sleep;
+use hallpass::StateDir;
 use teapot_api::registry::MemorySink;
+use teapot_engine::allocator::{Allocator, Draw, SpendOn, StateDirSpender};
 use teapot_engine::gate::status::GateState;
 use teapot_engine::gate::watch::{self, RECHECK_PERIOD, Recheck};
 use teapot_engine::gate::{Gate, GateSettings};
@@ -471,4 +473,66 @@ fn the_timer_applies_a_narrowing_within_one_period_without_a_stop() {
     );
     assert_eq!(gate.status().state, GateState::Bound);
     let _ = APP;
+}
+
+// ---- an edit first seen by a block spend (bn-1pcz) ---------------------------------
+
+/// A narrowing edit the watch has not looked at is first seen by the request
+/// allocator's block spend (`pass-changed`). The allocator's "judge now"
+/// runs the same flush the watch's timer runs, so the pooled connection to
+/// the removed name is gone before the reservation returns, with no tick in
+/// between.
+#[test]
+fn a_narrowing_edit_first_seen_by_a_block_spend_flushes_the_pool_before_the_spend_returns() {
+    let state = tempfile::tempdir().expect("state dir");
+    let state_path = state.path().join("hallpass");
+    let (out, net, gate) = lab(
+        "spend sees the edit",
+        1,
+        Some(format!("{}\n[ceilings]\nrequests = 1000\n", default_pass())),
+        GateSettings::default(),
+        move |cx, w| async move {
+            let open = get(&["open.example.test"]);
+            let to = target("open.example.test", 80);
+            let first = send(&cx, &w, &open, &to, ORIGINATED).await;
+            let pooled = w.connector.pool().len();
+            let clock = LabClock::default().shared();
+            let stop = StopController::new(w.gate.clone(), clock.clone());
+            let allocator = Allocator::with(
+                &w.gate,
+                &stop,
+                &clock,
+                Arc::new(StateDirSpender(StateDir::new(state_path))),
+                SpendOn::Caller,
+            );
+            // What the engine registers: the timer's flush, by the weak
+            // handle (the world owns the pool and the gate).
+            let weak = Arc::downgrade(&w);
+            allocator.on_pass_change(move |_| {
+                if let Some(w) = weak.upgrade() {
+                    w.gate.flush_disallowed(w.connector.pool());
+                }
+            });
+            let text = default_pass();
+            let (head, _) = text
+                .split_once("[[destination]]\nlabel = \"open\"")
+                .expect("open");
+            w.edit(&format!("{head}\n[ceilings]\nrequests = 1000\n"));
+            // No recheck and no flush by the test: only the spend.
+            let units = allocator
+                .reserve(&cx, Draw::units(1))
+                .await
+                .expect("the narrowing edit does not stop spending");
+            let left = w.connector.pool().len();
+            drop(units);
+            let app_pooled = w.connector.pool().len();
+            (first, pooled, left, app_pooled)
+        },
+    );
+    let (first, pooled, left, _) = out;
+    assert!(matches!(first, Outcome::Reached { .. }));
+    assert_eq!(pooled, 1, "a connection to the open name is pooled");
+    assert_eq!(left, 0, "flushed before the allocator returned");
+    assert_eq!(gate.status().state, GateState::Bound, "no stop");
+    drop(net);
 }
