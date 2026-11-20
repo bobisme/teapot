@@ -21,6 +21,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::bytes::WireBytes;
 use super::id::ConnectionId;
+use super::message::Request;
+use crate::names::canonical::{WireHost, canonicalize_authority};
 
 name_enum! {
     /// URL scheme of the request as teapot understood it.
@@ -45,6 +47,124 @@ pub struct Destination {
     pub host: String,
     /// Port.
     pub port: u16,
+}
+
+impl Destination {
+    /// The destination an authority names (`host`, `host:port`, `[v6]` or
+    /// `[v6]:port`, as in a `Host` value), with `scheme`'s default port when
+    /// it writes none. `None` for anything that is not a plain host or a
+    /// port from 1 to 65535.
+    #[must_use]
+    pub fn of_authority(raw: &[u8], scheme: Scheme) -> Option<Self> {
+        let raw = raw.trim_ascii();
+        let host = match canonicalize_authority(raw).ok()? {
+            WireHost::Name(name) => name.as_str().to_owned(),
+            WireHost::Address(ip) => ip.to_canonical().to_string(),
+        };
+        let after = raw
+            .iter()
+            .rposition(|&b| b == b']')
+            .map_or(raw, |close| &raw[close + 1..]);
+        let port = match after.iter().rposition(|&b| b == b':') {
+            Some(colon) => {
+                let digits = &after[colon + 1..];
+                if digits.is_empty() || digits.len() > 5 || !digits.iter().all(u8::is_ascii_digit) {
+                    return None;
+                }
+                std::str::from_utf8(digits)
+                    .ok()?
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&p| p != 0)?
+            }
+            None => match scheme {
+                Scheme::Https => 443,
+                Scheme::Http => 80,
+            },
+        };
+        Some(Self { scheme, host, port })
+    }
+
+    /// The destination an absolute-form request target names
+    /// (`http://host:port/path`, `https://...`): its scheme and authority.
+    /// `None` for an origin-form target, another scheme, or an authority
+    /// that is not a plain host.
+    #[must_use]
+    pub fn of_absolute_target(target: &[u8]) -> Option<Self> {
+        let at = target.windows(3).position(|w| w == b"://")?;
+        let scheme = match &target[..at] {
+            s if s.eq_ignore_ascii_case(b"http") => Scheme::Http,
+            s if s.eq_ignore_ascii_case(b"https") => Scheme::Https,
+            _ => return None,
+        };
+        let rest = &target[at + 3..];
+        let end = rest
+            .iter()
+            .position(|b| matches!(b, b'/' | b'?' | b'#'))
+            .unwrap_or(rest.len());
+        Self::of_authority(&rest[..end], scheme)
+    }
+
+    /// Where an edited request goes, given where the request it was edited
+    /// from goes (`current`). One reading for every edit teapot sends (an
+    /// intercept resume, a replay, the TUI editor's footer), so they cannot
+    /// disagree:
+    ///
+    /// 1. an absolute-form target that names another destination than the
+    ///    unedited target did moves the request there (scheme, host, port);
+    /// 2. else, for [`HostEdit::MovesDestination`] (a proxied request, whose
+    ///    `Host` is how the client named the server), a changed first `Host`
+    ///    moves it to that host, keeping the scheme;
+    /// 3. else it goes to `current`.
+    ///
+    /// A replay passes [`HostEdit::HeaderOnly`]: there the `Host` header is
+    /// part of what is tested and never moves the connection (lead decision
+    /// 2026-11-20, bn-19hu). An unchanged target keeps `current` even when
+    /// it is absolute-form and names another host (a `map-remote` moved the
+    /// original).
+    #[must_use]
+    pub fn edited(current: &Self, before: &Request, after: &Request, host: HostEdit) -> Self {
+        fn target(r: &Request) -> Option<&[u8]> {
+            r.line.as_ref().map(|l| l.target.as_bytes())
+        }
+        if let Some(to) = Self::retargeted(target(before), target(after)) {
+            return to;
+        }
+        if host == HostEdit::MovesDestination {
+            let was = before.headers.get(b"host");
+            if let Some(to) = after
+                .headers
+                .get(b"host")
+                .filter(|&a| Some(a) != was)
+                .and_then(|a| Self::of_authority(a, current.scheme))
+            {
+                return to;
+            }
+        }
+        current.clone()
+    }
+}
+
+impl Destination {
+    /// Rule 1 of [`Destination::edited`] on the request targets alone (for
+    /// raw bytes, and the TUI editor's text): the destination `after` names
+    /// when it is absolute-form and names another one than `before` did;
+    /// `None` when the request stays where it was going.
+    #[must_use]
+    pub fn retargeted(before: Option<&[u8]>, after: Option<&[u8]>) -> Option<Self> {
+        let to = Self::of_absolute_target(after?)?;
+        (before.and_then(Self::of_absolute_target).as_ref() != Some(&to)).then_some(to)
+    }
+}
+
+/// Whether an edited `Host` header moves the request ([`Destination::edited`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostEdit {
+    /// A changed `Host` names the new destination (an intercept resume: the
+    /// request is a proxied one, routed by its `Host`).
+    MovesDestination,
+    /// A changed `Host` changes only the header (a replay).
+    HeaderOnly,
 }
 
 /// Facts about the connections a flow travelled on.
@@ -184,6 +304,95 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Verification::Verified).ok(),
             Some(serde_json::json!({"result": "verified"}))
+        );
+    }
+
+    fn d(scheme: Scheme, host: &str, port: u16) -> Destination {
+        Destination {
+            scheme,
+            host: host.to_owned(),
+            port,
+        }
+    }
+
+    fn request(target: &str, host: Option<&str>) -> Request {
+        use crate::flow::{Headers, HttpVersion, RequestLine, Timing};
+        let mut headers = Headers::default();
+        if let Some(h) = host {
+            headers.push("Host", h);
+        }
+        Request {
+            line: Some(RequestLine {
+                method: WireBytes::from("GET"),
+                target: WireBytes::from(target),
+                version: HttpVersion::Http11,
+            }),
+            headers,
+            body: None,
+            trailers: None,
+            raw_head: WireBytes::from(""),
+            anomalies: Vec::new(),
+            timing: Timing::starting(time::OffsetDateTime::UNIX_EPOCH),
+        }
+    }
+
+    #[test]
+    fn authorities_and_absolute_targets_name_destinations() {
+        assert_eq!(
+            Destination::of_authority(b" B.test:81 ", Scheme::Http),
+            Some(d(Scheme::Http, "b.test", 81))
+        );
+        assert_eq!(
+            Destination::of_authority(b"[::1]", Scheme::Https),
+            Some(d(Scheme::Https, "::1", 443))
+        );
+        assert_eq!(Destination::of_authority(b"a b", Scheme::Http), None);
+        assert_eq!(Destination::of_authority(b"a:0", Scheme::Http), None);
+        assert_eq!(Destination::of_authority(b"a:+80", Scheme::Http), None);
+        assert_eq!(
+            Destination::of_absolute_target(b"HTTPS://a.test:8443/x?y"),
+            Some(d(Scheme::Https, "a.test", 8443))
+        );
+        assert_eq!(
+            Destination::of_absolute_target(b"http://127.0.0.2:18483"),
+            Some(d(Scheme::Http, "127.0.0.2", 18483))
+        );
+        assert_eq!(Destination::of_absolute_target(b"/x"), None);
+        assert_eq!(Destination::of_absolute_target(b"ftp://a.test/"), None);
+        assert_eq!(Destination::of_absolute_target(b"http://u@a.test/"), None);
+    }
+
+    #[test]
+    fn an_edited_absolute_target_moves_and_a_host_moves_only_a_proxied_request() {
+        let current = d(Scheme::Http, "127.0.0.1", 18481);
+        let before = request("/x", Some("127.0.0.1:18481"));
+        let moved = request("http://127.0.0.2:18483/x", Some("127.0.0.2:18483"));
+        for host in [HostEdit::HeaderOnly, HostEdit::MovesDestination] {
+            assert_eq!(
+                Destination::edited(&current, &before, &moved, host),
+                d(Scheme::Http, "127.0.0.2", 18483)
+            );
+        }
+        let host_only = request("/x", Some("127.0.0.2"));
+        assert_eq!(
+            Destination::edited(&current, &before, &host_only, HostEdit::HeaderOnly),
+            current
+        );
+        assert_eq!(
+            Destination::edited(&current, &before, &host_only, HostEdit::MovesDestination),
+            d(Scheme::Http, "127.0.0.2", 80)
+        );
+        // An unchanged absolute target keeps where the original went.
+        let mapped = request("http://a.test/x", Some("a.test"));
+        assert_eq!(
+            Destination::edited(&current, &mapped, &mapped, HostEdit::MovesDestination),
+            current
+        );
+        // The target wins over the Host.
+        let both = request("https://c.test/", Some("d.test"));
+        assert_eq!(
+            Destination::edited(&current, &before, &both, HostEdit::MovesDestination),
+            d(Scheme::Https, "c.test", 443)
         );
     }
 

@@ -554,36 +554,7 @@ impl Gate {
         extraction: &Extraction,
         provenance: Provenance,
     ) -> Result<Permit, Refusal> {
-        if let Some((source, error)) = extraction.errors().next() {
-            return Err(Refusal::new(
-                RefusalCode::NameUnreadable,
-                format!(
-                    "the {} cannot be read ({error}), so it cannot be checked against the pass",
-                    source.describe()
-                ),
-            ));
-        }
-        for finding in &extraction.findings {
-            match finding {
-                Finding::RequestLineUnreadable => {
-                    return Err(Refusal::new(
-                        RefusalCode::RequestUnreadable,
-                        "the request line cannot be read, so its target is unknown",
-                    ));
-                }
-                f if f.is_conflict() => {
-                    return Err(Refusal::new(
-                        RefusalCode::NamesConflict(f.code()),
-                        conflict_message(f),
-                    ));
-                }
-                _ => {}
-            }
-        }
-        let names: Vec<CanonicalName> = extraction.distinct_names().into_iter().cloned().collect();
-        for name in &names {
-            host_name(name)?;
-        }
+        let names = names_check(extraction)?;
         let permit = Permit {
             names,
             has_address: extraction.has_address(),
@@ -593,7 +564,57 @@ impl Gate {
                 .map(|(source, name)| (source, name.clone())),
             provenance,
         };
+        self.state_check(permit, provenance)
+    }
+}
 
+/// Check point 1 on the request's names alone, without the pass.
+///
+/// A name that cannot be read, an unreadable request line, names that
+/// disagree. Returns the distinct names. A dry run (`flows replay
+/// --dry-run`) runs it too, so it reports the refusal the send would give
+/// (bn-19hu).
+///
+/// # Errors
+///
+/// `name-unreadable`, `request-unreadable` or a `names-conflict` code.
+pub fn names_check(extraction: &Extraction) -> Result<Vec<CanonicalName>, Refusal> {
+    if let Some((source, error)) = extraction.errors().next() {
+        return Err(Refusal::new(
+            RefusalCode::NameUnreadable,
+            format!(
+                "the {} cannot be read ({error}), so it cannot be checked against the pass",
+                source.describe()
+            ),
+        ));
+    }
+    for finding in &extraction.findings {
+        match finding {
+            Finding::RequestLineUnreadable => {
+                return Err(Refusal::new(
+                    RefusalCode::RequestUnreadable,
+                    "the request line cannot be read, so its target is unknown",
+                ));
+            }
+            f if f.is_conflict() => {
+                return Err(Refusal::new(
+                    RefusalCode::NamesConflict(f.code()),
+                    conflict_message(f),
+                ));
+            }
+            _ => {}
+        }
+    }
+    let names: Vec<CanonicalName> = extraction.distinct_names().into_iter().cloned().collect();
+    for name in &names {
+        host_name(name)?;
+    }
+    Ok(names)
+}
+
+impl Gate {
+    /// The pass-state half of [`Gate::request_check`].
+    fn state_check(&self, permit: Permit, provenance: Provenance) -> Result<Permit, Refusal> {
         let now = self.now();
         let off_pass_possible = self.inner.settings.relay.lets_off_pass(provenance);
         let mut state = self.lock();
@@ -824,8 +845,8 @@ fn conflict_message(finding: &Finding) -> String {
             second + 1
         ),
         Finding::HostDisagrees { host, with } => format!(
-            "Host header {} names a different host from the {}; a server may read either, so the request is not sent",
-            host + 1,
+            "the {} names a different host from the {}; a server may read either, so the request is not sent",
+            NameSource::HostHeader(*host).describe(),
             with.describe()
         ),
         other => format!(

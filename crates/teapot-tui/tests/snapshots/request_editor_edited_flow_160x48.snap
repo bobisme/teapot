@@ -43,6 +43,6 @@
  │ ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── │
  │ A send takes 1 unit and makes a new flow from #1.                                                                                                          │
  │ Opened as sent upstream; the client's original differs (message view, u: teapot flows show 1 --json)                                                       │
- │ Ctrl+s send (1 unit)  Ctrl+d diff  Ctrl+p older  Ctrl+n newer  Ctrl+r original  Ctrl+o focus  F1 help  Esc close                                           │
+ │ Ctrl+s send (1 unit) to http://shop.example.test:80  Ctrl+d diff  Ctrl+p older  Ctrl+n newer  Ctrl+r original  Ctrl+o focus  F1 help  Esc close            │
  └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
  q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  : command  Ctrl+p palette  ? help  L log  e edit  i intercept  ↑↓ move  Space mark  o sort

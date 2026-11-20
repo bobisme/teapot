@@ -49,6 +49,7 @@ use teapot_core::edit::{
     ApplyError, ApplyOptions, Edit, EditArgs, EditList, MAX_VALUE_BYTES, ParseError, Source,
     parse_edits,
 };
+use teapot_core::flow::connection::HostEdit;
 use teapot_core::flow::{Destination, Headers};
 use teapot_store::config::intercept::{
     Direction, Intercept as Section, InterceptRule, MAX_RULES, NAME_MAX, OnTimeout,
@@ -867,19 +868,18 @@ fn edits(args: &QueueResumeArgs) -> Result<EditList, CommandError> {
     Ok(list)
 }
 
-/// Where the change sends the request: an edited `Host` names a new
-/// destination (as [`Intercept::check_edit`] reads it).
+/// Where the change sends the request: an edited absolute-form target or
+/// `Host` names a new destination (`Destination::edited`, as
+/// [`Intercept::check_edit`] and the pipeline read it).
 fn destination_of(held: &HeldFlow, change: &RequestChange) -> Destination {
-    let before = held.snapshot.request.headers.get(b"host");
-    change
-        .request
-        .headers
-        .get(b"host")
-        .filter(|&a| Some(a) != before)
-        .and_then(|a| {
-            crate::rules::map_remote::host_destination(a, held.snapshot.destination.scheme)
-        })
-        .unwrap_or_else(|| held.snapshot.destination.clone())
+    change.destination.clone().unwrap_or_else(|| {
+        Destination::edited(
+            &held.snapshot.destination,
+            &held.snapshot.request,
+            &change.request,
+            HostEdit::MovesDestination,
+        )
+    })
 }
 
 fn wire_text(change: &RequestChange) -> Option<String> {

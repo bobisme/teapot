@@ -133,7 +133,7 @@ impl Refusal {
     }
 
     /// `name-not-canonical` for `name` (canonical, so display-safe), found
-    /// in `source` (a fixed description such as `Host header 1`). The wire
+    /// in `source` (a fixed description such as `Host header 2`). The wire
     /// spelling itself is never quoted.
     #[must_use]
     pub fn not_canonical(source: &str, name: &str) -> Self {

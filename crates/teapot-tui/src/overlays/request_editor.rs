@@ -1,3 +1,7 @@
+// base blob: 69edcd0ed59d4faaae2a00ae6af32371f2121b2b
+// side epoch blob: 6567559e44bc53bcb8655cb9a60da02c1e5c66a3
+// side bn-19hu blob: bb875dcd4bbc28bafba0ac338bdfcefc55f9fe0d
+
 //! The request editor: edit a captured request, send it, see the response
 //! under the editor and compare it with the original, without leaving the
 //! TUI (the Repeater of plan 3.2 in the TUI).
@@ -16,6 +20,11 @@
 //! never reads the store or opens a connection. A send takes one unit of the
 //! pass's `requests` ceiling (the footer says so before the key is pressed);
 //! each send is a new flow whose parent is the edited one.
+//!
+//! The footer also names where the send goes (bn-19hu, the engine's rule):
+//! the flow's destination, unless the request line is edited to an
+//! absolute-form target naming another (`POST http://other:8080/x`), which
+//! moves it there. An edited `Host` alone changes only the header.
 //!
 //! - **Out of scope** (an empty scope too): the refusal opens the dialog
 //!   "Add <host> to scope and send?" ([`scope::offer_add_and_send`]). Yes
@@ -85,9 +94,10 @@ use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::json;
-use teapot_api::commands::flows::{FlowDetail, MAX_SHOW_BODY};
+use teapot_api::commands::flows::{FlowDetail, FlowRow, MAX_SHOW_BODY};
 use teapot_api::commands::flows_replay::FlowReplayed;
 use teapot_api::registry::CommandError;
+use teapot_core::flow::{Destination, Scheme};
 use teapot_core::scope::OutOfScope;
 
 use crate::app::actions::{self, ActionId};
@@ -529,6 +539,9 @@ struct Session {
     url: String,
     /// Whether it opened the request as sent upstream (the flow was edited).
     opened_sent: bool,
+    /// The flow's destination (`scheme://host:port`, from its row): where
+    /// a send goes unless the text's target names another (bn-19hu).
+    destination: Option<Destination>,
     /// The text it started with; `None` until loaded.
     original: Option<String>,
     /// Why it cannot be edited.
@@ -989,11 +1002,60 @@ impl Modal<Msg> for RequestEditor {
     }
 }
 
+/// The destination a flow row names (`scheme`, `host`, `port`).
+fn row_destination(row: &FlowRow) -> Option<Destination> {
+    let scheme = match row.scheme.as_deref()? {
+        "https" => Scheme::Https,
+        "http" => Scheme::Http,
+        _ => return None,
+    };
+    Some(Destination {
+        scheme,
+        host: row.host.clone()?,
+        port: row.port?,
+    })
+}
+
+/// The request target of a text: the second word of its first line.
+fn target_of(text: &str) -> Option<&[u8]> {
+    text.lines()
+        .next()?
+        .split(' ')
+        .filter(|w| !w.is_empty())
+        .nth(1)
+        .map(str::as_bytes)
+}
+
+/// `scheme://host:port`, brackets around IPv6.
+fn origin_text(d: &Destination) -> String {
+    if d.host.contains(':') {
+        format!("{}://[{}]:{}", d.scheme.as_str(), d.host, d.port)
+    } else {
+        format!("{}://{}:{}", d.scheme.as_str(), d.host, d.port)
+    }
+}
+
+impl Session {
+    /// Where a send of the text now in the editor goes: the engine's rule
+    /// (`Destination::retargeted`, shared with `flows replay` and intercept
+    /// resumes): an absolute-form target naming another destination than
+    /// the original's moves it; a `Host` alone does not. `None` until the
+    /// flow is known.
+    fn send_destination(&self) -> Option<Destination> {
+        let text = self.text.text();
+        let original = self.original.as_deref().and_then(target_of);
+        Destination::retargeted(original, target_of(&text)).or_else(|| self.destination.clone())
+    }
+}
+
 fn draw_footer(surface: &mut Surface<'_, '_>, area: Rect, s: &Session) {
     let mut spans = Vec::new();
+    let to = s.send_destination();
     for (chord, hint) in &s.footer {
         let hint = if *hint == "send" {
-            format!("send ({UNITS_PER_SEND} unit)")
+            let cost = format!("send ({UNITS_PER_SEND} unit)");
+            to.as_ref()
+                .map_or_else(|| cost.clone(), |d| format!("{cost} to {}", origin_text(d)))
         } else {
             (*hint).to_owned()
         };
@@ -1071,6 +1133,7 @@ pub fn open(app: &mut App) -> Cmd<Msg> {
         flow,
         url: String::new(),
         opened_sent: false,
+        destination: app.selected_row().and_then(|row| row_destination(&row)),
         original: None,
         failure: None,
         text: RequestText::default(),

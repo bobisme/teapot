@@ -19,6 +19,6 @@
  │                                                                            │
  │ ────────────────────────────────────────────────────────────────────────── │
  │ A send takes 1 unit and makes a new flow from #1.                          │
- │ Ctrl+s send (1 unit)  Ctrl+d diff  Ctrl+p older  Ctrl+n newer  Ctrl+r orig │
+ │ Ctrl+s send (1 unit) to http://shop.example.test:80  Ctrl+d diff  Ctrl+p o │
  └────────────────────────────────────────────────────────────────────────────┘
  q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move
