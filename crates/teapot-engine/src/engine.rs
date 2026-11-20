@@ -105,6 +105,7 @@ use crate::obs::status::{self, HealthSnapshot};
 use crate::passthrough::Passthrough;
 use crate::policy_lock::{PolicyLock, StartPolicy, pass_in_force};
 use crate::relay::http1::RelayParts;
+use crate::relay::streaming::StreamSettings;
 use crate::relay::timeouts::RelayTimeouts;
 use crate::runtime::{self, RuntimeError, RuntimeReport, RuntimeSettings};
 use crate::tls::client_config::{TrustSettings, UpstreamTls};
@@ -823,6 +824,7 @@ pub fn run(
             counters,
             bus: bus.clone(),
             relay: RelayTimeouts::from_settings(&proxy),
+            streaming: StreamSettings::from_proxy(&proxy),
             interception,
             ..ConnContext::new(
                 clock.clone(),

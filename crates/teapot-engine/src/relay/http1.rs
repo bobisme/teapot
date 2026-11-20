@@ -53,13 +53,25 @@
 //! in the connection's own task (`super::client_watch`), so with
 //! `RegionMode::Shared` there is no task to cancel when the connection ends.
 //!
+//! # Bodies
+//!
+//! Bodies follow `super::streaming` (bn-25s): every read is at most one
+//! piece (`[proxy] stream-piece-bytes`) and is written on, and captured,
+//! before the next read, so a slow peer slows the other side and a
+//! connection holds at most about one piece per side. The body limits and
+//! stages come from `ConnContext::streaming`; a `text/event-stream` response
+//! body is held to its own idle timeout instead of the upstream one.
+//!
 //! # Capture
 //!
 //! Each flow gets its own `FlowCapture` (the recorder plus the event bus,
 //! bn-32s) with a sender from `ConnContext::capture_sender`;
 //! every capture action is recorded before the next action is performed,
 //! bounded by the capture give-up timer (`RelayTimeouts::capture_give_up`).
-//! the capture publishes each record's transition on the bus after it.
+//! The capture publishes each record's transition on the bus after it. A
+//! body piece whose wait gives up is dropped with the rest of that body,
+//! which is recorded as truncated; the flow stays captured
+//! (`streaming::BodyCapture`).
 //!
 //! Owner: bn-2g9.
 
@@ -85,6 +97,7 @@ use teapot_store::queue::Sender;
 use super::client_watch::{Watch, Watched, watched};
 use super::local_reply;
 use super::loop_guard::LoopGuard;
+use super::streaming::{self, BodyCapture};
 use super::timeouts::{remaining, secs};
 use crate::ca::resolver::Minter;
 use crate::capture::flow::FlowCapture;
@@ -101,9 +114,7 @@ use crate::pipeline::driver::{
     Want,
 };
 use crate::pipeline::gate::{GateQuery, Refusal as PipelineRefusal, RequestGate};
-use crate::pipeline::headers_phase::BodyLimits;
 use crate::pipeline::provenance::{FlowProvenance, ListenerRole};
-use crate::pipeline::stage::Stages;
 use crate::setup_page;
 use crate::stream::{
     ClientGone, ConnStream, Position, ReadVerdict, classify_read_error, is_cancelled, read_some,
@@ -120,8 +131,6 @@ use crate::upstream::pool::{RetryCheck, is_idempotent, may_retry_on_fresh};
 use crate::upstream::resolve::Resolve;
 use crate::websocket::{self, WsEnd};
 
-/// Bytes read from a socket in one call.
-const READ_CHUNK: usize = 16 * 1024;
 /// Most request bytes kept for a retry on a fresh connection; a longer
 /// request is not retried.
 const RETRY_KEEP: usize = 64 * 1024;
@@ -450,6 +459,10 @@ enum Got {
 }
 
 /// The upstream side of one exchange.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about one upstream connection, each read in one place"
+)]
 struct Leg<St> {
     conn: Connected<St>,
     reader: MessageReader,
@@ -458,6 +471,9 @@ struct Leg<St> {
     eof: bool,
     /// A read or write failed: never reuse.
     broken: bool,
+    /// A read failed (a reset): the end of stream is not the end of an
+    /// until-close body (`streaming::upstream_closed`).
+    read_failed: bool,
     /// Any response byte arrived.
     got_bytes: bool,
     /// bn-2iq: ends the exchange (and a `101` relay) when the pass no longer
@@ -494,6 +510,9 @@ struct Flight<St> {
     head_since: Time,
     resp_since: Time,
     resp_head_seen: bool,
+    /// The final response is `text/event-stream`.
+    event_stream: bool,
+    bodies: BodyCapture,
     written: Vec<u8>,
     written_total: u64,
     body_consumed: u64,
@@ -548,7 +567,7 @@ where
 
     /// Waits for the first byte of the next request.
     async fn first_byte(&mut self, (limit, kind): (Duration, TimeoutKind)) -> Result<(), Ended> {
-        let mut chunk = vec![0_u8; READ_CHUNK];
+        let mut chunk = vec![0_u8; self.ctx.streaming.piece];
         let read = read_some(&mut self.client, &mut chunk);
         match asupersync::time::timeout(self.cx.now(), limit, read).await {
             Err(_) if self.cx.is_cancel_requested() => Err(Ended::Cancelled),
@@ -571,9 +590,9 @@ where
             clock: ctx.clock.clone(),
             facts: self.facts.clone(),
             provenance: FlowProvenance::from_listener(self.role),
-            stages: Stages::default(),
+            stages: ctx.streaming.stages.clone(),
             gate: Arc::clone(&ctx.gate) as Arc<dyn RequestGate>,
-            limits: BodyLimits::default(),
+            limits: ctx.streaming.limits,
             next_hop: NextHop::Origin,
             started_at: ctx.clock.now_utc(),
         };
@@ -594,6 +613,8 @@ where
             head_since: now,
             resp_since: now,
             resp_head_seen: false,
+            event_stream: false,
+            bodies: BodyCapture::default(),
             written: Vec::new(),
             written_total: 0,
             body_consumed: 0,
@@ -673,7 +694,7 @@ where
     // ----- the request side -------------------------------------------------
 
     async fn request_input(&mut self, fl: &mut Flight<D::Stream>) -> Got {
-        let mut chunk = vec![0_u8; READ_CHUNK];
+        let mut chunk = vec![0_u8; self.ctx.streaming.piece];
         loop {
             if let Some(got) = self.feed_request(fl) {
                 return got;
@@ -853,6 +874,7 @@ where
                     pending: Vec::new(),
                     eof: false,
                     broken: false,
+                    read_failed: false,
                     got_bytes: false,
                     lease,
                     _open: ctx.counters.upstream_opened(),
@@ -914,7 +936,7 @@ where
         reason = "one select over both sides; split, the timer choice scatters"
     )]
     async fn response_input(&mut self, fl: &mut Flight<D::Stream>, both: bool) -> Got {
-        let mut chunk = vec![0_u8; READ_CHUNK];
+        let mut chunk = vec![0_u8; self.ctx.streaming.piece];
         loop {
             if both {
                 if let Some(got) = self.feed_request(fl) {
@@ -939,6 +961,7 @@ where
                             .is_none_or(|l| !(100..200).contains(&l.status) || l.status == 101)
                     {
                         fl.resp_head_seen = true;
+                        fl.event_stream = streaming::is_event_stream(head);
                     }
                     return Got::Input(Input::Response(event));
                 }
@@ -952,6 +975,7 @@ where
             }
             if leg.eof {
                 if let Some(event) = leg.reader.close() {
+                    let event = streaming::upstream_closed(event, leg.read_failed);
                     return Got::Input(Input::Response(event));
                 }
                 if !both && let Some(got) = self.retry(fl).await {
@@ -963,18 +987,23 @@ where
                 continue;
             }
             let timeouts = self.ctx.relay;
-            let (limit, upstream_first) = if fl.resp_head_seen {
-                (timeouts.upstream_idle, true)
+            let limit = if fl.resp_head_seen {
+                streaming::response_body_wait(
+                    &self.ctx.streaming,
+                    timeouts.upstream_idle,
+                    fl.event_stream,
+                )
             } else {
                 match remaining(self.cx, fl.resp_since, timeouts.upstream_response) {
-                    Some(left) => (left, true),
+                    Some(left) => Some(left),
                     None => return Got::Input(self.upstream_timeout(fl)),
                 }
             };
-            let (limit, upstream_timer) = if both && self.settings().idle_timeout < limit {
-                (self.settings().idle_timeout, false)
+            let client_idle = self.settings().idle_timeout;
+            let (limit, upstream_timer) = if both && limit.is_none_or(|l| client_idle < l) {
+                (Some(client_idle), false)
             } else {
-                (limit, upstream_first)
+                (limit, true)
             };
             let watch = Watch {
                 client: &mut self.client,
@@ -986,7 +1015,7 @@ where
             let read = leg
                 .lease
                 .cut(self.cx, read_some(&mut leg.conn.stream, &mut chunk));
-            match watched(self.cx, watch, Some(limit), read).await {
+            match watched(self.cx, watch, limit, read).await {
                 Watched::Done(Err(revoked)) => return self.revoked(fl, &revoked).await,
                 Watched::Done(Ok(Ok(0))) => leg.eof = true,
                 Watched::Done(Ok(Ok(n))) => {
@@ -997,6 +1026,7 @@ where
                 Watched::Done(Ok(Err(_))) => {
                     leg.eof = true;
                     leg.broken = true;
+                    leg.read_failed = true;
                 }
                 Watched::ClientData => {}
                 Watched::Gone(ClientGone::Cancelled) => return Got::Cancelled,
@@ -1012,7 +1042,7 @@ where
                     fl.cause = Cause::TimedOut(TimeoutKind::Idle);
                     let text = format!(
                         "the client sent no byte of the request body for {} s",
-                        secs(limit)
+                        secs(client_idle)
                     );
                     return Got::Input(abort(&text, 408, "Request Timeout"));
                 }
@@ -1022,7 +1052,12 @@ where
 
     fn upstream_timeout(&self, fl: &mut Flight<D::Stream>) -> Input {
         fl.cause = Cause::TimedOut(TimeoutKind::Upstream);
-        let text = if fl.resp_head_seen {
+        let text = if fl.resp_head_seen && fl.event_stream {
+            format!(
+                "the event stream sent nothing for {} s",
+                secs(self.ctx.streaming.event_stream_idle.unwrap_or_default())
+            )
+        } else if fl.resp_head_seen {
             format!(
                 "the server sent nothing for {} s in the middle of the response",
                 secs(self.ctx.relay.upstream_idle)
@@ -1217,7 +1252,7 @@ where
             fl.cause = Cause::Refused;
         }
         let give_up = asupersync::time::sleep(cx.now(), give_up);
-        let _ = fl.recorder.record(event, give_up).await;
+        let _ = fl.bodies.record(&mut fl.recorder, event, give_up).await;
     }
 
     // ----- early ends --------------------------------------------------------

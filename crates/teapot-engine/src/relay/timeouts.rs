@@ -12,6 +12,7 @@
 //! | upstream connect (`upstream-connect-timeout-secs`) | the start of the connect | the connection is open | `504` |
 //! | upstream response head (`upstream-response-timeout-secs`) | the request is written | the end of the final response head | `504` |
 //! | upstream idle (`upstream-idle-timeout-secs`) | each read of a response body, each upstream write | the next byte | `504` before anything was answered; after that the client connection closes and the flow is `interrupted` |
+//! | event stream idle (`event-stream-idle-timeout-secs`, bn-25s) | each read of a `text/event-stream` response body, in place of the upstream idle timeout | the next byte | as the upstream idle timeout; `0` means none (`super::streaming::response_body_wait`) |
 //!
 //! The connect timeout is the connector's (`ConnectorSettings::overall_timeout`,
 //! with each attempt bounded by the smaller of it and the attempt default);

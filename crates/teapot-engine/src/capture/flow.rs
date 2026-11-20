@@ -136,11 +136,24 @@ impl<S: RecordSink + Marks + Clone> FlowCapture<S> {
         if let (Some(transition), Some(flow)) = (transition, self.flow) {
             let mark = match recorded {
                 Recorded::Captured => self.marks.as_ref().and_then(Marks::mark),
-                Recorded::Uncaptured => None,
+                Recorded::Uncaptured | Recorded::Skipped => None,
             };
             self.bus.publish_flow(flow, transition, mark);
         }
         recorded
+    }
+}
+
+impl<S: RecordSink> FlowCapture<S> {
+    /// Records one piece of a body (`FlowRecorder::record_chunk`: a wait
+    /// that gives up skips the piece and leaves capture on). A piece is not a
+    /// transition, so nothing is published (bn-25s).
+    pub async fn record_chunk<G: Future<Output = ()>>(
+        &mut self,
+        event: CaptureEvent,
+        give_up: G,
+    ) -> Recorded {
+        self.recorder.record_chunk(event, give_up).await
     }
 }
 

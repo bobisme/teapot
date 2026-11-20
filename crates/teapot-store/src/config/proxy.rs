@@ -14,15 +14,27 @@
 //! upstream-connect-timeout-secs = 30    # resolve, connect and TLS to the upstream
 //! upstream-response-timeout-secs = 120  # from the request written to the response head
 //! upstream-idle-timeout-secs = 60       # the longest silence of an upstream mid-message
+//! buffer-limit-bytes = 8388608          # most body bytes held for the body stages
+//! stream-piece-bytes = 16384            # most bytes read and forwarded at once
+//! event-stream-idle-timeout-secs = 3600 # the same for text/event-stream; 0 = none
 //! ```
+//!
+//! The three body keys are bn-25s's (plan 6.5): a body past the buffer limit
+//! is streamed, and a streamed body moves in pieces of at most
+//! `stream-piece-bytes`. A body that stalls is ended by the idle timeouts
+//! above (`idle-timeout-secs` for the client, `upstream-idle-timeout-secs` for
+//! the server). An event stream is the exception: it never ends for being
+//! long, only for being quiet longer than its own idle timeout. `0` turns
+//! that off, and the stream then lives until either side closes (the client
+//! watch still sees a client that leaves).
 //!
 //! Every key is optional and absent keys take the defaults below, so the
 //! defaults can improve without rewriting anyone's file. [`Proxy::settings`]
 //! applies them and checks ranges; the engine calls it at start-up and refuses
 //! to start on an error.
 //!
-//! Owner: bn-1kw. bn-2g9 added the upstream timeouts; bn-25s the buffer limit and the
-//! stream idle timeout.
+//! Owner: bn-1kw. bn-2g9 added the upstream timeouts; bn-25s the body keys
+//! (buffer limit, stream piece, event-stream idle timeout).
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
@@ -68,6 +80,23 @@ pub const DEFAULT_UPSTREAM_RESPONSE_TIMEOUT: Duration = Duration::from_secs(120)
 pub const DEFAULT_UPSTREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Longest timeout accepted for any of the timeouts here (one day).
 pub const MAX_TIMEOUT_SECS: u64 = 24 * 60 * 60;
+/// Default buffer limit: a body declared or grown past this is streamed
+/// (the pipeline's `DEFAULT_BUFFER_LIMIT`).
+pub const DEFAULT_BUFFER_LIMIT: u64 = 8 * 1024 * 1024;
+/// Smallest buffer limit accepted.
+pub const MIN_BUFFER_LIMIT: u64 = 1024;
+/// Largest buffer limit accepted (256 MiB): each buffered body is held in
+/// memory whole, once per connection.
+pub const MAX_BUFFER_LIMIT: u64 = 256 * 1024 * 1024;
+/// Default stream piece: the most bytes read from one side and forwarded to
+/// the other in one step.
+pub const DEFAULT_STREAM_PIECE: usize = 16 * 1024;
+/// Smallest stream piece accepted.
+pub const MIN_STREAM_PIECE: usize = 512;
+/// Largest stream piece accepted (1 MiB).
+pub const MAX_STREAM_PIECE: usize = 1024 * 1024;
+/// Default longest silence of a `text/event-stream` response.
+pub const DEFAULT_EVENT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
 
 /// Section `proxy` as written in `config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,6 +130,14 @@ pub struct Proxy {
     /// Seconds an upstream may stay silent in the middle of a message
     /// (bn-2g9).
     pub upstream_idle_timeout_secs: Option<u64>,
+    /// Most body bytes held whole for the body stages; past it the body is
+    /// streamed (bn-25s).
+    pub buffer_limit_bytes: Option<u64>,
+    /// Most bytes read from one side and forwarded in one step (bn-25s).
+    pub stream_piece_bytes: Option<usize>,
+    /// Seconds a `text/event-stream` response may be quiet; `0` for no limit
+    /// (bn-25s).
+    pub event_stream_idle_timeout_secs: Option<u64>,
 }
 
 impl Section for Proxy {
@@ -146,6 +183,12 @@ pub struct ProxySettings {
     pub upstream_response_timeout: Duration,
     /// Upstream idle timeout (bn-2g9).
     pub upstream_idle_timeout: Duration,
+    /// Buffer limit in bytes, [`MIN_BUFFER_LIMIT`] to [`MAX_BUFFER_LIMIT`].
+    pub buffer_limit: u64,
+    /// Stream piece in bytes, [`MIN_STREAM_PIECE`] to [`MAX_STREAM_PIECE`].
+    pub stream_piece: usize,
+    /// Longest silence of an event stream; `None` for no limit.
+    pub event_stream_idle_timeout: Option<Duration>,
 }
 
 impl Default for ProxySettings {
@@ -162,6 +205,9 @@ impl Default for ProxySettings {
             upstream_connect_timeout: DEFAULT_UPSTREAM_CONNECT_TIMEOUT,
             upstream_response_timeout: DEFAULT_UPSTREAM_RESPONSE_TIMEOUT,
             upstream_idle_timeout: DEFAULT_UPSTREAM_IDLE_TIMEOUT,
+            buffer_limit: DEFAULT_BUFFER_LIMIT,
+            stream_piece: DEFAULT_STREAM_PIECE,
+            event_stream_idle_timeout: Some(DEFAULT_EVENT_STREAM_IDLE_TIMEOUT),
         }
     }
 }
@@ -194,7 +240,9 @@ impl Proxy {
     ///
     /// [`ProxyConfigError`] for a value out of range: zero or more than
     /// [`MAX_WORKERS`] workers, a zero backlog, a zero connection cap or one
-    /// over [`MAX_CONNECTIONS`], or a timeout of zero or over a day.
+    /// over [`MAX_CONNECTIONS`], a timeout of zero or over a day (the event
+    /// stream idle timeout may be zero), or a buffer limit or stream piece
+    /// outside its range.
     pub fn settings(&self) -> Result<ProxySettings, ProxyConfigError> {
         let defaults = ProxySettings::default();
         let workers = self.workers.unwrap_or(defaults.workers);
@@ -217,6 +265,31 @@ impl Proxy {
                 "1 to 1000000",
             ));
         }
+        let buffer_limit = self.buffer_limit_bytes.unwrap_or(defaults.buffer_limit);
+        if !(MIN_BUFFER_LIMIT..=MAX_BUFFER_LIMIT).contains(&buffer_limit) {
+            return Err(out_of_range(
+                "buffer-limit-bytes",
+                buffer_limit,
+                "1024 to 268435456 bytes",
+            ));
+        }
+        let stream_piece = self.stream_piece_bytes.unwrap_or(defaults.stream_piece);
+        if !(MIN_STREAM_PIECE..=MAX_STREAM_PIECE).contains(&stream_piece) {
+            return Err(out_of_range(
+                "stream-piece-bytes",
+                stream_piece,
+                "512 to 1048576 bytes",
+            ));
+        }
+        let event_stream_idle_timeout = match self.event_stream_idle_timeout_secs {
+            None => defaults.event_stream_idle_timeout,
+            Some(0) => None,
+            secs => Some(timeout(
+                "event-stream-idle-timeout-secs",
+                secs,
+                DEFAULT_EVENT_STREAM_IDLE_TIMEOUT,
+            )?),
+        };
         Ok(ProxySettings {
             address: self.address.unwrap_or(defaults.address),
             port: self.port.map_or(PortChoice::Default, PortChoice::Exact),
@@ -253,6 +326,9 @@ impl Proxy {
                 self.upstream_idle_timeout_secs,
                 defaults.upstream_idle_timeout,
             )?,
+            buffer_limit,
+            stream_piece,
+            event_stream_idle_timeout,
         })
     }
 }
@@ -318,6 +394,9 @@ shutdown-grace-secs = 1
 upstream-connect-timeout-secs = 3
 upstream-response-timeout-secs = 4
 upstream-idle-timeout-secs = 6
+buffer-limit-bytes = 65536
+stream-piece-bytes = 4096
+event-stream-idle-timeout-secs = 0
 ";
         let config = Config::parse_with(Path::new("c.toml"), text, SECTIONS).expect("parse");
         let settings = config
@@ -339,6 +418,9 @@ upstream-idle-timeout-secs = 6
                 upstream_connect_timeout: Duration::from_secs(3),
                 upstream_response_timeout: Duration::from_secs(4),
                 upstream_idle_timeout: Duration::from_secs(6),
+                buffer_limit: 65536,
+                stream_piece: 4096,
+                event_stream_idle_timeout: None,
             }
         );
     }
@@ -357,6 +439,51 @@ upstream-idle-timeout-secs = 6
             .settings()
             .expect("settings");
         assert!(!settings.is_loopback());
+    }
+
+    #[test]
+    fn bad_body_limits_and_timeouts_are_refused() {
+        for (proxy, key) in [
+            (
+                Proxy {
+                    buffer_limit_bytes: Some(MIN_BUFFER_LIMIT - 1),
+                    ..Proxy::default()
+                },
+                "buffer-limit-bytes",
+            ),
+            (
+                Proxy {
+                    buffer_limit_bytes: Some(MAX_BUFFER_LIMIT + 1),
+                    ..Proxy::default()
+                },
+                "buffer-limit-bytes",
+            ),
+            (
+                Proxy {
+                    stream_piece_bytes: Some(MIN_STREAM_PIECE - 1),
+                    ..Proxy::default()
+                },
+                "stream-piece-bytes",
+            ),
+            (
+                Proxy {
+                    stream_piece_bytes: Some(MAX_STREAM_PIECE + 1),
+                    ..Proxy::default()
+                },
+                "stream-piece-bytes",
+            ),
+            (
+                Proxy {
+                    event_stream_idle_timeout_secs: Some(MAX_TIMEOUT_SECS + 1),
+                    ..Proxy::default()
+                },
+                "event-stream-idle-timeout-secs",
+            ),
+        ] {
+            let err = proxy.settings().expect_err(key);
+            assert_eq!(err.key, key);
+            assert!(err.to_string().contains(key), "{err}");
+        }
     }
 
     #[test]

@@ -162,6 +162,9 @@ pub struct ConnContext<R, D: Dial> {
     /// WebSocket relay bounds: per-message capture cap, idle timeout
     /// (bn-qap).
     pub websocket: crate::websocket::WsLimits,
+    /// Body limits, piece size, event-stream idle timeout and stages of the
+    /// proxy loop (bn-25s, `relay::streaming`).
+    pub streaming: crate::relay::streaming::StreamSettings,
 }
 
 impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
@@ -194,6 +197,7 @@ impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
             capture_counters: Arc::default(),
             interception: Arc::default(),
             websocket: crate::websocket::WsLimits::default(),
+            streaming: crate::relay::streaming::StreamSettings::default(),
         }
     }
 
