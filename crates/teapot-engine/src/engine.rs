@@ -391,6 +391,9 @@ pub struct EngineCtx {
     pub stop: crate::stop::StopController,
     // bn-1xl: the scope snapshot (`gate::scope`).
     // bn-ppz: the request allocator (`crate::allocator`).
+    /// The request allocator (bn-ppz): originated requests draw their
+    /// `requests` units here.
+    pub allocator: crate::allocator::Allocator,
     // bn-33l: the window self-stop (`gate::window`).
     /// The window checks (bn-33l): originated work is admitted here with
     /// its `needed` time; the engine's self-stop before `valid_until`.
@@ -472,6 +475,7 @@ impl EngineCtx {
         health.browser = Some(self.browser.status());
         health.stop = Some(self.stop.status());
         health.pass_watch = self.gate.status().watch;
+        health.requests = self.allocator.status();
         health.pending.index_backlog = self
             .control
             .upgrade()
@@ -803,6 +807,7 @@ pub fn run(
     );
     // bn-1xl: the scope snapshot (`gate::scope`).
     // bn-ppz: the request allocator (`crate::allocator`).
+    let allocator = crate::allocator::Allocator::start(&gate, &stop, &clock);
     // bn-33l: the window self-stop (`gate::window`).
     let window = crate::gate::window::Window::new(
         gate.clone(),
@@ -849,6 +854,7 @@ pub fn run(
         stop,
         // bn-1xl: the scope snapshot (`gate::scope`).
         // bn-ppz: the request allocator (`crate::allocator`).
+        allocator,
         // bn-33l: the window self-stop (`gate::window`).
         window,
         // bn-2gv: the replay client (`crate::replay`).

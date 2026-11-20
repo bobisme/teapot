@@ -1,13 +1,659 @@
 //! The shared request allocator (plan 5.4, 9.5 Ceilings).
 //!
-//! One engine-wide allocator that spends the pass's `requests` counter in
-//! blocks and hands out exact units; nothing is spent when the pass sets no
-//! `requests` ceiling.
+//! teapot spends one hallpass counter, `requests`, one unit per request it
+//! originates. A hallpass spend locks, re-reads the pass, verifies the whole
+//! ledger and syncs: right for a few spends, far too slow per request. So
+//! the engine keeps **one** allocator for all work, which draws units from
+//! hallpass in blocks and hands out exact units. One allocator rather than
+//! one per command, so several small commands share a block instead of each
+//! stranding most of one.
 //!
-//! Units for generated requests and destination changes only, never for content
-//! edits.
+//! # Who draws units (decided 2026-11-19)
 //!
-//! Owner: bn-ppz. Stub from bn-1apv (notes/m2-layout.md); nothing is implemented yet.
+//! - Requests teapot generates: `flows replay`, `requests send` (M2), later
+//!   crawl, scan and fuzz: [`Origin::Generated`], one unit each.
+//! - A relayed request whose destination changed (`map-remote`, an intercept
+//!   edit of the destination): [`Origin::Relayed`] with
+//!   `destination_changed: true`, one unit.
+//! - A content edit by a rule or the intercept editor, destination unchanged:
+//!   none. Edited requests still pass the scope check and the pass check.
+//!
+//! # The API (for bn-2gv, bn-g4f, bn-1he and later jobs)
+//!
+//! ```no_run
+//! # use teapot_engine::allocator::{Allocator, Draw, Origin};
+//! # async fn replay(cx: &asupersync::Cx, allocator: &Allocator) -> Result<(), Box<dyn std::error::Error>> {
+//! // `flows replay --times 20`: all 20 units before the first connection,
+//! // or none and the command is refused (exit 4, `ceiling-reached`).
+//! let mut units = allocator.reserve(cx, Draw::units(20)).await?;
+//! for _ in 0..20 {
+//!     units.use_one()?; // immediately before writing the request head
+//!     // ... send one request ...
+//! }
+//! // A rule stage: one unit only when the destination changed.
+//! let units = allocator
+//!     .reserve(cx, Draw::origin(Origin::Relayed { destination_changed: true }))
+//!     .await?;
+//! # drop(units); Ok(()) }
+//! ```
+//!
+//! [`Units`] not used go back to the allocator when dropped, for the next
+//! requester; they are never refunded to hallpass, so the ledger's count
+//! errs high by at most what is in hand.
+//!
+//! # Rules the allocator keeps
+//!
+//! - **No `requests` ceiling, or no pass: nothing is spent.** That is decided
+//!   from the ceiling list of the pass loaded at start, not from hallpass's
+//!   `unknown-counter`. [`Units::is_metered`] is then `false`.
+//! - **Blocks** of [`BLOCK`], never more than a tenth of what is left to
+//!   draw (at least 1), and never less than what the requester is short.
+//! - **The total loaded at start bounds every draw.** A raised ceiling is
+//!   ignored until restart. A lowered one applies at the next block spend:
+//!   hallpass reads it under the ledger lock, refuses with
+//!   `ceiling-reached`, and the allocator retries once with what it is
+//!   short.
+//! - **`expect_digest`** is the digest of the pass the watch last accepted
+//!   ([`Gate::current_pass`]). A `pass-changed` refusal means an edit landed
+//!   between the watch and the spend: the gate re-reads and judges it at
+//!   once ([`Gate::recheck`]) and the spend is retried once with the new
+//!   digest, so a comment-only edit does not stop spending.
+//! - **A block spend is a second path for revocation**: hallpass re-checks
+//!   the window and revocation under its lock. A window refusal (or a spend
+//!   error) makes the gate re-read the pass, and the stop controller acts on
+//!   the stop it latches ([`StopController::sync`]): every originated ticket
+//!   is cancelled.
+//! - **Ceiling reached**: the reservation fails with hallpass's refusal
+//!   message, exit 4, reason `ceiling-reached`; for a job's draw
+//!   ([`Draw::in_job`]) the job is stopped with
+//!   [`StopController::stop_job`].
+//! - Spends run on the spend thread ([`thread`]), never on an async worker.
+//!
+//! Remaining units (what the ledger has left under the total loaded at
+//! start, plus units drawn and not yet handed out) are in [`Allocator::status`]
+//! for `proxy status` (`health.requests`) and `pass show` (the `requests`
+//! ceiling's `left`).
+//!
+//! Owner: bn-ppz.
 
+pub mod book;
 pub mod spender;
 pub mod thread;
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use asupersync::Cx;
+use asupersync::channel::oneshot;
+use hallpass::time::Duration as PassDuration;
+use hallpass::{RefusalCode, SpendRequest};
+use serde::Serialize;
+use teapot_api::registry::{ErrorClass, Failure};
+
+pub use book::{BLOCK, Book, Plan, block_size};
+pub use spender::{HallpassSpender, Spender, StateDirSpender};
+pub use thread::SpendThread;
+
+use crate::clock::SharedClock;
+use crate::gate::Gate;
+use crate::stop::{JobId, StopController, StopReason, StopRefused};
+
+/// The hallpass counter teapot spends.
+pub const COUNTER: &str = "requests";
+/// The note recorded with every block spend. Fixed text: never a label or
+/// anything captured.
+pub const NOTE: &str = "teapot: a block of request units";
+/// How many spends one reservation makes at most before it gives up: one
+/// block normally, one retry each for a lowered ceiling and a changed pass,
+/// and room for blocks taken by other processes spending the same ledger.
+const ATTEMPTS: usize = 6;
+
+/// Where a request comes from, which decides whether it draws a unit
+/// (module docs, decided 2026-11-19).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// A request teapot generates (replay, send, crawl, scan, fuzz).
+    Generated,
+    /// A request a client was sending, edited by a rule or the intercept
+    /// editor.
+    Relayed {
+        /// The edit sent it to another destination (`map-remote`, an edited
+        /// host or port).
+        destination_changed: bool,
+    },
+}
+
+impl Origin {
+    /// The units one such request draws: 1, or 0 for a content edit.
+    #[must_use]
+    pub const fn units(self) -> u64 {
+        match self {
+            Self::Generated
+            | Self::Relayed {
+                destination_changed: true,
+            } => 1,
+            Self::Relayed {
+                destination_changed: false,
+            } => 0,
+        }
+    }
+}
+
+/// One reservation: how many units, and the job it is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Draw {
+    /// Units wanted, all or none.
+    pub units: u64,
+    /// The job, if any: an exhausted ceiling stops it.
+    pub job: Option<JobId>,
+}
+
+impl Draw {
+    /// `n` units, in no job.
+    #[must_use]
+    pub const fn units(n: u64) -> Self {
+        Self {
+            units: n,
+            job: None,
+        }
+    }
+
+    /// One unit: a single replay or send.
+    #[must_use]
+    pub const fn one() -> Self {
+        Self::units(1)
+    }
+
+    /// What one request of `origin` draws (0 or 1).
+    #[must_use]
+    pub const fn origin(origin: Origin) -> Self {
+        Self::units(origin.units())
+    }
+
+    /// The same draw, for `job`.
+    #[must_use]
+    pub const fn in_job(mut self, job: JobId) -> Self {
+        self.job = Some(job);
+        self
+    }
+}
+
+/// A reservation could not be met. Nothing may be sent.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AllocError {
+    /// Not enough units left: hallpass's refusal message, or the same words
+    /// when the allocator knew it without asking.
+    #[error("{message}")]
+    CeilingReached {
+        /// The refusal, in words.
+        message: String,
+    },
+    /// hallpass refused the block spend for another reason (the pass on
+    /// disk no longer has a `requests` ceiling, the pass changed twice, a
+    /// window refusal the gate did not latch).
+    #[error("{message}")]
+    Refused {
+        /// hallpass's code.
+        code: RefusalCode,
+        /// hallpass's message.
+        message: String,
+    },
+    /// A pass stop is latched (revoked, expired, unreadable, invalid,
+    /// another approval), found at this spend or before it.
+    #[error(transparent)]
+    Stopped(#[from] StopRefused),
+    /// hallpass could not decide (damaged or missing ledger, unusable state
+    /// directory, failed write): treated as not permitted.
+    #[error(
+        "the request ceiling could not be checked, so nothing was sent; check the ledger before continuing: {0}"
+    )]
+    Spend(String),
+    /// The spend thread's queue is full.
+    #[error("too many reservations are waiting for the spend thread; nothing was sent")]
+    Busy,
+    /// The spend thread is gone (the engine is stopping).
+    #[error("the request allocator has stopped; nothing was sent")]
+    Closed,
+    /// The waiting task was cancelled.
+    #[error("cancelled while waiting for request units; nothing was sent")]
+    Cancelled,
+    /// [`Units::use_one`] with none left: a caller's bug, never a send.
+    #[error("no request unit is left in this reservation; nothing was sent")]
+    Exhausted,
+}
+
+impl Failure for AllocError {
+    fn class(&self) -> ErrorClass {
+        match self {
+            Self::CeilingReached { .. } | Self::Refused { .. } | Self::Exhausted => {
+                ErrorClass::Refused
+            }
+            Self::Stopped(stop) => stop.class(),
+            Self::Spend(_) | Self::Busy | Self::Closed | Self::Cancelled => ErrorClass::System,
+        }
+    }
+
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::CeilingReached { .. } => "ceiling-reached",
+            Self::Refused { code, .. } => code.as_str(),
+            Self::Stopped(stop) => stop.reason(),
+            Self::Spend(_) => "spend-failed",
+            Self::Busy => "allocator-busy",
+            Self::Closed => "allocator-closed",
+            Self::Cancelled => "cancelled",
+            Self::Exhausted => "no-unit",
+        }
+    }
+
+    fn fix(&self) -> Option<String> {
+        match self {
+            Self::Stopped(stop) => stop.fix(),
+            Self::CeilingReached { .. } => Some("teapot pass show".to_owned()),
+            _ => None,
+        }
+    }
+}
+
+/// Units handed to one requester. Use one with [`Units::use_one`]
+/// immediately before each request goes out; the rest go back to the
+/// allocator when this is dropped.
+#[must_use = "units not used go back to the allocator when dropped"]
+#[derive(Debug)]
+pub struct Units {
+    left: u64,
+    meter: Option<Arc<Meter>>,
+}
+
+impl Units {
+    /// Units still to use.
+    #[must_use]
+    pub const fn left(&self) -> u64 {
+        self.left
+    }
+
+    /// Whether the pass meters requests (`false`: no `requests` ceiling, or
+    /// no pass; nothing was spent).
+    #[must_use]
+    pub const fn is_metered(&self) -> bool {
+        self.meter.is_some()
+    }
+
+    /// Uses one unit.
+    ///
+    /// # Errors
+    ///
+    /// [`AllocError::Exhausted`] when none is left: send nothing.
+    pub const fn use_one(&mut self) -> Result<(), AllocError> {
+        if self.left == 0 {
+            return Err(AllocError::Exhausted);
+        }
+        self.left -= 1;
+        Ok(())
+    }
+}
+
+impl Drop for Units {
+    fn drop(&mut self) {
+        if let Some(meter) = &self.meter
+            && self.left > 0
+        {
+            meter.book().give_back(self.left);
+        }
+    }
+}
+
+/// Remaining units, for `proxy status` (`health.requests`) and `pass show`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RequestsStatus {
+    /// The counter (`requests`).
+    pub counter: &'static str,
+    /// The total in the pass loaded at start: the bound for this engine.
+    pub total_at_start: u64,
+    /// The total in force: the start total, or a lower one an edit brought.
+    pub total: u64,
+    /// The ledger's tally as last seen (includes units in hand); `None` until
+    /// the ledger could be read.
+    pub spent: Option<u64>,
+    /// Units drawn and not yet handed out.
+    pub in_hand: u64,
+    /// Units teapot can still send: what the ledger has left under `total`,
+    /// plus `in_hand`. `None` until the ledger could be read.
+    pub left: Option<u64>,
+    /// Units this engine drew from hallpass.
+    pub drawn: u64,
+    /// Block spends this engine made.
+    pub blocks: u64,
+    /// Units handed to requesters (less those given back).
+    pub handed: u64,
+}
+
+/// Where block spends run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpendOn {
+    /// On the spend thread (production).
+    Thread,
+    /// On the caller, synchronously: for the lab runtime, which starts no OS
+    /// threads and would see a task waiting on one as a deadlock. Never in
+    /// production: a spend would block an async worker.
+    Caller,
+}
+
+/// The metered state: the book, the pass and how to spend.
+#[derive(Debug)]
+pub(crate) struct Meter {
+    pass: PathBuf,
+    book: Mutex<Book>,
+    /// Held across a whole fill, so block spends are one at a time and a
+    /// requester queued behind a spend claims from its block.
+    spending: Mutex<()>,
+    spender: Arc<dyn Spender>,
+    gate: Gate,
+    stop: StopController,
+    clock: SharedClock,
+}
+
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Meter {
+    fn book(&self) -> MutexGuard<'_, Book> {
+        locked(&self.book)
+    }
+
+    /// Meets a reservation of `n` units the fast path could not, spending
+    /// blocks as needed (module docs). Runs on the spend thread, or on the
+    /// caller in [`SpendOn::Caller`]. On success the `n` units are handed
+    /// out; on failure nothing is.
+    pub(crate) fn fill(&self, n: u64, job: Option<JobId>) -> Result<(), AllocError> {
+        let _one_at_a_time = locked(&self.spending);
+        let mut claimed = 0;
+        let result = self.fill_claiming(n, &mut claimed);
+        match result {
+            Ok(()) => self.book().hand_out(n),
+            Err(ref error) => {
+                self.book().unclaim(claimed);
+                if let (AllocError::CeilingReached { message }, Some(job)) = (error, job) {
+                    self.stop
+                        .stop_job(job, StopReason::CeilingReached, message.clone());
+                }
+            }
+        }
+        result
+    }
+
+    fn fill_claiming(&self, n: u64, claimed: &mut u64) -> Result<(), AllocError> {
+        let mut digest_retried = false;
+        let mut ceiling_retried = false;
+        for _ in 0..ATTEMPTS {
+            let block = {
+                let mut book = self.book();
+                *claimed += book.claim(n - *claimed);
+                match book.plan(n - *claimed) {
+                    Plan::Take => return Ok(()),
+                    Plan::Short => {
+                        return Err(AllocError::CeilingReached {
+                            message: book.short_message(n, *claimed),
+                        });
+                    }
+                    Plan::Draw(block) => block,
+                }
+            };
+            let request = SpendRequest {
+                counter: COUNTER,
+                amount: block,
+                note: Some(NOTE),
+                expect_digest: self.gate.current_pass().map(|p| p.digest),
+                needed: PassDuration::ZERO,
+            };
+            let outcome = match self
+                .spender
+                .spend(&self.pass, &request, self.clock.now_utc())
+            {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    tracing::warn!(error = %error, "request block spend failed");
+                    self.judge_pass()?;
+                    return Err(AllocError::Spend(error.to_string()));
+                }
+            };
+            for warning in &outcome.warnings {
+                tracing::warn!("hallpass: {warning}");
+            }
+            let Some(refusal) = outcome.refusal else {
+                let mut book = self.book();
+                book.credit(block, outcome.spent, outcome.total);
+                tracing::debug!(block, spent = outcome.spent, "request block drawn");
+                // Claimed under the same lock, so no fast path takes the
+                // block from under this fill.
+                *claimed += book.claim(n - *claimed);
+                drop(book);
+                if *claimed == n {
+                    return Ok(());
+                }
+                continue;
+            };
+            match refusal.code {
+                RefusalCode::PassChanged if !digest_retried => {
+                    // An edit between the watch and this spend: judge it now,
+                    // then retry once with the digest the gate accepted.
+                    digest_retried = true;
+                    self.judge_pass()?;
+                }
+                RefusalCode::CeilingReached if !ceiling_retried => {
+                    // Lowered, or spent elsewhere: retry once with the truth.
+                    ceiling_retried = true;
+                    self.book().observe(outcome.spent, outcome.total);
+                }
+                RefusalCode::CeilingReached => {
+                    self.book().observe(outcome.spent, outcome.total);
+                    return Err(AllocError::CeilingReached {
+                        message: refusal.message,
+                    });
+                }
+                RefusalCode::Revoked
+                | RefusalCode::Expired
+                | RefusalCode::NotYetValid
+                | RefusalCode::WindowTooShort
+                | RefusalCode::PassChanged => {
+                    // The second path for revocation: hallpass saw it under
+                    // its lock; the gate latches it and every ticket stops.
+                    self.judge_pass()?;
+                    return Err(AllocError::Refused {
+                        code: refusal.code,
+                        message: refusal.message,
+                    });
+                }
+                code => {
+                    return Err(AllocError::Refused {
+                        code,
+                        message: refusal.message,
+                    });
+                }
+            }
+        }
+        Err(AllocError::Spend(
+            "the pass or the ledger kept changing during the reservation".to_owned(),
+        ))
+    }
+
+    /// Asks the gate to re-read the pass now and the stop controller to act
+    /// on a stop it latched.
+    ///
+    /// # Errors
+    ///
+    /// [`AllocError::Stopped`] when a pass stop is latched now.
+    fn judge_pass(&self) -> Result<(), AllocError> {
+        let _ = self.gate.recheck();
+        self.stop.sync();
+        match self.gate.latched_stop() {
+            Some(stop) => Err(AllocError::Stopped(StopRefused {
+                reason: StopReason::of_gate_stop(&stop),
+                refusal: Box::new(stop.refusal.clone()),
+                resumable: stop.resumable,
+            })),
+            None => Ok(()),
+        }
+    }
+}
+
+enum Mode {
+    /// Nothing is metered.
+    Off,
+    /// Units come from the meter, spent on the thread or the caller.
+    On {
+        meter: Arc<Meter>,
+        thread: Option<SpendThread>,
+    },
+}
+
+/// The engine's request allocator (module docs). Clone it freely; clones
+/// share state.
+#[derive(Clone)]
+pub struct Allocator {
+    mode: Arc<Mode>,
+}
+
+impl std::fmt::Debug for Allocator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Allocator")
+            .field("status", &self.status())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Allocator {
+    /// An allocator that meters nothing: no pass, or no `requests` ceiling.
+    #[must_use]
+    pub fn off() -> Self {
+        Self {
+            mode: Arc::new(Mode::Off),
+        }
+    }
+
+    /// The engine's allocator (start-up): `hallpass::spend` on its own
+    /// thread when the pass loaded at start has a `requests` ceiling, else
+    /// [`Allocator::off`]. If the thread cannot start, spends run on the
+    /// caller (slower, still correct) and a warning says so.
+    #[must_use]
+    pub fn start(gate: &Gate, stop: &StopController, clock: &SharedClock) -> Self {
+        let spender: Arc<dyn Spender> = Arc::new(HallpassSpender);
+        Self::with(gate, stop, clock, spender, SpendOn::Thread)
+    }
+
+    /// An allocator over `gate`'s start pass with a given spender, spending
+    /// where `on` says. [`Allocator::off`] when the start pass has no
+    /// `requests` ceiling or there is no pass.
+    #[must_use]
+    pub fn with(
+        gate: &Gate,
+        stop: &StopController,
+        clock: &SharedClock,
+        spender: Arc<dyn Spender>,
+        on: SpendOn,
+    ) -> Self {
+        let Some(start) = gate.start_pass() else {
+            return Self::off();
+        };
+        let Some(&total) = start.pass.ceilings.get(COUNTER) else {
+            tracing::info!("the pass sets no `requests` ceiling: no request units are spent");
+            return Self::off();
+        };
+        let spent = match hallpass::tally(&start) {
+            Ok(tally) => Some(tally.spent(COUNTER)),
+            Err(error) => {
+                tracing::warn!(error = %error, "the ledger could not be read at start; the first block spend will say why");
+                None
+            }
+        };
+        let meter = Arc::new(Meter {
+            pass: start.path.clone(),
+            book: Mutex::new(Book::new(total, spent)),
+            spending: Mutex::new(()),
+            spender,
+            gate: gate.clone(),
+            stop: stop.clone(),
+            clock: clock.clone(),
+        });
+        let thread = match on {
+            SpendOn::Caller => None,
+            SpendOn::Thread => match SpendThread::start(Arc::clone(&meter)) {
+                Ok(thread) => Some(thread),
+                Err(error) => {
+                    tracing::warn!(error = %error, "the spend thread did not start; request blocks are spent on the caller");
+                    None
+                }
+            },
+        };
+        Self {
+            mode: Arc::new(Mode::On { meter, thread }),
+        }
+    }
+
+    /// Whether requests are metered (the pass has a `requests` ceiling).
+    #[must_use]
+    pub fn is_metered(&self) -> bool {
+        matches!(*self.mode, Mode::On { .. })
+    }
+
+    /// Reserves `draw.units` units, all or none, before anything is
+    /// resolved or dialled. Units in hand are taken at once; otherwise the
+    /// spend thread draws a block (module docs). A draw of 0 units, or any
+    /// draw when nothing is metered, returns at once and spends nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`AllocError`]; nothing was handed out, and nothing may be sent.
+    pub async fn reserve(&self, cx: &Cx, draw: Draw) -> Result<Units, AllocError> {
+        let n = draw.units;
+        let (meter, thread) = match &*self.mode {
+            Mode::Off => {
+                return Ok(Units {
+                    left: n,
+                    meter: None,
+                });
+            }
+            Mode::On { meter, thread } => (meter, thread),
+        };
+        let granted = || Units {
+            left: n,
+            meter: Some(Arc::clone(meter)),
+        };
+        if n == 0 || meter.book().take(n) {
+            return Ok(granted());
+        }
+        let Some(thread) = thread else {
+            return meter.fill(n, draw.job).map(|()| granted());
+        };
+        let (tx, mut rx) = oneshot::channel();
+        thread.submit(thread::Request {
+            wanted: n,
+            job: draw.job,
+            reply: tx,
+        })?;
+        match rx.recv(cx).await {
+            Ok(Ok(())) => Ok(granted()),
+            Ok(Err(error)) => Err(error),
+            // The thread gives the units back if it grants them later.
+            Err(oneshot::RecvError::Cancelled) => Err(AllocError::Cancelled),
+            Err(_) => Err(AllocError::Closed),
+        }
+    }
+
+    /// Units teapot can still send, or `None` when nothing is metered or
+    /// the ledger has not been read yet.
+    #[must_use]
+    pub fn left(&self) -> Option<u64> {
+        self.status().and_then(|s| s.left)
+    }
+
+    /// The remaining units for status, or `None` when nothing is metered.
+    #[must_use]
+    pub fn status(&self) -> Option<RequestsStatus> {
+        match &*self.mode {
+            Mode::Off => None,
+            Mode::On { meter, .. } => Some(meter.book().status()),
+        }
+    }
+}

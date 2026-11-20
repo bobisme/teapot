@@ -168,6 +168,12 @@ pub struct CeilingInfo {
     pub total: u64,
     /// Recorded spend, or null when the ledger cannot be read.
     pub spent: Option<u64>,
+    /// Units still to use, or null when the ledger cannot be read. For
+    /// `requests` in a running engine (bn-ppz): what the ledger has left
+    /// under the total the engine started with, plus units it drew and has
+    /// not used yet; otherwise the total less what is spent.
+    #[serde(default)]
+    pub left: Option<u64>,
 }
 
 /// One destination playpen dropped packets for.

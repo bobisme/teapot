@@ -183,6 +183,16 @@ expression: pretty(schema)
             "description": "The counter, such as `requests`.",
             "type": "string"
           },
+          "left": {
+            "default": null,
+            "description": "Units still to use, or null when the ledger cannot be read. For\n`requests` in a running engine (bn-ppz): what the ledger has left\nunder the total the engine started with, plus units it drew and has\nnot used yet; otherwise the total less what is spent.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "spent": {
             "description": "Recorded spend, or null when the ledger cannot be read.",
             "format": "uint64",

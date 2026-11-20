@@ -1,4 +1,731 @@
-//! Lab tests of the request allocator: reservations, shared blocks, revocation
-//! at a block spend.
+//! Tests of the request allocator (bn-ppz): reservations, shared blocks,
+//! revocation at a block spend, edits of the pass while it runs.
 //!
-//! Owner: bn-ppz. Stub from bn-1apv (notes/m2-layout.md); nothing is implemented yet.
+//! Every test spends against a real pass file and its real ledger with
+//! `hallpass::spend_in` and a temporary state directory (never `spend`,
+//! which would write the user's own witness). The assertions about spending
+//! read the ledger itself (`hallpass::tally`), not only the allocator's
+//! report; the one about bytes reads the virtual peer's count.
+//!
+//! The lab runtime starts no OS threads, so lab runs use
+//! [`SpendOn::Caller`]; the spend thread is tested on a real runtime.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::pin::pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
+
+use asupersync::Cx;
+use asupersync::io::AsyncWriteExt;
+use hallpass::time::OffsetDateTime;
+use hallpass::{SpendOutcome, SpendRequest, StateDir};
+use proptest::prelude::*;
+use teapot_api::registry::{ErrorClass, Failure};
+use teapot_engine::allocator::{
+    AllocError, Allocator, BLOCK, Book, COUNTER, Draw, Origin, Plan, SpendOn, Spender,
+    StateDirSpender, block_size,
+};
+use teapot_engine::clock::SharedClock;
+use teapot_engine::gate::load::{self, PassLocation, PassSource};
+use teapot_engine::gate::{Gate, GateSettings, RelayPolicy};
+use teapot_engine::runtime::{self, RuntimeSettings};
+use teapot_engine::stop::{JobId, StopController, StopReason, Work, WorkKind};
+use teapot_engine::upstream::dial::Dial as _;
+use teapot_lab::clock::{LabClock, ManualClock};
+use teapot_lab::driver::Lab;
+use teapot_lab::peer::Peer;
+use teapot_lab::vnet::VirtualNet;
+use time::macros::datetime;
+
+const SINK: &str = "192.0.2.20:81";
+
+/// A pass valid around the lab clock's base date, with `ceilings` as the
+/// `[ceilings]` body (`None`: no section), `extra` appended verbatim.
+fn pass_text(ceilings: Option<&str>, revoked: bool, extra: &str) -> String {
+    let mut text = format!(
+        r#"format = 1
+id = "allocator-lab"
+name = "allocator lab"
+
+[approval]
+owner = "Owner"
+reference = "lab"
+operator = "tester"
+valid_from = "2029-12-31T00:00:00Z"
+valid_until = "2030-01-02T00:00:00Z"
+revoked = {revoked}
+
+[[destination]]
+label = "sink"
+address = "192.0.2.20"
+protocol = "tcp"
+ports = [81]
+"#
+    );
+    if let Some(body) = ceilings {
+        text.push_str("\n[ceilings]\n");
+        text.push_str(body);
+        text.push('\n');
+    }
+    text.push_str(extra);
+    text
+}
+
+fn write_pass(path: &Path, text: &str) {
+    std::fs::write(path, text).expect("write pass");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+}
+
+/// One test's pass, ledger, witness directory, gate and stop controller.
+struct World {
+    _dir: tempfile::TempDir,
+    pass: PathBuf,
+    state: StateDir,
+    gate: Gate,
+    stop: StopController,
+    clock: SharedClock,
+}
+
+impl World {
+    fn new(text: &str, clock: SharedClock) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pass = dir.path().join("engagement.pass.toml");
+        write_pass(&pass, text);
+        let state = StateDir::new(dir.path().join("state").join("hallpass"));
+        let gate = load::open(
+            Some(&PassLocation {
+                path: pass.clone(),
+                source: PassSource::Flag,
+            }),
+            GateSettings {
+                relay: RelayPolicy::Block,
+                required: false,
+            },
+            clock.clone(),
+        );
+        let stop = StopController::new(gate.clone(), clock.clone());
+        Self {
+            _dir: dir,
+            pass,
+            state,
+            gate,
+            stop,
+            clock,
+        }
+    }
+
+    fn manual(text: &str) -> Self {
+        Self::new(
+            text,
+            ManualClock::new(datetime!(2030-01-01 00:00:00 UTC)).shared(),
+        )
+    }
+
+    fn spender(&self) -> Arc<dyn Spender> {
+        Arc::new(StateDirSpender(self.state.clone()))
+    }
+
+    fn allocator(&self, spender: Arc<dyn Spender>, on: SpendOn) -> Allocator {
+        Allocator::with(&self.gate, &self.stop, &self.clock, spender, on)
+    }
+
+    fn caller(&self) -> Allocator {
+        self.allocator(self.spender(), SpendOn::Caller)
+    }
+
+    /// Spends `n` outside the allocator, as earlier runs would have.
+    fn prespend(&self, n: u64) {
+        if n == 0 {
+            return;
+        }
+        let outcome = StateDirSpender(self.state.clone())
+            .spend(
+                &self.pass,
+                &SpendRequest {
+                    counter: COUNTER,
+                    amount: n,
+                    note: Some("an earlier run"),
+                    expect_digest: None,
+                    needed: hallpass::time::Duration::ZERO,
+                },
+                self.clock.now_utc(),
+            )
+            .expect("spend");
+        assert!(outcome.refusal.is_none(), "{outcome:?}");
+    }
+
+    /// The ledger's own tally for `requests`.
+    fn ledger(&self) -> u64 {
+        hallpass::load(&self.pass)
+            .ok()
+            .and_then(|loaded| hallpass::tally(&loaded).ok())
+            .map_or(0, |t| t.spent(COUNTER))
+    }
+
+    fn ledger_exists(&self) -> bool {
+        hallpass::ledger_path(&self.pass).exists()
+    }
+
+    fn edit(&self, text: &str) {
+        write_pass(&self.pass, text);
+    }
+}
+
+/// Polls a future that must not wait ([`SpendOn::Caller`] never does).
+fn now<F: std::future::Future>(future: F) -> F::Output {
+    let mut cx = Context::from_waker(Waker::noop());
+    match pin!(future).poll(&mut cx) {
+        Poll::Ready(v) => v,
+        Poll::Pending => panic!("a caller-mode reservation waited"),
+    }
+}
+
+/// Runs `f` with a `Cx` from a one-worker runtime, for caller-mode
+/// reservations (which never wait, so [`now`] polls them once).
+fn with_cx<T>(f: impl FnOnce(&Cx) -> T) -> T {
+    let rt = runtime::build(RuntimeSettings::new(1)).expect("runtime");
+    rt.runtime.block_on(async move {
+        let cx = Cx::current().expect("cx");
+        f(&cx)
+    })
+}
+
+fn reserve(
+    cx: &Cx,
+    allocator: &Allocator,
+    draw: Draw,
+) -> Result<teapot_engine::allocator::Units, AllocError> {
+    now(allocator.reserve(cx, draw))
+}
+
+// ---- With 19 left, a 20-request reservation is refused; no peer gets a byte ----------
+
+#[test]
+fn with_19_left_a_20_request_reservation_is_refused_and_no_peer_receives_a_byte() {
+    let net = VirtualNet::new();
+    let sink: std::net::SocketAddr = SINK.parse().expect("addr");
+    net.peer(sink, Peer::silent());
+    let run = Lab::new("allocator 19 left")
+        .max_steps(100_000)
+        .run(7, move |cx| async move {
+            let peers = net.start(&cx).expect("peers");
+            let world = World::new(
+                &pass_text(Some("requests = 1000"), false, ""),
+                LabClock::default().shared(),
+            );
+            world.prespend(981);
+            let allocator = world.caller();
+            assert_eq!(allocator.left(), Some(19));
+            // The sender as bn-2gv writes it: every unit before any dial.
+            let refused = allocator.reserve(&cx, Draw::units(20)).await.err();
+            let bytes = net.handle(sink).bytes_received();
+            // 19 fit, and they reach the peer.
+            let mut units = allocator.reserve(&cx, Draw::units(19)).await.expect("19");
+            let mut stream = net
+                .dial(&cx, sink, Duration::from_secs(5))
+                .await
+                .expect("dial");
+            while units.use_one().is_ok() {
+                stream.write_all(b"x").await.expect("write");
+            }
+            asupersync::time::sleep(cx.now(), Duration::from_millis(10)).await;
+            let bytes_after = net.handle(sink).bytes_received();
+            let ledger = world.ledger();
+            let left = allocator.left();
+            drop(stream);
+            peers.stop(&cx).await;
+            (refused, bytes, bytes_after, ledger, left)
+        });
+    let (refused, bytes, bytes_after, ledger, left) = run.output;
+    let refused = refused.expect("20 of 19 must be refused");
+    assert_eq!(refused.class(), ErrorClass::Refused, "exit 4");
+    assert_eq!(refused.reason(), "ceiling-reached");
+    let message = refused.to_string();
+    assert!(message.contains("19 left"), "{message}");
+    assert!(message.contains("Nothing was recorded"), "{message}");
+    assert_eq!(bytes, 0, "no peer received a byte");
+    assert_eq!(bytes_after, 19);
+    assert_eq!(ledger, 1000);
+    assert_eq!(left, Some(0));
+}
+
+// ---- Two concurrent commands share one block ------------------------------------------
+
+/// A spender that counts its spends and the units they asked for, and can
+/// hold every spend until released.
+#[derive(Debug)]
+struct Counting {
+    inner: StateDirSpender,
+    calls: AtomicU64,
+    units: AtomicU64,
+    hold: Mutex<bool>,
+    held: Condvar,
+    entered: AtomicU64,
+}
+
+impl Counting {
+    const fn new(state: StateDir, hold: bool) -> Self {
+        Self {
+            inner: StateDirSpender(state),
+            calls: AtomicU64::new(0),
+            units: AtomicU64::new(0),
+            hold: Mutex::new(hold),
+            held: Condvar::new(),
+            entered: AtomicU64::new(0),
+        }
+    }
+
+    fn release(&self) {
+        *self.hold.lock().unwrap_or_else(PoisonError::into_inner) = false;
+        self.held.notify_all();
+    }
+}
+
+impl Spender for Counting {
+    fn spend(
+        &self,
+        pass: &Path,
+        request: &SpendRequest<'_>,
+        now: OffsetDateTime,
+    ) -> Result<SpendOutcome, hallpass::Error> {
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        let mut hold = self.hold.lock().unwrap_or_else(PoisonError::into_inner);
+        while *hold {
+            // Hang guard: far above any wait the test makes.
+            let (h, timeout) = self
+                .held
+                .wait_timeout(hold, Duration::from_secs(30))
+                .unwrap_or_else(PoisonError::into_inner);
+            hold = h;
+            assert!(!timeout.timed_out(), "the test never released the spend");
+        }
+        drop(hold);
+        let outcome = self.inner.spend(pass, request, now)?;
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if outcome.refusal.is_none() {
+            self.units.fetch_add(request.amount, Ordering::SeqCst);
+        }
+        Ok(outcome)
+    }
+}
+
+#[test]
+fn two_concurrent_commands_share_one_block_on_the_spend_thread() {
+    let world = World::manual(&pass_text(Some("requests = 5000"), false, ""));
+    let spender = Arc::new(Counting::new(world.state.clone(), true));
+    let allocator = world.allocator(Arc::clone(&spender) as Arc<dyn Spender>, SpendOn::Thread);
+    let rt = runtime::build(RuntimeSettings::new(2)).expect("runtime");
+    let (a, b) = {
+        let (allocator, spender) = (allocator.clone(), Arc::clone(&spender));
+        rt.runtime.block_on(async move {
+            let cx = Cx::current().expect("cx");
+            let first = allocator.clone();
+            let mut a =
+                cx.spawn(move |cx| async move {
+                    first.reserve(&cx, Draw::one()).await.map(|u| u.left())
+                })
+                .expect("spawn");
+            // The first command's block spend is under way (held).
+            while spender.entered.load(Ordering::SeqCst) == 0 {
+                asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
+            }
+            let second = allocator.clone();
+            let mut b = cx
+                .spawn(move |cx| async move {
+                    second.reserve(&cx, Draw::units(3)).await.map(|u| u.left())
+                })
+                .expect("spawn");
+            asupersync::time::sleep(cx.now(), Duration::from_millis(20)).await;
+            spender.release();
+            (a.join(&cx).await.expect("a"), b.join(&cx).await.expect("b"))
+        })
+    };
+    assert_eq!(a, Ok(1));
+    assert_eq!(b, Ok(3));
+    assert_eq!(
+        spender.calls.load(Ordering::SeqCst),
+        1,
+        "one block for both"
+    );
+    assert_eq!(spender.units.load(Ordering::SeqCst), BLOCK);
+    assert_eq!(world.ledger(), BLOCK, "the ledger holds the one block");
+    let status = allocator.status().expect("metered");
+    assert_eq!(status.blocks, 1);
+    assert_eq!(status.drawn, BLOCK);
+    // Both reservations were dropped unused: every unit is back in hand.
+    assert_eq!(status.in_hand, BLOCK);
+    assert_eq!(status.handed, 0);
+    assert_eq!(status.left, Some(5000));
+    drop(allocator);
+    drop(rt);
+}
+
+/// One command of the property test: reservations of these sizes, each
+/// used in full.
+fn commands() -> impl Strategy<Value = Vec<Vec<u64>>> {
+    proptest::collection::vec(proptest::collection::vec(1_u64..40, 1..6), 2..5)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 24, ..ProptestConfig::default() })]
+
+    /// Concurrent commands on the spend thread, in whatever order the
+    /// runtime's workers interleave them: the units drawn from hallpass are
+    /// exactly the blocks spent (the ledger says so), every request sent had
+    /// a unit, and nothing goes past the total.
+    #[test]
+    fn concurrent_commands_draw_exactly_what_the_ledger_records(
+        commands in commands(),
+        total in 20_u64..400,
+        prespent in 0_u64..20,
+    ) {
+        let world = World::manual(&pass_text(Some(&format!("requests = {total}")), false, ""));
+        world.prespend(prespent);
+        let spender = Arc::new(Counting::new(world.state.clone(), false));
+        let allocator = world.allocator(Arc::clone(&spender) as Arc<dyn Spender>, SpendOn::Thread);
+        let rt = runtime::build(RuntimeSettings::new(4)).expect("runtime");
+        let results: Vec<(u64, u64)> = {
+            let allocator = allocator.clone();
+            rt.runtime.block_on(async move {
+                let cx = Cx::current().expect("cx");
+                let mut handles = Vec::new();
+                for sizes in commands {
+                    let allocator = allocator.clone();
+                    handles.push(cx.spawn(move |cx| async move {
+                        let (mut sent, mut refused) = (0_u64, 0_u64);
+                        for size in sizes {
+                            match allocator.reserve(&cx, Draw::units(size)).await {
+                                Ok(mut units) => {
+                                    // A request goes out only after its unit.
+                                    while units.use_one().is_ok() {
+                                        sent += 1;
+                                    }
+                                }
+                                Err(AllocError::CeilingReached { .. }) => refused += 1,
+                                Err(other) => panic!("{other}"),
+                            }
+                            asupersync::time::sleep(cx.now(), Duration::from_micros(50)).await;
+                        }
+                        (sent, refused)
+                    }).expect("spawn"));
+                }
+                let mut out = Vec::new();
+                for mut h in handles {
+                    out.push(h.join(&cx).await.expect("join"));
+                }
+                out
+            })
+        };
+        let sent: u64 = results.iter().map(|r| r.0).sum();
+        let status = allocator.status().expect("metered");
+        let drawn = spender.units.load(Ordering::SeqCst);
+        prop_assert_eq!(world.ledger(), prespent + drawn, "the ledger records exactly the blocks");
+        prop_assert_eq!(status.drawn, drawn);
+        prop_assert_eq!(status.handed, sent, "every sent request had a unit");
+        prop_assert_eq!(status.in_hand + status.handed, drawn);
+        prop_assert!(world.ledger() <= total);
+        prop_assert_eq!(status.left, Some(total - prespent - sent));
+        drop(allocator);
+        drop(rt);
+    }
+
+    /// The book's counts stay consistent under any order of operations.
+    #[test]
+    fn the_book_keeps_its_counts(ops in proptest::collection::vec((0_u8..5, 1_u64..60), 1..80)) {
+        let total = 500;
+        let mut book = Book::new(total, Some(0));
+        let mut ledger = 0_u64;
+        let mut claimed = 0_u64;
+        for (op, n) in ops {
+            match op {
+                0 => { let _ = book.take(n); }
+                1 => claimed += book.claim(n),
+                2 => { let c = claimed.min(n); book.unclaim(c); claimed -= c; }
+                3 => match book.plan(n) {
+                    Plan::Draw(block) => {
+                        prop_assert!(block >= n.min(total - ledger));
+                        prop_assert!(block <= total - ledger);
+                        ledger += block;
+                        book.credit(block, ledger, Some(total));
+                    }
+                    Plan::Short => prop_assert!(n > total - ledger),
+                    Plan::Take => prop_assert!(false, "n > 0"),
+                },
+                _ => book.give_back(n),
+            }
+            prop_assert_eq!(book.in_hand() + book.handed() + claimed, book.drawn());
+            prop_assert_eq!(book.drawn(), ledger);
+            prop_assert_eq!(book.left(), Some(book.in_hand() + total - ledger));
+        }
+    }
+}
+
+#[test]
+fn blocks_are_100_shrinking_to_a_tenth_of_what_is_left() {
+    assert_eq!(block_size(1, 100_000), 100);
+    assert_eq!(block_size(1, 500), 50);
+    assert_eq!(block_size(1, 9), 1);
+    assert_eq!(block_size(20, 500), 50);
+    assert_eq!(
+        block_size(200, 100_000),
+        200,
+        "never less than what is short"
+    );
+    assert_eq!(block_size(5, 3), 3, "never more than what is left");
+}
+
+// ---- No `requests` ceiling: nothing is spent --------------------------------------------
+
+#[test]
+fn a_pass_without_a_requests_ceiling_spends_nothing() {
+    with_cx(|cx| {
+        for ceilings in [None, Some("scans = 10")] {
+            let world = World::manual(&pass_text(ceilings, false, ""));
+            let allocator = world.caller();
+            assert!(!allocator.is_metered());
+            let units = reserve(cx, &allocator, Draw::units(5000)).expect("unmetered");
+            assert!(!units.is_metered());
+            assert_eq!(units.left(), 5000);
+            assert_eq!(allocator.status(), None);
+            assert!(
+                !world.ledger_exists(),
+                "the ledger is untouched (not even created)"
+            );
+        }
+        // No pass at all.
+        let clock = ManualClock::new(datetime!(2030-01-01 00:00:00 UTC)).shared();
+        let gate = Gate::unbound(
+            GateSettings {
+                relay: RelayPolicy::Allow,
+                required: false,
+            },
+            clock.clone(),
+        );
+        let stop = StopController::new(gate.clone(), clock.clone());
+        let allocator = Allocator::start(&gate, &stop, &clock);
+        assert!(!allocator.is_metered());
+    });
+}
+
+// ---- Revocation at a block spend stops originated traffic -----------------------------
+
+#[test]
+fn revocation_found_at_a_block_spend_stops_originated_traffic() {
+    with_cx(|cx| {
+        let world = World::manual(&pass_text(Some("requests = 1000"), false, ""));
+        let allocator = world.caller();
+        let mut first = reserve(cx, &allocator, Draw::one()).expect("first");
+        first.use_one().expect("unit");
+        drop(first);
+        // Work in flight, as a replay would hold.
+        let ticket = world
+            .stop
+            .admit(Work::new(WorkKind::Replay, "replay of flow 1"))
+            .expect("admitted");
+        // The owner revokes. The watch has not looked yet; the next block
+        // spend is the first to see it. Use up the block in hand first.
+        world.edit(&pass_text(Some("requests = 1000"), true, ""));
+        let rest = reserve(cx, &allocator, Draw::units(BLOCK - 1)).expect("in hand");
+        drop(rest);
+        let before = world.ledger();
+        let error = reserve(cx, &allocator, Draw::units(BLOCK + 1)).expect_err("revoked");
+        assert_eq!(error.class(), ErrorClass::Refused, "{error}");
+        assert_eq!(error.reason(), "pass-revoked", "{error}");
+        let interrupted = ticket.check().expect_err("the ticket was stopped");
+        assert_eq!(interrupted.reason, StopReason::PassRevoked);
+        let latched = world.stop.latched().expect("latched");
+        assert_eq!(latched.reason, StopReason::PassRevoked);
+        assert_eq!(world.ledger(), before, "nothing recorded");
+        // New work is refused while latched.
+        assert!(world.stop.admit(Work::new(WorkKind::Send, "send")).is_err());
+    });
+}
+
+// ---- Who draws a unit ---------------------------------------------------------------------
+
+#[test]
+fn a_content_edit_draws_no_unit_and_a_destination_change_draws_one() {
+    assert_eq!(Origin::Generated.units(), 1);
+    assert_eq!(
+        Origin::Relayed {
+            destination_changed: false
+        }
+        .units(),
+        0
+    );
+    assert_eq!(
+        Origin::Relayed {
+            destination_changed: true
+        }
+        .units(),
+        1
+    );
+    with_cx(destination_changes_draw);
+}
+
+fn destination_changes_draw(cx: &Cx) {
+    let world = World::manual(&pass_text(Some("requests = 1000"), false, ""));
+    let allocator = world.caller();
+    // A rule's or the intercept editor's content edit.
+    let edit = reserve(
+        cx,
+        &allocator,
+        Draw::origin(Origin::Relayed {
+            destination_changed: false,
+        }),
+    )
+    .expect("content edit");
+    assert_eq!(edit.left(), 0);
+    drop(edit);
+    assert!(!world.ledger_exists(), "a content edit spends nothing");
+    // `map-remote`, then a destination-changing intercept edit.
+    for _ in 0..2 {
+        let mut unit = reserve(
+            cx,
+            &allocator,
+            Draw::origin(Origin::Relayed {
+                destination_changed: true,
+            }),
+        )
+        .expect("destination change");
+        assert_eq!(unit.left(), 1);
+        unit.use_one().expect("one unit");
+    }
+    let status = allocator.status().expect("metered");
+    assert_eq!(status.handed, 2, "one unit each");
+    assert_eq!(world.ledger(), BLOCK, "drawn as one block");
+}
+
+// ---- Edits of the ceiling while running ----------------------------------------------
+
+#[test]
+fn a_raised_ceiling_is_ignored_until_restart() {
+    with_cx(|cx| {
+        let world = World::manual(&pass_text(Some("requests = 30"), false, ""));
+        let allocator = world.caller();
+        let mut used = 0;
+        while let Ok(mut units) = reserve(cx, &allocator, Draw::one()) {
+            units.use_one().expect("unit");
+            used += 1;
+            assert!(used <= 30, "past the ceiling");
+        }
+        assert_eq!(used, 30);
+        world.edit(&pass_text(Some("requests = 1000"), false, ""));
+        let _ = world.gate.recheck();
+        // A single unit, and a reservation that would fit the raised total.
+        for n in [1, 5] {
+            let error = reserve(cx, &allocator, Draw::units(n)).expect_err("still 30");
+            assert_eq!(error.reason(), "ceiling-reached");
+        }
+        assert_eq!(world.ledger(), 30, "never past the total loaded at start");
+        assert_eq!(allocator.left(), Some(0));
+        assert!(
+            world.stop.latched().is_none(),
+            "a raised ceiling stops nothing"
+        );
+    });
+}
+
+#[test]
+fn a_lowered_ceiling_applies_at_the_next_block_spend() {
+    with_cx(|cx| {
+        let world = World::manual(&pass_text(Some("requests = 1000"), false, ""));
+        let allocator = world.caller();
+        let mut units = reserve(cx, &allocator, Draw::one()).expect("one");
+        units.use_one().expect("unit");
+        drop(units);
+        assert_eq!(world.ledger(), BLOCK);
+        // The owner lowers the total to 150; the watch has not looked yet.
+        world.edit(&pass_text(Some("requests = 150"), false, ""));
+        // The 99 in hand are teapot's already.
+        let mut in_hand = reserve(cx, &allocator, Draw::units(BLOCK - 1)).expect("in hand");
+        while in_hand.use_one().is_ok() {}
+        drop(in_hand);
+        // 60 do not fit under 150 (100 spent): refused at the block spend.
+        let error = reserve(cx, &allocator, Draw::units(60)).expect_err("lowered");
+        assert_eq!(error.reason(), "ceiling-reached", "{error}");
+        assert!(error.to_string().contains("50 left"), "{error}");
+        assert_eq!(world.ledger(), BLOCK, "nothing recorded");
+        // The 50 that are left still can be had.
+        let units = reserve(cx, &allocator, Draw::units(50)).expect("50");
+        assert_eq!(units.left(), 50);
+        assert_eq!(world.ledger(), 150);
+        assert_eq!(allocator.status().expect("metered").total, 150);
+        assert!(world.stop.latched().is_none());
+    });
+}
+
+#[test]
+fn a_comment_only_edit_does_not_stop_spending() {
+    with_cx(|cx| {
+        let world = World::manual(&pass_text(Some("requests = 1000"), false, ""));
+        let allocator = world.caller();
+        drop(reserve(cx, &allocator, Draw::units(BLOCK)).expect("first block"));
+        // An edit the watch has not seen: the next spend's expected digest is
+        // stale, hallpass says `pass-changed`, the gate judges it, the spend is
+        // retried with the new digest.
+        world.edit(&pass_text(
+            Some("requests = 1000"),
+            false,
+            "# reviewed by the owner on 2030-01-01\n",
+        ));
+        let mut more = reserve(cx, &allocator, Draw::units(BLOCK + 1)).expect("comment-only edit");
+        more.use_one().expect("unit");
+        assert!(world.stop.latched().is_none(), "nothing stopped");
+        let current = world.gate.current_pass().expect("pass");
+        assert_eq!(
+            current.digest,
+            hallpass::load(&world.pass).expect("load").digest,
+            "the gate took the edit"
+        );
+    });
+}
+
+#[test]
+fn a_job_at_its_ceiling_is_stopped_and_other_work_is_not() {
+    with_cx(|cx| {
+        let world = World::manual(&pass_text(Some("requests = 10"), false, ""));
+        let allocator = world.caller();
+        let job = JobId(4);
+        let in_job = world
+            .stop
+            .admit(Work::new(WorkKind::Job, "scan").in_job(job))
+            .expect("admit");
+        let other = world
+            .stop
+            .admit(Work::new(WorkKind::Replay, "replay"))
+            .expect("admit");
+        let error = reserve(cx, &allocator, Draw::units(11).in_job(job)).expect_err("11 of 10");
+        assert_eq!(error.reason(), "ceiling-reached");
+        let cut = in_job.check().expect_err("the job stopped");
+        assert_eq!(cut.reason, StopReason::CeilingReached);
+        assert!(other.check().is_ok(), "only the job");
+        assert!(!world.ledger_exists(), "refused without spending");
+    });
+}
+
+#[test]
+fn units_not_used_go_back_and_status_counts_them_as_left() {
+    with_cx(|cx| {
+        let world = World::manual(&pass_text(Some("requests = 1000"), false, ""));
+        world.prespend(7);
+        let allocator = world.caller();
+        assert_eq!(allocator.left(), Some(993));
+        let mut units = reserve(cx, &allocator, Draw::units(20)).expect("20");
+        for _ in 0..5 {
+            units.use_one().expect("unit");
+        }
+        drop(units);
+        let status = allocator.status().expect("metered");
+        // Drawn 99 (a tenth of 993), used 5: 94 in hand, and the ledger's 894
+        // under the total.
+        assert_eq!(status.drawn, 99);
+        assert_eq!(status.in_hand, 94);
+        assert_eq!(status.spent, Some(106));
+        assert_eq!(status.left, Some(988));
+        assert_eq!(world.ledger(), 106);
+    });
+}

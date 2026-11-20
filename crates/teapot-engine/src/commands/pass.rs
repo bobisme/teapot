@@ -108,6 +108,12 @@ pub trait PassCtx: ProjectCtx {
     /// The policy lock: the engine's, or that of the locked engine running
     /// for the project, or an unlocked one.
     fn lock_status(&self) -> LockStatus;
+
+    /// The `requests` units the running engine's allocator can still hand
+    /// out (bn-ppz), or `None` offline, unmetered, or with the ledger unread.
+    fn requests_left(&self) -> Option<u64> {
+        None
+    }
 }
 
 fn process_env() -> Env {
@@ -169,6 +175,10 @@ impl PassCtx for EngineCtx {
 
     fn lock_status(&self) -> LockStatus {
         self.policy.status(pass_in_force(&self.gate))
+    }
+
+    fn requests_left(&self) -> Option<u64> {
+        self.allocator.left()
     }
 }
 
@@ -649,10 +659,18 @@ fn show<C: PassCtx>(
                 .pass
                 .ceilings
                 .iter()
-                .map(|(counter, total)| CeilingInfo {
-                    counter: safe(counter),
-                    total: *total,
-                    spent: tally.as_ref().map(|t| t.spent(counter)),
+                .map(|(counter, total)| {
+                    let spent = tally.as_ref().map(|t| t.spent(counter));
+                    let left = ctx
+                        .requests_left()
+                        .filter(|_| counter == crate::allocator::COUNTER)
+                        .or_else(|| spent.map(|s| total.saturating_sub(s)));
+                    CeilingInfo {
+                        counter: safe(counter),
+                        total: *total,
+                        spent,
+                        left,
+                    }
                 })
                 .collect();
             (
