@@ -162,7 +162,9 @@ impl Command for RequestsSend {
              nothing and spends nothing; the pass is not consulted. If the connection is lost \
              after the request was written, the outcome is unknown (exit 2, reason \
              `outcome-unknown`) and the request is never sent again; a send cut by a \
-             stop exits 4 with the stop's reason; a redirect hop that scope or the \
+             stop exits 4 with the stop's reason, also when the stop fell before a \
+             redirect hop (the message says how many requests were sent and names the \
+             flows); a redirect hop that scope or the \
              pass refuses leaves the first result with a warning, exit 0. Needs a running engine. Recorded in \
              the audit log.\n\n\
              Edits:\n\

@@ -190,6 +190,28 @@ impl World {
     }
 
     /// Accepts the next connection (hang guard [`GUARD`]), reads its
+    /// request head, answers `200` with no body and closes.
+    fn answer_next(&self) -> JoinHandle<()> {
+        let listener = self.origin.try_clone().expect("clone");
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            stream.set_read_timeout(Some(GUARD)).expect("timeout");
+            let mut head = Vec::new();
+            let mut buf = [0_u8; 4096];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => head.extend_from_slice(&buf[..n]),
+                }
+            }
+            let _ = std::io::Write::write_all(
+                &mut stream,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        })
+    }
+
+    /// Accepts the next connection (hang guard [`GUARD`]), reads its
     /// request head, says so on `heard`, and holds the connection without
     /// answering until the engine drops it.
     fn hold_next(&self, heard: mpsc::Sender<Vec<u8>>) -> JoinHandle<()> {
@@ -382,4 +404,44 @@ fn a_requests_send_and_a_flows_replay_cut_by_teapot_stop_exit_4_with_the_stop_re
         Some(2),
         "one flow for the cut replay, none for the rest: {value:#}"
     );
+}
+
+#[test]
+fn a_times_5_replay_a_stop_ended_exits_4_with_the_reason_the_count_and_the_flows() {
+    let w = World::new();
+    w.write_pass(&[], "as approved");
+    w.start();
+    let (exit, value) = w.json(&["scope", "add", "127.0.0.1"]);
+    assert_eq!(exit, 0, "{value:#}");
+    let url = format!("http://127.0.0.1:{}/order", w.port);
+    // The first send, to have a flow to replay.
+    let first = w.answer_next();
+    let (exit, value) = w.json(&["requests", "send", "GET", &url]);
+    assert_eq!(exit, 0, "{value:#}");
+    first.join().expect("origin");
+    let (exit, value) = w.json(&["flows", "list"]);
+    assert_eq!(exit, 0, "{value:#}");
+    let id = value["flows"][0]["id"].to_string();
+
+    // Replay five times: the first copy is answered, the second is cut, so
+    // the batch ends after two requests and the rest are never sent. A stop
+    // that falls between two requests takes the same exit (a lab test pins
+    // that case: the gap is too narrow to hit from outside).
+    let answered = w.answer_next();
+    let (heard, heard_rx) = mpsc::channel();
+    let replay = w.spawn(&["flows", "replay", &id, "--times", "5"]);
+    answered.join().expect("origin");
+    let origin = w.hold_next(heard);
+    heard_rx
+        .recv_timeout(GUARD)
+        .expect("the second copy arrived");
+    let (exit, value) = w.json(&["stop"]);
+    assert_eq!(exit, 0, "{value:#}");
+    let (exit, value) = envelope(&finish(replay));
+    assert_eq!(exit, 4, "{value:#}");
+    assert_eq!(value["error"]["reason"], "operator", "{value:#}");
+    let message = value["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("2 requests sent (flow "), "{value:#}");
+    origin.join().expect("origin");
+    assert!(w.nothing_connected(), "nothing more was sent");
 }

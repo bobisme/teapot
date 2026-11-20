@@ -89,6 +89,8 @@ const STAGING: &str = "staging.example.test";
 const SLOW: &str = "slow.example.test";
 /// Listed: answers each request after [`LONG_THINK`].
 const LONG: &str = "long.example.test";
+/// Answers from the slow peer; its third lookup takes 2 s (bn-11ry).
+const GAP: &str = "gap.example.test";
 /// Listed: accepts, reads, never answers.
 const SILENT: &str = "silent.example.test";
 /// Listed: accepts and never reads (its receive window fills).
@@ -209,6 +211,14 @@ fn world(pki: &Pki) -> (VirtualNet, ScriptedResolver) {
         .script(STAGING, [Step::answer(ip(STAGING_IP))])
         .script(SLOW, [Step::answer(ip(SLOW_IP))])
         .script(LONG, [Step::answer(ip(LONG_IP))])
+        .script(
+            GAP,
+            [
+                Step::answer(ip(SLOW_IP)),
+                Step::answer(ip(SLOW_IP)),
+                Step::answer(ip(SLOW_IP)).after(Duration::from_secs(2)),
+            ],
+        )
         .script(SILENT, [Step::answer(ip(SILENT_IP))])
         .script(SINK, [Step::answer(ip(SINK_IP))])
         .script(THIRD, [Step::answer(ip(THIRD_IP))]);
@@ -888,6 +898,9 @@ fn reason_of(error: &SendError) -> String {
 enum Cut {
     /// `teapot stop` at 3.0 s, while the third request waits on the slow peer.
     Operator,
+    /// `teapot stop` after the second request answered and before the third
+    /// was written (bn-11ry).
+    Between,
     /// `revoked = true` written at 2.1 s; the pass watch finds it.
     Revoked,
     /// `valid_until` moved to 7 s at 4.5 s, while the second request waits
@@ -899,13 +912,14 @@ impl Cut {
     const fn target(self) -> (&'static str, &'static str) {
         match self {
             Self::Operator | Self::Revoked => (SLOW, SLOW_IP),
+            Self::Between => (GAP, SLOW_IP),
             Self::WindowEnd => (LONG, LONG_IP),
         }
     }
 
     const fn reasons(self) -> &'static [StopReason] {
         match self {
-            Self::Operator => &[StopReason::Operator],
+            Self::Operator | Self::Between => &[StopReason::Operator],
             Self::Revoked => &[StopReason::PassRevoked],
             Self::WindowEnd => &[StopReason::WindowEnding, StopReason::PassExpired],
         }
@@ -944,7 +958,7 @@ const TIMES: u32 = 5;
 fn batch_cut(seed: u64, cut: Cut, capture: bool) -> LabRun<Ran<BatchTrace>> {
     let setup = Setup {
         capture,
-        ..Setup::new(RelayPolicy::Block, scope(&[SLOW, LONG]), "")
+        ..Setup::new(RelayPolicy::Block, scope(&[SLOW, LONG, GAP]), "")
     };
     let (host, ip) = cut.target();
     let (run, _net) = run(seed, &setup, move |cx, ctl| async move {
@@ -958,6 +972,12 @@ fn batch_cut(seed: u64, cut: Cut, capture: bool) -> LabRun<Ran<BatchTrace>> {
         match cut {
             Cut::Operator => {
                 sleep(cx.now(), Duration::from_millis(3_000)).await;
+                ctl.stop.stop(StopReason::Operator, "teapot stop");
+            }
+            Cut::Between => {
+                // Two requests answered by 2.6 s; the third waits on its
+                // lookup until 4.6 s.
+                sleep(cx.now(), Duration::from_millis(3_500)).await;
                 ctl.stop.stop(StopReason::Operator, "teapot stop");
             }
             Cut::Revoked => {
@@ -1068,7 +1088,7 @@ fn assert_batch_cut(cut: Cut, ran: &Ran<BatchTrace>) {
     // Right after: an operator stop admits new work at once; a pass stop
     // refuses it and nothing reaches the peer.
     match cut {
-        Cut::Operator => {
+        Cut::Operator | Cut::Between => {
             assert_eq!(t.after, None, "{t:?}");
             assert_eq!(t.peer_after, n + 1);
         }
@@ -1092,6 +1112,22 @@ fn an_operator_stop_during_a_times_5_replay_ends_it_and_nothing_new_is_sent() {
         let hops = &run.output.out.hops;
         assert_eq!(hops.len(), 3, "seed {seed}: {hops:?}");
         assert_eq!(hops[2].stopped, Some(StopReason::Operator));
+    }
+}
+
+#[test]
+fn a_stop_between_requests_2_and_3_of_a_times_5_replay_ends_it_with_nothing_more_sent() {
+    for seed in 0..3 {
+        let run = batch_cut(seed, Cut::Between, false);
+        assert_batch_cut(Cut::Between, &run.output);
+        let t = &run.output.out;
+        assert_eq!(t.hops.len(), 2, "seed {seed}: {t:?}");
+        assert!(t.hops.iter().all(|h| h.complete), "seed {seed}: {t:?}");
+        assert_eq!(
+            t.ended_by.as_deref(),
+            Some("operator"),
+            "seed {seed}: {t:?}"
+        );
     }
 }
 
@@ -1865,7 +1901,6 @@ fn a_stop_cuts_an_intercept_edited_request_waiting_on_a_silent_peer() {
 }
 
 #[test]
-#[ignore = "bn-3e5: a relayed edited request cut by a stop after its bytes were written ends in state `error`, not `interrupted` as the stop path asks (stop.rs, step 4): `Exchange::abort` picks `error` outside the stream phases"]
 fn a_stop_cut_intercept_edited_request_is_recorded_interrupted() {
     let (ran, _net) = stop_after_intercept_resume(83, true);
     assert_eq!(
