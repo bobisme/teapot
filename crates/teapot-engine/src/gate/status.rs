@@ -5,10 +5,10 @@
 //! Owner: bn-3e1.
 
 use std::collections::BTreeMap;
-use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, PoisonError};
 
-use hallpass::stamp;
+use hallpass::{LoadedPass, stamp};
 use serde::Serialize;
 
 use super::decide::{Gate, GateSettings, State, Stop, Waiting};
@@ -98,6 +98,28 @@ pub struct GateStatus {
 }
 
 impl Gate {
+    /// The pass loaded at start, which bounds every answer for the engine's
+    /// life (bn-2sh: `pass show` compares it with the file on disk, `pass
+    /// check` asks the live gate). `None` when no pass is
+    /// attached or the named pass could not be loaded.
+    #[must_use]
+    pub fn start_pass(&self) -> Option<Arc<LoadedPass>> {
+        match &*self.lock() {
+            State::Bound(bound) => Some(Arc::clone(&bound.start)),
+            _ => None,
+        }
+    }
+
+    /// The latest valid pass the watch applied (the start pass until a
+    /// narrowing edit is applied). `None` as for [`Gate::start_pass`].
+    #[must_use]
+    pub fn current_pass(&self) -> Option<Arc<LoadedPass>> {
+        match &*self.lock() {
+            State::Bound(bound) => Some(Arc::clone(&bound.current)),
+            _ => None,
+        }
+    }
+
     /// The report.
     #[must_use]
     pub fn status(&self) -> GateStatus {

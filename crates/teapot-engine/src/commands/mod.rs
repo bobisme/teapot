@@ -65,8 +65,15 @@ pub type Register<C> = fn(&mut Registry<C>) -> Result<(), RegistryError>;
 pub const OFFLINE: &[Register<Offline>] = &[
     // bn-6vy: proxy status (reports "not running"), version.
 
-    // bn-2sh: pass show, pass check, hosts list.
-
+    // bn-2sh: pass attach|show|detach|check, hosts add|remove|list|suggest (the mutating ones are `.offline()`).
+    Registry::register::<teapot_api::commands::pass::PassAttach>,
+    Registry::register::<teapot_api::commands::pass::PassShow>,
+    Registry::register::<teapot_api::commands::pass::PassDetach>,
+    Registry::register::<teapot_api::commands::pass::PassCheck>,
+    Registry::register::<teapot_api::commands::hosts::HostsAdd>,
+    Registry::register::<teapot_api::commands::hosts::HostsRemove>,
+    Registry::register::<teapot_api::commands::hosts::HostsList>,
+    Registry::register::<teapot_api::commands::hosts::HostsSuggest>,
     // bn-p77: ca show|export|install|regenerate (regenerate is `.offline()`).
     Registry::register::<teapot_api::commands::ca::CaShow>,
     Registry::register::<teapot_api::commands::ca::CaExport>,
@@ -97,6 +104,15 @@ pub const OFFLINE: &[Register<Offline>] = &[
 pub const ENGINE: &[Register<EngineCtx>] = &[
     // bn-6vy: proxy status, proxy stop, version.
 
+    // bn-2sh: pass attach|show|detach|check, hosts add|remove|list|suggest.
+    Registry::register::<teapot_api::commands::pass::PassAttach>,
+    Registry::register::<teapot_api::commands::pass::PassShow>,
+    Registry::register::<teapot_api::commands::pass::PassDetach>,
+    Registry::register::<teapot_api::commands::pass::PassCheck>,
+    Registry::register::<teapot_api::commands::hosts::HostsAdd>,
+    Registry::register::<teapot_api::commands::hosts::HostsRemove>,
+    Registry::register::<teapot_api::commands::hosts::HostsList>,
+    Registry::register::<teapot_api::commands::hosts::HostsSuggest>,
     // bn-p77 (wired by bn-1du): ca show|export|install|regenerate.
     Registry::register::<teapot_api::commands::ca::CaShow>,
     Registry::register::<teapot_api::commands::ca::CaExport>,
