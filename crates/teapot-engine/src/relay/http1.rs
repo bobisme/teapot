@@ -1,3 +1,1397 @@
 //! The request and response loop, `Expect: 100-continue`, pipelining in order.
 //!
+//! [`serve_http1`] serves one client stream: plain HTTP/1 from the dispatcher,
+//! or (bn-3cn) the decrypted stream of an intercepted `CONNECT`. It owns the
+//! two sockets and the two `MessageReader`s and performs what the pipeline's
+//! sans-I/O [`Exchange`] asks for, one exchange per request, in order:
+//!
+//! 1. Wait for the first byte of a request: the header timeout for the
+//!    connection's first request, the idle keep-alive timeout after that.
+//!    End of stream here is a clean end.
+//! 2. Feed client events to the exchange while it wants the request (head
+//!    within the header timeout from its first byte, then the body with the
+//!    idle timeout on every read). A `CONNECT` head goes to the tunnel seam
+//!    instead (bn-3cn).
+//! 3. On [`Action::Dial`]: the gate's request-level check on the final
+//!    request ([`Gate::permit_for`], every wire name), then
+//!    [`Connector::connect_for`] with that permit, so the address check (and
+//!    the loop guard in front of it) sees every name; the pool gives back an
+//!    idle connection only for an address just admitted. The client is
+//!    watched throughout.
+//! 4. Write what the exchange writes upstream; read the response (head
+//!    within the upstream response timeout from the last write, then the
+//!    upstream idle timeout on every read), watching the client; write what
+//!    the exchange writes to the client. A streamed request body and the
+//!    response are read together, so an interim `100` (or an early final
+//!    answer) reaches the client before the body is read.
+//! 5. On [`Action::Finish`]: the upstream goes back to the pool only when the
+//!    exchange says so and nothing was read past the response; the client
+//!    connection reads the next request only when the exchange says so.
+//!    Pipelined requests wait in the client's pending bytes (bounded,
+//!    [`ConnSettings::max_pipelined`]) and run strictly one after another:
+//!    the next exchange starts after the last one finished, so responses
+//!    never interleave.
+//!
+//! # Failures
+//!
+//! - A client that goes away (end of stream, an error, a write that fails)
+//!   ends the exchange ([`Input::ClientGone`]); returning drops the upstream
+//!   stream, which closes the upstream connection.
+//! - A timeout becomes [`Input::Abort`] with a `504` (upstream) or `408`
+//!   (client) from [`super::local_reply`], written only when the client has
+//!   received nothing yet.
+//! - An upstream that closes or resets: the reader's `close` reports a
+//!   cut-short head or body; nothing at all is [`Input::UpstreamClosed`],
+//!   except on a pooled connection that had answered nothing, where the
+//!   request is sent once more on a fresh connection when
+//!   `upstream::pool::may_retry_on_fresh` allows it (the fresh connection is
+//!   admitted again).
+//! - Cancellation (`Interrupted` from any read or write: shutdown) ends at
+//!   once; the flow's end is recorded if the store takes it without waiting.
+//!
+//! Nothing is spawned: the client watch, the timers and both sides are polled
+//! in the connection's own task (`super::client_watch`), so with
+//! `RegionMode::Shared` there is no task to cancel when the connection ends.
+//!
+//! # Capture
+//!
+//! Each flow gets its own `FlowCapture` (the recorder plus the event bus,
+//! bn-32s) with a sender from `ConnContext::capture_sender`;
+//! every capture action is recorded before the next action is performed,
+//! bounded by the capture give-up timer (`RelayTimeouts::capture_give_up`).
+//! the capture publishes each record's transition on the bus after it.
+//!
 //! Owner: bn-2g9.
+
+use std::future::Future;
+use std::io;
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use asupersync::Cx;
+use asupersync::io::AsyncWriteExt as _;
+use asupersync::types::Time;
+use teapot_core::codec::event::Event;
+use teapot_core::codec::head::Head;
+use teapot_core::codec::limits::Limits;
+use teapot_core::codec::reader::{MessageReader, Step as ReadStep};
+use teapot_core::codec::serialize::NextHop;
+use teapot_core::flow::{ConnectionFacts, Destination, FlowState, Provenance, Timing};
+use teapot_core::names::canonical::{WireHost, canonicalize_server_name};
+use teapot_store::budget::CaptureHandle;
+use teapot_store::queue::Sender;
+
+use super::client_watch::{Watch, Watched, watched};
+use super::local_reply;
+use super::loop_guard::LoopGuard;
+use super::timeouts::{remaining, secs};
+use crate::capture::flow::FlowCapture;
+use crate::clock::SharedClock;
+use crate::connect::{self, ConnectEnv, ConnectRequest, InnerConn, InnerHttp};
+use crate::dispatch::{ConnContext, ConnSettings, Ended, Failure, TimeoutKind};
+use crate::gate::{Gate, Permit};
+use crate::obs::counters::{FlowOutcome, OpenGuard};
+use crate::obs::mask;
+use crate::pipeline::capture::CaptureEvent;
+use crate::pipeline::capture::CaptureSource;
+use crate::pipeline::driver::{
+    Action, After, ConnectFailure, DialRequest, Exchange, ExchangeParts, Finish, Input, Upstream,
+    Want,
+};
+use crate::pipeline::gate::{GateQuery, Refusal as PipelineRefusal, RequestGate};
+use crate::pipeline::headers_phase::BodyLimits;
+use crate::pipeline::provenance::{FlowProvenance, ListenerRole};
+use crate::pipeline::stage::Stages;
+use crate::stream::{
+    ClientGone, ConnStream, Position, ReadVerdict, classify_read_error, is_cancelled, read_some,
+    write_all,
+};
+use crate::tls::client_config::UpstreamTls;
+use crate::tls::verify::InsecurePolicy;
+use crate::upstream::connector::{
+    ConnectErrorKind, Connected, Connector, ConnectorParts, ConnectorSettings, Target, TlsRecord,
+};
+use crate::upstream::dial::Dial;
+use crate::upstream::gate_hook::{Admission, Admit};
+use crate::upstream::pool::{RetryCheck, is_idempotent, may_retry_on_fresh};
+use crate::upstream::resolve::Resolve;
+
+/// Bytes read from a socket in one call.
+const READ_CHUNK: usize = 16 * 1024;
+/// Most request bytes kept for a retry on a fresh connection; a longer
+/// request is not retried.
+const RETRY_KEEP: usize = 64 * 1024;
+
+/// What the proxy loop knows about the client connection it serves.
+#[derive(Debug, Clone)]
+pub struct ConnInfo {
+    /// The connection's facts; every flow read from it carries them. bn-3cn
+    /// sets `connect_authority` and `client_tls` for an intercepted stream.
+    pub facts: ConnectionFacts,
+    /// Which listener the client came in on: decides relayed or originated.
+    pub role: ListenerRole,
+    /// Bytes already read from the stream (the dispatcher's peek, or what
+    /// the `CONNECT` reader read past the TLS handshake), in order.
+    pub first: Vec<u8>,
+    /// The stream is already inside a `CONNECT` tunnel: a `CONNECT` in it
+    /// is refused, not tunnelled again.
+    pub inside_tunnel: bool,
+}
+
+/// The proxy loop as `connect`'s [`InnerHttp`]: serves the stream inside an
+/// intercepted (or plain) tunnel.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Http1Loop;
+
+impl InnerHttp for Http1Loop {
+    fn serve_http1<'a, S, R, D>(
+        &'a self,
+        cx: &'a Cx,
+        ctx: &'a ConnContext<R, D>,
+        stream: S,
+        conn: InnerConn,
+    ) -> impl Future<Output = Ended> + Send + 'a
+    where
+        S: ConnStream,
+        R: Resolve + 'static,
+        D: Dial,
+    {
+        let info = ConnInfo {
+            facts: conn.facts,
+            role: match conn.provenance {
+                Provenance::Relayed => ListenerRole::Main,
+                Provenance::Originated => ListenerRole::Unknown,
+            },
+            first: Vec::new(),
+            inside_tunnel: true,
+        };
+        async move {
+            // Boxed: this loop runs inside `connect::serve`'s future.
+            match Box::pin(serve_requests(cx, ctx, stream, info)).await {
+                Served::Ended(ended) => ended,
+                // `inside_tunnel` answers a `CONNECT` itself; never here.
+                Served::Connect(_) => Ended::Failed(Failure::Unusable("connect-inside-tunnel")),
+            }
+        }
+    }
+}
+
+/// The store as `connect`'s capture source.
+struct CtxCapture<'a>(Option<&'a CaptureHandle>);
+
+impl CaptureSource for CtxCapture<'_> {
+    type Sink = Sender;
+
+    fn flow_sink(&self) -> Option<Sender> {
+        self.0.and_then(CaptureHandle::sender)
+    }
+}
+
+/// What the proxy loop dials with: the gate, teapot's own listeners (for the
+/// loop guard), upstream TLS and the connector's bounds.
+#[derive(Debug, Clone)]
+pub struct RelayParts {
+    /// The gate.
+    pub gate: Arc<Gate>,
+    /// The listeners a request must not reach (`super::loop_guard`).
+    pub listeners: Vec<std::net::SocketAddr>,
+    /// Upstream TLS; `None` refuses `https` targets.
+    pub tls: Option<UpstreamTls>,
+    /// `enforced` and the pool bounds; the timeouts come from
+    /// [`ConnSettings::upstream_timeout`].
+    pub connector: ConnectorSettings,
+}
+
+impl RelayParts {
+    /// Parts with no TLS and default connector bounds.
+    #[must_use]
+    pub fn new(gate: Arc<Gate>, listeners: Vec<std::net::SocketAddr>) -> Self {
+        Self {
+            gate,
+            listeners,
+            tls: None,
+            connector: ConnectorSettings::default(),
+        }
+    }
+
+    /// The connector: admits through the loop guard and the gate, connects
+    /// within `settings.upstream_timeout` (one attempt at most the default
+    /// attempt bound).
+    #[must_use]
+    pub fn connector<R: Resolve, D: Dial>(
+        self,
+        clock: &SharedClock,
+        resolver: &Arc<R>,
+        dialer: &Arc<D>,
+        settings: &ConnSettings,
+    ) -> Connector<R, D> {
+        let admit: Arc<dyn Admit> = Arc::new(LoopGuard::new(
+            Arc::clone(&self.gate) as Arc<dyn Admit>,
+            self.listeners,
+        ));
+        let overall = settings.upstream_timeout;
+        Connector::new(ConnectorParts {
+            resolver: Arc::clone(resolver),
+            dialer: Arc::clone(dialer),
+            admit,
+            tls: self.tls,
+            insecure: InsecurePolicy::strict(),
+            clock: clock.clone(),
+            settings: ConnectorSettings {
+                overall_timeout: overall,
+                attempt_timeout: self.connector.attempt_timeout.min(overall),
+                ..self.connector
+            },
+        })
+    }
+}
+
+impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
+    /// The context with `parts`' gate and a connector built from them.
+    #[must_use]
+    pub fn with_relay(self, parts: RelayParts) -> Self {
+        let gate = Arc::clone(&parts.gate);
+        let connector = parts.connector(&self.clock, &self.resolver, &self.dialer, &self.settings);
+        Self {
+            gate,
+            connector: Arc::new(connector),
+            ..self
+        }
+    }
+}
+
+/// Serves HTTP/1 on `client` until the connection ends (module docs). The
+/// entry point for the dispatcher and for bn-3cn's intercepted streams.
+pub async fn serve_http1<S, R, D>(
+    cx: &Cx,
+    ctx: &ConnContext<R, D>,
+    client: S,
+    info: ConnInfo,
+) -> Ended
+where
+    S: ConnStream,
+    R: Resolve + 'static,
+    D: Dial,
+{
+    match serve_requests(cx, ctx, client, info).await {
+        Served::Ended(ended) => ended,
+        Served::Connect(c) => {
+            let ConnectHead {
+                client,
+                head,
+                leftover,
+                facts,
+                role,
+            } = *c;
+            // Boxed: `connect::serve` with the inner loop is a large future,
+            // kept off the connection task's stack.
+            Box::pin(hand_off(cx, ctx, client, *head, leftover, facts, role)).await
+        }
+    }
+}
+
+/// How [`serve_requests`] ended.
+enum Served<S> {
+    Ended(Ended),
+    Connect(Box<ConnectHead<S>>),
+}
+
+/// A `CONNECT` read on the main stream, with the stream to hand off.
+struct ConnectHead<S> {
+    client: S,
+    head: Box<Head>,
+    leftover: Vec<u8>,
+    facts: ConnectionFacts,
+    role: ListenerRole,
+}
+
+/// The request loop without the `CONNECT` hand-off. The tunnel's inner loop
+/// enters here: calling [`serve_http1`] from inside `connect::serve` would
+/// instantiate it for ever-deeper stream types.
+async fn serve_requests<S, R, D>(
+    cx: &Cx,
+    ctx: &ConnContext<R, D>,
+    client: S,
+    info: ConnInfo,
+) -> Served<S>
+where
+    S: ConnStream,
+    R: Resolve + 'static,
+    D: Dial,
+{
+    let mut conn = Http1 {
+        cx,
+        ctx,
+        client,
+        facts: info.facts,
+        role: info.role,
+        reader: MessageReader::requests(Limits::default()),
+        pending: info.first,
+        client_ended: false,
+        inside_tunnel: info.inside_tunnel,
+    };
+    match conn.run().await {
+        RunEnd::Ended(Ended::Clean) => {
+            // A clean end shuts the stream down (`close_notify` inside TLS).
+            let limit = ctx.settings.idle_timeout;
+            let _ = asupersync::time::timeout(cx.now(), limit, conn.client.shutdown()).await;
+            Served::Ended(Ended::Clean)
+        }
+        RunEnd::Ended(ended) => Served::Ended(ended),
+        RunEnd::Connect(head) => {
+            let Http1 {
+                client,
+                facts,
+                role,
+                pending,
+                ..
+            } = conn;
+            Served::Connect(Box::new(ConnectHead {
+                client,
+                head,
+                leftover: pending,
+                facts,
+                role,
+            }))
+        }
+    }
+}
+
+/// A `CONNECT` head: the connection is `connect::serve`'s from here, with
+/// the bytes read past the head.
+async fn hand_off<S, R, D>(
+    cx: &Cx,
+    ctx: &ConnContext<R, D>,
+    client: S,
+    head: Head,
+    leftover: Vec<u8>,
+    facts: ConnectionFacts,
+    role: ListenerRole,
+) -> Ended
+where
+    S: ConnStream,
+    R: Resolve + 'static,
+    D: Dial,
+{
+    let capture = CtxCapture(ctx.capture.as_ref());
+    let env = ConnectEnv {
+        gate: &ctx.gate,
+        tunnels: &*ctx.connector,
+        interception: &ctx.interception,
+        inner: &Http1Loop,
+        capture: &capture,
+    };
+    let request = head.into_request(Timing::starting(ctx.clock.now_utc()));
+    let provenance = match role {
+        ListenerRole::Main => Provenance::Relayed,
+        ListenerRole::Job(_) | ListenerRole::Unknown => Provenance::Originated,
+    };
+    let outcome = connect::serve(
+        cx,
+        ctx,
+        &env,
+        client,
+        ConnectRequest {
+            request,
+            leftover,
+            facts,
+            provenance,
+        },
+    )
+    .await;
+    tracing::debug!(route = ?outcome.route, "connect ended");
+    outcome.ended
+}
+
+/// How the request loop ended.
+enum RunEnd {
+    Ended(Ended),
+    /// A `CONNECT` head, to hand off.
+    Connect(Box<Head>),
+}
+
+/// What ended an exchange early, for the counters and the connection's end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Cause {
+    None,
+    ClientGone,
+    TimedOut(TimeoutKind),
+    Refused,
+    Upstream(String),
+    Cancelled,
+}
+
+/// After an exchange.
+enum Next {
+    Again,
+    End(Ended),
+    Connect(Box<Head>),
+}
+
+/// One input, or the end of the exchange without one.
+enum Got {
+    Input(Input),
+    /// Shutdown: a read or write gave `Interrupted`.
+    Cancelled,
+    /// The header timeout ran out inside a head.
+    HeadTimeout,
+    /// A `CONNECT` head (bn-3cn's).
+    Connect(Box<Head>),
+}
+
+/// The upstream side of one exchange.
+struct Leg<St> {
+    conn: Connected<St>,
+    reader: MessageReader,
+    pending: Vec<u8>,
+    /// The upstream ended its stream, or a read or write on it failed.
+    eof: bool,
+    /// A read or write failed: never reuse.
+    broken: bool,
+    /// Any response byte arrived.
+    got_bytes: bool,
+    _open: OpenGuard,
+}
+
+impl<St> Leg<St> {
+    const fn reusable(&self) -> bool {
+        !self.eof
+            && !self.broken
+            && self.pending.is_empty()
+            && self.reader.is_paused()
+            && self.reader.read_ahead_len() == 0
+    }
+}
+
+/// One exchange in flight.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about one exchange, each read in one place"
+)]
+struct Flight<St> {
+    ex: Exchange,
+    recorder: FlowCapture<Sender>,
+    leg: Option<Leg<St>>,
+    dial: Option<DialRequest>,
+    target: Option<Target>,
+    permit: Option<Permit>,
+    method: Vec<u8>,
+    finish: Option<Finish>,
+    head_seen: bool,
+    head_since: Time,
+    resp_since: Time,
+    resp_head_seen: bool,
+    written: Vec<u8>,
+    written_total: u64,
+    body_consumed: u64,
+    retried: bool,
+    client_failed: bool,
+    cause: Cause,
+}
+
+struct Http1<'a, S, R, D: Dial> {
+    cx: &'a Cx,
+    ctx: &'a ConnContext<R, D>,
+    client: S,
+    facts: ConnectionFacts,
+    role: ListenerRole,
+    reader: MessageReader,
+    /// Client bytes read and not yet fed to `reader`, in order.
+    pending: Vec<u8>,
+    /// The client ended its stream (or a read failed).
+    client_ended: bool,
+    /// Already inside a `CONNECT` tunnel.
+    inside_tunnel: bool,
+}
+
+impl<S, R, D> Http1<'_, S, R, D>
+where
+    S: ConnStream,
+    R: Resolve + 'static,
+    D: Dial,
+{
+    const fn settings(&self) -> ConnSettings {
+        self.ctx.settings
+    }
+
+    async fn run(&mut self) -> RunEnd {
+        let mut wait = (self.settings().header_timeout, TimeoutKind::Header);
+        loop {
+            if self.pending.is_empty() {
+                if self.client_ended {
+                    return RunEnd::Ended(Ended::Clean);
+                }
+                if let Err(ended) = self.first_byte(wait).await {
+                    return RunEnd::Ended(ended);
+                }
+            }
+            match self.exchange().await {
+                Next::Again => wait = (self.settings().idle_timeout, TimeoutKind::Idle),
+                Next::End(ended) => return RunEnd::Ended(ended),
+                Next::Connect(head) => return RunEnd::Connect(head),
+            }
+        }
+    }
+
+    /// Waits for the first byte of the next request.
+    async fn first_byte(&mut self, (limit, kind): (Duration, TimeoutKind)) -> Result<(), Ended> {
+        let mut chunk = vec![0_u8; READ_CHUNK];
+        let read = read_some(&mut self.client, &mut chunk);
+        match asupersync::time::timeout(self.cx.now(), limit, read).await {
+            Err(_) if self.cx.is_cancel_requested() => Err(Ended::Cancelled),
+            Err(_) => Err(Ended::Timeout(kind)),
+            Ok(Ok(0)) => Err(Ended::Clean),
+            Ok(Ok(n)) => {
+                self.pending.extend_from_slice(&chunk[..n]);
+                Ok(())
+            }
+            Ok(Err(e)) => Err(read_ended(&e, Position::Boundary)),
+        }
+    }
+
+    // ----- one exchange ----------------------------------------------------
+
+    async fn exchange(&mut self) -> Next {
+        let ctx = self.ctx;
+        let now = self.cx.now();
+        let parts = ExchangeParts {
+            clock: ctx.clock.clone(),
+            facts: self.facts.clone(),
+            provenance: FlowProvenance::from_listener(self.role),
+            stages: Stages::default(),
+            gate: Arc::clone(&ctx.gate) as Arc<dyn RequestGate>,
+            limits: BodyLimits::default(),
+            next_hop: NextHop::Origin,
+            started_at: ctx.clock.now_utc(),
+        };
+        let mut fl = Flight {
+            ex: Exchange::new(parts),
+            recorder: FlowCapture::new(
+                ctx.capture_sender(),
+                Arc::clone(&ctx.capture_counters),
+                &ctx.bus,
+            ),
+            leg: None,
+            dial: None,
+            target: None,
+            permit: None,
+            method: Vec::new(),
+            finish: None,
+            head_seen: false,
+            head_since: now,
+            resp_since: now,
+            resp_head_seen: false,
+            written: Vec::new(),
+            written_total: 0,
+            body_consumed: 0,
+            retried: false,
+            client_failed: false,
+            cause: Cause::None,
+        };
+        loop {
+            let got = match fl.ex.wants() {
+                Want::Nothing => break,
+                Want::Request => self.request_input(&mut fl).await,
+                Want::Connection => self.connect_input(&mut fl).await,
+                Want::Response => self.response_input(&mut fl, false).await,
+                Want::RequestOrResponse => self.response_input(&mut fl, true).await,
+            };
+            let input = match got {
+                Got::Input(input) => input,
+                Got::Cancelled => return self.cancelled(&mut fl).await,
+                Got::HeadTimeout => return self.head_timeout().await,
+                Got::Connect(head) if !self.inside_tunnel => return Next::Connect(head),
+                Got::Connect(_) => return self.connect_inside_tunnel().await,
+            };
+            let mut actions = fl.ex.handle(input);
+            loop {
+                match self.perform(&mut fl, actions).await {
+                    Err(()) => return self.cancelled(&mut fl).await,
+                    Ok(Some(follow)) if fl.ex.wants() != Want::Nothing => {
+                        actions = fl.ex.handle(follow);
+                    }
+                    Ok(_) => break,
+                }
+            }
+        }
+        self.finished(fl).await
+    }
+
+    /// The exchange is over: count it, settle both connections.
+    async fn finished(&mut self, mut fl: Flight<D::Stream>) -> Next {
+        let finish = fl.finish.unwrap_or(Finish {
+            state: FlowState::Error,
+            client: After::Close,
+            upstream: After::Close,
+        });
+        let had_upstream = fl.leg.is_some() || fl.retried;
+        self.ctx
+            .counters
+            .flow(outcome(&fl.cause, finish.state, had_upstream));
+        tracing::debug!(
+            connection = ?self.facts.id,
+            flow = ?fl.recorder.flow(),
+            state = ?finish.state,
+            "exchange finished"
+        );
+        let leg = fl.leg.take();
+        if finish.client == After::Tunnel
+            && let Some(leg) = leg
+        {
+            return Next::End(self.tunnel(leg).await);
+        }
+        if let Some(leg) = leg
+            && finish.upstream == After::Reuse
+            && leg.reusable()
+        {
+            self.ctx.connector.release(leg.conn);
+        }
+        if finish.client == After::Reuse
+            && fl.cause == Cause::None
+            && !fl.client_failed
+            && self.reader.resume()
+        {
+            return Next::Again;
+        }
+        Next::End(ended_for(&fl.cause, finish.state))
+    }
+
+    // ----- the request side -------------------------------------------------
+
+    async fn request_input(&mut self, fl: &mut Flight<D::Stream>) -> Got {
+        let mut chunk = vec![0_u8; READ_CHUNK];
+        loop {
+            if let Some(got) = self.feed_request(fl) {
+                return got;
+            }
+            if self.client_ended {
+                return self.client_closed(fl);
+            }
+            let limit = if fl.head_seen {
+                Some(self.settings().idle_timeout)
+            } else {
+                remaining(self.cx, fl.head_since, self.settings().header_timeout)
+            };
+            let Some(limit) = limit else {
+                return Got::HeadTimeout;
+            };
+            let read = read_some(&mut self.client, &mut chunk);
+            match asupersync::time::timeout(self.cx.now(), limit, read).await {
+                Err(_) if self.cx.is_cancel_requested() => return Got::Cancelled,
+                Err(_) if !fl.head_seen => return Got::HeadTimeout,
+                Err(_) => {
+                    fl.cause = Cause::TimedOut(TimeoutKind::Idle);
+                    let text = format!(
+                        "the client sent no byte of the request body for {} s",
+                        secs(limit)
+                    );
+                    return Got::Input(abort(&text, 408, "Request Timeout"));
+                }
+                Ok(Ok(0)) => self.client_ended = true,
+                Ok(Ok(n)) => self.pending.extend_from_slice(&chunk[..n]),
+                Ok(Err(e)) if is_cancelled(&e) => return Got::Cancelled,
+                Ok(Err(_)) => self.client_ended = true,
+            }
+        }
+    }
+
+    /// The client ended its stream inside a request: what the reader makes
+    /// of the cut, and the client counts as gone.
+    fn client_closed(&mut self, fl: &mut Flight<D::Stream>) -> Got {
+        fl.cause = Cause::ClientGone;
+        Got::Input(
+            self.reader
+                .close()
+                .map_or(Input::ClientGone, Input::Request),
+        )
+    }
+
+    /// The next request event from the bytes already read, if any.
+    fn feed_request(&mut self, fl: &mut Flight<D::Stream>) -> Option<Got> {
+        match self.reader.feed(&self.pending) {
+            ReadStep::Event {
+                event, consumed, ..
+            } => {
+                self.pending.drain(..consumed);
+                if !fl.head_seen {
+                    fl.head_seen = true;
+                    if let Event::Head(head) = event {
+                        log_request(&head);
+                        if is_connect(&head) {
+                            return Some(Got::Connect(head));
+                        }
+                        return Some(Got::Input(Input::Request(Event::Head(head))));
+                    }
+                }
+                if let Event::BodyChunk(data) = &event {
+                    fl.body_consumed += data.len() as u64;
+                }
+                Some(Got::Input(Input::Request(event)))
+            }
+            ReadStep::NeedMore => {
+                self.pending.clear();
+                None
+            }
+            // The exchange wants more of a request the reader has finished:
+            // a bug; fail closed.
+            ReadStep::Paused { .. } | ReadStep::Stopped { .. } => Some(Got::Input(Input::Abort {
+                reason: "the request reader stopped before the exchange did".to_owned(),
+                reply: None,
+            })),
+        }
+    }
+
+    // ----- the dial ------------------------------------------------------------
+
+    async fn connect_input(&mut self, fl: &mut Flight<D::Stream>) -> Got {
+        let ctx = self.ctx;
+        let Some(dial) = fl.dial.take() else {
+            return Got::Input(Input::ConnectFailed(ConnectFailure::Failed(
+                "no connection was asked for".to_owned(),
+            )));
+        };
+        // The gate's request-level check on the final request: every wire
+        // name goes to the address check through the permit (bn-3e1).
+        let permit = {
+            let Some(request) = fl.ex.working_request() else {
+                return Got::Input(Input::ConnectFailed(ConnectFailure::Failed(
+                    "no request to connect for".to_owned(),
+                )));
+            };
+            let query = GateQuery {
+                request,
+                destination: &dial.destination,
+                provenance: fl.ex.provenance(),
+                facts: &self.facts,
+            };
+            match ctx.gate.permit_for(&query) {
+                Ok(permit) => permit,
+                Err(refusal) => {
+                    fl.cause = Cause::Refused;
+                    return Got::Input(Input::Abort {
+                        reason: refusal.line(),
+                        reply: Some(local_reply::refusal(&refusal)),
+                    });
+                }
+            }
+        };
+        let Some(target) = target_of(&dial.destination) else {
+            fl.cause = Cause::Upstream("unsupported destination host".to_owned());
+            return Got::Input(Input::ConnectFailed(ConnectFailure::Failed(
+                "the destination host cannot be connected to".to_owned(),
+            )));
+        };
+        fl.method.clone_from(&dial.method);
+        let got = self.open(fl, &target, &permit, true).await;
+        fl.target = Some(target);
+        fl.permit = Some(permit);
+        got
+    }
+
+    /// Opens (or takes from the pool, with `pooled`) a connection for the
+    /// exchange, watching the client.
+    async fn open(
+        &mut self,
+        fl: &mut Flight<D::Stream>,
+        target: &Target,
+        permit: &Permit,
+        pooled: bool,
+    ) -> Got {
+        let ctx = self.ctx;
+        let connector: &Connector<R, D> = &ctx.connector;
+        let watch = Watch {
+            client: &mut self.client,
+            pending: &mut self.pending,
+            max_pending: ctx.settings.max_pipelined,
+            wake_on_data: false,
+            ended: self.client_ended,
+        };
+        let connect = async {
+            if pooled {
+                connector.connect_for(self.cx, target, permit).await
+            } else {
+                connector.connect_fresh_for(self.cx, target, permit).await
+            }
+        };
+        match watched(self.cx, watch, None, connect).await {
+            Watched::Done(Ok(conn)) => {
+                if !conn.record.reused {
+                    ctx.counters.dial_started();
+                }
+                let upstream = Upstream {
+                    server_addr: conn.addr(),
+                    server_tls: conn.record.tls.as_ref().and_then(TlsRecord::server_tls),
+                };
+                fl.leg = Some(Leg {
+                    conn,
+                    reader: MessageReader::responses(&fl.method, Limits::default()),
+                    pending: Vec::new(),
+                    eof: false,
+                    broken: false,
+                    got_bytes: false,
+                    _open: ctx.counters.upstream_opened(),
+                });
+                fl.resp_since = self.cx.now();
+                Got::Input(Input::Connected(upstream))
+            }
+            Watched::Done(Err(e)) => match e.kind {
+                ConnectErrorKind::Cancelled => Got::Cancelled,
+                ConnectErrorKind::Refused { .. } => {
+                    fl.cause = Cause::Refused;
+                    let (code, message) = e
+                        .record
+                        .candidates
+                        .iter()
+                        .find_map(|c| match &c.admission {
+                            Admission::Refuse { code, message } => {
+                                Some((code.clone(), message.clone()))
+                            }
+                            Admission::Allow { .. } => None,
+                        })
+                        .unwrap_or_else(|| ("refused".to_owned(), e.to_string()));
+                    Got::Input(Input::ConnectFailed(ConnectFailure::Refused(
+                        PipelineRefusal::new(&code, message),
+                    )))
+                }
+                ConnectErrorKind::TimedOut { .. } => {
+                    ctx.counters.dial_started();
+                    ctx.counters.dial_failed();
+                    fl.cause = Cause::TimedOut(TimeoutKind::Upstream);
+                    Got::Input(abort(&e.to_string(), 504, "Gateway Timeout"))
+                }
+                _ => {
+                    ctx.counters.dial_started();
+                    ctx.counters.dial_failed();
+                    let text = e.to_string();
+                    fl.cause = Cause::Upstream(text.clone());
+                    Got::Input(Input::ConnectFailed(ConnectFailure::Failed(text)))
+                }
+            },
+            Watched::Gone(ClientGone::Cancelled) => Got::Cancelled,
+            Watched::Gone(_) => {
+                fl.cause = Cause::ClientGone;
+                Got::Input(Input::ClientGone)
+            }
+            Watched::ClientData | Watched::TimedOut => Got::Input(Input::Abort {
+                reason: "the connect wait ended without an answer".to_owned(),
+                reply: None,
+            }),
+        }
+    }
+
+    // ----- the response side ---------------------------------------------------
+
+    /// The next response event (or, with `both`, request event, whichever
+    /// comes first).
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one select over both sides; split, the timer choice scatters"
+    )]
+    async fn response_input(&mut self, fl: &mut Flight<D::Stream>, both: bool) -> Got {
+        let mut chunk = vec![0_u8; READ_CHUNK];
+        loop {
+            if both {
+                if let Some(got) = self.feed_request(fl) {
+                    return got;
+                }
+                if self.client_ended {
+                    return self.client_closed(fl);
+                }
+            }
+            let Some(leg) = fl.leg.as_mut() else {
+                return Got::Input(Input::UpstreamClosed);
+            };
+            match leg.reader.feed(&leg.pending) {
+                ReadStep::Event {
+                    event, consumed, ..
+                } => {
+                    leg.pending.drain(..consumed);
+                    if let Event::Head(head) = &event
+                        && head
+                            .start
+                            .status_line()
+                            .is_none_or(|l| !(100..200).contains(&l.status) || l.status == 101)
+                    {
+                        fl.resp_head_seen = true;
+                    }
+                    return Got::Input(Input::Response(event));
+                }
+                ReadStep::NeedMore => leg.pending.clear(),
+                ReadStep::Paused { .. } | ReadStep::Stopped { .. } => {
+                    return Got::Input(Input::Abort {
+                        reason: "the response reader stopped before the exchange did".to_owned(),
+                        reply: None,
+                    });
+                }
+            }
+            if leg.eof {
+                if let Some(event) = leg.reader.close() {
+                    return Got::Input(Input::Response(event));
+                }
+                if !both && let Some(got) = self.retry(fl).await {
+                    return got;
+                }
+                if !both && fl.leg.is_some() {
+                    return Got::Input(Input::UpstreamClosed);
+                }
+                continue;
+            }
+            let timeouts = self.ctx.relay;
+            let (limit, upstream_first) = if fl.resp_head_seen {
+                (timeouts.upstream_idle, true)
+            } else {
+                match remaining(self.cx, fl.resp_since, timeouts.upstream_response) {
+                    Some(left) => (left, true),
+                    None => return Got::Input(self.upstream_timeout(fl)),
+                }
+            };
+            let (limit, upstream_timer) = if both && self.settings().idle_timeout < limit {
+                (self.settings().idle_timeout, false)
+            } else {
+                (limit, upstream_first)
+            };
+            let watch = Watch {
+                client: &mut self.client,
+                pending: &mut self.pending,
+                max_pending: self.ctx.settings.max_pipelined,
+                wake_on_data: both,
+                ended: self.client_ended,
+            };
+            let read = read_some(&mut leg.conn.stream, &mut chunk);
+            match watched(self.cx, watch, Some(limit), read).await {
+                Watched::Done(Ok(0)) => leg.eof = true,
+                Watched::Done(Ok(n)) => {
+                    leg.got_bytes = true;
+                    leg.pending.extend_from_slice(&chunk[..n]);
+                }
+                Watched::Done(Err(e)) if is_cancelled(&e) => return Got::Cancelled,
+                Watched::Done(Err(_)) => {
+                    leg.eof = true;
+                    leg.broken = true;
+                }
+                Watched::ClientData => {}
+                Watched::Gone(ClientGone::Cancelled) => return Got::Cancelled,
+                Watched::Gone(_) if both => self.client_ended = true,
+                Watched::Gone(_) => {
+                    fl.cause = Cause::ClientGone;
+                    return Got::Input(Input::ClientGone);
+                }
+                Watched::TimedOut if upstream_timer => {
+                    return Got::Input(self.upstream_timeout(fl));
+                }
+                Watched::TimedOut => {
+                    fl.cause = Cause::TimedOut(TimeoutKind::Idle);
+                    let text = format!(
+                        "the client sent no byte of the request body for {} s",
+                        secs(limit)
+                    );
+                    return Got::Input(abort(&text, 408, "Request Timeout"));
+                }
+            }
+        }
+    }
+
+    fn upstream_timeout(&self, fl: &mut Flight<D::Stream>) -> Input {
+        fl.cause = Cause::TimedOut(TimeoutKind::Upstream);
+        let text = if fl.resp_head_seen {
+            format!(
+                "the server sent nothing for {} s in the middle of the response",
+                secs(self.ctx.relay.upstream_idle)
+            )
+        } else {
+            format!(
+                "the server sent no response head within {} s",
+                secs(self.ctx.relay.upstream_response)
+            )
+        };
+        abort(&text, 504, "Gateway Timeout")
+    }
+
+    /// A pooled connection that closed without answering: send the request
+    /// once more on a fresh connection, when that is safe. `None` when no
+    /// retry was made (the caller reports the close).
+    async fn retry(&mut self, fl: &mut Flight<D::Stream>) -> Option<Got> {
+        let leg = fl.leg.as_ref()?;
+        let check = RetryCheck {
+            reused: leg.conn.record.reused,
+            bytes_written: fl.written_total,
+            idempotent: is_idempotent(&fl.method),
+            body_consumed: fl.body_consumed,
+        };
+        let complete = fl.written_total == fl.written.len() as u64;
+        if fl.retried || leg.got_bytes || !complete || !may_retry_on_fresh(check) {
+            return None;
+        }
+        let (target, permit) = (fl.target.clone()?, fl.permit.clone()?);
+        fl.retried = true;
+        fl.leg = None;
+        tracing::debug!(connection = ?self.facts.id, "pooled connection closed unanswered; retrying on a fresh one");
+        match self.open(fl, &target, &permit, false).await {
+            Got::Input(Input::Connected(_)) => {}
+            // The first connect already told the exchange it is connected:
+            // a failed retry is the upstream closing without an answer.
+            Got::Input(Input::ConnectFailed(_) | Input::Abort { .. }) => {
+                fl.leg = None;
+                return Some(Got::Input(Input::UpstreamClosed));
+            }
+            other => return Some(other),
+        }
+        let bytes = std::mem::take(&mut fl.written);
+        let written = self.write_upstream(fl, &bytes).await;
+        fl.written = bytes;
+        match written {
+            Ok(None) => None,
+            Ok(Some(input)) => Some(Got::Input(input)),
+            Err(()) => Some(Got::Cancelled),
+        }
+    }
+
+    // ----- performing actions --------------------------------------------------
+
+    /// Performs `actions` in order. `Ok(Some(input))` is an input to deliver
+    /// next (the client went away, a write timed out); `Err` is
+    /// cancellation.
+    async fn perform(
+        &mut self,
+        fl: &mut Flight<D::Stream>,
+        actions: Vec<Action>,
+    ) -> Result<Option<Input>, ()> {
+        let mut follow = None;
+        for action in actions {
+            match action {
+                Action::Capture(event) => {
+                    Self::capture(self.cx, self.ctx.relay.capture_give_up, fl, event).await;
+                }
+                Action::Dial(dial) => fl.dial = Some(*dial),
+                Action::WriteUpstream(bytes) => {
+                    fl.written_total += bytes.len() as u64;
+                    if fl.written.len() + bytes.len() <= RETRY_KEEP {
+                        fl.written.extend_from_slice(&bytes);
+                    }
+                    if follow.is_none() {
+                        follow = self.write_upstream(fl, &bytes).await?;
+                    }
+                    fl.resp_since = self.cx.now();
+                }
+                Action::WriteClient(bytes) => {
+                    if fl.client_failed {
+                        continue;
+                    }
+                    let limit = self.settings().idle_timeout;
+                    let write = write_all(&mut self.client, &bytes);
+                    match asupersync::time::timeout(self.cx.now(), limit, write).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) if is_cancelled(&e) => return Err(()),
+                        Ok(Err(_)) => {
+                            fl.client_failed = true;
+                            fl.cause = Cause::ClientGone;
+                            follow = Some(Input::ClientGone);
+                        }
+                        Err(_) if self.cx.is_cancel_requested() => return Err(()),
+                        Err(_) => {
+                            fl.client_failed = true;
+                            fl.cause = Cause::TimedOut(TimeoutKind::Idle);
+                            follow = Some(Input::Abort {
+                                reason: format!("the client read nothing for {} s", secs(limit)),
+                                reply: None,
+                            });
+                        }
+                    }
+                }
+                Action::Finish(finish) => fl.finish = Some(finish),
+            }
+        }
+        Ok(follow)
+    }
+
+    /// Writes `bytes` upstream, watching the client. A failed write marks the
+    /// connection broken (the response side then sees its end).
+    async fn write_upstream(
+        &mut self,
+        fl: &mut Flight<D::Stream>,
+        bytes: &[u8],
+    ) -> Result<Option<Input>, ()> {
+        let Some(leg) = fl.leg.as_mut() else {
+            return Ok(None);
+        };
+        if leg.eof {
+            return Ok(None);
+        }
+        let watch = Watch {
+            client: &mut self.client,
+            pending: &mut self.pending,
+            max_pending: self.ctx.settings.max_pipelined,
+            wake_on_data: false,
+            ended: self.client_ended,
+        };
+        let limit = self.ctx.relay.upstream_idle;
+        let write = write_all(&mut leg.conn.stream, bytes);
+        match watched(self.cx, watch, Some(limit), write).await {
+            Watched::Done(Ok(())) | Watched::ClientData => Ok(None),
+            Watched::Done(Err(e)) if is_cancelled(&e) => Err(()),
+            Watched::Done(Err(_)) => {
+                leg.eof = true;
+                leg.broken = true;
+                Ok(None)
+            }
+            Watched::Gone(ClientGone::Cancelled) => Err(()),
+            Watched::Gone(_) => {
+                fl.cause = Cause::ClientGone;
+                Ok(Some(Input::ClientGone))
+            }
+            Watched::TimedOut => {
+                fl.cause = Cause::TimedOut(TimeoutKind::Upstream);
+                let text = format!("the server took no request byte for {} s", secs(limit));
+                Ok(Some(abort(&text, 504, "Gateway Timeout")))
+            }
+        }
+    }
+
+    /// Records one capture event, waiting at most the give-up time for room.
+    async fn capture(cx: &Cx, give_up: Duration, fl: &mut Flight<D::Stream>, event: CaptureEvent) {
+        if let CaptureEvent::End(end) = &event
+            && fl.cause == Cause::None
+            && end
+                .error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("refused ("))
+        {
+            fl.cause = Cause::Refused;
+        }
+        let give_up = asupersync::time::sleep(cx.now(), give_up);
+        let _ = fl.recorder.record(event, give_up).await;
+    }
+
+    // ----- early ends --------------------------------------------------------
+
+    /// Shutdown: end the flow if the store takes it at once, and stop.
+    #[allow(
+        clippy::needless_pass_by_ref_mut,
+        reason = "`&self` held across the await would need the client stream to be `Sync`"
+    )]
+    async fn cancelled(&mut self, fl: &mut Flight<D::Stream>) -> Next {
+        fl.cause = Cause::Cancelled;
+        if fl.head_seen {
+            self.ctx.counters.flow(FlowOutcome::Cancelled);
+        }
+        let actions = fl.ex.handle(Input::Abort {
+            reason: "the connection was cancelled (teapot is stopping)".to_owned(),
+            reply: None,
+        });
+        for action in actions {
+            if let Action::Capture(event) = action {
+                let _ = fl.recorder.record(event, std::future::ready(())).await;
+            }
+        }
+        Next::End(Ended::Cancelled)
+    }
+
+    /// The header timeout ran out inside a head: `408`, no flow (the head
+    /// never ended, so no request can be assigned).
+    async fn head_timeout(&mut self) -> Next {
+        let header = self.settings().header_timeout;
+        let reply = local_reply::for_status(
+            408,
+            "Request Timeout",
+            &format!(
+                "the request head did not end within {} s of its first byte",
+                secs(header)
+            ),
+        );
+        let bytes = local_reply::to_bytes(&reply);
+        let write = write_all(&mut self.client, &bytes);
+        let _ = asupersync::time::timeout(self.cx.now(), header, write).await;
+        Next::End(Ended::Timeout(TimeoutKind::Header))
+    }
+
+    /// A `CONNECT` inside a tunnel: refused (`400`), connection closed; a
+    /// tunnel never opens inside another.
+    async fn connect_inside_tunnel(&mut self) -> Next {
+        let reply = local_reply::reply(
+            400,
+            "Bad Request",
+            &local_reply::Problem {
+                code: "connect-inside-tunnel",
+                message: "a CONNECT arrived inside a CONNECT tunnel",
+                fix: Some("send CONNECT to the proxy itself, not through a tunnel"),
+            },
+        );
+        let bytes = local_reply::to_bytes(&reply);
+        let limit = self.settings().idle_timeout;
+        let write = write_all(&mut self.client, &bytes);
+        let _ = asupersync::time::timeout(self.cx.now(), limit, write).await;
+        Next::End(Ended::Clean)
+    }
+
+    /// After a `101`: copy bytes both ways until either side ends.
+    /// bn-qap: the WebSocket relay (frames, capture) replaces this raw copy.
+    async fn tunnel(&mut self, mut leg: Leg<D::Stream>) -> Ended {
+        let mut to_upstream = self.reader.take_read_ahead();
+        to_upstream.append(&mut self.pending);
+        let mut to_client = leg.reader.take_read_ahead();
+        to_client.append(&mut leg.pending);
+        let up = &mut leg.conn.stream;
+        if (!to_client.is_empty() && write_all(&mut self.client, &to_client).await.is_err())
+            || (!to_upstream.is_empty() && write_all(up, &to_upstream).await.is_err())
+        {
+            return Ended::Clean;
+        }
+        copy_both(&mut self.client, up).await
+    }
+}
+
+/// Copies bytes both ways until both sides ended or one failed.
+async fn copy_both<A, B>(a: &mut A, b: &mut B) -> Ended
+where
+    A: ConnStream,
+    B: asupersync::io::AsyncRead + asupersync::io::AsyncWrite + Unpin,
+{
+    use std::pin::Pin;
+    use std::task::Poll;
+
+    use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    struct Dir {
+        buf: Vec<u8>,
+        start: usize,
+        end: usize,
+        done: bool,
+    }
+    fn step<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+        task: &mut std::task::Context<'_>,
+        from: &mut R,
+        to: &mut W,
+        dir: &mut Dir,
+    ) -> Poll<io::Result<()>> {
+        loop {
+            if dir.start < dir.end {
+                match Pin::new(&mut *to).poll_write(task, &dir.buf[dir.start..dir.end]) {
+                    Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                    Poll::Ready(Ok(n)) => dir.start += n,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => return Poll::Pending,
+                }
+                continue;
+            }
+            if dir.done {
+                return Poll::Ready(Ok(()));
+            }
+            dir.start = 0;
+            dir.end = 0;
+            let mut rb = ReadBuf::new(&mut dir.buf);
+            match Pin::new(&mut *from).poll_read(task, &mut rb) {
+                Poll::Ready(Ok(())) if rb.filled().is_empty() => {
+                    dir.done = true;
+                    let _ = Pin::new(&mut *to).poll_shutdown(task);
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Ok(())) => dir.end = rb.filled().len(),
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+    let mut ab = Dir {
+        buf: vec![0; READ_CHUNK],
+        start: 0,
+        end: 0,
+        done: false,
+    };
+    let mut ba = Dir {
+        buf: vec![0; READ_CHUNK],
+        start: 0,
+        end: 0,
+        done: false,
+    };
+    let result = std::future::poll_fn(|task| {
+        let first = step(task, a, b, &mut ab);
+        let second = step(task, b, a, &mut ba);
+        match (first, second) {
+            (Poll::Ready(Err(e)), _) | (_, Poll::Ready(Err(e))) => Poll::Ready(Err(e)),
+            (Poll::Ready(Ok(())), Poll::Ready(Ok(()))) => Poll::Ready(Ok(())),
+            _ => Poll::Pending,
+        }
+    })
+    .await;
+    match result {
+        Err(e) if is_cancelled(&e) => Ended::Cancelled,
+        _ => Ended::Clean,
+    }
+}
+
+/// `Input::Abort` with a local reply of `status`.
+fn abort(text: &str, status: u16, reason: &str) -> Input {
+    Input::Abort {
+        reason: text.to_owned(),
+        reply: Some(local_reply::for_status(status, reason, text)),
+    }
+}
+
+/// The request in the log, as `obs::mask` allows per level (bn-1du).
+fn log_request(head: &Head) {
+    tracing::debug!(host = %mask::host(head.headers.get(b"host").unwrap_or_default()), "request");
+    if let Some(line) = head.start.request_line() {
+        tracing::trace!(
+            method = %mask::escaped(line.method.as_bytes()),
+            path = %mask::path(line.target.as_bytes()),
+            "request target"
+        );
+    }
+}
+
+fn is_connect(head: &Head) -> bool {
+    head.start
+        .request_line()
+        .is_some_and(|l| l.method.as_bytes().eq_ignore_ascii_case(b"CONNECT"))
+}
+
+/// The connector's target for a destination.
+fn target_of(destination: &Destination) -> Option<Target> {
+    let host = match destination.host.parse::<IpAddr>() {
+        Ok(ip) => WireHost::Address(ip),
+        Err(_) => canonicalize_server_name(destination.host.as_bytes()).ok()?,
+    };
+    Some(Target::new(destination.scheme, host, destination.port))
+}
+
+fn read_ended(e: &io::Error, at: Position) -> Ended {
+    match classify_read_error(e, at) {
+        ReadVerdict::Cancelled => Ended::Cancelled,
+        ReadVerdict::CleanEnd => Ended::Clean,
+        ReadVerdict::Interrupted => Ended::Failed(Failure::ClientInterrupted),
+        ReadVerdict::Failed => Ended::Failed(Failure::ClientIo(e.kind())),
+    }
+}
+
+/// How the connection ends after an exchange that closes it.
+fn ended_for(cause: &Cause, state: FlowState) -> Ended {
+    match cause {
+        Cause::ClientGone => Ended::ClientGone,
+        Cause::TimedOut(kind) => Ended::Timeout(*kind),
+        Cause::Cancelled => Ended::Cancelled,
+        Cause::Upstream(text) => Ended::Failed(Failure::Upstream(text.clone())),
+        Cause::Refused | Cause::None => match state {
+            FlowState::Malformed => Ended::Failed(Failure::Unusable("malformed")),
+            _ => Ended::Clean,
+        },
+    }
+}
+
+/// The flow-outcome counter for an exchange.
+const fn outcome(cause: &Cause, state: FlowState, had_upstream: bool) -> FlowOutcome {
+    match cause {
+        Cause::ClientGone => FlowOutcome::ClientGone,
+        Cause::TimedOut(_) => FlowOutcome::TimedOut,
+        Cause::Refused => FlowOutcome::Refused,
+        Cause::Upstream(_) => FlowOutcome::UpstreamFailed,
+        Cause::Cancelled => FlowOutcome::Cancelled,
+        Cause::None => match (state, had_upstream) {
+            (FlowState::Complete, true) => FlowOutcome::Completed,
+            (FlowState::Interrupted | FlowState::Malformed | FlowState::Error, true) => {
+                FlowOutcome::UpstreamFailed
+            }
+            _ => FlowOutcome::LocalReply,
+        },
+    }
+}

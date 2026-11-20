@@ -16,56 +16,33 @@
 //!   after `CONNECT`);
 //! - anything else: HTTP/1.
 //!
-//! # The HTTP/1 stand-in
-//!
-//! Until the proxy loop lands (bn-2g9, `relay::http1`), HTTP/1 goes to a
-//! stand-in that is just enough to exercise accept, limits, timeouts and
-//! shutdown, and the two rules that make cancellation correct:
-//!
-//! - It reads request heads with `teapot_core::codec::head`, under the header
-//!   timeout (first byte to last head byte) and, between requests, the idle
-//!   keep-alive timeout, both on the `Cx` timer.
-//! - It answers `501` from teapot itself, keeping the connection alive for
-//!   the next request unless the client asked to close, the request has a
-//!   body (the stand-in does not read bodies), or the head was unusable.
-//! - A request in absolute form to an IP literal (`GET http://192.0.2.1:80/
-//!   HTTP/1.1`) is forwarded: dialed through [`Dial`] (never a name), the head
-//!   written as received, the response relayed until the upstream closes.
-//!   While it waits for the upstream, head and every body read, it reads the
-//!   client too ([`crate::stream::poll_client_gone`]): a client that leaves
-//!   ends the task, which drops the upstream connection. No outside cancel is
-//!   needed. No gate, pipeline, capture or framing: those are bn-2g9's.
-//!
-//! bn-2g9 replaces [`Dispatcher`]'s HTTP/1 arm with `relay::http1` and bn-3cn
-//! adds `CONNECT`; both keep the client watch and the timeouts.
+//! HTTP/1 goes to the proxy loop, [`crate::relay::http1::serve_http1`]
+//! (bn-2g9), with the bytes already read; bn-3cn takes `CONNECT` from there.
 //!
 //! Owner: bn-1kw.
 
-use std::future::{Future, poll_fn};
-use std::net::SocketAddr;
-use std::pin::pin;
+use std::future::Future;
 use std::sync::{Arc, PoisonError, RwLock};
-use std::task::Poll;
 use std::time::Duration;
 
 use asupersync::Cx;
-use teapot_core::codec::event::Event;
-use teapot_core::codec::head::{Feed, Head, HeadParser, MessageKind, TargetForm};
-use teapot_core::codec::limits::Limits;
-use teapot_core::flow::{ConnectionFacts, HttpVersion};
+use teapot_core::flow::ConnectionFacts;
 use teapot_store::budget::CaptureHandle;
 use teapot_store::queue::Sender;
 
 use crate::ca::resolver::Minter;
 use crate::capture::bus::{BusConfig, EventBus};
 use crate::clock::SharedClock;
+use crate::gate::{Gate, GateSettings};
 use crate::obs::counters::Counters;
-use crate::obs::mask;
-use crate::stream::{
-    ClientGone, ConnStream, Position, ReadVerdict, classify_read_error, poll_client_gone,
-    read_some, write_all,
-};
-use crate::upstream::dial::{Dial, DialError};
+use crate::pipeline::capture::CaptureCounters;
+use crate::pipeline::provenance::ListenerRole;
+use crate::relay::http1::{ConnInfo, RelayParts, serve_http1};
+use crate::relay::timeouts::RelayTimeouts;
+use crate::stream::{ConnStream, Position, ReadVerdict, classify_read_error, read_some};
+use crate::tls::intercept::Interception;
+use crate::upstream::connector::Connector;
+use crate::upstream::dial::Dial;
 use crate::upstream::resolve::Resolve;
 
 /// The per-connection settings: timeouts and bounds.
@@ -76,16 +53,17 @@ pub struct ConnSettings {
     pub header_timeout: Duration,
     /// Wait for the next request on a kept-alive connection.
     pub idle_timeout: Duration,
-    /// Dial timeout and the longest silence of an upstream (the stand-in's;
-    /// bn-2g9 adds the configured upstream timeouts).
+    /// Bound on connecting upstream (`[proxy] upstream-connect-timeout-secs`;
+    /// the connector's overall timeout). The response timeouts are in
+    /// [`RelayTimeouts`].
     pub upstream_timeout: Duration,
     /// Bytes a client may send ahead while its request is being answered.
     pub max_pipelined: usize,
 }
 
 impl ConnSettings {
-    /// Settings from the configured timeouts; the stand-in uses the idle
-    /// timeout as its upstream timeout.
+    /// Settings from the configured timeouts; the connect timeout is the
+    /// idle timeout until set.
     #[must_use]
     pub const fn new(header_timeout: Duration, idle_timeout: Duration) -> Self {
         Self {
@@ -148,7 +126,7 @@ impl std::fmt::Debug for MinterSlot {
 /// bn-3e1 the gate, bn-3as the connector and pool (which use `resolver` and
 /// `dialer`). Build it with [`ConnContext::new`] and set the optional parts
 /// with struct update syntax (`ConnContext { capture, ..ConnContext::new(..) }`).
-pub struct ConnContext<R, D> {
+pub struct ConnContext<R, D: Dial> {
     /// The engine's clock (virtual in the lab).
     pub clock: SharedClock,
     /// Names to candidate addresses.
@@ -168,10 +146,25 @@ pub struct ConnContext<R, D> {
     pub bus: EventBus,
     /// Timeouts and bounds.
     pub settings: ConnSettings,
+    /// The pass gate (bn-3e1): the pipeline's request check and the
+    /// connector's address check.
+    pub gate: Arc<Gate>,
+    /// Upstream connections and the pool (bn-3as), admitting through the
+    /// loop guard and `gate`.
+    pub connector: Arc<Connector<R, D>>,
+    /// The proxy loop's upstream response timeouts (bn-2g9).
+    pub relay: RelayTimeouts,
+    /// Flows relayed without (full) capture, shared by every recorder.
+    pub capture_counters: Arc<CaptureCounters>,
+    /// Client-side TLS for intercepted `CONNECT`s (bn-3cn): the base config,
+    /// failure counts, handshake timeout.
+    pub interception: Arc<Interception>,
 }
 
-impl<R, D> ConnContext<R, D> {
-    /// A context with an empty minter slot, no capture and fresh counters.
+impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
+    /// A context with an empty minter slot, no capture, fresh counters, an
+    /// unbound gate and a connector without TLS or listeners to guard
+    /// ([`ConnContext::with_relay`] sets them).
     #[must_use]
     pub fn new(
         clock: SharedClock,
@@ -180,6 +173,9 @@ impl<R, D> ConnContext<R, D> {
         settings: ConnSettings,
     ) -> Self {
         let counters = Counters::shared();
+        let gate = Arc::new(Gate::unbound(GateSettings::default(), clock.clone()));
+        let connector = RelayParts::new(Arc::clone(&gate), Vec::new())
+            .connector(&clock, &resolver, &dialer, &settings);
         Self {
             clock,
             resolver,
@@ -189,6 +185,11 @@ impl<R, D> ConnContext<R, D> {
             bus: EventBus::new(BusConfig::default(), Arc::clone(&counters)),
             counters,
             settings,
+            gate,
+            connector: Arc::new(connector),
+            relay: RelayTimeouts::default(),
+            capture_counters: Arc::default(),
+            interception: Arc::default(),
         }
     }
 
@@ -203,12 +204,13 @@ impl<R, D> ConnContext<R, D> {
     }
 }
 
-impl<R, D> std::fmt::Debug for ConnContext<R, D> {
+impl<R, D: Dial> std::fmt::Debug for ConnContext<R, D> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConnContext")
             .field("settings", &self.settings)
             .field("minter", &self.minter)
             .field("capture", &self.capture.is_some())
+            .field("relay", &self.relay)
             .finish_non_exhaustive()
     }
 }
@@ -314,7 +316,13 @@ impl Handler for Dispatcher {
             tracing::debug!(connection = ?facts.id, "TLS without CONNECT; closed");
             return Ended::Failed(Failure::Unusable("tls-without-connect"));
         }
-        standin_http1(cx, stream, first, ctx).await
+        let info = ConnInfo {
+            facts,
+            role: ListenerRole::Main,
+            first,
+            inside_tunnel: false,
+        };
+        serve_http1(cx, ctx, stream, info).await
     }
 }
 
@@ -324,320 +332,5 @@ fn read_ended(e: &std::io::Error, at: Position) -> Ended {
         ReadVerdict::CleanEnd => Ended::Clean,
         ReadVerdict::Interrupted => Ended::Failed(Failure::ClientInterrupted),
         ReadVerdict::Failed => Ended::Failed(Failure::ClientIo(e.kind())),
-    }
-}
-
-fn write_ended(e: &std::io::Error) -> Ended {
-    if crate::stream::is_cancelled(e) {
-        Ended::Cancelled
-    } else {
-        Ended::ClientGone
-    }
-}
-
-/// What reading a request head gave.
-enum HeadRead {
-    Head(Box<Head>),
-    OverLimit,
-    Ended(Ended),
-}
-
-/// Reads one request head. `pending` holds bytes already read (and, after a
-/// head, the bytes read past it). Before the first byte the wait is `wait`
-/// (`wait_kind` when it runs out); from the first byte the head must end
-/// within the header timeout.
-async fn read_head<S: ConnStream>(
-    cx: &Cx,
-    stream: &mut S,
-    parser: &mut HeadParser,
-    pending: &mut Vec<u8>,
-    wait: (Duration, TimeoutKind),
-    header_timeout: Duration,
-) -> HeadRead {
-    let idle_since = cx.now();
-    let mut head_since = None;
-    let mut chunk = vec![0_u8; 8192];
-    loop {
-        if !pending.is_empty() {
-            if head_since.is_none() {
-                head_since = Some(cx.now());
-            }
-            match parser.feed(pending) {
-                Feed::NeedMore => pending.clear(),
-                Feed::Done(done) => {
-                    *pending = done.leftover;
-                    return match done.event {
-                        Event::Head(head) => HeadRead::Head(head),
-                        _ => HeadRead::OverLimit,
-                    };
-                }
-            }
-        }
-        let (since, limit, kind) = head_since.map_or((idle_since, wait.0, wait.1), |t| {
-            (t, header_timeout, TimeoutKind::Header)
-        });
-        let elapsed = Duration::from_nanos(cx.now().duration_since(since));
-        let Some(remaining) = limit.checked_sub(elapsed).filter(|d| !d.is_zero()) else {
-            return HeadRead::Ended(Ended::Timeout(kind));
-        };
-        let at = if parser.is_idle() {
-            Position::Boundary
-        } else {
-            Position::InsideMessage
-        };
-        match asupersync::time::timeout(cx.now(), remaining, read_some(stream, &mut chunk)).await {
-            Err(_) if cx.is_cancel_requested() => return HeadRead::Ended(Ended::Cancelled),
-            Err(_) => return HeadRead::Ended(Ended::Timeout(kind)),
-            Ok(Ok(0)) if at == Position::Boundary => return HeadRead::Ended(Ended::Clean),
-            Ok(Ok(0)) => return HeadRead::Ended(Ended::Failed(Failure::ClientInterrupted)),
-            Ok(Ok(n)) => pending.extend_from_slice(&chunk[..n]),
-            Ok(Err(e)) => return HeadRead::Ended(read_ended(&e, at)),
-        }
-    }
-}
-
-/// The stand-in's own answer.
-fn local_reply(status: &str, close: bool) -> Vec<u8> {
-    let body = "teapot: this engine does not relay requests yet\n";
-    let connection = if close { "connection: close\r\n" } else { "" };
-    format!(
-        "HTTP/1.1 {status}\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n{connection}\r\n{body}",
-        body.len()
-    )
-    .into_bytes()
-}
-
-/// The HTTP/1 stand-in (see the module doc).
-pub(crate) async fn standin_http1<S, R, D>(
-    cx: &Cx,
-    mut stream: S,
-    first: Vec<u8>,
-    ctx: &ConnContext<R, D>,
-) -> Ended
-where
-    S: ConnStream,
-    R: Resolve,
-    D: Dial,
-{
-    let settings = ctx.settings;
-    let mut parser = HeadParser::new(MessageKind::Request, Limits::default());
-    let mut pending = first;
-    let mut wait = (settings.header_timeout, TimeoutKind::Header);
-    loop {
-        let head = match read_head(
-            cx,
-            &mut stream,
-            &mut parser,
-            &mut pending,
-            wait,
-            settings.header_timeout,
-        )
-        .await
-        {
-            HeadRead::Head(head) => head,
-            HeadRead::OverLimit => {
-                let _ = write_all(
-                    &mut stream,
-                    &local_reply("431 Request Header Fields Too Large", true),
-                )
-                .await;
-                return Ended::Failed(Failure::Unusable("head-over-limit"));
-            }
-            HeadRead::Ended(Ended::Timeout(TimeoutKind::Header)) if !parser.is_idle() => {
-                let _ = write_all(&mut stream, &local_reply("408 Request Timeout", true)).await;
-                return Ended::Timeout(TimeoutKind::Header);
-            }
-            HeadRead::Ended(ended) => return ended,
-        };
-        wait = (settings.idle_timeout, TimeoutKind::Idle);
-        let Some(line) = head.start.request_line() else {
-            let _ = write_all(&mut stream, &local_reply("400 Bad Request", true)).await;
-            return Ended::Failed(Failure::Unusable("bad-request-line"));
-        };
-        // bn-1du: what the plan allows per level (obs::mask), escaped.
-        tracing::debug!(host = %mask::host(head.headers.get(b"host").unwrap_or_default()), "request");
-        tracing::trace!(method = %mask::escaped(line.method.as_bytes()), path = %mask::path(line.target.as_bytes()), "request target");
-        let has_body = head
-            .headers
-            .get(b"content-length")
-            .is_some_and(|v| v.trim_ascii() != b"0")
-            || head.headers.contains(b"transfer-encoding");
-        let wants_close = line.version != HttpVersion::Http11
-            || head
-                .headers
-                .get_all(b"connection")
-                .any(|v| v.to_ascii_lowercase().windows(5).any(|w| w == b"close"));
-        if !has_body
-            && line.method.as_bytes() != b"CONNECT"
-            && head.start.target_form() == Some(TargetForm::Absolute)
-            && let Some(addr) = ip_literal_authority(line.target.as_bytes())
-        {
-            return forward(cx, &mut stream, &head.raw, addr, &mut pending, ctx).await;
-        }
-        let close = wants_close || has_body;
-        if let Err(e) = write_all(&mut stream, &local_reply("501 Not Implemented", close)).await {
-            return write_ended(&e);
-        }
-        if close {
-            return Ended::Clean;
-        }
-    }
-}
-
-/// `http://<ip>[:port]/...` to a socket address; `None` for a name or any
-/// other scheme. The stand-in never resolves.
-fn ip_literal_authority(target: &[u8]) -> Option<SocketAddr> {
-    let rest = target.strip_prefix(b"http://")?;
-    let end = rest
-        .iter()
-        .position(|b| matches!(b, b'/' | b'?' | b'#'))
-        .unwrap_or(rest.len());
-    let authority = std::str::from_utf8(&rest[..end]).ok()?;
-    if let Ok(addr) = authority.parse::<SocketAddr>() {
-        return Some(addr);
-    }
-    let host = authority
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(authority);
-    host.parse().ok().map(|ip| SocketAddr::new(ip, 80))
-}
-
-/// What a watched wait gave.
-enum Watched<T> {
-    Done(T),
-    Gone(ClientGone),
-    TimedOut,
-}
-
-/// Waits for `fut` for at most `limit`, reading the client meanwhile.
-async fn watched<S, F, T>(
-    cx: &Cx,
-    client: &mut S,
-    pipelined: &mut Vec<u8>,
-    max_pipelined: usize,
-    limit: Duration,
-    fut: F,
-) -> Watched<T>
-where
-    S: ConnStream,
-    F: Future<Output = T>,
-{
-    let mut fut = pin!(fut);
-    let mut timer = pin!(asupersync::time::sleep(cx.now(), limit));
-    poll_fn(|task| {
-        if let Poll::Ready(v) = fut.as_mut().poll(task) {
-            return Poll::Ready(Watched::Done(v));
-        }
-        if let Poll::Ready(gone) = poll_client_gone(client, task, pipelined, max_pipelined) {
-            return Poll::Ready(Watched::Gone(gone));
-        }
-        timer.as_mut().poll(task).map(|()| Watched::TimedOut)
-    })
-    .await
-}
-
-const fn gone_ended(gone: ClientGone) -> Ended {
-    match gone {
-        ClientGone::Cancelled => Ended::Cancelled,
-        ClientGone::Closed | ClientGone::Failed => Ended::ClientGone,
-    }
-}
-
-/// The stand-in's forward: dial `addr`, write `head`, relay the response
-/// until the upstream closes, watching the client throughout.
-async fn forward<S, R, D>(
-    cx: &Cx,
-    client: &mut S,
-    head: &[u8],
-    addr: SocketAddr,
-    pipelined: &mut Vec<u8>,
-    ctx: &ConnContext<R, D>,
-) -> Ended
-where
-    S: ConnStream,
-    R: Resolve,
-    D: Dial,
-{
-    let settings = ctx.settings;
-    let limit = settings.upstream_timeout;
-    let max = settings.max_pipelined;
-    let dial = ctx.dialer.dial(cx, addr, limit);
-    ctx.counters.dial_started();
-    let mut upstream = match watched(cx, client, pipelined, max, limit, dial).await {
-        Watched::Done(Ok(upstream)) => upstream,
-        Watched::Done(Err(DialError::Cancelled { .. })) => return Ended::Cancelled,
-        Watched::Done(Err(e)) => {
-            ctx.counters.dial_failed();
-            let _ = write_all(client, &local_reply("502 Bad Gateway", true)).await;
-            return Ended::Failed(Failure::Upstream(e.to_string()));
-        }
-        Watched::Gone(gone) => return gone_ended(gone),
-        Watched::TimedOut => return Ended::Timeout(TimeoutKind::Upstream),
-    };
-    match watched(
-        cx,
-        client,
-        pipelined,
-        max,
-        limit,
-        write_all(&mut upstream, head),
-    )
-    .await
-    {
-        Watched::Done(Ok(())) => {}
-        Watched::Done(Err(e)) if crate::stream::is_cancelled(&e) => return Ended::Cancelled,
-        Watched::Done(Err(e)) => return Ended::Failed(Failure::Upstream(e.to_string())),
-        Watched::Gone(gone) => return gone_ended(gone),
-        Watched::TimedOut => return Ended::Timeout(TimeoutKind::Upstream),
-    }
-    let mut chunk = vec![0_u8; 16 * 1024];
-    loop {
-        let read = read_some(&mut upstream, &mut chunk);
-        let n = match watched(cx, client, pipelined, max, limit, read).await {
-            Watched::Done(Ok(0)) => return Ended::Clean,
-            Watched::Done(Ok(n)) => n,
-            Watched::Done(Err(e)) if crate::stream::is_cancelled(&e) => return Ended::Cancelled,
-            Watched::Done(Err(e)) => return Ended::Failed(Failure::Upstream(e.to_string())),
-            // Returning drops `upstream`: the upstream connection closes.
-            Watched::Gone(gone) => return gone_ended(gone),
-            Watched::TimedOut => return Ended::Timeout(TimeoutKind::Upstream),
-        };
-        if let Err(e) = write_all(client, &chunk[..n]).await {
-            return write_ended(&e);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_ip_literals_are_forwarded() {
-        let sock = |s: &str| Some(s.parse::<SocketAddr>().expect("addr"));
-        assert_eq!(
-            ip_literal_authority(b"http://192.0.2.1:8080/x"),
-            sock("192.0.2.1:8080")
-        );
-        assert_eq!(
-            ip_literal_authority(b"http://192.0.2.1/x"),
-            sock("192.0.2.1:80")
-        );
-        assert_eq!(ip_literal_authority(b"http://[::1]:81/"), sock("[::1]:81"));
-        assert_eq!(ip_literal_authority(b"http://[::1]?q"), sock("[::1]:80"));
-        assert_eq!(ip_literal_authority(b"http://example.test/"), None);
-        assert_eq!(ip_literal_authority(b"https://192.0.2.1/"), None);
-        assert_eq!(ip_literal_authority(b"/x"), None);
-    }
-
-    #[test]
-    fn local_replies_have_the_right_length() {
-        for close in [false, true] {
-            let reply = String::from_utf8(local_reply("501 Not Implemented", close)).expect("utf8");
-            let (head, body) = reply.split_once("\r\n\r\n").expect("head");
-            assert!(head.contains(&format!("content-length: {}", body.len())));
-            assert_eq!(head.contains("connection: close"), close);
-        }
     }
 }

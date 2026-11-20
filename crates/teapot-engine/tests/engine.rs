@@ -21,8 +21,8 @@ use teapot_store::project::ProjectDir;
 
 const CHILD_VAR: &str = "TEAPOT_ENGINE_TEST_CHILD";
 const LINGER_VAR: &str = "TEAPOT_ENGINE_TEST_LINGER";
-const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nhost: example.test\r\n\r\n";
-const REPLY_END: &[u8] = b"does not relay requests yet\n";
+/// The end of the proxy's loop refusal (bn-2g9).
+const REPLY_END: &[u8] = b"code: loop-detected\n";
 
 /// The runtime, data (CA) and state (log) directories, all under `dir`, so
 /// no test touches the real `~/.local`.
@@ -126,8 +126,12 @@ impl Running {
     }
 }
 
+/// Asks the proxy for itself: answered locally (`403 loop-detected`), with no
+/// lookup and no dial, so no test reaches the network.
 fn exchange(stream: &mut TcpStream) -> Vec<u8> {
-    stream.write_all(REQUEST).expect("write");
+    let proxy = stream.peer_addr().expect("peer");
+    let request = format!("GET http://{proxy}/ HTTP/1.1\r\nhost: {proxy}\r\n\r\n");
+    stream.write_all(request.as_bytes()).expect("write");
     let mut got = Vec::new();
     let mut buf = [0_u8; 1024];
     while !got.windows(REPLY_END.len()).any(|w| w == REPLY_END) {
@@ -154,7 +158,7 @@ fn a_running_engine_serves_reports_workers_and_cleans_up() {
 
     let mut client = TcpStream::connect(started.listener).expect("connect");
     let reply = exchange(&mut client);
-    assert!(reply.starts_with(b"HTTP/1.1 501"));
+    assert!(reply.starts_with(b"HTTP/1.1 403"));
     drop(client);
 
     let stopped = running.stop();
@@ -207,7 +211,7 @@ fn a_second_engine_for_the_project_is_refused_by_the_lock() {
     // The first engine is untouched by the attempt.
     assert!(socket.exists());
     let mut client = TcpStream::connect(running.started.listener).expect("connect");
-    assert!(exchange(&mut client).starts_with(b"HTTP/1.1 501"));
+    assert!(exchange(&mut client).starts_with(b"HTTP/1.1 403"));
     drop(client);
     running.stop();
     assert!(scratch.lock_is_free());
@@ -271,7 +275,7 @@ fn five_hundred_new_connections_cause_no_listen_overflow() {
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
             .expect("timeout");
-        assert!(exchange(stream).starts_with(b"HTTP/1.1 501"));
+        assert!(exchange(stream).starts_with(b"HTTP/1.1 403"));
     }
     let after = listen_overflows().expect("TcpExtListenOverflows");
     drop(streams);
@@ -407,7 +411,7 @@ fn sigterm_shuts_the_engine_down_gracefully() {
     let scratch = Scratch::new("[proxy]\nport = 0\n");
     let mut child = ChildEngine::start(&scratch, None);
     let mut client = TcpStream::connect(child.listener).expect("connect");
-    assert!(exchange(&mut client).starts_with(b"HTTP/1.1 501"));
+    assert!(exchange(&mut client).starts_with(b"HTTP/1.1 403"));
     assert!(child.socket.exists());
     child.signal(rustix::process::Signal::TERM);
     let status = child.wait(Duration::from_secs(30));

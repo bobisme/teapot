@@ -14,13 +14,12 @@ use asupersync::time::sleep;
 use teapot_engine::dispatch::{ConnContext, ConnSettings, Dispatcher};
 use teapot_engine::engine::NoResolver;
 use teapot_engine::listener::{self, ListenerStats, RegionMode, ServeConfig, StatsSnapshot};
-use teapot_engine::obs::counters::{CountersSnapshot, UpstreamCounts};
+use teapot_engine::obs::counters::{CountersSnapshot, FlowCounts, UpstreamCounts};
 use teapot_engine::upstream::dial::{Dial, DialError};
 use teapot_lab::clock::LabClock;
 use teapot_lab::driver::Lab;
 
 const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
-const REQUEST: &[u8] = b"GET /x HTTP/1.1\r\nhost: example.test\r\n\r\n";
 
 fn proxy_addr() -> SocketAddr {
     "127.0.0.1:8080".parse().expect("addr")
@@ -51,18 +50,6 @@ async fn read_all(stream: &mut VirtualTcpStream) -> String {
             Ok(n) => got.extend_from_slice(&buf[..n]),
         }
     }
-}
-
-async fn read_reply(stream: &mut VirtualTcpStream) -> String {
-    let mut got = Vec::new();
-    let mut buf = [0_u8; 1024];
-    while !got.ends_with(b"does not relay requests yet\n") {
-        match stream.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => got.extend_from_slice(&buf[..n]),
-        }
-    }
-    String::from_utf8_lossy(&got).into_owned()
 }
 
 #[test]
@@ -108,12 +95,10 @@ fn accepts_refusals_timeouts_and_dials_are_counted_exactly() {
             near
         };
 
-        // Two served, a third over the cap.
-        let mut held = [connect(), connect()];
-        for stream in &mut held {
-            stream.write_all(REQUEST).await.expect("write");
-            assert!(read_reply(stream).await.starts_with("HTTP/1.1 501"));
-        }
+        // Two held open (each waits for its first request), a third over the
+        // cap. bn-2g9: no request is sent on them, since every upstream
+        // refuses here and a refusal closes the connection.
+        let held = [connect(), connect()];
         let mut over = connect();
         assert!(read_all(&mut over).await.starts_with("HTTP/1.1 503"));
         assert_eq!(stats.snapshot().over_cap, 1);
@@ -161,6 +146,10 @@ fn accepts_refusals_timeouts_and_dials_are_counted_exactly() {
                     dials: 1,
                     dial_failures: 1,
                     open: 0,
+                },
+                flows: FlowCounts {
+                    upstream_failed: 1,
+                    ..FlowCounts::default()
                 },
                 ..CountersSnapshot::default()
             }

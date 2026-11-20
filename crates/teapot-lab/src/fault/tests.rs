@@ -824,7 +824,12 @@ fn the_engine_serves_a_one_byte_at_a_time_client_end_to_end() {
             "one byte per read"
         );
         let origin = net.handle(addr(ORIGIN));
-        assert_eq!(origin.connections()[0].far.received, FORWARDED);
+        // bn-2g9: the proxy loop sends it in origin form and keeps its own
+        // upstream connection (hop-by-hop `connection` is its own).
+        assert_eq!(
+            origin.connections()[0].far.received,
+            b"GET /a HTTP/1.1\r\nhost: 192.0.2.10\r\nconnection: keep-alive\r\n\r\n"
+        );
         assert_eq!(origin.requests().len(), 1);
     }
 }

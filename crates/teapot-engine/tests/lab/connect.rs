@@ -11,7 +11,7 @@
 //! HTTP/1 loop (bn-2g9) will, and hands the request and its leftover bytes
 //! to `connect::serve`. What runs inside the tunnel is [`Forward`], a test
 //! stand-in for the HTTP/1 loop behind the `InnerHttp` seam that forwards
-//! each request through the connector, or the production `StandinHttp`.
+//! each request through the connector, or the production `Http1Loop`.
 //!
 //! A run that leaves a task behind fails: the lab driver requires every task
 //! to finish and the runtime to be quiescent.
@@ -48,11 +48,12 @@ use teapot_engine::ca::resolver::{Minter, MinterParts};
 use teapot_engine::ca::serial::OsRandom;
 use teapot_engine::clock::{ClockTimeProvider, SharedClock};
 use teapot_engine::connect::{
-    self, ConnectEnv, ConnectOutcome, ConnectRequest, InnerConn, InnerHttp, Route, StandinHttp,
+    self, ConnectEnv, ConnectOutcome, ConnectRequest, InnerConn, InnerHttp, Route,
 };
 use teapot_engine::dispatch::{ConnContext, ConnSettings, Ended, MinterSlot};
 use teapot_engine::gate::{Gate, GateSettings, RelayPolicy};
 use teapot_engine::pipeline::capture::{CaptureSource, RecordSink, SinkClosed};
+use teapot_engine::relay::http1::Http1Loop;
 use teapot_engine::stream::{
     ConnStream, Position, ReadVerdict, classify_read_error, read_some, write_all,
 };
@@ -352,7 +353,7 @@ impl<R2: Resolve + 'static, D2: Dial> InnerHttp for Inner<R2, D2> {
                 lock(&f.seen).push(conn.clone());
                 f.run(cx, stream, &conn).await
             }
-            Self::Standin => StandinHttp.serve_http1(cx, ctx, stream, conn).await,
+            Self::Standin => Http1Loop.serve_http1(cx, ctx, stream, conn).await,
         }
     }
 }
@@ -561,6 +562,10 @@ impl World {
             settings: ConnectorSettings::default(),
         }));
         let ctx = ConnContext {
+            // The production loop inside the tunnel relays through the
+            // scenario's gate and connector.
+            gate: Arc::new(gate.clone()),
+            connector: Arc::clone(&connector),
             minter: Arc::new(if setup.ca {
                 MinterSlot::new(Arc::clone(&minter))
             } else {
@@ -1537,7 +1542,7 @@ fn two_connections_to_one_name_mint_one_leaf() {
 }
 
 #[test]
-fn the_production_standin_serves_inside_and_a_close_without_close_notify_is_clean() {
+fn the_production_loop_serves_inside_and_a_close_without_close_notify_is_clean() {
     let run = lab("standin").run(16, |cx| async move {
         let w = World::new(Setup {
             standin: true,
@@ -1560,14 +1565,14 @@ fn the_production_standin_serves_inside_and_a_close_without_close_notify_is_clea
         // Drop the TCP connection with no close_notify.
         drop(tls);
         let side = proxy.join(&cx).await.expect("proxy").remove(0);
+        // The loop pooled its origin connection: close it so the origin
+        // peer ends.
+        w.connector.pool().flush();
         peers.stop(&cx).await;
         (status, side)
     });
     let (status, side) = run.output;
-    assert_eq!(
-        status, 501,
-        "the stand-in answers until bn-2g9's loop lands"
-    );
+    assert_eq!(status, 200, "bn-2g9's loop relayed to the origin");
     assert_eq!(side.outcome.route, Route::Intercepted);
     assert_eq!(side.outcome.ended, Ended::Clean);
 }

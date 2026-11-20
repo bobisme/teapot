@@ -11,6 +11,9 @@
 //! header-timeout-secs = 30   # from the first byte of a request to its last head byte
 //! idle-timeout-secs = 60     # keep-alive wait for the next request
 //! shutdown-grace-secs = 5    # time connections get to stop at shutdown
+//! upstream-connect-timeout-secs = 30    # resolve, connect and TLS to the upstream
+//! upstream-response-timeout-secs = 120  # from the request written to the response head
+//! upstream-idle-timeout-secs = 60       # the longest silence of an upstream mid-message
 //! ```
 //!
 //! Every key is optional and absent keys take the defaults below, so the
@@ -18,7 +21,7 @@
 //! applies them and checks ranges; the engine calls it at start-up and refuses
 //! to start on an error.
 //!
-//! Owner: bn-1kw. bn-2g9 adds upstream timeouts; bn-25s the buffer limit and the
+//! Owner: bn-1kw. bn-2g9 added the upstream timeouts; bn-25s the buffer limit and the
 //! stream idle timeout.
 
 use std::net::{IpAddr, Ipv4Addr};
@@ -54,6 +57,15 @@ pub const DEFAULT_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Default time connections get to finish when the engine stops.
 pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+/// Default bound on a whole upstream connect: lookup, every attempt and TLS
+/// (bn-2g9).
+pub const DEFAULT_UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default time from the request written upstream to the final response
+/// head (bn-2g9).
+pub const DEFAULT_UPSTREAM_RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Default longest silence of an upstream in the middle of a message: every
+/// body read and every write (bn-2g9).
+pub const DEFAULT_UPSTREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Longest timeout accepted for any of the timeouts here (one day).
 pub const MAX_TIMEOUT_SECS: u64 = 24 * 60 * 60;
 
@@ -80,6 +92,15 @@ pub struct Proxy {
     pub idle_timeout_secs: Option<u64>,
     /// Seconds connections get to finish when the engine stops.
     pub shutdown_grace_secs: Option<u64>,
+    /// Seconds an upstream connect may take: lookup, attempts and TLS
+    /// (bn-2g9).
+    pub upstream_connect_timeout_secs: Option<u64>,
+    /// Seconds from the request written upstream to the response head
+    /// (bn-2g9).
+    pub upstream_response_timeout_secs: Option<u64>,
+    /// Seconds an upstream may stay silent in the middle of a message
+    /// (bn-2g9).
+    pub upstream_idle_timeout_secs: Option<u64>,
 }
 
 impl Section for Proxy {
@@ -119,6 +140,12 @@ pub struct ProxySettings {
     pub idle_timeout: Duration,
     /// Shutdown grace period.
     pub shutdown_grace: Duration,
+    /// Upstream connect timeout (bn-2g9).
+    pub upstream_connect_timeout: Duration,
+    /// Upstream response head timeout (bn-2g9).
+    pub upstream_response_timeout: Duration,
+    /// Upstream idle timeout (bn-2g9).
+    pub upstream_idle_timeout: Duration,
 }
 
 impl Default for ProxySettings {
@@ -132,6 +159,9 @@ impl Default for ProxySettings {
             header_timeout: DEFAULT_HEADER_TIMEOUT,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
+            upstream_connect_timeout: DEFAULT_UPSTREAM_CONNECT_TIMEOUT,
+            upstream_response_timeout: DEFAULT_UPSTREAM_RESPONSE_TIMEOUT,
+            upstream_idle_timeout: DEFAULT_UPSTREAM_IDLE_TIMEOUT,
         }
     }
 }
@@ -208,6 +238,21 @@ impl Proxy {
                 self.shutdown_grace_secs,
                 defaults.shutdown_grace,
             )?,
+            upstream_connect_timeout: timeout(
+                "upstream-connect-timeout-secs",
+                self.upstream_connect_timeout_secs,
+                defaults.upstream_connect_timeout,
+            )?,
+            upstream_response_timeout: timeout(
+                "upstream-response-timeout-secs",
+                self.upstream_response_timeout_secs,
+                defaults.upstream_response_timeout,
+            )?,
+            upstream_idle_timeout: timeout(
+                "upstream-idle-timeout-secs",
+                self.upstream_idle_timeout_secs,
+                defaults.upstream_idle_timeout,
+            )?,
         })
     }
 }
@@ -270,6 +315,9 @@ max-connections = 64
 header-timeout-secs = 5
 idle-timeout-secs = 7
 shutdown-grace-secs = 1
+upstream-connect-timeout-secs = 3
+upstream-response-timeout-secs = 4
+upstream-idle-timeout-secs = 6
 ";
         let config = Config::parse_with(Path::new("c.toml"), text, SECTIONS).expect("parse");
         let settings = config
@@ -288,6 +336,9 @@ shutdown-grace-secs = 1
                 header_timeout: Duration::from_secs(5),
                 idle_timeout: Duration::from_secs(7),
                 shutdown_grace: Duration::from_secs(1),
+                upstream_connect_timeout: Duration::from_secs(3),
+                upstream_response_timeout: Duration::from_secs(4),
+                upstream_idle_timeout: Duration::from_secs(6),
             }
         );
     }
@@ -366,6 +417,13 @@ shutdown-grace-secs = 1
                     ..Proxy::default()
                 },
                 "header-timeout-secs",
+            ),
+            (
+                Proxy {
+                    upstream_idle_timeout_secs: Some(0),
+                    ..Proxy::default()
+                },
+                "upstream-idle-timeout-secs",
             ),
         ] {
             let err = proxy.settings().expect_err(key);

@@ -174,9 +174,6 @@ fn exchange(proxy: SocketAddr, request: &[u8]) -> Vec<u8> {
             break;
         }
         got.extend_from_slice(&buf[..n]);
-        if got.ends_with(b"does not relay requests yet\n") {
-            break;
-        }
     }
     got
 }
@@ -232,7 +229,8 @@ fn health_shows_capture_and_ca_regenerate_through_the_engine_swaps_the_minter() 
     let up = upstream();
     let reply = exchange(
         started.listener,
-        format!("GET http://{up}/ HTTP/1.1\r\nhost: {up}\r\n\r\n").as_bytes(),
+        // bn-2g9: the proxy keeps the client connection; `close` ends it.
+        format!("GET http://{up}/ HTTP/1.1\r\nhost: {up}\r\nconnection: close\r\n\r\n").as_bytes(),
     );
     assert!(reply.starts_with(b"HTTP/1.1 200 OK"), "{reply:?}");
     wait_for("the connection to end", || {
@@ -525,14 +523,18 @@ fn child_hostile_session() {
     let up = upstream();
 
     // A flood first, so the log rotates; the hostile lines come last and are
-    // in the files that are kept.
+    // in the files that are kept. bn-2g9: the flood asks the proxy for
+    // itself (answered `403 loop-detected` locally), and no request names a
+    // host that would need a lookup, so nothing reaches the network.
     for i in 0..300 {
         let reply = exchange(
             proxy,
-            format!("GET /flood/{i} HTTP/1.1\r\nhost: flood.example\r\nconnection: close\r\n\r\n")
-                .as_bytes(),
+            format!(
+                "GET http://{proxy}/flood/{i} HTTP/1.1\r\nhost: {proxy}\r\nconnection: close\r\n\r\n"
+            )
+            .as_bytes(),
         );
-        assert!(reply.starts_with(b"HTTP/1.1 501"));
+        assert!(reply.starts_with(b"HTTP/1.1 403"), "{reply:?}");
     }
 
     let m = MARKERS;
@@ -541,13 +543,13 @@ fn child_hostile_session() {
         // authorization, user information; the response sets a cookie and
         // carries a planted body.
         format!(
-            "GET http://u:{}@{up}/login?token={}&x=1 HTTP/1.1\r\nhost: {up}\r\nauthorization: Bearer {}\r\ncookie: session={}\r\nproxy-authorization: Basic {}\r\n\r\n",
+            "GET http://u:{}@{up}/login?token={}&x=1 HTTP/1.1\r\nhost: {up}\r\nauthorization: Bearer {}\r\ncookie: session={}\r\nproxy-authorization: Basic {}\r\nconnection: close\r\n\r\n",
             m[7], m[2], m[0], m[1], m[6]
         )
         .into_bytes(),
         // A body.
         format!(
-            "POST /submit?k={} HTTP/1.1\r\nhost: body.example\r\ncontent-length: {}\r\n\r\n{}",
+            "POST /submit?k={} HTTP/1.1\r\nhost: {up}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{}",
             m[2],
             m[3].len(),
             m[3]
@@ -562,7 +564,7 @@ fn child_hostile_session() {
         .extend_from_slice(b" HTTP/1.1\r\nhost: evil\xc2\x9b2J\xe2\x80\xae\x7f.example\r\n\r\n");
     hostile.push(evil_host);
     hostile.push(b"GET /esc HTTP/1.1\r\nhost: esc\x1b]0;owned\x07.example\r\n\r\n".to_vec());
-    hostile.push(b"GET /x HTTP/1.1\r\nhost: a.example\r\nx-forged: 1\r\n\r\n".to_vec());
+    hostile.push(format!("GET /x HTTP/1.1\r\nhost: {proxy}\r\nx-forged: 1\r\n\r\n").into_bytes());
     for request in &hostile {
         let _ = exchange(proxy, request);
     }

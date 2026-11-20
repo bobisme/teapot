@@ -52,6 +52,7 @@
 use std::future::poll_fn;
 use std::io;
 use std::net::SocketAddr;
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::Arc;
@@ -101,7 +102,11 @@ use crate::obs::counters::Counters;
 use crate::obs::log::{LogError, LogHandle, LogOptions};
 use crate::obs::status::{self, HealthSnapshot};
 use crate::policy_lock::{PolicyLock, StartPolicy, pass_in_force};
+use crate::relay::http1::RelayParts;
+use crate::relay::timeouts::RelayTimeouts;
 use crate::runtime::{self, RuntimeError, RuntimeReport, RuntimeSettings};
+use crate::tls::client_config::{TrustSettings, UpstreamTls};
+use crate::upstream::connector::ConnectorSettings;
 use crate::upstream::dial::TcpDialer;
 use crate::upstream::resolve::{Resolve, ResolveError, Resolved};
 use crate::upstream::system_resolver;
@@ -417,6 +422,7 @@ impl EngineCtx {
         });
         health.policy_lock = Some(self.policy.status(pass_in_force(&self.gate)));
         health.pending.playpen_last_drops = self.playpen_last_drops;
+        health.pending.pass = Some(pass_line(&self.gate));
         health
     }
 }
@@ -449,6 +455,17 @@ impl CaHost for EngineCtx {
 }
 
 crate::commands::ca::ca_handlers!(EngineCtx);
+
+/// The gate's state for `pending.pass`: `unbound`, `invalid`, or `bound` /
+/// `stopped` with the window's state and end (bn-2g9).
+fn pass_line(gate: &Gate) -> String {
+    let status = gate.status();
+    let state = status.state.as_str();
+    status.pass.map_or_else(
+        || state.to_owned(),
+        |pass| format!("{state} ({} until {})", pass.window, pass.valid_until),
+    )
+}
 
 /// The engine could not start, or failed while running.
 #[derive(Debug, thiserror::Error)]
@@ -588,11 +605,12 @@ pub fn run(
     let log_config = config.section::<Log>()?.resolve()?;
     // bn-3p1: the pass this run names, its gate, and the policy lock.
     let pass_config = config.section::<PassConfig>()?;
+    let policy_enforce = policy.enforce;
     let pass_location =
         gate::load::locate(policy.pass.as_deref(), &env, &pass_config, project.root());
     let gate = gate::load::open(
         pass_location.as_ref(),
-        GateSettings::from_config(&pass_config, policy.enforce),
+        GateSettings::from_config(&pass_config, policy_enforce),
         clock.clone(),
     );
     let policy_lock = PolicyLock::at_start(&policy, pass_location.as_ref(), &pass_config);
@@ -689,6 +707,10 @@ pub fn run(
     let shutdown = EngineShutdown::new();
     let stats = Arc::new(ListenerStats::default());
     let counters = Counters::shared();
+    // bn-2g9: the connections share the gate loaded at start (clones share
+    // its state); the watch task rechecks it.
+    gate.attach_counters(Arc::clone(&counters));
+    let conn_gate = Arc::new(gate.clone());
     // bn-32s: the event bus, shared by the connections and the commands.
     let bus = EventBus::new(BusConfig::default(), Arc::clone(&counters));
     let log_file = log.as_ref().map(|l| l.file().path.clone());
@@ -716,18 +738,43 @@ pub fn run(
         playpen_last_drops: crate::enforce::report::last_drops(&project),
     });
     let registry = Arc::new(crate::commands::engine_registry(&engine_ctx)?);
-    let conn_ctx = Arc::new(ConnContext {
-        minter,
-        capture: Some(capture),
-        counters,
-        bus: bus.clone(),
-        ..ConnContext::new(
-            clock.clone(),
-            resolver,
-            Arc::new(TcpDialer),
-            ConnSettings::new(proxy.header_timeout, proxy.idle_timeout),
-        )
-    });
+    // bn-2g9: the connector admits through the loop guard and the gate.
+    let upstream_tls = match UpstreamTls::new(clock.clone(), &TrustSettings::system()) {
+        Ok(tls) => Some(tls),
+        Err(e) => {
+            tracing::warn!(error = %e, "no upstream TLS: https targets are refused");
+            None
+        }
+    };
+    let relay_parts = RelayParts {
+        tls: upstream_tls,
+        // bn-wzw: under playpen a sandbox refusal is `egress-blocked`.
+        connector: ConnectorSettings {
+            enforced: enforced.is_some() || policy_enforce,
+            ..ConnectorSettings::default()
+        },
+        ..RelayParts::new(Arc::clone(&conn_gate), vec![bound.addr])
+    };
+    let conn_ctx = Arc::new(
+        ConnContext {
+            minter,
+            capture: Some(capture),
+            counters,
+            bus: bus.clone(),
+            relay: RelayTimeouts::from_settings(&proxy),
+            ..ConnContext::new(
+                clock.clone(),
+                resolver,
+                Arc::new(TcpDialer),
+                ConnSettings {
+                    upstream_timeout: proxy.upstream_connect_timeout,
+                    ..ConnSettings::new(proxy.header_timeout, proxy.idle_timeout)
+                },
+            )
+        }
+        .with_relay(relay_parts),
+    );
+    let watch_connector = Arc::clone(&conn_ctx.connector);
     let started = Started {
         instance,
         project_id: acquired.id,
@@ -760,6 +807,7 @@ pub fn run(
         regions: RegionMode::Shared,
     };
     let control_stop = EngineShutdown::new();
+    let gate_stop = EngineShutdown::new();
     let now: UtcNow = {
         let clock = clock.clone();
         Arc::new(move || clock.now_utc())
@@ -808,6 +856,33 @@ pub fn run(
                     .await
             })
         };
+        // bn-2g9: recheck the pass file; an edit that narrows closes pooled
+        // connections the pass no longer allows.
+        let gate_watch = {
+            let mut stop = gate_stop.receiver();
+            let gate = Arc::clone(&conn_gate);
+            let connector = watch_connector;
+            cx.spawn(move |gcx| async move {
+                let mut watch = pin!(crate::gate::watch::run(
+                    &gcx,
+                    &gate,
+                    crate::gate::watch::RECHECK_PERIOD,
+                    |recheck| {
+                        tracing::info!(?recheck, "the pass changed");
+                        gate.flush_disallowed(connector.pool());
+                        ControlFlow::Continue(())
+                    },
+                ));
+                let mut stopped = pin!(async move { stop.wait().await });
+                poll_fn(|task| {
+                    if watch.as_mut().poll(task).is_ready() {
+                        return Poll::Ready(());
+                    }
+                    stopped.as_mut().poll(task)
+                })
+                .await;
+            })
+        };
         let mut wait = shutdown.receiver();
         let proxy_report = listener::serve(
             &cx,
@@ -835,6 +910,10 @@ pub fn run(
         // bn-32s: the writer has finished, so every held event is out; end
         // the subscriptions so streaming commands finish before the socket.
         bus.close();
+        gate_stop.request();
+        if let Ok(mut handle) = gate_watch {
+            let _ = handle.join(&cx).await;
+        }
         control_stop.request();
         let control_error = match control {
             Ok(mut handle) => match handle.join(&cx).await {
