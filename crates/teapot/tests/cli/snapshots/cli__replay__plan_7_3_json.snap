@@ -1,0 +1,50 @@
+---
+source: crates/teapot/tests/cli/replay.rs
+expression: "ports_as_text(&steady(replayed.clone()), port)"
+---
+{
+  "advice": [
+    {
+      "command": "teapot flows diff 1 2",
+      "level": "info",
+      "message": "teapot flows diff 1 2",
+      "type": "next"
+    }
+  ],
+  "flow": {
+    "destination": "http://127.0.0.1:PORT",
+    "diff": {
+      "body_similarity": 0.8889,
+      "identical": false,
+      "status": "changed"
+    },
+    "dry_run": false,
+    "ended_by": null,
+    "flows": [
+      {
+        "destination": "http://127.0.0.1:PORT",
+        "id": 2,
+        "kind": "replay",
+        "length": 52,
+        "location": null,
+        "outcome": "complete",
+        "parent": 1,
+        "sent_bytes": 0,
+        "state": "complete",
+        "status": 500,
+        "tags": [
+          "unbound"
+        ],
+        "time_ms": 0
+      }
+    ],
+    "id": 2,
+    "length": 52,
+    "notes": [],
+    "parent": 1,
+    "plan": null,
+    "status": 500,
+    "text": "2  500  52  0ms\ndiff  status changed  body_similarity 0.89  identical no\n",
+    "time_ms": 0
+  }
+}

@@ -93,6 +93,32 @@ fn offline(project: Option<std::path::PathBuf>) -> Result<Box<dyn Backend>, Comm
 }
 
 /// Runs one command line and returns the exit code.
+/// Reads what a command names on the caller's side, so that an engine, which
+/// has neither the caller's standard input nor its working directory, gets
+/// the text.
+fn read_inputs(command: &str, args: &mut serde_json::Value) -> Result<(), CommandError> {
+    // bn-3g0: `decode` and `encode` take `-` (standard input) and `@FILE`.
+    if matches!(
+        command,
+        teapot_api::commands::decode::DECODE | teapot_api::commands::decode::ENCODE
+    ) {
+        teapot_api::commands::decode::resolve_input(args, &mut std::io::stdin().lock())?;
+    }
+    // bn-21q: `flows replay --request FILE|-`, `--body -` and a relative
+    // `--raw-file`, read or made absolute.
+    if command == teapot_api::commands::flows_replay::NAME {
+        let cwd = std::env::current_dir().map_err(|e| {
+            CommandError::system("cwd-unreadable", format!("working directory: {e}"))
+        })?;
+        teapot_api::commands::flows_replay::resolve_input(
+            args,
+            &mut std::io::stdin().lock(),
+            &cwd,
+        )?;
+    }
+    Ok(())
+}
+
 fn run(
     args: &[OsString],
     env: &Env,
@@ -154,14 +180,7 @@ fn run(
         Ok(b) => b,
         Err(e) => return errors::report(stderr, &e, &style),
     };
-    // bn-3g0: `decode` and `encode` take `-` (standard input) and `@FILE`; the
-    // CLI reads them here so that an engine, which has neither, gets the text.
-    if matches!(
-        info.name(),
-        teapot_api::commands::decode::DECODE | teapot_api::commands::decode::ENCODE
-    ) && let Err(e) =
-        teapot_api::commands::decode::resolve_input(&mut parsed.args, &mut std::io::stdin().lock())
-    {
+    if let Err(e) = read_inputs(info.name(), &mut parsed.args) {
         return errors::report(stderr, &e, &style);
     }
     let call = Call {

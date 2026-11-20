@@ -100,6 +100,7 @@ pub const ALL: &[Describe] = &[
     CommandInfo::of::<stop::StopCommand>,
     CommandInfo::of::<stop::ResumeCommand>,
     // bn-21q: flows replay.
+    CommandInfo::of::<flows_replay::FlowsReplay>,
     // bn-2tc: requests send.
     CommandInfo::of::<requests::RequestsSend>,
     // bn-1w9: flows diff.

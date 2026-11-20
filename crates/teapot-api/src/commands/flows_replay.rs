@@ -1,6 +1,437 @@
 //! `flows replay` arguments and results (plan 6.2, 7.1, 7.3).
 //!
-//! Edits, `--times`, `--raw`, `--request`, `--follow`, `--dry-run`; the 7.3
+//! Edits, `--times`, `--as-sent`, `--raw-file`, `--request`, `--follow`, `--dry-run`; the 7.3
 //! output shape with the diff summary.
 //!
-//! Owner: bn-21q. Stub from bn-1apv (notes/m2-layout.md); nothing is implemented yet.
+//! Owner: bn-21q.
+//!
+//! The Repeater on the command line: send a captured request again, as it
+//! was or edited, and see at once how the answer differs from the
+//! original's. The handler (`teapot-engine::commands::flows_replay`) hands
+//! the request to the replay client (bn-2gv), so every send goes through the
+//! stop path, the window, scope, the pass and the request allocator, and is
+//! recorded as a new flow whose `parent` is the replayed one.
+//!
+//! # `--as-sent` and `--raw-file`, not `--raw`
+//!
+//! `--raw` is the global flag that turns terminal escaping off (plan 7.2;
+//! lead decision 2026-11-20). Raw sends are `--raw-file FILE` (a file's
+//! bytes, as on `requests send`) and `--as-sent` (the flow's stored bytes,
+//! exactly as they were sent).
+//!
+//! # Exit codes (lead decision 2026-11-20)
+//!
+//! A refusal before anything is written exits 4 with its reason and fix. Once
+//! bytes are written, the first hop that did not complete decides: an
+//! unknown outcome exits 2 (`outcome-unknown`), a send cut by a stop exits 4
+//! with the stop's reason; both errors carry the new flows in their advice.
+//! A redirect hop or a later `--times` copy refused after a completed send
+//! stays exit 0 with a warning. The command returns only once the new flows
+//! are committed, so `teapot flows show N` works at once.
+//!
+//! # Files and standard input
+//!
+//! The handler runs in the engine, which has neither the caller's working
+//! directory nor its standard input. The CLI resolves them first
+//! ([`resolve_input`]): `--request FILE|-` becomes the request's text,
+//! `--body -` the text read from standard input, and a relative
+//! `--raw-file` an absolute path. `@FILE` values of `--body` and `--set` are
+//! read by the engine and must be absolute. A client of the control socket
+//! (the TUI's request editor) puts the request text in `request` itself.
+//!
+//! # Captured data is hostile
+//!
+//! The result's `text` holds, with `--dry-run`, the request that would be
+//! sent (captured bytes, lossy UTF-8) and a redirect's `Location`. JSON
+//! escaping makes them safe in `--json`; the CLI escapes terminal control
+//! sequences in text output unless `--raw` is given.
+
+use std::io::Read;
+use std::path::Path;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::registry::{ArgHint, Command, CommandError, CommandSpec, Example, ValueHint};
+
+/// The dotted name of `flows replay`.
+pub const NAME: &str = "flows.replay";
+
+/// Most copies one `--times` sends.
+pub const MAX_TIMES: u32 = 100;
+
+/// Most redirects `--follow` follows (the replay client's bound).
+pub const MAX_FOLLOW: u8 = 20;
+
+/// Most bytes of a `--request` text, of a `--body -` read from standard
+/// input, and of a `--raw-file` or `@FILE` value: the edit language's own
+/// bound (`teapot_core::edit::MAX_VALUE_BYTES`).
+pub const MAX_INPUT_BYTES: usize = 4 * 1024 * 1024;
+
+const fn one() -> u32 {
+    1
+}
+
+/// Arguments of `teapot flows replay`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct FlowsReplayArgs {
+    /// The flow to replay: an ID, `@last`, `@-n` or `@sel`.
+    pub flow: String,
+    /// An edit of the request, `LOCATION:PATH=VALUE` (`json:items[0].qty=-1`).
+    /// Repeatable; the locations are listed in the description below.
+    #[serde(default)]
+    pub set: Vec<String>,
+    /// A header, `'Name: value'`; replaces every header of that name,
+    /// `'Name:'` removes it. Repeatable.
+    #[serde(default)]
+    pub header: Vec<String>,
+    /// A new body: text, `@FILE` (an absolute path) or `-` (standard input).
+    #[serde(default)]
+    pub body: Option<String>,
+    /// The whole edited request, start line, headers and body: a file or
+    /// `-` for standard input (the CLI reads it; over the control socket
+    /// this is the request text). Re-serialised with `Content-Length`
+    /// corrected; `--set`, `--header` and `--body` apply after it.
+    #[serde(default)]
+    pub request: Option<String>,
+    /// Send the stored bytes exactly as they were sent, uncorrected (plan
+    /// 6.2). Not with edits or `--request`.
+    #[serde(default)]
+    pub as_sent: bool,
+    /// Send the bytes of this file exactly, uncorrected, to the flow's
+    /// destination. Not with edits, `--request` or `--as-sent`.
+    #[serde(default)]
+    pub raw_file: Option<String>,
+    /// Send it this many times, one after another (1 to 100). Every unit is
+    /// reserved before the first is sent; each copy is a flow with the same
+    /// parent.
+    #[serde(default = "one")]
+    pub times: u32,
+    /// Follow up to this many redirects (0: none, at most 20). Each hop is
+    /// checked like the first request and spends a unit.
+    #[serde(default)]
+    pub follow: u8,
+    /// Print the request that would be sent, the scope verdict and the units
+    /// needed against units left; send nothing.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// The diff summary of a replay against its parent (plan 7.3): the
+/// `summary` of `flows diff`, cut to what decides whether to look closer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ReplayDiff {
+    /// `same` or `changed`: the response status against the parent's.
+    pub status: String,
+    /// Similarity of the response bodies, 0 to 1; 1 only for identical
+    /// decoded content.
+    pub body_similarity: f64,
+    /// Everything compared equal and nothing was undetermined.
+    pub identical: bool,
+}
+
+/// One flow a replay created: the replay itself, a further copy of
+/// `--times`, or a redirect hop of `--follow`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReplayedFlow {
+    /// The new flow's ID; null when capture is off (it was still sent).
+    pub id: Option<u64>,
+    /// The flow it derives from: the replayed flow, or for a redirect hop
+    /// the hop before it.
+    pub parent: Option<u64>,
+    /// `replay` (the first), `repeat` (a further copy of `--times`) or
+    /// `redirect` (a hop `--follow` took).
+    pub kind: String,
+    /// Where it went: `scheme://host:port`.
+    pub destination: String,
+    /// `complete` (the whole response was read), `unknown` (bytes were
+    /// written but no complete response came: the server may have acted,
+    /// and it was not sent again) or `stopped` (a stop cut it).
+    pub outcome: String,
+    /// The flow's final state: `complete`, `interrupted`, ...
+    pub state: String,
+    /// The response status; null without a response.
+    pub status: Option<u16>,
+    /// Response body bytes; null without a response.
+    pub length: Option<u64>,
+    /// Milliseconds from the connection's start to the end of the exchange.
+    pub time_ms: u64,
+    /// Request bytes written.
+    pub sent_bytes: u64,
+    /// Tags put on the flow (`outcome-unknown`, `host-noncanonical`).
+    pub tags: Vec<String>,
+    /// A redirect's `Location`, as the server sent it. Server data.
+    pub location: Option<String>,
+}
+
+/// Why scope would refuse a send, as `--dry-run` reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WouldRefuse {
+    /// The stable code (`out-of-scope`, `name-not-canonical`).
+    pub reason: String,
+    /// The refusal in words.
+    pub message: String,
+    /// The command that fixes it (`teapot scope add HOST`).
+    pub fix: Option<String>,
+}
+
+/// What `--dry-run` found: the request and the scope verdict; nothing sent,
+/// nothing counted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReplayPlan {
+    /// The request that would be written (head and body), lossy UTF-8.
+    /// Captured bytes.
+    pub request: String,
+    /// Bytes in that request.
+    pub request_bytes: u64,
+    /// True for `--as-sent` and `--raw-file`: the bytes go uncorrected.
+    pub raw: bool,
+    /// Scope's refusal (every name the request carries, the destination and
+    /// the path); null when scope allows it.
+    pub would_refuse: Option<WouldRefuse>,
+    /// What the dry run did not check: the pass (names and addresses), the
+    /// window and the stop, which a send checks before it dials.
+    pub not_checked: String,
+    /// Units of the pass's `requests` ceiling the send needs: one per
+    /// request, `--times` copies (a followed redirect needs one more each).
+    pub units_needed: u64,
+    /// Units left of the ceiling as last read (nothing is reserved); null
+    /// when nothing is metered (no pass, or no `requests` ceiling).
+    pub units_left: Option<u64>,
+}
+
+/// `flows replay`: the replay of a flow (plan 7.3), or with `--dry-run` what
+/// it would send.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FlowReplayed {
+    /// The new flow's ID; null with `--dry-run` or when capture is off.
+    pub id: Option<u64>,
+    /// The replayed flow (what `flow` resolved to).
+    pub parent: u64,
+    /// The response status of the new flow; null without one.
+    pub status: Option<u16>,
+    /// Its response body bytes; null without a response.
+    pub length: Option<u64>,
+    /// Its time in milliseconds; null with `--dry-run`.
+    pub time_ms: Option<u64>,
+    /// The new flow against its parent; null when it could not be read back
+    /// (capture off, or not yet committed).
+    pub diff: Option<ReplayDiff>,
+    /// True when nothing was sent.
+    pub dry_run: bool,
+    /// Where it goes: `scheme://host:port`.
+    pub destination: String,
+    /// What the edits did that the flow should say (a body decoded to be
+    /// edited and sent uncompressed, a field added).
+    pub notes: Vec<String>,
+    /// Every flow the replay created, in order: the replay, its redirect
+    /// hops, then each further copy.
+    pub flows: Vec<ReplayedFlow>,
+    /// The refusal that ended `--times` before the last copy, or the next
+    /// redirect hop before it was sent; null when nothing was refused.
+    pub ended_by: Option<String>,
+    /// With `--dry-run`, everything the send would check.
+    pub plan: Option<ReplayPlan>,
+    /// The result as text for people: one `ID  status  length  time` line
+    /// per flow, or the dry run. May hold captured bytes; the CLI escapes it.
+    pub text: String,
+}
+
+/// The fields text shows (the rest is in `--json`).
+pub const REPLAY_COLUMNS: &[&str] = &["text"];
+
+/// `teapot flows replay <flow>`.
+///
+/// Mutating and engine-only: it sends traffic, so it never runs offline.
+#[derive(Debug)]
+pub struct FlowsReplay;
+
+impl Command for FlowsReplay {
+    type Args = FlowsReplayArgs;
+    type Output = FlowReplayed;
+    const SPEC: CommandSpec = CommandSpec::new(NAME, "Send a captured request again", "flow")
+        .about(
+            "Sends a flow's request again, as it was or edited, and records the \
+             answer as a new flow whose parent is the original; the result ends \
+             with the diff summary against it and `Next: teapot flows diff`. Edits: \
+             --set LOCATION:PATH=VALUE (json:, json+:, json-:, form:, query:, \
+             cookie:, path:, method:, header:, and form-:, query-:, cookie-: to \
+             remove), --header 'Name: value' ('Name:' removes), --body TEXT|@FILE|-, \
+             applied --body first, then each --set, then each --header; a coded body \
+             is decoded to be edited and sent uncompressed, and Content-Length is \
+             corrected. --request FILE|- sends a whole edited request. --as-sent \
+             sends the stored bytes exactly as they were sent, uncorrected (refused for a \
+             chunked body or an imported flow, which keep no exact bytes); \
+             --raw-file FILE sends a file's bytes to the flow's destination. --times \
+             N sends N copies one after another, with every unit reserved first. \
+             --follow N follows redirects, each hop checked. Every request goes \
+             through the stop, the window, scope, the pass and the requests ceiling \
+             before anything is dialled: a refusal exits 4 with its reason and the \
+             command that fixes it (`teapot scope add HOST` for an empty or \
+             narrower scope). Once bytes are written, an answer that never came \
+             completely exits 2 (outcome-unknown) and a send a stop cut exits 4, \
+             both naming the new flows; it returns once the new flows are \
+             committed. A flow whose request body was only partly captured \
+             (truncated, interrupted, or an incomplete import) is refused rather \
+             than sent as another request. Once a byte is written a lost answer is \
+             never resent: the flow is tagged outcome-unknown. --dry-run prints the \
+             request, the scope verdict and the units needed against units left, \
+             and sends and counts nothing (the pass is checked when it is sent: \
+             teapot pass check). The global --raw prints the output unescaped. Needs a running engine.",
+        )
+        .mutating()
+        .args(&[
+            ArgHint::positional("flow").value_name("FLOW"),
+            ArgHint::flag("set").value_name("LOCATION:PATH=VALUE"),
+            ArgHint::flag("header").value_name("'NAME: VALUE'"),
+            ArgHint::flag("body").value_name("TEXT|@FILE|-"),
+            ArgHint::flag("request")
+                .value_name("FILE|-")
+                .hint(ValueHint::FilePath),
+            ArgHint::flag("raw_file")
+                .value_name("FILE")
+                .hint(ValueHint::FilePath),
+            ArgHint::flag("times").value_name("N"),
+            ArgHint::flag("follow").value_name("N"),
+        ])
+        .columns(REPLAY_COLUMNS)
+        .examples(&[
+            Example::new("Send a flow again", "teapot flows replay 412"),
+            Example::new(
+                "Change one JSON value",
+                "teapot flows replay 412 --set json:items[0].qty=-1",
+            ),
+            Example::new(
+                "Another header and query parameter",
+                "teapot flows replay @last --header 'X-Debug: 1' --set query:page=2",
+            ),
+            Example::new("Three copies, units reserved first", "teapot flows replay 412 --times 3"),
+            Example::new("The stored bytes, exactly", "teapot flows replay 412 --as-sent"),
+            Example::new(
+                "A whole edited request from a file (`-` reads standard input)",
+                "teapot flows replay 412 --request ./edited.http",
+            ),
+            Example::new(
+                "See what it would send and cost first",
+                "teapot flows replay 412 --set json:items[0].qty=-1 --dry-run",
+            ),
+        ])
+        .workflow(&[
+            Example::new(
+                "Find a flow worth trying",
+                "teapot flows list host:api.example.com status:5xx --limit 2",
+            ),
+            Example::new(
+                "Check what it would send and cost",
+                "teapot flows replay 412 --set json:items[0].qty=-1 --dry-run --json",
+            ),
+            Example::new(
+                "Replay it with one value changed",
+                "teapot flows replay 412 --set json:items[0].qty=-1 --json",
+            )
+            .output(
+                r#"{"flow":{"id":431,"parent":412,"status":500,"length":1310,"time_ms":91,"diff":{"status":"same","body_similarity":0.97,"identical":false},...},"advice":[{"level":"info","type":"next","message":"teapot flows diff 412 431",...}]}"#,
+            ),
+            Example::new("See what changed", "teapot flows diff 412 431"),
+        ]);
+}
+
+/// Reads the caller's files and standard input for an engine (module docs).
+///
+/// The CLI calls it before it sends the command: `request` (`-` or a file)
+/// becomes the request text, `body` `-` becomes the text read from `stdin`,
+/// and a relative `raw_file` is made absolute against `cwd`.
+///
+/// # Errors
+///
+/// Exit 1 when the input cannot be read, is not UTF-8 text or is over
+/// [`MAX_INPUT_BYTES`].
+pub fn resolve_input(
+    args: &mut Value,
+    stdin: &mut dyn Read,
+    cwd: &Path,
+) -> Result<(), CommandError> {
+    let Some(map) = args.as_object_mut() else {
+        return Ok(());
+    };
+    if let Some(Value::String(given)) = map.get("request") {
+        let text = if given == "-" {
+            read_text(stdin, "standard input")?
+        } else {
+            let path = cwd.join(given);
+            let mut file = std::fs::File::open(&path).map_err(|e| {
+                CommandError::usage("input-unreadable", format!("cannot open {given}: {e}"))
+            })?;
+            read_text(&mut file, given)?
+        };
+        map.insert("request".to_owned(), Value::String(text));
+    }
+    if let Some(Value::String(given)) = map.get("body")
+        && given == "-"
+    {
+        let text = read_text(stdin, "standard input")?;
+        // The body is read by the edit language again: `@...` would name a
+        // file, so a body that starts with `@` is written `@@...`.
+        let text = if text.starts_with('@') {
+            format!("@{text}")
+        } else {
+            text
+        };
+        map.insert("body".to_owned(), Value::String(text));
+    }
+    if let Some(Value::String(given)) = map.get("raw_file")
+        && !Path::new(given).is_absolute()
+    {
+        let path = cwd.join(given).to_string_lossy().into_owned();
+        map.insert("raw_file".to_owned(), Value::String(path));
+    }
+    Ok(())
+}
+
+fn read_text(input: &mut dyn Read, what: &str) -> Result<String, CommandError> {
+    let mut bytes = Vec::new();
+    let cap = MAX_INPUT_BYTES as u64 + 1;
+    input
+        .take(cap)
+        .read_to_end(&mut bytes)
+        .map_err(|e| CommandError::usage("input-unreadable", format!("cannot read {what}: {e}")))?;
+    if bytes.len() > MAX_INPUT_BYTES {
+        return Err(CommandError::usage(
+            "input-too-large",
+            format!("{what} is longer than {MAX_INPUT_BYTES} bytes"),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        CommandError::usage(
+            "input-not-utf8",
+            format!("{what} is not UTF-8 text; send exact bytes with --raw-file"),
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn standard_input_and_files_become_text_and_paths_absolute() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("r.http"), "GET / HTTP/1.1\r\n\r\n").expect("write");
+        let mut args = json!({"flow": "1", "request": "r.http", "raw_file": "x.bin"});
+        resolve_input(&mut args, &mut &b""[..], dir.path()).expect("ok");
+        assert_eq!(args["request"], "GET / HTTP/1.1\r\n\r\n");
+        assert_eq!(
+            args["raw_file"],
+            dir.path().join("x.bin").to_string_lossy().as_ref()
+        );
+        let mut args = json!({"flow": "1", "body": "-"});
+        resolve_input(&mut args, &mut &b"@home"[..], dir.path()).expect("ok");
+        assert_eq!(args["body"], "@@home", "a leading @ stays literal");
+        let mut args = json!({"flow": "1", "request": "-"});
+        let err = resolve_input(&mut args, &mut &b"\xff\xfe"[..], dir.path()).expect_err("utf8");
+        assert_eq!(err.reason(), "input-not-utf8");
+    }
+}

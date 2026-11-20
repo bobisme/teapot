@@ -112,6 +112,10 @@ impl Command for FlowsDiff {
         ])
         .workflow(&[
             Example::new("Find the two flows", "teapot flows list host:api.example.com --limit 2"),
+            Example::new(
+                "Or make the second: replay one with a value changed",
+                "teapot flows replay 412 --set json:items[0].qty=-1",
+            ),
             Example::new("Compare it with the original", "teapot flows diff 412 431 --json").output(
                 r#"{"diff":{"a":412,"b":431,"summary":{"status":"same","body_similarity":0.97,"identical":false,...},"request":{...},"response":{...},"text":"..."},"advice":[...]}"#,
             ),

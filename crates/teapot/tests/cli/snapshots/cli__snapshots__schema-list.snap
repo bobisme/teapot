@@ -358,6 +358,14 @@ expression: pretty(&listing)
       "summary": "Lift a pass stop once the pass file is valid again"
     },
     {
+      "command": "flows replay",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "flows.replay",
+      "streaming": false,
+      "summary": "Send a captured request again"
+    },
+    {
       "command": "requests send",
       "destructive": 1,
       "effect": "mutating",

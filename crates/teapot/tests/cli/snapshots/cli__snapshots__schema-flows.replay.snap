@@ -1,0 +1,585 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "FlowsReplayArgs": {
+        "description": "Arguments of `teapot flows replay`.",
+        "properties": {
+          "as_sent": {
+            "default": false,
+            "description": "Send the stored bytes exactly as they were sent, uncorrected (plan\n6.2). Not with edits or `--request`.",
+            "type": "boolean"
+          },
+          "body": {
+            "default": null,
+            "description": "A new body: text, `@FILE` (an absolute path) or `-` (standard input).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dry_run": {
+            "default": false,
+            "description": "Print the request that would be sent, the scope verdict and the units\nneeded against units left; send nothing.",
+            "type": "boolean"
+          },
+          "flow": {
+            "description": "The flow to replay: an ID, `@last`, `@-n` or `@sel`.",
+            "type": "string"
+          },
+          "follow": {
+            "default": 0,
+            "description": "Follow up to this many redirects (0: none, at most 20). Each hop is\nchecked like the first request and spends a unit.",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "header": {
+            "default": [],
+            "description": "A header, `'Name: value'`; replaces every header of that name,\n`'Name:'` removes it. Repeatable.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "raw_file": {
+            "default": null,
+            "description": "Send the bytes of this file exactly, uncorrected, to the flow's\ndestination. Not with edits, `--request` or `--as-sent`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "request": {
+            "default": null,
+            "description": "The whole edited request, start line, headers and body: a file or\n`-` for standard input (the CLI reads it; over the control socket\nthis is the request text). Re-serialised with `Content-Length`\ncorrected; `--set`, `--header` and `--body` apply after it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "set": {
+            "default": [],
+            "description": "An edit of the request, `LOCATION:PATH=VALUE` (`json:items[0].qty=-1`).\nRepeatable; the locations are listed in the description below.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "times": {
+            "default": 1,
+            "description": "Send it this many times, one after another (1 to 100). Every unit is\nreserved before the first is sent; each copy is a flow with the same\nparent.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "flow"
+        ],
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/FlowsReplayArgs"
+  },
+  "command": "flows replay",
+  "destructive": 1,
+  "effect": "mutating",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "description": "The command that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "flows.replay",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "FlowReplayed": {
+        "description": "`flows replay`: the replay of a flow (plan 7.3), or with `--dry-run` what\nit would send.",
+        "properties": {
+          "destination": {
+            "description": "Where it goes: `scheme://host:port`.",
+            "type": "string"
+          },
+          "diff": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ReplayDiff"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The new flow against its parent; null when it could not be read back\n(capture off, or not yet committed)."
+          },
+          "dry_run": {
+            "description": "True when nothing was sent.",
+            "type": "boolean"
+          },
+          "ended_by": {
+            "description": "The refusal that ended `--times` before the last copy, or the next\nredirect hop before it was sent; null when nothing was refused.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "flows": {
+            "description": "Every flow the replay created, in order: the replay, its redirect\nhops, then each further copy.",
+            "items": {
+              "$ref": "#/$defs/ReplayedFlow"
+            },
+            "type": "array"
+          },
+          "id": {
+            "description": "The new flow's ID; null with `--dry-run` or when capture is off.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "length": {
+            "description": "Its response body bytes; null without a response.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "notes": {
+            "description": "What the edits did that the flow should say (a body decoded to be\nedited and sent uncompressed, a field added).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "parent": {
+            "description": "The replayed flow (what `flow` resolved to).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "plan": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ReplayPlan"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `--dry-run`, everything the send would check."
+          },
+          "status": {
+            "description": "The response status of the new flow; null without one.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "text": {
+            "description": "The result as text for people: one `ID  status  length  time` line\nper flow, or the dry run. May hold captured bytes; the CLI escapes it.",
+            "type": "string"
+          },
+          "time_ms": {
+            "description": "Its time in milliseconds; null with `--dry-run`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "parent",
+          "dry_run",
+          "destination",
+          "notes",
+          "flows",
+          "text"
+        ],
+        "type": "object"
+      },
+      "ReplayDiff": {
+        "description": "The diff summary of a replay against its parent (plan 7.3): the\n`summary` of `flows diff`, cut to what decides whether to look closer.",
+        "properties": {
+          "body_similarity": {
+            "description": "Similarity of the response bodies, 0 to 1; 1 only for identical\ndecoded content.",
+            "format": "double",
+            "type": "number"
+          },
+          "identical": {
+            "description": "Everything compared equal and nothing was undetermined.",
+            "type": "boolean"
+          },
+          "status": {
+            "description": "`same` or `changed`: the response status against the parent's.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "body_similarity",
+          "identical"
+        ],
+        "type": "object"
+      },
+      "ReplayPlan": {
+        "description": "What `--dry-run` found: the request and the scope verdict; nothing sent,\nnothing counted.",
+        "properties": {
+          "not_checked": {
+            "description": "What the dry run did not check: the pass (names and addresses), the\nwindow and the stop, which a send checks before it dials.",
+            "type": "string"
+          },
+          "raw": {
+            "description": "True for `--as-sent` and `--raw-file`: the bytes go uncorrected.",
+            "type": "boolean"
+          },
+          "request": {
+            "description": "The request that would be written (head and body), lossy UTF-8.\nCaptured bytes.",
+            "type": "string"
+          },
+          "request_bytes": {
+            "description": "Bytes in that request.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "units_left": {
+            "description": "Units left of the ceiling as last read (nothing is reserved); null\nwhen nothing is metered (no pass, or no `requests` ceiling).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "units_needed": {
+            "description": "Units of the pass's `requests` ceiling the send needs: one per\nrequest, `--times` copies (a followed redirect needs one more each).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "would_refuse": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WouldRefuse"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Scope's refusal (every name the request carries, the destination and\nthe path); null when scope allows it."
+          }
+        },
+        "required": [
+          "request",
+          "request_bytes",
+          "raw",
+          "not_checked",
+          "units_needed"
+        ],
+        "type": "object"
+      },
+      "ReplayedFlow": {
+        "description": "One flow a replay created: the replay itself, a further copy of\n`--times`, or a redirect hop of `--follow`.",
+        "properties": {
+          "destination": {
+            "description": "Where it went: `scheme://host:port`.",
+            "type": "string"
+          },
+          "id": {
+            "description": "The new flow's ID; null when capture is off (it was still sent).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "kind": {
+            "description": "`replay` (the first), `repeat` (a further copy of `--times`) or\n`redirect` (a hop `--follow` took).",
+            "type": "string"
+          },
+          "length": {
+            "description": "Response body bytes; null without a response.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "location": {
+            "description": "A redirect's `Location`, as the server sent it. Server data.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outcome": {
+            "description": "`complete` (the whole response was read), `unknown` (bytes were\nwritten but no complete response came: the server may have acted,\nand it was not sent again) or `stopped` (a stop cut it).",
+            "type": "string"
+          },
+          "parent": {
+            "description": "The flow it derives from: the replayed flow, or for a redirect hop\nthe hop before it.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "sent_bytes": {
+            "description": "Request bytes written.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "state": {
+            "description": "The flow's final state: `complete`, `interrupted`, ...",
+            "type": "string"
+          },
+          "status": {
+            "description": "The response status; null without a response.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "tags": {
+            "description": "Tags put on the flow (`outcome-unknown`, `host-noncanonical`).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "time_ms": {
+            "description": "Milliseconds from the connection's start to the end of the exchange.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "kind",
+          "destination",
+          "outcome",
+          "state",
+          "time_ms",
+          "sent_bytes",
+          "tags"
+        ],
+        "type": "object"
+      },
+      "WouldRefuse": {
+        "description": "Why scope would refuse a send, as `--dry-run` reports it.",
+        "properties": {
+          "fix": {
+            "description": "The command that fixes it (`teapot scope add HOST`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "The refusal in words.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "The stable code (`out-of-scope`, `name-not-canonical`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "flow": {
+        "$ref": "#/$defs/FlowReplayed"
+      }
+    },
+    "required": [
+      "flow",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Send a captured request again"
+}

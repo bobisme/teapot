@@ -39,6 +39,7 @@ Commands:
   teapot flows import          Import a HAR file as flows
   teapot flows list            List captured flows
   teapot flows note            Set or clear a flow's note
+  teapot flows replay          Send a captured request again
   teapot flows show            Show one flow
   teapot flows tag             Add or remove tags on flows
   teapot flows tail            Stream flows as they finish
