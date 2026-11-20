@@ -29,17 +29,17 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use teapot_api::commands::clients as clients_api;
-use teapot_api::registry::{CommandError, Exit};
+use teapot_api::commands::proxy::ProxyStartArgs;
+use teapot_api::registry::{ClientKind, CommandError, Exit};
 use teapot_api::socket::dir::ProjectKey;
 use teapot_api::socket::discovery::DiscoveryConfig;
 use teapot_core::dirs::Env;
-use teapot_engine::clock::SystemClock;
+use teapot_engine::commands::proxy::audit_start;
 use teapot_engine::commands::proxy::find_engine;
 use teapot_engine::engine::{self, EngineError, EngineOptions, Started, Stopped};
-use teapot_engine::obs::log::{self as engine_log, LogOptions};
+use teapot_engine::obs::log::{Installer, LogError, LogOptions};
 use teapot_engine::policy_lock::StartPolicy;
 use teapot_store::config::Config;
-use teapot_store::config::log::Log;
 use teapot_store::config::pass::Pass as PassConfig;
 use teapot_store::project::ProjectDir;
 use teapot_tui::app::App;
@@ -241,7 +241,7 @@ pub fn reach(
     if wants_enforce || teapot_engine::enforce::shutdown::Enforced::marker(env).is_some() {
         return Err(not_built());
     }
-    let engine = start_here(dir, env, &config, start)?;
+    let engine = start_here(dir, env, start)?;
     let endpoint = Endpoint {
         socket: engine.started.control_socket.clone(),
         project: key_of(&engine.started.project_id.to_string())?,
@@ -257,25 +257,34 @@ pub fn reach(
 fn start_here(
     dir: &ProjectDir,
     env: &Env,
-    config: &Config,
     start: &StartHere<'_>,
 ) -> Result<InProcess, CommandError> {
     let mut options = EngineOptions::new(dir.clone(), env.clone());
     options.handle_signals = start.handle_signals;
-    // The engine's own subscriber would be installed before its project ID
-    // is known to the TUI; the TUI installs it, wrapped, once it is.
-    options.log = None;
+    // The engine builds its file log as `proxy start` does (bn-x5q6); with a
+    // buffer the TUI installs it wrapped, and never writes to the terminal.
+    options.log = start.log.map(|_| LogOptions {
+        level: None,
+        stderr: false,
+    });
+    options.log_installer = start.log.map(buffer_installer);
     options.policy = StartPolicy {
         pass: start.pass.map(Path::to_owned),
         enforce: false,
         lock_policy: false,
         allow_eval: false,
     };
+    let start_args = ProxyStartArgs {
+        pass: start.pass.map(|p| p.display().to_string()),
+        ..ProxyStartArgs::default()
+    };
     let (tx, rx) = mpsc::channel();
     let thread = std::thread::Builder::new()
         .name("teapot-engine".to_owned())
         .spawn(move || {
             engine::run(options, |started| {
+                // The start row `proxy start` writes, from the TUI.
+                audit_start(started, &start_args, ClientKind::Tui);
                 let _ = tx.send(started.clone());
             })
         })
@@ -288,7 +297,6 @@ fn start_here(
         return Err(CommandError::system("engine-start-failed", why).with_fix("teapot doctor"));
     };
     if let Some(buffer) = start.log {
-        install_engine_log(env, config, &started, buffer);
         // The start-up summary `proxy start` prints, in the in-app log.
         for line in started.summary() {
             buffer.push(render_backend::Level::Info, "teapot::tui", &line);
@@ -300,37 +308,15 @@ fn start_here(
     })
 }
 
-/// The engine's file log, wrapped so each line also reaches the in-app
-/// buffer; standard error is off (the one-writer rule).
-fn install_engine_log(env: &Env, config: &Config, started: &Started, buffer: &LogBuffer) {
-    let fallback = |why: String| {
-        let _ = log_sink::install_buffer_only(buffer, render_backend::Level::Info);
-        buffer.push(
-            render_backend::Level::Warn,
-            "teapot::tui",
-            &format!("no log file ({why}): lines go to the in-app log only"),
-        );
-    };
-    let log_config = match config.section::<Log>().map(|l| l.resolve()) {
-        Ok(Ok(c)) => c,
-        Ok(Err(e)) => return fallback(e.to_string()),
-        Err(e) => return fallback(e.to_string()),
-    };
-    let path = match engine_log::log_path(env, &started.project_id.to_string()) {
-        Ok(p) => p,
-        Err(e) => return fallback(e.to_string()),
-    };
-    let clock = SystemClock::shared();
-    let options = LogOptions {
-        level: None,
-        stderr: false,
-    };
-    match engine_log::build(path, &log_config, options, &clock) {
-        Ok((subscriber, _handle)) => {
-            let _ = log_sink::install(subscriber, buffer);
-        }
-        Err(e) => fallback(e.to_string()),
-    }
+/// Installs the engine's own file subscriber wrapped so each line also
+/// reaches the in-app buffer; standard error stays off (the one-writer rule).
+/// The engine opens the file, so its log path is in `proxy status` as for
+/// `proxy start`.
+fn buffer_installer(buffer: &LogBuffer) -> Installer {
+    let buffer = buffer.clone();
+    Installer::new(move |subscriber| {
+        log_sink::install(subscriber, &buffer).map_err(|_| LogError::AlreadyInstalled)
+    })
 }
 
 /// Opens the TUI for `args`; returns the exit code.
@@ -554,6 +540,55 @@ mod tests {
         assert_ne!(a.client(), b.client());
 
         drop((a, b));
+        here.engine.expect("engine").stop().expect("stopped");
+    }
+
+    /// bn-x5q6: started the way `run_inner` starts it (a log buffer), the
+    /// in-process engine has its file log in `proxy status` and writes the
+    /// start row to the audit log, as `proxy start` does.
+    #[test]
+    fn in_process_engine_has_a_log_path_and_a_start_audit_row() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let env = env_in(tmp.path());
+        let dir = project_in(tmp.path());
+        let buffer = LogBuffer::new(100);
+        let start = StartHere {
+            pass: None,
+            handle_signals: false,
+            log: Some(&buffer),
+        };
+        let here = reach(&dir, &env, None, &start).expect("started here");
+        let status = here
+            .endpoint
+            .call(
+                "proxy.status",
+                &json!({}),
+                Confirmation::None,
+                &mut CollectItems::default(),
+            )
+            .expect("proxy status");
+        let path = status.value["engine"]["health"]["log"]["file"]["path"]
+            .as_str()
+            .or_else(|| status.value.pointer("/health/log/file/path")?.as_str())
+            .unwrap_or_else(|| panic!("no log path in {:#}", status.value))
+            .to_owned();
+        assert!(
+            Path::new(&path).starts_with(tmp.path()) && Path::new(&path).exists(),
+            "{path}"
+        );
+        // The writer commits on its own thread: wait for the row.
+        let conn = teapot_store::open::open_read(&dir).expect("open");
+        let began = std::time::Instant::now();
+        let row = loop {
+            let rows = teapot_store::audit::recent(&conn, 10).expect("rows");
+            if let Some(r) = rows.into_iter().find(|r| r.command == "proxy.start") {
+                break r;
+            }
+            assert!(began.elapsed() < GUARD, "no proxy.start audit row");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(row.client, "tui");
+        assert_eq!(row.exit_code, 0);
         here.engine.expect("engine").stop().expect("stopped");
     }
 

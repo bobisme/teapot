@@ -904,12 +904,15 @@ fn engine_error(error: EngineError) -> CommandError {
 
 /// The audit row for this `proxy start`, written by the engine's own writer
 /// once it runs (plan 13: every state-changing command is recorded).
-fn audit_start(started: &Started, args: &ProxyStartArgs) {
+///
+/// `client` is who started it: the CLI, or the TUI for an engine it runs in
+/// its own process (bn-x5q6).
+pub fn audit_start(started: &Started, args: &ProxyStartArgs, client: ClientKind) {
     let ctx = &started.engine;
     let record = AuditRecord {
         at: ctx.clock.now_utc(),
         command: teapot_api::commands::proxy::START.to_owned(),
-        client: Client::new(ClientKind::Cli),
+        client: Client::new(client),
         args: serde_json::to_value(args).unwrap_or(Value::Null),
         destructive: Destructive::Reversible,
         confirmation: Confirmation::None,
@@ -948,7 +951,7 @@ fn run_here(
         for line in started.summary() {
             stderr_line(&line);
         }
-        audit_start(started, args);
+        audit_start(started, args, ClientKind::Cli);
         emit(&shown);
         info = Some(shown);
     })

@@ -138,6 +138,9 @@ pub struct EngineOptions {
     /// `None` installs no subscriber: tests that run several engines in one
     /// process, or a caller that set up tracing itself.
     pub log: Option<LogOptions>,
+    /// Takes over installing the log subscriber (the TUI wraps it). `None`
+    /// installs it as the process-wide default.
+    pub log_installer: Option<crate::obs::log::Installer>,
     /// Wait this long after shutdown is asked for, before tearing anything
     /// down. For tests of the second-signal path only.
     #[doc(hidden)]
@@ -172,6 +175,7 @@ impl EngineOptions {
                 level: None,
                 stderr: false,
             }),
+            log_installer: None,
             linger_before_teardown: None,
             policy: StartPolicy {
                 pass: None,
@@ -670,6 +674,7 @@ pub fn run(
         handle_signals,
         platform_reactor,
         log,
+        log_installer,
         linger_before_teardown,
         policy,
         enforced,
@@ -743,7 +748,14 @@ pub fn run(
     // 5. Logging, keyed by the project, written only by the lock holder.
     let log = log
         .map(|options| {
-            crate::obs::log::install(&env, &project_id.to_string(), &log_config, options, &clock)
+            crate::obs::log::install_with(
+                &env,
+                &project_id.to_string(),
+                &log_config,
+                options,
+                &clock,
+                log_installer.as_ref(),
+            )
         })
         .transpose()?;
     tracing::info!(engine = %instance, project = %project_id, "engine starting");

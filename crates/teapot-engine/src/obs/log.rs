@@ -58,6 +58,32 @@ pub struct LogOptions {
     pub stderr: bool,
 }
 
+/// A subscriber boxed so a caller can wrap it before it is installed.
+pub type BoxedSubscriber = Box<dyn Subscriber + Send + Sync + 'static>;
+
+/// How a caller takes over installing the engine's subscriber.
+///
+/// The TUI wraps it so each line also reaches the in-app log. The engine
+/// builds the same file subscriber either way, so its log path and status do
+/// not differ.
+#[derive(Clone)]
+pub struct Installer(Arc<dyn Fn(BoxedSubscriber) -> Result<(), LogError> + Send + Sync>);
+
+impl Installer {
+    /// An installer that calls `f` with the engine's subscriber.
+    pub fn new(
+        f: impl Fn(BoxedSubscriber) -> Result<(), LogError> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(f))
+    }
+}
+
+impl std::fmt::Debug for Installer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Installer(..)")
+    }
+}
+
 /// Logging could not be set up.
 #[derive(Debug, thiserror::Error)]
 pub enum LogError {
@@ -220,8 +246,29 @@ pub fn install(
     options: LogOptions,
     clock: &SharedClock,
 ) -> Result<LogHandle, LogError> {
+    install_with(env, project_id, config, options, clock, None)
+}
+
+/// [`install`], handing the subscriber to `installer` when there is one
+/// instead of making it the process-wide default.
+///
+/// # Errors
+///
+/// As [`install`], and whatever `installer` returns.
+pub fn install_with(
+    env: &Env,
+    project_id: &str,
+    config: &LogConfig,
+    options: LogOptions,
+    clock: &SharedClock,
+    installer: Option<&Installer>,
+) -> Result<LogHandle, LogError> {
     let (subscriber, handle) = build(log_path(env, project_id)?, config, options, clock)?;
-    tracing::subscriber::set_global_default(subscriber).map_err(|_| LogError::AlreadyInstalled)?;
+    match installer {
+        Some(Installer(f)) => f(Box::new(subscriber))?,
+        None => tracing::subscriber::set_global_default(subscriber)
+            .map_err(|_| LogError::AlreadyInstalled)?,
+    }
     Ok(handle)
 }
 
