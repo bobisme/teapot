@@ -1,0 +1,24 @@
+ teapot  proxy offline  intercept on, 1 held  session -
+ ┌Help────────────────────────────────────────────────────────────────────────┐
+ │ Intercept editor                                                           │N
+ │ Ctrl+s  Forward the paused message, edited or not                          │t
+ │ Ctrl+r  Put back the paused message as it was                              │
+ │ F1      Show the intercept editor's keys                                   │
+ │                                                                            │
+ │ Also works here                                                            │
+ │ Ctrl+x  Stop every job and send teapot started                             │
+ │                                                                            │
+ │ The same from a shell or an agent                                          │
+ │ teapot intercept queue show <id>   the paused message whole                │
+ │ teapot intercept queue resume <id> --request - --dry-run   check first     │
+ │ teapot intercept queue resume <id> --request -   send an edited request    │
+ │ teapot intercept queue resume <id> --response -   an edited response       │
+ │ teapot stop               halt every job and send                          │
+ │ teapot guide              all walkthroughs                                 │
+ │                                                                            │
+ │ Terminals                                                                  │
+ │ Under tmux, screen, zellij and the WezTerm mux synchronized output is      │
+ │ off, so some tearing is expected.                                          │
+ │ Esc closes                                                                 │
+ └────────────────────────────────────────────────────────────────────────────┘
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move

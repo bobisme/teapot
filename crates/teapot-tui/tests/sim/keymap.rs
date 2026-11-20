@@ -61,10 +61,9 @@ fn a_key_for_an_action_another_bone_has_not_built_is_taken_and_does_nothing() {
     let client = FakeClient::new();
     let mut sim = app_with(&client);
     // bn-13v built `f` and `/` (the filter bar opens), bn-fh0 `:` and
-    // Ctrl-P: no longer pending.
-    for c in ['e', 'i'] {
-        sim.key(Key::char(c));
-    }
+    // Ctrl-P, bn-317 `i` (it opens the queue and reads it): no longer
+    // pending. `e` with nothing selected only says so.
+    sim.key(Key::char('e'));
     assert_eq!(client.calls(), Vec::<Call>::new());
     assert!(sim.is_running());
     assert!(sim.model().overlays().is_empty());

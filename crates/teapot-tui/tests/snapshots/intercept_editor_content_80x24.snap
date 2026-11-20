@@ -1,0 +1,24 @@
+ teapot  proxy offline  intercept on, 1 held  session -
+ ┌Paused request #1 · flow #11 · http://shop.example.test:80──────────────────┐
+ │ POST /v1/orders HTTP/1.1                                                   │N
+ │ Host: shop.example.test                                                    │t
+ │ Content-Type: application/json                                             │
+ │ Content-Length: 34                                                         │
+ │                                                                            │
+ │ {"items":[{"sku":"tea","qty":-1}]}                                         │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │ ────────────────────────────────────────────────────────────────────────── │
+ │ Becomes originated: the scope and the pass check it.                       │
+ │ Ctrl+s forward edited  Ctrl+r original  F1 help  Esc close                 │
+ └────────────────────────────────────────────────────────────────────────────┘
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move

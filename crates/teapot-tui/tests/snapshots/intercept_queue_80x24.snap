@@ -1,0 +1,24 @@
+ teapot  proxy offline  intercept on, 1 held  session -
+ ┌Intercept───────────────────────────────────────────────────────────────────┐
+ │ Intercept on · 1 rule(s), 1 active · paused flows wait for a decision      │N
+ │                                                                            │t
+ │ Paused (1)                                                                 │
+ │ > #1 POST /v1/orders  flow 11  waited 4s  rule posts                       │
+ │                                                                            │
+ │ Rules (1)                                                                  │
+ │   1 posts  method:POST  request                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │ Enter edit  f forward  d drop  F all  i on/off  a rule+  Tab rules  ? help │
+ └────────────────────────────────────────────────────────────────────────────┘
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move

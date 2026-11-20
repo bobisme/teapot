@@ -69,6 +69,10 @@
 //! [`request_text`] turns a [`FlowDetail`] into that text, or says why the
 //! flow cannot be edited as text.
 //!
+//! The intercept editor (`overlays/intercept.rs`) also uses [`escaped`]
+//! and [`fix_host`]: its send path is `intercept.queue.resume`, not
+//! [`send_call`].
+//!
 //! Not here: a raw toggle (bytes sent uncorrected), since the engine takes
 //! raw bytes only from a file (`--raw-file`); and a new request
 //! (`requests send`) from an empty editor.
@@ -433,7 +437,7 @@ fn columns(spans: Vec<Span<'static>>, left: usize, width: usize) -> Vec<Span<'st
 
 /// `text` as one escaped line of `role`, for messages that may carry
 /// captured bytes (a refusal names the host as the request wrote it).
-fn escaped(text: &str, role: Role) -> Vec<Span<'static>> {
+pub(crate) fn escaped(text: &str, role: Role) -> Vec<Span<'static>> {
     let class = Class::Plain;
     body::escape_line(&[Piece::new(text.replace('\n', " "), class)])
         .into_iter()
@@ -572,7 +576,7 @@ pub fn send_call(flow: u64, text: &str) -> Call {
 
 /// The host of a scope refusal's fix when it is `teapot scope add <host>`
 /// and nothing more; `None` for a narrower entry (an origin, a path).
-fn fix_host(fix: Option<&str>) -> Option<String> {
+pub(crate) fn fix_host(fix: Option<&str>) -> Option<String> {
     let host = fix?.strip_prefix("teapot scope add ")?;
     let plain = !host.is_empty()
         && !host.contains("://")

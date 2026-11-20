@@ -46,7 +46,22 @@ pub const CLI_LINES: &[(&str, &[&str])] = &[
     ),
     (
         actions::INTERCEPT,
-        &["teapot intercept queue list   held messages; queue resume and drop act on them"],
+        &[
+            "teapot intercept queue list   held messages; queue resume and drop act on them",
+            "teapot intercept queue resume <id>   forward a paused flow unchanged",
+            "teapot intercept queue drop <id>   drop a paused flow",
+            "teapot intercept on           turn intercepting on (off turns it off)",
+            "teapot intercept rules add <filter>   pause what the filter matches",
+        ],
+    ),
+    (
+        crate::overlays::intercept::EDIT,
+        &[
+            "teapot intercept queue show <id>   the paused message whole",
+            "teapot intercept queue resume <id> --request - --dry-run   check first",
+            "teapot intercept queue resume <id> --request -   send an edited request",
+            "teapot intercept queue resume <id> --response -   an edited response",
+        ],
     ),
     (
         actions::GLOBAL,
@@ -59,7 +74,11 @@ pub const CLI_LINES: &[(&str, &[&str])] = &[
 
 /// Contexts of overlays: they take every key, so global keys other than the
 /// stop key do not work in them and help does not list those.
-const OVERLAY_CONTEXTS: &[&str] = &[actions::EDITOR, actions::INTERCEPT];
+const OVERLAY_CONTEXTS: &[&str] = &[
+    actions::EDITOR,
+    actions::INTERCEPT,
+    crate::overlays::intercept::EDIT,
+];
 
 /// The section title of a context.
 fn context_title(context: &str) -> String {
@@ -67,6 +86,7 @@ fn context_title(context: &str) -> String {
         actions::FLOWS => "Flow list".to_owned(),
         actions::EDITOR => "Request editor".to_owned(),
         actions::INTERCEPT => "Intercept queue".to_owned(),
+        crate::overlays::intercept::EDIT => "Intercept editor".to_owned(),
         other => {
             let mut chars = other.chars();
             chars.next().map_or_else(String::new, |first| {

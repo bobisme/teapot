@@ -98,6 +98,10 @@ pub struct App {
 
     // bn-2c0y: the `:` line's history.
     pub(crate) command_history: crate::overlays::command_line::History,
+
+    // bn-317: the intercept switch, queue and rules as last read, and the
+    // open intercept editor.
+    pub(crate) intercept: crate::overlays::intercept::InterceptHandle,
 }
 
 impl App {
@@ -140,6 +144,9 @@ impl App {
 
             // bn-2c0y: the `:` line's history.
             command_history: crate::overlays::command_line::History::default(),
+
+            // bn-317: nothing read yet; the first tick reads the queue.
+            intercept: crate::overlays::intercept::InterceptHandle::default(),
         }
     }
 
@@ -250,6 +257,16 @@ impl App {
         self.overlays.push(overlay);
     }
 
+    /// Closes the top overlay when it is the one named `name` (an overlay
+    /// whose work a worker finished, bn-317). True when it was closed.
+    pub fn close_overlay(&mut self, name: &str) -> bool {
+        if self.overlays.top() == Some(name) {
+            self.overlays.pop();
+            return true;
+        }
+        false
+    }
+
     /// Asks a yes/no question; `confirm`'s message is delivered to `update`
     /// on yes.
     pub fn confirm(&mut self, confirm: Confirm<Msg>) {
@@ -326,7 +343,10 @@ impl App {
                         .min(std::time::Duration::from_secs(1))
                 });
                 self.last_tick = Some(now);
-                return self.tick_shell(dt);
+                let shell = self.tick_shell(dt);
+                // bn-317: read the intercept queue on attach and now and then.
+                let intercept = crate::overlays::intercept::on_tick(self, dt);
+                return Cmd::Batch(vec![shell, intercept]);
             }
 
             Event::Dirty => {
@@ -338,7 +358,10 @@ impl App {
 
                 // bn-13v: the filter bar learns hosts and the shown count.
                 crate::overlays::filter_bar::on_dirty(self);
-                return flows;
+
+                // bn-317: a flow paused or let go: read the queue again.
+                let intercept = crate::overlays::intercept::on_dirty(self);
+                return Cmd::Batch(vec![flows, intercept]);
             }
 
             Event::Resize { .. } | Event::Paste(_) | Event::Focus(_) => {}
