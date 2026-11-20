@@ -334,9 +334,30 @@ where
         if cx.is_cancel_requested() {
             return;
         }
-        let recheck = gate.recheck();
-        if recheck != Recheck::Unchanged && on_change(&recheck).is_break() {
+        if judge_now(gate, &mut on_change).1.is_break() {
             return;
         }
     }
+}
+
+/// The one "judge now" entry: rechecks `gate` once and runs `on_change` on a
+/// change.
+///
+/// `on_change` is the flush of pooled connections the gate no
+/// longer admits, and the rest of what [`run`] does after a change. [`run`]
+/// calls it on every tick; the request allocator calls it when a block spend
+/// meets `pass-changed`, so an edit first seen there is flushed at once, not
+/// at the next tick (bn-1pcz). Returns the recheck and what `on_change` said
+/// (`Continue` when it did not run).
+pub fn judge_now<F>(gate: &Gate, on_change: &mut F) -> (Recheck, ControlFlow<()>)
+where
+    F: FnMut(&Recheck) -> ControlFlow<()>,
+{
+    let recheck = gate.recheck();
+    let flow = if recheck == Recheck::Unchanged {
+        ControlFlow::Continue(())
+    } else {
+        on_change(&recheck)
+    };
+    (recheck, flow)
 }

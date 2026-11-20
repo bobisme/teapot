@@ -56,7 +56,8 @@
 //! - **`expect_digest`** is the digest of the pass the watch last accepted
 //!   ([`Gate::current_pass`]). A `pass-changed` refusal means an edit landed
 //!   between the watch and the spend: the gate re-reads and judges it at
-//!   once ([`Gate::recheck`]) and the spend is retried once with the new
+//!   once ([`watch::judge_now`]: a recheck, then the same flush of pooled
+//!   connections the watch's timer runs, [`Allocator::on_pass_change`]) and the spend is retried once with the new
 //!   digest, so a comment-only edit does not stop spending.
 //! - **A block spend is a second path for revocation**: hallpass re-checks
 //!   the window and revocation under its lock. A window refusal (or a spend
@@ -80,8 +81,9 @@ pub mod book;
 pub mod spender;
 pub mod thread;
 
+use std::ops::ControlFlow;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use asupersync::Cx;
 use asupersync::channel::oneshot;
@@ -96,6 +98,7 @@ pub use thread::SpendThread;
 
 use crate::clock::SharedClock;
 use crate::gate::Gate;
+use crate::gate::watch::{self, Recheck};
 use crate::stop::{JobId, StopController, StopReason, StopRefused};
 
 /// The hallpass counter teapot spends.
@@ -351,6 +354,19 @@ pub(crate) struct Meter {
     gate: Gate,
     stop: StopController,
     clock: SharedClock,
+    /// What the watch's timer runs after a change (bn-1pcz); set once by the
+    /// engine.
+    on_change: OnceLock<PassChanged>,
+}
+
+/// What follows a recheck that changed something: the engine's flush of the
+/// pooled connections the gate no longer admits.
+struct PassChanged(Box<dyn Fn(&Recheck) + Send + Sync>);
+
+impl std::fmt::Debug for PassChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PassChanged")
+    }
 }
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -485,7 +501,13 @@ impl Meter {
     ///
     /// [`AllocError::Stopped`] when a pass stop is latched now.
     fn judge_pass(&self) -> Result<(), AllocError> {
-        let _ = self.gate.recheck();
+        let hook = self.on_change.get();
+        let _ = watch::judge_now(&self.gate, &mut |recheck| {
+            if let Some(hook) = hook {
+                (hook.0)(recheck);
+            }
+            ControlFlow::Continue(())
+        });
         self.stop.sync();
         match self.gate.latched_stop() {
             Some(stop) => Err(AllocError::Stopped(StopRefused {
@@ -575,6 +597,7 @@ impl Allocator {
             gate: gate.clone(),
             stop: stop.clone(),
             clock: clock.clone(),
+            on_change: OnceLock::new(),
         });
         let thread = match on {
             SpendOn::Caller => None,
@@ -588,6 +611,15 @@ impl Allocator {
         };
         Self {
             mode: Arc::new(Mode::On { meter, thread }),
+        }
+    }
+
+    /// Sets what runs after a recheck that a block spend forced changed
+    /// something: the same flush the watch's timer runs (bn-1pcz). The first
+    /// call wins; nothing when requests are not metered.
+    pub fn on_pass_change(&self, hook: impl Fn(&Recheck) + Send + Sync + 'static) {
+        if let Mode::On { meter, .. } = &*self.mode {
+            let _ = meter.on_change.set(PassChanged(Box::new(hook)));
         }
     }
 

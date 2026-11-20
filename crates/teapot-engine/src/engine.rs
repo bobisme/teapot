@@ -854,7 +854,7 @@ pub fn run(
         stop,
         // bn-1xl: the scope snapshot (`gate::scope`).
         // bn-ppz: the request allocator (`crate::allocator`).
-        allocator,
+        allocator: allocator.clone(),
         // bn-33l: the window self-stop (`gate::window`).
         window,
         // bn-2gv: the replay client (`crate::replay`).
@@ -1011,15 +1011,27 @@ pub fn run(
         let gate_watch = {
             let mut stop = gate_stop.receiver();
             let gate = Arc::clone(&conn_gate);
-            let connector = watch_connector;
+            // One flush for the timer and for the allocator's "judge now"
+            // (bn-1pcz).
+            let on_change = Arc::new({
+                let gate = Arc::clone(&gate);
+                let connector = watch_connector;
+                move |recheck: &crate::gate::watch::Recheck| {
+                    tracing::info!(?recheck, "the pass changed");
+                    gate.flush_disallowed(connector.pool());
+                }
+            });
+            {
+                let on_change = Arc::clone(&on_change);
+                allocator.on_pass_change(move |recheck| on_change(recheck));
+            }
             cx.spawn(move |gcx| async move {
                 let mut watch = pin!(crate::gate::watch::run(
                     &gcx,
                     &gate,
                     crate::gate::watch::RECHECK_PERIOD,
                     |recheck| {
-                        tracing::info!(?recheck, "the pass changed");
-                        gate.flush_disallowed(connector.pool());
+                        on_change(recheck);
                         ControlFlow::Continue(())
                     },
                 ));
