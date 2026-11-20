@@ -2,8 +2,10 @@
 //!
 //! The engine starts the browser (plan 9.1: so that under enforcement it is
 //! inside the sandbox): it picks the executable, makes the throwaway
-//! profile, builds the flags from its own listener and CA, and runs a
-//! [`Session`]. The command streams the launch and returns when the browser
+//! profile, opens the session's own proxy listener (bn-2bfz,
+//! `browser::listener`), builds the flags from that listener and the CA, and
+//! runs a [`Session`], serving the listener in the same task until the
+//! browser is gone; then the listener is closed. The command streams the launch and returns when the browser
 //! is gone and its profile removed. A cancelled command (the client went
 //! away, the engine is stopping) ends the browser.
 //!
@@ -39,6 +41,7 @@ use crate::browser::approval;
 use crate::browser::discover::{self, Found, NOT_FOUND_FIX};
 use crate::browser::flags::{self, FlagInput};
 use crate::browser::launch::{LaunchError, Session, SessionEvent, SessionSpec};
+use crate::browser::listener::SessionListener;
 use crate::browser::profile::{self, Profile};
 use crate::browser::sandbox::SANDBOX_FIX;
 use crate::clock::{SharedClock, SystemClock};
@@ -195,8 +198,11 @@ fn check_display(env: &Env, headless: bool, enforced: bool) -> Result<(), Comman
     .with_fix("teapot browser --headless URL"))
 }
 
-/// Everything up to a running [`Session`].
-fn prepare(ctx: &EngineCtx, args: &BrowserArgs) -> Result<(Session, Vec<Advice>), CommandError> {
+/// Everything up to a running [`Session`] and its listener.
+fn prepare(
+    ctx: &EngineCtx,
+    args: &BrowserArgs,
+) -> Result<(Session, SessionListener, Vec<Advice>), CommandError> {
     check_url(args)?;
     let env = process_env();
     let config = Config::load(&ctx.project.config_path())
@@ -236,9 +242,17 @@ fn prepare(ctx: &EngineCtx, args: &BrowserArgs) -> Result<(Session, Vec<Advice>)
             "teapot doctor",
         )
     })?;
+    // bn-2bfz: the session's own listener.
+    let listener = ctx.browser.open(config.refuse_own_traffic).map_err(|e| {
+        system(
+            "browser-listener",
+            format!("cannot open a proxy listener for the browser: {e}"),
+            "teapot doctor",
+        )
+    })?;
     let browser_args = flags::chromium_args(&FlagInput {
         profile: &profile.user_data_dir(),
-        proxy: ctx.listener,
+        proxy: listener.addr(),
         spki_pin: &pin,
         headless: args.headless,
         extra: &config.args,
@@ -282,12 +296,12 @@ fn prepare(ctx: &EngineCtx, args: &BrowserArgs) -> Result<(Session, Vec<Advice>)
         headless: args.headless,
         url: args.url.clone(),
         timeout: Duration::from_secs(args.timeout),
-        proxy: flags::proxy_url(ctx.listener),
+        proxy: flags::proxy_url(listener.addr()),
         spki_pin: pin,
         extra_env,
         clock: ctx.clock.clone(),
     });
-    Ok((session, advice))
+    Ok((session, listener, advice))
 }
 
 /// A failed session as the command's error.
@@ -312,6 +326,7 @@ fn finish(
     advice: Vec<Advice>,
 ) -> Result<Reply<BrowserClosed>, CommandError> {
     let closed = result.map_err(|(e, removed)| launch_error(&e, removed))?;
+    let refused = closed.refused_own_traffic;
     if let Some(error) = closed.page.as_ref().and_then(|p| p.error.clone()) {
         let url = closed.page.as_ref().map_or("", |p| p.url.as_str());
         return Err(system(
@@ -335,6 +350,15 @@ fn finish(
         let detail = reply.value.sandbox.detail.clone();
         reply = reply.advise(Advice::new(AdviceLevel::Info, "sandbox-unverified", detail));
     }
+    if refused > 0 {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Info,
+            "browser-own-traffic-refused",
+            format!(
+                "the browser's own service calls refused and not sent: {refused} (teapot flows list tag:browser-own)"
+            ),
+        ));
+    }
     Ok(reply.next("teapot proxy status"))
 }
 
@@ -346,22 +370,29 @@ impl StreamHandler<EngineCtx> for Browser {
     ) -> impl Future<Output = Result<Reply<BrowserClosed>, CommandError>> + Send {
         let prepared = prepare(ctx, &args);
         async move {
-            let (mut session, advice) = prepared?;
+            let (mut session, mut listener, advice) = prepared?;
             let cx = Cx::current().ok_or_else(|| {
                 CommandError::system(
                     reason::INTERNAL,
                     "the browser handler has no runtime context",
                 )
             })?;
-            loop {
+            let result = loop {
+                let mut done = None;
                 while let Some(event) = session.try_next() {
                     match event {
                         SessionEvent::Launched(launched) => {
                             // A gone client cancels this future; nothing to do here.
                             let _ = items.send(&launched);
                         }
-                        SessionEvent::Done(result) => return finish(*result, advice),
+                        SessionEvent::Done(result) => {
+                            done = Some(*result);
+                            break;
+                        }
                     }
+                }
+                if let Some(result) = done {
+                    break result;
                 }
                 if session.vanished() {
                     return Err(CommandError::system(
@@ -369,8 +400,20 @@ impl StreamHandler<EngineCtx> for Browser {
                         "the browser's thread ended without a result",
                     ));
                 }
-                sleep(cx.now(), POLL).await;
-            }
+                // bn-2bfz: the session's listener is served while waiting.
+                listener.serve_while(sleep(cx.now(), POLL)).await;
+            };
+            // The browser is gone: close its listener before answering, so
+            // status no longer lists it once the command has returned.
+            let refused = listener.refused();
+            listener.close().await;
+            finish(
+                result.map(|mut closed| {
+                    closed.refused_own_traffic = refused;
+                    closed
+                }),
+                advice,
+            )
         }
     }
 }

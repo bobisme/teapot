@@ -5,6 +5,7 @@
 //! [browser]
 //! path = "/opt/chromium/chrome"          # a Chromium-based executable
 //! args = ["--lang=de", "--disable-features=AutofillServerCommunication"]
+//! refuse-own-traffic = true              # the default
 //! ```
 //!
 //! - `path`: the browser `teapot browser` starts instead of the first stock
@@ -15,13 +16,19 @@
 //!   last value of a repeated switch. Switches that turn the browser's
 //!   sandbox off ([`SANDBOX_OFF`]) and switches teapot sets itself
 //!   ([`RESERVED`]) are refused here, so `config set` refuses them too.
+//! - `refuse-own-traffic` (default `true`, bn-2bfz): on a `teapot browser`
+//!   session's own listener, the browser's own service calls (time checks,
+//!   account checks, updates: the engine's `browser::own_traffic` table) are
+//!   answered by teapot with a `403` and recorded, never sent. A host the
+//!   pass lists is never refused by it. `false` relays them like any other
+//!   request.
 //!
-//! Both are things a copied project could use to run a program, so the
+//! `path` and `args` are things a copied project could use to run a program, so the
 //! engine honours them only once the user approved their exact value
 //! (`teapot browser --approve-config`, a typed confirmation); the approval
 //! is kept in the user's state directory, never in the project (plan 13).
 //!
-//! Owner: bn-1a5.
+//! Owner: bn-1a5; `refuse-own-traffic` bn-2bfz.
 
 use serde::{Deserialize, Serialize};
 
@@ -79,13 +86,35 @@ pub const RESERVED: &[&str] = &[
 ];
 
 /// Section `browser` as written in `config.toml`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Browser {
     /// The browser executable, an absolute path; unset means discovery.
     pub path: Option<String>,
     /// Extra switches, each starting with `--`.
     pub args: Vec<String>,
+    /// Refuse the browser's own service calls on a session's listener
+    /// (module docs). Written only when off.
+    #[serde(skip_serializing_if = "is_true")]
+    pub refuse_own_traffic: bool,
+}
+
+impl Default for Browser {
+    fn default() -> Self {
+        Self {
+            path: None,
+            args: Vec::new(),
+            refuse_own_traffic: true,
+        }
+    }
+}
+
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+const fn is_true(b: &bool) -> bool {
+    *b
 }
 
 /// The switch name of `arg`: `--a-b` of `--a-b=value`.
@@ -95,7 +124,8 @@ pub fn switch_name(arg: &str) -> &str {
 }
 
 impl Browser {
-    /// Whether anything is set: then the user must approve it.
+    /// Whether `path` or `args` is set: then the user must approve them.
+    /// (`refuse-own-traffic` runs nothing and needs no approval.)
     #[must_use]
     pub const fn is_set(&self) -> bool {
         self.path.is_some() || !self.args.is_empty()
@@ -211,6 +241,21 @@ mod tests {
             );
             assert!(err.to_string().contains(needle), "{text}: {err}");
         }
+    }
+
+    #[test]
+    fn refuse_own_traffic_is_on_by_default_and_written_only_when_off() {
+        assert!(parse("").expect("parse").refuse_own_traffic);
+        assert!(parse("[browser]\n").expect("parse").refuse_own_traffic);
+        let off = parse("[browser]\nrefuse-own-traffic = false\n").expect("parse");
+        assert!(!off.refuse_own_traffic);
+        assert!(!off.is_set(), "needs no approval");
+        let err = parse("[browser]\nrefuse-own-traffic = \"yes\"\n").expect_err("not a bool");
+        assert!(err.to_string().contains("browser"), "{err}");
+        let text = toml::to_string(&Browser::default()).expect("ser");
+        assert!(!text.contains("refuse-own-traffic"), "{text}");
+        let text = toml::to_string(&off).expect("ser");
+        assert!(text.contains("refuse-own-traffic = false"), "{text}");
     }
 
     #[test]

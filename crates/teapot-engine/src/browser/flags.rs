@@ -10,7 +10,10 @@
 //!   (the CA's key pin; nothing else is trusted beyond the normal roots).
 //! - Zero drops: `--webrtc-ip-handling-policy=disable_non_proxied_udp` and
 //!   `WebRtcHideLocalIpsWithMdns` in `--disable-features`.
-//! - Background noise off ([`BACKGROUND`]).
+//! - Background noise off ([`BACKGROUND`]), and the two features that still
+//!   called Google in the bn-2bfz lab (`PreconnectToSearch`,
+//!   `NetworkTimeServiceQuerying`; see `super::own_traffic` for the
+//!   measurement).
 //! - Defence in depth: `--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE
 //!   127.0.0.1` and `--disable-quic`.
 //! - Every disabled feature in ONE `--disable-features` switch: Chromium
@@ -43,15 +46,22 @@ pub const BACKGROUND: &[&str] = &[
     "--metrics-recording-only",
 ];
 
-/// Features switched off: DNS over HTTPS, optimisation hints, the media
-/// router and translation (background traffic), and mDNS hiding of local
-/// addresses (with the WebRTC policy: no UDP around the proxy).
+/// Features switched off.
+///
+/// DNS over HTTPS, optimisation hints, the media router and translation
+/// (background traffic), mDNS hiding of local addresses (with the WebRTC
+/// policy: no UDP around the proxy), and (bn-2bfz, measured with Chrome for
+/// Testing 147 and Chromium 139) the preconnect to the default search engine (`CONNECT www.google.com:443` at
+/// every launch) and the network time query (`GET
+/// http://clients2.google.com/time/1/current` at every launch).
 pub const DISABLED_FEATURES: &[&str] = &[
     "DnsOverHttps",
     "OptimizationHints",
     "MediaRouter",
     "Translate",
     "WebRtcHideLocalIpsWithMdns",
+    "PreconnectToSearch",
+    "NetworkTimeServiceQuerying",
 ];
 
 /// The WebRTC policy that keeps UDP off the network unless proxied.
@@ -210,7 +220,7 @@ mod tests {
                 "--metrics-recording-only",
                 "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
                 "--disable-quic",
-                "--disable-features=DnsOverHttps,OptimizationHints,MediaRouter,Translate,WebRtcHideLocalIpsWithMdns",
+                "--disable-features=DnsOverHttps,OptimizationHints,MediaRouter,Translate,WebRtcHideLocalIpsWithMdns,PreconnectToSearch,NetworkTimeServiceQuerying",
                 "https://example.com/",
             ]
         );
@@ -234,7 +244,7 @@ mod tests {
         assert_eq!(
             switches,
             [
-                "--disable-features=DnsOverHttps,OptimizationHints,MediaRouter,Translate,WebRtcHideLocalIpsWithMdns,AutofillServerCommunication,InterestFeedContentSuggestions"
+                "--disable-features=DnsOverHttps,OptimizationHints,MediaRouter,Translate,WebRtcHideLocalIpsWithMdns,PreconnectToSearch,NetworkTimeServiceQuerying,AutofillServerCommunication,InterestFeedContentSuggestions"
             ]
         );
         assert!(args.contains(&"--lang=de".to_owned()));

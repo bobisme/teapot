@@ -108,6 +108,7 @@ use teapot_store::record::{
     Annotation, AnnotationChange, FlowEnd, FlowStart, FlowUpdate, MessageHead, MessageKind, Record,
 };
 
+use crate::browser::own_traffic;
 use crate::ca::mint::LeafName;
 use crate::clock::SharedClock;
 use crate::dispatch::{ConnContext, Ended, Failure, TimeoutKind};
@@ -833,7 +834,7 @@ where
     // name that resolves to it is caught by the connector when dialled.
     if let WireHost::Address(ip) = &target.host {
         let own = SocketAddr::new(*ip, target.port);
-        if loop_guard::is_own_listener(own, &ctx.listeners) {
+        if ctx.listeners.contains(own) {
             let message = format!(
                 "{own} is teapot's own listener; a tunnel to it would loop; fix: {}",
                 loop_guard::LOOP_FIX
@@ -852,6 +853,13 @@ where
             .await;
             return Err(outcome(Route::Refused(loop_guard::LOOP_DETECTED), ended));
         }
+    }
+
+    // bn-2bfz: on a `teapot browser` session's listener, a host only the
+    // browser itself calls is answered here, before anything is resolved or
+    // dialled, unless the pass lists it.
+    if let Some(refused) = refuse_own_call(cx, ctx, env, stream, req, &target).await {
+        return Err(refused);
     }
 
     let admitted = match admit(
@@ -897,6 +905,49 @@ where
     };
 
     Ok((target, admitted))
+}
+
+/// On a `teapot browser` session's listener: a `CONNECT` to a host only the
+/// browser itself calls (`browser::own_traffic`) is refused with `403`,
+/// recorded tagged `browser-own`, and nothing is resolved or dialled. `None`
+/// on any other listener, for any other host, and for a host the pass lists.
+async fn refuse_own_call<S, R, D, T, H, C>(
+    cx: &Cx,
+    ctx: &ConnContext<R, D>,
+    env: &ConnectEnv<'_, T, H, C>,
+    stream: &mut S,
+    req: &ConnectRequest,
+    target: &ConnectTarget,
+) -> Option<ConnectOutcome>
+where
+    S: ConnStream,
+    R: Resolve + 'static,
+    D: Dial,
+    T: Sync,
+    H: Sync,
+    C: CaptureSource,
+{
+    let own = ctx.own_traffic.as_ref()?;
+    let name = target.name()?;
+    let entry = own_traffic::host_entry(name.as_str())?;
+    let message = own_traffic::refuse(cx, ctx, own, entry, name).await?;
+    let code = own_traffic::BROWSER_OWN_TRAFFIC;
+    let reply = relay_reply::to_bytes(&relay_reply::refused(code, &message));
+    let ended = reply_and_end(stream, &reply, Ended::Clean).await;
+    let scheme = if target.port == 443 {
+        Scheme::Https
+    } else {
+        Scheme::Http
+    };
+    let ending = Ending {
+        destination: Some(target.destination(scheme)),
+        tag: Some(own_traffic::BROWSER_OWN_TAG),
+        notice: None,
+        state: FlowState::Error,
+        error: format!("refused ({code}): {message}"),
+    };
+    record_once(cx, &ctx.clock, env.capture, req, ending).await;
+    Some(outcome(Route::Refused(code), ended))
 }
 
 /// Serves a `CONNECT` (module docs) on `stream`, until the connection ends.

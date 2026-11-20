@@ -8,13 +8,19 @@
 //! - [`launch`]: one browser session on its own thread.
 //! - [`sandbox`]: renderer seccomp modes from `/proc`.
 //! - [`approval`]: the user's approval of `browser.path` and `browser.args`.
+//! - [`listener`]: each session's own proxy listener (bn-2bfz).
+//! - [`own_traffic`]: the browser's own service calls, refused on that
+//!   listener (bn-2bfz).
 //!
-//! Owner: bn-1a5. Discovery is read by bn-2sw (doctor).
+//! Owner: bn-1a5; `listener` and `own_traffic` bn-2bfz. Discovery is read by
+//! bn-2sw (doctor).
 
 pub mod approval;
 pub mod cdp;
 pub mod discover;
 pub mod flags;
 pub mod launch;
+pub mod listener;
+pub mod own_traffic;
 pub mod profile;
 pub mod sandbox;

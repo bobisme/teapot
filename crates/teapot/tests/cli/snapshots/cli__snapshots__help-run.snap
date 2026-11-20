@@ -27,7 +27,7 @@ Global options:
       --raw                 Print captured data unescaped (terminal control sequences included)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
 
-Runs the command with HTTP_PROXY, HTTPS_PROXY (and their lowercase forms) naming the engine's listener, NO_PROXY removed so loopback goes through it too, and the CA certificate named for curl (CURL_CA_BUNDLE, SSL_CERT_FILE), Python (REQUESTS_CA_BUNDLE, SSL_CERT_FILE), Node (NODE_EXTRA_CA_CERTS) and Go (SSL_CERT_FILE). Only the command's environment changes. The command gets the terminal; teapot exits with its status (128 + N when signal N ended it) and passes SIGTERM on to it. With --json, teapot's own result goes to standard error. With no engine running, one is started for the command and stopped afterwards. Under enforcement it is refused from outside the sandbox: start it from a shell inside.
+Runs the command with HTTP_PROXY, HTTPS_PROXY (and their lowercase forms) naming the engine's listener, NO_PROXY removed so loopback goes through it too, and the CA certificate named for curl (CURL_CA_BUNDLE, SSL_CERT_FILE), Python (REQUESTS_CA_BUNDLE, SSL_CERT_FILE), Node (NODE_EXTRA_CA_CERTS, and NODE_USE_ENV_PROXY=1, without which Node 24.5 and later ignore the proxy variables) and Go (SSL_CERT_FILE). Only the command's environment changes. The command gets the terminal; teapot exits with its status (128 + N when signal N ended it) and passes SIGTERM on to it. With --json, teapot's own result goes to standard error. With no engine running, one is started for the command and stopped afterwards. Under enforcement it is refused from outside the sandbox: start it from a shell inside.
 
 Examples:
   # Fetch a page through the proxy

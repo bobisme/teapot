@@ -42,6 +42,13 @@
 //! - Loopback targets are proxied, and no request reached the testbed or
 //!   the decoy (which the page points at by preconnect, image, beacon and
 //!   `no-cors` fetch) without teapot recording it.
+//! - bn-2bfz: every request arrives on the browser session's own listener;
+//!   idle for a minute and while browsing, nothing is dialled for a host the
+//!   test did not navigate to, and each of the browser's own requests is a
+//!   refused flow tagged `browser-own`. A table host browsed to
+//!   (`accounts.google.com`, pinned to the testbed): a page on it loads, and
+//!   the browser's own path on it (`/ListAccounts`) is refused inside
+//!   interception without reaching the testbed.
 //! - SIGKILL to the engine while the browser polls: what is left, that no
 //!   request reaches the testbed after the proxy is gone (no direct
 //!   fallback), the proxy port refuses, and the next launch sweeps the
@@ -70,7 +77,7 @@ use crate::interop::{World, json_lines, processes_mentioning, wait_for};
 const ROLE_ENV: &str = "TEAPOT_INTEROP_ROLE";
 
 /// Hang guard for the whole lab run.
-const RUN_GUARD: Duration = Duration::from_secs(400);
+const RUN_GUARD: Duration = Duration::from_secs(600);
 
 /// How long the orphan is watched after the engine is killed (a window for
 /// it to try, not an assertion on time).
@@ -266,8 +273,21 @@ impl UdpSink {
 
 /// One `teapot browser --headless URL` run: what the command said.
 fn browse(world: &World, url: &str) -> Value {
+    browse_for(world, url, 60)
+}
+
+/// [`browse`] with a page load timeout of `timeout` seconds.
+fn browse_for(world: &World, url: &str, timeout: u64) -> Value {
+    let timeout = timeout.to_string();
     let out = world
-        .command(&["browser", "--headless", url, "--timeout", "60", "--json"])
+        .command(&[
+            "browser",
+            "--headless",
+            url,
+            "--timeout",
+            &timeout,
+            "--json",
+        ])
         // For an engine this command starts itself.
         .env(
             "PLAYWRIGHT_BROWSERS_PATH",
@@ -357,8 +377,15 @@ fn lab_body(dir: &Path) -> Value {
     let project = world.project();
     let out = world.run(&["projects", "init", project.to_str().expect("utf-8")]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
-    let out = world.run(&["hosts", "add", "interop.teapot.test=127.0.0.1"]);
-    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    // bn-2bfz: accounts.google.com is the testbed too, for the section
+    // that browses a table host.
+    for pin in [
+        "interop.teapot.test=127.0.0.1",
+        "accounts.google.com=127.0.0.1",
+    ] {
+        let out = world.run(&["hosts", "add", pin]);
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+    }
     let engine = world.start_engine(
         &[("SSL_CERT_FILE", &ca), ("PLAYWRIGHT_BROWSERS_PATH", &pw)],
         &[],
@@ -395,6 +422,14 @@ fn lab_body(dir: &Path) -> Value {
         eprintln!("lab: {name}: {run}");
         runs.insert((*name).to_owned(), run);
     }
+    // bn-2bfz: a browser left alone for a minute on a page that does nothing.
+    let idle = browse_for(
+        &world,
+        &format!("https://{https}/interop/idle?ms=60000"),
+        120,
+    );
+    eprintln!("lab: idle: {idle}");
+    runs.insert("idle".to_owned(), idle);
     world.stop_engine();
 
     let project = world.dir();
@@ -404,7 +439,9 @@ fn lab_body(dir: &Path) -> Value {
          (SELECT body_observed FROM messages m WHERE m.flow_id = f.id AND m.kind = 'response'), \
          (SELECT body_completeness FROM messages m WHERE m.flow_id = f.id AND m.kind = 'response'), \
          (SELECT count(*) FROM ws_messages w WHERE w.flow_id = f.id), \
-         (SELECT group_concat(tag) FROM flow_tags t WHERE t.flow_id = f.id)) FROM flows f ORDER BY f.id",
+         (SELECT group_concat(tag) FROM flow_tags t WHERE t.flow_id = f.id), \
+         coalesce(f.error,''), json_extract(f.connection, '$.server_addr'), \
+         json_extract(f.connection, '$.listener_addr')) FROM flows f ORDER BY f.id",
     );
     let ws_payloads = query_rows(
         &project,
@@ -419,6 +456,35 @@ fn lab_body(dir: &Path) -> Value {
         .collect();
     let seen = requests_by_port(&testbed);
     let decoy_seen = requests_by_port(&decoy);
+
+    // ---- bn-2bfz: a table host a person browses to (accounts.google.com,
+    // pinned to the testbed; `--insecure` because the testbed's certificate
+    // names localhost only). A page on it loads; the browser's own path on
+    // it is refused inside interception and never reaches the testbed.
+    world.start_engine(
+        &[("SSL_CERT_FILE", &ca), ("PLAYWRIGHT_BROWSERS_PATH", &pw)],
+        &["--insecure"],
+    );
+    let table_page = browse(
+        &world,
+        &format!("https://accounts.google.com:{}/interop/page", https.port()),
+    );
+    let before_own = testbed.recorder().request_count();
+    let table_path = browse(
+        &world,
+        &format!(
+            "https://accounts.google.com:{}/ListAccounts?gpsia=1",
+            https.port()
+        ),
+    );
+    let own_reached = testbed.recorder().request_count() - before_own;
+    world.stop_engine();
+    let table_flows = query_rows(
+        &project,
+        "SELECT json_array(f.id, f.state, coalesce(f.path,''), coalesce(f.status,0), \
+         (SELECT group_concat(tag) FROM flow_tags t WHERE t.flow_id = f.id), \
+         json_extract(f.connection, '$.server_addr')) FROM flows f WHERE f.host = 'accounts.google.com' ORDER BY f.id",
+    );
 
     // ---- SIGKILL to the engine while the browser polls.
     let engine2 = world.start_engine(
@@ -513,6 +579,12 @@ fn lab_body(dir: &Path) -> Value {
         "decoy_requests": decoy_seen,
         "stun_datagrams": stun_count,
         "quic_datagrams": quic_count,
+        "table_host": {
+            "page": table_page,
+            "own_path": table_path,
+            "own_path_reached_testbed": own_reached,
+            "flows": table_flows,
+        },
         "orphan": {
             "killed": killed,
             "browser_pid": browser_pid,
@@ -681,9 +753,76 @@ fn real_chromium_in_a_private_network() {
         r[3] != "127.0.0.1" && r[3] != "interop.teapot.test"
     })
     .iter()
-    .map(|r| format!("{} {}:{} {}", r[1], r[3], r[4], r[11]))
+    .map(|r| {
+        format!(
+            "{} {}:{}{}?{} tags={} server={} error={}",
+            r[1], r[3], r[4], r[5], r[6], r[11], r[13], r[12]
+        )
+    })
     .collect();
     eprintln!("the browser's own requests, all through the proxy: {background:?}");
+    // bn-2bfz: every request came in on the session's own listener, not the
+    // main one; nothing to a host the test did not navigate to was dialled,
+    // and every such request that carried a path is a refused flow tagged
+    // browser-own.
+    let main = result["engine_listener"].as_str().expect("main listener");
+    for flow in flows_where(&result, |_| true) {
+        assert_ne!(
+            flow[14].as_str(),
+            Some(main),
+            "a flow on the main listener: {flow:?}"
+        );
+    }
+    for flow in flows_where(&result, |r| {
+        r[3] != "127.0.0.1" && r[3] != "interop.teapot.test"
+    }) {
+        assert_eq!(
+            flow[13],
+            Value::Null,
+            "dialled for the browser itself: {flow:?}"
+        );
+        if flow[5] != "" {
+            assert_eq!(flow[1], "error", "{flow:?}");
+            assert!(
+                flow[11]
+                    .as_str()
+                    .is_some_and(|t| t.split(',').any(|t| t == "browser-own")),
+                "not refused as the browser's own: {flow:?}"
+            );
+        }
+    }
+    assert_eq!(title("idle"), "idle:ok:60000", "{:#}", runs["idle"]);
+
+    // bn-2bfz: a table host browsed to.
+    let table = &result["table_host"];
+    eprintln!("table host: {table:#}");
+    assert!(
+        table["page"]["title"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("page:ok:proto=http/1.1:scheme=https:")),
+        "a page on accounts.google.com did not load: {table:#}"
+    );
+    assert_eq!(table["own_path_reached_testbed"], 0, "{table:#}");
+    let table_flows = table["flows"].as_array().expect("flows");
+    let own: Vec<&Value> = table_flows
+        .iter()
+        .filter(|f| f[2] == "/ListAccounts")
+        .collect();
+    assert!(!own.is_empty(), "{table:#}");
+    for f in &own {
+        assert_eq!(f[1], "error", "{f}");
+        assert!(
+            f[4].as_str().is_some_and(|t| t.contains("browser-own")),
+            "{f}"
+        );
+        assert_eq!(f[5], Value::Null, "dialled: {f}");
+    }
+    assert!(
+        table_flows
+            .iter()
+            .any(|f| f[2] == "/interop/page" && f[1] == "complete" && f[5] != Value::Null),
+        "{table:#}"
+    );
 
     // SIGKILL to the engine.
     let orphan = &result["orphan"];

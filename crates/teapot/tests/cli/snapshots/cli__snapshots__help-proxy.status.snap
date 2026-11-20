@@ -24,7 +24,7 @@ Global options:
       --raw                 Print captured data unescaped (terminal control sequences included)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
 
-Shows the engine running for the project (instance, listener, control socket, whether it is enforced and its policy locked) and its health: connections, flows by outcome, upstream and TLS counters, capture state and the store writer's queue, the disk budget, the full-text index backlog, the pass state, the policy lock, the `ignore-hosts` pass-through report (hosts switched, findings) and the process. With no engine running it says so and succeeds.
+Shows the engine running for the project (instance, listener, control socket, whether it is enforced and its policy locked) and its health: connections, flows by outcome, upstream and TLS counters, capture state and the store writer's queue, the disk budget, the full-text index backlog, the pass state, the policy lock, the `ignore-hosts` pass-through report (hosts switched, findings), the `teapot browser` sessions' own listeners with the browser's own requests they refused, and the process. With no engine running it says so and succeeds.
 
 Examples:
   # Show the engine

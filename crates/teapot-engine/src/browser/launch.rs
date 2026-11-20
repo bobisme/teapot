@@ -503,6 +503,7 @@ fn run(mut spec: SessionSpec, tx: &Sender<SessionEvent>, cancel: &AtomicBool) {
             sandbox: w.sandbox,
             profile_removed: removed,
             engine_started: false,
+            refused_own_traffic: 0,
         }
     });
     let _ = tx.send(SessionEvent::Done(Box::new(

@@ -281,7 +281,7 @@ fn headless_browser_starts_an_engine_loads_through_it_and_leaves_nothing() {
         "--metrics-recording-only".to_owned(),
         "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1".to_owned(),
         "--disable-quic".to_owned(),
-        "--disable-features=DnsOverHttps,OptimizationHints,MediaRouter,Translate,WebRtcHideLocalIpsWithMdns".to_owned(),
+        "--disable-features=DnsOverHttps,OptimizationHints,MediaRouter,Translate,WebRtcHideLocalIpsWithMdns,PreconnectToSearch,NetworkTimeServiceQuerying".to_owned(),
         "--headless=new".to_owned(),
         "--disable-gpu".to_owned(),
         // The page is loaded over CDP, not from the command line (bn-3mn).
@@ -351,8 +351,11 @@ fn headed_browser_reuses_a_running_engine_and_keeps_it() {
     assert_eq!(result["ended_by"], "browser");
     assert_eq!(result["engine_started"], false);
     assert_eq!(result["profile_removed"], true);
-    assert_eq!(
-        result["launched"]["proxy"],
+    // bn-2bfz: the session's own listener, not the engine's main one.
+    let proxy = result["launched"]["proxy"].as_str().expect("proxy");
+    assert!(proxy.starts_with("http://127.0.0.1:"), "{proxy}");
+    assert_ne!(
+        proxy,
         format!("http://{}", engine["listener"].as_str().expect("listener"))
     );
     let argv = world.log("argv");
@@ -653,6 +656,343 @@ fn real_chromium_loads_a_page_with_its_sandbox_on() {
         )
         .expect("query");
     assert!(count >= 1, "no https flow captured");
+    world.engine_gone();
+    world.assert_no_leftovers();
+}
+
+// ------------------------------------------- bn-2bfz: the session's listener
+
+/// A fake headless browser that, when told to navigate, sends requests
+/// through its `--proxy-server` with curl (to the testbed on
+/// `$FAKE_OWN_PORT`, by names pinned to it), writes each result to its log,
+/// writes `ready`, and answers the navigation once `go` exists (so the test
+/// can look at the engine while the session runs).
+const FAKE_OWN_BROWSER: &str = r#"#!/bin/bash
+log="$FAKE_BROWSER_LOG/$$"
+mkdir -p "$log"
+printf '%s\n' "$0" "$@" > "$log/argv"
+proxy=""
+for a in "$@"; do case "$a" in --proxy-server=*) proxy="${a#--proxy-server=}";; esac; done
+port="$FAKE_OWN_PORT"
+c() { name=$1; shift; curl -sS --max-time 20 -o "$log/$name.body" -w '%{http_connect} %{http_code}' -x "$proxy" "$@" > "$log/$name" 2>"$log/$name.err"; }
+while IFS= read -r -d '' msg <&3; do
+  id=$(printf '%s' "$msg" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  method=$(printf '%s' "$msg" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+  case "$method" in
+    Browser.close) exit 0;;
+    Page.navigate)
+      if [ -n "$port" ]; then
+        c connect_host -p "http://clients2.google.com:$port/hello"
+        c plain_host "http://clients2.google.com:$port/hello"
+        c plain_path "http://accounts.google.com:$port/ListAccounts?gpsia=1"
+        c plain_other "http://accounts.google.com:$port/hello"
+        c tunnel_path -p "http://accounts.google.com:$port/ListAccounts"
+      fi
+      printf '%s\n' "$proxy" > "$log/proxy"
+      touch "$log/ready"
+      i=0; while [ ! -e "$log/go" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done
+      printf '{"id":%s,"result":{"frameId":"F"}}\0{"method":"Page.loadEventFired","sessionId":"S1","params":{}}\0' "$id" >&4;;
+    Runtime.evaluate) printf '{"id":%s,"result":{"result":{"type":"string","value":"{\\"href\\":\\"https://fake.test/\\",\\"title\\":\\"fake page\\"}"}}}\0' "$id" >&4;;
+    *) printf '{"id":%s,"result":{"targetId":"T1","sessionId":"S1"}}\0' "$id" >&4;;
+  esac
+done
+exit 0
+"#;
+
+fn curl_missing() -> bool {
+    Command::new("curl").arg("--version").output().is_err()
+}
+
+impl World {
+    fn fake_own_browser(&self) {
+        let path = self.root().join("bin/chromium");
+        fs::write(&path, FAKE_OWN_BROWSER).expect("write");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    /// `proxy start --detach --json` with `env` and `extra`; the engine.
+    fn start_engine(&self, env: &[(&str, String)], extra: &[&str]) -> Value {
+        let mut args = vec!["proxy", "start", "--detach", "--json"];
+        args.extend_from_slice(extra);
+        let mut cmd = self.command(&args);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().expect("start");
+        assert_eq!(code(&out), 0, "{}\n{}", stdout(&out), stderr(&out));
+        json_lines(&stdout(&out)).pop().expect("envelope")["proxy"]["engine"].clone()
+    }
+
+    /// The one run directory of the fake browser, once it is `ready`.
+    fn ready_run(&self) -> PathBuf {
+        let mut run = None;
+        wait_for("the fake browser to send its requests", || {
+            run = fs::read_dir(self.root().join("log")).ok().and_then(|d| {
+                d.flatten()
+                    .map(|e| e.path())
+                    .find(|p| p.join("ready").exists())
+            });
+            run.is_some()
+        });
+        run.expect("run")
+    }
+
+    fn health(&self) -> Value {
+        let out = self.run(&["proxy", "status", "--json"]);
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+        json_lines(&stdout(&out)).pop().expect("envelope")["proxy"]["health"].clone()
+    }
+
+    /// Rows of `sql` (one `json_array(...)` column) from the project store.
+    fn rows(&self, sql: &str) -> Vec<Value> {
+        let conn = teapot_store::open::open_read(&self.dir()).expect("open");
+        let mut stmt = conn.prepare(sql).expect("prepare");
+        stmt.query_map([], |r| r.get::<_, String>(0))
+            .expect("query")
+            .map(|r| serde_json::from_str(&r.expect("row")).expect("json"))
+            .collect()
+    }
+}
+
+fn read(run: &Path, name: &str) -> String {
+    fs::read_to_string(run.join(name)).unwrap_or_default()
+}
+
+/// The browser gets a loopback listener of its own; on it (only), the
+/// browser's own service calls are refused, recorded `browser-own` and never
+/// dialled: a `CONNECT` to a table host, a plain request to one, a table path
+/// on a user-facing host (plain and inside a tunnel); a non-table path on
+/// that host is forwarded. The same `CONNECT` on the main listener reaches
+/// the origin. Status lists the listener and the count while the session
+/// runs; afterwards the listener is gone. The origin is the testbed, which
+/// stands in for the Google hosts through `[hosts]` pins: nothing leaves the
+/// machine.
+#[test]
+#[allow(clippy::too_many_lines, reason = "one session, checked step by step")]
+fn the_browser_listener_refuses_its_own_calls_and_only_there() {
+    if curl_missing() {
+        eprintln!("curl is not installed; skipped");
+        return;
+    }
+    let world = World::new();
+    world.fake_own_browser();
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let port = testbed.http_addr().port();
+    world.config(
+        "[proxy]\nport = 0\n[hosts]\n\"clients2.google.com\" = \"127.0.0.1\"\n\"accounts.google.com\" = \"127.0.0.1\"\n",
+    );
+    let engine = world.start_engine(&[("FAKE_OWN_PORT", port.to_string())], &[]);
+    let main = engine["listener"].as_str().expect("listener").to_owned();
+
+    let mut client = world
+        .command(&["browser", "--headless", "https://fake.test/", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("browser");
+    let run = world.ready_run();
+    let proxy = read(&run, "proxy").trim().to_owned();
+    let session: std::net::SocketAddr = proxy
+        .strip_prefix("http://")
+        .expect("http proxy")
+        .parse()
+        .expect("addr");
+    assert_ne!(
+        session.to_string(),
+        main,
+        "the browser uses the main listener"
+    );
+    assert!(session.ip().is_loopback(), "{session}");
+
+    // On the session's listener.
+    assert_eq!(
+        read(&run, "connect_host"),
+        "403 000",
+        "{}",
+        read(&run, "connect_host.err")
+    );
+    assert_eq!(read(&run, "plain_host"), "000 403");
+    assert_eq!(read(&run, "plain_path"), "000 403");
+    assert_eq!(read(&run, "tunnel_path"), "200 403");
+    let body = read(&run, "plain_path.body");
+    assert!(
+        body.starts_with("teapot: 403 Forbidden") && body.contains("code: browser-own-traffic"),
+        "{body}"
+    );
+    assert!(body.contains("fix: "), "{body}");
+    assert_eq!(read(&run, "plain_other"), "000 200");
+    assert_eq!(
+        read(&run, "plain_other.body"),
+        String::from_utf8_lossy(teapot_testbed::endpoints::plain::HELLO)
+    );
+    assert_eq!(
+        testbed.recorder().request_count(),
+        1,
+        "only the non-table path reached the origin"
+    );
+
+    // Status, while the session runs.
+    let health = world.health();
+    let listeners = health["browser"]["listeners"]
+        .as_array()
+        .expect("listeners");
+    assert_eq!(listeners.len(), 1, "{health:#}");
+    assert_eq!(listeners[0]["listener"], session.to_string());
+    assert_eq!(listeners[0]["refuse_own_traffic"], true);
+    assert_eq!(listeners[0]["refused_own_traffic"], 4, "{health:#}");
+
+    // The same CONNECT on the main listener is not the browser's: relayed.
+    let out = Command::new("curl")
+        .args(["-sS", "--max-time", "20", "-p", "-x"])
+        .arg(format!("http://{main}"))
+        .arg(format!("http://clients2.google.com:{port}/hello"))
+        .output()
+        .expect("curl");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, teapot_testbed::endpoints::plain::HELLO);
+    assert_eq!(testbed.recorder().request_count(), 2);
+
+    // The session ends: its listener closes, the count stays in the total.
+    fs::write(run.join("go"), "").expect("go");
+    let mut out = String::new();
+    client
+        .stdout
+        .take()
+        .expect("stdout")
+        .read_to_string(&mut out)
+        .expect("read");
+    let status = client.wait().expect("wait");
+    assert!(status.success(), "{out}");
+    let result = json_lines(&out).pop().expect("envelope")["browser"].clone();
+    assert_eq!(result["refused_own_traffic"], 4, "{result:#}");
+    assert_eq!(result["launched"]["proxy"], proxy);
+    let health = world.health();
+    assert_eq!(
+        health["browser"]["listeners"],
+        serde_json::json!([]),
+        "{health:#}"
+    );
+    assert_eq!(health["browser"]["refused_own_traffic"], 4);
+    assert!(
+        std::net::TcpStream::connect_timeout(&session, Duration::from_secs(5)).is_err(),
+        "the session's listener still accepts"
+    );
+
+    // Four flows tagged browser-own, in state error, none dialled; the
+    // forwarded one and the main listener's are complete.
+    let refused = world.rows(
+        "SELECT json_array(f.state, f.host, coalesce(f.path,''), json_extract(f.connection, '$.server_addr')) FROM flows f \
+         WHERE EXISTS (SELECT 1 FROM flow_tags t WHERE t.flow_id = f.id AND t.tag = 'browser-own') ORDER BY f.id",
+    );
+    assert_eq!(refused.len(), 4, "{refused:?}");
+    for row in &refused {
+        assert_eq!(row[0], "error", "{row}");
+        assert_eq!(row[3], Value::Null, "dialled: {row}");
+    }
+    let complete = world.rows(
+        "SELECT json_array(f.host, f.path) FROM flows f WHERE f.state = 'complete' ORDER BY f.id",
+    );
+    assert_eq!(complete.len(), 2, "{complete:?}");
+    world.run(&["proxy", "stop"]);
+    testbed.shutdown();
+    world.engine_gone();
+    world.assert_no_leftovers();
+}
+
+/// A table host that the pass lists is a target: on the session's listener
+/// it is relayed like any other request. `refuse-own-traffic = false` turns
+/// the table off.
+#[test]
+fn a_table_host_the_pass_lists_is_relayed_and_the_table_can_be_turned_off() {
+    if curl_missing() {
+        eprintln!("curl is not installed; skipped");
+        return;
+    }
+    let world = World::new();
+    world.fake_own_browser();
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let port = testbed.http_addr().port();
+    // accounts.google.com is pinned off the pass (nothing listens on
+    // 127.0.0.2): its table paths are still refused.
+    world.config(
+        "[proxy]\nport = 0\n[hosts]\n\"clients2.google.com\" = \"127.0.0.1\"\n\"accounts.google.com\" = \"127.0.0.2\"\n",
+    );
+    let now = time::OffsetDateTime::now_utc()
+        .replace_nanosecond(0)
+        .expect("ns");
+    let stamp = |at: time::OffsetDateTime| {
+        at.format(&time::format_description::well_known::Rfc3339)
+            .expect("format")
+    };
+    let pass = world.root().join("own.pass.toml");
+    fs::write(
+        &pass,
+        format!(
+            "format = 1\nid = \"teapot-own-traffic\"\nname = \"teapot own-traffic test\"\n\n[approval]\n\
+             owner = \"teapot tests\"\nreference = \"bn-2bfz\"\noperator = \"teapot tests\"\n\
+             valid_from = {}\nvalid_until = {}\nrevoked = false\n\n\
+             [[destination]]\nlabel = \"testbed\"\naddress = \"127.0.0.1\"\nprotocol = \"tcp\"\nports = {port}\n",
+            stamp(now - time::Duration::hours(1)),
+            stamp(now + time::Duration::days(1)),
+        ),
+    )
+    .expect("pass");
+    fs::set_permissions(&pass, fs::Permissions::from_mode(0o600)).expect("chmod");
+    let pass = pass.display().to_string();
+    let env = [("FAKE_OWN_PORT", port.to_string())];
+    let _ = world.start_engine(&env, &["--pass", &pass]);
+    let mut client = world
+        .command(&["browser", "--headless", "https://fake.test/", "--json"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("browser");
+    let run = world.ready_run();
+    // Listed: relayed, CONNECT and plain alike. Not listed: refused.
+    assert_eq!(
+        read(&run, "connect_host"),
+        "200 200",
+        "{}",
+        read(&run, "connect_host.err")
+    );
+    assert_eq!(read(&run, "plain_host"), "000 200");
+    assert_eq!(read(&run, "plain_path"), "000 403");
+    assert_eq!(read(&run, "tunnel_path"), "200 403");
+    fs::write(run.join("go"), "").expect("go");
+    assert!(client.wait().expect("wait").success());
+    assert_eq!(world.health()["browser"]["refused_own_traffic"], 2);
+    world.run(&["proxy", "stop"]);
+    world.engine_gone();
+    fs::remove_dir_all(&run).expect("clean log");
+
+    // The table off: an unlisted table host is relayed (here to the pinned
+    // testbed), with no pass.
+    world.config(
+        "[proxy]\nport = 0\n[hosts]\n\"clients2.google.com\" = \"127.0.0.1\"\n\"accounts.google.com\" = \"127.0.0.2\"\n[browser]\nrefuse-own-traffic = false\n",
+    );
+    let _ = world.start_engine(&env, &[]);
+    let mut client = world
+        .command(&["browser", "--headless", "https://fake.test/", "--json"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("browser");
+    let run = world.ready_run();
+    assert_eq!(read(&run, "plain_host"), "000 200");
+    assert_eq!(read(&run, "plain_path"), "000 502", "relayed, to nothing");
+    let health = world.health();
+    assert_eq!(
+        health["browser"]["listeners"][0]["refuse_own_traffic"], false,
+        "{health:#}"
+    );
+    fs::write(run.join("go"), "").expect("go");
+    assert!(client.wait().expect("wait").success());
+    world.run(&["proxy", "stop"]);
+    testbed.shutdown();
     world.engine_gone();
     world.assert_no_leftovers();
 }

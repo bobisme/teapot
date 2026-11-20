@@ -60,6 +60,10 @@ pub struct HealthSnapshot {
     /// `ignore-hosts`, pinned-client switches and suggestions (bn-1v0); set
     /// by the engine, `None` in a bare snapshot.
     pub passthrough: Option<crate::passthrough::PassthroughStatus>,
+    /// The `teapot browser` sessions' own listeners and the browser's own
+    /// requests they refused (bn-2bfz); set by the engine, `None` in a bare
+    /// snapshot.
+    pub browser: Option<crate::browser::listener::BrowserListenersStatus>,
 }
 
 /// Numbers whose source is not built yet; each is `null` until its bone
@@ -294,6 +298,7 @@ impl HealthSnapshot {
             pending: Pending::default(),
             policy_lock: None,
             passthrough: None,
+            browser: None,
         }
     }
 }

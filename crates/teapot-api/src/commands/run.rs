@@ -87,8 +87,9 @@ impl Command for Run {
         "Runs the command with HTTP_PROXY, HTTPS_PROXY (and their lowercase forms) naming \
          the engine's listener, NO_PROXY removed so loopback goes through it too, and the \
          CA certificate named for curl (CURL_CA_BUNDLE, SSL_CERT_FILE), Python \
-         (REQUESTS_CA_BUNDLE, SSL_CERT_FILE), Node (NODE_EXTRA_CA_CERTS) and Go \
-         (SSL_CERT_FILE). Only the command's environment changes. The command gets the \
+         (REQUESTS_CA_BUNDLE, SSL_CERT_FILE), Node (NODE_EXTRA_CA_CERTS, and \
+         NODE_USE_ENV_PROXY=1, without which Node 24.5 and later ignore the proxy \
+         variables) and Go (SSL_CERT_FILE). Only the command's environment changes. The command gets the \
          terminal; teapot exits with its status (128 + N when signal N ended it) and \
          passes SIGTERM on to it. With --json, teapot's own result goes to standard \
          error. With no \
