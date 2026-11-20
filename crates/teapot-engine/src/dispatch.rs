@@ -165,6 +165,10 @@ pub struct ConnContext<R, D: Dial> {
     /// Body limits, piece size, event-stream idle timeout and stages of the
     /// proxy loop (bn-25s, `relay::streaming`).
     pub streaming: crate::relay::streaming::StreamSettings,
+    /// teapot's own listeners (`relay::loop_guard`), set by
+    /// [`ConnContext::with_relay`]: a `CONNECT` to one is refused before
+    /// `200` (bn-1jg), as the connector refuses a dial to one.
+    pub listeners: Vec<std::net::SocketAddr>,
 }
 
 impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
@@ -198,6 +202,7 @@ impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
             interception: Arc::default(),
             websocket: crate::websocket::WsLimits::default(),
             streaming: crate::relay::streaming::StreamSettings::default(),
+            listeners: Vec::new(),
         }
     }
 
