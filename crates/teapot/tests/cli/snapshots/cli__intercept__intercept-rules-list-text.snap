@@ -1,0 +1,8 @@
+---
+source: crates/teapot/tests/cli/intercept.rs
+expression: "w.text(&[\"intercept\", \"rules\", \"list\"], 0)"
+---
+1  intercept-1  host:app.example.test method:POST  request   true
+2  errors       status:5xx                         response  true
+3  intercept-2  in:scope                           request   true
+Next: teapot intercept queue list

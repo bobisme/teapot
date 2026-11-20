@@ -7,28 +7,29 @@ Intercepting proxy and web security testing from the terminal
 Usage: teapot [OPTIONS] <COMMAND>
 
 Commands:
-  browser   Launch a browser that uses the proxy and trusts the CA
-  ca        export, install, regenerate, show
-  clients   attach, list, select
-  config    get, list, path, reload, set, unset
-  decode    Decode text, detecting the encoding unless told
-  doctor    Check the installation and say what is wrong
-  encode    Encode text as base64, URL, hex or HTML
-  flows     delete, diff, export, import, list, note, replay, show, tag, tail, values
-  guide     Walk through a task, command by command
-  hosts     add, list, remove, suggest
-  pass      attach, check, detach, show
-  projects  backup, init, list, remove, show, verify
-  proxy     capture, start, status, stop
-  requests  send
-  resume    Lift a pass stop once the pass file is valid again
-  rules     add, approve, list, remove, revoke, toggle
-  run       Run a command with the proxy and CA variables set
-  schema    Print the JSON schema of a command's arguments and result
-  scope     add, clear, list, remove
-  stop      Halt every job and all traffic teapot originates, now
-  version   Show the version and build details for bug reports
-  help      Print this message or the help of the given subcommand(s)
+  browser    Launch a browser that uses the proxy and trusts the CA
+  ca         export, install, regenerate, show
+  clients    attach, list, select
+  config     get, list, path, reload, set, unset
+  decode     Decode text, detecting the encoding unless told
+  doctor     Check the installation and say what is wrong
+  encode     Encode text as base64, URL, hex or HTML
+  flows      delete, diff, export, import, list, note, replay, show, tag, tail, values
+  guide      Walk through a task, command by command
+  hosts      add, list, remove, suggest
+  intercept  off, on, queue, rules, status
+  pass       attach, check, detach, show
+  projects   backup, init, list, remove, show, verify
+  proxy      capture, start, status, stop
+  requests   send
+  resume     Lift a pass stop once the pass file is valid again
+  rules      add, approve, list, remove, revoke, toggle
+  run        Run a command with the proxy and CA variables set
+  schema     Print the JSON schema of a command's arguments and result
+  scope      add, clear, list, remove
+  stop       Halt every job and all traffic teapot originates, now
+  version    Show the version and build details for bug reports
+  help       Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help     Print help

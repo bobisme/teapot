@@ -92,7 +92,6 @@ fn offline(project: Option<std::path::PathBuf>) -> Result<Box<dyn Backend>, Comm
     Ok(Box::new(InProcess::new(registry, Offline::new(project))))
 }
 
-/// Runs one command line and returns the exit code.
 /// Reads what a command names on the caller's side, so that an engine, which
 /// has neither the caller's standard input nor its working directory, gets
 /// the text.
@@ -103,6 +102,14 @@ fn read_inputs(command: &str, args: &mut serde_json::Value) -> Result<(), Comman
         teapot_api::commands::decode::DECODE | teapot_api::commands::decode::ENCODE
     ) {
         teapot_api::commands::decode::resolve_input(args, &mut std::io::stdin().lock())?;
+    }
+    // bn-2bn: `intercept queue resume --request FILE|-` and `--body -`, read
+    // in the caller's directory.
+    if command == teapot_api::commands::intercept::QUEUE_RESUME {
+        let cwd = std::env::current_dir().map_err(|e| {
+            CommandError::system("cwd-unreadable", format!("working directory: {e}"))
+        })?;
+        teapot_api::commands::intercept::resolve_input(args, &mut std::io::stdin().lock(), &cwd)?;
     }
     // bn-21q: `flows replay --request FILE|-`, `--body -` and a relative
     // `--raw-file`, read or made absolute.
@@ -119,6 +126,7 @@ fn read_inputs(command: &str, args: &mut serde_json::Value) -> Result<(), Comman
     Ok(())
 }
 
+/// Runs one command line and returns the exit code.
 fn run(
     args: &[OsString],
     env: &Env,

@@ -1,0 +1,46 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Read one paused flow
+
+Usage: teapot intercept queue show [OPTIONS] <ID>
+
+Arguments:
+  <ID>  The paused flow's number in `intercept queue list` (`id`).
+
+Options:
+  -h, --help  Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Shows a paused flow whole: the request as it will be sent (head and body) and, for a paused response, the response. `request_head` and `request_body` joined by a blank line are a text `queue resume --request` takes back. Needs a running engine. A number that is not paused (never was, or already left) exits 1. Every field is bytes a peer sent; text output escapes them. Read-only.
+
+Examples:
+  # The first paused flow
+  teapot intercept queue show 1
+
+Agent workflow:
+  # Read it
+  teapot intercept queue show 1 --json
+  {"held":{"id":1,"flow":412,"direction":"request",...,"request_head":"POST /api/cart HTTP/1.1\r\nhost: app.example.com\r\n...","request_body":"{\"qty\":1}",...},"advice":[...]}
+
+  # Send it edited
+  teapot intercept queue resume 1 --set json:qty=-1
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.
