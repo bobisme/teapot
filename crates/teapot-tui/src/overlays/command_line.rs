@@ -3,9 +3,12 @@
 //!
 //! `:` (`command.open`) opens a line at the bottom of the screen. It takes
 //! what `teapot` takes after its name (`flows list host:api status:5xx`,
-//! `flows replay @sel --set json:qty=-1`), parsed by [`parse`] with the same
-//! rules over the same argument lists, so a line that works in a shell works
-//! here. While it is open:
+//! `flows replay @sel --set json:qty=-1`), parsed by the CLI's own grammar
+//! (`teapot_api::registry::argv`, bn-2c0y), so a line that works in a shell
+//! works here. Of the global flags, the output ones and `--yes` do nothing
+//! here (the TUI asks before a destructive command), the ones that fill a
+//! command's argument fill it as in the CLI, and `--project` and `--client`
+//! are refused ([`parse_line`]). While it is open:
 //!
 //! | Key | Does |
 //! |---|---|
@@ -25,20 +28,20 @@
 //! first. Streaming commands other than `flows tail` (`proxy start`,
 //! `browser`) are refused: they never finish, so they belong in a shell.
 //!
-//! **Hand-over.** Overlays cannot reach the app, and the app has no slot for
-//! this bone, so what the line sends waits in a per-thread outbox (the UI
-//! thread's) until the [`RUN`] action the overlay emits takes it. The line
-//! history lives there too, so it survives closing the line.
+//! **Hand-over.** What the line sends reaches the app as a message
+//! ([`Msg::Line`] with a [`Request`]): a call to run, a filter, or (from the
+//! palette and the result overlay) a line to open with text typed. The line
+//! history is the app's ([`History`]), so it survives closing the line.
 //!
 //! Owner: bn-fh0.
 
-pub mod parse;
+pub mod complete;
 
-use std::cell::RefCell;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+use teapot_api::registry::argv::{Catalog, LineError, LineErrorKind, Parsed};
 use teapot_core::filter::Filter;
 
-use self::parse::{Catalog, LineError, LineErrorKind, Parsed};
 use super::completion::{Candidate, Completion, ITEM, Popover, SeenValues, ValueField};
 use crate::app::actions::{self, ActionId};
 use crate::app::client::Call;
@@ -55,12 +58,8 @@ pub const NAME: &str = actions::COMMAND;
 /// The action that opens the line (`:`).
 pub const OPEN: ActionId = "command.open";
 
-/// The action that sends what the line left in the outbox; also the tag of
-/// its replies.
+/// The tag of the replies to what the line sends.
 pub const RUN: ActionId = "command.run";
-
-/// The action that drops a command a dialog asked about and was told no.
-pub const CANCEL: ActionId = "command.cancel";
 
 /// Lines kept in the history.
 pub const HISTORY: usize = 64;
@@ -71,80 +70,116 @@ pub const MAX_LEN: usize = 4_096;
 /// The prompt in front of the text.
 const PROMPT: &str = ":";
 
-/// What the line hands to the app.
+/// What the `:` line, the palette and the result overlay ask of the app
+/// ([`Msg::Line`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Outgoing {
+pub enum Request {
     /// Send this call.
     Run(Call),
     /// Filter the flow table with this text.
     Filter(String),
+    /// Open the line with this text typed.
+    Open(String),
 }
 
-#[derive(Debug, Default)]
-struct Shared {
-    history: Vec<String>,
-    outgoing: Option<Outgoing>,
-    prefill: Option<String>,
+/// The lines run so far, oldest first: the app's, shared with the open line.
+/// Cloning gives another handle to the same list.
+#[derive(Debug, Clone, Default)]
+pub struct History(Arc<Mutex<Vec<String>>>);
+
+impl History {
+    /// The lines, oldest first.
+    #[must_use]
+    pub fn lines(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set(&self, lines: Vec<String>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = lines;
+    }
 }
 
-thread_local! {
-    /// The UI thread's outbox; see the module docs.
-    static SHARED: RefCell<Shared> = RefCell::new(Shared::default());
+/// The registry's public commands (`teapot_api::commands::ALL`, what the CLI
+/// lists), built once.
+///
+/// bn-fh0 (M3 seam): commands registered at run time (Lua) are not in
+/// `ALL`; when they exist, this asks the engine for its list instead.
+pub fn catalog() -> &'static Catalog {
+    static CATALOG: OnceLock<Catalog> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        teapot_api::commands::all()
+            .map_err(|e| e.to_string())
+            .and_then(|all| Catalog::new(all, Vec::new()).map_err(|e| e.to_string()))
+            .unwrap_or_else(|e| {
+                tracing::error!("a command declaration is invalid: {e}");
+                Catalog::default()
+            })
+    })
 }
 
-fn with_shared<T>(f: impl FnOnce(&mut Shared) -> T) -> T {
-    SHARED.with(|s| f(&mut s.borrow_mut()))
+/// `line` as the `:` line runs it: the shared grammar, then the TUI's
+/// refusals, then the global flags applied.
+///
+/// # Errors
+///
+/// What the grammar rejects; `--project` and `--client`.
+pub fn parse_line<'c>(catalog: &'c Catalog, line: &str) -> Result<Parsed<'c>, LineError> {
+    let mut parsed = catalog.parse_line(line)?;
+    let refusals = [
+        (
+            "project",
+            "--project: the TUI works on the project it opened",
+        ),
+        (
+            "client",
+            "--client: on the : line, @sel is this TUI's selection",
+        ),
+    ];
+    for (id, why) in refusals {
+        if let Some(span) = parsed.globals.span(id) {
+            return Err(LineError::new(LineErrorKind::NotHere(why.to_owned()), span));
+        }
+    }
+    parsed.apply_globals()?;
+    Ok(parsed)
 }
 
-/// Leaves `out` for the next [`RUN`].
-pub(crate) fn send(out: Outgoing) {
-    with_shared(|s| s.outgoing = Some(out));
-}
-
-/// Makes the next [`OPEN`] start with `text` (the palette and the result
-/// overlay use it).
-pub(crate) fn prefill(text: &str) {
-    with_shared(|s| s.prefill = Some(text.to_owned()));
-}
-
-/// The lines run so far, oldest first.
-#[must_use]
-pub fn history() -> Vec<String> {
-    with_shared(|s| s.history.clone())
-}
-
-/// `:`: opens the line, empty or with what the palette or the result overlay
-/// asked for.
+/// `:`: opens the line, empty.
 pub fn open(app: &mut App) -> Cmd<Msg> {
-    let text = with_shared(|s| s.prefill.take()).unwrap_or_default();
+    open_with(app, "")
+}
+
+/// Opens the line with `text` typed (what the palette or the result overlay
+/// asked for).
+pub fn open_with(app: &mut App, text: &str) -> Cmd<Msg> {
     let mut seen = SeenValues::default();
     for field in ValueField::ALL {
         for value in app.filter().seen(field) {
             seen.insert(field, &value);
         }
     }
-    let line = CommandLine::new(&text, seen, app.shell().pass().has_row());
+    let history = app.command_history.clone();
+    let line = CommandLine::new(text, seen, app.shell().pass().has_row(), history);
     app.open(line);
     Cmd::None
 }
 
-/// [`RUN`]: sends what the line left.
-pub fn run(app: &mut App) -> Cmd<Msg> {
-    match with_shared(|s| s.outgoing.take()) {
-        Some(Outgoing::Run(call)) => actions::run_call(app, RUN, call),
-        Some(Outgoing::Filter(text)) => crate::overlays::filter_bar::apply(app, &text)
-            .unwrap_or_else(|e| {
+/// [`Msg::Line`]: does what the line, the palette or the result overlay
+/// asked.
+pub fn on_request(app: &mut App, request: Request) -> Cmd<Msg> {
+    match request {
+        Request::Run(call) => actions::run_call(app, RUN, call),
+        Request::Filter(text) => {
+            crate::overlays::filter_bar::apply(app, &text).unwrap_or_else(|e| {
                 tracing::warn!("filter does not parse: {e}");
                 Cmd::None
-            }),
-        None => Cmd::None,
+            })
+        }
+        Request::Open(text) => open_with(app, &text),
     }
-}
-
-/// [`CANCEL`]: drops what is waiting.
-pub fn cancel(_app: &mut App) -> Cmd<Msg> {
-    with_shared(|s| s.outgoing = None);
-    Cmd::None
 }
 
 /// What Enter on `parsed` hands to the app.
@@ -152,7 +187,7 @@ pub fn cancel(_app: &mut App) -> Cmd<Msg> {
 /// # Errors
 ///
 /// A filter that does not parse, or a streaming command.
-pub fn outgoing(parsed: &Parsed<'_>, line_len: usize) -> Result<Outgoing, LineError> {
+pub fn outgoing(parsed: &Parsed<'_>, line_len: usize) -> Result<Request, LineError> {
     let name = parsed.info.name();
     let only_filter = parsed
         .args
@@ -166,7 +201,7 @@ pub fn outgoing(parsed: &Parsed<'_>, line_len: usize) -> Result<Outgoing, LineEr
             .map_or_else(Vec::new, |a| a.iter().filter_map(|v| v.as_str()).collect());
         let text = words.join(" ");
         return match Filter::parse(&text) {
-            Ok(_) => Ok(Outgoing::Filter(text)),
+            Ok(_) => Ok(Request::Filter(text)),
             Err(e) => {
                 let report = e.report(&text);
                 let mut error = LineError {
@@ -193,7 +228,7 @@ pub fn outgoing(parsed: &Parsed<'_>, line_len: usize) -> Result<Outgoing, LineEr
             help: None,
         });
     }
-    Ok(Outgoing::Run(Call::new(name, parsed.args.clone())))
+    Ok(Request::Run(Call::new(name, parsed.args.clone())))
 }
 
 /// The open line, on the overlay stack.
@@ -205,13 +240,14 @@ struct CommandLine {
     popover: bool,
     selected: usize,
     pass_row: bool,
+    history: History,
 }
 
 impl CommandLine {
-    fn new(text: &str, seen: SeenValues, pass_row: bool) -> Self {
+    fn new(text: &str, seen: SeenValues, pass_row: bool, history: History) -> Self {
         let mut input = TextInput::new(HISTORY, MAX_LEN)
             .with_placeholder("flows list status:5xx  (Tab completes, Ctrl-P lists commands)");
-        for line in history() {
+        for line in history.lines() {
             input.set_value(&line);
             input.push_history();
         }
@@ -219,11 +255,12 @@ impl CommandLine {
         let mut line = Self {
             input,
             seen,
-            catalog: Catalog::registry(),
+            catalog: catalog(),
             error: None,
             popover: false,
             selected: 0,
             pass_row,
+            history,
         };
         if !text.is_empty() {
             line.changed();
@@ -232,7 +269,8 @@ impl CommandLine {
     }
 
     fn completion(&self, forced: bool) -> Option<Completion> {
-        self.catalog.complete(
+        complete::complete(
+            self.catalog,
             self.input.value(),
             self.input.cursor_byte(),
             &self.seen,
@@ -269,19 +307,13 @@ impl CommandLine {
         if text.trim().is_empty() {
             return Handled::Close;
         }
-        let result = self
-            .catalog
-            .parse(&text)
-            .and_then(|parsed| outgoing(&parsed, text.len()));
+        let result =
+            parse_line(self.catalog, &text).and_then(|parsed| outgoing(&parsed, text.len()));
         match result {
             Ok(out) => {
                 self.input.push_history();
-                let history = self.input.history();
-                with_shared(|s| {
-                    s.history = history;
-                    s.outgoing = Some(out);
-                });
-                Handled::CloseWith(Msg::Action(RUN))
+                self.history.set(self.input.history());
+                Handled::CloseWith(Msg::Line(out))
             }
             Err(e) => {
                 self.error = Some(e);
@@ -335,35 +367,9 @@ impl CommandLine {
 
     /// The footer text: the usage of the command typed so far, or the keys.
     fn hint(&self) -> String {
-        let words: Vec<String> = parse::split(self.input.value())
-            .map_or_else(|_| Vec::new(), |w| w.into_iter().map(|w| w.text).collect());
-        let mut name = String::new();
-        let mut found = None;
-        for w in &words {
-            let next = if name.is_empty() {
-                w.clone()
-            } else {
-                format!("{name}.{w}")
-            };
-            match self.catalog.get(&next) {
-                Some(info) => {
-                    found = Some(info);
-                    name = next;
-                }
-                None if self
-                    .catalog
-                    .commands()
-                    .iter()
-                    .any(|c| c.name().starts_with(&format!("{next}."))) =>
-                {
-                    name = next;
-                }
-                None => break,
-            }
-        }
-        found.map_or_else(
+        self.catalog.command_in(self.input.value()).map_or_else(
             || " Enter run  Esc cancel  Tab complete  Up/Down history  Ctrl-P commands".to_owned(),
-            |info| format!(" {}", parse::usage(info)),
+            |info| format!(" {}", teapot_api::registry::argv::usage(info)),
         )
     }
 }

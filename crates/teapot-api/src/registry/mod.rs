@@ -29,6 +29,8 @@ pub mod envelope;
 pub mod error;
 pub mod middleware;
 pub mod schema;
+// bn-2c0y: the command line grammar the CLI and the TUI share.
+pub mod argv;
 
 #[cfg(test)]
 mod tests;

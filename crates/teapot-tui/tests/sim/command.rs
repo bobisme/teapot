@@ -20,8 +20,7 @@ use teapot_store::project::ProjectDir;
 use teapot_tui::app::App;
 use teapot_tui::app::client::{Call, RegistryClient, SharedClient};
 use teapot_tui::app::keymap::Keymap;
-use teapot_tui::overlays::command_line::parse::Catalog;
-use teapot_tui::overlays::palette;
+use teapot_tui::overlays::{command_line, palette};
 use teapot_tui::render_backend::{Key, KeyCode, LogBuffer, Simulator};
 use time::macros::datetime;
 
@@ -47,7 +46,7 @@ fn the_palette_lists_every_registry_command_and_the_built_actions() {
         .map(|describe| describe().expect("describes itself").name().to_owned())
         .collect();
     let sim = Simulator::new(App::new(LogBuffer::default()));
-    let items = palette::items(Catalog::registry(), sim.model().keymap());
+    let items = palette::items(command_line::catalog(), sim.model().keymap());
     let listed: BTreeSet<String> = items
         .iter()
         .filter_map(|i| i.id.strip_prefix(palette::COMMAND).map(str::to_owned))

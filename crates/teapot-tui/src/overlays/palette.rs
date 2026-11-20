@@ -14,7 +14,9 @@
 //!
 //! Owner: bn-fh0.
 
-use super::command_line::{self, parse::Catalog};
+use teapot_api::registry::argv::Catalog;
+
+use super::command_line::{self, Request};
 use crate::app::actions::{self, ActionDef, ActionId, Target};
 use crate::app::keymap::Keymap;
 use crate::app::{App, Msg};
@@ -33,8 +35,8 @@ pub const COMMAND: &str = "cmd:";
 /// The id prefix of a UI action's entry.
 pub const ACTION: &str = "ui:";
 
-/// Actions the palette leaves out: itself and the `:` line's plumbing.
-const HIDDEN: &[ActionId] = &["palette.open", command_line::RUN, command_line::CANCEL];
+/// Actions the palette leaves out: itself.
+const HIDDEN: &[ActionId] = &["palette.open"];
 
 /// The palette's entries: every command of `catalog`, then the actions of
 /// `keymap`'s table that are built, with their keys (as `keymap` binds them)
@@ -42,8 +44,7 @@ const HIDDEN: &[ActionId] = &["palette.open", command_line::RUN, command_line::C
 #[must_use]
 pub fn items(catalog: &Catalog, keymap: &Keymap) -> Vec<PaletteItem> {
     let mut out: Vec<PaletteItem> = catalog
-        .commands()
-        .iter()
+        .public()
         .map(|c| PaletteItem {
             id: format!("{COMMAND}{}", c.name()),
             title: c.spec().words(),
@@ -84,7 +85,7 @@ fn every_context(table: &[ActionDef]) -> Vec<&'static str> {
 
 /// `Ctrl-P`: opens the palette.
 pub fn open(app: &mut App) -> Cmd<Msg> {
-    let catalog = Catalog::registry();
+    let catalog = command_line::catalog();
     let palette = Palette::new("Commands", items(catalog, app.keymap()), ROWS);
     // The overlay needs the table to map ids back; the keymap is the app's.
     let actions: Vec<ActionId> = app.keymap().table().iter().map(|d| d.id).collect();
@@ -108,8 +109,8 @@ impl PaletteOverlay {
         if let Some(name) = id.strip_prefix(COMMAND)
             && let Some(info) = self.catalog.get(name)
         {
-            command_line::prefill(&format!("{} ", info.spec().words()));
-            return Handled::CloseWith(Msg::Action(command_line::OPEN));
+            let text = format!("{} ", info.spec().words());
+            return Handled::CloseWith(Msg::Line(Request::Open(text)));
         }
         if let Some(id) = id.strip_prefix(ACTION)
             && let Some(action) = self.actions.iter().find(|a| **a == id)
