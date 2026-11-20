@@ -1,0 +1,6 @@
+---
+source: crates/teapot/tests/cli/rules.rs
+expression: "text(&root, &[\"rules\", \"list\"], 0)"
+---
+Note: there are no rules; traffic passes as it is
+Next: teapot rules add set-header host:app.example.com 'X-Test: 1' --dry-run

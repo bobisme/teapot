@@ -63,6 +63,12 @@ Commands:
   teapot proxy status          Show the running engine and its health counters
   teapot proxy stop            Stop the running engine gracefully and wait until it is gone
   teapot resume                Lift a pass stop once the pass file is valid again
+  teapot rules add             Add a match-and-replace rule
+  teapot rules approve         Approve a map-local rule's file
+  teapot rules list            List the rules
+  teapot rules remove          Delete a rule
+  teapot rules revoke          Withdraw a map-local rule's approval
+  teapot rules toggle          Switch a rule off or on
   teapot run                   Run a command with the proxy and CA variables set
   teapot schema                Print the JSON schema of a command's arguments and result
   teapot scope add             Put a host, origin or pattern in scope

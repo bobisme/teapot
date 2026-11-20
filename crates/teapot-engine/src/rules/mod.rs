@@ -109,10 +109,10 @@ impl Disabled {
     pub fn describe(&self) -> String {
         let why = match &self.why {
             DisabledWhy::Off => "switched off".to_owned(),
-            DisabledWhy::Unapproved => {
-                // bn-2us: name its approve command here once it exists.
-                "not approved for this project, so its file is not read".to_owned()
-            }
+            DisabledWhy::Unapproved => format!(
+                "not approved for this project, so its file is not read; approve it with `teapot rules approve {}`",
+                self.name
+            ),
             DisabledWhy::Invalid(e) => format!("does not compile: {e}"),
         };
         let target = self

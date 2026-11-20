@@ -1,0 +1,89 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Add a match-and-replace rule
+
+Usage: teapot rules add [OPTIONS] <KIND> <FILTER> [ARGS]...
+
+Arguments:
+  <KIND>     What the rule does: `block`, `map-remote`, `map-local`, `set-header`
+             or `replace`. [possible values: block, map-remote, map-local, set-header, replace]
+  <FILTER>   The filter that picks the flows, in the filter language (quote it);
+             `-` for none, which means `in:scope`. A `host:` term must name a host
+             in scope.
+  [ARGS]...  What the kind needs. `block`: nothing. `map-remote`: the destination
+             (`http://staging.example.com:8080`). `map-local`: the file.
+             `set-header`: `'Name: value'`, or `Name` with `--remove`. `replace`:
+             the pattern, then the replacement (default empty).
+
+Options:
+      --approve                `map-local`: approve the file as well; asks you to type the command
+                               at a terminal.
+      --content-type <TYPE>    `map-local`: the `Content-Type` of the answer.
+      --direction <DIRECTION>  Act on the request, the response or both (default: the request).
+                               `block`, `map-remote` and `map-local` act on requests only. [possible values: request, response, both]
+      --name <NAME>            The rule's name (`a-z 0-9 - _ .`, not only digits); default
+                               `<kind>-<number>`.
+      --order <N>              Run order; lower runs first (default 0, after the rules already there).
+      --regex                  `replace`: the pattern is a regular expression, and `$1` in the
+                               replacement names a group.
+      --remove                 `set-header`: remove the header instead of setting it.
+      --status <CODE>          `map-local`: the status of the answer (default 200).
+      --target <TARGET>        `replace`: search the `body` (default) or the `headers`. [possible values: body, headers]
+  -h, --help                   Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Adds a rule that changes or answers matching traffic as it passes the proxy: `block` answers 403 and sends nothing, `map-remote` sends the request elsewhere, `map-local` answers from a local file, `set-header` sets or removes a header, `replace` rewrites text in the body or the header values. The filter is the filter language; `-` means none, and a rule with no filter applies to in-scope traffic only (`rules list` shows it as `in:scope`). A `host:` term naming a host that no scope entry covers is refused with exit 4; the error names the `teapot scope add` that fixes it. The rule is written to `[[rules]]` in config.toml atomically and a running engine applies it to the next request. A `map-local` rule reads a file on this machine, so it does nothing until you approve it (it is listed as `unapproved`): `--approve` asks you to type the command at a terminal, and off a terminal the advice carries `teapot rules approve`, which a locked engine refuses. --dry-run lists the recorded flows the filter matches and changes nothing. Recorded in the audit log.
+
+Examples:
+  # Add a header to one host's requests
+  teapot rules add set-header host:api.example.com 'X-Test: 1'
+
+  # Block a host
+  teapot rules add block host:analytics.example.com
+
+  # Send a host's requests to staging
+  teapot rules add map-remote host:app.example.com http://staging.example.com:8080
+
+  # Edit responses, whatever the host (in scope only)
+  teapot rules add replace - '"beta":false' '"beta":true' --direction response
+
+  # Answer from a file you approve
+  teapot rules add map-local path:/config.json fixtures/config.json --approve
+
+  # See what a rule would match first
+  teapot rules add block host:ads.example.com --dry-run
+
+Agent workflow:
+  # Preview the flows it matches
+  teapot rules add set-header host:api.example.com 'X-Test: 1' --dry-run --json
+  {"added":[{"n":1,"name":"set-header-1",...,"change":"would-add","flows":12,"flow_ids":[412,409,...]}],"advice":[...]}
+
+  # Add it
+  teapot rules add set-header host:api.example.com 'X-Test: 1' --json
+
+  # Check it runs
+  teapot rules list --json
+
+  # Find what it touched
+  teapot flows list tag:rule:set-header-1
+
+Changes state; runs without an engine when none is running.
+Up to level 3 (human only): some uses need a typed confirmation at a terminal; no flag skips it.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

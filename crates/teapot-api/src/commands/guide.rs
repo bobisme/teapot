@@ -122,6 +122,21 @@ pub const TOPICS: &[Topic] = &[
             // M2 (notes/m2-layout.md): one step per new command, under your slot; bn-1c0 regroups them.
             // bn-2bn: intercept.
             // bn-2us: rules.
+            step(
+                "Change traffic as it passes: add a header to one host's requests",
+                "teapot rules add set-header host:api.example.test 'X-Test: 1'",
+            ),
+            step(
+                "See the rules in run order, with the flows each matched",
+                "teapot rules list",
+            ),
+            step("Switch a rule off, or on again", "teapot rules toggle 1"),
+            step("Delete a rule", "teapot rules remove 1"),
+            step(
+                "A map-local rule reads a file, so you approve it at a terminal",
+                "teapot rules approve fixture",
+            ),
+            step("Withdraw that approval", "teapot rules revoke fixture"),
         ],
     },
     Topic {

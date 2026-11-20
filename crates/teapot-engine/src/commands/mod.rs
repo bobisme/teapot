@@ -129,7 +129,13 @@ pub const OFFLINE: &[Register<Offline>] = &[
     // bn-1w9: flows diff.
     Registry::register::<teapot_api::commands::flows_diff::FlowsDiff>,
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
-    // bn-2us: rules add|list|remove|toggle.
+    // bn-2us: rules add|list|remove|toggle|approve|revoke.
+    Registry::register::<teapot_api::commands::rules::RulesAdd>,
+    Registry::register::<teapot_api::commands::rules::RulesList>,
+    Registry::register::<teapot_api::commands::rules::RulesRemove>,
+    Registry::register::<teapot_api::commands::rules::RulesToggle>,
+    Registry::register::<teapot_api::commands::rules::RulesApprove>,
+    Registry::register::<teapot_api::commands::rules::RulesRevoke>,
     // bn-3g0: decode, encode.
     Registry::register::<teapot_api::commands::decode::Decode>,
     Registry::register::<teapot_api::commands::decode::Encode>,
@@ -210,7 +216,13 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     // bn-1w9: flows diff.
     Registry::register::<teapot_api::commands::flows_diff::FlowsDiff>,
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
-    // bn-2us: rules add|list|remove|toggle.
+    // bn-2us: rules add|list|remove|toggle|approve|revoke.
+    Registry::register::<teapot_api::commands::rules::RulesAdd>,
+    Registry::register::<teapot_api::commands::rules::RulesList>,
+    Registry::register::<teapot_api::commands::rules::RulesRemove>,
+    Registry::register::<teapot_api::commands::rules::RulesToggle>,
+    Registry::register::<teapot_api::commands::rules::RulesApprove>,
+    Registry::register::<teapot_api::commands::rules::RulesRevoke>,
     // bn-3g0: decode, encode.
     Registry::register::<teapot_api::commands::decode::Decode>,
     Registry::register::<teapot_api::commands::decode::Encode>,
