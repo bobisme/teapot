@@ -36,6 +36,7 @@ use teapot_engine::gate::window::{RequestTime, Window};
 use teapot_engine::gate::{Gate, GateSettings, RelayPolicy};
 use teapot_engine::obs::counters::Counters;
 use teapot_engine::relay::http1::RelayParts;
+use teapot_engine::relay::loop_guard::OwnListeners;
 use teapot_engine::replay::{
     HOST_NONCANONICAL_TAG, Message, OUTCOME_UNKNOWN_TAG, Outcome, ReplayClient, ReplayParts,
     ReplaySettings, Send as Replay, SendError,
@@ -372,6 +373,8 @@ struct Ctl {
     stop: StopController,
     net: VirtualNet,
     pass: Option<PathBuf>,
+    /// teapot's own listeners, shared with the connector's loop guard.
+    listeners: OwnListeners,
 }
 
 struct Ran<T> {
@@ -456,10 +459,11 @@ where
                 Arc::new(StateDirSpender(state)),
                 SpendOn::Caller,
             );
-            let connector = RelayParts::new(
-                Arc::new(gate.clone()),
-                vec![LISTENER.parse().expect("addr")],
-            )
+            let listeners = OwnListeners::new(vec![LISTENER.parse().expect("addr")]);
+            let connector = RelayParts {
+                shared: Some(listeners.clone()),
+                ..RelayParts::new(Arc::new(gate.clone()), Vec::new())
+            }
             .connector(
                 &clock,
                 &Arc::new(resolver),
@@ -485,6 +489,7 @@ where
                 stop,
                 net: net.clone(),
                 pass: pass_path,
+                listeners,
             };
             let pass = ctl.pass.clone();
             let out = scenario(cx.clone(), ctl).await;
@@ -809,6 +814,37 @@ fn every_check_refuses_in_order_and_no_refusal_reaches_a_peer() {
         let drew = reason == "address-not-listed";
         assert_eq!(ran.ledger, if drew { 1 } else { case.units.1 }, "{reason}");
     }
+}
+
+#[test]
+fn a_replay_to_a_listener_added_after_start_is_refused_as_a_loop_and_never_dialled() {
+    // bn-3uzz: the browser's listener joins the shared set after the replay
+    // client was built; a send to it is refused before the gate, no dial.
+    let browser: SocketAddr = sock("127.0.0.1", 9191);
+    let heads = Heads::default();
+    let ran = run(
+        90,
+        &heads,
+        Setup::bound(scope(&["127.0.0.1"])),
+        move |cx, ctl| async move {
+            let to = Destination {
+                scheme: Scheme::Http,
+                host: browser.ip().to_string(),
+                port: browser.port(),
+            };
+            let mut send = get("127.0.0.1");
+            send.destination = to;
+            let joined = ctl.listeners.join(browser);
+            let during = ctl.client.send(&cx, &send).await.expect_err("refused");
+            drop(joined);
+            (during, ctl.listeners.snapshot())
+        },
+    );
+    let (error, after) = &ran.out;
+    refused(error, "loop-detected");
+    assert_eq!(after.len(), 1, "the browser listener left the set");
+    ran.net.assert_no_peer_reached();
+    assert_eq!(ran.stored.len(), 0, "no flow without a byte written");
 }
 
 #[test]
