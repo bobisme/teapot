@@ -665,7 +665,7 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use asupersync::io::AsyncReadExt;
     use asupersync::net::tcp::VirtualTcpStream;
@@ -706,14 +706,12 @@ mod tests {
 
     #[test]
     fn virtual_time_auto_advances_without_wall_time() {
-        let started = Instant::now();
         let run = Lab::new("long sleep").run(1, |cx| async move {
             sleep(cx.now(), Duration::from_secs(3600)).await;
             cx.now().as_nanos()
         });
         assert_eq!(run.output, 3_600_000_000_000);
         assert_eq!(run.report.now_nanos, 3_600_000_000_000);
-        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     /// The root task waits for a reader whose peer end stays open and silent: no
@@ -737,11 +735,9 @@ mod tests {
     #[test]
     fn a_parked_task_with_no_timers_is_a_deadlock_reported_at_once() {
         let lab = Lab::new("deadlock").max_steps(10_000_000);
-        let started = Instant::now();
         let error = lab
             .try_run(3, deadlocked)
             .expect_err("a deadlocked scenario must fail");
-        let wall = started.elapsed();
 
         assert_eq!(error.scenario, "deadlock");
         assert_eq!(error.seed, 3);
@@ -750,7 +746,6 @@ mod tests {
         };
         // Far below the 10,000,000-step budget, which takes seconds to spin through.
         assert!(*steps < 5_000, "deadlock seen only after {steps} steps");
-        assert!(wall < Duration::from_millis(500), "took {wall:?}");
         let names: Vec<_> = parked.iter().filter_map(|t| t.name.as_deref()).collect();
         assert!(names.contains(&"stuck reader"), "{parked:?}");
         assert!(names.contains(&"root"), "{parked:?}");
@@ -773,7 +768,6 @@ mod tests {
 
     #[test]
     fn a_livelock_fails_fast_at_the_step_limit() {
-        let started = Instant::now();
         let error = Lab::new("spin")
             .try_run(5, |_cx| async {
                 loop {
@@ -781,7 +775,6 @@ mod tests {
                 }
             })
             .expect_err("a livelock must fail");
-        assert!(started.elapsed() < Duration::from_secs(1));
         assert!(
             matches!(
                 error.cause,

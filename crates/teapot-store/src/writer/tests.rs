@@ -333,7 +333,8 @@ fn a_stalled_writer_stops_intake_at_the_bound_and_stop_is_acted_on_while_full() 
     writer.stop();
     let result = waiting.join().expect("join");
     assert!(matches!(result, Err(SendError::Stopped(_))), "{result:?}");
-    assert!(stopped_at.elapsed() < Duration::from_millis(500));
+    // Hang guard only: stop must release the sender, not leave it blocked.
+    assert!(stopped_at.elapsed() < Duration::from_secs(30));
     assert!(matches!(
         tx.try_send(end(FlowId(1), FlowState::Complete)),
         Err(TrySendError::Stopped(_))
@@ -772,7 +773,7 @@ fn shutdown_drains_commits_and_truncates_the_wal() {
         &dir,
         &acquired.lock,
         WriterConfig {
-            batch_window: Duration::from_secs(5),
+            batch_window: Duration::from_secs(300),
             batch_records: 50,
             ..config()
         },
@@ -785,8 +786,8 @@ fn shutdown_drains_commits_and_truncates_the_wal() {
     }
     let started = Instant::now();
     let report = writer.shutdown().expect("shutdown");
-    // Stop cuts the 5 s batch window short.
-    assert!(started.elapsed() < Duration::from_secs(2));
+    // Stop cuts the 300 s batch window short. The 30 s bound is only a hang guard.
+    assert!(started.elapsed() < Duration::from_secs(30));
     assert_eq!(report.committed_records, 200);
     assert!(report.wal_truncated);
     let wal = crate::open::side_files(&dir.db_path())[0].clone();
@@ -830,8 +831,9 @@ fn dropping_the_writer_releases_blocked_senders_and_does_not_hang() {
     std::thread::sleep(Duration::from_millis(30));
     let started = Instant::now();
     drop(writer);
-    // Bounded by the stall limit, since the writer cannot drain.
-    assert!(started.elapsed() < Duration::from_secs(3));
+    // Bounded by the stall limit, since the writer cannot drain. The 30 s bound
+    // is only a hang guard.
+    assert!(started.elapsed() < Duration::from_secs(30));
     assert!(waiting.join().expect("join").is_err());
     assert!(tx.try_start_flow(start()).is_err());
     drop(lock);

@@ -201,14 +201,13 @@ pub enum SeedLoopError<Tr> {
 mod tests {
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::Duration;
 
     use crate::driver::{Lab, SEED_VAR, testing};
 
     use super::*;
 
     #[test]
-    fn hundred_seeds_twice_each_are_equal_differ_across_seeds_and_are_fast() {
+    fn hundred_seeds_twice_each_are_equal_and_differ_across_seeds() {
         let lab = Lab::new("echo, 4 clients").workers(4);
         let summary = SeedLoop::new(0..100)
             .min_distinct_schedules(10)
@@ -217,7 +216,7 @@ mod tests {
         assert_eq!(summary.seeds, 100);
         // The completion order is the seed's choice: many different traces.
         assert!(summary.distinct_traces >= 10, "{summary:?}");
-        assert!(summary.wall < Duration::from_secs(1), "{summary:?}");
+        assert!(summary.distinct_schedules >= 10, "{summary:?}");
     }
 
     /// Fails when `ASUPERSYNC_LAB_TEST_SEED` is set (see the test below, which

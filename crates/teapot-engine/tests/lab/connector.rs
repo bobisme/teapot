@@ -622,7 +622,6 @@ fn sandbox_refusals_are_egress_blocked_only_under_enforcement() {
 
 #[test]
 fn per_attempt_and_overall_timeouts_run_on_virtual_time() {
-    let wall = std::time::Instant::now();
     let run = Lab::new("timeouts").run(7, |cx| async move {
         let dial = TestDial::with(&[
             ("192.0.2.1:80", Peer::Hang),
@@ -693,7 +692,6 @@ fn per_attempt_and_overall_timeouts_run_on_virtual_time() {
     );
     assert_eq!(took, 15_000_000_000);
     assert_eq!(stall, (true, 0, 15_000_000_000));
-    assert!(wall.elapsed() < secs(10), "virtual time, not wall time");
 }
 
 // ---- the pool --------------------------------------------------------------

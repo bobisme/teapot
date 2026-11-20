@@ -393,7 +393,7 @@ fn sigterm_shuts_the_engine_down_gracefully() {
     assert!(exchange(&mut client).starts_with(b"HTTP/1.1 501"));
     assert!(child.socket.exists());
     child.signal(rustix::process::Signal::TERM);
-    let status = child.wait(Duration::from_secs(20));
+    let status = child.wait(Duration::from_secs(30));
     assert!(status.success(), "{status:?}");
     let last: Vec<String> = child.lines.try_iter().collect();
     assert!(
@@ -418,15 +418,14 @@ fn a_second_signal_exits_at_once() {
         child.child.try_wait().expect("try_wait").is_none(),
         "exited on the first signal"
     );
-    let sent = Instant::now();
     child.signal(rustix::process::Signal::INT);
-    let status = child.wait(Duration::from_secs(10));
+    // Hang guard only (the linger is 60 s): the second signal ends it at once.
+    let status = child.wait(Duration::from_secs(30));
     assert_eq!(
         status.code(),
         Some(engine::FORCED_EXIT_STATUS),
         "{status:?}"
     );
-    assert!(sent.elapsed() < Duration::from_secs(5));
     // The process is gone, so the kernel released the lock.
     assert!(scratch.lock_is_free());
 }

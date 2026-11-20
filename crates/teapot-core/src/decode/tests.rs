@@ -13,9 +13,9 @@ use crate::flow::Headers;
 
 const MIB: usize = 1024 * 1024;
 
-/// Generous wall-clock bound for one bomb decode in a debug build under load.
-/// The point is "seconds, not minutes": a bomb that is inflated in full
-/// would take far longer and run the machine out of memory first.
+/// Hang guard only (not a performance bound): one bomb decode in a debug build
+/// under load must finish in 30 s or more of slack. A bomb that is inflated in
+/// full would take far longer and run the machine out of memory first.
 const BOMB_TIME: Duration = Duration::from_secs(30);
 
 /// Text that compresses about as well as real prose (3 to 5 times), so round

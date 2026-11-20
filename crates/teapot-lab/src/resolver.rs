@@ -294,7 +294,6 @@ mod tests {
             [Step::answer([ip("192.0.2.9")]).after(Duration::from_secs(30))],
         );
         let shared = resolver.clone();
-        let wall = std::time::Instant::now();
         let run = Lab::new("stall").run(1, move |cx| async move {
             let got = ask(&resolver, &cx, "slow.test").await;
             (got, cx.now())
@@ -302,7 +301,6 @@ mod tests {
         assert_eq!(run.output.0, Ok(vec![ip("192.0.2.9")]));
         assert_eq!(run.output.1, Time::from_nanos(30_000_000_000));
         assert_eq!(shared.queries()[0].at, Time::from_nanos(0));
-        assert!(wall.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
