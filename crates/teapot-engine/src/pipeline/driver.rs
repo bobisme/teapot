@@ -56,6 +56,7 @@
 //! Owner: bn-3ad.
 
 use std::net::SocketAddr;
+use std::ops::Range;
 use std::sync::Arc;
 
 use teapot_core::codec::body::{End, Interrupted, Malformed};
@@ -175,7 +176,16 @@ pub enum Action {
     /// Open (or take from the pool) a connection for this request.
     Dial(Box<DialRequest>),
     /// Write these bytes to the server.
-    WriteUpstream(Vec<u8>),
+    WriteUpstream {
+        /// The bytes, framing included.
+        bytes: Vec<u8>,
+        /// Where request body data sits in `bytes` (empty for none): the
+        /// proxy loop records as sent only the body bytes it wrote
+        /// (bn-1mko). Body data of one write is always contiguous: a whole
+        /// buffered body after its head, or one piece (inside its chunk
+        /// framing when chunked).
+        body: Range<usize>,
+    },
     /// Write these bytes to the client.
     WriteClient(Vec<u8>),
     /// The exchange is over.
@@ -825,7 +835,7 @@ impl Exchange {
                 };
                 let head_len = written.bytes - body.as_ref().map_or(0, Vec::len);
                 let sent = sent_request(&working, &written, &bytes[..head_len], now, true);
-                self.write_upstream(bytes);
+                self.write_upstream(bytes, head_len..written.bytes);
                 self.capture(CaptureEvent::RequestHead(
                     MessageKind::RequestSent,
                     Box::new(sent.clone()),
@@ -861,10 +871,13 @@ impl Exchange {
                 };
                 let sent = sent_request(&working, &written, &bytes, now, false);
                 let mut writer = BodyWriter::new(framing);
-                if !prefix.is_empty() && writer.write(&prefix, &mut bytes).is_err() {
-                    return self.unsendable_request("the body does not fit its framing");
-                }
-                self.write_upstream(bytes);
+                let at = bytes.len();
+                let span = match writer.write(&prefix, &mut bytes) {
+                    Ok(appended) => data_span(at, appended, prefix.len()),
+                    Err(_) if prefix.is_empty() => at..at,
+                    Err(_) => return self.unsendable_request("the body does not fit its framing"),
+                };
+                self.write_upstream(bytes, span);
                 self.capture(CaptureEvent::RequestHead(
                     MessageKind::RequestSent,
                     Box::new(sent.clone()),
@@ -883,9 +896,9 @@ impl Exchange {
         self.refuse_request(400, "Bad Request", FlowState::Malformed, &text);
     }
 
-    fn write_upstream(&mut self, bytes: Vec<u8>) {
+    fn write_upstream(&mut self, bytes: Vec<u8>, body: Range<usize>) {
         if !bytes.is_empty() {
-            self.out.push(Action::WriteUpstream(bytes));
+            self.out.push(Action::WriteUpstream { bytes, body });
         }
     }
 
@@ -902,10 +915,10 @@ impl Exchange {
         match event {
             Event::BodyChunk(data) => {
                 let mut bytes = Vec::new();
-                if writer.write(&data, &mut bytes).is_err() {
+                let Ok(appended) = writer.write(&data, &mut bytes) else {
                     return self.interrupt("the request body did not fit its framing".to_owned());
-                }
-                self.write_upstream(bytes);
+                };
+                self.write_upstream(bytes, data_span(0, appended, data.len()));
                 self.stream_request_chunk(&data);
                 self.phase = Phase::ReqStream(writer);
             }
@@ -915,7 +928,7 @@ impl Exchange {
                 if writer.finish(trailers.as_ref(), &mut bytes).is_err() {
                     return self.interrupt("the request body did not fit its framing".to_owned());
                 }
-                self.write_upstream(bytes);
+                self.write_upstream(bytes, 0..0);
                 self.request_done = true;
                 self.close_streamed_request(Completeness::Complete, trailers.as_ref());
                 self.phase = Phase::RespHead;
@@ -1197,6 +1210,19 @@ impl Exchange {
         }
     }
 
+    /// `persistence` as written on a response to the client (bn-1mko): an
+    /// HTTP/1.0 client keeps its connection only when the response says so
+    /// (RFC 9112 9.3.1), so a kept connection is announced to it whatever the
+    /// response's own version. Only a self-delimiting response keeps the
+    /// connection: an until-close body is written with `Close`.
+    fn to_client(&self, persistence: Persistence) -> Persistence {
+        if persistence == Persistence::KeepAlive && is_http10(self.received.as_ref()) {
+            Persistence::AnnouncedKeepAlive
+        } else {
+            persistence
+        }
+    }
+
     fn start_response_stream(&mut self, prefix: &[u8]) {
         let Some(working) = self.working_response.clone() else {
             return self.fail_closed("streaming without a response");
@@ -1221,7 +1247,7 @@ impl Exchange {
         }
         let forwarding = Forwarding {
             next_hop: NextHop::Origin,
-            persistence,
+            persistence: self.to_client(persistence),
             framing,
         };
         let now = self.now();
@@ -1339,7 +1365,7 @@ impl Exchange {
         }
         let now = self.now();
         let mut out = Vec::new();
-        let persistence = self.client_persistence();
+        let persistence = self.to_client(self.client_persistence());
         let message = match Message::of_response(&working) {
             Ok(message) => message,
             Err(e) => {
@@ -1544,11 +1570,11 @@ impl Exchange {
             && self.request_done
             && !self.client_asked_close
             && !self.connected;
-        let persistence = if keep {
+        let persistence = self.to_client(if keep {
             Persistence::KeepAlive
         } else {
             Persistence::Close
-        };
+        });
         let head_request = self
             .received
             .as_ref()
@@ -1733,6 +1759,18 @@ impl Exchange {
             })));
         }
     }
+}
+
+/// Where `len` body bytes that a `BodyWriter` appended (`appended` bytes in
+/// all, from `at`) sit: after a chunk's size line and before its CRLF when
+/// chunked, else all of it.
+const fn data_span(at: usize, appended: usize, len: usize) -> Range<usize> {
+    let lead = if appended > len {
+        appended - len - 2
+    } else {
+        0
+    };
+    at + lead..at + lead + len
 }
 
 /// Takes from `data` what still fits under the capture cap.

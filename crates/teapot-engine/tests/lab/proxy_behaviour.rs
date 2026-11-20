@@ -35,15 +35,15 @@
 //! | `204`, `304`, `1xx` | here `no_content_and_not_modified_have_no_body_whatever_the_length_says`, `interim_responses_reach_an_http11_client_and_never_an_http10_one` |
 //! | Until-close bodies; trailers; ambiguous response framing | here `an_until_close_body_reaches_the_client_whole_and_the_connections_close`, `a_chunked_response_with_trailers_is_relayed_with_them`, `a_response_with_ambiguous_framing_gets_502_and_is_never_relayed` |
 //! | Upgrades other than WebSocket | here `an_upgrade_other_than_websocket_is_relayed_raw_once_the_server_switches` |
-//! | HTTP/1.0 clients and origins | here `interim_responses_reach_an_http11_client_and_never_an_http10_one`, `an_until_close_body_reaches_the_client_whole_and_the_connections_close`, `an_http10_client_that_asks_for_keep_alive_keeps_its_connection`, `an_http10_client_that_asks_for_keep_alive_is_told_its_connection_persists` [ignored] |
+//! | HTTP/1.0 clients and origins | here `interim_responses_reach_an_http11_client_and_never_an_http10_one`, `an_until_close_body_reaches_the_client_whole_and_the_connections_close`, `an_http10_client_that_asks_for_keep_alive_keeps_its_connection`, `an_http10_client_that_asks_for_keep_alive_is_told_its_connection_persists` |
 //! | Absolute form and origin form | here `absolute_and_origin_form_both_go_out_in_origin_form_with_the_checked_host` |
 //! | Half-closes and resets at each phase, both sides | here `a_client_ending_inside_the_head_or_the_body_closes_everything_it_opened`, `a_client_half_close_after_the_request_counts_as_the_client_leaving`, `a_client_leaving_mid_response_closes_the_upstream_and_interrupts_the_flow`, `an_origin_half_close_after_a_whole_answer_is_a_clean_end_of_that_connection`, and the upstream cases above |
-//! | TLS: the client rejects the leaf | here `a_client_that_rejects_the_leaf_is_counted_recorded_and_reaches_no_origin`, `a_client_that_trusts_a_stale_ca_is_told_to_install_the_current_one` [ignored] |
+//! | TLS: the client rejects the leaf | here `a_client_that_rejects_the_leaf_is_counted_recorded_and_reaches_no_origin`, `a_client_that_trusts_a_stale_ca_is_told_to_install_the_current_one` |
 //! | TLS: the origin certificate is invalid | here `an_origin_certificate_that_fails_verification_gives_502_and_sends_nothing` |
 //! | TLS: ALPN | here `alpn_settles_on_http11_and_a_client_offering_only_h2_fails_cleanly` |
 //! | Captured bytes equal wire bytes (read through `FlowReader::read_body`) | every test here (`Store::flows`), and `streamed_bodies_are_captured_byte_for_byte_both_ways` |
-//! | bn-22q (a): early answer to a buffered request | here `an_early_answer_reaches_the_client_and_the_rest_of_the_upload_is_not_sent`, `a_buffered_request_cut_by_an_early_answer_records_only_what_was_sent` [ignored] |
-//! | bn-22q (b): early answer to a streamed request | here `a_streamed_upload_cut_by_an_early_answer_records_only_what_was_sent` [ignored] |
+//! | bn-22q (a): early answer to a buffered request | here `an_early_answer_reaches_the_client_and_the_rest_of_the_upload_is_not_sent`, `a_buffered_request_cut_by_an_early_answer_records_only_what_was_sent` |
+//! | bn-22q (b): early answer to a streamed request | here `a_streamed_upload_cut_by_an_early_answer_records_only_what_was_sent` (also chunked) |
 //! | bn-22q (c): server closes unanswered during a streamed upload | here `a_server_closing_unanswered_during_a_streamed_upload_gives_a_clean_502` |
 //! | bn-25s: slow and wedged store on the production path | not here: streaming.rs `a_slow_store_truncates_the_body_capture_and_the_flow_goes_on`, `a_wedged_store_holds_the_capture_only_for_its_bound` stay on `BodyCapture` with a scripted sink. The loop's `Flight` holds a concrete `FlowCapture<Sender>`, so a sink seam is a generic parameter through `relay::http1`, not a small change |
 //! | Every flow reaches a final state; no task is left | every test here (`go`, `run_lab`, `Store::flows`) |
@@ -2316,24 +2316,39 @@ fn an_http10_client_that_asks_for_keep_alive_keeps_its_connection() {
     assert_eq!(ran.stats.ended_clean, 1, "{:?}", ran.stats);
 }
 
-/// FINDING (bn-1jg): the connection persists, but the answer does not say
-/// so. RFC 9112 9.3 and 9.3.1: an HTTP/1.0 client keeps a connection only
-/// when the response carries `Connection: keep-alive`; without it the client
-/// takes the connection as closing, and teapot keeps an idle connection it
-/// thinks is open. `Persistence::KeepAlive` writes the header only when the
-/// message being written (the origin's HTTP/1.1 response) had a
-/// `Connection` header or is HTTP/1.0 itself (`codec::serialize`), never
-/// for the version of the request it answers. The fix is in the driver's
-/// response persistence (`pipeline::driver`, `client_persistence`) or the
-/// serializer's `Forwarding`: neither is this bone's.
+/// Found by bn-1jg, fixed by bn-1mko: the connection persisted, but the
+/// answer did not say so. RFC 9112 9.3 and 9.3.1: an HTTP/1.0 client keeps a
+/// connection only when the response carries `Connection: keep-alive`;
+/// without it the client takes the connection as closing. The driver now
+/// writes a kept connection to an HTTP/1.0 client as
+/// `Persistence::AnnouncedKeepAlive`, whatever the origin's response had.
 #[test]
-#[ignore = "finding: an HTTP/1.0 keep-alive client is not told its connection persists (see doc)"]
 fn an_http10_client_that_asks_for_keep_alive_is_told_its_connection_persists() {
     let ran = http10_keep_alive(73).output;
     for reply in &ran.out {
         let reply = text(reply).to_ascii_lowercase();
         assert!(reply.contains("\r\nconnection: keep-alive\r\n"), "{reply}");
     }
+    seeds_sequential(http10_keep_alive);
+
+    // A response that is not self-delimiting for HTTP/1.0 (chunked from the
+    // origin, so relayed until close): told to close, and closed.
+    let net = VirtualNet::new();
+    origin_answers(&net, ORIGIN, CHUNKED_REPLY);
+    let ran = go(
+        74,
+        &net,
+        Opts::default(),
+        true,
+        send_and_read_all(
+            b"GET /k HTTP/1.0\r\nhost: 192.0.2.10\r\nconnection: keep-alive\r\n\r\n".to_vec(),
+        ),
+    )
+    .output;
+    let reply = text(&ran.out).to_ascii_lowercase();
+    assert!(reply.contains("\r\nconnection: close\r\n"), "{reply}");
+    assert!(reply.ends_with("\r\n\r\nhello world"), "{reply}");
+    assert_eq!(ran.flow().state, "complete");
 }
 
 // ---- short reads and partial writes change nothing at the HTTP level --------------------
@@ -2794,25 +2809,37 @@ fn a_client_that_rejects_the_leaf_is_counted_recorded_and_reaches_no_origin() {
     seeds_sequential(|seed| ciphertext(client_rejects_leaf(seed, false)));
 }
 
-/// FINDING (bn-1jg): a client that trusts a different CA with teapot's
-/// name (a browser that still has the CA from before `teapot ca
-/// regenerate`) fails the leaf's signature and sends `decrypt_error`
+/// Found by bn-1jg, fixed by bn-1mko: a client that trusts a different CA
+/// with teapot's name (a browser that still has the CA from before `teapot
+/// ca regenerate`) fails the leaf's signature and sends `decrypt_error`
 /// (rustls: `BadSignature`; OpenSSL does the same for a signature failure).
-/// `tls::intercept::classify_text` knows only the certificate alerts in
-/// `CERTIFICATE_ALERTS`, so the flow says "the client and teapot found no
-/// common TLS protocol" instead of telling the user to install the current
-/// CA. `DecryptError` can also mean a key mismatch in `Finished`, so whether
-/// to add it to the certificate alerts (or to name both) is bn-3cn's call.
+/// The flow said "the client and teapot found no common TLS protocol"; it
+/// now says the client rejected the certificate and to install the current
+/// CA, and the failure counts as a rejection (`tls::intercept`,
+/// `CERTIFICATE_ALERTS`).
 #[test]
-#[ignore = "finding: a client trusting a stale teapot CA is reported as a protocol mismatch (see doc)"]
 fn a_client_that_trusts_a_stale_ca_is_told_to_install_the_current_one() {
     let ran = client_rejects_leaf(109, true).output;
     assert!(ran.out, "the handshake failed");
+    assert!(ran.dials.is_empty(), "{:?}", ran.dials);
+    assert_eq!(
+        ran.counters.tls.client_failures, 1,
+        "{:?}",
+        ran.counters.tls
+    );
     let flow = ran.flow();
+    assert_eq!(flow.state, "error");
+    assert!(
+        flow.tags.contains(&"client-tls-failed".to_owned()),
+        "{flow:?}"
+    );
     assert!(
         flow.error().contains("client-rejected-certificate"),
         "{flow:?}"
     );
+    assert!(flow.error().contains("alert DecryptError"), "{flow:?}");
+    assert!(flow.error().contains("teapot ca install"), "{flow:?}");
+    seeds_sequential(|seed| ciphertext(client_rejects_leaf(seed, true)));
 }
 
 /// The origin's certificate fails verification: the client's request gets
@@ -2939,6 +2966,15 @@ const TOO_LARGE: &[u8] =
 /// stage wants the body, so it is sent in one write after it was read
 /// whole; otherwise it streams piece by piece.
 fn early_answer(seed: u64, buffered: bool) -> LabRun<Trace<Vec<u8>>> {
+    early_answer_framed(seed, buffered, false)
+}
+
+/// The pieces of the chunked upload of [`early_answer_framed`].
+const UPLOAD_CHUNK: usize = 10_000;
+
+/// [`early_answer`], the upload `chunked` (in [`UPLOAD_CHUNK`] chunks) or
+/// with a `Content-Length`.
+fn early_answer_framed(seed: u64, buffered: bool, chunked: bool) -> LabRun<Trace<Vec<u8>>> {
     let net = VirtualNet::new();
     origin_script(
         &net,
@@ -2952,21 +2988,52 @@ fn early_answer(seed: u64, buffered: bool) -> LabRun<Trace<Vec<u8>>> {
         stages: buffered.then(wants_bodies),
         ..Opts::default()
     };
-    go(seed, &net, opts, true, |_cx, net| async move {
+    go(seed, &net, opts, true, move |_cx, net| async move {
         let mut c = client(&net);
-        let head =
-            format!("POST /up HTTP/1.1\r\nhost: 192.0.2.10\r\ncontent-length: {UPLOAD}\r\n\r\n");
+        let (framing, body) = if chunked {
+            let chunk = [
+                format!("{UPLOAD_CHUNK:x}\r\n").into_bytes(),
+                vec![b'u'; UPLOAD_CHUNK],
+                b"\r\n".to_vec(),
+            ]
+            .concat();
+            let mut body = chunk.repeat(UPLOAD / UPLOAD_CHUNK);
+            body.extend_from_slice(b"0\r\n\r\n");
+            ("transfer-encoding: chunked".to_owned(), body)
+        } else {
+            (format!("content-length: {UPLOAD}"), vec![b'u'; UPLOAD])
+        };
+        let head = format!("POST /up HTTP/1.1\r\nhost: 192.0.2.10\r\n{framing}\r\n\r\n");
         c.write_all(head.as_bytes()).await.expect("head");
         // The engine stops reading the upload at some point; the lingering
         // close then reads and drops the rest.
-        let _ = c.write_all(&vec![b'u'; UPLOAD]).await;
+        let _ = c.write_all(&body).await;
         read_all(&mut c).await
     })
 }
 
-/// The body bytes the origin received: what crossed its wire after the head.
+/// The body bytes the origin received: what crossed its wire after the
+/// head, without chunk framing (a chunk cut short counts with the data
+/// bytes of it that came).
 fn origin_body(ran: &Trace<Vec<u8>>) -> Vec<u8> {
-    body_of(&ran.origin(0).received)
+    use teapot_core::codec::event::Event;
+    use teapot_core::codec::limits::Limits;
+    use teapot_core::codec::reader::{MessageReader, Step as ReadStep};
+    let mut reader = MessageReader::requests(Limits::default());
+    let mut input = ran.origin(0).received.as_slice();
+    let mut body = Vec::new();
+    while let ReadStep::Event {
+        event, leftover, ..
+    } = reader.feed(input)
+    {
+        input = leftover;
+        match event {
+            Event::BodyChunk(data) => body.extend_from_slice(&data),
+            Event::End(_) => break,
+            _ => {}
+        }
+    }
+    body
 }
 
 #[test]
@@ -2995,55 +3062,51 @@ fn an_early_answer_reaches_the_client_and_the_rest_of_the_upload_is_not_sent() {
         let flow = ran.flow();
         assert_eq!(flow.status, Some(413), "{flow:?}");
         assert_eq!(flow.body("response_sent").completeness, "complete");
+        assert_eq!(flow.body("request_sent").bytes, sent, "buffered {buffered}");
         seeds_sequential(move |seed| early_answer(seed, buffered));
     }
 }
 
-/// bn-22q (a) and (b): what the flow records as sent is what crossed the
-/// wire. The request as sent must hold exactly the body bytes the origin
-/// received, marked not complete.
-fn assert_sent_is_what_crossed(buffered: bool) {
-    let ran = early_answer(111, buffered).output;
-    let sent = origin_body(&ran);
-    let flow = ran.flow();
-    let recorded = flow.body("request_sent");
-    assert_ne!(
-        recorded.completeness, "complete",
-        "buffered {buffered}: {recorded:?}"
-    );
-    assert_eq!(
-        recorded.observed,
-        Some(i64::try_from(sent.len()).expect("small")),
-        "buffered {buffered}: the observed length is the bytes that crossed"
-    );
-    assert_eq!(recorded.bytes, sent, "buffered {buffered}");
+/// bn-22q (a) and (b), bn-1mko: what the flow records as sent is what
+/// crossed the wire. The request as sent must hold exactly the body bytes
+/// the origin received, marked not complete, under every seed.
+fn assert_sent_is_what_crossed(buffered: bool, chunked: bool) {
+    for seed in SEEDS {
+        let ran = early_answer_framed(seed, buffered, chunked).output;
+        let sent = origin_body(&ran);
+        let case = format!("seed {seed}, buffered {buffered}, chunked {chunked}");
+        assert!(sent.len() < UPLOAD, "{case}: the whole upload went");
+        let flow = ran.flow();
+        let recorded = flow.body("request_sent");
+        assert_eq!(recorded.completeness, "interrupted", "{case}: {recorded:?}");
+        assert_eq!(
+            recorded.observed,
+            Some(i64::try_from(sent.len()).expect("small")),
+            "{case}: the observed length is the bytes that crossed"
+        );
+        assert_eq!(recorded.bytes, sent, "{case}");
+    }
 }
 
-/// FINDING (bn-22q hand-over (b)): with a streamed upload, the piece whose
-/// write the early answer cut is recorded as sent. The driver records each
-/// piece as `request_sent` when it hands it to the loop
-/// (`pipeline::driver::stream_request_chunk`); the loop then drops what it
-/// had not written (`relay::http1`, `Flight::unsent`) without telling the
-/// capture, so `request_sent` holds (and `body_observed` counts) up to one
-/// piece the origin never received.
+/// Found by bn-1jg (bn-22q hand-over (b)), fixed by bn-1mko: with a
+/// streamed upload, the piece whose write the early answer cut was recorded
+/// as sent whole. The loop now cuts the `request_sent` piece to the bytes it
+/// wrote (`relay::http1::sent`); chunk framing does not count.
 #[test]
-#[ignore = "finding: a streamed upload cut by an early answer records the unsent piece as sent (see doc)"]
 fn a_streamed_upload_cut_by_an_early_answer_records_only_what_was_sent() {
-    assert_sent_is_what_crossed(false);
+    assert_sent_is_what_crossed(false, false);
+    assert_sent_is_what_crossed(false, true);
+    seeds_sequential(|seed| early_answer_framed(seed, false, true));
 }
 
-/// FINDING (bn-22q hand-over (a)): a buffered request whose write an early
-/// answer cut is recorded as sent complete. The driver records the whole
-/// buffered body as `request_sent`, `complete`, with the write
-/// (`pipeline::driver::connected`, `OnConnect::SendBuffered`); the loop
-/// drops the unwritten rest when the final answer arrives (`relay::http1`,
-/// `Flight::unsent`) and the record is never corrected. Fixing it needs the
-/// loop to hold the `request_sent` body record until the write settles, or
-/// a capture event that corrects it: larger than a test-suite fix.
+/// Found by bn-1jg (bn-22q hand-over (a)), fixed by bn-1mko: a buffered
+/// request whose write an early answer cut was recorded as sent complete.
+/// The loop now holds the `request_sent` body record until the write
+/// settles and records what went (`relay::http1::sent`).
 #[test]
-#[ignore = "finding: a buffered request cut by an early answer is recorded as sent complete (see doc)"]
 fn a_buffered_request_cut_by_an_early_answer_records_only_what_was_sent() {
-    assert_sent_is_what_crossed(true);
+    assert_sent_is_what_crossed(true, false);
+    assert_sent_is_what_crossed(true, true);
 }
 
 /// bn-22q (c): the server reads part of a streamed upload and closes without

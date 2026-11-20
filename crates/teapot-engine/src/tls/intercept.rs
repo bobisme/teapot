@@ -44,9 +44,9 @@ use std::time::Duration;
 
 use asupersync::Cx;
 use asupersync::tls::{TlsAcceptor, TlsError, TlsStream};
-use rustls::ServerConfig;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
+use rustls::{AlertDescription, ServerConfig};
 use teapot_core::flow::TlsFacts;
 
 use super::client_failures::ClientFailures;
@@ -65,26 +65,21 @@ pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Most ALPN protocols of one hello that are kept for the record.
 const MAX_ALPN_KEPT: usize = 16;
 
-/// Alerts that mean "the client rejected the certificate", as rustls names
-/// them. A received alert is matched against this list, so only these
-/// fixed strings ever reach a message.
-const CERTIFICATE_ALERTS: [&str; 6] = [
-    "UnknownCA",
-    "BadCertificate",
-    "CertificateUnknown",
-    "UnsupportedCertificate",
-    "CertificateExpired",
-    "CertificateRevoked",
-];
-
-/// Other alerts named in messages.
-const OTHER_ALERTS: [&str; 6] = [
-    "HandshakeFailure",
-    "ProtocolVersion",
-    "NoApplicationProtocol",
-    "InsufficientSecurity",
-    "IllegalParameter",
-    "DecodeError",
+/// Alerts that mean "the client rejected the certificate".
+///
+/// `DecryptError` (bn-1mko) is what a client sends when the leaf's signature
+/// does not verify: it trusts another CA with teapot's CA name, the one from
+/// before `teapot ca regenerate` (rustls and OpenSSL both send it). It can
+/// also mean a key mismatch in `Finished`, which no working client causes,
+/// so it counts as a rejection.
+const CERTIFICATE_ALERTS: [AlertDescription; 7] = [
+    AlertDescription::UnknownCA,
+    AlertDescription::BadCertificate,
+    AlertDescription::CertificateUnknown,
+    AlertDescription::UnsupportedCertificate,
+    AlertDescription::CertificateExpired,
+    AlertDescription::CertificateRevoked,
+    AlertDescription::DecryptError,
 ];
 
 /// Why a client handshake failed.
@@ -163,6 +158,15 @@ impl HandshakeFailure {
             .alert
             .map_or_else(String::new, |a| format!(" (alert {a})"));
         match self.kind {
+            FailureKind::CertificateRejected
+                if self.alert == AlertDescription::DecryptError.as_str() =>
+            {
+                format!(
+                    "the client rejected teapot's certificate{host}{alert}: its signature did not \
+                     verify, so the client most likely trusts an older teapot CA (from before \
+                     `teapot ca regenerate`); install the current CA with `teapot ca install`"
+                )
+            }
             FailureKind::CertificateRejected => format!(
                 "the client rejected teapot's certificate{host}{alert}: it does not trust the \
                  teapot CA, or it pins the server's own certificate; install the CA with \
@@ -500,37 +504,52 @@ fn classify(error: &TlsError, seen: &Hello) -> HandshakeFailure {
     }
 }
 
-/// asupersync reports a rustls handshake error as its text; rustls writes a
-/// received alert as `received fatal alert: <Name>`.
+/// asupersync reports a rustls handshake error only as its text
+/// (`TlsError::Handshake(error.to_string())`), so the typed alert is
+/// recovered first ([`received_alert`]) and the failure classified from it.
 fn classify_text(text: &str) -> HandshakeFailure {
     if text.contains("closed during handshake") {
         return HandshakeFailure::new(FailureKind::Closed);
     }
-    let alert = text
-        .split_once("received fatal alert: ")
-        .map(|(_, rest)| rest.trim());
-    if let Some(alert) = alert {
-        if let Some(known) = CERTIFICATE_ALERTS.iter().find(|a| **a == alert) {
-            return HandshakeFailure {
-                alert: Some(known),
-                ..HandshakeFailure::new(FailureKind::CertificateRejected)
-            };
-        }
-        return HandshakeFailure {
-            alert: OTHER_ALERTS.iter().find(|a| **a == alert).copied(),
-            ..HandshakeFailure::new(FailureKind::Protocol)
-        };
+    let Some(alert) = received_alert(text) else {
+        return HandshakeFailure::new(FailureKind::Protocol);
+    };
+    let kind = if CERTIFICATE_ALERTS.contains(&alert) {
+        FailureKind::CertificateRejected
+    } else {
+        FailureKind::Protocol
+    };
+    HandshakeFailure {
+        // rustls's own name for a known alert: a fixed string.
+        alert: alert.as_str(),
+        ..HandshakeFailure::new(kind)
     }
-    HandshakeFailure::new(FailureKind::Protocol)
+}
+
+/// The alert of a `rustls::Error::AlertReceived` from its text: the known
+/// alert whose error renders exactly as `text`. No peer byte is parsed (an
+/// unknown alert code is `None`).
+fn received_alert(text: &str) -> Option<AlertDescription> {
+    (0..=u8::MAX)
+        .map(AlertDescription::from)
+        .filter(|alert| alert.as_str().is_some())
+        .find(|alert| rustls::Error::AlertReceived(*alert).to_string() == text)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// How asupersync reports a rustls handshake error.
+    fn reported(error: &rustls::Error) -> String {
+        error.to_string()
+    }
+
     #[test]
     fn alerts_are_classified_from_a_fixed_list() {
-        let f = classify_text("received fatal alert: UnknownCA");
+        let f = classify_text(&reported(&rustls::Error::AlertReceived(
+            AlertDescription::UnknownCA,
+        )));
         assert_eq!(f.kind, FailureKind::CertificateRejected);
         assert_eq!(f.alert, Some("UnknownCA"));
         let f = classify_text("received fatal alert: NoApplicationProtocol");
@@ -538,9 +557,48 @@ mod tests {
         assert_eq!(f.alert, Some("NoApplicationProtocol"));
         let f = classify_text("received fatal alert: \x1b[31mEvil\n");
         assert_eq!((f.kind, f.alert), (FailureKind::Protocol, None));
+        let unknown = reported(&rustls::Error::AlertReceived(AlertDescription::from(0xee)));
+        let f = classify_text(&unknown);
+        assert_eq!((f.kind, f.alert), (FailureKind::Protocol, None));
+        let f = classify_text("received fatal alert: UnknownCA and more");
+        assert_eq!((f.kind, f.alert), (FailureKind::Protocol, None));
         assert_eq!(
             classify_text("connection closed during handshake").kind,
             FailureKind::Closed
+        );
+    }
+
+    /// bn-1mko: a client that trusts a stale teapot CA fails the leaf's
+    /// signature; it is told to install the current CA, and the pinned-client
+    /// count takes it as a rejection like `unknown_ca`.
+    #[test]
+    fn a_failed_signature_is_a_certificate_rejection_counted_as_one() {
+        for alert in [
+            AlertDescription::DecryptError,
+            AlertDescription::BadCertificate,
+            AlertDescription::UnknownCA,
+        ] {
+            let f = classify_text(&reported(&rustls::Error::AlertReceived(alert)));
+            assert_eq!(f.kind, FailureKind::CertificateRejected, "{alert:?}");
+            assert_eq!(f.alert, alert.as_str());
+            assert!(f.message().contains("teapot ca install"), "{}", f.message());
+            let failures = ClientFailures::default();
+            let host = LeafName::from_server_name(b"app.example.test").expect("name");
+            failures.record_failure(&host, f.kind);
+            failures.record_failure(&host, f.kind);
+            assert_eq!(
+                failures.get(&host).map(|h| h.rejected_in_a_row),
+                Some(2),
+                "{alert:?}"
+            );
+        }
+        let stale = classify_text(&reported(&rustls::Error::AlertReceived(
+            AlertDescription::DecryptError,
+        )));
+        assert!(
+            stale.message().contains("teapot ca regenerate"),
+            "{}",
+            stale.message()
         );
     }
 

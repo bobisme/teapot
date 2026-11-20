@@ -79,6 +79,11 @@ pub enum Persistence {
     /// Keep the connection open. Writes `Connection: keep-alive` when the
     /// message had a `Connection` header or is HTTP/1.0, nothing otherwise.
     KeepAlive,
+    /// Keep the connection open and always say so with `Connection:
+    /// keep-alive`: for a message to an HTTP/1.0 peer, which takes a
+    /// connection as closing unless the message says otherwise (RFC 9112
+    /// 9.3, 9.3.1), whatever the version of the message itself.
+    AnnouncedKeepAlive,
     /// Close after this message: `Connection: close`.
     Close,
     /// Relay a protocol switch: `Connection: Upgrade`, and the `Upgrade`
@@ -795,6 +800,7 @@ fn connection_value(
     match forwarding.persistence {
         Persistence::Close => Some(b"close"),
         Persistence::Upgrade => Some(b"Upgrade"),
+        Persistence::AnnouncedKeepAlive => Some(b"keep-alive"),
         Persistence::KeepAlive if had_connection || *message.version() == HttpVersion::Http10 => {
             Some(b"keep-alive")
         }
