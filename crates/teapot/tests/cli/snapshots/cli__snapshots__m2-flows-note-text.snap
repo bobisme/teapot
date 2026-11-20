@@ -1,0 +1,8 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: "steady(&lab, &shown)"
+---
+flow      1
+note      token is reflected
+previous  -
+Next: teapot flows show 1

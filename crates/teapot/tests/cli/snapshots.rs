@@ -392,21 +392,21 @@ const STRUCTURAL_ONLY: &[(&str, &str)] = &[
     // bn-2tc: requests send.
     (
         "requests.send",
-        "succeeds only against a running engine with a scope and a pass that lists the destination; its real output is checked in requests.rs",
+        "succeeds only against a running engine with a scope and a pass that lists the destination; m2_surface.rs checks its real output against this schema",
     ),
     // bn-1w9: flows diff.
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
     (
         "intercept.queue.show",
-        "succeeds only for a flow paused in a running engine; cli-tests/intercept.rs drives it and reads its JSON",
+        "succeeds only for a flow paused in a running engine; m2_surface.rs pauses one and checks its real output against this schema",
     ),
     (
         "intercept.queue.resume",
-        "succeeds only for a flow paused in a running engine; cli-tests/intercept.rs drives it and reads its JSON",
+        "succeeds only for a flow paused in a running engine; m2_surface.rs pauses one and checks its real output against this schema",
     ),
     (
         "intercept.queue.drop",
-        "succeeds only for a flow paused in a running engine; cli-tests/intercept.rs drives it and reads its JSON",
+        "succeeds only for a flow paused in a running engine; m2_surface.rs pauses one and checks its real output against this schema",
     ),
     // bn-2us: rules add|list|remove|toggle.
     (
@@ -737,6 +737,172 @@ fn real_output_validates_against_the_published_schema() {
     );
 }
 
+// ------------------------------------------- text and JSON of the M2 commands
+
+/// Output with what differs between runs replaced: the scratch directory, and
+/// every RFC 3339 time.
+fn steady(lab: &Lab, text: &str) -> String {
+    let text = text.replace(&lab.root().to_string_lossy().into_owned(), "<root>");
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        // `2026-11-20T10:00:00` and what follows it up to a space, quote or comma.
+        let stamp = i + 19 <= bytes.len()
+            && bytes[i..i + 4].iter().all(u8::is_ascii_digit)
+            && bytes[i + 4] == b'-'
+            && bytes[i + 10] == b'T'
+            && bytes[i + 13] == b':';
+        if stamp {
+            out.push_str("<time>");
+            i += 19;
+            while i < bytes.len() && !matches!(bytes[i], b' ' | b'"' | b',' | b'\n' | b')') {
+                i += 1;
+            }
+        } else {
+            let c = text[i..].chars().next().expect("a char");
+            out.push(c);
+            i += c.len_utf8();
+        }
+    }
+    out
+}
+
+/// A text and a JSON snapshot of each M2 command no other module snapshots,
+/// the output as an agent reads it: `teapot <args>` as text on stdout, and
+/// `--json` as the envelope. Every case runs in a fresh copy of the lab.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one line per case, in the order a session runs them"
+)]
+fn text_and_json_of_the_remaining_m2_commands() {
+    /// (snapshot name, setup commands, the command, the exit it makes)
+    type Case = (
+        &'static str,
+        &'static [&'static [&'static str]],
+        &'static [&'static str],
+        i32,
+    );
+    let cases: &[Case] = &[
+        ("stop-nothing-to-stop", &[], &["stop"], 0),
+        ("resume-nothing-to-lift", &[], &["resume"], 0),
+        (
+            "scope-add-from-pass",
+            &[&["pass", "attach", "engagement.pass.toml"]],
+            &["scope", "add", "--from-pass"],
+            0,
+        ),
+        (
+            "scope-add-from-pass-dry-run",
+            &[&["pass", "attach", "engagement.pass.toml"]],
+            &["scope", "add", "--from-pass", "--dry-run"],
+            0,
+        ),
+        (
+            "scope-add-from-pass-no-pass",
+            &[],
+            &["scope", "add", "--from-pass"],
+            1,
+        ),
+        (
+            "flows-import",
+            &[],
+            &["flows", "import", "capture.har", "--tag", "browser"],
+            0,
+        ),
+        (
+            "flows-import-dry-run",
+            &[],
+            &["flows", "import", "capture.har", "--dry-run"],
+            0,
+        ),
+        (
+            "flows-tag",
+            &[],
+            &["flows", "tag", "1", "todo", "suspect"],
+            0,
+        ),
+        (
+            "flows-tag-remove",
+            &[&["flows", "tag", "1", "todo"]],
+            &["flows", "tag", "1", "todo", "--remove"],
+            0,
+        ),
+        (
+            "flows-note",
+            &[],
+            &["flows", "note", "1", "token is reflected"],
+            0,
+        ),
+        (
+            "flows-note-clear",
+            &[&["flows", "note", "1", "x"]],
+            &["flows", "note", "1", "--clear"],
+            0,
+        ),
+        (
+            "flows-delete-dry-run",
+            &[],
+            &["flows", "delete", "1", "--dry-run"],
+            0,
+        ),
+        ("flows-delete", &[], &["flows", "delete", "1", "--yes"], 0),
+        ("flows-delete-needs-yes", &[], &["flows", "delete", "1"], 1),
+        ("clients-list-empty", &[], &["clients", "list"], 0),
+        (
+            "encode-base64",
+            &[],
+            &["encode", "{\"user\":\"bob\"}", "--as", "base64"],
+            0,
+        ),
+        (
+            "rules-approve-off-a-terminal",
+            &[],
+            &["rules", "approve", "map-local-1"],
+            4,
+        ),
+        (
+            "rules-revoke-missing",
+            &[],
+            &["rules", "revoke", "fixture"],
+            1,
+        ),
+        ("flows-replay-no-engine", &[], &["flows", "replay", "1"], 2),
+        (
+            "requests-send-no-engine",
+            &[],
+            &["requests", "send", "GET", "http://127.0.0.1:9/"],
+            2,
+        ),
+    ];
+    for (name, setup, args, want) in cases {
+        for format in ["text", "json"] {
+            let lab = Lab::new();
+            std::fs::write(lab.work().join("capture.har"), CAPTURE_HAR).expect("har");
+            for line in *setup {
+                let out = lab.run(line);
+                assert_eq!(code(&out), 0, "{name} setup {line:?}: {}", stderr(&out));
+            }
+            let out = lab.run_as(args, format);
+            assert_eq!(
+                code(&out),
+                *want,
+                "{name} {format}: {}{}",
+                stdout(&out),
+                stderr(&out)
+            );
+            // A success speaks on standard output, a failure on standard error.
+            let shown = if *want == 0 {
+                stdout(&out)
+            } else {
+                stderr(&out)
+            };
+            insta::assert_snapshot!(format!("m2-{name}-{format}"), steady(&lab, &shown));
+        }
+    }
+}
+
 // ------------------------------------------------- examples run offline
 
 /// Commands whose examples are not run: they start an engine, a browser or
@@ -760,23 +926,26 @@ const NOT_RUN: &[(&str, &str)] = &[
     // bn-21q: flows replay.
     (
         "flows.replay",
-        "sends through a running engine (covered by cli-tests/replay.rs)",
+        "sends through a running engine (m2_surface.rs runs its examples against one)",
     ),
     // bn-2tc: requests send.
-    ("requests.send", "needs a running engine"),
+    (
+        "requests.send",
+        "needs a running engine and a pass listing the origin (m2_surface.rs runs its examples)",
+    ),
     // bn-1w9: flows diff.
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
     (
         "intercept.queue.show",
-        "needs a flow paused in a running engine (cli-tests/intercept.rs)",
+        "needs a flow paused in a running engine (m2_surface.rs pauses one per example and runs them)",
     ),
     (
         "intercept.queue.resume",
-        "needs a flow paused in a running engine (cli-tests/intercept.rs)",
+        "needs a flow paused in a running engine (m2_surface.rs pauses one per example and runs them)",
     ),
     (
         "intercept.queue.drop",
-        "needs a flow paused in a running engine (cli-tests/intercept.rs)",
+        "needs a flow paused in a running engine (m2_surface.rs pauses one per example and runs them)",
     ),
     // bn-2us: rules add|list|remove|toggle.
     // bn-3g0: decode, encode.
@@ -1236,6 +1405,59 @@ fn every_command_is_classified_for_captured_data() {
         SHOWS_CAPTURED.len() + NO_CAPTURED.len(),
         "a command is in both lists"
     );
+}
+
+/// The commands of [`SHOWS_CAPTURED`] that the test below does not run, and
+/// where each is run on hostile bytes (they need an engine, an origin or a
+/// paused flow). A command of `SHOWS_CAPTURED` is in the test below or here.
+const ESCAPE_TESTED_IN: &[(&str, &str)] = &[
+    (
+        "flows.tail",
+        "snapshots.rs: real_output_validates_against_the_published_schema",
+    ),
+    (
+        "flows.replay",
+        "replay.rs: a_dry_run_escapes_captured_bytes; m2_surface.rs",
+    ),
+    (
+        "requests.send",
+        "m2_surface.rs: real_output_of_the_engine_commands_matches_the_schema_and_is_inert",
+    ),
+    (
+        "flows.diff",
+        "flows_diff.rs: control_sequences_in_captured_bytes_are_escaped_in_text_output",
+    ),
+    (
+        "flows.values",
+        "flows_values.rs: a_name_with_control_bytes_is_escaped_in_text_and_intact_in_json",
+    ),
+    (
+        "intercept.queue.list",
+        "intercept.rs: an_agent_intercepts_edits_and_resumes_a_request_with_json_only",
+    ),
+    ("intercept.queue.show", "intercept.rs and m2_surface.rs"),
+    ("intercept.queue.resume", "m2_surface.rs"),
+    ("intercept.queue.drop", "m2_surface.rs"),
+];
+
+#[test]
+fn every_command_that_shows_captured_data_is_run_on_hostile_bytes_somewhere() {
+    let run_here = ["flows.list", "flows.show", "flows.export"];
+    let elsewhere: BTreeSet<&str> = ESCAPE_TESTED_IN.iter().map(|(n, _)| *n).collect();
+    for name in SHOWS_CAPTURED {
+        assert!(
+            run_here.contains(name) ^ elsewhere.contains(name),
+            "{name} shows captured data: run it on hostile bytes in \
+             `commands_that_show_captured_data_escape_it_by_default`, or name the test that does in \
+             ESCAPE_TESTED_IN"
+        );
+    }
+    for name in &elsewhere {
+        assert!(
+            SHOWS_CAPTURED.contains(name),
+            "{name} is not in SHOWS_CAPTURED"
+        );
+    }
 }
 
 #[test]

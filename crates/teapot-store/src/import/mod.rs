@@ -58,9 +58,10 @@ pub enum ImportError {
     /// The path is not a regular file (a directory, a pipe, a device).
     #[error("{} is not a regular file", .0.display())]
     NotAFile(PathBuf),
-    /// A tag is empty, longer than [`TAG_MAX`] bytes, or has a space or a
-    /// control or non-ASCII character.
-    #[error("`{0}` is not a usable tag: use 1 to 64 printable ASCII characters, no spaces")]
+    /// The tag fails the rule of `flows tag` ([`crate::annotate::validate_tag`]).
+    #[error(
+        "`{0}` is not a usable tag: use 1 to 64 bytes of letters, digits and `_ - . : / @ + =`, not starting with `-`"
+    )]
     BadTag(String),
     /// The project is held by an engine, or its lock could not be taken.
     #[error(transparent)]
@@ -123,16 +124,16 @@ pub fn read_file(
     Ok(har::parse(file, limits, fallback)?)
 }
 
-/// Checks a tag.
+/// Checks a tag with the one rule tags follow, the store's annotate rule
+/// ([`crate::annotate::validate_tag`]), so `flows import --tag x` and `flows
+/// tag 1 x` accept the same tags.
 ///
 /// # Errors
 ///
 /// [`ImportError::BadTag`].
 pub fn check_tag(tag: &str) -> Result<(), ImportError> {
-    if tag.is_empty() || tag.len() > TAG_MAX || !tag.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err(ImportError::BadTag(tag.chars().take(TAG_MAX).collect()));
-    }
-    Ok(())
+    crate::annotate::validate_tag(tag)
+        .map_err(|_| ImportError::BadTag(tag.chars().take(TAG_MAX).collect()))
 }
 
 /// What a write stored.

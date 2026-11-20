@@ -1,0 +1,20 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: "steady(&lab, &shown)"
+---
+creator            snapshot [2J
+dropped_headers    0
+dry_run            false
+encodings_removed  0
+entries            2
+file               capture.har
+first_flow         4
+imported           1
+incomplete         0
+last_flow          4
+sanitized_headers  0
+skipped            1
+skipped_entries    [{"index":1,"reason":"the URL is not http or https"}]
+tags               ["browser"]
+Warn: 1 entries were skipped; the first reasons are in skipped_entries
+Next: teapot flows list --limit 20

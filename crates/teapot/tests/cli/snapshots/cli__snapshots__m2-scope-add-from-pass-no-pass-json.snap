@@ -1,0 +1,5 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: "steady(&lab, &shown)"
+---
+{"error":{"code":1,"fix":"teapot pass attach <file>","message":"no pass is attached, so there are no names to take","reason":"no-pass"},"advice":[]}

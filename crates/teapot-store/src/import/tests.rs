@@ -241,7 +241,15 @@ fn a_bad_tag_stops_the_import_before_anything_is_written() {
     let flows = [fixture("get_auth")];
     let refs: Vec<&Flow> = flows.iter().collect();
     let parsed = parse_bytes(&har_of(&refs), &ImportLimits::default(), FALLBACK).expect("parse");
-    for tag in ["", "has space", "tab\t", "caf\u{e9}", &"x".repeat(65)] {
+    for tag in [
+        "",
+        "has space",
+        "tab\t",
+        "-flag",
+        "a;b",
+        "esc\u{1b}",
+        &"x".repeat(65),
+    ] {
         let result = write_offline(&dir, parsed.flows.clone(), &[tag.to_owned()]);
         assert!(matches!(result, Err(ImportError::BadTag(_))), "{tag:?}");
     }

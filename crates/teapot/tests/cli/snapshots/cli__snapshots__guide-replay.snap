@@ -1,0 +1,35 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: text
+---
+Replay with a change and compare
+
+1. Replays are originated traffic: the target must be in scope
+   teapot scope add app.example.test
+
+2. Find a flow worth trying
+   teapot flows list host:app.example.test method:POST --limit 5
+
+3. Read it
+   teapot flows show 412
+
+4. Check what it would send, what scope says (`would_refuse`) and what it would cost; nothing is sent
+   teapot flows replay 412 --set json:items[0].qty=-1 --dry-run --json
+
+5. Send it with one value changed; the new flow's parent is 412
+   teapot flows replay 412 --set json:items[0].qty=-1
+
+6. See what changed
+   teapot flows diff 412 @last
+
+7. Or send the stored bytes exactly, uncorrected
+   teapot flows replay 412 --as-sent
+
+8. A request that was never captured: preview it
+   teapot requests send POST https://app.example.test/api/items --body '{"qty":1}' --dry-run
+
+9. Send it (scope and the pass still decide; exit 2 `outcome-unknown` means bytes were written and no answer came, and it is never sent again)
+   teapot requests send POST https://app.example.test/api/items --body '{"qty":1}'
+
+10. Compare the two sends
+   teapot flows diff @-1 @last

@@ -1,0 +1,41 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: text
+---
+Why was my request refused
+
+1. An empty scope refuses everything: exit 4, and the error names the fix
+   teapot requests send GET https://app.example.test/health
+
+2. What is in scope
+   teapot scope list
+
+3. The fix it names: put the host in scope
+   teapot scope add app.example.test
+
+4. Preview a send: `would_refuse` says what scope would answer, and nothing is sent
+   teapot requests send GET https://app.example.test/health --dry-run
+
+5. Scope is not the pass: would the pass allow that destination, and if not why
+   teapot pass check app.example.test:443
+
+6. Take the names the pass lists, after reviewing them with --dry-run
+   teapot scope add --from-pass --dry-run
+
+7. Then add them
+   teapot scope add --from-pass
+
+8. Everything refused after a stop (revoked pass, window end, operator): the engine's state
+   teapot proxy status --json
+
+9. Halt every job and all traffic teapot sends, at once
+   teapot stop --json
+
+10. After a pass stop: fix the pass (re-attach a valid one), then lift the stop; resume refuses while the pass is still revoked or expired
+   teapot resume
+
+11. Take one entry out of scope again
+   teapot scope remove app.example.test
+
+12. Or empty the scope
+   teapot scope clear

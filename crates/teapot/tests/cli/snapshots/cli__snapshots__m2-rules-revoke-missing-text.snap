@@ -1,0 +1,6 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: "steady(&lab, &shown)"
+---
+Error: `fixture` is not a rule number or name; there are no rules (no-such-rule)
+Fix: teapot rules list

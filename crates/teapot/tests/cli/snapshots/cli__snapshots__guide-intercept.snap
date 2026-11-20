@@ -1,0 +1,44 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: text
+---
+Intercept and edit a request
+
+1. Intercepting pauses traffic that passes through the proxy; an edit may only send it to hosts in scope
+   teapot scope add app.example.test
+
+2. Pause the requests to look at (a filter, as in `flows list`)
+   teapot intercept rules add 'host:app.example.test method:POST'
+
+3. Is intercepting on, and what is paused
+   teapot intercept status
+
+4. Wait for a paused flow (the client's connection is held until you decide)
+   teapot intercept queue list --wait --json
+
+5. Read it whole
+   teapot intercept queue show 1 --json
+
+6. Check an edit first; the flow stays paused
+   teapot intercept queue resume 1 --set json:qty=-1 --dry-run --json
+
+7. Let it go, edited (an edit aimed out of scope exits 4 and names the `scope add` fix)
+   teapot intercept queue resume 1 --set json:qty=-1
+
+8. Read what the origin answered
+   teapot flows show @last
+
+9. Or drop a paused flow: the client gets no answer from the origin
+   teapot intercept queue drop 1
+
+10. Read the intercept rules
+   teapot intercept rules list
+
+11. Stop pausing on one
+   teapot intercept rules remove 1
+
+12. Turn every intercept rule off
+   teapot intercept off
+
+13. And on again
+   teapot intercept on
