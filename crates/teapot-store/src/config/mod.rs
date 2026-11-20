@@ -159,6 +159,7 @@ pub static SECTIONS: &[SectionEntry] = &[
     // bn-g4f: rules::Rules.
     entry::<rules::Rules>(), // bn-g4f
     // bn-1he: intercept::Intercept.
+    entry::<intercept::Intercept>(),
     entry::<proxy::Proxy>(),        // bn-1kw
     entry::<hosts::Hosts>(),        // bn-3as
     entry::<pass::Pass>(),          // bn-3e1

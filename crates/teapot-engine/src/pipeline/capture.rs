@@ -123,6 +123,8 @@ pub struct FlowChange {
     pub provenance: Option<Provenance>,
     /// The flow upgraded to WebSocket (an empty message list from now on).
     pub websocket: bool,
+    /// `live` or `intercepted` (bn-1he: the intercept queue holds it).
+    pub state: Option<FlowState>,
 }
 
 /// The end of the flow.
@@ -170,6 +172,7 @@ impl CaptureEvent {
                 destination: change.destination,
                 connection: change.connection.map(Box::new),
                 provenance: change.provenance,
+                state: change.state,
                 ..FlowUpdate::new(flow)
             })),
             Self::Tag(tag) => Record::Annotate(Annotation {

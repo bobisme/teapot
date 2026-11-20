@@ -240,6 +240,26 @@ pub enum EngineEvent {
     ListenerDown(SocketAddr),
 }
 
+/// A change to the intercept queue (bn-1he, `crate::intercept::queue`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterceptEvent {
+    /// The paused flow's number in the queue.
+    pub hold: crate::intercept::queue::HoldId,
+    /// The stored flow, when it is captured.
+    pub flow: Option<FlowId>,
+    /// What happened.
+    pub change: InterceptChange,
+}
+
+/// What happened in the intercept queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterceptChange {
+    /// A flow was paused at this message.
+    Held(crate::intercept::queue::Direction),
+    /// A flow left the queue.
+    Released(crate::intercept::queue::Release),
+}
+
 /// The body of an event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EventKind {
@@ -247,6 +267,8 @@ pub enum EventKind {
     Flow(FlowEvent),
     /// About the engine.
     Engine(EngineEvent),
+    /// About the intercept queue (bn-1he): read the queue for the details.
+    Intercept(InterceptEvent),
 }
 
 /// One delivered event.
@@ -712,6 +734,14 @@ impl EventBus {
             return;
         }
         self.core.publish(EventKind::Engine(event), None);
+    }
+
+    /// Publishes an intercept queue change (bn-1he). Never blocks.
+    pub fn publish_intercept(&self, event: InterceptEvent) {
+        if !self.is_active() {
+            return;
+        }
+        self.core.publish(EventKind::Intercept(event), None);
     }
 
     /// Asks `sender`'s writer to tell the bus about its commits, so held

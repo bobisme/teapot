@@ -577,6 +577,11 @@ struct Flight<St> {
     /// bn-1mko: the request body bytes written upstream, so the request as
     /// sent records exactly those (`sent`).
     sent: sent::SentBody,
+    /// bn-1he: the message held in the intercept queue, waiting.
+    held: Option<(
+        crate::intercept::queue::Waiter,
+        crate::intercept::queue::Hold,
+    )>,
 }
 
 struct Http1<'a, S, R, D: Dial> {
@@ -685,6 +690,7 @@ where
             ticket: None,
             upload_cut: false,
             sent: sent::SentBody::default(),
+            held: None,
         };
         loop {
             let got = match fl.ex.wants() {
@@ -693,6 +699,7 @@ where
                 Want::Connection => self.connect_input(&mut fl).await,
                 Want::Response => self.response_input(&mut fl, false).await,
                 Want::RequestOrResponse => self.response_input(&mut fl, true).await,
+                Want::Decision => self.decision_input(&mut fl).await,
             };
             let input = match got {
                 Got::Input(input) => input,
@@ -954,10 +961,18 @@ where
         if fl.ticket.is_none()
             && let Some(stop) = &ctx.stop
         {
-            let work = crate::stop::Work::new(
-                crate::stop::WorkKind::Rule,
-                "a relayed request a stage edited",
-            );
+            // bn-1he: an intercept edit is labelled as such; one ticket either way.
+            let work = if fl.ex.intercept_edited() {
+                crate::stop::Work::new(
+                    crate::stop::WorkKind::InterceptResume,
+                    "an intercepted request resumed with edits",
+                )
+            } else {
+                crate::stop::Work::new(
+                    crate::stop::WorkKind::Rule,
+                    "a relayed request a stage edited",
+                )
+            };
             match stop.admit(work) {
                 Ok(ticket) => fl.ticket = Some(ticket),
                 Err(refused) => {
@@ -1373,10 +1388,86 @@ where
                         }
                     }
                 }
+                Action::Hold(held) => {
+                    // bn-1he: into the intercept queue; `decision_input` waits.
+                    let held = *held;
+                    // A server left waiting may close; never pool it after.
+                    if held.snapshot.direction == crate::intercept::queue::Direction::Response
+                        && let Some(leg) = fl.leg.as_mut()
+                    {
+                        leg.broken = true;
+                    }
+                    let flow = fl
+                        .recorder
+                        .flow()
+                        .and_then(crate::capture::bus::FlowRef::stored);
+                    let waiter = held.hold.queue().hold(flow, &held.hold.rule, held.snapshot);
+                    fl.held = Some((waiter, held.hold));
+                }
                 Action::Finish(finish) => fl.finish = Some(finish),
             }
         }
         Ok(follow)
+    }
+
+    /// bn-1he: waits for the intercept queue's decision on the held message,
+    /// watching the client (a client that leaves takes the flow out of the
+    /// queue) and the rules' timeout.
+    async fn decision_input(&mut self, fl: &mut Flight<D::Stream>) -> Got {
+        use crate::intercept::queue::{Decided, Decision, Release};
+        use teapot_store::config::intercept::OnTimeout;
+        let Some((mut waiter, hold)) = fl.held.take() else {
+            return Got::Input(Input::Abort {
+                reason: "the exchange waits for an intercept decision it never asked for"
+                    .to_owned(),
+                reply: None,
+            });
+        };
+        let watch = Watch {
+            client: &mut self.client,
+            pending: &mut self.pending,
+            max_pending: self.ctx.settings.max_pipelined,
+            wake_on_data: false,
+            ended: self.client_ended,
+        };
+        let got = watched(self.cx, watch, hold.timeout, waiter.wait()).await;
+        let decided = |decision, timed_out| {
+            Got::Input(Input::Decision(Box::new(Decided {
+                decision,
+                timed_out,
+            })))
+        };
+        match got {
+            Watched::Done(decision) => decided(decision, false),
+            Watched::TimedOut => {
+                if let Some(decision) = waiter.give_up(Release::TimedOut) {
+                    return decided(decision, false);
+                }
+                let decision = match hold.on_timeout {
+                    OnTimeout::Forward => Decision::Forward,
+                    OnTimeout::Drop => Decision::Drop,
+                };
+                decided(decision, true)
+            }
+            Watched::Gone(ClientGone::Cancelled) => {
+                drop(waiter.give_up(Release::Ended));
+                Got::Cancelled
+            }
+            Watched::Gone(_) => {
+                drop(waiter.give_up(Release::ClientGone));
+                self.client_ended = true;
+                fl.cause = Cause::ClientGone;
+                Got::Input(Input::ClientGone)
+            }
+            // `wake_on_data` is off.
+            Watched::ClientData => {
+                fl.held = Some((waiter, hold));
+                Got::Input(Input::Abort {
+                    reason: "the intercept wait woke for client data".to_owned(),
+                    reply: None,
+                })
+            }
+        }
     }
 
     /// Writes `bytes` upstream, watching the client and the upstream

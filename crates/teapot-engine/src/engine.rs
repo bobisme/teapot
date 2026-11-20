@@ -407,6 +407,11 @@ pub struct EngineCtx {
     /// send through it ([`crate::replay::ReplayClient::send`]).
     pub replay: crate::replay::EngineReplay,
     // bn-1he: the intercept queue (`crate::intercept`).
+    /// Intercept (bn-1he): the rules in force and the queue of paused flows.
+    /// `teapot intercept` (bn-2bn) resumes and drops through
+    /// [`crate::intercept::Intercept::queue`] and saves rules, then calls
+    /// [`crate::intercept::Intercept::replace`].
+    pub intercept: crate::intercept::Intercept,
     // bn-g4f: the rules and the installed stages (`crate::rules`, `pipeline::installed`).
     /// The rule set in force (bn-g4f), shared with the rules stage of every
     /// listener. `teapot rules` (bn-2us) saves `config.toml`, compiles the
@@ -849,6 +854,13 @@ pub fn run(
         insecure,
     });
     // bn-1he: the intercept queue (`crate::intercept`).
+    // `[intercept]` was checked when the file was read.
+    let intercept = crate::intercept::Intercept::load(
+        &config.section::<teapot_store::config::intercept::Intercept>()?,
+        gate.scope().clone(),
+        clock.clone(),
+        Some(bus.clone()),
+    );
     // bn-g4f: the rules and the installed stages (`crate::rules`, `pipeline::installed`).
     // `[[rules]]` was checked when the file was read; map-local approvals
     // are looked up now (an unapproved rule is reported and never reads).
@@ -862,6 +874,8 @@ pub fn run(
     );
     let installed = crate::pipeline::installed::Installed {
         rules: crate::rules::stage::RulesStage::new(rules.clone(), gate.scope().clone()),
+        // bn-1he: the intercept stage.
+        intercept: intercept.stage(),
     };
     // bn-1f9: the approval store (`crate::approval`).
     let approvals = Arc::new(crate::approval::ApprovalStore::new(dirs::state_dir(&env)?));
@@ -905,6 +919,7 @@ pub fn run(
         // bn-2gv: the replay client (`crate::replay`).
         replay,
         // bn-1he: the intercept queue (`crate::intercept`).
+        intercept,
         // bn-g4f: the rules and the installed stages (`crate::rules`, `pipeline::installed`).
         rules,
         // bn-1f9: the approval store (`crate::approval`).

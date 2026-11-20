@@ -431,6 +431,14 @@ where
     let installed_stages = installed::stages(&Installed {
         rules: RulesStage::new(rules.clone(), gate.scope().clone())
             .with_files(Arc::clone(&files) as Arc<dyn LocalFiles>),
+        // bn-1he: no intercept rules here.
+        intercept: teapot_engine::intercept::Intercept::new(
+            teapot_engine::intercept::InterceptSet::default(),
+            gate.scope().clone(),
+            clock.clone(),
+            None,
+        )
+        .stage(),
     });
     let ctl = Ctl {
         net: net.clone(),
