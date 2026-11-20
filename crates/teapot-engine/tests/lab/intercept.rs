@@ -1136,6 +1136,25 @@ fn the_queue_lists_in_order_finds_by_flow_and_releases_all() {
 }
 
 #[test]
+fn release_for_stop_stops_requests_forwards_responses_and_decides_later_holds() {
+    let queue = InterceptQueue::new(LabClock::default().shared(), None);
+    let request = queue.hold(None, "a", snapshot());
+    let mut held_response = snapshot();
+    held_response.direction = Direction::Response;
+    let response = queue.hold(None, "b", held_response.clone());
+    assert_eq!(queue.release_for_stop(), 2);
+    assert!(queue.is_empty());
+    assert_eq!(request.give_up(Release::TimedOut), Some(Decision::Stop));
+    assert_eq!(response.give_up(Release::TimedOut), Some(Decision::Forward));
+    // A flow that pauses after the release is decided at once.
+    let late = queue.hold(None, "c", snapshot());
+    assert!(queue.is_empty());
+    assert_eq!(late.give_up(Release::TimedOut), Some(Decision::Stop));
+    let late = queue.hold(None, "d", held_response);
+    assert_eq!(late.give_up(Release::TimedOut), Some(Decision::Forward));
+}
+
+#[test]
 fn a_waiter_dropped_without_a_decision_takes_its_flow_out() {
     let queue = InterceptQueue::new(LabClock::default().shared(), None);
     let waiter = queue.hold(None, "a", snapshot());

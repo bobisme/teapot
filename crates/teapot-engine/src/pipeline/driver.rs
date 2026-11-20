@@ -860,7 +860,9 @@ impl Exchange {
                 self.apply_request_change(*change);
                 self.request_stages_from(next);
             }
-            (HeldAt::Response { next, body }, Decision::Forward) => {
+            // The queue forwards a paused response at stop (bn-1rux); `Stop`
+            // here keeps the match total.
+            (HeldAt::Response { next, body }, Decision::Forward | Decision::Stop) => {
                 self.response_stages_from(next, body);
             }
             (HeldAt::Response { next, .. }, Decision::Response(change)) => {
@@ -879,6 +881,16 @@ impl Exchange {
                     &reply,
                     FlowState::Error,
                     Some(tags::DROPPED_TEXT.to_owned()),
+                );
+            }
+            (HeldAt::Request { .. }, Decision::Stop) => {
+                self.tag(tags::STOPPED_TAG);
+                self.flush_tags();
+                let reply = tags::stopped_reply();
+                self.reply_and_finish(
+                    &reply,
+                    FlowState::Error,
+                    Some(tags::STOPPED_TEXT.to_owned()),
                 );
             }
             (HeldAt::Response { .. }, Decision::Drop) => {

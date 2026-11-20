@@ -26,6 +26,7 @@
 //! | `intercept:<rule>` | the rule paused it |
 //! | [`EDITED_TAG`] | resumed with an edit (the provenance tags say content or destination) |
 //! | [`DROPPED_TAG`] | dropped (state `error`) |
+//! | [`STOPPED_TAG`] | paused when the engine stopped: the client got a `502` (state `error`); a paused response is forwarded unchanged and carries no tag |
 //! | [`TIMED_OUT_TAG`] | its wait ran out and `on-timeout` decided |
 //! | [`CLIENT_GONE_TAG`] | the client went away while it was paused (state `interrupted`) |
 //! | [`SKIPPED_TAG`] | a rule matched its head but the body was streamed, so it was not paused (plan 12) |
@@ -68,6 +69,8 @@ use queue::{HoldId, InterceptQueue, QueueError, RequestChange};
 pub const EDITED_TAG: &str = "intercept-edited";
 /// Tag on a dropped flow.
 pub const DROPPED_TAG: &str = "intercept-dropped";
+/// Tag on a request that was paused when the engine stopped (state `error`).
+pub const STOPPED_TAG: &str = "intercept-stopped";
 /// Tag on a flow whose wait ran out.
 pub const TIMED_OUT_TAG: &str = "intercept-timed-out";
 /// Tag on a flow whose client went away while it was paused.
@@ -89,6 +92,26 @@ pub fn dropped_reply() -> LocalReply {
         &Problem {
             code: DROPPED_CODE,
             message: "the request was dropped in teapot's intercept queue; nothing was sent",
+            fix: None,
+        },
+    )
+}
+
+/// The problem code of the `502` a request paused at engine stop gets.
+pub const STOPPED_CODE: &str = "intercept-stopped";
+/// The error text of a request that was paused when the engine stopped.
+pub const STOPPED_TEXT: &str = "teapot stopped; nothing was sent";
+
+/// The local reply a request paused at engine stop gets: `502`, nothing was
+/// sent (bn-1rux).
+#[must_use]
+pub fn stopped_reply() -> LocalReply {
+    local_reply::reply(
+        502,
+        "Bad Gateway",
+        &Problem {
+            code: STOPPED_CODE,
+            message: STOPPED_TEXT,
             fix: None,
         },
     )
