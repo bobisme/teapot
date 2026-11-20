@@ -386,7 +386,20 @@ pub const ACTIONS: &[ActionDef] = &[
     // bn-1ti: hex view, large bodies, OSC 52.
 
     // bn-3lf: diff view.
-
+    ActionDef::ui("diff.open", crate::overlays::diff::open)
+        .keys(&[(FLOWS, "d")])
+        .hint("diff")
+        .help("Compare the marked flows, or the selected flow with its parent"),
+    ActionDef::ui("diff.parent", crate::overlays::diff::open_parent)
+        .keys(&[(FLOWS, "D")])
+        .hint("vs parent")
+        .help("Compare the selected flow with the flow it was replayed from"),
+    ActionDef::ui(
+        crate::overlays::diff::REFRESH,
+        crate::overlays::diff::refresh,
+    )
+    .hint("redraw")
+    .help("Draw the diff a worker finished"),
     // bn-2to: scope in the TUI.
     ActionDef::ui("scope.add-selected", crate::overlays::scope::add_selected)
         .keys(&[(FLOWS, "S")])
