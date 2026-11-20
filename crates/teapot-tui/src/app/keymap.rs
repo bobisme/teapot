@@ -228,31 +228,58 @@ impl Keymap {
     /// in table order.
     #[must_use]
     pub fn footer(&self, contexts: &[&str]) -> Vec<FooterKey> {
-        self.applicable(contexts)
-            .into_iter()
-            .filter_map(|(info, def)| {
-                def.map(|def| FooterKey {
+        let mut seen: Vec<&'static str> = Vec::new();
+        let mut out = Vec::new();
+        for (info, def) in self.applicable(contexts) {
+            let Some(def) = def else { continue };
+            // A group is one entry.
+            if let Some(group) = def.group {
+                if seen.contains(&group.chord) {
+                    continue;
+                }
+                seen.push(group.chord);
+                out.push(FooterKey {
+                    chord: group.chord.to_owned(),
+                    hint: group.hint,
+                });
+            } else {
+                out.push(FooterKey {
                     chord: info.chord,
                     hint: def.hint,
-                })
-            })
-            .collect()
+                });
+            }
+        }
+        out
     }
 
     /// Every binding that works in `contexts`, for the help overlay.
     #[must_use]
     pub fn help(&self, contexts: &[&str]) -> Vec<HelpKey> {
-        self.applicable(contexts)
-            .into_iter()
-            .filter_map(|(info, def)| {
-                def.map(|def| HelpKey {
+        let mut seen: Vec<&'static str> = Vec::new();
+        let mut out = Vec::new();
+        for (info, def) in self.applicable(contexts) {
+            let Some(def) = def else { continue };
+            if let Some(group) = def.group {
+                if seen.contains(&group.chord) {
+                    continue;
+                }
+                seen.push(group.chord);
+                out.push(HelpKey {
+                    chord: group.chord.to_owned(),
+                    context: info.context,
+                    action: def.id,
+                    help: group.help,
+                });
+            } else {
+                out.push(HelpKey {
                     chord: info.chord,
                     context: info.context,
                     action: def.id,
                     help: def.help,
-                })
-            })
-            .collect()
+                });
+            }
+        }
+        out
     }
 
     fn applicable(

@@ -1230,6 +1230,32 @@ fn in_scope_returns_the_evaluators_set_with_a_scope() {
     );
 }
 
+/// bn-2lre: a list row's `in_scope` is `Scope::contains_flow` on the whole
+/// flow (Host header, connection and destination), the same answer
+/// `in:scope` gives, and is absent without a scope.
+#[test]
+fn id_in_scope_is_in_scope_of_the_whole_flow() {
+    let world = world(0x5eed_0005, 120, 50);
+    let scope = Arc::new(test_scope());
+    let mut reader = world.reader();
+    assert_eq!(
+        reader.id_in_scope(world.flows[0].0).expect("read"),
+        None,
+        "no scope set"
+    );
+    reader.set_scope(Arc::clone(&scope));
+    let inside = all_ids(&reader, &parse("in:scope"), Order::OldestFirst);
+    assert!(!inside.is_empty() && inside.len() < world.flows.len());
+    for (id, flow) in &world.flows {
+        let marked = reader.id_in_scope(*id).expect("read");
+        assert_eq!(marked, Some(scope.contains_flow(flow)), "flow {id:?}");
+        assert_eq!(marked == Some(true), inside.contains(id), "flow {id:?}");
+        assert_eq!(reader.flow_in_scope(flow), marked);
+    }
+    reader.set_scope(Arc::new(teapot_core::scope::Scope::default()));
+    assert_eq!(reader.id_in_scope(world.flows[0].0).expect("read"), None);
+}
+
 #[test]
 fn random_filters_with_a_scope_equal_the_evaluator() {
     let world = world(0x5eed_0004, 90, 30);

@@ -540,6 +540,31 @@ impl FlowReader {
         self.scope = Some(scope);
     }
 
+    /// `in:scope` for a flow already loaded: [`Scope::contains_flow`] on this
+    /// reader's scope. `None` when no scope is set or the scope has no
+    /// entries (nothing to mark), so a row can leave the marker out.
+    #[must_use]
+    pub fn flow_in_scope(&self, flow: &Flow) -> Option<bool> {
+        let scope = self.scope.as_ref().filter(|s| !s.entries().is_empty())?;
+        Some(scope.contains_flow(flow))
+    }
+
+    /// [`Self::flow_in_scope`] for flow `id`, read from the store (the
+    /// request headers and connection, as the filter evaluator reads them).
+    ///
+    /// # Errors
+    ///
+    /// SQLite errors, rows this build cannot read back.
+    pub fn id_in_scope(&self, id: FlowId) -> Result<Option<bool>, QueryError> {
+        if self.scope.as_ref().is_none_or(|s| s.entries().is_empty()) {
+            return Ok(None);
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let flow = load::flow(&tx, &self.blobs, id, load::Depth::Filter)?;
+        tx.commit()?;
+        Ok(flow.and_then(|f| self.flow_in_scope(&f)))
+    }
+
     /// The connection, for callers that run their own read queries.
     #[must_use]
     pub const fn connection(&self) -> &Connection {

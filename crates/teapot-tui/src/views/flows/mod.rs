@@ -13,8 +13,10 @@
 //! - [`App::selected_row`]: its summary row, for the message pane (bn-2un),
 //!   which fetches the full flow with `Cmd::task`.
 //! - [`App::marked_flows`]: the flows marked with `Space` (bn-3lf diff).
-//! - [`App::flows_mut`] then [`table::FlowTable::set_scope`]: the scope rows
-//!   are coloured by (bn-2to, bn-1nb).
+//! - Rows say themselves whether they are in scope (`FlowRow::in_scope`);
+//!   when scope changes the attach code reloads the store (bn-2lre).
+//! - The cursor moving (an action, the mouse, or a follow) publishes the
+//!   selection for `@sel` ([`App::publish_selection`]).
 //!
 //! The message pane (bn-2un, [`message`]) draws in the right half and
 //! follows the selection: everything here that can move the selection
@@ -102,9 +104,16 @@ impl FlowsView {
 }
 
 /// Runs `f` on the flow table and the store, under the store's lock.
+/// When the selected flow changed, publishes it for `@sel`.
 fn with_table<R>(app: &mut App, f: impl FnOnce(&mut FlowTable, &ViewStore) -> R) -> R {
-    let App { bridge, flows, .. } = app;
-    bridge.with_store(|store| f(&mut flows.table, store))
+    let before = app.flows.table.selected_id();
+    let App { bridge, flows, .. } = &mut *app;
+    let out = bridge.with_store(|store| f(&mut flows.table, store));
+    let after = app.flows.table.selected_id();
+    if after != before {
+        app.publish_selection(after);
+    }
+    out
 }
 
 /// The Dirty slot: take in the rows the bridge reported; the message pane

@@ -113,6 +113,18 @@ pub enum Target {
     Pending(&'static str),
 }
 
+/// Actions that the footer and the help page show as one entry (the
+/// navigation keys), so they take one hint and one row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActionGroup {
+    /// The chord text of the entry (`↑↓`), the default keys in short.
+    pub chord: &'static str,
+    /// The footer word.
+    pub hint: &'static str,
+    /// The help line.
+    pub help: &'static str,
+}
+
 /// One action: its id, its default keys, its texts and its target.
 #[derive(Debug, Clone, Copy)]
 pub struct ActionDef {
@@ -124,6 +136,9 @@ pub struct ActionDef {
     pub help: &'static str,
     /// Default keys: `(context, chord)`.
     pub keys: &'static [(&'static str, &'static str)],
+    /// The entry that stands for this action in the footer and in help,
+    /// shared with the other actions of the group.
+    pub group: Option<ActionGroup>,
     /// What it does.
     pub target: Target,
 }
@@ -153,6 +168,7 @@ impl ActionDef {
             hint: "",
             help: "",
             keys: &[],
+            group: None,
             target,
         }
     }
@@ -177,7 +193,22 @@ impl ActionDef {
         self.help = help;
         self
     }
+
+    /// Shows this action's keys as part of `group`: one footer hint and one
+    /// help row for the whole group.
+    #[must_use]
+    pub const fn group(mut self, group: ActionGroup) -> Self {
+        self.group = Some(group);
+        self
+    }
 }
+
+/// The flow table's navigation keys: one footer hint and one help row.
+const MOVE: ActionGroup = ActionGroup {
+    chord: "↑↓",
+    hint: "move",
+    help: "Move: j/k or Up/Down, PageUp/PageDown, Home/End (g g, G)",
+};
 
 /// Every action of the TUI. One marked slot per bone: put your lines under
 /// your own comment, leave the blank lines between slots alone.
@@ -261,27 +292,33 @@ pub const ACTIONS: &[ActionDef] = &[
     ActionDef::ui("flows.down", crate::views::flows::down)
         .keys(&[(FLOWS, "j"), (FLOWS, "Down")])
         .hint("down")
-        .help("Select the next flow"),
+        .help("Select the next flow")
+        .group(MOVE),
     ActionDef::ui("flows.up", crate::views::flows::up)
         .keys(&[(FLOWS, "k"), (FLOWS, "Up")])
         .hint("up")
-        .help("Select the previous flow"),
+        .help("Select the previous flow")
+        .group(MOVE),
     ActionDef::ui("flows.page-down", crate::views::flows::page_down)
         .keys(&[(FLOWS, "PageDown")])
         .hint("page")
-        .help("Move a page down"),
+        .help("Move a page down")
+        .group(MOVE),
     ActionDef::ui("flows.page-up", crate::views::flows::page_up)
         .keys(&[(FLOWS, "PageUp")])
         .hint("page")
-        .help("Move a page up"),
+        .help("Move a page up")
+        .group(MOVE),
     ActionDef::ui("flows.first", crate::views::flows::first)
         .keys(&[(FLOWS, "Home"), (FLOWS, "g g")])
         .hint("first")
-        .help("Select the oldest flow"),
+        .help("Select the oldest flow")
+        .group(MOVE),
     ActionDef::ui("flows.last", crate::views::flows::last)
         .keys(&[(FLOWS, "End"), (FLOWS, "G")])
         .hint("follow")
-        .help("Select the newest flow and follow new ones"),
+        .help("Select the newest flow and follow new ones")
+        .group(MOVE),
     ActionDef::ui("flows.mark", crate::views::flows::mark)
         .keys(&[(FLOWS, "Space")])
         .hint("mark")

@@ -10,8 +10,8 @@
 use crate::app::keymap::FooterKey;
 use crate::render_backend::{Line, Rect, Role, Span, Surface};
 
-/// The hints that are never dropped.
-const KEEP: &[&str] = &["stop", "help"];
+/// The hints that are never dropped (`move`: the flow table's navigation).
+const KEEP: &[&str] = &["stop", "help", "move"];
 
 /// Space between two keys.
 const GAP: usize = 2;

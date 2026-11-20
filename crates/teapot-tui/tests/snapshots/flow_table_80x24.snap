@@ -3,7 +3,7 @@
 *●           2 api.exampl /v1/orders        500│Not loaded: no engine is connect
              3 cdn.other. /app.js           200│
  ●         4↻2 api.exampl /v1/orders        201│
- ●‖          5 example.co /login               │
+  ‖          5 example.co /login               │
              6 tracker.ot /p�[2J            err│
                                                │
                                                │

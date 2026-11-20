@@ -582,6 +582,18 @@ impl Attachment {
             plug: Arc::clone(&plugs[1]),
         };
         let seen = SharedSeen::default();
+        {
+            let (endpoint, feed, stop, filter, seen) = (
+                endpoint.clone(),
+                feed.clone(),
+                Arc::clone(&stop),
+                filter.clone(),
+                Arc::clone(&seen),
+            );
+            threads.push(spawn("teapot-tui-scope", move || {
+                watch_scope(&endpoint, &feed, &stop, &filter, &seen);
+            })?);
+        }
         feed.set_snapshot(TrackedSnapshot {
             inner: SocketSnapshot::filtered(endpoint.clone(), filter.clone()),
             seen: Arc::clone(&seen),
@@ -666,6 +678,46 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> Result<JoinHandle<()>
         .name(name.to_owned())
         .spawn(f)
         .map_err(|e: io::Error| CommandError::system("thread-failed", e.to_string()))
+}
+
+/// How often the scope is looked at for a change.
+const SCOPE_POLL: Duration = Duration::from_millis(1000);
+
+/// Rows say whether they are in scope (`in_scope`, as the engine answered
+/// when it made them), so when the scope changes, from the CLI or from this
+/// TUI, the rows already in the view store are stale: reload them through
+/// the snapshot path (`Feed::replace`) so they are marked again (bn-2lre).
+fn watch_scope(
+    endpoint: &Endpoint,
+    feed: &Feed,
+    stop: &AtomicBool,
+    filter: &TailFilter,
+    seen: &Mutex<Seen>,
+) {
+    let snapshot = SocketSnapshot::filtered(endpoint.clone(), filter.clone());
+    let mut last: Option<Value> = None;
+    while !stop.load(Ordering::Relaxed) && !feed.is_closed() {
+        let now = endpoint
+            .call("scope.list", &json!({}), Confirmation::None, &mut NoItems)
+            .ok()
+            .map(|e| e.value);
+        if let Some(now) = now {
+            // The first look reloads too: the scope may have changed since
+            // the flow stream's first reload.
+            if last.as_ref().is_none_or(|before| *before != now)
+                && let Err(e) = reconcile(feed, &snapshot, seen)
+            {
+                tracing::warn!(error = %e, "the flow view was not reloaded after a scope change");
+            }
+            last = Some(now);
+        }
+        // Sleep in small steps, so detaching does not wait a whole poll.
+        let mut slept = Duration::ZERO;
+        while slept < SCOPE_POLL && !stop.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(20));
+            slept += Duration::from_millis(20);
+        }
+    }
 }
 
 /// The flow stream: reload, follow, and on any end reconnect, until

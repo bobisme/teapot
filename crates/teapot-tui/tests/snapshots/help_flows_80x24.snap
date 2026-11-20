@@ -1,24 +1,24 @@
  teapot  proxy ?  intercept -  session -
  ┌Help────────────────────────────────────────────────────────────────────────┐
  │ Keys                                                                       │N
- │ q         Quit teapot                                                      │
- │ Ctrl+c    Quit teapot                                                      │
- │ Ctrl+x    Stop every job and send teapot started                           │
- │ r         Replay the selected flow                                         │
- │ f         Filter the flow list                                             │
- │ /         Search flows                                                     │
- │ :         Open the command line                                            │
- │ Ctrl+p    Open the command palette                                         │
- │ ?         Show the keys that work here                                     │
- │ L         Show the in-app log                                              │
- │ e         Edit the selected request and send it                            │
- │ i         Open the intercept queue                                         │
- │ j         Select the next flow                                             │
- │ Down      Select the next flow                                             │
- │ k         Select the previous flow                                         │
- │ Up        Select the previous flow                                         │
- │ PageDown  Move a page down                                                 │
- │ PageUp    Move a page up                                                   │
+ │ q        Quit teapot                                                       │
+ │ Ctrl+c   Quit teapot                                                       │
+ │ Ctrl+x   Stop every job and send teapot started                            │
+ │ r        Replay the selected flow                                          │
+ │ f        Filter the flow list                                              │
+ │ /        Search flows                                                      │
+ │ :        Open the command line                                             │
+ │ Ctrl+p   Open the command palette                                          │
+ │ ?        Show the keys that work here                                      │
+ │ L        Show the in-app log                                               │
+ │ e        Edit the selected request and send it                             │
+ │ i        Open the intercept queue                                          │
+ │ ↑↓       Move: j/k or Up/Down, PageUp/PageDown, Home/End (g g, G)          │
+ │ Space    Mark or unmark the selected flow                                  │
+ │ o        Sort by the next column (id, status, size, time, host, arrival)   │
+ │ O        Reverse the sort order                                            │
+ │ Tab      Show the next message tab (Request, Response, Timing, Notes)      │
+ │ BackTab  Show the previous message tab                                     │
  │ Up/Down scroll   Esc closes                                                │
  └────────────────────────────────────────────────────────────────────────────┘
- q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move

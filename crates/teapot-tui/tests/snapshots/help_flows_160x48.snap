@@ -1,48 +1,48 @@
  teapot  proxy ?  intercept -  session -
  Flows                                ┌Help──────────────────────────────────────────────────────────────────────────────┐
              # Method  Host           │ Keys                                                                             │ng   Notes
-                                      │ q         Quit teapot                                                            │
-                                      │ Ctrl+c    Quit teapot                                                            │
-                                      │ Ctrl+x    Stop every job and send teapot started                                 │
-                                      │ r         Replay the selected flow                                               │
-                                      │ f         Filter the flow list                                                   │
-                                      │ /         Search flows                                                           │
-                                      │ :         Open the command line                                                  │
-                                      │ Ctrl+p    Open the command palette                                               │
-                                      │ ?         Show the keys that work here                                           │
-                                      │ L         Show the in-app log                                                    │
-                                      │ e         Edit the selected request and send it                                  │
-                                      │ i         Open the intercept queue                                               │
-                                      │ j         Select the next flow                                                   │
-                                      │ Down      Select the next flow                                                   │
-                                      │ k         Select the previous flow                                               │
-                                      │ Up        Select the previous flow                                               │
-                                      │ PageDown  Move a page down                                                       │
-                                      │ PageUp    Move a page up                                                         │
-                                      │ Home      Select the oldest flow                                                 │
-                                      │ g g       Select the oldest flow                                                 │
-                                      │ End       Select the newest flow and follow new ones                             │
-                                      │ G         Select the newest flow and follow new ones                             │
-                                      │ Space     Mark or unmark the selected flow                                       │
-                                      │ o         Sort by the next column (id, status, size, time, host, arrival)        │
-                                      │ O         Reverse the sort order                                                 │
-                                      │ Tab       Show the next message tab (Request, Response, Timing, Notes)           │
-                                      │ BackTab   Show the previous message tab                                          │
-                                      │ J         Scroll the message a line down                                         │
-                                      │ K         Scroll the message a line up                                           │
-                                      │ Ctrl+d    Scroll the message half a page down                                    │
-                                      │ Ctrl+u    Scroll the message half a page up                                      │
-                                      │ u         Show the other form: as received, or as sent upstream / to the client  │
-                                      │ z         Fold or unfold the first JSON object or array on screen                │
-                                      │ Z         Fold every JSON object and array, or unfold them all                   │
-                                      │ S         Add the selected flow's origin to scope (asks first)                   │
-                                      │ s         Show the scope (d removes an entry)                                    │
+                                      │ q        Quit teapot                                                             │
+                                      │ Ctrl+c   Quit teapot                                                             │
+                                      │ Ctrl+x   Stop every job and send teapot started                                  │
+                                      │ r        Replay the selected flow                                                │
+                                      │ f        Filter the flow list                                                    │
+                                      │ /        Search flows                                                            │
+                                      │ :        Open the command line                                                   │
+                                      │ Ctrl+p   Open the command palette                                                │
+                                      │ ?        Show the keys that work here                                            │
+                                      │ L        Show the in-app log                                                     │
+                                      │ e        Edit the selected request and send it                                   │
+                                      │ i        Open the intercept queue                                                │
+                                      │ ↑↓       Move: j/k or Up/Down, PageUp/PageDown, Home/End (g g, G)                │
+                                      │ Space    Mark or unmark the selected flow                                        │
+                                      │ o        Sort by the next column (id, status, size, time, host, arrival)         │
+                                      │ O        Reverse the sort order                                                  │
+                                      │ Tab      Show the next message tab (Request, Response, Timing, Notes)            │
+                                      │ BackTab  Show the previous message tab                                           │
+                                      │ J        Scroll the message a line down                                          │
+                                      │ K        Scroll the message a line up                                            │
+                                      │ Ctrl+d   Scroll the message half a page down                                     │
+                                      │ Ctrl+u   Scroll the message half a page up                                       │
+                                      │ u        Show the other form: as received, or as sent upstream / to the client   │
+                                      │ z        Fold or unfold the first JSON object or array on screen                 │
+                                      │ Z        Fold every JSON object and array, or unfold them all                    │
+                                      │ S        Add the selected flow's origin to scope (asks first)                    │
+                                      │ s        Show the scope (d removes an entry)                                     │
                                       │                                                                                  │
                                       │ The same from a shell or an agent                                                │
                                       │ teapot flows list         the same table; --filter, --limit                      │
                                       │ teapot flows show <id>    one flow's request and response                        │
                                       │ teapot flows tail         stream new flows as they finish                        │
                                       │ teapot flows replay <id>  send a flow again                                      │
-                                      │ Up/Down scroll   Esc closes                                                      │
+                                      │ teapot guide inspect      the walkthrough for reading traffic                    │
+                                      │ teapot stop               halt every job and send                                │
+                                      │ teapot guide              all walkthroughs                                       │
+                                      │                                                                                  │
+                                      │ Terminals                                                                        │
+                                      │ Under tmux, screen, zellij and the WezTerm mux synchronized output is            │
+                                      │ off, so some tearing is expected.                                                │
+                                      │                                                                                  │
+                                      │ Esc closes                                                                       │
                                       └──────────────────────────────────────────────────────────────────────────────────┘
- q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  : command  Ctrl+p palette  ? help  L log  e edit  i intercept  j down  Down down  k up  Up up
+
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  : command  Ctrl+p palette  ? help  L log  e edit  i intercept  ↑↓ move  Space mark  o sort
