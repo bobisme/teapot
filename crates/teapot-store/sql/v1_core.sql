@@ -55,10 +55,18 @@ CREATE TABLE flows (
     parent            INTEGER REFERENCES flows (id) ON DELETE SET NULL,
     started_at        INTEGER NOT NULL,   -- request received: first byte
     ended_at          INTEGER,            -- last byte of the flow, when it ended
-    duration_ns       INTEGER CHECK (duration_ns IS NULL OR duration_ns >= 0),  -- time:>2s
+    -- `time:>2s` (teapot-core filter::eval): the response's body_done minus
+    -- the request's start, as received; NULL until the response body has
+    -- ended (bn-55p).
+    duration_ns       INTEGER CHECK (duration_ns IS NULL OR duration_ns >= 0),
     -- Destination: all three or none.
     scheme            TEXT,
     host              TEXT    COLLATE NOCASE,
+    -- The host ASCII lower-cased and reversed by character (bn-55p:
+    -- crate::filter_sql::host_key), so `host:example.com`, which also
+    -- matches subdomains, is an index range (`moc.elpmaxe.`...) and not a
+    -- scan. Set with `host`, NULL with it.
+    host_rev          TEXT    COLLATE NOCASE,
     port              INTEGER CHECK (port IS NULL OR port BETWEEN 0 AND 65535),
     -- From the request as received: method, path without the query, query.
     method            TEXT    COLLATE NOCASE,
@@ -88,6 +96,7 @@ CREATE TABLE flows (
     connection        TEXT    NOT NULL DEFAULT '{}',
     server_chain_hash BLOB    REFERENCES blobs (hash) DEFERRABLE INITIALLY DEFERRED,
     CHECK ((scheme IS NULL) = (host IS NULL) AND (host IS NULL) = (port IS NULL)),
+    CHECK ((host IS NULL) = (host_rev IS NULL)),
     CHECK ((tunnel_up IS NULL) = (tunnel_down IS NULL))
 ) STRICT;
 
@@ -96,8 +105,13 @@ CREATE INDEX flows_state            ON flows (state);
 CREATE INDEX flows_origin           ON flows (origin);
 CREATE INDEX flows_parent           ON flows (parent) WHERE parent IS NOT NULL;
 CREATE INDEX flows_host             ON flows (host);
+CREATE INDEX flows_host_rev         ON flows (host_rev);
 CREATE INDEX flows_method           ON flows (method);
 CREATE INDEX flows_path             ON flows (path);
+-- Paths with U+FFFD: a lossy copy of a target that was not UTF-8, which the
+-- filter language reads as no path (bn-55p: such rows go to the evaluator,
+-- found through this expression index instead of a scan).
+CREATE INDEX flows_path_lossy       ON flows (instr(path, char(65533)));
 CREATE INDEX flows_status           ON flows (status);
 CREATE INDEX flows_res_content_type ON flows (res_content_type);
 CREATE INDEX flows_res_size         ON flows (res_size);

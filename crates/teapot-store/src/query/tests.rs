@@ -1,0 +1,1576 @@
+//! Query tests at the database boundary: flows go in through the real writer
+//! (and, for most of them, the indexer), queries run on a read-only
+//! connection, and every answer is held to the in-memory evaluator over the
+//! same flows. The 100,000-flow measurement is `#[ignore]`d; run it in release
+//! mode:
+//! `cargo test -p teapot-store --release --lib -- --ignored query::tests::bench --nocapture`.
+
+use std::collections::{BTreeSet, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::time::{Duration, Instant};
+
+use proptest::prelude::*;
+use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+use teapot_core::filter::Filter;
+use teapot_core::filter::eval::Matcher;
+use teapot_core::flow::{
+    Annotations, Body, ConnectionFacts, Destination, Flow, FlowId, FlowState, Headers, HttpVersion,
+    Origin, Provenance, Request, RequestLine, Response, Scheme, StatusLine, Timing, TlsFacts,
+    WireBytes, WsDirection, WsMessage, WsOpcode,
+};
+use time::OffsetDateTime;
+
+use super::*;
+use crate::blob::BlobConfig;
+use crate::index::{Indexer, IndexerConfig, IndexerState};
+use crate::project::{Acquired, ProjectDir};
+use crate::queue::Sender;
+use crate::record::{
+    Annotation, AnnotationChange, BodyEnd, FlowEnd, FlowStart, FlowUpdate, MessageHead,
+    MessageKind, Record, WsRecord,
+};
+use crate::writer::{Writer, WriterConfig};
+
+// ---------------------------------------------------------------------------
+// Store helpers.
+
+fn project() -> (tempfile::TempDir, ProjectDir, Acquired) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = ProjectDir::new(tmp.path());
+    let acquired = dir.acquire("test").expect("acquire");
+    (tmp, dir, acquired)
+}
+
+fn start_writer(dir: &ProjectDir, acquired: &Acquired) -> Writer {
+    let config = WriterConfig {
+        batch_window: Duration::from_millis(5),
+        checkpoint_interval: Duration::from_millis(20),
+        ..WriterConfig::default()
+    };
+    Writer::start(dir, &acquired.lock, config, BlobConfig::default()).expect("writer")
+}
+
+fn start_indexer(dir: &ProjectDir, acquired: &Acquired, writer: &Writer) -> Indexer {
+    let config = IndexerConfig {
+        poll_interval: Duration::from_millis(5),
+        ..IndexerConfig::default()
+    };
+    Indexer::start(dir, &acquired.lock, writer.sender(), config).expect("indexer")
+}
+
+/// A hang guard, not a performance bound (30 s or more, WORKER rule 11).
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn committed(writer: &Writer) {
+    wait_until("writer commit", || {
+        let s = writer.stats();
+        s.queued_records == 0 && s.oldest_uncommitted.is_none()
+    });
+}
+
+fn indexed(writer: &Writer, indexer: &Indexer) {
+    committed(writer);
+    let last = writer.stats().last_flow_id;
+    wait_until("index drained", || {
+        let s = indexer.status();
+        s.watermark >= last && s.state == IndexerState::CaughtUp
+    });
+}
+
+fn send(tx: &Sender, record: Record) {
+    tx.send_blocking(record).expect("send");
+}
+
+/// Writes `flow` through the writer as the capture path would: start, heads,
+/// bodies, WebSocket messages, annotations, and the end unless it is live or
+/// intercepted.
+fn store(tx: &Sender, flow: &Flow) -> FlowId {
+    let id = tx
+        .start_flow_blocking(FlowStart::from_flow(flow))
+        .expect("start");
+    let req = &flow.request;
+    send(
+        tx,
+        Record::Head(Box::new(MessageHead::from_request(
+            id,
+            MessageKind::Request,
+            req,
+        ))),
+    );
+    if let Some(body) = &req.body {
+        let end = BodyEnd::from_body(
+            id,
+            MessageKind::Request,
+            body,
+            req.timing.body_done,
+            req.trailers.clone(),
+        )
+        .expect("body");
+        send(tx, Record::Body(Box::new(end)));
+    }
+    if let Some(res) = &flow.response {
+        send(
+            tx,
+            Record::Head(Box::new(MessageHead::from_response(
+                id,
+                MessageKind::Response,
+                res,
+            ))),
+        );
+        if let Some(body) = &res.body {
+            let end = BodyEnd::from_body(
+                id,
+                MessageKind::Response,
+                body,
+                res.timing.body_done,
+                res.trailers.clone(),
+            )
+            .expect("body");
+            send(tx, Record::Body(Box::new(end)));
+        }
+    }
+    for message in flow.websocket.iter().flatten() {
+        let ws = WsRecord::from_message(id, message).expect("ws");
+        send(tx, Record::WebSocket(Box::new(ws)));
+    }
+    for tag in &flow.annotations.tags {
+        send(
+            tx,
+            Record::Annotate(Annotation {
+                flow: id,
+                change: AnnotationChange::AddTag(tag.clone()),
+            }),
+        );
+    }
+    if flow.annotations.session.is_some() {
+        send(
+            tx,
+            Record::Annotate(Annotation {
+                flow: id,
+                change: AnnotationChange::Session(flow.annotations.session.clone()),
+            }),
+        );
+    }
+    match flow.state {
+        FlowState::Live => {}
+        FlowState::Intercepted => {
+            let mut update = FlowUpdate::new(id);
+            update.state = Some(FlowState::Intercepted);
+            send(tx, Record::FlowUpdate(Box::new(update)));
+        }
+        state => send(
+            tx,
+            Record::FlowEnd(FlowEnd {
+                flow: id,
+                state,
+                ended_at: flow.request.timing.start + time::Duration::seconds(60),
+                error: flow.error.clone(),
+                tunnel: None,
+            }),
+        ),
+    }
+    id
+}
+
+// ---------------------------------------------------------------------------
+// Random flows.
+
+const T0: OffsetDateTime = time::macros::datetime!(2026-11-19 10:00:00 UTC);
+
+/// `SplitMix64`: a small seeded generator, so the flow set is the same on every
+/// run.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        usize::try_from(self.next() % n as u64).expect("small")
+    }
+
+    fn chance(&mut self, percent: u64) -> bool {
+        self.next() % 100 < percent
+    }
+
+    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+        &items[self.below(items.len())]
+    }
+}
+
+const HOSTS: &[&str] = &[
+    "example.com",
+    "api.example.com",
+    "API.Example.com",
+    "deep.api.example.com",
+    "notexample.com",
+    "example.com.",
+    "shop.example",
+    "10.0.0.1",
+    "::1",
+    "a.b",
+    "caf\u{e9}.example",
+];
+
+const PATHS: &[&[u8]] = &[
+    b"/",
+    b"/admin",
+    b"/admin/",
+    b"/admin/users",
+    b"/administrator",
+    b"/Admin",
+    b"/api/v1/users/17",
+    b"/search?q=login&x=1",
+    b"/login#top?not-a-query",
+    b"/static/app.js",
+    b"/a?b",
+    b"/x%20y",
+    b"/caf\xc3\xa9",
+    b"/caf\xff",
+    b"/\xef\xbf\xbdreal",
+    b"/a*b",
+    b"/[x]",
+    b"",
+];
+
+const BODIES: &[&str] = &[
+    "Hello World from the Shop",
+    "{\"message\":\"Stack Trace follows\",\"user_id\":42}",
+    "user_id=42&pass=Hunter2",
+    "caf\u{e9} \u{c9}T\u{c9} na\u{ef}ve",
+    "line one\nline two",
+    "",
+    "login token=abc123",
+    "zz",
+    "\u{FFFD} replacement",
+];
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffff_u32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+/// A gzip member holding `data` in stored deflate blocks.
+fn gzip(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+    if data.is_empty() {
+        out.extend_from_slice(&[1, 0, 0, 0xff, 0xff]);
+    }
+    let mut chunks = data.chunks(65_535).peekable();
+    while let Some(chunk) = chunks.next() {
+        out.push(u8::from(chunks.peek().is_none()));
+        let len = u16::try_from(chunk.len()).expect("chunk");
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(chunk);
+    }
+    out.extend_from_slice(&crc32(data).to_le_bytes());
+    out.extend_from_slice(&u32::try_from(data.len()).expect("len").to_le_bytes());
+    out
+}
+
+/// A body and the headers it needs: plain text, gzip, an unknown coding,
+/// binary, large (a blob file), truncated.
+fn random_body(rng: &mut Rng, headers: &mut Headers) -> Option<Body> {
+    let text = rng.pick(BODIES).as_bytes().to_vec();
+    let mut body = match rng.below(10) {
+        0 => return None,
+        1 => {
+            headers.push("Content-Encoding", "gzip");
+            Body::complete_bytes(gzip(&text))
+        }
+        2 => {
+            headers.push("Content-Encoding", "compress");
+            Body::complete_bytes(text)
+        }
+        3 => {
+            let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+            png.extend_from_slice(b" binary-only-word Hello World");
+            Body::complete_bytes(png)
+        }
+        4 if rng.chance(15) => {
+            let mut big = b"start ".to_vec();
+            big.resize(300 * 1024, b'q');
+            big.extend_from_slice(b" needle-at-the-end");
+            Body::complete_bytes(big)
+        }
+        5 => {
+            let mut b = Body::complete_bytes(text);
+            b.completeness = teapot_core::flow::Completeness::Truncated;
+            b.observed_len = Some(b.captured_len + 5000);
+            b
+        }
+        6 => {
+            headers.push("Content-Encoding", "identity");
+            Body::complete_bytes(text)
+        }
+        _ => Body::complete_bytes(text),
+    };
+    if rng.chance(20) {
+        body.observed_len = None;
+    }
+    Some(body)
+}
+
+fn random_flow(rng: &mut Rng) -> Flow {
+    let start = T0 + time::Duration::milliseconds(i64::try_from(rng.below(100_000)).expect("ms"));
+    let destination = (!rng.chance(12)).then(|| Destination {
+        scheme: if rng.chance(50) {
+            Scheme::Https
+        } else {
+            Scheme::Http
+        },
+        host: (*rng.pick(HOSTS)).to_owned(),
+        port: *rng.pick(&[80, 443, 8080, 8443]),
+    });
+    let mut req_headers = Headers::default();
+    if rng.chance(85) {
+        let host = rng.pick(HOSTS);
+        if rng.chance(30) {
+            req_headers.push("Host", format!("{host}:8443"));
+        } else {
+            req_headers.push("Host", *host);
+        }
+    }
+    for (name, value) in [
+        ("Authorization", &b"Bearer abc123"[..]),
+        ("Cookie", b"sid=ZZtop99"),
+        ("Content-Type", b"application/json"),
+        ("X-Trace", b"Alpha-Beta-Gamma"),
+        ("User-Agent", b"Mozilla/5.0 login"),
+        ("Accept", b"*/*"),
+        ("X-Bin", b"\xff\xfeab"),
+        ("authorization", b"Basic eHl6"),
+    ] {
+        if rng.chance(25) {
+            req_headers.push(name, value);
+        }
+    }
+    let target: Vec<u8> = match rng.below(12) {
+        0 => {
+            let host = rng.pick(HOSTS);
+            format!("https://{host}:8443/Path/To?Query=Value").into_bytes()
+        }
+        1 => b"*".to_vec(),
+        2 => b"example.com:443".to_vec(),
+        _ => rng.pick(PATHS).to_vec(),
+    };
+    let method = *rng.pick(&[
+        "GET", "POST", "post", "PUT", "DELETE", "HEAD", "GeT", "OPTIONS",
+    ]);
+    let line = (!rng.chance(5)).then(|| RequestLine {
+        method: WireBytes::from(method),
+        target: WireBytes(target),
+        version: HttpVersion::Http11,
+    });
+    let req_body = random_body(rng, &mut req_headers);
+    let request = Request {
+        line,
+        headers: req_headers,
+        body: req_body,
+        trailers: None,
+        raw_head: WireBytes::from("GET / HTTP/1.1\r\n\r\n"),
+        anomalies: Vec::new(),
+        timing: Timing::starting(start),
+    };
+
+    let mut state = *rng.pick(&[
+        FlowState::Complete,
+        FlowState::Complete,
+        FlowState::Complete,
+        FlowState::Error,
+        FlowState::Interrupted,
+        FlowState::Malformed,
+        FlowState::Live,
+        FlowState::Intercepted,
+    ]);
+    let response = (!rng.chance(15)).then(|| {
+        let mut headers = Headers::default();
+        let content_type: Option<&[u8]> = *rng.pick(&[
+            Some(&b"application/json"[..]),
+            Some(b"Application/JSON; charset=utf-8"),
+            Some(b"text/html"),
+            Some(b"image/png"),
+            Some(b"; charset=x"),
+            Some(b"\xffbad/type"),
+            None,
+        ]);
+        if let Some(ct) = content_type {
+            headers.push("Content-Type", ct);
+        }
+        if rng.chance(20) {
+            headers.push("Set-Cookie", "session=abc; HttpOnly");
+        }
+        if rng.chance(15) {
+            headers.push("Upgrade", "WebSocket");
+        }
+        if rng.chance(20) {
+            headers.push("Server", "nginx STACK");
+        }
+        let status = *rng.pick(&[101, 200, 200, 204, 301, 404, 500, 503]);
+        let line = (!rng.chance(5)).then(|| StatusLine {
+            version: HttpVersion::Http11,
+            status,
+            reason: WireBytes::from("Reason"),
+        });
+        let body = random_body(rng, &mut headers);
+        // The store records a body's end only with the body: a response
+        // without a body section keeps no end time (bn-2m6 gap, see the
+        // report), so none is generated for it.
+        let body_done = body.as_ref().and_then(|_| {
+            let after: &[i64] = &[
+                0,
+                1,
+                999,
+                1_000_000,
+                1_500_000_000,
+                2_000_000_000,
+                2_000_001_000,
+                30_000_000_000,
+            ];
+            (!rng.chance(10)).then(|| start + time::Duration::nanoseconds(*rng.pick(after)))
+        });
+        Response {
+            line,
+            headers,
+            body,
+            trailers: None,
+            raw_head: WireBytes::from("HTTP/1.1 200 OK\r\n\r\n"),
+            anomalies: Vec::new(),
+            timing: Timing {
+                start,
+                headers_done: Some(start),
+                body_done,
+            },
+        }
+    });
+    if response.is_none() && state == FlowState::Complete {
+        state = FlowState::Error;
+    }
+    let error =
+        (state == FlowState::Error && rng.chance(70)).then(|| "upstream refused".to_owned());
+    let mut tags = BTreeSet::new();
+    for tag in ["todo", "TODO", "Review", "x_y", "50%", "star*"] {
+        if rng.chance(12) {
+            tags.insert(tag.to_owned());
+        }
+    }
+    let session =
+        (*rng.pick(&[None, None, Some("admin"), Some("Admin"), Some("user")])).map(str::to_owned);
+    let websocket = rng.chance(8).then(|| {
+        vec![WsMessage {
+            seq: 0,
+            direction: WsDirection::ClientToServer,
+            opcode: WsOpcode::Text,
+            payload: Body::complete_bytes(b"ws hello".to_vec()),
+            at: start,
+        }]
+    });
+    let mut connection = ConnectionFacts::default();
+    if rng.chance(20) {
+        connection.client_tls = Some(TlsFacts {
+            version: "TLSv1_3".to_owned(),
+            cipher: "TLS13_AES_128_GCM_SHA256".to_owned(),
+            sni: Some("example.com".to_owned()),
+            alpn: None,
+        });
+    }
+    Flow {
+        id: FlowId(0),
+        state,
+        origin: *rng.pick(&[
+            Origin::Proxy,
+            Origin::Proxy,
+            Origin::Replay,
+            Origin::Scan,
+            Origin::Fuzz,
+        ]),
+        parent: None,
+        provenance: Provenance::Relayed,
+        destination,
+        connection,
+        request,
+        request_sent: None,
+        response,
+        response_sent: None,
+        tunnel: None,
+        websocket,
+        error,
+        annotations: Annotations {
+            tags,
+            note: None,
+            session,
+        },
+    }
+}
+
+/// A store with random flows in three groups: indexed, written after the
+/// indexer stopped (not indexed), and live or intercepted ones in both.
+struct World {
+    _tmp: tempfile::TempDir,
+    dir: ProjectDir,
+    _acquired: Acquired,
+    writer: Writer,
+    flows: Vec<(FlowId, Flow)>,
+}
+
+impl World {
+    fn reader(&self) -> FlowReader {
+        FlowReader::open(&self.dir).expect("reader")
+    }
+
+    /// The evaluator's answer over the in-memory flows, ascending.
+    fn want(&self, filter: &Filter) -> Vec<FlowId> {
+        let matcher = Matcher::new(filter);
+        self.flows
+            .iter()
+            .filter(|(_, f)| matcher.matches_default(f))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+}
+
+fn world(seed: u64, indexed_flows: usize, unindexed_flows: usize) -> World {
+    let (tmp, dir, acquired) = project();
+    let writer = start_writer(&dir, &acquired);
+    let tx = writer.sender();
+    let mut rng = Rng(seed);
+    let mut flows = Vec::new();
+    {
+        let indexer = start_indexer(&dir, &acquired, &writer);
+        for _ in 0..indexed_flows {
+            let flow = random_flow(&mut rng);
+            flows.push((store(&tx, &flow), flow));
+        }
+        indexed(&writer, &indexer);
+    }
+    for _ in 0..unindexed_flows {
+        let flow = random_flow(&mut rng);
+        flows.push((store(&tx, &flow), flow));
+    }
+    committed(&writer);
+    World {
+        _tmp: tmp,
+        dir,
+        _acquired: acquired,
+        writer,
+        flows,
+    }
+}
+
+fn parse(src: &str) -> Filter {
+    teapot_core::filter::parse(src).unwrap_or_else(|e| panic!("{src}: {e:?}"))
+}
+
+fn all_ids(reader: &FlowReader, filter: &Filter, order: Order) -> Vec<FlowId> {
+    let page = reader
+        .list(
+            filter,
+            &ListOptions {
+                order,
+                limit: MAX_LIMIT,
+                ..ListOptions::default()
+            },
+        )
+        .expect("list");
+    assert!(page.scan.stopped.is_none(), "stopped: {:?}", page.scan);
+    assert!(
+        reader.connection().is_autocommit(),
+        "a read transaction outlived the call"
+    );
+    page.flows.iter().map(|s| s.id).collect()
+}
+
+/// The query's answer for `src` against the evaluator's: a full list both
+/// ways, a count, and a paged walk.
+fn check(world: &World, reader: &FlowReader, src: &str, paged: bool) {
+    let filter = parse(src);
+    let want = world.want(&filter);
+    let mut got = all_ids(reader, &filter, Order::OldestFirst);
+    assert_eq!(got, want, "filter {src:?} (oldest first)");
+    got = all_ids(reader, &filter, Order::NewestFirst);
+    got.reverse();
+    assert_eq!(got, want, "filter {src:?} (newest first)");
+    let count = reader.count(&filter, ScanLimits::default()).expect("count");
+    assert!(count.complete, "{src}: {count:?}");
+    assert_eq!(count.matched, want.len() as u64, "count of {src:?}");
+    assert_eq!(count.at_most, count.matched);
+    assert!(reader.connection().is_autocommit());
+    if paged {
+        let mut seen = Vec::new();
+        let mut after = None;
+        loop {
+            let page = reader
+                .list(
+                    &filter,
+                    &ListOptions {
+                        after,
+                        limit: 7,
+                        order: Order::OldestFirst,
+                        ..ListOptions::default()
+                    },
+                )
+                .expect("page");
+            seen.extend(page.flows.iter().map(|s| s.id));
+            match page.next {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(seen, want, "paged {src:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Differential tests.
+
+/// The plan 6.4 examples, every operator, and the edge cases earlier bones
+/// flagged: subdomain hosts, segment-boundary paths, `?` literal and `*` the
+/// only wildcard, content-type case, `time:` units, `is:replay` origin only,
+/// short and long needles, needles with a newline or U+FFFD.
+const EXAMPLES: &[&str] = &[
+    // Plan 6.4, as written.
+    "login",
+    "host:api.example.com",
+    "status:5xx",
+    "status:>=400",
+    "method:post",
+    "path:/admin/*",
+    "req.header:authorization",
+    "req.header:content-type=json",
+    "res.body:\"stack trace\"",
+    "body~/user_id=\\d+/",
+    "type:json",
+    "size:>1mb",
+    "time:>2s",
+    "is:intercepted",
+    "is:replay",
+    "has:finding",
+    "tag:todo",
+    "session:admin",
+    "in:scope",
+    "login host:api.example.com",
+    "login or host:api.example.com",
+    "-login",
+    "not login",
+    "(status:5xx or method:post) not is:replay",
+    // Hosts: subdomains, case, trailing dots, globs, no destination.
+    "host:example.com",
+    "host:EXAMPLE.com.",
+    "host:Example.COM",
+    "host:.",
+    "host:*.example.com",
+    "host:*example.com",
+    "host:api.*",
+    "host:*",
+    "host:*.example.com.",
+    "host:caf\u{e9}.example",
+    "host:\"::1\"",
+    "host~/^api\\./",
+    "not host:example.com",
+    // Paths: segment boundary, case, literal `?`, `*`, lossy bytes.
+    "path:/admin",
+    "path:/admin/",
+    "path:/Admin",
+    "path:/",
+    "path:/a?b",
+    "path:/a*",
+    "path:/a?*",
+    "path:\"/[x]\"",
+    "path:*",
+    "path:/caf\u{e9}",
+    "path:\"/\u{FFFD}real\"",
+    "path:*\u{FFFD}*",
+    "path~/admin/i",
+    "not path:/admin",
+    "url:login",
+    "url:Path/To",
+    "url:https://*",
+    "url:*?Query=Value",
+    "url:ab",
+    "url~/8443/",
+    "scheme:https",
+    "scheme:HTTP",
+    "scheme:h*",
+    "port:443",
+    "port:>1024",
+    "not port:80",
+    // Content types: case, parameters, empty media type, lossy.
+    "type:JSON",
+    "type:application/json",
+    "type:\"\"",
+    "type:*",
+    "type:*/json",
+    "type:image/*",
+    "type:bad",
+    "type~/JSON/",
+    "not type:json",
+    // Status, method, sizes, time units.
+    "status:200",
+    "status:101",
+    "status:<300",
+    "status:1xx",
+    "not status:200",
+    "method:get",
+    "method:GeT",
+    "not method:get",
+    "size:0",
+    "size:>0",
+    "size:<=10",
+    "req.size:0",
+    "req.size:>20",
+    "res.size:>=300kb",
+    "not size:0",
+    "time:2s",
+    "time:>=2s",
+    "time:<1us",
+    "time:1us",
+    "time:<=1ms",
+    "time:1500ms",
+    "time:>1s time:<5s",
+    "not time:>1ms",
+    // Headers, bodies, bare words and the index's edge cases.
+    "header:authorization",
+    "header:authorization=basic",
+    "res.header:server=stack",
+    "header:set-cookie",
+    "header:x-bin=ab",
+    "header:te",
+    "header:content-type=js",
+    "not header:authorization",
+    "body:\"stack trace\"",
+    "body:hello",
+    "req.body:hunter2",
+    "res.body:needle-at-the-end",
+    "body:binary-only-word",
+    "body:\"line one\nline two\"",
+    "body:\"\u{FFFD}\"",
+    "body:zz",
+    "body:\"\"",
+    "res.body~/STACK/i",
+    "req.body~/^$/",
+    "not body:hello",
+    "hello",
+    "WORLD",
+    "\"hello world\"",
+    "abc123",
+    "zz",
+    "\"\"",
+    "binary-only-word",
+    "needle-at-the-end",
+    "caf\u{e9}",
+    "\u{c9}t\u{c9}",
+    "\"one\nline\"",
+    "\u{FFFD}",
+    "sid=zztop99",
+    "not hello",
+    // Flags, tags, sessions.
+    "is:websocket",
+    "is:error",
+    "is:tls",
+    "is:noise",
+    "not is:tls",
+    "has:response",
+    "has:body",
+    "has:cookie",
+    "not has:cookie",
+    "tag:TODO",
+    "tag:t*",
+    "tag:x_y",
+    "tag:x?y",
+    "tag:50%",
+    "tag:\"star*\"",
+    "session:ADMIN",
+    "session:a*",
+    "not session:admin",
+    // Grouping and negation deep in a tree.
+    "not (login or not (status:200 and type:json))",
+    "(host:example.com -path:/admin) or (is:replay and not body:hello)",
+    "not (not (not header:authorization))",
+];
+
+#[test]
+fn every_example_returns_the_evaluators_set() {
+    let world = world(0x5eed_0001, 120, 50);
+    let reader = world.reader();
+    for src in EXAMPLES {
+        check(&world, &reader, src, false);
+    }
+    check(&world, &reader, "", true);
+    check(&world, &reader, "login or status:5xx", true);
+}
+
+/// A random filter from the grammar: terms from a vocabulary that hits what
+/// the flows hold and its edges, combined with and, or, not, `-` and
+/// parentheses.
+fn filter_strategy() -> impl Strategy<Value = String> {
+    let value = prop_oneof![
+        Just("example.com"),
+        Just("api.example.com"),
+        Just("*.example.com"),
+        Just("API.*"),
+        Just("/admin"),
+        Just("/admin/*"),
+        Just("/a?b"),
+        Just("/Admin"),
+        Just("login"),
+        Just("json"),
+        Just("JSON"),
+        Just("*"),
+        Just("ab"),
+        Just("hello"),
+        Just("\"stack trace\""),
+        Just("todo"),
+        Just("t*"),
+        Just("admin"),
+        Just("x"),
+        Just("\"\""),
+        Just("caf\u{e9}"),
+    ];
+    let field = prop_oneof![
+        Just("host"),
+        Just("path"),
+        Just("url"),
+        Just("type"),
+        Just("scheme"),
+        Just("body"),
+        Just("req.body"),
+        Just("res.body"),
+        Just("tag"),
+        Just("session"),
+    ];
+    let leaf = prop_oneof![
+        (field, value.clone()).prop_map(|(f, v)| format!("{f}:{v}")),
+        value.prop_map(str::to_owned),
+        prop_oneof![
+            Just("status:200"),
+            Just("status:5xx"),
+            Just("status:>=400"),
+            Just("status:<200"),
+            Just("method:get"),
+            Just("method:post"),
+            Just("port:443"),
+            Just("port:<1000"),
+            Just("size:0"),
+            Just("size:>20"),
+            Just("req.size:>0"),
+            Just("time:>1s"),
+            Just("time:<=1ms"),
+            Just("time:2s"),
+            Just("header:authorization"),
+            Just("header:cookie=sid"),
+            Just("res.header:upgrade=websocket"),
+            Just("is:replay"),
+            Just("is:intercepted"),
+            Just("is:error"),
+            Just("is:websocket"),
+            Just("is:tls"),
+            Just("has:response"),
+            Just("has:body"),
+            Just("has:cookie"),
+            Just("in:scope"),
+            Just("host~/^api/"),
+            Just("body~/user_id=\\d+/"),
+            Just("path~/ADMIN/i"),
+        ]
+        .prop_map(str::to_owned),
+    ];
+    leaf.prop_recursive(4, 24, 3, |inner| {
+        prop_oneof![
+            prop::collection::vec(inner.clone(), 2..4).prop_map(|v| v.join(" ")),
+            prop::collection::vec(inner.clone(), 2..4).prop_map(|v| v.join(" or ")),
+            inner.clone().prop_map(|a| format!("not {a}")),
+            inner.clone().prop_map(|a| format!("-({a})")),
+            inner.prop_map(|a| format!("({a})")),
+        ]
+    })
+}
+
+#[test]
+fn random_filters_over_random_flows_equal_the_evaluator() {
+    let world = world(0x5eed_0002, 110, 40);
+    let reader = world.reader();
+    let config = Config {
+        cases: 600,
+        failure_persistence: None,
+        ..Config::default()
+    };
+    let mut runner =
+        TestRunner::new_with_rng(config, TestRng::deterministic_rng(RngAlgorithm::ChaCha));
+    let parsed = std::cell::Cell::new(0_u32);
+    runner
+        .run(&filter_strategy(), |src| {
+            let Ok(filter) = teapot_core::filter::parse(&src) else {
+                return Ok(());
+            };
+            parsed.set(parsed.get() + 1);
+            let want = world.want(&filter);
+            let got = all_ids(&reader, &filter, Order::OldestFirst);
+            prop_assert_eq!(&got, &want, "filter {:?}", src);
+            let count = reader.count(&filter, ScanLimits::default()).expect("count");
+            prop_assert!(count.complete);
+            prop_assert_eq!(count.matched, want.len() as u64, "count {:?}", src);
+            Ok(())
+        })
+        .expect("differential");
+    assert!(parsed.get() > 400, "only {} filters parsed", parsed.get());
+}
+
+#[test]
+fn reading_a_flow_back_gives_what_was_stored() {
+    let world = world(0x5eed_0003, 30, 10);
+    let reader = world.reader();
+    for (id, original) in &world.flows {
+        let got = reader.get(*id).expect("get").expect("exists");
+        assert_eq!(got.state, original.state);
+        assert_eq!(got.origin, original.origin);
+        assert_eq!(got.destination, original.destination);
+        assert_eq!(got.connection, original.connection);
+        assert_eq!(got.annotations, original.annotations);
+        assert_eq!(got.error, original.error);
+        assert_eq!(got.request.line, original.request.line);
+        assert_eq!(got.request.headers, original.request.headers);
+        assert_eq!(got.request.raw_head, original.request.raw_head);
+        assert_eq!(
+            got.response
+                .as_ref()
+                .map(|r| (&r.line, &r.headers, &r.timing.body_done)),
+            original
+                .response
+                .as_ref()
+                .map(|r| (&r.line, &r.headers, &r.timing.body_done))
+        );
+        assert_eq!(
+            got.websocket.as_ref().map(Vec::len),
+            original.websocket.as_ref().map(Vec::len)
+        );
+        // Bodies come back as references with the same lengths, and their
+        // bytes through read_body.
+        for (kind, stored, orig) in [
+            (
+                MessageKind::Request,
+                got.request.body.as_ref(),
+                original.request.body.as_ref(),
+            ),
+            (
+                MessageKind::Response,
+                got.response.as_ref().and_then(|r| r.body.as_ref()),
+                original.response.as_ref().and_then(|r| r.body.as_ref()),
+            ),
+        ] {
+            assert_eq!(stored.map(|b| b.captured_len), orig.map(|b| b.captured_len));
+            let Some(orig) = orig else { continue };
+            assert!(matches!(stored.map(|b| &b.content), Some(BodyRef::Hash(_))));
+            let BodyRef::Bytes(bytes) = &orig.content else {
+                unreachable!("generated bodies are inline");
+            };
+            let read = reader
+                .read_body(
+                    *id,
+                    kind,
+                    BodyRead {
+                        decode: false,
+                        max_bytes: MAX_BODY_READ,
+                    },
+                )
+                .expect("read")
+                .expect("body");
+            assert_eq!(read.bytes, bytes.as_bytes());
+            assert!(!read.cut);
+            assert_eq!(read.completeness, orig.completeness);
+            let small = reader
+                .read_body(
+                    *id,
+                    kind,
+                    BodyRead {
+                        decode: false,
+                        max_bytes: 3,
+                    },
+                )
+                .expect("read")
+                .expect("body");
+            assert_eq!(small.bytes.len(), bytes.as_bytes().len().min(3));
+            assert_eq!(small.cut, bytes.as_bytes().len() > 3);
+        }
+        assert!(reader.connection().is_autocommit());
+    }
+    assert!(reader.get(FlowId(999_999)).expect("get").is_none());
+}
+
+#[test]
+fn bodies_are_decoded_on_request_and_bounded() {
+    let (_tmp, dir, acquired) = project();
+    let writer = start_writer(&dir, &acquired);
+    let tx = writer.sender();
+    let mut rng = Rng(7);
+    let mut flow = random_flow(&mut rng);
+    let mut headers = Headers::default();
+    headers.push("Content-Encoding", "gzip");
+    let text = "Hello gzip world ".repeat(100);
+    flow.response = Some(Response {
+        line: None,
+        headers,
+        body: Some(Body::complete_bytes(gzip(text.as_bytes()))),
+        trailers: None,
+        raw_head: WireBytes::default(),
+        anomalies: Vec::new(),
+        timing: Timing::starting(T0),
+    });
+    let id = store(&tx, &flow);
+    committed(&writer);
+    let reader = FlowReader::open(&dir).expect("reader");
+    let decoded = reader
+        .read_body(
+            id,
+            MessageKind::Response,
+            BodyRead {
+                decode: true,
+                max_bytes: MAX_BODY_READ,
+            },
+        )
+        .expect("read")
+        .expect("body");
+    assert_eq!(decoded.bytes, text.as_bytes());
+    assert!(!decoded.cut);
+    assert!(matches!(decoded.decoding, Decoding::Decoded { .. }));
+    let cut = reader
+        .read_body(
+            id,
+            MessageKind::Response,
+            BodyRead {
+                decode: true,
+                max_bytes: 10,
+            },
+        )
+        .expect("read")
+        .expect("body");
+    assert_eq!(cut.bytes, &text.as_bytes()[..10]);
+    assert!(cut.cut, "a decode stopped at the limit is cut");
+    let raw = reader
+        .read_body(id, MessageKind::Response, BodyRead::default())
+        .expect("read")
+        .expect("body");
+    assert_eq!(raw.bytes, gzip(text.as_bytes()));
+    assert_eq!(raw.decoding, Decoding::AsStored);
+    assert!(matches!(
+        reader.read_body(
+            id,
+            MessageKind::Response,
+            BodyRead {
+                decode: false,
+                max_bytes: MAX_BODY_READ + 1
+            }
+        ),
+        Err(QueryError::BadOption(_))
+    ));
+    assert!(
+        reader
+            .read_body(id, MessageKind::ResponseSent, BodyRead::default())
+            .expect("read")
+            .is_none()
+    );
+    drop(writer);
+}
+
+// ---------------------------------------------------------------------------
+// Bounded work.
+
+#[test]
+fn a_residual_scan_stops_at_its_limit_and_says_so_and_resumes_exactly() {
+    let world = world(0x5eed_0004, 0, 60);
+    let reader = world.reader();
+    // Nothing is indexed, so every row of a bare-word search is decided in
+    // memory.
+    let filter = parse("hello or status:404");
+    let want = world.want(&filter);
+    assert!(want.len() > 3, "{want:?}");
+    let scan = ScanLimits {
+        flows: 5,
+        ..ScanLimits::default()
+    };
+    let mut seen = Vec::new();
+    let mut after = None;
+    let mut stops = 0;
+    loop {
+        let page = reader
+            .list(
+                &filter,
+                &ListOptions {
+                    after,
+                    limit: 1000,
+                    order: Order::OldestFirst,
+                    scan,
+                    ..ListOptions::default()
+                },
+            )
+            .expect("page");
+        assert!(page.scan.checked_in_memory <= 5);
+        if page.scan.stopped.is_some() {
+            stops += 1;
+            assert_eq!(page.scan.stopped, Some(Stop::FlowLimit));
+            assert!(page.next.is_some(), "a stopped page says where to resume");
+        }
+        seen.extend(page.flows.iter().map(|s| s.id));
+        match page.next {
+            Some(next) => after = Some(next),
+            None => break,
+        }
+    }
+    assert!(stops > 3, "{stops}");
+    assert_eq!(seen, want);
+
+    let count = reader.count(&filter, scan).expect("count");
+    assert!(!count.complete);
+    assert_eq!(count.scan.stopped, Some(Stop::FlowLimit));
+    assert!(count.matched <= want.len() as u64 && want.len() as u64 <= count.at_most);
+    let full = reader.count(&filter, ScanLimits::default()).expect("count");
+    assert!(full.complete);
+    assert_eq!(full.matched, want.len() as u64);
+
+    assert!(matches!(
+        reader.list(
+            &filter,
+            &ListOptions {
+                limit: 0,
+                ..ListOptions::default()
+            }
+        ),
+        Err(QueryError::BadOption(_))
+    ));
+    assert!(matches!(
+        reader.count(
+            &filter,
+            ScanLimits {
+                flows: 1,
+                body_bytes: 10
+            }
+        ),
+        Err(QueryError::BadOption(_))
+    ));
+}
+
+#[test]
+fn cursors_print_and_parse_back_and_hostile_ones_are_refused() {
+    for c in [
+        Cursor {
+            key: 412,
+            id: FlowId(412),
+        },
+        Cursor {
+            key: -1,
+            id: FlowId(7),
+        },
+        Cursor {
+            key: 25_000_000,
+            id: FlowId(9),
+        },
+    ] {
+        assert_eq!(c.to_string().parse::<Cursor>().expect("parse"), c);
+    }
+    for bad in [
+        "",
+        "x",
+        "1:",
+        ":1",
+        "1:-2",
+        "0",
+        "1:0",
+        "--1:2",
+        "1:2:3",
+        &"9".repeat(60),
+    ] {
+        assert!(bad.parse::<Cursor>().is_err(), "{bad:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Paging under concurrent capture.
+
+#[test]
+fn pages_return_every_row_once_while_flows_are_being_captured() {
+    let world = world(0x5eed_0005, 80, 20);
+    let base: Vec<(FlowId, Flow)> = world.flows.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let inserter = {
+        let tx = world.writer.sender();
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let mut rng = Rng(99);
+            let mut n = 0_u32;
+            while !stop.load(AtomicOrdering::Relaxed) && n < 2000 {
+                store(&tx, &random_flow(&mut rng));
+                n += 1;
+                if n.is_multiple_of(10) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            n
+        })
+    };
+    let reader = world.reader();
+    for (src, sort) in [
+        ("", SortKey::Id),
+        ("method:get or login", SortKey::Id),
+        ("has:response", SortKey::Size),
+        ("not status:404", SortKey::Status),
+    ] {
+        let filter = parse(src);
+        let matcher = Matcher::new(&filter);
+        let base_matches: HashSet<FlowId> = base
+            .iter()
+            .filter(|(_, f)| matcher.matches_default(f) && f.state.is_final())
+            .map(|(id, _)| *id)
+            .collect();
+        for order in [Order::NewestFirst, Order::OldestFirst] {
+            let mut seen = Vec::new();
+            let mut after = None;
+            let mut pages = 0;
+            loop {
+                let page = reader
+                    .list(
+                        &filter,
+                        &ListOptions {
+                            after,
+                            limit: 9,
+                            sort,
+                            order,
+                            ..ListOptions::default()
+                        },
+                    )
+                    .expect("page");
+                pages += 1;
+                seen.extend(page.flows.iter().map(|s| s.id));
+                match page.next {
+                    Some(next) if pages < 2000 => after = Some(next),
+                    _ => break,
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let unique: HashSet<FlowId> = seen.iter().copied().collect();
+            assert_eq!(
+                unique.len(),
+                seen.len(),
+                "{src} {sort:?} {order:?}: a row came twice"
+            );
+            for id in &base_matches {
+                assert!(
+                    unique.contains(id),
+                    "{src} {sort:?} {order:?}: {id} missing"
+                );
+            }
+            if order == Order::NewestFirst && sort == SortKey::Id {
+                // New flows have higher ids than the first page: none appear.
+                let first = base.iter().map(|(id, _)| *id).max().expect("flows");
+                let newest_seen = seen.first().copied().unwrap_or(FlowId(0));
+                assert!(seen.iter().all(|id| *id <= newest_seen));
+                assert!(newest_seen >= first || base_matches.is_empty());
+            }
+        }
+    }
+    stop.store(true, AtomicOrdering::Relaxed);
+    let written = inserter.join().expect("inserter");
+    assert!(written > 0);
+}
+
+// ---------------------------------------------------------------------------
+// Hostile filter text.
+
+#[test]
+fn injection_attempts_in_every_field_are_inert() {
+    let world = world(0x5eed_0006, 20, 5);
+    let reader = world.reader();
+    let before: i64 = reader
+        .connection()
+        .query_row("SELECT count(*) FROM flows", [], |r| r.get(0))
+        .expect("count");
+    let hostile = [
+        "zq9'; DROP TABLE flows; --",
+        "zq9\" OR 1=1 --",
+        "zq9') OR ('1'='1",
+        "zq9%_\\*",
+        "zq9\") UNION SELECT sql FROM sqlite_schema --",
+        "zq9 NEAR(\"a\" \"b\") OR *",
+        "zq9}: {url",
+    ];
+    let fields = [
+        "",
+        "host:",
+        "path:",
+        "url:",
+        "type:",
+        "scheme:",
+        "tag:",
+        "session:",
+        "body:",
+        "req.body:",
+        "res.body:",
+        "header:x-zq9=",
+        "header:",
+    ];
+    let mut ran = 0;
+    for value in hostile {
+        let quoted = format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""));
+        for field in fields {
+            let src = format!("{field}{quoted}");
+            let Ok(filter) = teapot_core::filter::parse(&src) else {
+                continue;
+            };
+            let compiled = crate::filter_sql::compile(&filter);
+            let (sql, _) = list_sql(&compiled, &ListOptions::default());
+            for text in [compiled.statement_text(), sql] {
+                assert!(
+                    !text.contains("zq9"),
+                    "{src}: value in the statement: {text}"
+                );
+                assert!(!text.contains("DROP"), "{src}: {text}");
+            }
+            assert_eq!(
+                all_ids(&reader, &filter, Order::OldestFirst),
+                world.want(&filter),
+                "{src}"
+            );
+            reader.count(&filter, ScanLimits::default()).expect("count");
+            ran += 1;
+        }
+        // Numbers and methods are typed by the parser; a hostile method is a
+        // parse error, never SQL.
+        assert!(teapot_core::filter::parse(&format!("method:\"{value}\"")).is_err());
+    }
+    assert!(ran >= 60, "{ran}");
+    let after: i64 = reader
+        .connection()
+        .query_row("SELECT count(*) FROM flows", [], |r| r.get(0))
+        .expect("count");
+    assert_eq!(before, after);
+}
+
+// ---------------------------------------------------------------------------
+// Query plans.
+
+fn plan(reader: &FlowReader, src: &str) -> Vec<String> {
+    let compiled = crate::filter_sql::compile(&parse(src));
+    let (sql, params) = list_sql(&compiled, &ListOptions::default());
+    let mut stmt = reader
+        .connection()
+        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .expect("explain");
+    let mut rows = bind(&mut stmt, &params).expect("plan");
+    let mut out = Vec::new();
+    while let Some(r) = rows.next().expect("row") {
+        out.push(r.get::<_, String>(3).expect("detail"));
+    }
+    out
+}
+
+#[test]
+fn common_filters_use_an_index_not_a_full_scan() {
+    let world = world(0x5eed_0007, 40, 0);
+    let reader = world.reader();
+    for (src, index) in [
+        ("host:api.example.com", "flows_host_rev"),
+        ("host:api.*", "flows_host"),
+        ("host:*.example.com", "flows_host_rev"),
+        ("status:500", "flows_status"),
+        ("status:5xx", "flows_status"),
+        ("status:>=400", "flows_status"),
+        ("method:post", "flows_method"),
+        ("time:>1s time:<5s", "flows_duration"),
+        ("time:>2s", "flows_duration"),
+        ("path:/admin", "flows_path"),
+        ("is:intercepted", "flows_state"),
+        ("is:replay", "flows_origin"),
+        ("host:api.example.com status:5xx", "INDEX"),
+    ] {
+        let plan = plan(&reader, src);
+        let text = plan.join("\n");
+        assert!(text.contains(index), "{src}: no {index} in\n{text}");
+        assert!(
+            !plan.iter().any(|line| line.starts_with("SCAN flows")),
+            "{src}: full scan in\n{text}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Measurement.
+
+/// A flow of a realistic mix: browsing across a few hosts, and fuzz output
+/// where 80 % of bodies are one of 20 pages.
+fn bench_flow(i: u64) -> Flow {
+    let mut rng = Rng(i);
+    let mut flow = random_flow(&mut rng);
+    let fuzz = i.is_multiple_of(2);
+    let host = [
+        "api.example.com",
+        "www.example.com",
+        "cdn.example.net",
+        "login.example.org",
+    ][usize::try_from(i % 4).expect("small")];
+    flow.destination = Some(Destination {
+        scheme: Scheme::Https,
+        host: host.to_owned(),
+        port: 443,
+    });
+    flow.state = FlowState::Complete;
+    flow.error = None;
+    if let Some(line) = flow.request.line.as_mut() {
+        line.target =
+            WireBytes::from(format!("/api/v1/items/{}?page={}", i % 5000, i % 7).as_str());
+    }
+    let mut headers = Headers::default();
+    headers.push("Content-Type", "text/html");
+    let body = if fuzz && i % 10 < 8 {
+        format!("<html>page {} of the shop</html>", i % 20)
+    } else {
+        format!(
+            "<html>unique {i} {}</html>",
+            "x".repeat(usize::try_from(i % 2000).expect("small"))
+        )
+    };
+    flow.response = Some(Response {
+        line: Some(StatusLine {
+            version: HttpVersion::Http11,
+            status: [200, 200, 200, 404, 500, 302][usize::try_from(i % 6).expect("small")],
+            reason: WireBytes::from("R"),
+        }),
+        headers,
+        body: Some(Body::complete_bytes(body.into_bytes())),
+        trailers: None,
+        raw_head: WireBytes::default(),
+        anomalies: Vec::new(),
+        timing: Timing {
+            start: flow.request.timing.start,
+            headers_done: None,
+            body_done: Some(
+                flow.request.timing.start
+                    + time::Duration::milliseconds(i64::try_from(i % 3000).expect("small")),
+            ),
+        },
+    });
+    flow
+}
+
+#[test]
+#[ignore = "measurement: run in release with --ignored --nocapture"]
+fn bench_list_and_count_at_100k_flows() {
+    const FLOWS: u64 = 100_000;
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/query-bench");
+    std::fs::create_dir_all(root).expect("bench dir");
+    let tmp = tempfile::tempdir_in(root).expect("tempdir");
+    let dir = ProjectDir::new(tmp.path());
+    let acquired = dir.acquire("bench").expect("acquire");
+    let writer = start_writer(&dir, &acquired);
+    let indexer = start_indexer(&dir, &acquired, &writer);
+    let tx = writer.sender();
+    let started = Instant::now();
+    for i in 0..FLOWS {
+        store(&tx, &bench_flow(i));
+    }
+    committed(&writer);
+    let ingest = started.elapsed();
+    indexed(&writer, &indexer);
+    println!(
+        "ingest {FLOWS} flows: {:.1} s; indexed after {:.1} s",
+        ingest.as_secs_f64(),
+        started.elapsed().as_secs_f64()
+    );
+    drop(indexer);
+    let reader = FlowReader::open(&dir).expect("reader");
+    println!(
+        "{:<34} {:>12} {:>12} {:>12} {:>8}",
+        "filter", "list 100", "list 100k", "count", "matches"
+    );
+    for src in [
+        "",
+        "status:5xx",
+        "status:404",
+        "host:api.example.com",
+        "host:*.example.com",
+        "method:post",
+        "time:>1s",
+        "time:>1s time:<2s",
+        "path:/api/v1/items/42",
+        "type:html",
+        "not status:200",
+        "login",
+        "body:\"page 6 of\"",
+        "header:authorization",
+        "url:items/42",
+        "is:replay",
+    ] {
+        let filter = parse(src);
+        let time = |f: &mut dyn FnMut()| {
+            let mut best = Duration::MAX;
+            for _ in 0..3 {
+                let t = Instant::now();
+                f();
+                best = best.min(t.elapsed());
+            }
+            best
+        };
+        let small = time(&mut || {
+            reader.list(&filter, &ListOptions::default()).expect("list");
+        });
+        let mut matches = 0;
+        let big = time(&mut || {
+            matches = reader
+                .list(
+                    &filter,
+                    &ListOptions {
+                        limit: MAX_LIMIT,
+                        scan: ScanLimits {
+                            flows: 200_000,
+                            ..ScanLimits::default()
+                        },
+                        ..ListOptions::default()
+                    },
+                )
+                .expect("list")
+                .flows
+                .len();
+        });
+        let count = time(&mut || {
+            reader
+                .count(
+                    &filter,
+                    ScanLimits {
+                        flows: 200_000,
+                        ..ScanLimits::default()
+                    },
+                )
+                .expect("count");
+        });
+        println!(
+            "{:<34} {:>9.2} ms {:>9.2} ms {:>9.2} ms {:>8}",
+            format!("{src:?}"),
+            small.as_secs_f64() * 1e3,
+            big.as_secs_f64() * 1e3,
+            count.as_secs_f64() * 1e3,
+            matches
+        );
+    }
+    drop(reader);
+    drop(writer);
+}

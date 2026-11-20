@@ -379,9 +379,9 @@ mod tests {
             VALUES (1, '0123456789abcdef0123456789abcdef', 0);
         INSERT INTO blobs (hash, size, inline, created_at)
             VALUES (zeroblob(32), 2, x'6869', 0);
-        INSERT INTO flows (id, state, origin, provenance, started_at, scheme, host, port, method, path, status)
-            VALUES (1, 'complete', 'proxy', 'relayed', 10, 'https', 'in.example', 443, 'GET', '/', 200),
-                   (2, 'error', 'replay', 'originated', 20, 'http', 'out.example', 80, 'POST', '/x', NULL);
+        INSERT INTO flows (id, state, origin, provenance, started_at, scheme, host, host_rev, port, method, path, status)
+            VALUES (1, 'complete', 'proxy', 'relayed', 10, 'https', 'in.example', 'elpmaxe.ni', 443, 'GET', '/', 200),
+                   (2, 'error', 'replay', 'originated', 20, 'http', 'out.example', 'elpmaxe.tuo', 80, 'POST', '/x', NULL);
         INSERT INTO messages (flow_id, kind, method, target, version, headers, raw_head, started_at,
                               body_hash, body_captured, body_observed, body_completeness, body_delivery)
             VALUES (1, 'request', x'474554', x'2f', x'485454502f312e31', x'0100', x'', 10,

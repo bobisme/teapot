@@ -21,8 +21,9 @@
 //!    `res_size`. A message with no body section gets no body records.
 //! 4. [`Record::FlowUpdate`] whenever the destination, connection facts,
 //!    provenance or the live/intercepted state change.
-//! 5. [`Record::FlowEnd`] once: the final state, end time (`duration_ns` is
-//!    computed from it), error text and tunnel summary. Any body still open
+//! 5. [`Record::FlowEnd`] once: the final state, end time, error text and
+//!    tunnel summary. (`duration_ns` is the filter language's `time:`, set
+//!    when the response body ends.) Any body still open
 //!    for the flow is closed as `interrupted`.
 //!
 //! [`Record::WebSocket`], [`Record::Annotate`] and [`Record::Audit`] may come at
