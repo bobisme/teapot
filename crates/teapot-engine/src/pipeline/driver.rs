@@ -359,6 +359,19 @@ impl Exchange {
         self.working.as_ref()
     }
 
+    /// The request as written upstream, once sent (bn-qap: the WebSocket
+    /// handshake check after a `101`).
+    #[must_use]
+    pub const fn sent_request(&self) -> Option<&Request> {
+        self.sent_request.as_ref()
+    }
+
+    /// The response head as received, once read (bn-qap).
+    #[must_use]
+    pub const fn received_response(&self) -> Option<&Response> {
+        self.received_response.as_ref()
+    }
+
     /// The flow's provenance as it stands.
     #[must_use]
     pub const fn provenance(&self) -> &FlowProvenance {
@@ -774,9 +787,11 @@ impl Exchange {
             connection: Some(self.parts.facts.clone()),
             ..FlowChange::default()
         })));
-        let Some(working) = self.working.clone() else {
+        let Some(mut working) = self.working.clone() else {
             return self.fail_closed("connected without a request");
         };
+        // bn-qap: forwarding normalisation, not an edit (plan 6.3).
+        crate::websocket::handshake::strip_extension_offer(&mut working.headers);
         let persistence = if is_upgrade(&working.headers) {
             Persistence::Upgrade
         } else {

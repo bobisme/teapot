@@ -51,13 +51,13 @@ use std::task::Poll;
 
 use teapot_core::flow::{
     Completeness, ConnectionFacts, Delivery, Destination, FlowId, FlowState, Headers, Provenance,
-    Request, Response,
+    Request, Response, WsMessage,
 };
 use teapot_store::budget::CaptureHandle;
 use teapot_store::queue::Sender;
 use teapot_store::record::{
     Annotation, AnnotationChange, BodyChunk, BodyContent, BodyEnd, FlowEnd, FlowStart, FlowUpdate,
-    MessageDone, MessageHead, MessageKind, Record,
+    MessageDone, MessageHead, MessageKind, Record, WsRecord,
 };
 use time::OffsetDateTime;
 
@@ -84,6 +84,9 @@ pub enum CaptureEvent {
     Tag(String),
     /// The flow ended.
     End(FlowFinal),
+    /// A WebSocket message relayed after the `101` (bn-qap); may come after
+    /// [`CaptureEvent::End`], which the switch records.
+    WebSocket(Box<WsMessage>),
 }
 
 /// The end of one body (`teapot_store::record::BodyEnd` without the flow).
@@ -176,6 +179,9 @@ impl CaptureEvent {
                 error: end.error,
                 tunnel: None,
             }),
+            Self::WebSocket(message) => {
+                Record::WebSocket(Box::new(WsRecord::from_message(flow, &message)?))
+            }
         })
     }
 }

@@ -13,7 +13,7 @@
 //! | `Body` | `BodyEnded` |
 //! | `Update`, `Tag` | `Updated`, `Tagged` |
 //! | `End` | `Finished` |
-//! | `Chunk`, `MessageDone` | nothing (not a transition) |
+//! | `Chunk`, `MessageDone`, `WebSocket` | nothing (not a transition) |
 //!
 //! An event that reached the store is published with the store's commit mark,
 //! so the bus holds it until it is readable. One that did not (capture off
@@ -153,7 +153,10 @@ fn transition(event: &CaptureEvent) -> Option<FlowTransition> {
             kind: *kind,
             status: response.line.as_ref().map(|line| line.status),
         },
-        CaptureEvent::Chunk(..) | CaptureEvent::MessageDone(..) => return None,
+        // bn-qap: no bus transition per WebSocket message yet.
+        CaptureEvent::Chunk(..) | CaptureEvent::MessageDone(..) | CaptureEvent::WebSocket(_) => {
+            return None;
+        }
         CaptureEvent::Body(body) => FlowTransition::BodyEnded {
             kind: body.kind,
             completeness: body.completeness,
