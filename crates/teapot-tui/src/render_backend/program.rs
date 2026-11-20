@@ -28,9 +28,11 @@ use std::time::Duration;
 
 use ftui_core::event::Event as FtuiEvent;
 use ftui_render::frame::Frame;
+use ftui_runtime::subscription::Subscription as RuntimeSubscription;
 use ftui_runtime::{App, ScreenMode};
 
 use super::event::{self, Event};
+use super::subscription::{Adapted, Subscription};
 use super::surface::{HitTable, Surface};
 
 /// A teapot screen program. See the module docs.
@@ -54,6 +56,13 @@ pub trait Model: Sized + 'static {
     // bn-3tu: `fn subscriptions(&self) -> Vec<..>` with a default of none,
     // over the `Subscription` type in `subscription.rs`; the adapter's
     // `subscriptions` below forwards it.
+    /// The threads that send this model messages (the engine bridge). Called
+    /// after every `update`; the runtime reconciles by
+    /// [`super::subscription::SubId`], so return the same ids each time
+    /// (see [`super::subscription`]). Default: none.
+    fn subscriptions(&self) -> Vec<Box<dyn Subscription<Self::Msg>>> {
+        Vec::new()
+    }
 }
 
 /// Something for the runtime to do after `init` or `update`.
@@ -201,4 +210,11 @@ impl<M: Model> ftui_runtime::Model for Adapter<M> {
     }
 
     // bn-3tu: `fn subscriptions(&self)` forwarding the model's.
+    fn subscriptions(&self) -> Vec<Box<dyn RuntimeSubscription<Self::Message>>> {
+        self.model
+            .subscriptions()
+            .into_iter()
+            .map(|s| Box::new(Adapted(s)) as Box<dyn RuntimeSubscription<Self::Message>>)
+            .collect()
+    }
 }

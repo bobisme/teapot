@@ -26,9 +26,10 @@ teapot-core.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+# bn-3tu: the bridge reads `flows tail` items (JSON values) from the stream.
+serde_json.workspace = true
 
 # bn-1vd: command arguments and replies are JSON; requests carry a time.
-serde_json.workspace = true
 time.workspace = true
 
 [dev-dependencies]
