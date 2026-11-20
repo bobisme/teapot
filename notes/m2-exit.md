@@ -306,3 +306,50 @@ Follow-ups (parent bn-2nx):
   with no answer.
 
 Fixed here: the quit dialog's "in the background" and the "1 flows" counts.
+
+## Addendum (2026-11-20): what the exit sessions found, fixed before M2 closed
+
+The exit criterion held in both sessions, but the sessions found defects in
+what an operator or an agent is told. These landed after the sessions above
+were recorded, each with tests; the text above describes the binaries as they
+were during the sessions.
+
+- **bn-3akz** (the agent trial's findings): `spent` means units used; a
+  refused request never costs a unit (tested: one replay and five refusals
+  read spent 1, left 19); `flows show` text prints the body that was sent and
+  says which is which; `proxy start --help` says it starts the engine;
+  `intercept queue resume --json` returns the request handed on; next-step
+  lines run as printed; the next step after `flows show` is the redacted HAR
+  export, and the export help states redaction per format (curl and raw stay
+  complete, plan 13); every out-of-scope refusal says the `scope add` fix is
+  right only if the host belongs to the engagement; `flows list` waits for
+  records already captured; refused resumes are counted in the gate's
+  refusals. Not a defect: the first complete flow is
+  `state:complete --order oldest --limit 1` (now a help example).
+- **bn-isq4**: the engine draws units from hallpass in blocks and hallpass
+  spends are final. Units drawn and not used are noted at a clean stop and the
+  next engine for the same pass starts with them; the note is removed durably
+  before the units are usable. With a ceiling of 20, start/stop cycles no
+  longer cost units: exactly 20 sends are possible. Units in hand at a
+  `kill -9` are lost, never used twice. `spent + left` is the total.
+- **bn-19hu**: a replay follows an edited absolute-form target to the new
+  destination (scope and pass judged there), as an intercept edit does, through
+  one shared derivation. A Host-only edit does not move a replay; its refusal
+  says where the request would go. The fix shown is never an entry already in
+  scope and works when followed. `--dry-run` gives the refusal the send would.
+  Open (bn-2nx child): intercept still moves on a Host-only edit; decide one
+  rule in M6.
+- **bn-2u5o**: `flows diff`, the TUI diff and the request editor use an edited
+  flow's request as sent upstream and say so; `flows diff --original` compares
+  what the clients sent.
+- **bn-1rux**: on shutdown (signal or `proxy stop`) a paused request's client
+  gets `502 teapot stopped; nothing was sent` and the flow is recorded so; a
+  paused response is forwarded unchanged.
+- **bn-s1oc** (found by the intercept editor's vessel run, before the exit): a
+  pause reaches an attached TUI at once over the tail stream
+  (`flows tail --intercept`) and the paused flow is a row in the flow table.
+
+Left for later milestones (children of bn-2nx): bn-3gnn (confirm dialog starts
+on Cancel, cut-off refusal lines), bn-2803 (enforcement by default with a
+loopback pass), bn-1nz3 (a rare sandbox-check race), the rest of bn-7121 and
+bn-vqs4, key-to-paint measured on the real binary, and the 80-column cosmetics.
