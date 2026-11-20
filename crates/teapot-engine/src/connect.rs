@@ -3,4 +3,1298 @@
 //!
 //! A tunnel opens only from CONNECT or Upgrade, never from a parse error.
 //!
+//! # Entry point
+//!
+//! The HTTP/1 loop (bn-2g9) reads a request head; when it is a `CONNECT` it
+//! hands the client stream, the request and the bytes it read past the head
+//! (the codec's leftover) to [`serve`], and the connection is this module's
+//! from then on. In order (plan 6.3 step 2, 9.5):
+//!
+//! 1. **The request.** The target must be authority-form `host:port` that
+//!    `teapot_core::names` reads, the version HTTP/1.0 or 1.1, the head
+//!    without framing anomalies, and no body (`Content-Length` other than 0,
+//!    or any `Transfer-Encoding`): bytes after such a head could be body or
+//!    tunnel, so it is refused with a `400` and no tunnel opens.
+//! 2. **The gate**, before anything is answered: the request-level check
+//!    (`Gate::check_request` over `extract_names` of the request) and, with a
+//!    pass attached, the address check of every address the target resolves
+//!    to (`Gate::check_address`); one allowed address is enough. A refusal is
+//!    a `403` naming the rule; a name that does not resolve is a `502`. Both
+//!    are recorded as an `error` flow, and no peer is dialled.
+//! 3. **`200 Connection Established`**, with no header and no body.
+//! 4. **Peek.** The first bytes inside the tunnel (the leftover first, then
+//!    reads within the header timeout) decide: a TLS handshake record
+//!    (`0x16`) goes to interception; an HTTP request line (an upper-case
+//!    method, a space, a target) goes to the HTTP/1 loop as `http`; anything
+//!    else, or nothing within the header timeout (a protocol whose server
+//!    speaks first), becomes a raw tunnel. Every byte read is replayed
+//!    ([`Prefixed`]): the codec's leftover (an early `ClientHello`) and the
+//!    peeked bytes reach the handshake, the loop or the tunnel unchanged.
+//! 5. **Interception** (`tls::intercept`): a leaf minted for the client's
+//!    server name, else the `CONNECT` host (a bare IP gets an IP SAN), ALPN
+//!    `http/1.1`. Then the names are checked again with the server name in
+//!    the connection facts (the `CONNECT` request's `Host` against the SNI is
+//!    a `host-disagrees` conflict; on a pass destination that lists names the
+//!    SNI must be listed): a refusal is a `403` to the first request inside
+//!    the tunnel. The decrypted stream goes to the HTTP/1 loop
+//!    ([`InnerHttp`]) with the facts marking it intercepted: scheme `https`,
+//!    the `CONNECT` authority, and the negotiated version, cipher, SNI and
+//!    ALPN as `client_tls`.
+//! 6. **Raw tunnel** (`crate::tunnel`): the target is dialled through the
+//!    connector's gate ([`TunnelDial`], a fresh connection, never pooled)
+//!    and bytes are relayed both ways, recorded as a `passthrough` flow with
+//!    the byte counts.
+//!
+//! # Failed client handshakes
+//!
+//! Counted in the `tls.client_failures` health counter, noted per host
+//! (`tls::client_failures`, read by bn-1v0), logged (kind at `info`, host at
+//! `debug`) and recorded as an `error` flow for the `CONNECT` with the
+//! destination `https://host:port`, the tag [`CLIENT_TLS_FAILED_TAG`] and a
+//! message that says what to do ("the client rejected teapot's certificate
+//! ...: install the CA with `teapot ca install`"), so a user sees that this
+//! client does not trust the CA. Nothing is spawned and the task ends.
+//!
+//! # Without a CA
+//!
+//! The plan has no case for an engine without a CA: the engine creates or
+//! loads one at start and refuses to start without it, so the minter slot is
+//! empty only in lab tests that do not intercept. Then TLS inside a tunnel
+//! is not intercepted: it is relayed as a raw tunnel through the gate, like
+//! an ignored host (plan 6.3 step 3), tagged [`NO_CA_TAG`], and a warning is
+//! logged. It is never closed silently and never answered with a leaf that
+//! was not minted.
+//!
+//! # Closing
+//!
+//! A client that closes without `close_notify` between requests is a clean
+//! end: the HTTP/1 loop reads `UnexpectedEof` at a message boundary, which
+//! `stream::classify_read_error` treats as clean. A client that closes
+//! inside the tunnel before sending anything ends the connection cleanly.
+//!
+//! # Seams
+//!
+//! - [`InnerHttp`] is the HTTP/1 loop's entry point. bn-2g9 (running in
+//!   parallel) implements it with `relay::http1`; until then
+//!   [`StandinHttp`] puts the dispatcher's stand-in behind it, which answers
+//!   `501`. Dispatcher routing of `CONNECT` to [`serve`] is bn-2g9's too:
+//!   it needs the engine's [`Gate`] and connector, which `ConnContext` does
+//!   not carry yet.
+//! - [`ConnectEnv::capture`] is any `pipeline::capture::CaptureSource`: the
+//!   store's `CaptureHandle` in production, `NoCapture` without a store.
+//!
 //! Owner: bn-3cn.
+
+use std::fmt;
+use std::future::{Future, poll_fn};
+use std::net::{IpAddr, SocketAddr};
+use std::pin::pin;
+use std::task::Poll;
+use std::time::Duration;
+
+use asupersync::Cx;
+use asupersync::io::{AsyncRead, AsyncWrite};
+use teapot_core::flow::{
+    ConnectionFacts, Destination, FlowId, FlowState, HttpVersion, Provenance, Request, Scheme,
+    TunnelSummary, WireBytes,
+};
+use teapot_core::names::canonical::{CanonicalName, NameError, WireHost, canonicalize_authority};
+use teapot_core::names::extract::extract_names;
+use teapot_store::record::{
+    Annotation, AnnotationChange, FlowEnd, FlowStart, FlowUpdate, MessageHead, MessageKind, Record,
+};
+
+use crate::ca::mint::LeafName;
+use crate::clock::SharedClock;
+use crate::dispatch::{ConnContext, Ended, Failure, TimeoutKind};
+use crate::gate::{Gate, Permit, Refusal};
+use crate::obs::counters::TlsSide;
+use crate::obs::mask;
+use crate::pipeline::capture::{CaptureSource, RecordSink};
+use crate::prefixed::Prefixed;
+use crate::stream::{ConnStream, Position, ReadVerdict, classify_read_error, read_some, write_all};
+use crate::tls::intercept::{FailureKind, HandshakeFailure, Interception};
+use crate::tunnel::{self, TunnelEnd, TunnelReport};
+use crate::upstream::connector::{ConnectError, Connector, Target, UpstreamStream};
+use crate::upstream::dial::Dial;
+use crate::upstream::egress::resolve_message;
+use crate::upstream::resolve::Resolve;
+
+/// The reply that opens a tunnel: nothing else, no header, no body.
+pub const ESTABLISHED: &[u8] = b"HTTP/1.1 200 Connection Established\r\n\r\n";
+
+/// Tag on the flow of a `CONNECT` whose client broke off the TLS handshake.
+pub const CLIENT_TLS_FAILED_TAG: &str = "client-tls-failed";
+
+/// Tag on a raw tunnel (not TLS, not HTTP).
+pub const RAW_TUNNEL_TAG: &str = "raw-tunnel";
+
+/// Tag on a TLS tunnel relayed uninspected because the engine has no CA.
+pub const NO_CA_TAG: &str = "not-intercepted-no-ca";
+
+/// Longest wait for room in the store's queue before a flow is given up
+/// (the store writer's default stall limit, `[writer] stall-secs`).
+const CAPTURE_STALL_LIMIT: Duration = Duration::from_secs(30);
+
+/// Longest method token the peek accepts as the start of an HTTP request.
+const MAX_METHOD: usize = 20;
+
+/// Bytes read per peek.
+const PEEK_CHUNK: usize = 4096;
+
+// ---- the target -------------------------------------------------------------
+
+/// A `CONNECT` target: the canonical host, the port, and the bytes as sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectTarget {
+    /// The canonical host.
+    pub host: WireHost,
+    /// The port (never 0).
+    pub port: u16,
+    /// The target exactly as sent: `ConnectionFacts::connect_authority`.
+    pub raw: WireBytes,
+}
+
+/// Why a `CONNECT` target is not usable.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TargetError {
+    /// Authority-form needs a port.
+    #[error("the CONNECT target has no port")]
+    NoPort,
+    /// The port is not a number from 1 to 65535.
+    #[error("the CONNECT target's port is not a number from 1 to 65535")]
+    BadPort,
+    /// The host cannot be read.
+    #[error("the CONNECT target's host cannot be read: {0}")]
+    Host(#[from] NameError),
+}
+
+impl ConnectTarget {
+    /// Reads an authority-form target (`host:port`, `[v6]:port`): hostile
+    /// input.
+    ///
+    /// # Errors
+    ///
+    /// [`TargetError`].
+    pub fn parse(raw: &[u8]) -> Result<Self, TargetError> {
+        let port = port_of(raw)?;
+        let host = canonicalize_authority(raw)?;
+        Ok(Self {
+            host,
+            port,
+            raw: WireBytes::from(raw),
+        })
+    }
+
+    /// The name, when the host is not an IP literal.
+    #[must_use]
+    pub const fn name(&self) -> Option<&CanonicalName> {
+        match &self.host {
+            WireHost::Name(name) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// The leaf name for a client that sends no SNI.
+    #[must_use]
+    pub fn leaf_name(&self) -> Option<LeafName> {
+        LeafName::from_wire(self.host.clone()).ok()
+    }
+
+    /// Where requests inside the tunnel go, for `scheme`.
+    #[must_use]
+    pub fn destination(&self, scheme: Scheme) -> Destination {
+        let host = match &self.host {
+            WireHost::Name(name) => name.as_str().to_owned(),
+            WireHost::Address(ip) => ip.to_string(),
+            other => format!("{other:?}"),
+        };
+        Destination {
+            scheme,
+            host,
+            port: self.port,
+        }
+    }
+
+    /// The connector's target for a raw tunnel (plain TCP).
+    #[must_use]
+    pub fn tunnel_target(&self) -> Target {
+        Target::new(Scheme::Http, self.host.clone(), self.port)
+    }
+}
+
+impl fmt::Display for ConnectTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let WireHost::Address(ip @ IpAddr::V6(_)) = &self.host {
+            return write!(f, "[{ip}]:{}", self.port);
+        }
+        let d = self.destination(Scheme::Http);
+        write!(f, "{}:{}", d.host, d.port)
+    }
+}
+
+/// The port of an authority-form target.
+fn port_of(raw: &[u8]) -> Result<u16, TargetError> {
+    let digits = if raw.first() == Some(&b'[') {
+        let close = raw
+            .iter()
+            .position(|b| *b == b']')
+            .ok_or(TargetError::NoPort)?;
+        raw[close + 1..]
+            .strip_prefix(b":")
+            .ok_or(TargetError::NoPort)?
+    } else {
+        let colon = raw
+            .iter()
+            .rposition(|b| *b == b':')
+            .ok_or(TargetError::NoPort)?;
+        if raw[..colon].contains(&b':') {
+            // A bare IPv6 literal: its last group is not a port.
+            return Err(TargetError::NoPort);
+        }
+        &raw[colon + 1..]
+    };
+    if digits.is_empty() || digits.len() > 5 || !digits.iter().all(u8::is_ascii_digit) {
+        return Err(TargetError::BadPort);
+    }
+    std::str::from_utf8(digits)
+        .ok()
+        .and_then(|d| d.parse::<u16>().ok())
+        .filter(|p| *p != 0)
+        .ok_or(TargetError::BadPort)
+}
+
+// ---- the peek ---------------------------------------------------------------
+
+/// What a tunnel carries, from its first bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Inside {
+    /// A TLS handshake record.
+    Tls,
+    /// An HTTP/1 request line.
+    Http,
+    /// Anything else.
+    Other,
+}
+
+/// Decides from the first bytes; `None` while they do not decide yet.
+#[must_use]
+pub fn sniff(bytes: &[u8]) -> Option<Inside> {
+    let first = *bytes.first()?;
+    if first == 0x16 {
+        return Some(Inside::Tls);
+    }
+    for (i, b) in bytes.iter().enumerate().take(MAX_METHOD + 1) {
+        match b {
+            b'A'..=b'Z' => {}
+            b' ' if i > 0 => {
+                return match bytes.get(i + 1) {
+                    None => None,
+                    Some(0x21..=0x7e) => Some(Inside::Http),
+                    Some(_) => Some(Inside::Other),
+                };
+            }
+            _ => return Some(Inside::Other),
+        }
+    }
+    if bytes.len() > MAX_METHOD {
+        Some(Inside::Other)
+    } else {
+        None
+    }
+}
+
+// ---- the seams --------------------------------------------------------------
+
+/// A connection inside a tunnel, as the HTTP/1 loop gets it.
+#[derive(Debug, Clone)]
+pub struct InnerConn {
+    /// The client connection's facts with `connect_authority` set and, when
+    /// intercepted, `client_tls`. Every flow read from the stream carries
+    /// them; the pipeline takes the destination from them
+    /// (`headers_phase::destination_of`).
+    pub facts: ConnectionFacts,
+    /// `https` when intercepted, `http` for plain HTTP in the tunnel.
+    pub scheme: Scheme,
+    /// The `CONNECT` target.
+    pub target: ConnectTarget,
+    /// The provenance the `CONNECT` was checked with.
+    pub provenance: Provenance,
+}
+
+/// The HTTP/1 loop, entered with a stream that is already inside a tunnel
+/// (decrypted, or plain). bn-2g9 implements it with `relay::http1`.
+///
+/// The loop owns the stream from here: it reads requests until the client
+/// closes (an `UnexpectedEof` between requests is a clean end) and should
+/// shut the stream down on a clean end, which sends `close_notify`.
+pub trait InnerHttp: Send + Sync {
+    /// Serves `stream` until it ends.
+    fn serve_http1<'a, S, R, D>(
+        &'a self,
+        cx: &'a Cx,
+        ctx: &'a ConnContext<R, D>,
+        stream: S,
+        conn: InnerConn,
+    ) -> impl Future<Output = Ended> + Send + 'a
+    where
+        S: ConnStream,
+        R: Resolve + 'static,
+        D: Dial;
+}
+
+/// The dispatcher's HTTP/1 stand-in behind [`InnerHttp`], until bn-2g9's
+/// loop lands: every request inside the tunnel gets teapot's `501`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StandinHttp;
+
+impl InnerHttp for StandinHttp {
+    async fn serve_http1<S, R, D>(
+        &self,
+        cx: &Cx,
+        ctx: &ConnContext<R, D>,
+        stream: S,
+        _conn: InnerConn,
+    ) -> Ended
+    where
+        S: ConnStream,
+        R: Resolve + 'static,
+        D: Dial,
+    {
+        crate::dispatch::standin_http1(cx, stream, Vec::new(), ctx).await
+    }
+}
+
+/// Opens the server side of a raw tunnel: a fresh connection to a target
+/// the gate allowed for the `CONNECT`'s permit. The connector implements it.
+pub trait TunnelDial: Send + Sync {
+    /// The stream.
+    type Stream: AsyncRead + AsyncWrite + Unpin + Send;
+
+    /// Connects; returns the stream and the address connected to.
+    fn open<'a>(
+        &'a self,
+        cx: &'a Cx,
+        target: &'a Target,
+        permit: &'a Permit,
+    ) -> impl Future<Output = Result<(Self::Stream, SocketAddr), ConnectError>> + Send + 'a;
+}
+
+impl<R: Resolve, D: Dial> TunnelDial for Connector<R, D> {
+    type Stream = UpstreamStream<D::Stream>;
+
+    async fn open(
+        &self,
+        cx: &Cx,
+        target: &Target,
+        permit: &Permit,
+    ) -> Result<(Self::Stream, SocketAddr), ConnectError> {
+        let connected = self.connect_fresh_for(cx, target, permit).await?;
+        let addr = connected.addr();
+        Ok((connected.stream, addr))
+    }
+}
+
+/// What [`serve`] works with besides the connection context.
+pub struct ConnectEnv<'a, T, H, C> {
+    /// The pass gate.
+    pub gate: &'a Gate,
+    /// Opens raw tunnels (the connector).
+    pub tunnels: &'a T,
+    /// Client-side TLS: base config, failure counts, handshake timeout.
+    pub interception: &'a Interception,
+    /// The HTTP/1 loop for what is inside the tunnel.
+    pub inner: &'a H,
+    /// Where flows of failed and tunnelled `CONNECT`s are recorded.
+    pub capture: &'a C,
+}
+
+impl<T, H, C> fmt::Debug for ConnectEnv<'_, T, H, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectEnv")
+            .field("interception", self.interception)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A `CONNECT` as the HTTP/1 loop read it.
+#[derive(Debug, Clone)]
+pub struct ConnectRequest {
+    /// The request (head only).
+    pub request: Request,
+    /// Bytes read past the head: the first bytes of the tunnel.
+    pub leftover: Vec<u8>,
+    /// The client connection's facts.
+    pub facts: ConnectionFacts,
+    /// Relayed (the main listener) or originated (a job's listener).
+    pub provenance: Provenance,
+}
+
+/// Where a `CONNECT` went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Route {
+    /// The request was not a usable `CONNECT`: `400`.
+    BadRequest(&'static str),
+    /// The gate refused: `403` with this code.
+    Refused(&'static str),
+    /// The target did not resolve, so it could not be checked: `502`.
+    Unresolved,
+    /// The client closed the tunnel before sending anything.
+    Empty,
+    /// TLS, intercepted; the HTTP/1 loop served it.
+    Intercepted,
+    /// TLS was intercepted, then the names with the server name were
+    /// refused: `403` inside the tunnel, with this code.
+    RefusedInside(&'static str),
+    /// The client's TLS handshake failed.
+    HandshakeFailed(FailureKind),
+    /// Plain HTTP; the HTTP/1 loop served it.
+    PlainHttp,
+    /// A raw tunnel ran.
+    Tunnel(TunnelReport),
+    /// The raw tunnel's server could not be reached.
+    TunnelFailed,
+}
+
+/// How a `CONNECT` ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectOutcome {
+    /// Where it went.
+    pub route: Route,
+    /// How the connection ended.
+    pub ended: Ended,
+}
+
+const fn outcome(route: Route, ended: Ended) -> ConnectOutcome {
+    ConnectOutcome { route, ended }
+}
+
+// ---- the flow of a CONNECT --------------------------------------------------
+
+/// Polls `work` first, then `give_up`: `None` when giving up came first.
+async fn race<F: Future, G: Future<Output = ()>>(work: F, give_up: G) -> Option<F::Output> {
+    let mut work = pin!(work);
+    let mut give_up = pin!(give_up);
+    poll_fn(|task| {
+        if let Poll::Ready(out) = work.as_mut().poll(task) {
+            return Poll::Ready(Some(out));
+        }
+        if give_up.as_mut().poll(task).is_ready() {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+/// The flow recorded for a `CONNECT` that did not become intercepted or
+/// plain HTTP traffic: a refusal, a failed handshake, a raw tunnel.
+struct ConnectFlow<K> {
+    sink: Option<K>,
+    flow: Option<FlowId>,
+}
+
+impl<K: RecordSink> ConnectFlow<K> {
+    async fn start(
+        cx: &Cx,
+        sink: Option<K>,
+        request: &Request,
+        facts: &ConnectionFacts,
+        destination: Option<Destination>,
+        provenance: Provenance,
+    ) -> Self {
+        let Some(sink) = sink else {
+            return Self {
+                sink: None,
+                flow: None,
+            };
+        };
+        let start = FlowStart {
+            origin: teapot_core::flow::Origin::Proxy,
+            provenance,
+            parent: None,
+            started_at: request.timing.start,
+            destination,
+            connection: Box::new(facts.clone()),
+        };
+        let give_up = asupersync::time::sleep(cx.now(), CAPTURE_STALL_LIMIT);
+        let Some(Ok(flow)) = race(sink.start_flow(start), give_up).await else {
+            return Self {
+                sink: None,
+                flow: None,
+            };
+        };
+        let mut this = Self {
+            sink: Some(sink),
+            flow: Some(flow),
+        };
+        this.send(
+            cx,
+            Record::Head(Box::new(MessageHead::from_request(
+                flow,
+                MessageKind::Request,
+                request,
+            ))),
+        )
+        .await;
+        this
+    }
+
+    async fn send(&mut self, cx: &Cx, record: Record) {
+        let Some(sink) = &self.sink else { return };
+        let give_up = asupersync::time::sleep(cx.now(), CAPTURE_STALL_LIMIT);
+        if !matches!(race(sink.send(record), give_up).await, Some(Ok(()))) {
+            // Capture stopped for this flow; the store's recovery marks it.
+            self.sink = None;
+        }
+    }
+
+    async fn tag(&mut self, cx: &Cx, tag: &str) {
+        if let Some(flow) = self.flow {
+            let change = AnnotationChange::AddTag(tag.to_owned());
+            self.send(cx, Record::Annotate(Annotation { flow, change }))
+                .await;
+        }
+    }
+
+    async fn update(&mut self, cx: &Cx, facts: &ConnectionFacts) {
+        if let Some(flow) = self.flow {
+            let update = FlowUpdate {
+                connection: Some(Box::new(facts.clone())),
+                ..FlowUpdate::new(flow)
+            };
+            self.send(cx, Record::FlowUpdate(Box::new(update))).await;
+        }
+    }
+
+    async fn end(
+        mut self,
+        cx: &Cx,
+        clock: &SharedClock,
+        state: FlowState,
+        error: Option<String>,
+        tunnel: Option<TunnelSummary>,
+    ) {
+        if let Some(flow) = self.flow {
+            let end = FlowEnd {
+                flow,
+                state,
+                ended_at: clock.now_utc(),
+                error,
+                tunnel,
+            };
+            self.send(cx, Record::FlowEnd(end)).await;
+        }
+    }
+}
+
+/// How a `CONNECT` that ended before any tunnel traffic is recorded.
+struct Ending<'a> {
+    destination: Option<Destination>,
+    tag: Option<&'a str>,
+    state: FlowState,
+    error: String,
+}
+
+/// Records a `CONNECT` that ended before any tunnel traffic: start, tag,
+/// end.
+async fn record_once<C: CaptureSource>(
+    cx: &Cx,
+    clock: &SharedClock,
+    capture: &C,
+    req: &ConnectRequest,
+    ending: Ending<'_>,
+) {
+    let mut flow = ConnectFlow::start(
+        cx,
+        capture.flow_sink(),
+        &req.request,
+        &req.facts,
+        ending.destination,
+        req.provenance,
+    )
+    .await;
+    if let Some(tag) = ending.tag {
+        flow.tag(cx, tag).await;
+    }
+    flow.end(cx, clock, ending.state, Some(ending.error), None)
+        .await;
+}
+
+const fn ending<'a>(state: FlowState, error: String) -> Ending<'a> {
+    Ending {
+        destination: None,
+        tag: None,
+        state,
+        error,
+    }
+}
+
+// ---- replies ------------------------------------------------------------------
+
+/// A complete local reply that closes the connection.
+#[must_use]
+pub fn local_reply(status: u16, reason: &str, text: &str) -> Vec<u8> {
+    let body = format!("{text}\n");
+    format!(
+        "HTTP/1.1 {status} {reason}\r\ncontent-type: text/plain; charset=utf-8\r\n\
+         cache-control: no-store\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+fn write_ended(e: &std::io::Error) -> Ended {
+    if crate::stream::is_cancelled(e) {
+        Ended::Cancelled
+    } else {
+        Ended::ClientGone
+    }
+}
+
+fn read_ended(e: &std::io::Error) -> Ended {
+    match classify_read_error(e, Position::Boundary) {
+        ReadVerdict::Cancelled => Ended::Cancelled,
+        ReadVerdict::CleanEnd => Ended::Clean,
+        ReadVerdict::Interrupted => Ended::ClientGone,
+        ReadVerdict::Failed => Ended::Failed(Failure::ClientIo(e.kind())),
+    }
+}
+
+/// Writes `reply` and ends the connection as `ended` (or as the write
+/// failure).
+async fn reply_and_end<S: ConnStream>(stream: &mut S, reply: &[u8], ended: Ended) -> Ended {
+    match write_all(stream, reply).await {
+        Ok(()) => ended,
+        Err(e) => write_ended(&e),
+    }
+}
+
+// ---- the gate ---------------------------------------------------------------
+
+/// What the gate allowed: the permit and the allowed addresses (none when
+/// no pass is attached).
+struct Admitted {
+    permit: Permit,
+    addrs: Vec<SocketAddr>,
+}
+
+/// Why the gate did not allow it.
+enum Denied {
+    Refused(Refusal),
+    Unresolved(String),
+}
+
+/// The request-level check, then (with a pass) the address check.
+async fn admit<R: Resolve, D: Dial>(
+    cx: &Cx,
+    ctx: &ConnContext<R, D>,
+    gate: &Gate,
+    request: &Request,
+    facts: &ConnectionFacts,
+    target: &ConnectTarget,
+    provenance: Provenance,
+) -> Result<Admitted, Denied> {
+    let permit = gate
+        .check_request(&extract_names(request, facts), provenance)
+        .map_err(Denied::Refused)?;
+    if !gate.is_bound() {
+        // With no pass every address is admitted (gate::decide), so there
+        // is nothing to resolve for.
+        return Ok(Admitted {
+            permit,
+            addrs: Vec::new(),
+        });
+    }
+    let ips = match &target.host {
+        WireHost::Address(ip) => vec![*ip],
+        WireHost::Name(name) => {
+            let lookup = ctx.resolver.resolve(cx, name.as_str());
+            match asupersync::time::timeout(cx.now(), ctx.settings.upstream_timeout, lookup).await {
+                Ok(Ok(resolved)) => resolved.addrs,
+                Ok(Err(e)) => return Err(Denied::Unresolved(resolve_message(&e))),
+                Err(_) => {
+                    return Err(Denied::Unresolved(format!(
+                        "looking up {name} did not finish in time"
+                    )));
+                }
+            }
+        }
+        _ => {
+            return Err(Denied::Unresolved(
+                "the target host is not a name".to_owned(),
+            ));
+        }
+    };
+    let addrs = check_addresses(gate, &permit, target, &ips)?;
+    Ok(Admitted { permit, addrs })
+}
+
+/// The addresses of `ips` the gate allows for `permit`; the first refusal
+/// when it allows none.
+fn check_addresses(
+    gate: &Gate,
+    permit: &Permit,
+    target: &ConnectTarget,
+    ips: &[IpAddr],
+) -> Result<Vec<SocketAddr>, Denied> {
+    let mut allowed = Vec::new();
+    let mut first_refusal = None;
+    for ip in ips {
+        let addr = SocketAddr::new(*ip, target.port);
+        match gate.check_address(addr, Some(permit), target.name()) {
+            Ok(_) => allowed.push(addr),
+            Err(refusal) => {
+                first_refusal.get_or_insert(refusal);
+            }
+        }
+    }
+    match (allowed.is_empty(), first_refusal) {
+        (true, Some(refusal)) => Err(Denied::Refused(refusal)),
+        _ => Ok(allowed),
+    }
+}
+
+/// The check again once the client's server name is known (module docs,
+/// step 5).
+fn recheck_names(
+    gate: &Gate,
+    req: &ConnectRequest,
+    facts: &ConnectionFacts,
+    target: &ConnectTarget,
+    admitted: &Admitted,
+) -> Result<(), Refusal> {
+    let permit = gate.check_request(&extract_names(&req.request, facts), req.provenance)?;
+    if admitted.addrs.is_empty() {
+        return Ok(());
+    }
+    let ips: Vec<IpAddr> = admitted.addrs.iter().map(SocketAddr::ip).collect();
+    match check_addresses(gate, &permit, target, &ips) {
+        Err(Denied::Refused(refusal)) => Err(refusal),
+        Ok(_) | Err(Denied::Unresolved(_)) => Ok(()),
+    }
+}
+
+// ---- serve --------------------------------------------------------------------
+
+/// Checks the request itself (module docs, step 1).
+fn check_connect(request: &Request) -> Result<ConnectTarget, &'static str> {
+    let line = request.line.as_ref().ok_or("no request line")?;
+    if !line.method.as_bytes().eq_ignore_ascii_case(b"CONNECT") {
+        return Err("not a CONNECT request");
+    }
+    if !matches!(line.version, HttpVersion::Http10 | HttpVersion::Http11) {
+        return Err("the HTTP version is not 1.0 or 1.1");
+    }
+    if request.anomalies.iter().any(|a| a.kind.breaks_framing()) {
+        return Err("the head's framing is ambiguous");
+    }
+    let has_body = request
+        .headers
+        .get_all(b"content-length")
+        .any(|v| v.trim_ascii() != b"0")
+        || request.headers.contains(b"transfer-encoding");
+    if has_body {
+        return Err("a CONNECT request with a body");
+    }
+    ConnectTarget::parse(line.target.as_bytes()).map_err(|e| match e {
+        TargetError::NoPort => "the CONNECT target has no port",
+        TargetError::BadPort => "the CONNECT target's port is not valid",
+        TargetError::Host(_) => "the CONNECT target's host cannot be read",
+    })
+}
+
+/// Steps 1 and 2 (module docs): the request and the gate, answered before
+/// the `200`. `Err` is the connection's outcome after a refusal reply.
+async fn admit_connect<S, R, D, T, H, C>(
+    cx: &Cx,
+    ctx: &ConnContext<R, D>,
+    env: &ConnectEnv<'_, T, H, C>,
+    stream: &mut S,
+    req: &ConnectRequest,
+) -> Result<(ConnectTarget, Admitted), ConnectOutcome>
+where
+    S: ConnStream,
+    R: Resolve + 'static,
+    D: Dial,
+    T: Sync,
+    H: Sync,
+    C: CaptureSource,
+{
+    let target = match check_connect(&req.request) {
+        Ok(target) => target,
+        Err(why) => {
+            tracing::debug!(connection = ?req.facts.id, reason = why, "CONNECT refused as unusable");
+            let reply = local_reply(400, "Bad Request", &format!("teapot: {why}"));
+            let ended = reply_and_end(stream, &reply, Ended::Failed(Failure::Unusable(why))).await;
+            let error = format!("unusable CONNECT request: {why}");
+            record_once(
+                cx,
+                &ctx.clock,
+                env.capture,
+                req,
+                ending(FlowState::Malformed, error),
+            )
+            .await;
+            return Err(outcome(Route::BadRequest(why), ended));
+        }
+    };
+    tracing::debug!(connection = ?req.facts.id, target = %mask::host(target.raw.as_bytes()), "CONNECT");
+
+    let admitted = match admit(
+        cx,
+        ctx,
+        env.gate,
+        &req.request,
+        &req.facts,
+        &target,
+        req.provenance,
+    )
+    .await
+    {
+        Ok(admitted) => admitted,
+        Err(Denied::Refused(refusal)) => {
+            let line = refusal.line();
+            tracing::info!(connection = ?req.facts.id, code = refusal.code(), "CONNECT refused by the gate");
+            let reply = local_reply(403, "Forbidden", &format!("teapot: {line}"));
+            let ended = reply_and_end(stream, &reply, Ended::Clean).await;
+            record_once(
+                cx,
+                &ctx.clock,
+                env.capture,
+                req,
+                ending(FlowState::Error, line),
+            )
+            .await;
+            return Err(outcome(Route::Refused(refusal.code()), ended));
+        }
+        Err(Denied::Unresolved(message)) => {
+            let reply = local_reply(502, "Bad Gateway", &format!("teapot: {message}"));
+            let ended = reply_and_end(stream, &reply, Ended::Clean).await;
+            record_once(
+                cx,
+                &ctx.clock,
+                env.capture,
+                req,
+                ending(FlowState::Error, message),
+            )
+            .await;
+            return Err(outcome(Route::Unresolved, ended));
+        }
+    };
+
+    Ok((target, admitted))
+}
+
+/// Serves a `CONNECT` (module docs) on `stream`, until the connection ends.
+pub async fn serve<S, R, D, T, H, C>(
+    cx: &Cx,
+    ctx: &ConnContext<R, D>,
+    env: &ConnectEnv<'_, T, H, C>,
+    mut stream: S,
+    req: ConnectRequest,
+) -> ConnectOutcome
+where
+    S: ConnStream,
+    R: Resolve + 'static,
+    D: Dial,
+    T: TunnelDial,
+    H: InnerHttp,
+    C: CaptureSource,
+{
+    let (target, admitted) = match admit_connect(cx, ctx, env, &mut stream, &req).await {
+        Ok(admitted) => admitted,
+        Err(outcome) => return outcome,
+    };
+
+    if let Err(e) = write_all(&mut stream, ESTABLISHED).await {
+        return outcome(Route::Empty, write_ended(&e));
+    }
+
+    let (first, inside) = match peek(
+        cx,
+        ctx.settings.header_timeout,
+        &mut stream,
+        req.leftover.clone(),
+    )
+    .await
+    {
+        Ok(peeked) => peeked,
+        Err(ended) => return outcome(Route::Empty, ended),
+    };
+    let stream = Prefixed::new(first, stream);
+    let tunnel_facts = ConnectionFacts {
+        connect_authority: Some(target.raw.clone()),
+        ..req.facts.clone()
+    };
+    let parts = Parts {
+        env,
+        req: &req,
+        target,
+        admitted,
+        facts: tunnel_facts,
+    };
+    match inside {
+        Inside::Tls => {
+            if let Some(minter) = ctx.minter.get() {
+                return intercept(cx, ctx, parts, stream, &minter).await;
+            }
+            tracing::warn!(connection = ?req.facts.id, "no CA: TLS inside CONNECT is tunnelled, not intercepted");
+            raw_tunnel(cx, ctx, parts, stream, Some(NO_CA_TAG)).await
+        }
+        Inside::Http => {
+            let conn = InnerConn {
+                facts: parts.facts,
+                scheme: Scheme::Http,
+                target: parts.target,
+                provenance: req.provenance,
+            };
+            let ended = env.inner.serve_http1(cx, ctx, stream, conn).await;
+            outcome(Route::PlainHttp, ended)
+        }
+        Inside::Other => raw_tunnel(cx, ctx, parts, stream, None).await,
+    }
+}
+
+/// Reads the tunnel's first bytes until [`sniff`] decides (module docs,
+/// step 4). `Err` is how the connection ended instead.
+async fn peek<S: ConnStream>(
+    cx: &Cx,
+    limit: Duration,
+    stream: &mut S,
+    mut first: Vec<u8>,
+) -> Result<(Vec<u8>, Inside), Ended> {
+    let since = cx.now();
+    let mut chunk = vec![0_u8; PEEK_CHUNK];
+    loop {
+        if let Some(inside) = sniff(&first) {
+            return Ok((first, inside));
+        }
+        let elapsed = Duration::from_nanos(cx.now().duration_since(since));
+        let Some(remaining) = limit.checked_sub(elapsed).filter(|d| !d.is_zero()) else {
+            // Nothing decisive in time: perhaps a server-speaks-first
+            // protocol. Tunnel it, with whatever arrived.
+            return Ok((first, Inside::Other));
+        };
+        match asupersync::time::timeout(cx.now(), remaining, read_some(stream, &mut chunk)).await {
+            Err(_) if cx.is_cancel_requested() => return Err(Ended::Cancelled),
+            Ok(Ok(0)) if first.is_empty() => return Err(Ended::Clean),
+            Err(_) | Ok(Ok(0)) => return Ok((first, Inside::Other)),
+            Ok(Ok(n)) => first.extend_from_slice(&chunk[..n]),
+            Ok(Err(e)) => return Err(read_ended(&e)),
+        }
+    }
+}
+
+/// What the tunnel steps share.
+struct Parts<'a, 'e, T, H, C> {
+    env: &'a ConnectEnv<'e, T, H, C>,
+    req: &'a ConnectRequest,
+    target: ConnectTarget,
+    admitted: Admitted,
+    facts: ConnectionFacts,
+}
+
+/// Interception (module docs, step 5).
+async fn intercept<S, R, D, T, H, C>(
+    cx: &Cx,
+    ctx: &ConnContext<R, D>,
+    parts: Parts<'_, '_, T, H, C>,
+    stream: Prefixed<S>,
+    minter: &std::sync::Arc<crate::ca::resolver::Minter>,
+) -> ConnectOutcome
+where
+    S: ConnStream,
+    R: Resolve + 'static,
+    D: Dial,
+    T: TunnelDial,
+    H: InnerHttp,
+    C: CaptureSource,
+{
+    let Parts {
+        env,
+        req,
+        target,
+        admitted,
+        mut facts,
+    } = parts;
+    let accepted = env
+        .interception
+        .accept(cx, stream, minter, target.leaf_name())
+        .await;
+    let done = match accepted {
+        Ok(done) => done,
+        Err(failure) => return handshake_failed(cx, ctx, env, req, &target, &failure).await,
+    };
+    ctx.counters.tls_handshake(TlsSide::Client, true);
+    facts.client_tls = Some(done.facts.clone());
+    let mut tls = done.stream;
+    if let Err(refusal) = recheck_names(env.gate, req, &facts, &target, &admitted) {
+        let line = refusal.line();
+        tracing::info!(connection = ?req.facts.id, code = refusal.code(), "intercepted CONNECT refused by the gate");
+        let ended = refuse_first_request(cx, ctx.settings.header_timeout, &mut tls, &line).await;
+        let flow = ConnectFlow::start(
+            cx,
+            env.capture.flow_sink(),
+            &req.request,
+            &facts,
+            Some(target.destination(Scheme::Https)),
+            req.provenance,
+        )
+        .await;
+        flow.end(cx, &ctx.clock, FlowState::Error, Some(line), None)
+            .await;
+        return outcome(Route::RefusedInside(refusal.code()), ended);
+    }
+    let conn = InnerConn {
+        facts,
+        scheme: Scheme::Https,
+        target,
+        provenance: req.provenance,
+    };
+    let ended = env.inner.serve_http1(cx, ctx, tls, conn).await;
+    outcome(Route::Intercepted, ended)
+}
+
+/// A failed client handshake: counted, logged, recorded (module docs).
+async fn handshake_failed<R: Resolve, D: Dial, T: Sync, H: Sync, C: CaptureSource>(
+    cx: &Cx,
+    ctx: &ConnContext<R, D>,
+    env: &ConnectEnv<'_, T, H, C>,
+    req: &ConnectRequest,
+    target: &ConnectTarget,
+    failure: &HandshakeFailure,
+) -> ConnectOutcome {
+    let kind = failure.kind;
+    if kind == FailureKind::Cancelled {
+        return outcome(Route::HandshakeFailed(kind), Ended::Cancelled);
+    }
+    ctx.counters.tls_handshake(TlsSide::Client, false);
+    tracing::info!(connection = ?req.facts.id, kind = kind.code(), "client TLS handshake failed");
+    tracing::debug!(
+        connection = ?req.facts.id,
+        kind = kind.code(),
+        host = %mask::host(failure.name.as_ref().map_or_else(String::new, ToString::to_string).as_bytes()),
+        "client TLS handshake failed for host"
+    );
+    let facts = ConnectionFacts {
+        connect_authority: Some(target.raw.clone()),
+        ..req.facts.clone()
+    };
+    let req = ConnectRequest {
+        facts,
+        ..req.clone()
+    };
+    let ending = Ending {
+        destination: Some(target.destination(Scheme::Https)),
+        tag: Some(CLIENT_TLS_FAILED_TAG),
+        state: FlowState::Error,
+        error: failure.to_string(),
+    };
+    record_once(cx, &ctx.clock, env.capture, &req, ending).await;
+    let ended = match kind {
+        FailureKind::TimedOut => Ended::Timeout(TimeoutKind::Header),
+        FailureKind::Closed => Ended::ClientGone,
+        _ => Ended::Failed(Failure::Unusable(kind.code())),
+    };
+    outcome(Route::HandshakeFailed(kind), ended)
+}
+
+/// Reads the first request head inside the tunnel (within the header
+/// timeout), answers it with a `403` carrying `line`, and closes.
+async fn refuse_first_request<S>(cx: &Cx, limit: Duration, stream: &mut S, line: &str) -> Ended
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    use teapot_core::codec::head::{Feed, HeadParser, MessageKind as HeadKind};
+    use teapot_core::codec::limits::Limits;
+
+    let mut parser = HeadParser::new(HeadKind::Request, Limits::default());
+    let mut chunk = vec![0_u8; 8192];
+    let read_head = async {
+        loop {
+            match read_some(stream, &mut chunk).await {
+                Ok(0) | Err(_) => return false,
+                Ok(n) => {
+                    if matches!(parser.feed(&chunk[..n]), Feed::Done(_)) {
+                        return true;
+                    }
+                }
+            }
+        }
+    };
+    let got = asupersync::time::timeout(cx.now(), limit, read_head).await;
+    if cx.is_cancel_requested() {
+        return Ended::Cancelled;
+    }
+    if !matches!(got, Ok(true)) {
+        return Ended::Failed(Failure::Unusable("refused-inside-tunnel"));
+    }
+    let reply = local_reply(403, "Forbidden", &format!("teapot: {line}"));
+    if let Err(e) = write_all(stream, &reply).await {
+        return write_ended(&e);
+    }
+    let _ = poll_fn(|task| std::pin::Pin::new(&mut *stream).poll_shutdown(task)).await;
+    Ended::Clean
+}
+
+/// A raw tunnel (module docs, step 6).
+async fn raw_tunnel<S, R, D, T, H, C>(
+    cx: &Cx,
+    ctx: &ConnContext<R, D>,
+    parts: Parts<'_, '_, T, H, C>,
+    mut client: Prefixed<S>,
+    tag: Option<&str>,
+) -> ConnectOutcome
+where
+    S: ConnStream,
+    R: Resolve + 'static,
+    D: Dial,
+    T: TunnelDial,
+    H: InnerHttp,
+    C: CaptureSource,
+{
+    let Parts {
+        env,
+        req,
+        target,
+        admitted,
+        mut facts,
+    } = parts;
+    let mut flow = ConnectFlow::start(
+        cx,
+        env.capture.flow_sink(),
+        &req.request,
+        &facts,
+        None,
+        req.provenance,
+    )
+    .await;
+    flow.tag(cx, tag.unwrap_or(RAW_TUNNEL_TAG)).await;
+    let upstream = target.tunnel_target();
+    let opened = asupersync::time::timeout(
+        cx.now(),
+        ctx.settings.upstream_timeout,
+        env.tunnels.open(cx, &upstream, &admitted.permit),
+    )
+    .await;
+    let (mut server, addr) = match opened {
+        Ok(Ok(opened)) => opened,
+        Ok(Err(e)) => {
+            let message = format!("the tunnel to {target} could not be opened: {e}");
+            tracing::debug!(connection = ?req.facts.id, error = %mask::display(&e), "raw tunnel not opened");
+            flow.end(cx, &ctx.clock, FlowState::Error, Some(message), None)
+                .await;
+            return outcome(
+                Route::TunnelFailed,
+                Ended::Failed(Failure::Upstream(e.to_string())),
+            );
+        }
+        Err(_) if cx.is_cancel_requested() => {
+            flow.end(
+                cx,
+                &ctx.clock,
+                FlowState::Error,
+                Some("cancelled".to_owned()),
+                None,
+            )
+            .await;
+            return outcome(Route::TunnelFailed, Ended::Cancelled);
+        }
+        Err(_) => {
+            let message = format!("the tunnel to {target} did not open in time");
+            flow.end(cx, &ctx.clock, FlowState::Error, Some(message), None)
+                .await;
+            return outcome(Route::TunnelFailed, Ended::Timeout(TimeoutKind::Upstream));
+        }
+    };
+    facts.server_addr = Some(addr);
+    flow.update(cx, &facts).await;
+    let report = tunnel::relay(cx, &mut client, &mut server, ctx.settings.idle_timeout).await;
+    let (state, error, ended) = match report.end {
+        TunnelEnd::Closed => (FlowState::Passthrough, None, Ended::Clean),
+        TunnelEnd::IdleTimeout => (
+            FlowState::Passthrough,
+            None,
+            Ended::Timeout(TimeoutKind::Idle),
+        ),
+        TunnelEnd::ClientFailed(kind) => (
+            FlowState::Interrupted,
+            Some(format!("the client side of the tunnel failed: {kind}")),
+            Ended::ClientGone,
+        ),
+        TunnelEnd::ServerFailed(kind) => (
+            FlowState::Interrupted,
+            Some(format!("the server side of the tunnel failed: {kind}")),
+            Ended::Failed(Failure::Upstream(kind.to_string())),
+        ),
+        TunnelEnd::Cancelled => (
+            FlowState::Interrupted,
+            Some("cancelled".to_owned()),
+            Ended::Cancelled,
+        ),
+    };
+    flow.end(cx, &ctx.clock, state, error, Some(report.summary))
+        .await;
+    outcome(Route::Tunnel(report), ended)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn targets_need_a_host_and_a_port() {
+        let t = ConnectTarget::parse(b"Example.TEST:443").expect("target");
+        assert_eq!(t.port, 443);
+        assert_eq!(t.to_string(), "example.test:443");
+        let t = ConnectTarget::parse(b"[::1]:8443").expect("v6");
+        assert_eq!(t.to_string(), "[::1]:8443");
+        assert!(t.name().is_none());
+        let t = ConnectTarget::parse(b"192.0.2.10:443").expect("v4");
+        assert_eq!(
+            t.leaf_name(),
+            Some(LeafName::Ip("192.0.2.10".parse().expect("ip")))
+        );
+        for (raw, want) in [
+            (&b"example.test"[..], TargetError::NoPort),
+            (b"::1", TargetError::NoPort),
+            (b"[::1]", TargetError::NoPort),
+            (b"example.test:", TargetError::BadPort),
+            (b"example.test:0", TargetError::BadPort),
+            (b"example.test:65536", TargetError::BadPort),
+            (b"example.test:+443", TargetError::BadPort),
+        ] {
+            assert_eq!(ConnectTarget::parse(raw), Err(want), "{raw:?}");
+        }
+        assert!(matches!(
+            ConnectTarget::parse(b"exa mple.test:443"),
+            Err(TargetError::Host(_))
+        ));
+    }
+
+    #[test]
+    fn the_peek_tells_tls_http_and_the_rest_apart() {
+        assert_eq!(sniff(b""), None);
+        assert_eq!(sniff(&[0x16, 0x03, 0x01]), Some(Inside::Tls));
+        assert_eq!(sniff(b"GET / HTTP/1.1\r\n"), Some(Inside::Http));
+        assert_eq!(sniff(b"OPTIONS * HTTP/1.1\r\n"), Some(Inside::Http));
+        assert_eq!(sniff(b"GE"), None);
+        assert_eq!(sniff(b"GET "), None);
+        assert_eq!(sniff(b"SSH-2.0-OpenSSH_9.6\r\n"), Some(Inside::Other));
+        assert_eq!(sniff(b"get / HTTP/1.1"), Some(Inside::Other));
+        assert_eq!(sniff(b" GET /"), Some(Inside::Other));
+        assert_eq!(sniff(b"GET \x01"), Some(Inside::Other));
+        assert_eq!(sniff(&[b'A'; 21]), Some(Inside::Other));
+        assert_eq!(sniff(&[b'A'; 20]), None);
+    }
+
+    #[test]
+    fn local_replies_close_and_have_the_right_length() {
+        let reply = String::from_utf8(local_reply(403, "Forbidden", "no")).expect("utf8");
+        let (head, body) = reply.split_once("\r\n\r\n").expect("head");
+        assert!(head.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+        assert!(head.contains(&format!("content-length: {}", body.len())));
+        assert!(head.contains("connection: close"));
+    }
+}
