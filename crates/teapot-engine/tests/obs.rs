@@ -160,11 +160,11 @@ fn upstream() -> SocketAddr {
 }
 
 /// Sends `request` on a new connection and reads until the engine closes
-/// (or one second of silence).
+/// (or ten seconds of silence).
 fn exchange(proxy: SocketAddr, request: &[u8]) -> Vec<u8> {
     let mut stream = TcpStream::connect(proxy).expect("connect");
     stream
-        .set_read_timeout(Some(Duration::from_secs(1)))
+        .set_read_timeout(Some(Duration::from_secs(10)))
         .expect("timeout");
     stream.write_all(request).expect("write");
     let mut got = Vec::new();
@@ -182,7 +182,7 @@ fn exchange(proxy: SocketAddr, request: &[u8]) -> Vec<u8> {
 }
 
 fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !f() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(10));

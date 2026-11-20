@@ -290,7 +290,7 @@ fn fast() -> DiscoveryConfig {
         start_grace: Duration::from_millis(300),
         retry: Duration::from_millis(10),
         client: ClientConfig {
-            handshake_timeout: Duration::from_millis(500),
+            handshake_timeout: Duration::from_secs(10),
             request_timeout: Some(Duration::from_secs(10)),
             write_timeout: Duration::from_secs(5),
         },
@@ -729,8 +729,8 @@ fn idle_and_connection_limits() {
     let f = fixture(PROJECT);
     let config = ServerConfig {
         max_connections: 1,
-        idle_timeout: Duration::from_millis(400),
-        handshake_timeout: Duration::from_millis(400),
+        idle_timeout: Duration::from_secs(1),
+        handshake_timeout: Duration::from_secs(1),
         ..ServerConfig::default()
     };
     let engine = Engine::start(&f.paths, PROJECT, "inst-1", config);
@@ -748,7 +748,7 @@ fn idle_and_connection_limits() {
     drop(silent);
 
     // One connection at a time: the second is refused while the first lives.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut first = loop {
         // Wait for the closed connections' places to be given back.
         let mut raw = Raw::open(f.paths.socket());

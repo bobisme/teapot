@@ -470,7 +470,8 @@ fn the_catalogue_covers_every_route() {
 // Loopback
 // ---------------------------------------------------------------------------
 
-const TIMEOUT: Duration = Duration::from_secs(10);
+/// Hang guard for waits and reads; never a performance bound.
+const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Send `case` over a blocking socket (or anything `Read + Write`) and read the
 /// answer as the case says.
@@ -757,7 +758,7 @@ fn shutdown_leaves_no_listener_and_no_thread() {
     );
 
     assert_eq!(
-        threads_named(&prefix),
+        threads_named_gone(&prefix),
         Vec::<String>::new(),
         "threads left behind"
     );
@@ -795,8 +796,22 @@ fn dropping_the_testbed_shuts_it_down() {
     let prefix = testbed.thread_prefix().to_owned();
     let addr = testbed.http_addr();
     drop(testbed);
-    assert_eq!(threads_named(&prefix), Vec::<String>::new());
+    assert_eq!(threads_named_gone(&prefix), Vec::<String>::new());
     assert!(TcpStream::connect(addr).is_err());
+}
+
+/// Names of this process's threads that start with `prefix`, after giving
+/// runtime workers that are still exiting up to [`TIMEOUT`] to disappear
+/// (a hang guard: on a slow runner the exit can trail the join by a moment).
+fn threads_named_gone(prefix: &str) -> Vec<String> {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let left = threads_named(prefix);
+        if left.is_empty() || Instant::now() >= deadline {
+            return left;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// Names of this process's threads that start with `prefix`.

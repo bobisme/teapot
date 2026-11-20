@@ -3,7 +3,6 @@
 //! virtual listener.
 
 use std::sync::Arc;
-use std::time::Instant;
 
 use asupersync::io::{AsyncReadExt, AsyncWriteExt};
 use asupersync::runtime::yield_now;
@@ -214,7 +213,6 @@ fn each_dial_outcome_happens_at_its_virtual_time() {
     net.unreachable(addr("198.51.100.2:443"));
     net.unreachable_with(addr("[2001:db8::2]:443"), io::ErrorKind::NetworkUnreachable);
     let task_net = net.clone();
-    let wall = Instant::now();
     let run = Lab::new("dial outcomes").run(3, move |cx| async move {
         let peers = task_net.start(&cx).expect("start");
         let net = &task_net;
@@ -324,12 +322,6 @@ fn each_dial_outcome_happens_at_its_virtual_time() {
                 Some(at_ms(three + 750))
             ),
         ]
-    );
-    // Seconds of virtual waiting cost no wall time.
-    assert!(
-        wall.elapsed() < Duration::from_secs(2),
-        "{:?}",
-        wall.elapsed()
     );
 }
 
@@ -720,9 +712,8 @@ fn small_scenario(seed: u64) -> crate::driver::Run<(Vec<DialRecord>, Vec<ConnInf
 }
 
 #[test]
-fn a_hundred_seeds_twice_each_are_deterministic_and_fast() {
+fn a_hundred_seeds_twice_each_are_deterministic() {
     let summary = SeedLoop::new(0..100).check(small_scenario);
     assert!(summary.distinct_schedules >= 2, "{summary:?}");
     assert!(summary.distinct_traces >= 2, "{summary:?}");
-    assert!(summary.wall < Duration::from_secs(1), "{summary:?}");
 }

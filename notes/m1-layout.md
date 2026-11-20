@@ -15,6 +15,7 @@ Path shorthand in this note: `core/` is `crates/teapot-core/src/`, `store/` is `
 5. Shared type: the bone that owns its file defines it; others read it. If you need a change to someone else's type, make the smallest addition (a new variant, a new field with a default) and name it in your report.
 6. Lab-runtime tests of the engine go in `crates/teapot-engine/tests/lab/<your module>.rs`, never in `#[cfg(test)]` modules inside `engine/` (see "Trait homes").
 7. Known small shared edit points, each one line per bone: `engine/engine.rs` (one start-up call per bone), `engine/commands/mod.rs` (one registration line per noun), `core/dirs.rs` (one function per directory). Put your line in its own place, not next to another bone's line, so merges do not touch the same hunk.
+8. No wall-clock performance assertions in tests (CI runners are several times slower and it has already broken CI). Prove "fast" with a deterministic measure (step counts, virtual time, iterations, bytes). A wall-clock bound is allowed only as a hang guard of 30 s or more, with a comment. Throughput numbers go in `#[ignore]`d benches.
 
 ## Crates
 
