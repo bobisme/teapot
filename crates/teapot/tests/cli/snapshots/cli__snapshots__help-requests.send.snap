@@ -1,0 +1,93 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Send a new request
+
+Usage: teapot requests send [OPTIONS] [METHOD] [URL]
+
+Arguments:
+  [METHOD]  The method (`GET`, `POST`, ...), as written on the wire. With
+            `--raw-file` there is no method: give only the URL.
+  [URL]     Where to send it: `http://host[:port]/path?query` or `https://...`.
+            With `--raw-file` only the scheme, host and port are used.
+
+Options:
+      --body <TEXT|@FILE|->        The body: text, `@FILE` (a file) or `-` (standard input).
+      --follow <N>                 Follow up to this many redirects (0: none, at most 20). Each hop is
+                                   checked and spends a unit like the first request. [default: 0]
+  -H, --header <NAME: VALUE>       A header, `'Name: value'`; replaces every header of that name,
+                                   `'Name:'` removes it. Repeatable.
+      --raw-file <FILE>            Send the bytes of this file exactly as they are, with no correction
+                                   (plan 6.2). The URL gives the destination. Not with `--body`,
+                                   `--header` or `--set`.
+      --set <LOCATION:PATH=VALUE>  An edit of the request, `LOCATION:PATH=VALUE`. Repeatable; see the
+                                   list in `--help`.
+      --timeout <SECS>             Seconds to wait for the response head and between body reads; the
+                                   configured upstream timeouts apply when it is not given.
+  -h, --help                       Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Sends a request that was never captured: `requests send POST https://app.example.test/api/items --body '{"qty":1}'`. It is originated traffic: the destination, and every host the request names, must be in scope (an empty scope refuses everything) and the pass must allow it; one unit of the requests ceiling is spent. The result is a new flow with origin `replay` and no parent. Default headers, and only these: `Host` (from the URL; the port only when it is not the scheme's default), `User-Agent: teapot/<version>` unless you set one, `Content-Length` when there is a body. Nothing else is added: no Accept, no Connection, no Accept-Encoding. `--header`, `--body` and `--set` edit that request; --body is text, @FILE or - for standard input. `--raw-file FILE` writes the file's bytes exactly, with no correction, to the scheme, host and port of the URL; a Host header inside the bytes is checked against scope like any other name, and the global `--raw` (unescaped output) is a different flag. `--follow N` follows up to N redirects, each checked. `--timeout SECS` bounds the wait for the response. `--dry-run` shows the request and what scope would say (`would_refuse`), and sends nothing and spends nothing; the pass is not consulted. If the connection is lost after the request was written, the outcome is unknown (exit 2, reason `outcome-unknown`) and the request is never sent again; a send cut by a stop exits 4 with the stop's reason; a redirect hop that scope or the pass refuses leaves the first result with a warning, exit 0. Needs a running engine. Recorded in the audit log.
+
+Edits:
+--set LOCATION:PATH=VALUE edits the request (repeatable). Locations:
+  json:items[0].qty=-1    a value in a JSON body; the path must exist
+  form:name=value         a field of a urlencoded body
+  query:page=2            a query parameter
+  cookie:session=abc      a cookie in the Cookie header
+  path:=/v2/items         the path of the target (the query is kept)
+  method:=PUT             the method
+  header:Name=value       same as --header
+(also json+:, json-:, form-:, query-:, cookie-:; a value starting with @ is a file, @@ a literal @). Edits apply in this order: --body, each --set, each --header.
+
+Examples:
+  # A GET
+  teapot requests send GET https://app.example.test/health
+
+  # A POST with a JSON body
+  teapot requests send POST https://app.example.test/api/items --header 'Content-Type: application/json' --body '{"qty":1}'
+
+  # A body from a file, one field changed
+  teapot requests send POST https://app.example.test/api/items --body @item.json --set json:qty=2
+
+  # Exact bytes from a file
+  teapot requests send --raw-file ./smuggle.http https://app.example.test
+
+  # See the request first
+  teapot requests send GET https://app.example.test/health --dry-run
+
+Agent workflow:
+  # Put the target in scope (an empty scope refuses it)
+  teapot scope add app.example.test
+
+  # Preview the request
+  teapot requests send POST https://app.example.test/api/items --body '{"qty":1}' --dry-run --json
+
+  # Send it
+  teapot requests send POST https://app.example.test/api/items --body '{"qty":1}' --json
+  {"sent":{"dry_run":false,"destination":"https://app.example.test:443","request":"POST /api/items HTTP/1.1\r\n...","request_bytes":172,"flow":431,"status":201,"hops":[{"flow":431,"outcome":"complete","status":201,...}]},"advice":[...]}
+
+  # Read the flow it made
+  teapot flows show 431
+
+  # Compare two sends
+  teapot flows diff 430 431
+
+Changes state; needs a running engine.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

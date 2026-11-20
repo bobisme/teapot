@@ -366,6 +366,9 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             )
             .await;
             let complete = matches!(read, Read::Complete);
+            // Before the body is taken: `completeness` compares what was kept
+            // with what was observed.
+            let completeness = answer.completeness(complete);
             let event = if answer.no_body {
                 CaptureEvent::MessageDone(MessageKind::Response, end)
             } else {
@@ -373,7 +376,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                     kind: MessageKind::Response,
                     content: BodyContent::Bytes(std::mem::take(&mut answer.body)),
                     observed_len: Some(answer.observed),
-                    completeness: answer.completeness(complete),
+                    completeness,
                     delivery: Delivery::Buffered,
                     done_at: Some(end),
                     trailers: answer.trailers.take(),

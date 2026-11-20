@@ -213,6 +213,7 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     Registry::register::<teapot_api::commands::stop::ResumeCommand>,
     // bn-21q: flows replay.
     // bn-2tc: requests send.
+    Registry::register::<teapot_api::commands::requests::RequestsSend>,
     // bn-1w9: flows diff.
     Registry::register::<teapot_api::commands::flows_diff::FlowsDiff>,
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.

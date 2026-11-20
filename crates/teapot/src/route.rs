@@ -212,6 +212,23 @@ fn call_engine(
         {
             *output = cwd.join(output.as_str()).to_string_lossy().into_owned();
         }
+        // bn-2tc: `requests send` reads files and standard input here, in the
+        // caller's directory, not in the engine's.
+        if call.command
+            == <teapot_api::commands::requests::RequestsSend as teapot_api::registry::Command>::SPEC
+                .name
+            && let Value::Object(map) = &mut args
+            && let Ok(cwd) = std::env::current_dir()
+        {
+            teapot_engine::commands::requests::localize(map, &cwd, &mut || {
+                let mut bytes = Vec::new();
+                std::io::stdin()
+                    .lock()
+                    .take(teapot_core::edit::MAX_VALUE_BYTES as u64 + 1)
+                    .read_to_end(&mut bytes)?;
+                Ok(bytes)
+            })?;
+        }
         let envelope = found
             .connection
             .call(&call.command, &args, call.confirmation, items)?;

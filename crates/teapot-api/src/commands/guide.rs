@@ -175,6 +175,10 @@ pub const TOPICS: &[Topic] = &[
             // M2 (notes/m2-layout.md): one step per new command, under your slot; bn-1c0 regroups them.
             // bn-21q: flows replay.
             // bn-2tc: requests send.
+            step(
+                "Send a request that was never captured (scope and the pass still decide)",
+                "teapot requests send POST https://app.example.test/api/items --body '{\"qty\":1}'",
+            ),
             // bn-1w9: flows diff.
             step(
                 "Compare two flows, such as a flow and its replay",

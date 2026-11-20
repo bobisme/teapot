@@ -398,6 +398,10 @@ const STRUCTURAL_ONLY: &[(&str, &str)] = &[
     // bn-1ih: stop, resume.
     // bn-21q: flows replay.
     // bn-2tc: requests send.
+    (
+        "requests.send",
+        "succeeds only against a running engine with a scope and a pass that lists the destination; its real output is checked in requests.rs",
+    ),
     // bn-1w9: flows diff.
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
     // bn-2us: rules add|list|remove|toggle.
@@ -585,6 +589,11 @@ fn real_output_validates_against_the_published_schema() {
     seen.case(&lab, &["resume"], &[0]);
     // bn-21q: flows replay.
     // bn-2tc: requests send.
+    seen.case(
+        &lab,
+        &["requests", "send", "GET", "http://127.0.0.1:9/"],
+        &[2],
+    );
     // bn-1w9: flows diff.
     seen.case(&lab, &["flows", "diff", "1", "2"], &[0]);
     // bn-24ts: flows values.
@@ -722,6 +731,7 @@ const NOT_RUN: &[(&str, &str)] = &[
     // bn-1ih: stop, resume.
     // bn-21q: flows replay.
     // bn-2tc: requests send.
+    ("requests.send", "needs a running engine"),
     // bn-1w9: flows diff.
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
     // bn-2us: rules add|list|remove|toggle.
@@ -997,6 +1007,7 @@ const SHOWS_CAPTURED: &[&str] = &[
     // bn-1ih: stop, resume.
     // bn-21q: flows replay.
     // bn-2tc: requests send.
+    "requests.send",
     // bn-1w9: flows diff.
     "flows.diff",
     // bn-24ts: flows values.
