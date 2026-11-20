@@ -1,24 +1,24 @@
  teapot shop  proxy :8080  intercept -  session -  unbound
  Flows
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+             # Host       Path               St│No flow selected
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
 
 
  q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help
