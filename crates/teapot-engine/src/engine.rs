@@ -403,6 +403,9 @@ pub struct EngineCtx {
     /// its `needed` time; the engine's self-stop before `valid_until`.
     pub window: crate::gate::window::Window,
     // bn-2gv: the replay client (`crate::replay`).
+    /// The replay client (bn-2gv): `flows replay` and `requests send`
+    /// send through it ([`crate::replay::ReplayClient::send`]).
+    pub replay: crate::replay::EngineReplay,
     // bn-1he: the intercept queue (`crate::intercept`).
     // bn-g4f: the rules and the installed stages (`crate::rules`, `pipeline::installed`).
     /// The rule set in force (bn-g4f), shared with the rules stage of every
@@ -830,6 +833,19 @@ pub fn run(
     );
     let self_stop_window = window.clone();
     // bn-2gv: the replay client (`crate::replay`).
+    let replay = crate::replay::start(&crate::replay::EngineStart {
+        gate: &gate,
+        window: &window,
+        allocator: &allocator,
+        capture: &capture,
+        bus: &bus,
+        clock: &clock,
+        resolver: &resolver,
+        listener: bound.addr,
+        proxy: &proxy,
+        enforced: enforced.is_some() || policy_enforce,
+        insecure,
+    });
     // bn-1he: the intercept queue (`crate::intercept`).
     // bn-g4f: the rules and the installed stages (`crate::rules`, `pipeline::installed`).
     // `[[rules]]` was checked when the file was read; map-local approvals
@@ -885,6 +901,7 @@ pub fn run(
         // bn-33l: the window self-stop (`gate::window`).
         window,
         // bn-2gv: the replay client (`crate::replay`).
+        replay,
         // bn-1he: the intercept queue (`crate::intercept`).
         // bn-g4f: the rules and the installed stages (`crate::rules`, `pipeline::installed`).
         rules,

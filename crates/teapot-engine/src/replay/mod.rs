@@ -1,12 +1,650 @@
 //! The replay client (plan 5.2, 6.2, 6.5): the one originated-send path every
 //! M2 sender uses.
 //!
-//! Order: completeness, stop generation, window, resolve, scope gate, pass
-//! gate, allocator unit, connect, write, read, store with origin, parent and
-//! both request forms.
+//! `flows replay` (bn-21q) and `requests send` (bn-2tc) hand a [`Send`] to
+//! [`ReplayClient::send`] (or [`ReplayClient::send_times`] for `--times N`);
+//! the engine's client is `EngineCtx::replay`. One call sends one request
+//! and records it as a new flow with origin, parent, provenance
+//! `originated`, the request as given and as written, and the response.
 //!
-//! Owner: bn-2gv. Stub from bn-1apv (notes/m2-layout.md); nothing is implemented yet.
+//! # Order of checks
+//!
+//! Each request, and each redirect hop, goes through these in order; a
+//! refusal at any step reaches no peer (nothing resolved past the step,
+//! nothing dialled, nothing written):
+//!
+//! 1. **Completeness** (plan 6.6): a source request body that is
+//!    `truncated` or `interrupted` is refused ([`SendError::BodyIncomplete`]).
+//!    For `--times N` the window is then checked once for all N
+//!    (`Window::check_many`).
+//! 2. **Stop and window** (bn-1ih, bn-33l): `Window::admit` with the
+//!    request's total timeout as `needed`: refused while a pass stop is
+//!    latched (exit 4, fix `teapot resume`), from the window's self-stop on,
+//!    or when the window would not cover the request.
+//! 3. **Pass and scope** (bn-3e1, bn-1xl): `Gate::permit_for` on the request
+//!    as given, with an originated provenance (the pass state and every wire
+//!    name, then scope: every name, the destination and the path), or
+//!    `Gate::permit_raw` for raw bytes.
+//! 4. **Units** (bn-ppz): one per request teapot generates, reserved before
+//!    any dial (`--times N`: all N at once, all or none), used immediately
+//!    before the request head is written.
+//! 5. **Address** (bn-3as): the connector resolves the destination and asks
+//!    the gate about every address with the permit (every wire name), then
+//!    dials only an address it allowed.
+//! 6. **Stop, again**: `Ticket::check` immediately before each write; every
+//!    wait on the peer (connect, write, response) runs inside `Ticket::cut`.
+//!
+//! The ordering of 2 before 3 follows the stop path's rule (admit before
+//! anything is resolved or dialled), so a latched pass stop is reported as
+//! the stop, with `teapot resume` as its fix.
+//!
+//! # Connections
+//!
+//! Every request gets a fresh connection (`Connector::connect_fresh_for`)
+//! that is closed after its response: a replay never takes a pooled
+//! connection and never gives one back, so a connection only ever carries
+//! the request checked for its address and name (bn-3as's pool rule holds
+//! trivially, and a pass edit has nothing of the replay's to flush).
+//!
+//! # Redirects
+//!
+//! Not followed by default. With [`Send::follow`] set to `n`, up to `n`
+//! redirects (`301`, `302`, `303`, `307`, `308` with a `Location`) are
+//! followed, each a new request through every check above, with its own
+//! unit and its own flow whose parent is the previous hop's flow. A hop a
+//! check refuses is not sent; the redirect response stays in its flow and
+//! the refusal is in [`Replayed::follow_refused`]. See `send` for how the
+//! next request is built.
+//!
+//! # Unknown outcomes
+//!
+//! Once a byte was written, a timeout or a lost connection makes the
+//! outcome unknown ([`Outcome::Unknown`]): the flow is kept with the tag
+//! `outcome-unknown` and nothing is sent again (plan 16.1 change 5).
+//!
+//! Owner: bn-2gv.
 
 pub mod outcome;
 pub mod raw;
 pub mod send;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use asupersync::Cx;
+use teapot_core::codec::limits::Limits;
+use teapot_core::codec::serialize::{Message as WireMessage, NextHop, Persistence, write_buffered};
+use teapot_core::flow::{
+    Completeness, ConnectionFacts, Destination, FlowId, Origin, Request, RequestLine,
+};
+use teapot_store::budget::CaptureHandle;
+
+pub use outcome::{Batch, Hop, OUTCOME_UNKNOWN_TAG, Outcome, Replayed, SendError};
+pub use raw::HOST_NONCANONICAL_TAG;
+
+use crate::allocator::{Allocator, Draw, Units};
+use crate::capture::bus::EventBus;
+use crate::clock::SharedClock;
+use crate::gate::Gate;
+use crate::gate::decide::Permit;
+use crate::gate::window::{RequestTime, Window};
+use crate::pipeline::capture::CaptureCounters;
+use crate::pipeline::gate::GateQuery;
+use crate::pipeline::headers_phase::DEFAULT_CAPTURE_CAP;
+use crate::pipeline::provenance::FlowProvenance;
+use crate::stop::{Ticket, Work, WorkKind};
+use crate::upstream::connector::Connector;
+use crate::upstream::dial::Dial;
+use crate::upstream::dial::TcpDialer;
+use crate::upstream::resolve::Resolve;
+use crate::upstream::system_resolver::ProductionResolver;
+
+/// The engine's replay client: the production resolver and TCP.
+pub type EngineReplay = ReplayClient<ProductionResolver, TcpDialer>;
+
+/// Most redirects one send follows, whatever `--follow` asks.
+pub const MAX_FOLLOW: u8 = 20;
+
+/// What to send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Message {
+    /// A request written for the next hop by the serializer: origin-form
+    /// target, `Host` from the target's authority where the target is
+    /// absolute, `Content-Length` corrected for the body (plan 6.2). The
+    /// request's `body` field says how complete the source body was (its
+    /// `completeness` is checked); the bytes to send are `body`.
+    Request {
+        /// The request: a stored flow's request with edits applied
+        /// (bn-29j), or a new one.
+        request: Box<Request>,
+        /// The body bytes to send; `None` for no body section.
+        body: Option<Vec<u8>>,
+    },
+    /// Raw bytes, written exactly ([`raw`]).
+    Raw(Vec<u8>),
+}
+
+/// One send, as a command describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Send {
+    /// What to write.
+    pub message: Message,
+    /// Where: from the stored flow, an edit, or the command (raw sends
+    /// always name it).
+    pub destination: Destination,
+    /// The flow's origin: `replay` for `flows replay`; `requests send`
+    /// picks its own (bn-2tc).
+    pub origin: Origin,
+    /// The flow it derives from.
+    pub parent: Option<FlowId>,
+    /// The completeness of the source flow's request body when the bytes
+    /// come from one (`flows replay --raw`); `None` otherwise. A
+    /// [`Message::Request`] also has its own `body` checked.
+    pub source_body: Option<Completeness>,
+    /// The stop path's kind of work (`Replay`, `Send`).
+    pub kind: WorkKind,
+    /// A short label for `teapot stop --json` (`replay of flow 412`). Never
+    /// captured bytes.
+    pub label: String,
+    /// Redirects to follow (0: none; at most [`MAX_FOLLOW`]).
+    pub follow: u8,
+}
+
+impl Send {
+    /// A replay of `parent`'s request: origin `replay`, work `replay`, no
+    /// redirects followed.
+    #[must_use]
+    pub fn replay(message: Message, destination: Destination, parent: Option<FlowId>) -> Self {
+        let label = parent.map_or_else(|| "replay".to_owned(), |id| format!("replay of flow {id}"));
+        Self {
+            message,
+            destination,
+            origin: Origin::Replay,
+            parent,
+            source_body: None,
+            kind: WorkKind::Replay,
+            label,
+            follow: 0,
+        }
+    }
+}
+
+/// Timeouts and bounds of a send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplaySettings {
+    /// One request's time: connect (the connector's own bound), the
+    /// response head after the last write, and the idle time between body
+    /// reads. Its sum is the window check's `needed`.
+    pub time: RequestTime,
+    /// Most response body bytes captured; the rest is read, counted and
+    /// recorded as truncated.
+    pub capture_cap: u64,
+    /// Head limits for reading the response.
+    pub limits: Limits,
+    /// How long one capture record may wait for room in the writer's queue.
+    pub capture_give_up: Duration,
+    /// Bytes read from the peer at once.
+    pub piece: usize,
+}
+
+impl ReplaySettings {
+    /// Settings with `time` as one request's time and the proxy loop's
+    /// defaults for the rest.
+    #[must_use]
+    pub fn new(time: RequestTime) -> Self {
+        Self {
+            time,
+            capture_cap: DEFAULT_CAPTURE_CAP,
+            limits: Limits::default(),
+            capture_give_up: Duration::from_secs(30),
+            piece: 64 * 1024,
+        }
+    }
+}
+
+/// What a [`ReplayClient`] is made of.
+pub struct ReplayParts<R, D: Dial> {
+    /// The connector: admits through the loop guard and the gate.
+    pub connector: Arc<Connector<R, D>>,
+    /// The gate (pass and scope).
+    pub gate: Gate,
+    /// The window and the stop path.
+    pub window: Window,
+    /// The request allocator.
+    pub allocator: Allocator,
+    /// The store; `None` sends uncaptured (counted).
+    pub capture: Option<CaptureHandle>,
+    /// The event bus every flow is published on.
+    pub bus: EventBus,
+    /// The engine's clock.
+    pub clock: SharedClock,
+    /// Timeouts and bounds.
+    pub settings: ReplaySettings,
+}
+
+/// The replay client (module docs). Clone it freely; clones share the
+/// connector, the gate and the allocator.
+pub struct ReplayClient<R, D: Dial> {
+    connector: Arc<Connector<R, D>>,
+    gate: Gate,
+    window: Window,
+    allocator: Allocator,
+    capture: Option<CaptureHandle>,
+    counters: Arc<CaptureCounters>,
+    bus: EventBus,
+    clock: SharedClock,
+    settings: ReplaySettings,
+}
+
+impl<R, D: Dial> Clone for ReplayClient<R, D> {
+    fn clone(&self) -> Self {
+        Self {
+            connector: Arc::clone(&self.connector),
+            gate: self.gate.clone(),
+            window: self.window.clone(),
+            allocator: self.allocator.clone(),
+            capture: self.capture.clone(),
+            counters: Arc::clone(&self.counters),
+            bus: self.bus.clone(),
+            clock: self.clock.clone(),
+            settings: self.settings,
+        }
+    }
+}
+
+impl<R, D: Dial> std::fmt::Debug for ReplayClient<R, D> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReplayClient")
+            .field("settings", &self.settings)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One request to admit and send: what, where, and under which provenance.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Leg<'a> {
+    pub(crate) prepared: &'a Prepared,
+    pub(crate) destination: &'a Destination,
+    pub(crate) provenance: &'a FlowProvenance,
+}
+
+/// A send ready to go: its bytes, and the request records.
+#[derive(Debug, Clone)]
+pub(crate) struct Prepared {
+    /// The request as given (the flow's `request`).
+    given: Request,
+    /// The given body, when there is one.
+    given_body: Option<Vec<u8>>,
+    /// The request as written (the flow's `request_sent`), head only.
+    sent: Request,
+    /// Every byte to write.
+    bytes: Vec<u8>,
+    /// Where the body starts in `bytes`.
+    head_len: usize,
+    /// The method, for reading the response.
+    method: Vec<u8>,
+    /// Raw bytes (checked with `permit_raw`, never followed).
+    raw: bool,
+}
+
+impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
+    /// A client from `parts`.
+    #[must_use]
+    pub fn new(parts: ReplayParts<R, D>) -> Self {
+        Self {
+            connector: parts.connector,
+            gate: parts.gate,
+            window: parts.window,
+            allocator: parts.allocator,
+            capture: parts.capture,
+            counters: Arc::default(),
+            bus: parts.bus,
+            clock: parts.clock,
+            settings: parts.settings,
+        }
+    }
+
+    /// The settings.
+    #[must_use]
+    pub const fn settings(&self) -> &ReplaySettings {
+        &self.settings
+    }
+
+    /// Sends `send` once (module docs), following redirects when asked.
+    ///
+    /// # Errors
+    ///
+    /// [`SendError`] when nothing was written: a check refused, or the
+    /// connection could not be made. Once a byte is written the result is
+    /// a [`Replayed`] whatever happened, with the outcome in its hops.
+    pub async fn send(&self, cx: &Cx, send: &Send) -> Result<Replayed, SendError> {
+        let prepared = self.prepare(send)?;
+        let mut units = None;
+        self.one(cx, send, &prepared, &mut units, 1).await
+    }
+
+    /// Sends `send` `times` times, one after another (`--times N`): the
+    /// window is checked once for all of them, then each send is checked
+    /// alone; all `times` units are reserved before the first dial.
+    ///
+    /// # Errors
+    ///
+    /// [`SendError`] when the first send wrote nothing. A refusal of a
+    /// later one ends the run and is in [`Batch::ended_by`].
+    pub async fn send_times(&self, cx: &Cx, send: &Send, times: u32) -> Result<Batch, SendError> {
+        let times = times.max(1);
+        let prepared = self.prepare(send)?;
+        if times > 1 {
+            self.window
+                .check_many(self.settings.time.needed(), times)
+                .map_err(|e| SendError::Admission(e.into()))?;
+        }
+        let mut units = None;
+        let mut batch = Batch::default();
+        for i in 0..times {
+            match self.one(cx, send, &prepared, &mut units, times).await {
+                Ok(replayed) => batch.sent.push(replayed),
+                Err(error) if i == 0 => return Err(error),
+                Err(error) => {
+                    batch.ended_by = Some(error);
+                    break;
+                }
+            }
+        }
+        Ok(batch)
+    }
+
+    /// Completeness, then the bytes to write (module docs, step 1).
+    fn prepare(&self, send: &Send) -> Result<Prepared, SendError> {
+        if let Some(completeness) = send.source_body
+            && completeness != Completeness::Complete
+        {
+            return Err(SendError::BodyIncomplete(completeness));
+        }
+        let now = self.clock.now_utc();
+        match &send.message {
+            Message::Raw(bytes) => {
+                let record = raw::record_of(bytes, now);
+                Ok(Prepared {
+                    method: raw::method_of(&record),
+                    given: record.request.clone(),
+                    given_body: (bytes.len() > record.head_len)
+                        .then(|| bytes[record.head_len..].to_vec()),
+                    sent: record.request,
+                    bytes: bytes.clone(),
+                    head_len: record.head_len,
+                    raw: true,
+                })
+            }
+            Message::Request { request, body } => {
+                if let Some(source) = &request.body {
+                    source
+                        .require_complete()
+                        .map_err(|e| SendError::BodyIncomplete(e.completeness))?;
+                }
+                prepare_request(request, body.as_deref(), now)
+            }
+        }
+    }
+
+    /// The request-level check (module docs, step 3).
+    fn permit(
+        &self,
+        prepared: &Prepared,
+        destination: &Destination,
+        provenance: &FlowProvenance,
+    ) -> Result<Permit, SendError> {
+        let facts = ConnectionFacts::default();
+        let permit = if prepared.raw {
+            self.gate.permit_raw(&prepared.bytes, destination, &facts)
+        } else {
+            self.gate.permit_for(&GateQuery {
+                request: &prepared.given,
+                destination,
+                provenance,
+                facts: &facts,
+            })
+        };
+        permit.map_err(SendError::gate)
+    }
+
+    /// Admits one request (module docs, steps 2 to 4): the ticket, the
+    /// permit, and `units` reserved (`reserve` of them) when none are left.
+    async fn admit(
+        &self,
+        cx: &Cx,
+        send: &Send,
+        leg: &Leg<'_>,
+        units: &mut Option<Units>,
+        reserve: u32,
+    ) -> Result<(Ticket, Permit), SendError> {
+        let ticket = self.window.admit(
+            Work::new(send.kind, send.label.clone()),
+            self.settings.time.needed(),
+        )?;
+        let permit = self.permit(leg.prepared, leg.destination, leg.provenance)?;
+        if units.as_ref().is_none_or(|u| u.left() == 0) {
+            *units = Some(
+                self.allocator
+                    .reserve(cx, Draw::units(u64::from(reserve)))
+                    .await?,
+            );
+        }
+        Ok((ticket, permit))
+    }
+
+    /// Admits and sends one request.
+    async fn leg(
+        &self,
+        cx: &Cx,
+        send: &Send,
+        leg: &Leg<'_>,
+        units: &mut Option<Units>,
+        reserve: u32,
+    ) -> Result<Hop, SendError> {
+        let (ticket, permit) = self.admit(cx, send, leg, units, reserve).await?;
+        // Boxed: the exchange holds its buffers and the codec state across
+        // awaits, too large to inline into every caller's future.
+        Box::pin(self.exchange(cx, leg, &ticket, units, &permit)).await
+    }
+
+    /// One send and the redirects it follows.
+    async fn one(
+        &self,
+        cx: &Cx,
+        send: &Send,
+        prepared: &Prepared,
+        units: &mut Option<Units>,
+        reserve: u32,
+    ) -> Result<Replayed, SendError> {
+        let provenance = FlowProvenance::originated(send.origin, send.parent);
+        let first = Leg {
+            prepared,
+            destination: &send.destination,
+            provenance: &provenance,
+        };
+        let hop = self.leg(cx, send, &first, units, reserve).await?;
+        let mut replayed = Replayed {
+            hops: vec![hop],
+            follow_refused: None,
+        };
+        if prepared.raw {
+            return Ok(replayed);
+        }
+        let mut current = prepared.clone();
+        let mut destination = send.destination.clone();
+        for _ in 0..send.follow.min(MAX_FOLLOW) {
+            let Some(last) = replayed.hops.last() else {
+                break;
+            };
+            let Some(next) = send::redirect(last, &current, &destination, self.clock.now_utc())
+            else {
+                break;
+            };
+            let next = match next {
+                Ok(next) => next,
+                Err(error) => {
+                    replayed.follow_refused = Some(error);
+                    break;
+                }
+            };
+            let parent = last.flow.or(send.parent);
+            let provenance = FlowProvenance::originated(send.origin, parent);
+            let leg = Leg {
+                prepared: &next.prepared,
+                destination: &next.destination,
+                provenance: &provenance,
+            };
+            let hop = self.leg(cx, send, &leg, &mut None, 1).await;
+            match hop {
+                Ok(hop) => replayed.hops.push(hop),
+                Err(error) => {
+                    replayed.follow_refused = Some(error);
+                    break;
+                }
+            }
+            current = next.prepared;
+            destination = next.destination;
+        }
+        Ok(replayed)
+    }
+}
+
+/// What the engine's start-up step hands [`start`].
+pub struct EngineStart<'a> {
+    /// The gate.
+    pub gate: &'a Gate,
+    /// The window and the stop path.
+    pub window: &'a Window,
+    /// The request allocator.
+    pub allocator: &'a Allocator,
+    /// The store.
+    pub capture: &'a CaptureHandle,
+    /// The event bus.
+    pub bus: &'a EventBus,
+    /// The engine's clock.
+    pub clock: &'a SharedClock,
+    /// The engine's resolver (`[hosts]` pins first).
+    pub resolver: &'a Arc<ProductionResolver>,
+    /// The proxy listener (the loop guard refuses sends to it).
+    pub listener: std::net::SocketAddr,
+    /// Section `proxy`.
+    pub proxy: &'a teapot_store::config::proxy::ProxySettings,
+    /// Under playpen or `--enforce`: sandbox refusals are `egress-blocked`.
+    pub enforced: bool,
+    /// `proxy start --insecure`.
+    pub insecure: bool,
+}
+
+/// The engine's start-up step (`engine.rs`): the engine's replay client.
+///
+/// It checks with the engine's gate, window and allocator, records to its
+/// store, and connects through its own connector (the loop guard and the
+/// gate in front, upstream TLS with the system roots, the `[proxy]` connect
+/// timeout). Its connections are never pooled (module docs), so the pass
+/// watch has nothing of it to flush.
+#[must_use]
+pub fn start(parts: &EngineStart<'_>) -> EngineReplay {
+    use crate::dispatch::ConnSettings;
+    use crate::relay::http1::RelayParts;
+    use crate::tls::client_config::{TrustSettings, UpstreamTls};
+    use crate::upstream::connector::ConnectorSettings;
+
+    let tls = match UpstreamTls::new(parts.clock.clone(), &TrustSettings::system()) {
+        Ok(tls) => Some(tls),
+        Err(e) => {
+            tracing::warn!(error = %e, "no upstream TLS for replays: https targets are refused");
+            None
+        }
+    };
+    let proxy = parts.proxy;
+    let connector = RelayParts {
+        tls,
+        connector: ConnectorSettings {
+            enforced: parts.enforced,
+            ..ConnectorSettings::default()
+        },
+        insecure: if parts.insecure {
+            crate::tls::verify::InsecurePolicy::everywhere()
+        } else {
+            crate::tls::verify::InsecurePolicy::strict()
+        },
+        ..RelayParts::new(Arc::new(parts.gate.clone()), vec![parts.listener])
+    }
+    .connector(
+        parts.clock,
+        parts.resolver,
+        &Arc::new(TcpDialer),
+        &ConnSettings {
+            upstream_timeout: proxy.upstream_connect_timeout,
+            ..ConnSettings::new(proxy.header_timeout, proxy.idle_timeout)
+        },
+    );
+    ReplayClient::new(ReplayParts {
+        connector: Arc::new(connector),
+        gate: parts.gate.clone(),
+        window: parts.window.clone(),
+        allocator: parts.allocator.clone(),
+        capture: Some(parts.capture.clone()),
+        bus: parts.bus.clone(),
+        clock: parts.clock.clone(),
+        settings: ReplaySettings {
+            piece: proxy.stream_piece.max(1),
+            ..ReplaySettings::new(parts.window.per_request())
+        },
+    })
+}
+
+/// The bytes of a request written by the serializer, and its records.
+pub(crate) fn prepare_request(
+    request: &Request,
+    body: Option<&[u8]>,
+    now: time::OffsetDateTime,
+) -> Result<Prepared, SendError> {
+    let message = WireMessage::of_request(request).map_err(|e| SendError::unsendable(&e))?;
+    let mut bytes = Vec::new();
+    let written = write_buffered(
+        &message,
+        body,
+        NextHop::Origin,
+        Persistence::KeepAlive,
+        &mut bytes,
+    )
+    .map_err(|e| SendError::unsendable(&e))?;
+    let head_len = written.bytes - body.map_or(0, <[u8]>::len);
+    let line = request.line.as_ref().map(|line| RequestLine {
+        method: line.method.clone(),
+        target: written
+            .target
+            .clone()
+            .map_or_else(|| line.target.clone(), teapot_core::flow::WireBytes),
+        version: line.version.clone(),
+    });
+    let method = line
+        .as_ref()
+        .map_or_else(|| b"GET".to_vec(), |l| l.method.0.clone());
+    let sent = Request {
+        line,
+        headers: written.headers,
+        body: None,
+        trailers: None,
+        raw_head: teapot_core::flow::WireBytes(bytes[..head_len].to_vec()),
+        anomalies: Vec::new(),
+        timing: teapot_core::flow::Timing {
+            start: now,
+            headers_done: Some(now),
+            body_done: Some(now),
+        },
+    };
+    let mut given = request.clone();
+    given.body = None;
+    Ok(Prepared {
+        given,
+        given_body: body.map(<[u8]>::to_vec),
+        sent,
+        bytes,
+        head_len,
+        method,
+        raw: false,
+    })
+}
