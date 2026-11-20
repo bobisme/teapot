@@ -272,11 +272,12 @@ pub fn find_program(name: &OsStr, path: Option<&OsStr>) -> Option<PathBuf> {
 }
 
 fn output_of(program: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new(program)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| format!("cannot run {} {}: {e}", program.display(), args.join(" ")))?;
+    let out = crate::spawn_retry::output(
+        Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null()),
+    )
+    .map_err(|e| format!("cannot run {} {}: {e}", program.display(), args.join(" ")))?;
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
@@ -869,14 +870,15 @@ impl Launch {
         let term = signal(SignalKind::terminate()).map_err(|e| setup("SIGTERM", &e))?;
         let int = signal(SignalKind::interrupt()).map_err(|e| setup("SIGINT", &e))?;
         let hup = signal(SignalKind::hangup()).map_err(|e| setup("SIGHUP", &e))?;
-        let mut child = Command::new(&self.program)
-            .args(&self.args)
-            .env(ENFORCED_ENV, self.paths.dir())
-            .spawn()
-            .map_err(|source| EnforceError::Spawn {
-                program: self.program.clone(),
-                source,
-            })?;
+        let mut child = crate::spawn_retry::spawn(
+            Command::new(&self.program)
+                .args(&self.args)
+                .env(ENFORCED_ENV, self.paths.dir()),
+        )
+        .map_err(|source| EnforceError::Spawn {
+            program: self.program.clone(),
+            source,
+        })?;
         let waited = rt.runtime.block_on(async move {
             let Some(cx) = Cx::current() else {
                 return Err(io::Error::other("the runtime gave the launcher no context"));

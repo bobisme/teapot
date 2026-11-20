@@ -33,6 +33,7 @@ pub mod replay;
 pub mod rules;
 pub mod runtime;
 pub mod setup_page;
+mod spawn_retry;
 pub mod stop;
 pub mod stream;
 pub mod tls;

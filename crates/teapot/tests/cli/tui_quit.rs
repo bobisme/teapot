@@ -152,10 +152,12 @@ impl World {
         let began = Instant::now();
         loop {
             let (exit, value) = self.json(&["proxy", "status"]);
-            if exit == 0 {
-                let engine = &value["proxy"]["engine"];
-                let pid = engine["pid"].as_u64().expect("pid");
-                let listener = engine["listener"].as_str().expect("listener");
+            // `proxy status` also exits 0 before the engine is up (it then
+            // reports no engine), so wait for the PID and the listener.
+            let engine = &value["proxy"]["engine"];
+            if let (0, Some(pid), Some(listener)) =
+                (exit, engine["pid"].as_u64(), engine["listener"].as_str())
+            {
                 return (u32::try_from(pid).expect("pid fits"), listener.to_owned());
             }
             assert!(began.elapsed() < GUARD, "no engine: {value}");
