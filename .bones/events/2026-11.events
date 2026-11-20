@@ -780,3 +780,32 @@
 1795129760123635	teapot-gyf0rt	itc:AQ		item.move	bn-287	{"state":"doing"}	blake3:qScEOP3LjVHzodkoSk9IFPCJVJYB2h-LsSnIpw_eJQk
 1795129760134150	teapot-gyf0rt	itc:AQ		item.assign	bn-287	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:uBZrWGK_W6CO81OV2vxoAg9hHHstqSIb8oPd2FENIfY
 1795130072946735	teapot-gyf0rt	itc:AQ		item.move	bn-1qi	{"reason":"Merged b167dc9; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:dphDIzg_BXEeMRemRTn-7FmvvlGmHFQkZ58qVmoDN-M
+1795130569446604	teapot-gyf0rt	itc:AQ		item.move	bn-2u3	{"reason":"Merged 5c7bb70; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:Ag8-2QLCtR72234egctAts4VZK50PfcbgT9dvdhxQEk
+1795130733329000	teapot-gyf0rt	itc:AQ		item.move	bn-2t4	{"reason":"Merged a01ca92; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:L5gr6KC8zp9FzKNQUfu9Pq2j28se-iPZxjKDwQPGWV8
+1795130887120967	teapot-gyf0rt	itc:AQ		item.move	bn-3gj	{"reason":"Merged 53234ae; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:VtPXLM3oH9C5i9G08q1C2-aGHsAvZjDzKhJpTTq2-Ho
+1795131043401636	teapot-gyf0rt	itc:AQ		item.move	bn-287	{"reason":"Merged a17060a; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:GXsQS4GT1BdkIgJo2WbpLVdEGwPhKa60RJEmiIl-otE
+1795131197581121	teapot-gyf0rt	itc:AQ		item.move	bn-2rt	{"reason":"Merged 331bce9; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:rQh8DJxOTxXpiGgpvr46vhcS1uhPvYdQ-jNIU1h78nA
+1795131207733577	teapot-gyf0rt	itc:AQ		item.move	bn-1kw	{"state":"doing"}	blake3:-evbFQs9Tqb-Hwf3M4jTpbDBthLQMbNt6e2AG5nJh_8
+1795131207741142	teapot-gyf0rt	itc:AQ		item.assign	bn-1kw	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:ZmJ7GHiFW9u2tpelX-V8K_me0uCCJ14Q6LhaBz2dPY4
+1795131207982024	teapot-gyf0rt	itc:AQ		item.move	bn-lxs	{"state":"doing"}	blake3:dJKLibFSpApT5JRAqAqda9WIiNSygsso91vTN9rVNd8
+1795131207989610	teapot-gyf0rt	itc:AQ		item.assign	bn-lxs	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:cia2zcjoOIgnv4iL-0Nk7Mshl3k3MG8ahX-t1RDMY_c
+1795131208235396	teapot-gyf0rt	itc:AQ		item.move	bn-p77	{"state":"doing"}	blake3:3MsGwA9_TwCtnd6VZKfaGlz3hz_DpuCE6flVFYEzeSg
+1795131208250267	teapot-gyf0rt	itc:AQ		item.assign	bn-p77	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:Okk-Jim-9qusCOODyuw5EQNCCm1HcpkiXhLMCVtvfl0
+1795131208493238	teapot-gyf0rt	itc:AQ		item.move	bn-24k	{"state":"doing"}	blake3:35gqHpaEiCduDKFL0NqSTF8Rrf4Vx1xc4YjN1JHS7jQ
+1795131208498350	teapot-gyf0rt	itc:AQ		item.assign	bn-24k	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:Gh1pcOf2ghlmm2Qm6EK59sm67MFMJQDXQ93q3FhAGQk
+1795131490627791	teapot-gyf0rt	itc:AQ		item.move	bn-2m6	{"reason":"Merged 2a9502c; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:VOCgkTL8EAcL38JmyMgtjGMq3U6KOX89JQ3haaSEjOA
+1795131495360782	teapot-gyf0rt	itc:AQ		item.move	bn-ndu	{"state":"doing"}	blake3:lt7vabpVSMhg3qQR7ePPBf3jyiMJDjsEo-jOJCagozU
+1795131495365676	teapot-gyf0rt	itc:AQ		item.assign	bn-ndu	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:5VblJN2FgAFai4iLVvzf6KZ7DvtentB9znMjZWs2Ick
+1795132261368172	teapot-gyf0rt	itc:AQ		item.move	bn-p77	{"reason":"Merged 1f023ef; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:OYamwOzHVZfEEhP-Jbno_9wSmwxs84_dnbbhDDpWW38
+1795132756611953	teapot-gyf0rt	itc:AQ		item.move	bn-ndu	{"reason":"Merged 7ad7158; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:DFTr43Hd8Ozz2g6AZS5F1MeXQi1_aJbP9FrcBvUwrAY
+1795132756637863	teapot-gyf0rt	itc:AQ		item.comment	bn-6vy	{"body":"From bn-ndu (lead decision): this bone also owns the capture resume verb. Add 'proxy capture resume' (or the name that fits the plan's noun-verb scheme) calling CaptureSupervisor::resume(&lock), mutating, audited, with ResumeError::StillExhausted as exit 2 with the fix (free space / raise [budget]). 'proxy status' reads CaptureHandle::status(): state, reason, since, usage, warning, flows_not_captured, GC stats."}	blake3:Uqbkl8JkkKQZI-P1LtCFnI-YQfSsEMBzho8tmlDiDbM
+1795133382572024	teapot-gyf0rt	itc:AQ		item.move	bn-1kw	{"reason":"Merged e406acd; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:Hq4jUjilPZ17i3q4GXPEh0Uc7eha3WvCUSSWuXgNsqw
+1795133389229124	teapot-gyf0rt	itc:AQ		item.move	bn-1du	{"state":"doing"}	blake3:-ZVVugdcrZjw7lOL5j6MycS2l057AeUXx04AdbXYzvY
+1795133389236663	teapot-gyf0rt	itc:AQ		item.assign	bn-1du	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:r7uIDsw3mU2KAsDuhbYkE_7A09DV_ll0NA1rPzFg82U
+1795133389479033	teapot-gyf0rt	itc:AQ		item.move	bn-3ad	{"state":"doing"}	blake3:feWdtCrwGFzQgU2vco6ouKsnRd8pp7sdH-hpD_kxW3Q
+1795133389485194	teapot-gyf0rt	itc:AQ		item.assign	bn-3ad	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:YhxkIx7edM5yejUpKKGOfxrkokLzcKbsOoFy3434DGE
+1795133389732738	teapot-gyf0rt	itc:AQ		item.move	bn-3as	{"state":"doing"}	blake3:S2u4BFrYcR_obktBnfabBXzrt6RDj6EaeZ8fVnyHHTY
+1795133389740112	teapot-gyf0rt	itc:AQ		item.assign	bn-3as	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:XZ4Mg_qSgKN6zsixFg13JweaiAfaYRueEIW2EKEXfPY
+1795133389985083	teapot-gyf0rt	itc:AQ		item.move	bn-2sl	{"state":"doing"}	blake3:CGj_wFwAf5NIDhAC8ICqEo9PZK5YP0MsG1nu6o0abo0
+1795133389992020	teapot-gyf0rt	itc:AQ		item.assign	bn-2sl	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:lXRpCnhIWd4G-SXTWP_09TpXqIs9uaQJShXjAMtSGDE
+1795133490801242	teapot-gyf0rt	itc:AQ		item.comment	bn-2g9	{"body":"From bn-24k (lead decision): the next-hop serializer accepts any version token and any 3-digit status. The proxy loop must refuse to forward a request whose version is not HTTP/1.0 or HTTP/1.1 (local 505/400, captured as malformed) and treat a response status outside 100-599 as malformed (502). Also: with RegionMode::Shared (bn-1kw, notes/m1-region-overhead.md) tasks a connection spawns are NOT cancelled when it ends: cancel them explicitly."}	blake3:0d7Y6SF3ftdqhDE01Bo7A3zF1IlG38O4cEuuMAuHSeo
