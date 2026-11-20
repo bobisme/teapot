@@ -42,6 +42,9 @@ pub enum Msg {
     ActionConfirmed(actions::ActionId),
     /// A registry command an action sent has finished.
     CommandDone(Box<actions::CommandDone>),
+    // bn-2c0y: what the `:` line, the palette and the result overlay hand over.
+    /// A call, a filter or a line to open (`overlays::command_line`).
+    Line(crate::overlays::command_line::Request),
 }
 
 impl From<Event> for Msg {
@@ -92,6 +95,9 @@ pub struct App {
 
     // bn-1cq: quit state (does this TUI own its engine, is a check running).
     quit: quit::State,
+
+    // bn-2c0y: the `:` line's history.
+    pub(crate) command_history: crate::overlays::command_line::History,
 }
 
 impl App {
@@ -131,6 +137,9 @@ impl App {
 
             // bn-1cq: an attached TUI until told it owns the engine.
             quit: quit::State::default(),
+
+            // bn-2c0y: the `:` line's history.
+            command_history: crate::overlays::command_line::History::default(),
         }
     }
 
@@ -372,6 +381,8 @@ impl Model for App {
                 }
                 actions::update(self, msg)
             }
+            // bn-2c0y: the `:` line's requests.
+            Msg::Line(request) => crate::overlays::command_line::on_request(self, request),
         };
         // bn-1nb: a newly applied filter restarts `flows tail`.
         self.follow_filter();

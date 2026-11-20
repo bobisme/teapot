@@ -6,49 +6,41 @@
 //! Nothing here knows any command. The tree is built from a list of
 //! [`CommandInfo`]: each dotted name is a path of subcommands (`flows.list` is
 //! `teapot flows list`), each [`ArgSpec`] one clap argument, and the summary,
-//! examples and agent workflow are the help. Parsing gives back the command
-//! and its arguments as the JSON object the registry takes.
+//! examples and agent workflow are the help. clap answers `--help` and
+//! `--version` and words the usage errors; a line it accepts is then parsed
+//! by the grammar the TUI's `:` line uses too (`teapot_api::registry::argv`,
+//! bn-2c0y), which gives the command, its arguments as the JSON object the
+//! registry takes, and the global flags.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt::Write as _;
+use std::path::PathBuf;
 
 use clap::builder::{PossibleValuesParser, TypedValueParser as _};
 use clap::error::{ContextKind, ContextValue, ErrorKind};
-use clap::{Arg, ArgAction, ArgMatches, Command};
-use serde_json::{Map, Number, Value};
+use clap::{Arg, ArgAction, Command};
+use serde_json::Value;
+use teapot_api::registry::argv::{self, GlobalFlags, LineErrorKind, Word};
 use teapot_api::registry::{
     ArgKind, ArgSpec, CommandError, CommandInfo, Destructive, Effect, Example, ValueHint,
     ValueType, reason,
 };
-use thiserror::Error;
 
 use crate::globals::{self, Globals};
+
+/// A command list the CLI cannot turn into a clap tree (the grammar's
+/// [`argv::CatalogError`]).
+pub use teapot_api::registry::argv::CatalogError as BuildError;
 
 /// The one-line exit code summary used in help.
 pub const EXIT_CODES: &str =
     "Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.";
 
-/// A command list the CLI cannot turn into a clap tree. A programming error in
-/// a declaration, caught by the tests.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum BuildError {
-    /// An argument with the name of a global flag.
-    #[error("command {0}: argument {1} has the name of a global flag")]
-    GlobalName(&'static str, String),
-    /// A short flag clap keeps for itself.
-    #[error("command {0}: short flag -{1} is reserved")]
-    ReservedShort(&'static str, char),
-    /// A command name that is also the path to other commands is fine; one
-    /// listed twice is not.
-    #[error("command {0} is listed twice")]
-    Duplicate(&'static str),
-}
-
 /// Every command the CLI knows, and which ones are hidden from help.
 #[derive(Debug, Clone)]
 pub struct Catalog {
-    commands: Vec<(CommandInfo, bool)>,
+    grammar: argv::Catalog,
 }
 
 #[derive(Debug, Default)]
@@ -73,55 +65,31 @@ impl Catalog {
     /// [`BuildError`] if a name is listed twice or an argument collides with a
     /// global flag.
     pub fn new(public: Vec<CommandInfo>, hidden: Vec<CommandInfo>) -> Result<Self, BuildError> {
-        let mut commands: Vec<(CommandInfo, bool)> = public
-            .into_iter()
-            .map(|i| (i, false))
-            .chain(hidden.into_iter().map(|i| (i, true)))
-            .collect();
-        commands.sort_by_key(|(i, _)| i.name());
-        for pair in commands.windows(2) {
-            if pair[0].0.name() == pair[1].0.name() {
-                return Err(BuildError::Duplicate(pair[0].0.name()));
-            }
-        }
-        for (info, _) in &commands {
-            for arg in info.args() {
-                let taken = globals::IDS.contains(&arg.name.as_str())
-                    || globals::IDS.iter().any(|g| g.replace('_', "-") == arg.long);
-                if taken && !globals::SHARED.contains(&arg.name.as_str()) {
-                    return Err(BuildError::GlobalName(info.name(), arg.name.clone()));
-                }
-                if let Some(c @ ('h' | 'V')) = arg.short {
-                    return Err(BuildError::ReservedShort(info.name(), c));
-                }
-            }
-        }
-        Ok(Self { commands })
+        Ok(Self {
+            grammar: argv::Catalog::new(public, hidden)?,
+        })
     }
 
     /// The public commands, by name.
     pub fn public(&self) -> impl Iterator<Item = &CommandInfo> {
-        self.commands.iter().filter(|(_, h)| !h).map(|(i, _)| i)
+        self.grammar.public()
     }
 
     /// One command by dotted name.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&CommandInfo> {
-        self.commands
-            .iter()
-            .map(|(i, _)| i)
-            .find(|i| i.name() == name)
+        self.grammar.get(name)
     }
 
     fn tree(&self) -> Node<'_> {
         let mut root = Node::default();
-        for (info, hidden) in &self.commands {
+        for (info, hidden) in self.grammar.entries() {
             let mut node = &mut root;
             for segment in info.name().split('.') {
                 node = node.children.entry(segment).or_default();
             }
             node.info = Some(info);
-            node.hidden = *hidden;
+            node.hidden = hidden;
         }
         root
     }
@@ -144,7 +112,8 @@ impl Catalog {
         )
     }
 
-    /// Parses a command line.
+    /// Parses a command line (`args[0]` is the program): clap checks it,
+    /// then the shared grammar reads it.
     ///
     /// # Errors
     ///
@@ -154,124 +123,48 @@ impl Catalog {
             .command()
             .try_get_matches_from(args)
             .map_err(Box::new)?;
-        let globals = Globals::from_matches(&matches);
-        let mut path = Vec::new();
-        let mut m = &matches;
-        while let Some((name, sub)) = m.subcommand() {
-            path.push(name.to_owned());
-            m = sub;
-        }
-        let name = path.join(".");
-        // clap only accepts paths that exist and requires a verb under a noun,
-        // so the last node always has a command.
-        let info = self.get(&name).ok_or_else(|| {
+        let words: Vec<String> = args
+            .iter()
+            .skip(1)
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let words = Word::from_args(&words);
+        let line_len = words.last().map_or(0, |w| w.span.end);
+        // clap and the grammar read the same declarations; a line one takes
+        // and the other refuses is a bug the example tests look for.
+        let parsed = self.grammar.parse(&words, line_len).map_err(|e| {
             Box::new(
                 self.command()
-                    .error(ErrorKind::InvalidSubcommand, format!("no command {name}")),
+                    .error(ErrorKind::ValueValidation, e.to_string()),
             )
         })?;
+        // A path need not be UTF-8: `--project` is taken as clap read it.
+        let project = matches.get_one::<PathBuf>("project").cloned();
         Ok(Parsed {
-            info,
-            args: arguments(info, m),
-            globals,
+            info: parsed.info,
+            args: parsed.args,
+            globals: Globals::from_flags(&parsed.globals, project),
+            flags: parsed.globals,
         })
     }
 
     /// Commands the user may have meant by `words` (the words of a command
-    /// line), nearest first: a verb typed without its noun or before it, a
-    /// verb under the wrong noun, and near spellings.
+    /// line), nearest first, as `teapot ...` lines: a verb typed without its
+    /// noun or before it, a verb under the wrong noun, and near spellings.
     #[must_use]
     pub fn suggest(&self, words: &[String]) -> Vec<String> {
-        let tree = self.tree();
-        let mut node = &tree;
-        let mut path: Vec<&str> = Vec::new();
-        let mut rest = words.iter().map(String::as_str);
-        let unknown = loop {
-            match rest.next() {
-                None => return Vec::new(),
-                Some(w) => match node.children.get_key_value(w) {
-                    Some((segment, child)) => {
-                        path.push(segment);
-                        node = child;
-                    }
-                    None => break w,
-                },
-            }
-        };
-        let next = rest.next();
-        let mut out: Vec<String> = Vec::new();
-        let mut add = |s: String| {
-            if !out.contains(&s) {
-                out.push(s);
-            }
-        };
-        // Verb and noun swapped: `teapot list flows`.
-        if path.is_empty()
-            && let Some((noun, n)) = next.and_then(|n| tree.children.get_key_value(n))
-            && n.children.contains_key(unknown)
-        {
-            add(format!("teapot {noun} {unknown}"));
-        }
-        // The verb under another noun, or without its noun: `teapot hosts
-        // tail`, `teapot tail`.
-        for (noun_path, n) in nodes_at(&tree, path.len().max(1)) {
-            if n.children.contains_key(unknown) {
-                add(format!("teapot {} {unknown}", noun_path.join(" ")));
-            }
-        }
-        // Near spellings among the siblings.
-        let mut near: Vec<(usize, &str)> = node
-            .children
-            .keys()
-            .map(|s| (distance(unknown, s), *s))
-            .filter(|(d, s)| *d <= 2.max(s.len() / 3) && *d < s.len())
-            .collect();
-        near.sort_unstable();
-        for (_, s) in near {
-            let mut words: Vec<&str> = path.clone();
-            words.push(s);
-            add(format!("teapot {}", words.join(" ")));
-        }
-        out
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        self.grammar
+            .suggest(&words)
+            .into_iter()
+            .map(|s| format!("teapot {s}"))
+            .collect()
     }
 
     /// The commands that declare argument `name`, for a fix pointing at them.
     pub fn taking(&self, name: &str) -> impl Iterator<Item = &CommandInfo> {
-        self.public().filter(move |i| i.arg(name).is_some())
+        self.grammar.taking(name)
     }
-}
-
-/// Nodes at `depth`, with their paths (depth 0 is the root).
-fn nodes_at<'t, 'a>(root: &'t Node<'a>, depth: usize) -> Vec<(Vec<&'static str>, &'t Node<'a>)> {
-    let mut level = vec![(Vec::new(), root)];
-    for _ in 0..depth {
-        level = level
-            .into_iter()
-            .flat_map(|(path, node)| {
-                node.children.iter().map(move |(s, n)| {
-                    let mut p = path.clone();
-                    p.push(*s);
-                    (p, n)
-                })
-            })
-            .collect();
-    }
-    level
-}
-
-/// Edit distance (Levenshtein) between two short words.
-fn distance(a: &str, b: &str) -> usize {
-    let b: Vec<char> = b.chars().collect();
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    for (i, ca) in a.chars().enumerate() {
-        let mut cur = vec![i + 1];
-        for (j, cb) in b.iter().enumerate() {
-            let cost = usize::from(ca != *cb);
-            cur.push((prev[j] + cost).min(prev[j + 1] + 1).min(cur[j] + 1));
-        }
-        prev = cur;
-    }
-    prev[b.len()]
 }
 
 /// A parsed command line.
@@ -284,83 +177,51 @@ pub struct Parsed<'a> {
     pub args: Value,
     /// The global flags.
     pub globals: Globals,
+    /// The global flags as the grammar read them.
+    flags: GlobalFlags,
 }
 
 impl Parsed<'_> {
     /// Fills the command's arguments that share a global flag's name, and
-    /// refuses globals the command cannot honour.
+    /// refuses globals the command cannot honour
+    /// ([`argv::apply_globals`]).
     ///
     /// # Errors
     ///
     /// Exit 1 for `--dry-run` on a mutating command without a dry run, and for
     /// an engine-start flag on a command that does not take it.
     pub fn apply_globals(&mut self, catalog: &Catalog) -> Result<(), CommandError> {
-        let info = self.info;
-        let words = info.spec().words();
-        let g = &self.globals;
-        let mut set: Vec<(&str, Value)> = Vec::new();
-        if g.dry_run {
-            set.push(("dry_run", Value::Bool(true)));
-        }
-        if !g.fields.is_empty() {
-            set.push((
-                "fields",
-                Value::Array(g.fields.iter().cloned().map(Value::String).collect()),
-            ));
-        }
-        if let Some(pass) = &g.pass {
-            set.push(("pass", Value::String(pass.to_string_lossy().into_owned())));
-        }
-        if let Some(enforce) = g.enforce {
-            set.push(("enforce", Value::Bool(enforce)));
-        }
-        if g.lock_policy {
-            set.push(("lock_policy", Value::Bool(true)));
-        }
-        let Value::Object(args) = &mut self.args else {
+        let words = self.info.spec().words();
+        let Err(e) = argv::apply_globals(self.info, &mut self.args, &self.flags) else {
             return Ok(());
         };
-        for (name, value) in set {
-            if info.arg(name).is_some() {
-                args.insert(name.to_owned(), value);
-                continue;
+        Err(match e.kind {
+            LineErrorKind::NoDryRun(_) => CommandError::usage(
+                "dry-run-unsupported",
+                format!("teapot {words} has no dry run; run it without --dry-run"),
+            )
+            .with_fix(format!("teapot {words} --help")),
+            LineErrorKind::EngineFlag { flag, arg, .. } => {
+                // `proxy start` first: `browser` and `run` (bn-1a5) take
+                // these flags too but are not what to suggest.
+                let fix = catalog
+                    .taking(arg)
+                    .min_by_key(|i| i.name() != teapot_api::commands::proxy::START)
+                    .map_or_else(
+                        || format!("teapot {words} --help"),
+                        |i| format!("teapot {} {flag} ...", i.spec().words()),
+                    );
+                CommandError::usage(
+                    reason::UNKNOWN_ARGUMENT,
+                    format!(
+                        "{flag} applies when an engine starts; teapot {words} does not take it"
+                    ),
+                )
+                .with_fix(fix)
             }
-            let flag = if name == "enforce" && value == Value::Bool(false) {
-                "--no-enforce".to_owned()
-            } else {
-                format!("--{}", name.replace('_', "-"))
-            };
-            match name {
-                "fields" => {}
-                "dry_run" if info.spec().effect == Effect::ReadOnly => {}
-                "dry_run" => {
-                    return Err(CommandError::usage(
-                        "dry-run-unsupported",
-                        format!("teapot {words} has no dry run; run it without --dry-run"),
-                    )
-                    .with_fix(format!("teapot {words} --help")));
-                }
-                _ => {
-                    // `proxy start` first: `browser` and `run` (bn-1a5)
-                    // take these flags too but are not what to suggest.
-                    let fix = catalog
-                        .taking(name)
-                        .min_by_key(|i| i.name() != teapot_api::commands::proxy::START)
-                        .map_or_else(
-                            || format!("teapot {words} --help"),
-                            |i| format!("teapot {} {flag} ...", i.spec().words()),
-                        );
-                    return Err(CommandError::usage(
-                        reason::UNKNOWN_ARGUMENT,
-                        format!(
-                            "{flag} applies when an engine starts; teapot {words} does not take it"
-                        ),
-                    )
-                    .with_fix(fix));
-                }
-            }
-        }
-        Ok(())
+            _ => CommandError::usage(reason::INVALID_ARGUMENTS, e.to_string())
+                .with_fix(format!("teapot {words} --help")),
+        })
     }
 }
 
@@ -380,7 +241,7 @@ fn build(segment: &'static str, node: &Node<'_>) -> Command {
         // No `long_about`: it would switch `--help` to clap's long layout.
         cmd = cmd.about(spec.summary).after_help(command_help(info));
         for arg in info.args() {
-            if globals::SHARED.contains(&arg.name.as_str()) {
+            if argv::SHARED.contains(&arg.name.as_str()) {
                 continue;
             }
             if arg.trailing {
@@ -489,9 +350,11 @@ fn clap_arg(spec: &ArgSpec) -> Arg {
         ValueType::Choice(choices) => {
             arg.value_parser(PossibleValuesParser::new(choices.clone()).map(Value::String))
         }
-        ValueType::Integer => arg.value_parser(parse_integer),
-        ValueType::Number => arg.value_parser(parse_number),
-        ValueType::Boolean => arg.value_parser(parse_bool),
+        // The grammar's own typing, so clap refuses what it would.
+        ValueType::Integer | ValueType::Number | ValueType::Boolean => {
+            let spec = spec.clone();
+            arg.value_parser(move |s: &str| argv::typed(&spec, s))
+        }
         ValueType::String => {
             arg.value_parser(clap::builder::StringValueParser::new().map(Value::String))
         }
@@ -520,53 +383,6 @@ const fn value_hint(hint: ValueHint) -> clap::ValueHint {
         ValueHint::CommandName => clap::ValueHint::CommandWithArguments,
         ValueHint::Unknown => clap::ValueHint::Unknown,
     }
-}
-
-fn parse_integer(s: &str) -> Result<Value, String> {
-    s.parse::<i64>()
-        .map(Number::from)
-        .or_else(|_| s.parse::<u64>().map(Number::from))
-        .map(Value::Number)
-        .map_err(|_| format!("{s:?} is not a whole number"))
-}
-
-fn parse_number(s: &str) -> Result<Value, String> {
-    s.parse::<f64>()
-        .ok()
-        .and_then(Number::from_f64)
-        .map(Value::Number)
-        .ok_or_else(|| format!("{s:?} is not a number"))
-}
-
-fn parse_bool(s: &str) -> Result<Value, String> {
-    match s {
-        "true" => Ok(Value::Bool(true)),
-        "false" => Ok(Value::Bool(false)),
-        _ => Err(format!("{s:?} is not true or false")),
-    }
-}
-
-/// The command's own arguments as a JSON object. Absent arguments are left
-/// out, so the argument type's defaults apply.
-fn arguments(info: &CommandInfo, m: &ArgMatches) -> Value {
-    let mut map = Map::new();
-    for spec in info.args() {
-        if globals::SHARED.contains(&spec.name.as_str()) {
-            continue;
-        }
-        let id = spec.name.as_str();
-        let value = match spec.kind {
-            ArgKind::Switch => m.get_flag(id).then_some(Value::Bool(true)),
-            ArgKind::Single => m.get_one::<Value>(id).cloned(),
-            ArgKind::Repeated => m
-                .get_many::<Value>(id)
-                .map(|v| Value::Array(v.cloned().collect())),
-        };
-        if let Some(value) = value {
-            map.insert(spec.name.clone(), value);
-        }
-    }
-    Value::Object(map)
 }
 
 /// A clap error as a teapot usage error: stable reason, one-line message,
@@ -631,22 +447,7 @@ pub fn usage_error(err: &clap::Error, catalog: &Catalog, words: &[String]) -> Co
 
 /// The flag of the command at `path` (or a global flag) nearest to `bad`.
 fn nearest_flag(catalog: &Catalog, path: &[String], bad: &str) -> Option<String> {
-    let bad = bad.split('=').next().unwrap_or(bad).trim_start_matches('-');
-    let command = catalog.get(&path.join("."));
-    let longs = command
-        .into_iter()
-        .flat_map(|i| {
-            i.args()
-                .iter()
-                .filter(|a| a.position.is_none())
-                .map(|a| a.long.clone())
-        })
-        .chain(globals::IDS.iter().map(|g| g.replace('_', "-")));
-    longs
-        .map(|l| (distance(bad, &l), l))
-        .filter(|(d, l)| *d <= 2.max(l.len() / 3) && *d < l.len())
-        .min()
-        .map(|(_, l)| format!("--{l}"))
+    argv::nearest_flag(catalog.get(&path.join(".")), bad)
 }
 
 /// A read-only command's help with the "Global options" block cut to one
@@ -679,19 +480,13 @@ pub fn compact_globals(catalog: &Catalog, words: &[String], help: String) -> Str
 
 /// The leading words that name commands in the catalog.
 fn known_path(catalog: &Catalog, words: &[String]) -> Vec<String> {
-    let tree = catalog.tree();
-    let mut node = &tree;
-    let mut path = Vec::new();
-    for w in words {
-        match node.children.get_key_value(w.as_str()) {
-            Some((s, n)) => {
-                path.push((*s).to_owned());
-                node = n;
-            }
-            None => break,
-        }
-    }
-    path
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    catalog
+        .grammar
+        .path_of(&words)
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The words of a command line that may name commands: everything that is not
@@ -746,7 +541,7 @@ mod tests {
     #[test]
     fn every_command_help_has_an_example_a_workflow_and_json() {
         let c = catalog();
-        let names: Vec<&str> = c.commands.iter().map(|(i, _)| i.name()).collect();
+        let names: Vec<&str> = c.grammar.entries().map(|(i, _)| i.name()).collect();
         assert_ne!(names.len(), 0);
         for name in names {
             let mut cmd = c.command();
@@ -861,6 +656,47 @@ mod tests {
             e.message()
         );
         assert_eq!(e.fix(), Some("teapot debug echo --help"));
+    }
+
+    /// bn-2c0y: every example and workflow step in every command's help
+    /// gives the same command and arguments run as `teapot ...` (clap, the
+    /// grammar, the globals applied and `--client` bound, as `main::run`
+    /// does) and typed on the TUI's `:` line.
+    #[test]
+    fn the_cli_and_the_command_line_agree_on_every_help_example() {
+        use teapot_tui::overlays::command_line;
+
+        let c = catalog();
+        let tui = command_line::catalog();
+        let mut compared = 0;
+        let mut failures = Vec::new();
+        for info in c.public() {
+            let spec = info.spec();
+            for e in spec.examples.iter().chain(spec.workflow) {
+                let line = e.command;
+                let rest = line.strip_prefix("teapot ").expect("a teapot line");
+                let words = argv::split(line).expect("splits");
+                let args: Vec<OsString> = words.iter().map(|w| OsString::from(&w.text)).collect();
+                let cli = match c.parse(&args) {
+                    Ok(mut p) => crate::tui::apply_globals(&mut p, &c)
+                        .map(|()| (p.info.name(), p.args))
+                        .map_err(|e| e.message().to_owned()),
+                    Err(e) if matches!(e.kind(), ErrorKind::DisplayHelp) => continue,
+                    Err(e) => Err(e.to_string()),
+                };
+                let colon = command_line::parse_line(tui, rest)
+                    .map(|p| (p.info.name(), p.args))
+                    .map_err(|e| e.to_string());
+                match (&cli, &colon) {
+                    (Ok(a), Ok(b)) if a == b => compared += 1,
+                    // The TUI works on its own project and its own selection.
+                    (Ok(_), Err(_)) if line.contains("--project") || line.contains("--client") => {}
+                    _ => failures.push(format!("{line}\n  cli: {cli:?}\n  `:`: {colon:?}")),
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        assert!(compared >= 300, "only {compared} lines compared");
     }
 
     #[test]

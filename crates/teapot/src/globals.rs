@@ -15,43 +15,27 @@
 //!
 //! Some globals are also command arguments: when a command declares an
 //! argument named `dry_run`, `fields`, `pass`, `enforce` or
-//! `lock_policy`, the global flag fills it (see [`SHARED`]). The engine-start
-//! flags (`--pass`, `--enforce`, `--no-enforce`, `--lock-policy`) are refused
-//! on a command that does not take them, rather than silently ignored.
+//! `lock_policy`, the global flag fills it (see [`argv::SHARED`]). The
+//! engine-start flags (`--pass`, `--enforce`, `--no-enforce`,
+//! `--lock-policy`) are refused on a command that does not take them, rather
+//! than silently ignored.
+//!
+//! The flags' names and which take a value are the shared grammar's
+//! ([`argv::GLOBALS`], bn-2c0y), which also reads them; this module gives
+//! them their help for clap and turns what the grammar read into
+//! [`Globals`].
 
 use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 
-use clap::{Arg, ArgAction, ArgMatches, Command, ValueHint, builder::PossibleValuesParser};
+use clap::{Arg, ArgAction, Command, ValueHint, builder::PossibleValuesParser};
+use teapot_api::registry::argv::{self, GlobalFlags};
 
 use crate::format::{Format, Style};
 
 /// The heading global flags are listed under in help.
 pub const HEADING: &str = "Global options";
-
-/// Global flag ids that may also be a command's argument of the same name.
-pub const SHARED: &[&str] = &["dry_run", "fields", "pass", "enforce", "lock_policy"];
-
-/// Every global flag id. A command argument with one of these names that is
-/// not in [`SHARED`] is a declaration the CLI cannot build.
-pub const IDS: &[&str] = &[
-    "project",
-    "pass",
-    "enforce",
-    "no_enforce",
-    "lock_policy",
-    "format",
-    "json",
-    "no_color",
-    "quiet",
-    "yes",
-    "dry_run",
-    "raw",
-    "fields",
-    // bn-1nb: the attached TUI `@sel` names.
-    "client",
-];
 
 /// Adds the global flags to the root command.
 #[must_use]
@@ -110,7 +94,7 @@ pub fn add(root: Command) -> Command {
             "Output format [default: pretty at a terminal, text otherwise]",
         )
         .value_name("FORMAT")
-        .value_parser(PossibleValuesParser::new(["text", "pretty", "json"])),
+        .value_parser(PossibleValuesParser::new(argv::FORMATS)),
     )
     .arg(flag("json", "json", "Same as --format json: the JSON envelope").conflicts_with("format"))
     .arg(flag(
@@ -236,37 +220,28 @@ pub struct Globals {
 }
 
 impl Globals {
-    /// Reads the global flags from the matches of the root command.
+    /// The global flags the grammar read, with `--project` as clap read it
+    /// (a path need not be UTF-8).
     #[must_use]
-    pub fn from_matches(m: &ArgMatches) -> Self {
-        let flag = |id: &str| m.get_flag(id);
-        let format = if flag("json") {
+    pub fn from_flags(flags: &GlobalFlags, project: Option<PathBuf>) -> Self {
+        let format = if flags.json {
             Some(Format::Json)
         } else {
-            m.get_one::<String>("format").and_then(|f| Format::parse(f))
-        };
-        let enforce = if flag("enforce") {
-            Some(true)
-        } else if flag("no_enforce") {
-            Some(false)
-        } else {
-            None
+            flags.format.as_deref().and_then(Format::parse)
         };
         Self {
-            project: m.get_one::<PathBuf>("project").cloned(),
-            pass: m.get_one::<PathBuf>("pass").cloned(),
-            enforce,
-            lock_policy: flag("lock_policy"),
+            project,
+            pass: flags.pass.as_ref().map(PathBuf::from),
+            enforce: flags.enforce,
+            lock_policy: flags.lock_policy,
             format,
-            no_color: flag("no_color"),
-            quiet: flag("quiet"),
-            yes: flag("yes"),
-            dry_run: flag("dry_run"),
-            raw: flag("raw"),
-            fields: m
-                .get_many::<String>("fields")
-                .map_or_else(Vec::new, |v| v.filter(|f| !f.is_empty()).cloned().collect()),
-            client: m.get_one::<String>("client").cloned(),
+            no_color: flags.no_color,
+            quiet: flags.quiet,
+            yes: flags.yes,
+            dry_run: flags.dry_run,
+            raw: flags.raw,
+            fields: flags.fields.clone(),
+            client: flags.client.clone(),
         }
     }
 
@@ -328,19 +303,25 @@ mod tests {
     use super::*;
 
     fn parse(args: &[&str]) -> Globals {
-        let m = add(Command::new("teapot"))
-            .try_get_matches_from(args)
-            .expect("parses");
-        Globals::from_matches(&m)
+        let catalog = argv::Catalog::new(
+            Vec::new(),
+            teapot_api::commands::debug::all().expect("valid"),
+        )
+        .expect("builds");
+        let words = argv::Word::from_args(args);
+        let parsed = catalog.parse(&words, 0).expect("parses");
+        let project = parsed.globals.project.as_ref().map(PathBuf::from);
+        Globals::from_flags(&parsed.globals, project)
     }
 
     #[test]
     fn flags_parse() {
         let g = parse(&[
-            "teapot",
             "--json",
             "--project",
             "p",
+            "debug",
+            "echo",
             "--no-enforce",
             "--fields",
             "id,host",
@@ -353,6 +334,28 @@ mod tests {
         assert_eq!(g.enforce, Some(false));
         assert_eq!(g.fields, ["id", "host", "status"]);
         assert!(g.yes && !g.dry_run);
+    }
+
+    /// clap's global flags are the grammar's: same names, and a value
+    /// exactly where the grammar takes one.
+    #[test]
+    fn clap_defines_the_grammars_globals() {
+        let root = add(Command::new("teapot"));
+        let defined: Vec<(String, String, bool)> = root
+            .get_arguments()
+            .map(|a| {
+                (
+                    a.get_id().to_string(),
+                    a.get_long().unwrap_or_default().to_owned(),
+                    a.get_action().takes_values(),
+                )
+            })
+            .collect();
+        let grammar: Vec<(String, String, bool)> = argv::GLOBALS
+            .iter()
+            .map(|g| (g.id.to_owned(), g.long.to_owned(), g.takes_value))
+            .collect();
+        assert_eq!(defined, grammar);
     }
 
     #[test]

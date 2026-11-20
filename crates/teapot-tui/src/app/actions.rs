@@ -255,18 +255,6 @@ pub const ACTIONS: &[ActionDef] = &[
         .keys(&[(GLOBAL, "Ctrl+p")])
         .hint("palette")
         .help("Open the command palette"),
-    ActionDef::ui(
-        crate::overlays::command_line::RUN,
-        crate::overlays::command_line::run,
-    )
-    .hint("run")
-    .help("Run what the command line sent"),
-    ActionDef::ui(
-        crate::overlays::command_line::CANCEL,
-        crate::overlays::command_line::cancel,
-    )
-    .hint("cancel")
-    .help("Drop the command a dialog was told no about"),
     // bn-pcp: help and log view.
     ActionDef::ui("help.open", crate::overlays::help::open)
         .keys(&[(GLOBAL, "?")])
@@ -531,7 +519,9 @@ pub(super) fn update(app: &mut App, msg: Msg) -> Cmd<Msg> {
         Msg::Action(id) => run(app, id, false),
         Msg::ActionConfirmed(id) => run(app, id, true),
         Msg::CommandDone(done) => on_done(app, *done),
-        Msg::Event(_) | Msg::Quit | Msg::QuitActive(_) | Msg::QuitChoice(_) => Cmd::None,
+        Msg::Event(_) | Msg::Quit | Msg::QuitActive(_) | Msg::QuitChoice(_) | Msg::Line(_) => {
+            Cmd::None
+        }
     }
 }
 

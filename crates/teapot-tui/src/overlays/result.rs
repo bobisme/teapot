@@ -10,7 +10,8 @@
 //!
 //! A reply that asks for a yes (`confirmation-required`) does not open it:
 //! the person is asked with a dialog, and on yes the same call is sent again
-//! with the confirmation, as for a key's command.
+//! with the confirmation (the dialog's yes carries it, [`Msg::Line`]), as for
+//! a key's command.
 //!
 //! Owner: bn-fh0.
 
@@ -18,7 +19,7 @@ use std::cell::Cell;
 
 use teapot_api::registry::{Advice, Confirmation, Exit, reason};
 
-use super::command_line::{self, Outgoing};
+use super::command_line::Request;
 use crate::app::actions::CommandDone;
 use crate::app::{App, Msg};
 use crate::render_backend::{
@@ -41,13 +42,9 @@ pub(crate) fn on_done(app: &mut App, done: &CommandDone) -> bool {
         && error.reason() == reason::CONFIRMATION_REQUIRED
         && done.call.confirmation == Confirmation::None
     {
-        command_line::send(Outgoing::Run(done.call.clone().confirmed()));
+        let again = Msg::Line(Request::Run(done.call.clone().confirmed()));
         let question = format!("{} Run `{}`?", error.message(), words(&done.call.command));
-        app.confirm(
-            Confirm::new("Confirm", question, Msg::Action(command_line::RUN))
-                .on_no(Msg::Action(command_line::CANCEL))
-                .labels("Run", "Cancel"),
-        );
+        app.confirm(Confirm::new("Confirm", question, again).labels("Run", "Cancel"));
         return true;
     }
     app.open(ResultView::of(done));
@@ -171,8 +168,7 @@ impl ResultView {
             (KeyCode::Esc, _) | (_, Some('q')) => Handled::Close,
             (KeyCode::Enter, _) | (_, Some('n')) => {
                 self.next.as_ref().map_or(Handled::Close, |next| {
-                    command_line::prefill(next);
-                    Handled::CloseWith(Msg::Action(command_line::OPEN))
+                    Handled::CloseWith(Msg::Line(Request::Open(next.clone())))
                 })
             }
             (KeyCode::Down, _) | (_, Some('j')) => {
