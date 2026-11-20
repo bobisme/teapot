@@ -1212,10 +1212,15 @@ fn wait_until_draining(path: &Path) {
     let deadline = Instant::now() + GUARD;
     loop {
         let mut raw = Raw::open(path);
-        match raw.hello() {
-            ServerFrame::Welcome(_) => {}
+        // A draining server may refuse and close before the hello is
+        // written: the write may fail, the refusal is still there to read.
+        let hello = ClientFrame::Hello(Hello::new(ClientKind::Socket, Some(PROJECT.into())));
+        let bytes = encode(&hello, MAX_CLIENT_FRAME).expect("encode");
+        let _ = raw.stream.write_all(&bytes);
+        match raw.recv() {
+            Some(ServerFrame::Welcome(_)) | None => {}
             other => {
-                assert_eq!(error_reason(Some(other)), reason::ENGINE_STOPPING);
+                assert_eq!(error_reason(other), reason::ENGINE_STOPPING);
                 return;
             }
         }
