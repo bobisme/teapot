@@ -404,6 +404,21 @@ fn body_terms_with_no_body_or_no_text_are_false() {
 }
 
 #[test]
+fn coded_inline_bodies_are_decoded_for_body_terms() {
+    // bn-3tf: the default context undoes the content coding.
+    use std::io::Write as _;
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gz.write_all(b"a hidden needle here").ok();
+    let mut f = flow();
+    f.request.body = Some(Body::complete_bytes(gz.finish().unwrap_or_default()));
+    f.request.headers.push("Content-Encoding", "gzip");
+    assert!(run("req.body:needle", &f));
+    // An unknown coding is not guessed at.
+    f.request.headers.set(b"content-encoding", "compress");
+    assert!(!run("req.body:needle", &f));
+}
+
+#[test]
 fn a_context_supplies_decoded_text_and_the_limit_is_enforced() {
     struct Big;
     impl FlowContext for Big {

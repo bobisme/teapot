@@ -63,8 +63,9 @@
 //! rule that must not fire on unreadable bodies) checks the body first.
 //!
 //! The default context ([`DefaultContext`]) reads bodies stored inline
-//! (`BodyRef::Bytes`) with no content coding, lossy as UTF-8; coded bodies and
-//! blob references are `Unavailable`. It answers "no" to `in:scope`,
+//! (`BodyRef::Bytes`), undoing their content coding with the decoders'
+//! limits (bn-3tf, [`crate::decode`]), lossy as UTF-8; an unknown coding, a
+//! body that decodes to nothing, and blob references are `Unavailable`. It answers "no" to `in:scope`,
 //! `has:finding` and `is:noise`, and reads `session:` from the flow's
 //! annotations.
 //!
@@ -153,9 +154,13 @@ pub struct DefaultContext;
 
 impl FlowContext for DefaultContext {}
 
-/// A body that is stored inline and has no content coding, as text, cut at
-/// `max` bytes. Anything else is [`BodyText::Unavailable`]; no body is
-/// [`BodyText::Absent`]. Invalid UTF-8 is replaced, not refused.
+/// A body that is stored inline, content-decoded, as text.
+///
+/// At most `max` bytes of output, the other decode limits at their defaults.
+/// A decode that
+/// stops early still gives the text it produced; an unknown coding or one that
+/// produced nothing is [`BodyText::Unavailable`], as is a blob reference; no
+/// body is [`BodyText::Absent`]. Invalid UTF-8 is replaced, not refused.
 #[must_use]
 pub fn inline_body_text(flow: &Flow, side: BodySide, max: usize) -> BodyText<'_> {
     let (body, headers) = match side {
@@ -171,17 +176,26 @@ pub fn inline_body_text(flow: &Flow, side: BodySide, max: usize) -> BodyText<'_>
     let BodyRef::Bytes(bytes) = &body.content else {
         return BodyText::Unavailable;
     };
+    let bytes = bytes.as_bytes();
     let coded = headers.get_all(b"content-encoding").any(|v| {
         v.split(|&b| b == b',').any(|c| {
             !c.trim_ascii().eq_ignore_ascii_case(b"identity") && !c.trim_ascii().is_empty()
         })
     });
-    if coded {
-        return BodyText::Unavailable;
+    if !coded {
+        let bytes = bytes.get(..max).unwrap_or(bytes);
+        return BodyText::Text(String::from_utf8_lossy(bytes));
     }
-    let bytes = bytes.as_bytes();
-    let bytes = bytes.get(..max).unwrap_or(bytes);
-    BodyText::Text(String::from_utf8_lossy(bytes))
+    let limits = crate::decode::Limits {
+        max_output: max.min(crate::decode::DEFAULT_MAX_OUTPUT),
+        ..crate::decode::Limits::default()
+    };
+    match crate::decode::decode_body(headers, bytes, &limits) {
+        Ok(decoded) if !decoded.data.is_empty() || decoded.is_complete() => BodyText::Text(
+            Cow::Owned(String::from_utf8_lossy(&decoded.data).into_owned()),
+        ),
+        _ => BodyText::Unavailable,
+    }
 }
 
 /// A reusable buffer for the one thing evaluation builds: the URL. Keep one
