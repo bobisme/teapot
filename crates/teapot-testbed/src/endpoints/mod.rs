@@ -6,6 +6,7 @@ pub mod bomb;
 pub mod chunked;
 pub mod interop;
 pub mod malformed;
+pub mod orders;
 pub mod plain;
 pub mod slow;
 pub mod sse;
