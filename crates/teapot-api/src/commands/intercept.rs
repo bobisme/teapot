@@ -20,11 +20,12 @@
 //!
 //! The handlers run in the engine, which has neither the caller's working
 //! directory nor its standard input. The CLI resolves them first
-//! ([`resolve_input`]): `--request FILE|-` becomes the request's text and
-//! `--body -` the text read from standard input. `@FILE` values of `--body`
+//! ([`resolve_input`]): `--request FILE|-` becomes the request's text,
+//! `--response FILE|-` the response's text and `--body -` the text read from standard input. `@FILE` values of `--body`
 //! and `--set` are read by the engine and must be absolute paths. A client of
 //! the control socket (the TUI's intercept editor, bn-317) puts the request
-//! text in `request` itself.
+//! text in `request` itself, or the response text in `response` for a paused
+//! response.
 //!
 //! # Captured data is hostile
 //!
@@ -523,6 +524,13 @@ pub struct QueueResumeArgs {
     /// `--header` and `--body` apply after it.
     #[serde(default)]
     pub request: Option<String>,
+    /// The whole edited response of a paused response, status line, headers
+    /// and body: a file or `-` for standard input (the CLI reads it; over
+    /// the control socket this is the response text). `Content-Length` is
+    /// corrected; `--header` and `--body` apply after it. A response edit
+    /// needs no scope check and no pass unit: nothing is sent to the target.
+    #[serde(default)]
+    pub response: Option<String>,
     /// Check the edit against the scope and show the request that would be
     /// sent; the flow stays paused.
     #[serde(default)]
@@ -558,6 +566,10 @@ pub struct QueueDecision {
     /// With `--dry-run` and an edit: the request as it would be sent,
     /// `Content-Length` corrected (captured bytes and your edits).
     pub request: Option<String>,
+    /// With `--dry-run` and an edit of a paused response: the response as it
+    /// would be written to the client, `Content-Length` corrected.
+    #[serde(default)]
+    pub response: Option<String>,
 }
 
 /// `teapot intercept queue resume`.
@@ -582,8 +594,12 @@ impl Command for QueueResume {
          anything is sent, the error names the `teapot scope add` that fixes it, \
          and the flow stays paused. --dry-run checks the edit and prints the \
          request that would be sent, and leaves the flow paused. A paused \
-         response can be resumed unchanged only; an edit of it exits 1. A number \
-         that is not paused exits 1. Needs a running engine. Recorded in the \
+         response is edited with --response, --header or --body (--set and \
+         --request edit requests and exit 1 on a response, and --response exits 1 on \
+         a request, each with the fix): the client gets exactly the edited response, \
+         `Content-Length` corrected, and the flow keeps both forms and is tagged \
+         `intercept-edited`. A response edit needs no scope check and no pass unit, \
+         because nothing is sent to the target. A number that is not paused exits 1. Needs a running engine. Recorded in the \
          audit log.\n\n\
          --set LOCATION:PATH=VALUE edits the request (repeatable). Locations: \
          json:items[0].qty=-1 (a value in a JSON body; the path must exist), \
@@ -593,7 +609,10 @@ impl Command for QueueResume {
          path:=/v2/items, method:=PUT, header:Name=value. --header 'Name: value' \
          replaces every header of that name; 'Name:' removes it. --body TEXT, \
          @FILE or - replaces the body. Edits apply in this order: --request, \
-         --body, each --set, each --header.",
+         --body, each --set, each --header. --response FILE|- is the whole \
+         response (status line, headers, blank line, body) and replaces the paused \
+         response; --body and --header apply after it. Replacing the body drops a \
+         `Content-Encoding` header the response had, as the new body is plain.",
     )
     .mutating()
     .args(&[
@@ -602,10 +621,19 @@ impl Command for QueueResume {
         ArgHint::flag("header").value_name("'NAME: VALUE'"),
         ArgHint::flag("body").value_name("TEXT|@FILE|-"),
         ArgHint::flag("request").value_name("FILE|-"),
+        ArgHint::flag("response").value_name("FILE|-"),
     ])
     .columns(DECISION_COLUMNS)
     .examples(&[
         Example::new("Let it go unchanged", "teapot intercept queue resume 1"),
+        Example::new(
+            "Send an edited copy of a paused response",
+            "teapot intercept queue resume 1 --response edited-response.http",
+        ),
+        Example::new(
+            "Replace a paused response's body",
+            "teapot intercept queue resume 1 --header 'X-Debug: 1' --body '{\"ok\":true}'",
+        ),
         Example::new(
             "Change one JSON value",
             "teapot intercept queue resume 1 --set json:items[0].qty=-1",
@@ -671,8 +699,8 @@ impl Command for QueueDrop {
 
 /// Reads the caller's files and standard input for an engine (module docs).
 ///
-/// The CLI calls it before it sends `intercept queue resume`: `request` (`-`
-/// or a file, relative to `cwd`) becomes the request text and `body` `-` the
+/// The CLI calls it before it sends `intercept queue resume`: `request` and `response` (`-`
+/// or a file, relative to `cwd`) become the message text and `body` `-` the
 /// text read from `stdin`.
 ///
 /// # Errors
@@ -687,7 +715,10 @@ pub fn resolve_input(
     let Some(map) = args.as_object_mut() else {
         return Ok(());
     };
-    if let Some(Value::String(given)) = map.get("request") {
+    for key in ["request", "response"] {
+        let Some(Value::String(given)) = map.get(key) else {
+            continue;
+        };
         let text = if given == "-" {
             read_text(stdin, "standard input")?
         } else {
@@ -696,7 +727,7 @@ pub fn resolve_input(
             })?;
             read_text(&mut file, given)?
         };
-        map.insert("request".to_owned(), Value::String(text));
+        map.insert(key.to_owned(), Value::String(text));
     }
     if let Some(Value::String(given)) = map.get("body")
         && given == "-"

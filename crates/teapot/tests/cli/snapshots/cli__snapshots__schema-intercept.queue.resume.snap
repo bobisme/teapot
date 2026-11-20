@@ -43,6 +43,14 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "response": {
+            "default": null,
+            "description": "The whole edited response of a paused response, status line, headers\nand body: a file or `-` for standard input (the CLI reads it; over\nthe control socket this is the response text). `Content-Length` is\ncorrected; `--header` and `--body` apply after it. A response edit\nneeds no scope check and no pass unit: nothing is sent to the target.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "set": {
             "default": [],
             "description": "An edit of the paused request, `LOCATION:PATH=VALUE`\n(`json:items[0].qty=-1`). Repeatable; the locations are listed in the\ndescription below.",
@@ -255,6 +263,14 @@ expression: pretty(schema)
           },
           "request": {
             "description": "With `--dry-run` and an edit: the request as it would be sent,\n`Content-Length` corrected (captured bytes and your edits).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "response": {
+            "default": null,
+            "description": "With `--dry-run` and an edit of a paused response: the response as it\nwould be written to the client, `Content-Length` corrected.",
             "type": [
               "string",
               "null"

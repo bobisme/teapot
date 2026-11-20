@@ -24,7 +24,7 @@ use crate::codec::event::Event;
 use crate::codec::head::{Feed, HeadParser, MessageKind};
 use crate::codec::limits::Limits;
 use crate::codec::scan::is_tchar;
-use crate::flow::WireBytes;
+use crate::flow::{Headers, StatusLine, WireBytes};
 
 /// Something a value can be read from besides the command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -295,6 +295,69 @@ pub fn parse_request_text(text: &[u8]) -> Result<Edit, ParseError> {
     })
 }
 
+/// A whole response as the intercept editor writes it: status line, headers
+/// and body (bn-1vwv).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResponseText {
+    /// The status line.
+    pub line: StatusLine,
+    /// The headers, in order.
+    pub headers: Headers,
+    /// The body: the text after the first blank line.
+    pub body: Vec<u8>,
+}
+
+/// Parses a whole response text: the status line, the headers and the body.
+///
+/// Read like [`parse_request_text`]: bare LF line ends are accepted, the text
+/// up to the first blank line is the head, the rest is the body, and
+/// `Content-Length` need not be right (it is corrected when the response is
+/// written).
+///
+/// # Errors
+///
+/// A [`ParseError`] when the text is over [`MAX_BODY_BYTES`], the head is over
+/// the codec's limits, or the first line is not a status line.
+pub fn parse_response_text(text: &[u8]) -> Result<ResponseText, ParseError> {
+    let wrap = |reason: &str| {
+        ParseError::new(
+            "the whole-response edit",
+            ParseErrorKind::Request(reason.to_owned()),
+        )
+    };
+    if text.len() > MAX_BODY_BYTES {
+        return Err(ParseError::new(
+            "the whole-response edit",
+            ParseErrorKind::TooLarge {
+                len: text.len(),
+                limit: MAX_BODY_BYTES,
+            },
+        ));
+    }
+    let mut parser = HeadParser::new(MessageKind::Response, Limits::default());
+    let (done, body) = match parser.feed(text) {
+        Feed::Done(done) => {
+            let body = text.get(done.consumed..).unwrap_or_default();
+            (done, body)
+        }
+        Feed::NeedMore => match parser.feed(b"\r\n\r\n") {
+            Feed::Done(done) => (done, &[][..]),
+            Feed::NeedMore => return Err(wrap("the head does not end")),
+        },
+    };
+    let Event::Head(head) = done.event else {
+        return Err(wrap("the head is over the size limits"));
+    };
+    let Some(line) = head.start.status_line().cloned() else {
+        return Err(wrap("the first line is not `HTTP/1.1 STATUS reason`"));
+    };
+    Ok(ResponseText {
+        line,
+        headers: head.headers,
+        body: body.to_vec(),
+    })
+}
+
 /// A value after `@file` resolution.
 struct Resolved {
     bytes: Vec<u8>,
@@ -455,6 +518,19 @@ mod tests {
 
     fn set(arg: &str) -> Result<Edit, ParseError> {
         parse_set(arg, &mut NoSources)
+    }
+
+    #[test]
+    fn a_whole_response_text_is_status_headers_and_body() {
+        let text = parse_response_text(b"HTTP/1.1 418 Teapot\nX-A: 1\n\nbody").expect("parses");
+        assert_eq!(text.line.status, 418);
+        assert_eq!(text.headers.get(b"x-a"), Some(&b"1"[..]));
+        assert_eq!(text.body, b"body");
+        let head_only = parse_response_text(b"HTTP/1.1 204 No Content").expect("head only");
+        assert_eq!(head_only.body.len(), 0);
+        assert!(parse_response_text(b"GET / HTTP/1.1\r\n\r\n").is_err());
+        assert!(parse_response_text(b"").is_err());
+        assert!(parse_response_text(&vec![b'a'; MAX_BODY_BYTES + 1]).is_err());
     }
 
     #[test]
