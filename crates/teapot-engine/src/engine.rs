@@ -48,6 +48,7 @@ use teapot_api::socket::dir::{BadProjectKey, ProjectKey, SocketDirError, SocketP
 use teapot_api::socket::handshake::EngineIdentity;
 use teapot_api::socket::server::{ControlServer, ServerConfig, ServerError, UtcNow};
 use teapot_core::dirs::{self, DirsError, Env};
+use teapot_store::config::hosts::Hosts;
 use teapot_store::config::proxy::{Proxy, ProxyConfigError, ProxySettings};
 use teapot_store::config::{Config, ConfigError};
 use teapot_store::project::{ProjectDir, ProjectError, ProjectId};
@@ -63,6 +64,7 @@ use crate::listener::{
 use crate::runtime::{self, RuntimeError, RuntimeReport, RuntimeSettings};
 use crate::upstream::dial::TcpDialer;
 use crate::upstream::resolve::{Resolve, ResolveError, Resolved};
+use crate::upstream::system_resolver;
 
 /// Exit status after a second SIGINT or SIGTERM: teapot's "system" code.
 pub const FORCED_EXIT_STATUS: i32 = 2;
@@ -318,8 +320,8 @@ pub enum EngineError {
     Signals(io::Error),
 }
 
-/// A resolver for the engine until the system resolver exists. bn-3as:
-/// replace with `system_resolver` behind `PinnedFirst`.
+/// A resolver that knows no name, for tests that must not resolve. The
+/// engine uses `upstream::system_resolver::production`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoResolver;
 
@@ -372,6 +374,8 @@ pub fn run(
     // 1. Settings.
     let config = Config::load(&project.config_path())?;
     let proxy = config.section::<Proxy>()?.settings()?;
+    // bn-3as: `[hosts]` pins in front of the system resolver.
+    let resolver = Arc::new(system_resolver::production(&config.section::<Hosts>()?));
 
     // 2. Runtime, refusing the fallback reactor.
     let rt = runtime::build(RuntimeSettings {
@@ -429,7 +433,7 @@ pub fn run(
     let registry = Arc::new(crate::commands::engine_registry()?);
     let conn_ctx = Arc::new(ConnContext {
         clock: clock.clone(),
-        resolver: Arc::new(NoResolver),
+        resolver,
         dialer: Arc::new(TcpDialer),
         // bn-3cn: load the CA here and pass its minter.
         minter: None,

@@ -1,4 +1,927 @@
 //! Resolve, ask the gate, connect to that exact socket address, use the name only
 //! as TLS server name and Host.
 //!
+//! [`Connector::connect`] is the one place teapot opens an upstream
+//! connection (plan 9.5, "The gate"). For a [`Target`] (scheme, canonical wire
+//! host, port):
+//!
+//! 1. **Candidates.** An IP literal ([`WireHost::Address`]) is its own only
+//!    candidate, dialled as the `IpAddr` it parsed to; nothing is resolved. A
+//!    name is resolved through [`Resolve`] (in the engine: `[hosts]` pins
+//!    first, then the system resolver). Every address is put in canonical
+//!    form ([`IpAddr::to_canonical`]: an IPv4-mapped IPv6 answer becomes
+//!    IPv4), duplicates are dropped, and at most
+//!    [`ConnectorSettings::max_candidates`] are kept.
+//! 2. **Admission.** Every candidate socket address goes to the gate
+//!    ([`Admit`]) with the name and where the address came from. Refused
+//!    candidates are recorded and never dialled. If none is allowed the
+//!    connect fails with [`ConnectErrorKind::Refused`]: a refusal to report,
+//!    never something to route around.
+//! 3. **Pool.** Only now, and only under the key of an address just admitted
+//!    (with the destination that admitted it and the TLS parameters), is an
+//!    idle connection taken from the pool. A pooled connection therefore
+//!    serves only the address and name it was checked for, and every request
+//!    is resolved and admitted again: a name whose answer changes between two
+//!    requests (DNS rebinding) is caught at the second request.
+//! 4. **Dial.** Allowed addresses are dialled in order through [`Dial`],
+//!    which takes the `SocketAddr` and nothing that could be resolved again,
+//!    each attempt bounded by [`ConnectorSettings::attempt_timeout`] and the
+//!    whole connect by [`ConnectorSettings::overall_timeout`]. Under
+//!    enforcement `EHOSTUNREACH`, `ENETUNREACH` and `EPERM` are
+//!    `egress-blocked` (`super::egress`).
+//! 5. **TLS** for `https`: a per-connection rustls config from
+//!    [`UpstreamTls`] through asupersync's `TlsConnector::new`; the server
+//!    name is the canonical name, or the IP literal (no SNI is sent for an
+//!    address). The verifier records the presented chain and the verdict on
+//!    the [`ConnectRecord`] whether or not the handshake goes on. A failed TLS
+//!    handshake is not retried on the next address.
+//!
+//! Between admission and the dial nothing is resolved: the address dialled is
+//! a value taken from the admitted list.
+//!
+//! The returned [`Connected`] carries the stream and the [`ConnectRecord`]:
+//! candidates and their source, each admission, every dial attempt with its
+//! timing, the address connected, whether it came from the pool, and the TLS
+//! record. The proxy loop (bn-2g9) gives a finished keep-alive connection back
+//! with [`Connector::release`]. A TLS peer that closes without `close_notify`
+//! reads as `UnexpectedEof`, which `crate::stream::classify_read_error` treats
+//! as a clean end between messages (spike 1).
+//!
 //! Owner: bn-3as.
+
+use std::fmt;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::{Pin, pin};
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use asupersync::Cx;
+use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
+use asupersync::tls::{TlsConnector, TlsError, TlsStream};
+use asupersync::types::Time;
+use teapot_core::flow::connection::{
+    CertificateDer as FlowCert, Scheme, ServerTls, TlsFacts, Verification,
+};
+use teapot_core::names::canonical::{CanonicalName, WireHost};
+
+use super::dial::{Dial, DialError};
+use super::egress::{Egress, classify_dial, resolve_message};
+use super::gate_hook::{Admission, Admit, Candidate, CandidateSource};
+use super::pool::{Pool, PoolKey, PoolLimits, TlsParams};
+use super::resolve::{Resolve, ResolveError};
+use crate::clock::SharedClock;
+use crate::tls::client_config::UpstreamTls;
+use crate::tls::verify::InsecurePolicy;
+
+/// Default bound on one dial attempt.
+pub const DEFAULT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default bound on a whole connect: lookup, every attempt and TLS.
+pub const DEFAULT_OVERALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default number of candidate addresses kept from one answer.
+pub const DEFAULT_MAX_CANDIDATES: usize = 16;
+
+/// Where to connect.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Target {
+    /// `http` or `https`.
+    pub scheme: Scheme,
+    /// The canonical wire host (`teapot_core::names`).
+    pub host: WireHost,
+    /// The port.
+    pub port: u16,
+}
+
+impl Target {
+    /// A target.
+    #[must_use]
+    pub const fn new(scheme: Scheme, host: WireHost, port: u16) -> Self {
+        Self { scheme, host, port }
+    }
+
+    const fn needs_tls(&self) -> bool {
+        matches!(self.scheme, Scheme::Https)
+    }
+
+    const fn name(&self) -> Option<&CanonicalName> {
+        match &self.host {
+            WireHost::Name(name) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// The TLS server name: the canonical name, or the address text (for
+    /// which rustls sends no SNI).
+    fn server_name(&self) -> Option<String> {
+        match &self.host {
+            WireHost::Name(name) => Some(name.as_str().to_owned()),
+            WireHost::Address(ip) => Some(ip.to_canonical().to_string()),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Target {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.host {
+            WireHost::Name(name) => write!(f, "{}://{name}:{}", self.scheme, self.port),
+            WireHost::Address(ip @ IpAddr::V6(_)) => {
+                write!(f, "{}://[{ip}]:{}", self.scheme, self.port)
+            }
+            WireHost::Address(ip) => write!(f, "{}://{ip}:{}", self.scheme, self.port),
+            other => write!(f, "{}://{other:?}:{}", self.scheme, self.port),
+        }
+    }
+}
+
+/// Timeouts and bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectorSettings {
+    /// Bound on one dial attempt.
+    pub attempt_timeout: Duration,
+    /// Bound on the whole connect (lookup, every attempt, TLS handshake).
+    pub overall_timeout: Duration,
+    /// The engine runs under playpen: sandbox refusals are `egress-blocked`.
+    pub enforced: bool,
+    /// Candidate addresses kept from one answer.
+    pub max_candidates: usize,
+    /// Pool bounds.
+    pub pool: PoolLimits,
+}
+
+impl Default for ConnectorSettings {
+    fn default() -> Self {
+        Self {
+            attempt_timeout: DEFAULT_ATTEMPT_TIMEOUT,
+            overall_timeout: DEFAULT_OVERALL_TIMEOUT,
+            enforced: false,
+            max_candidates: DEFAULT_MAX_CANDIDATES,
+            pool: PoolLimits::default(),
+        }
+    }
+}
+
+/// One candidate and what the gate said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidateRecord {
+    /// The socket address, canonical.
+    pub addr: SocketAddr,
+    /// Where it came from.
+    pub source: CandidateSource,
+    /// The gate's answer.
+    pub admission: Admission,
+}
+
+/// How one dial attempt ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttemptOutcome {
+    /// Connected.
+    Connected,
+    /// Nothing listens there (`ECONNREFUSED`).
+    Refused,
+    /// No answer within the attempt's bound.
+    TimedOut,
+    /// The sandbox refused it (`egress-blocked`, enforcement only).
+    EgressBlocked,
+    /// Any other failure, with the error text.
+    Failed(String),
+}
+
+/// One dial attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attempt {
+    /// The address dialled.
+    pub addr: SocketAddr,
+    /// When it started, from the start of the connect.
+    pub at: Duration,
+    /// How long it took.
+    pub took: Duration,
+    /// How it ended.
+    pub outcome: AttemptOutcome,
+}
+
+/// The TLS part of a connect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsRecord {
+    /// The SNI sent (`None` for an IP literal).
+    pub sni: Option<String>,
+    /// The certificates the server presented, leaf first, DER.
+    pub chain: Vec<FlowCert>,
+    /// The verification verdict, recorded even when overridden.
+    pub verification: Verification,
+    /// The negotiated parameters, when the handshake finished.
+    pub negotiated: Option<TlsFacts>,
+    /// Why the handshake failed, when it did.
+    pub error: Option<String>,
+}
+
+impl TlsRecord {
+    /// The flow's `ServerTls`, when the handshake finished.
+    #[must_use]
+    pub fn server_tls(&self) -> Option<ServerTls> {
+        self.negotiated.as_ref().map(|facts| ServerTls {
+            facts: facts.clone(),
+            chain: self.chain.clone(),
+            verification: self.verification.clone(),
+        })
+    }
+}
+
+/// What happened during one connect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectRecord {
+    /// The target.
+    pub target: Target,
+    /// When the lookup answered, from the start (`None`: no lookup, or it
+    /// failed).
+    pub resolved_at: Option<Duration>,
+    /// Every candidate and the gate's answer, in order.
+    pub candidates: Vec<CandidateRecord>,
+    /// Candidates left out past [`ConnectorSettings::max_candidates`].
+    pub dropped_candidates: usize,
+    /// Every dial attempt, in order. Empty for a pooled connection.
+    pub attempts: Vec<Attempt>,
+    /// The address connected to (the one admitted).
+    pub connected: Option<SocketAddr>,
+    /// The pass destination that admitted it.
+    pub destination: Option<String>,
+    /// The connection came from the pool.
+    pub reused: bool,
+    /// TLS, for `https`.
+    pub tls: Option<TlsRecord>,
+    /// Time from the start to the end of the connect.
+    pub elapsed: Duration,
+}
+
+impl ConnectRecord {
+    const fn new(target: Target) -> Self {
+        Self {
+            target,
+            resolved_at: None,
+            candidates: Vec::new(),
+            dropped_candidates: 0,
+            attempts: Vec::new(),
+            connected: None,
+            destination: None,
+            reused: false,
+            tls: None,
+            elapsed: Duration::ZERO,
+        }
+    }
+
+    /// The candidates the gate refused, with its message.
+    pub fn refused(&self) -> impl Iterator<Item = (SocketAddr, &str, &str)> {
+        self.candidates.iter().filter_map(|c| match &c.admission {
+            Admission::Refuse { code, message } => Some((c.addr, code.as_str(), message.as_str())),
+            Admission::Allow { .. } => None,
+        })
+    }
+}
+
+/// Why a connect failed.
+#[derive(Debug, thiserror::Error)]
+pub enum ConnectErrorKind {
+    /// The name did not resolve.
+    #[error("{}", resolve_message(.0))]
+    Unresolved(ResolveError),
+    /// The gate refused every candidate. Nothing was dialled.
+    #[error(
+        "{target}: every address was refused ({}); the owner's DNS changed or the pass is incomplete",
+        list_refusals(.refusals)
+    )]
+    Refused {
+        /// The target.
+        target: String,
+        /// Each refused address and the refusal code.
+        refusals: Vec<(SocketAddr, String)>,
+    },
+    /// Every allowed address was refused by the sandbox.
+    #[error(
+        "egress-blocked: the sandbox refused {} although the pass allows it; playpen was started narrower than the pass",
+        list_addrs(.addrs)
+    )]
+    EgressBlocked {
+        /// The addresses.
+        addrs: Vec<SocketAddr>,
+    },
+    /// Every allowed address failed; the last error.
+    #[error("cannot connect to {target}: {last}")]
+    Unreachable {
+        /// The target.
+        target: String,
+        /// The last attempt's error.
+        last: String,
+    },
+    /// The connect did not finish within the overall timeout.
+    #[error("cannot connect to {target} within {} ms", .after.as_millis())]
+    TimedOut {
+        /// The target.
+        target: String,
+        /// The overall timeout.
+        after: Duration,
+    },
+    /// The connection's task was cancelled.
+    #[error("connect cancelled")]
+    Cancelled,
+    /// `https` asked for, but the engine has no upstream TLS configuration.
+    #[error("no upstream TLS configuration")]
+    NoTls,
+    /// The wire host is of a kind the connector does not know.
+    #[error("unsupported host form")]
+    UnsupportedHost,
+    /// The TLS handshake failed (the record has the chain and verdict).
+    #[error("TLS to {target} failed: {reason}")]
+    Tls {
+        /// The target.
+        target: String,
+        /// The handshake error.
+        reason: String,
+    },
+}
+
+fn list_refusals(refusals: &[(SocketAddr, String)]) -> String {
+    refusals
+        .iter()
+        .map(|(addr, code)| format!("{addr} {code}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn list_addrs(addrs: &[SocketAddr]) -> String {
+    addrs
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A failed connect: why, and the record of what was tried.
+#[derive(Debug, thiserror::Error)]
+#[error("{kind}")]
+pub struct ConnectError {
+    /// Why.
+    pub kind: ConnectErrorKind,
+    /// What was tried.
+    pub record: Box<ConnectRecord>,
+}
+
+/// An upstream stream: plain TCP (or the lab's virtual stream) or TLS over it.
+pub enum UpstreamStream<S> {
+    /// Plain.
+    Plain(S),
+    /// TLS over `S`.
+    Tls(Box<TlsStream<S>>),
+}
+
+impl<S> fmt::Debug for UpstreamStream<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Plain(_) => "UpstreamStream::Plain",
+            Self::Tls(_) => "UpstreamStream::Tls",
+        })
+    }
+}
+
+impl<S> UpstreamStream<S> {
+    /// The transport under any TLS.
+    #[must_use]
+    pub fn transport(&self) -> &S {
+        match self {
+            Self::Plain(s) => s,
+            Self::Tls(t) => t.get_ref(),
+        }
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for UpstreamStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Tls(t) => Pin::new(&mut **t).poll_read(cx, buf),
+        }
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for UpstreamStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Tls(t) => Pin::new(&mut **t).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_flush(cx),
+            Self::Tls(t) => Pin::new(&mut **t).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Tls(t) => Pin::new(&mut **t).poll_shutdown(cx),
+        }
+    }
+}
+
+/// An open upstream connection and its record.
+#[derive(Debug)]
+pub struct Connected<S> {
+    /// The stream.
+    pub stream: UpstreamStream<S>,
+    /// What happened.
+    pub record: ConnectRecord,
+    key: PoolKey,
+}
+
+impl<S> Connected<S> {
+    /// The pool key this connection is filed under when released.
+    #[must_use]
+    pub const fn key(&self) -> &PoolKey {
+        &self.key
+    }
+
+    /// The address connected to: the one the gate allowed.
+    #[must_use]
+    pub const fn addr(&self) -> SocketAddr {
+        self.key.addr
+    }
+}
+
+/// What a [`Connector`] is made of.
+pub struct ConnectorParts<R, D> {
+    /// Names to candidate addresses.
+    pub resolver: Arc<R>,
+    /// Checked addresses to streams.
+    pub dialer: Arc<D>,
+    /// The gate.
+    pub admit: Arc<dyn Admit>,
+    /// Upstream TLS; `None` refuses `https` targets.
+    pub tls: Option<UpstreamTls>,
+    /// Which hosts may connect despite a failed verification.
+    pub insecure: InsecurePolicy,
+    /// The engine's clock (pool idle expiry).
+    pub clock: SharedClock,
+    /// Timeouts and bounds.
+    pub settings: ConnectorSettings,
+}
+
+type PoolOf<D> = Pool<UpstreamStream<<D as Dial>::Stream>, Option<TlsRecord>>;
+
+/// The upstream connector (see the module docs).
+pub struct Connector<R, D: Dial> {
+    resolver: Arc<R>,
+    dialer: Arc<D>,
+    admit: Arc<dyn Admit>,
+    tls: Option<UpstreamTls>,
+    insecure: InsecurePolicy,
+    pool: PoolOf<D>,
+    settings: ConnectorSettings,
+}
+
+impl<R, D: Dial> fmt::Debug for Connector<R, D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Connector")
+            .field("settings", &self.settings)
+            .field("pool", &self.pool)
+            .finish_non_exhaustive()
+    }
+}
+
+const fn since(start: Time, now: Time) -> Duration {
+    Duration::from_nanos(now.as_nanos().saturating_sub(start.as_nanos()))
+}
+
+/// Builds the error, stamping the elapsed time on the record.
+fn fail(kind: ConnectErrorKind, mut record: ConnectRecord, elapsed: Duration) -> ConnectError {
+    record.elapsed = elapsed;
+    ConnectError {
+        kind,
+        record: Box::new(record),
+    }
+}
+
+impl<R: Resolve, D: Dial> Connector<R, D> {
+    /// A connector with an empty pool.
+    #[must_use]
+    pub fn new(parts: ConnectorParts<R, D>) -> Self {
+        Self {
+            resolver: parts.resolver,
+            dialer: parts.dialer,
+            admit: parts.admit,
+            tls: parts.tls,
+            insecure: parts.insecure,
+            pool: Pool::new(parts.clock, parts.settings.pool),
+            settings: parts.settings,
+        }
+    }
+
+    /// The pool, for `flush`, `flush_where` and `drop_host`.
+    #[must_use]
+    pub const fn pool(&self) -> &PoolOf<D> {
+        &self.pool
+    }
+
+    /// Connects to `target`, reusing an idle connection for an admitted
+    /// address when there is one (see the module docs).
+    ///
+    /// # Errors
+    ///
+    /// [`ConnectError`], with the record of what was tried.
+    pub async fn connect(
+        &self,
+        cx: &Cx,
+        target: &Target,
+    ) -> Result<Connected<D::Stream>, ConnectError> {
+        self.run(cx, target, true).await
+    }
+
+    /// As [`Connector::connect`] but never from the pool: the retry of a
+    /// request whose pooled connection failed (`super::pool::may_retry_on_fresh`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Connector::connect`].
+    pub async fn connect_fresh(
+        &self,
+        cx: &Cx,
+        target: &Target,
+    ) -> Result<Connected<D::Stream>, ConnectError> {
+        self.run(cx, target, false).await
+    }
+
+    /// Gives a finished keep-alive connection back to the pool, under the key
+    /// it was admitted for. Returns false when it was closed instead.
+    pub fn release(&self, conn: Connected<D::Stream>) -> bool {
+        let Connected {
+            stream,
+            record,
+            key,
+        } = conn;
+        self.pool.put(key, stream, record.tls)
+    }
+
+    #[allow(clippy::too_many_lines)] // the five steps read best in one place
+    async fn run(
+        &self,
+        cx: &Cx,
+        target: &Target,
+        use_pool: bool,
+    ) -> Result<Connected<D::Stream>, ConnectError> {
+        let start = cx.now();
+        let elapsed = || since(start, cx.now());
+        let overall = self.settings.overall_timeout;
+        let mut record = ConnectRecord::new(target.clone());
+        let label = target.to_string();
+
+        // 1. Candidates.
+        let name = target.name();
+        let (ips, source) = match &target.host {
+            WireHost::Address(ip) => (vec![*ip], CandidateSource::Literal),
+            WireHost::Name(n) => {
+                let lookup = pin!(self.resolver.resolve(cx, n.as_str()));
+                match asupersync::time::timeout(cx.now(), overall, lookup).await {
+                    Ok(Ok(resolved)) => (resolved.addrs, resolved.source.into()),
+                    Ok(Err(ResolveError::Cancelled { .. })) => {
+                        return Err(fail(ConnectErrorKind::Cancelled, record, elapsed()));
+                    }
+                    Ok(Err(e)) => {
+                        return Err(fail(ConnectErrorKind::Unresolved(e), record, elapsed()));
+                    }
+                    Err(_) if cx.is_cancel_requested() => {
+                        return Err(fail(ConnectErrorKind::Cancelled, record, elapsed()));
+                    }
+                    Err(_) => {
+                        let kind = ConnectErrorKind::TimedOut {
+                            target: label,
+                            after: overall,
+                        };
+                        return Err(fail(kind, record, elapsed()));
+                    }
+                }
+            }
+            _ => return Err(fail(ConnectErrorKind::UnsupportedHost, record, elapsed())),
+        };
+        if name.is_some() {
+            record.resolved_at = Some(elapsed());
+        }
+        let mut addrs: Vec<IpAddr> = Vec::new();
+        for ip in ips {
+            let ip = ip.to_canonical();
+            if addrs.contains(&ip) {
+                continue;
+            }
+            if addrs.len() >= self.settings.max_candidates {
+                record.dropped_candidates += 1;
+                continue;
+            }
+            addrs.push(ip);
+        }
+
+        // 2. Admission: every candidate.
+        let mut allowed: Vec<(SocketAddr, Option<String>)> = Vec::new();
+        for ip in addrs {
+            let addr = SocketAddr::new(ip, target.port);
+            let admission = self.admit.admit(&Candidate { addr, name, source });
+            if let Admission::Allow { destination } = &admission {
+                allowed.push((addr, destination.clone()));
+            }
+            record.candidates.push(CandidateRecord {
+                addr,
+                source,
+                admission,
+            });
+        }
+        if allowed.is_empty() {
+            let refusals = record
+                .refused()
+                .map(|(addr, code, _)| (addr, code.to_owned()))
+                .collect();
+            let kind = ConnectErrorKind::Refused {
+                target: label,
+                refusals,
+            };
+            return Err(fail(kind, record, elapsed()));
+        }
+
+        let tls_params = if target.needs_tls() {
+            let Some(tls) = &self.tls else {
+                return Err(fail(ConnectErrorKind::NoTls, record, elapsed()));
+            };
+            Some(TlsParams {
+                config: tls.id(),
+                insecure: self.insecure.covers(&target.host),
+            })
+        } else {
+            None
+        };
+        let key_for = |addr: SocketAddr, destination: &Option<String>| PoolKey {
+            scheme: target.scheme,
+            host: target.host.clone(),
+            port: target.port,
+            addr,
+            destination: destination.clone(),
+            tls: tls_params,
+        };
+
+        // 3. Pool, under the keys of admitted addresses only.
+        if use_pool {
+            for (addr, destination) in &allowed {
+                let key = key_for(*addr, destination);
+                if let Some(idle) = self.pool.take_live(&key) {
+                    record.connected = Some(*addr);
+                    record.destination.clone_from(destination);
+                    record.reused = true;
+                    record.tls = idle.meta;
+                    record.elapsed = elapsed();
+                    return Ok(Connected {
+                        stream: idle.stream,
+                        record,
+                        key,
+                    });
+                }
+            }
+        }
+
+        // 4. Dial the admitted addresses, in order.
+        let mut opened = None;
+        let mut last_error = String::new();
+        for (addr, destination) in &allowed {
+            let remaining = overall.saturating_sub(elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            let limit = self.settings.attempt_timeout.min(remaining);
+            let at = elapsed();
+            let dial = pin!(self.dialer.dial(cx, *addr, limit));
+            let result = asupersync::time::timeout(cx.now(), limit, dial).await;
+            let outcome = match result {
+                Ok(Ok(stream)) => {
+                    opened = Some((stream, *addr, destination.clone()));
+                    AttemptOutcome::Connected
+                }
+                Ok(Err(DialError::Cancelled { .. })) => {
+                    return Err(fail(ConnectErrorKind::Cancelled, record, elapsed()));
+                }
+                Err(_) if cx.is_cancel_requested() => {
+                    return Err(fail(ConnectErrorKind::Cancelled, record, elapsed()));
+                }
+                Ok(Err(DialError::TimedOut { .. })) | Err(_) => {
+                    last_error = format!("no answer from {addr} within {} ms", limit.as_millis());
+                    AttemptOutcome::TimedOut
+                }
+                Ok(Err(e @ DialError::Refused { .. })) => {
+                    last_error = e.to_string();
+                    AttemptOutcome::Refused
+                }
+                Ok(Err(e)) => {
+                    last_error = e.to_string();
+                    match classify_dial(&e, self.settings.enforced) {
+                        Egress::Blocked => AttemptOutcome::EgressBlocked,
+                        Egress::Unreachable | Egress::Other => {
+                            AttemptOutcome::Failed(e.to_string())
+                        }
+                    }
+                }
+            };
+            record.attempts.push(Attempt {
+                addr: *addr,
+                at,
+                took: elapsed().saturating_sub(at),
+                outcome,
+            });
+            if opened.is_some() {
+                break;
+            }
+        }
+        let Some((transport, addr, destination)) = opened else {
+            let blocked: Vec<SocketAddr> = record
+                .attempts
+                .iter()
+                .filter(|a| a.outcome == AttemptOutcome::EgressBlocked)
+                .map(|a| a.addr)
+                .collect();
+            let kind = if !record.attempts.is_empty() && blocked.len() == record.attempts.len() {
+                ConnectErrorKind::EgressBlocked { addrs: blocked }
+            } else if elapsed() >= overall || record.attempts.is_empty() {
+                ConnectErrorKind::TimedOut {
+                    target: label,
+                    after: overall,
+                }
+            } else {
+                ConnectErrorKind::Unreachable {
+                    target: label,
+                    last: last_error,
+                }
+            };
+            return Err(fail(kind, record, elapsed()));
+        };
+        record.connected = Some(addr);
+        record.destination.clone_from(&destination);
+        let key = key_for(addr, &destination);
+
+        // 5. TLS.
+        let stream = match (tls_params, &self.tls) {
+            (Some(params), Some(tls)) => {
+                match self
+                    .handshake(
+                        cx,
+                        tls,
+                        params.insecure,
+                        target,
+                        transport,
+                        overall.saturating_sub(elapsed()),
+                    )
+                    .await
+                {
+                    Ok((stream, tls_record)) => {
+                        record.tls = Some(tls_record);
+                        UpstreamStream::Tls(Box::new(stream))
+                    }
+                    Err(failed) => {
+                        let (kind, tls_record) = *failed;
+                        record.tls = tls_record;
+                        let kind = match kind {
+                            Handshake::Cancelled => ConnectErrorKind::Cancelled,
+                            Handshake::TimedOut => ConnectErrorKind::TimedOut {
+                                target: label,
+                                after: overall,
+                            },
+                            Handshake::Failed(reason) => ConnectErrorKind::Tls {
+                                target: label,
+                                reason,
+                            },
+                        };
+                        return Err(fail(kind, record, elapsed()));
+                    }
+                }
+            }
+            _ => UpstreamStream::Plain(transport),
+        };
+        record.elapsed = elapsed();
+        Ok(Connected {
+            stream,
+            record,
+            key,
+        })
+    }
+
+    async fn handshake(
+        &self,
+        cx: &Cx,
+        tls: &UpstreamTls,
+        insecure: bool,
+        target: &Target,
+        transport: D::Stream,
+        remaining: Duration,
+    ) -> Result<(TlsStream<D::Stream>, TlsRecord), Box<(Handshake, Option<TlsRecord>)>> {
+        let Some(server_name) = target.server_name() else {
+            return Err(Box::new((
+                Handshake::Failed("no server name".to_owned()),
+                None,
+            )));
+        };
+        if remaining.is_zero() {
+            return Err(Box::new((Handshake::TimedOut, None)));
+        }
+        let sni = target.name().map(|n| n.as_str().to_owned());
+        let (config, slot) = tls.for_connection(insecure);
+        let connector = TlsConnector::new(config);
+        let handshake = pin!(connector.connect_with_cx(cx, &server_name, transport));
+        let result = asupersync::time::timeout(cx.now(), remaining, handshake).await;
+        let verified = slot.take();
+        let (chain, verification) = verified.map_or_else(
+            || (Vec::new(), Verification::Skipped),
+            |v| (v.chain, v.verification),
+        );
+        let mut record = TlsRecord {
+            sni: sni.clone(),
+            chain,
+            verification,
+            negotiated: None,
+            error: None,
+        };
+        match result {
+            Ok(Ok(stream)) => {
+                record.negotiated = Some(TlsFacts {
+                    version: stream
+                        .protocol_version()
+                        .map_or_else(String::new, |v| format!("{v:?}")),
+                    cipher: stream
+                        .negotiated_cipher_suite()
+                        .map_or_else(String::new, |c| format!("{c:?}")),
+                    sni,
+                    alpn: stream.alpn_protocol().map(Into::into),
+                });
+                Ok((stream, record))
+            }
+            Ok(Err(TlsError::Io(e))) if e.kind() == io::ErrorKind::Interrupted => {
+                Err(Box::new((Handshake::Cancelled, Some(record))))
+            }
+            Ok(Err(e)) => {
+                record.error = Some(e.to_string());
+                Err(Box::new((Handshake::Failed(e.to_string()), Some(record))))
+            }
+            Err(_) if cx.is_cancel_requested() => {
+                Err(Box::new((Handshake::Cancelled, Some(record))))
+            }
+            Err(_) => {
+                record.error = Some("handshake timed out".to_owned());
+                Err(Box::new((Handshake::TimedOut, Some(record))))
+            }
+        }
+    }
+}
+
+enum Handshake {
+    Cancelled,
+    TimedOut,
+    Failed(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn targets_print_as_urls() {
+        let v6 = Target::new(
+            Scheme::Https,
+            WireHost::Address("2001:db8::1".parse().expect("ip")),
+            443,
+        );
+        assert_eq!(v6.to_string(), "https://[2001:db8::1]:443");
+        assert_eq!(v6.server_name().as_deref(), Some("2001:db8::1"));
+        let mapped = Target::new(
+            Scheme::Https,
+            WireHost::Address("::ffff:192.0.2.1".parse().expect("ip")),
+            443,
+        );
+        assert_eq!(mapped.server_name().as_deref(), Some("192.0.2.1"));
+    }
+
+    #[test]
+    fn a_refusal_names_every_address_and_the_likely_cause() {
+        let kind = ConnectErrorKind::Refused {
+            target: "https://app.test:443".to_owned(),
+            refusals: vec![(
+                "192.0.2.5:443".parse().expect("addr"),
+                "not-listed".to_owned(),
+            )],
+        };
+        assert_eq!(
+            kind.to_string(),
+            "https://app.test:443: every address was refused (192.0.2.5:443 not-listed); the owner's DNS changed or the pass is incomplete"
+        );
+    }
+}
