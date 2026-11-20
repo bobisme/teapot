@@ -582,7 +582,7 @@ struct Flight<St> {
     unsent: Vec<u8>,
     /// bn-g4f: an edited relayed request is originated work (`crate::stop`):
     /// its ticket, checked before every upstream write.
-    ticket: Option<crate::stop::Ticket>,
+    ticket: Option<Arc<crate::stop::Ticket>>,
     /// A final response arrived while the request body was still being
     /// streamed: the client connection closes with a lingering close.
     upload_cut: bool,
@@ -709,8 +709,14 @@ where
                 Want::Nothing => break,
                 Want::Request => self.request_input(&mut fl).await,
                 Want::Connection => self.connect_input(&mut fl).await,
-                Want::Response => self.response_input(&mut fl, false).await,
-                Want::RequestOrResponse => self.response_input(&mut fl, true).await,
+                Want::Response if fl.ticket.is_none() => self.response_input(&mut fl, false).await,
+                Want::RequestOrResponse if fl.ticket.is_none() => {
+                    self.response_input(&mut fl, true).await
+                }
+                // bn-27oj: every wait of originated work is cut by a stop.
+                // Boxed: the cut wait would otherwise grow this future.
+                Want::Response => Box::pin(self.cut_response(&mut fl, false)).await,
+                Want::RequestOrResponse => Box::pin(self.cut_response(&mut fl, true)).await,
                 Want::Decision => self.decision_input(&mut fl).await,
             };
             let input = match got {
@@ -986,7 +992,7 @@ where
                 )
             };
             match stop.admit(work) {
-                Ok(ticket) => fl.ticket = Some(ticket),
+                Ok(ticket) => fl.ticket = Some(Arc::new(ticket)),
                 Err(refused) => {
                     let message = format!("{refused}; fix: {}", refused.fix_text());
                     return refuse(fl, refused.reason.as_str(), message);
@@ -1040,7 +1046,17 @@ where
                 connector.connect_fresh_for(self.cx, target, permit).await
             }
         };
-        match watched(self.cx, watch, None, connect).await {
+        // bn-27oj: a stop cuts the dial of an edited request.
+        let ticket = fl.ticket.clone();
+        let watched_connect = Box::pin(watched(self.cx, watch, None, connect));
+        let outcome = match &ticket {
+            Some(ticket) => match ticket.cut(self.cx, watched_connect).await {
+                Ok(outcome) => outcome,
+                Err(stopped) => return self.stopped(fl, &stopped).await,
+            },
+            None => watched_connect.await,
+        };
+        match outcome {
             Watched::Done(Ok(conn)) => {
                 if !conn.record.reused {
                     ctx.counters.dial_started();
@@ -1673,6 +1689,48 @@ where
     }
 
     // ----- early ends --------------------------------------------------------
+
+    /// bn-27oj: [`Self::response_input`] of a ticketed flight, cut when a
+    /// stop reaches the ticket.
+    async fn cut_response(&mut self, fl: &mut Flight<D::Stream>, both: bool) -> Got {
+        let Some(ticket) = fl.ticket.clone() else {
+            return self.response_input(fl, both).await;
+        };
+        match ticket.cut(self.cx, self.response_input(fl, both)).await {
+            Ok(got) => got,
+            Err(stopped) => self.stopped(fl, &stopped).await,
+        }
+    }
+
+    /// bn-27oj: a stop cut an originated flight's wait on the peer: the
+    /// connection is dropped, the flow is tagged with the stop's reason and
+    /// the client gets the refusal. Nothing is retried.
+    #[allow(
+        clippy::needless_pass_by_ref_mut,
+        reason = "`&self` held across the await would need the client stream to be `Sync`"
+    )]
+    async fn stopped(
+        &mut self,
+        fl: &mut Flight<D::Stream>,
+        stopped: &crate::stop::Interruption,
+    ) -> Got {
+        tracing::info!(connection = ?self.facts.id, reason = stopped.reason.as_str(), "originated exchange cut by a stop");
+        if let Some(leg) = fl.leg.as_mut() {
+            leg.broken = true;
+            leg.eof = true;
+        }
+        fl.retried = true;
+        let tag = CaptureEvent::Tag(stopped.reason.tag().to_owned());
+        Self::capture(self.cx, self.ctx.relay.capture_give_up, fl, tag).await;
+        fl.cause = Cause::Refused;
+        Got::Input(Input::Abort {
+            reason: stopped.error(),
+            reply: Some(local_reply::refused(
+                stopped.reason.as_str(),
+                &stopped.error(),
+            )),
+        })
+    }
 
     /// Shutdown: end the flow if the store takes it at once, and stop.
     #[allow(
