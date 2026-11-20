@@ -132,7 +132,7 @@ fn check_value<S: Section>(value: &toml::Value) -> Result<(), String> {
 pub static SECTIONS: &[SectionEntry] = &[
     entry::<proxy::Proxy>(), // bn-1kw
     entry::<hosts::Hosts>(), // bn-3as
-    // entry::<pass::Pass>(),          bn-3e1
+    entry::<pass::Pass>(),   // bn-3e1
     // entry::<ignore::IgnoreHosts>(), bn-1v0
     // entry::<browser::Browser>(),    bn-1a5
     entry::<budget::Budget>(), // bn-ndu
