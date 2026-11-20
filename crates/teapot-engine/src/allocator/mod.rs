@@ -48,11 +48,27 @@
 //! final"). So the ledger's tally is not "units used". The status splits it:
 //! `spent` is units used (requests sent, plus anything spent outside
 //! teapot), `in_hand` is drawn and not used yet (still in `left`), and
-//! `unused` is what earlier engines drew and never used. When the engine
-//! stops, whatever is in hand is recorded in the project ([`stranded`]) so
-//! that `pass show` keeps telling it apart from units used after the engine
-//! is gone. `spent + unused + left` is the total. A refused request never
+//! `unused` is what earlier engines drew and never used that this engine
+//! could not take into hand (normally 0, below). A refused request never
 //! reserves: every check runs before [`Allocator::reserve`].
+//!
+//! # Units an earlier engine never used (bn-isq4)
+//!
+//! When the engine stops, whatever is in hand is noted in the project
+//! ([`stranded`]). The next engine of the same project bound to the same
+//! pass (path and id) takes them over at start
+//! ([`Allocator::take_over_noted`]): the note is rewritten without them and
+//! synced *before* they are put in hand, so a crash can lose them but never
+//! make one usable twice ([`stranded`] lists every crash point). They are
+//! `carried` in the status, used before any block is drawn. The ledger
+//! already counts them, so the ceiling cannot be passed; a ceiling lowered
+//! below them leaves the excess `unused`. With carried units, `spent + left`
+//! is still the total, so over any number of clean start/stop cycles every
+//! unit of the ceiling can be used. A kill -9 or a crash still loses the
+//! units in hand: usually what is left of one block, and for a ceiling
+//! under 20 a block is one unit (bn-vqs4; [`block_size`]: a tenth of what
+//! is left, at least 1). Units a reservation gave back unused are in hand
+//! too.
 //!
 //! # Rules the allocator keeps
 //!
@@ -96,7 +112,7 @@ pub mod stranded;
 pub mod thread;
 
 use std::ops::ControlFlow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use asupersync::Cx;
@@ -105,6 +121,7 @@ use hallpass::time::Duration as PassDuration;
 use hallpass::{RefusalCode, SpendRequest};
 use serde::Serialize;
 use teapot_api::registry::{ErrorClass, Failure};
+use teapot_store::project::ProjectDir;
 
 pub use book::{BLOCK, Book, Plan, block_size};
 pub use spender::{HallpassSpender, Spender, StateDirSpender};
@@ -339,18 +356,26 @@ pub struct RequestsStatus {
     /// the ledger could be read.
     pub ledger: Option<u64>,
     /// Units earlier engines of this project drew for this pass and never
-    /// used, as they recorded when they stopped. hallpass spends are final
-    /// (it has no refund), so these count against the ceiling: not in
-    /// `left`, and not in `spent` either, because no request used them.
+    /// used, that this engine did not take into hand: normally 0, because
+    /// the engine takes them at start (`carried`). Non-zero when the note
+    /// could not be rewritten, or the ceiling was lowered below them; they
+    /// are then noted again at stop. hallpass spends are final (it has no
+    /// refund), so these count against the ceiling: not in `left`, and not
+    /// in `spent` either, because no request used them.
     pub unused: u64,
-    /// Units drawn and not yet handed out: counted in `left`, not in
-    /// `spent`. Whatever is still in hand when the engine stops becomes
-    /// `unused`.
+    /// Units this engine started with in hand (bn-isq4): an earlier engine
+    /// of this project drew them and never used them. Not in `drawn`;
+    /// `handed + in_hand` is `drawn + carried`.
+    pub carried: u64,
+    /// Units drawn or carried and not yet handed out: counted in `left`, not
+    /// in `spent`. Whatever is still in hand when the engine stops is noted
+    /// for the next engine.
     pub in_hand: u64,
     /// Units teapot can still send: what the ledger has left under `total`,
     /// plus `in_hand`. `None` until the ledger could be read.
     pub left: Option<u64>,
-    /// Units this engine drew from hallpass, in blocks: `handed` + `in_hand`.
+    /// Units this engine drew from hallpass, in blocks: `handed` +
+    /// `in_hand` - `carried`.
     pub drawn: u64,
     /// Block spends this engine made (each one hallpass spend of several
     /// units, so that a request does not pay for a ledger write).
@@ -702,9 +727,45 @@ impl Allocator {
         }
     }
 
+    /// At engine start, before anything can reserve: takes over the units
+    /// earlier engines of `project` drew for the pass at `pass` (with `id`)
+    /// and never used (bn-isq4, module docs). The note is rewritten without
+    /// them and synced first ([`stranded::take`]); only then are they put in
+    /// hand. Returns the units put in hand. Nothing, and the note left as
+    /// it is, when requests are not metered or the ledger could not be read
+    /// (the stop then notes only what is in hand: those units are lost,
+    /// never used twice). If the note cannot be rewritten, its units are
+    /// not used and are counted `unused`, to be noted again at stop.
+    pub fn take_over_noted(&self, project: &ProjectDir, pass: &Path, id: &str) -> u64 {
+        let Mode::On { meter, .. } = &*self.mode else {
+            return 0;
+        };
+        if !meter.book().ledger_known() {
+            return 0;
+        }
+        match stranded::take(project, pass, id) {
+            Ok(0) => 0,
+            Ok(units) => {
+                let carried = meter.book().carry(units);
+                tracing::info!(
+                    noted = units,
+                    carried,
+                    "request units an earlier engine drew and never used are in hand"
+                );
+                carried
+            }
+            Err(error) => {
+                tracing::warn!(%error, "the unused request units are not used by this engine");
+                meter.book().set_stranded(error.units);
+                0
+            }
+        }
+    }
+
     /// Records `n` units earlier engines of this project drew for this pass
-    /// and never used ([`stranded::read`]), so `spent` does not count them.
-    /// Nothing when requests are not metered.
+    /// and never used, which this engine does not use, so `spent` does not
+    /// count them ([`Allocator::take_over_noted`] when the note cannot be
+    /// rewritten). Nothing when requests are not metered.
     pub fn note_unused(&self, n: u64) {
         if let Mode::On { meter, .. } = &*self.mode {
             meter.book().set_stranded(n);
@@ -712,8 +773,9 @@ impl Allocator {
     }
 
     /// At engine stop, once nothing can reserve any more: the units no
-    /// request used (earlier engines' and those still in hand), for
-    /// [`stranded::write`]. `None` when nothing is metered.
+    /// request used (those still in hand, carried ones included, and any
+    /// noted units this engine did not take), for [`stranded::write`].
+    /// `None` when nothing is metered.
     #[must_use]
     pub fn unused_at_stop(&self) -> Option<u64> {
         self.status().map(|s| s.unused + s.in_hand)

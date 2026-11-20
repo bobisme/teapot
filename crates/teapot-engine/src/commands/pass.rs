@@ -633,7 +633,7 @@ fn names_statement(destinations: &[DestinationInfo]) -> String {
 
 /// The ceilings of `loaded`: the running engine's account for `requests`,
 /// else the ledger less what this project's engines noted as never used
-/// (bn-3akz).
+/// (bn-3akz), which the next engine uses first (bn-isq4).
 fn ceilings_of<C: PassCtx>(ctx: &C, dir: &ProjectDir, loaded: &LoadedPass) -> Vec<CeilingInfo> {
     let tally = hallpass::tally(loaded).ok();
     let engine = ctx.requests_status();
@@ -656,7 +656,9 @@ fn ceilings_of<C: PassCtx>(ctx: &C, dir: &ProjectDir, loaded: &LoadedPass) -> Ve
                 },
                 _ => {
                     // Offline: the ledger, less what this project's
-                    // engines noted they drew and never used.
+                    // engines noted they drew and never used. The next
+                    // engine starts with those in hand (bn-isq4), so they
+                    // are left: `spent + left` is the total.
                     let unused = if requests {
                         ledger.map_or(0, |l| {
                             crate::allocator::stranded::read(dir, &loaded.path, &loaded.pass.id)
@@ -665,11 +667,12 @@ fn ceilings_of<C: PassCtx>(ctx: &C, dir: &ProjectDir, loaded: &LoadedPass) -> Ve
                     } else {
                         0
                     };
+                    let spent = ledger.map(|l| l - unused);
                     CeilingInfo {
                         counter: safe(counter),
                         total: *total,
-                        spent: ledger.map(|l| l - unused),
-                        left: ledger.map(|l| total.saturating_sub(l)),
+                        spent,
+                        left: spent.map(|s| total.saturating_sub(s)),
                         unused,
                     }
                 }

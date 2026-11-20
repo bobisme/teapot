@@ -13,8 +13,11 @@
 //! - **The pass ledger** (finding 1): after one sent replay, a content edit
 //!   of an intercepted request and several refused sends, `pass show` says
 //!   `spent 1` and `left 19`; after the engine stops the unit it drew in its
-//!   block and never used is `unused`, not `spent`, and stays so for the
-//!   next engine. A refused request never costs a unit.
+//!   block and never used is `unused`, not `spent`, and the next engine
+//!   starts with it in hand (bn-isq4). A refused request never costs a
+//!   unit. Over start/stop cycles every unit of the ceiling is usable, and
+//!   an engine killed after taking the note loses its units, never reuses
+//!   them.
 //! - The intercept-resume scope refusal is in `health.gate.refusals`.
 //! - `flows show` text shows the body the server received (finding 2).
 //! - `intercept queue resume --json` returns the request it sent (finding 4)
@@ -578,7 +581,8 @@ fn the_trial_session_reads_true_and_a_refused_request_costs_no_unit() {
     }
 
     // Task 8: stop. The unit in hand stays spent in hallpass's ledger (no
-    // refund), so `pass show` reports it as unused: not spent, not left.
+    // refund), so `pass show` reports it as unused: not spent, and left,
+    // because the next engine starts with it in hand (bn-isq4).
     w.stop();
     assert_eq!(w.ledger(), 2);
     // Offline, `pass show` reads the attached pass (the engine had `--pass`).
@@ -586,24 +590,211 @@ fn the_trial_session_reads_true_and_a_refused_request_costs_no_unit() {
     let (exit, value) = w.json(&["pass", "attach", &pass]);
     assert_eq!(exit, 0, "{value:#}");
     let ceiling = w.ceiling();
-    assert_eq!(ceiling["spent"], 1, "{ceiling:#}");
-    assert_eq!(ceiling["unused"], 1, "{ceiling:#}");
-    assert_eq!(ceiling["left"], 18, "{ceiling:#}");
-    // The next engine knows it too.
+    assert_eq!(
+        (&ceiling["spent"], &ceiling["unused"], &ceiling["left"]),
+        (&Value::from(1), &Value::from(1), &Value::from(19)),
+        "{ceiling:#}"
+    );
+    // The next engine starts with it in hand and uses it first.
     w.start();
     let ceiling = w.ceiling();
     assert_eq!(
         (&ceiling["spent"], &ceiling["unused"], &ceiling["left"]),
-        (&Value::from(1), &Value::from(1), &Value::from(18)),
+        (&Value::from(1), &Value::from(0), &Value::from(19)),
         "{ceiling:#}"
     );
     let requests = &w.health()["requests"];
-    assert_eq!(requests["unused"], 1, "{requests:#}");
-    assert_eq!(requests["spent"], 1, "{requests:#}");
+    assert_eq!(
+        (
+            &requests["carried"],
+            &requests["in_hand"],
+            &requests["unused"]
+        ),
+        (&Value::from(1), &Value::from(1), &Value::from(0)),
+        "{requests:#}"
+    );
+    let ok = format!("http://{}/v1/orders", w.origin);
+    let (exit, sent) = w.json(&["requests", "send", "GET", &ok]);
+    assert_eq!(exit, 0, "{sent:#}");
+    assert_eq!(w.ledger(), 2, "the carried unit, no new block");
     w.stop();
     let ceiling = w.ceiling();
-    assert_eq!(ceiling["spent"], 1, "{ceiling:#}");
-    assert_eq!(ceiling["unused"], 1, "{ceiling:#}");
+    assert_eq!(
+        (&ceiling["spent"], &ceiling["unused"], &ceiling["left"]),
+        (&Value::from(2), &Value::from(0), &Value::from(18)),
+        "{ceiling:#}"
+    );
+}
+
+/// bn-isq4: a pass with a ceiling of 20. Send 1, stop, start, send 1:
+/// `pass show` says spent 2, unused 0 and left 18. Over more start/stop
+/// cycles every unit of the ceiling can be used, and the 21st request is
+/// refused.
+#[test]
+fn every_unit_of_the_ceiling_is_usable_over_start_stop_cycles() {
+    let w = World::new();
+    let (exit, value) = w.json(&["scope", "add", "127.0.0.1"]);
+    assert_eq!(exit, 0, "{value:#}");
+    let url = format!("http://{}/v1/orders", w.origin);
+    let send_one = || w.json(&["requests", "send", "GET", &url]);
+    let mut sent = 0;
+    for cycle in 0..3 {
+        if cycle > 0 {
+            w.start();
+        }
+        let (exit, value) = send_one();
+        assert_eq!(exit, 0, "{value:#}");
+        sent += 1;
+        w.stop();
+        if cycle == 0 {
+            // Offline, `pass show` reads the attached pass.
+            let pass = w.pass().to_string_lossy().into_owned();
+            let (exit, value) = w.json(&["pass", "attach", &pass]);
+            assert_eq!(exit, 0, "{value:#}");
+        }
+        let ceiling = w.ceiling();
+        assert_eq!(ceiling["spent"], sent, "{ceiling:#}");
+        assert_eq!(ceiling["left"], 20 - sent, "{ceiling:#}");
+        // The first block was 2 (a tenth of 20); then one at a time.
+        let unused = u64::from(cycle == 0);
+        assert_eq!(ceiling["unused"], unused, "{ceiling:#}");
+        assert_eq!(w.ledger(), sent + unused, "{ceiling:#}");
+    }
+    // The last cycle sends until refused.
+    w.start();
+    loop {
+        let (exit, value) = send_one();
+        if exit != 0 {
+            assert_eq!(exit, 4, "{value:#}");
+            assert_eq!(value["error"]["reason"], "ceiling-reached", "{value:#}");
+            break;
+        }
+        sent += 1;
+        assert!(sent <= 20, "past the ceiling");
+    }
+    assert_eq!(sent, 20, "every unit of the ceiling was used");
+    w.stop();
+    let ceiling = w.ceiling();
+    assert_eq!(
+        (&ceiling["spent"], &ceiling["unused"], &ceiling["left"]),
+        (&Value::from(20), &Value::from(0), &Value::from(0)),
+        "{ceiling:#}"
+    );
+    assert_eq!(w.ledger(), 20);
+}
+
+/// bn-isq4: an engine takes the noted units over at start, rewriting the
+/// note before it can use them. Killed (SIGKILL) after that, it notes
+/// nothing: the units are lost (shown as spent), and no later engine can
+/// use them again.
+#[test]
+fn an_engine_killed_after_taking_the_note_loses_the_units_and_never_reuses_them() {
+    let w = World::new();
+    let (exit, value) = w.json(&["scope", "add", "127.0.0.1"]);
+    assert_eq!(exit, 0, "{value:#}");
+    let url = format!("http://{}/v1/orders", w.origin);
+    let (exit, value) = w.json(&["requests", "send", "GET", &url]);
+    assert_eq!(exit, 0, "{value:#}");
+    w.stop();
+    let note = w
+        .root()
+        .join("p")
+        .join(".teapot")
+        .join("requests-unused.json");
+    assert!(
+        fs::read_to_string(&note).is_ok_and(|t| t.contains("\"units\":1")),
+        "one unit noted"
+    );
+    w.start();
+    // Taken at start: the note no longer holds it, while the engine does.
+    let text = fs::read_to_string(&note).unwrap_or_default();
+    assert!(!text.contains("units"), "consumed before use: {text}");
+    let health = w.health();
+    assert_eq!(health["requests"]["in_hand"], 1, "{health:#}");
+    let (exit, status) = w.json(&["proxy", "status"]);
+    assert_eq!(exit, 0, "{status:#}");
+    let pid = status["proxy"]["engine"]["pid"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("no pid: {status:#}"));
+    let killed = Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .expect("kill");
+    assert!(killed.success());
+    wait_gone(pid);
+    let pass = w.pass().to_string_lossy().into_owned();
+    let (exit, value) = w.json(&["pass", "attach", &pass]);
+    assert_eq!(exit, 0, "{value:#}");
+    let ceiling = w.ceiling();
+    assert_eq!(
+        (&ceiling["spent"], &ceiling["unused"], &ceiling["left"]),
+        (&Value::from(2), &Value::from(0), &Value::from(18)),
+        "lost, shown as spent: {ceiling:#}"
+    );
+    // The next engine has nothing in hand: it draws a new block.
+    w.start();
+    let requests = &w.health()["requests"];
+    assert_eq!(
+        (&requests["carried"], &requests["in_hand"]),
+        (&Value::from(0), &Value::from(0)),
+        "{requests:#}"
+    );
+    let (exit, value) = w.json(&["requests", "send", "GET", &url]);
+    assert_eq!(exit, 0, "{value:#}");
+    assert_eq!(w.ledger(), 3, "a new unit drawn; the lost one never reused");
+}
+
+/// bn-isq4: `pass show --help` and `proxy status --help` say that the next
+/// engine starts with the units an earlier one never used, and that a kill
+/// loses the units in hand.
+#[test]
+fn the_help_says_unused_units_go_to_the_next_engine() {
+    let help = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_teapot"))
+            .args(args)
+            .arg("--help")
+            .env("NO_COLOR", "1")
+            .output()
+            .expect("teapot runs");
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+        stdout(&out)
+    };
+    let show = help(&["pass", "show"]);
+    for words in [
+        "`spent + left` is the total",
+        "the next engine of this project on this pass starts with them in hand",
+        "with no engine running they are part of `left`",
+        "(kill -9, a crash) notes nothing",
+        "under a ceiling of 20 units are drawn one at a time",
+    ] {
+        assert!(show.contains(words), "{words}: {show}");
+    }
+    let status = help(&["proxy", "status"]);
+    for words in [
+        "`carried` units an earlier engine of this project drew and never used",
+        "`unused` noted units this engine could not take (normally 0)",
+        "a kill -9 loses them",
+    ] {
+        assert!(status.contains(words), "{words}: {status}");
+    }
+}
+
+/// Waits (hang guard) until process `pid` has exited (gone or a zombie).
+fn wait_gone(pid: u64) {
+    let deadline = std::time::Instant::now() + GUARD;
+    loop {
+        let gone = fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
+            stat.rsplit(") ").next().is_some_and(|r| r.starts_with('Z'))
+        });
+        if gone {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "engine {pid} did not exit"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// `proxy start --help` does not say it needs a running engine, and the

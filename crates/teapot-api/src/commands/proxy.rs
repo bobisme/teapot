@@ -310,13 +310,16 @@ impl Command for ProxyStatusCommand {
          refused, and the process. With no engine running it says so and succeeds; \
          `health` is there whenever `running` is true. `health.requests` (a pass with a \
          `requests` ceiling) is the engine's unit account: `spent` units used by requests \
-         sent (a refused request costs none), `left` what the ceiling still allows, \
-         `in_hand` units drawn from hallpass and not used yet (part of `left`), `unused` \
-         units an earlier engine drew and never used (hallpass has no refund, so they \
-         count against the ceiling), `ledger` the ledger's tally (spent + in_hand + \
-         unused), `drawn` and `blocks` the units and block spends this engine drew \
-         (blocks save a ledger write per request), `handed` the units its requests \
-         took. `health.gate.refusals` counts every request the gate refused, by code: \
+         sent (a refused request costs none), `left` what the ceiling still allows \
+         (spent + left is the total), `in_hand` units drawn from hallpass or carried \
+         and not used yet (part of `left`), `carried` units an earlier engine of this \
+         project drew and never used, which this engine started with in hand \
+         (hallpass has no refund; they are used before a block is drawn), `unused` \
+         noted units this engine could not take (normally 0), `ledger` the ledger's \
+         tally (spent + in_hand + unused), `drawn` and `blocks` the units and block \
+         spends this engine drew (blocks save a ledger write per request), `handed` \
+         the units its requests took. A clean stop notes the units in hand for the \
+         next engine; a kill -9 loses them. `health.gate.refusals` counts every request the gate refused, by code: \
          proxied, replayed, sent and resumed after an intercept edit.",
     )
     .examples(&[

@@ -1,7 +1,8 @@
 //! The allocator's arithmetic.
 //!
-//! Units in hand, what the ledger has left under the total loaded at start,
-//! and the size of the next block. Pure; the allocator holds it under a
+//! Units in hand (drawn, or carried over from an earlier engine), what the
+//! ledger has left under the total loaded at start, and the size of the
+//! next block. Pure; the allocator holds it under a
 //! mutex and never across a spend.
 //!
 //! Owner: bn-ppz.
@@ -49,9 +50,13 @@ pub struct Book {
     blocks: u64,
     handed: u64,
     /// Units earlier engines of this project drew for this pass and never
-    /// used, as they recorded when they stopped (`super::stranded`): in the
-    /// ledger's tally, so not left, but no request used them either.
+    /// used, as they recorded when they stopped (`super::stranded`), that
+    /// this engine did not take into hand: in the ledger's tally, so not
+    /// left, but no request used them either. Normally 0 (bn-isq4).
     stranded: u64,
+    /// Units this engine started with in hand: taken over from the note an
+    /// earlier engine of this project left ([`Book::carry`], bn-isq4).
+    carried: u64,
 }
 
 impl Book {
@@ -69,7 +74,41 @@ impl Book {
             blocks: 0,
             handed: 0,
             stranded: 0,
+            carried: 0,
         }
+    }
+
+    /// Whether the ledger's tally is known (read at start, or from a spend).
+    #[must_use]
+    pub const fn ledger_known(&self) -> bool {
+        self.spent.is_some()
+    }
+
+    /// Puts in hand `n` units an earlier engine of this project drew for
+    /// this pass and never used, once the note no longer holds them
+    /// (`super::stranded::take`, bn-isq4). The ledger already counts them,
+    /// so no more than its tally is taken, and no more than the total in
+    /// force still allows over the units used; whatever is beyond that
+    /// stays unused (not usable, noted again at stop). Returns the units
+    /// put in hand. Nothing while the ledger is unknown: the caller does
+    /// not take the note then.
+    pub fn carry(&mut self, n: u64) -> u64 {
+        let Some(ledger) = self.spent else {
+            return 0;
+        };
+        let n = n.min(ledger.saturating_sub(self.in_hand + self.stranded));
+        let used = ledger - self.in_hand - self.stranded - n;
+        let carried = n.min(self.total.saturating_sub(used + self.in_hand));
+        self.in_hand += carried;
+        self.carried += carried;
+        self.stranded += n - carried;
+        carried
+    }
+
+    /// Units this engine started with in hand (bn-isq4).
+    #[must_use]
+    pub const fn carried(&self) -> u64 {
+        self.carried
     }
 
     /// Records that `n` units of the ledger's tally were drawn by earlier
@@ -123,7 +162,7 @@ impl Book {
         self.in_hand
     }
 
-    /// Units drawn from hallpass by this book.
+    /// Units drawn from hallpass by this book (not those carried).
     #[must_use]
     pub const fn drawn(&self) -> u64 {
         self.drawn
@@ -248,6 +287,7 @@ impl Book {
             spent: self.used(),
             ledger: self.spent,
             unused: self.stranded,
+            carried: self.carried,
             in_hand: self.in_hand,
             left: self.left(),
             drawn: self.drawn,

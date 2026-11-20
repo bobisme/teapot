@@ -185,7 +185,7 @@ expression: pretty(schema)
           },
           "left": {
             "default": null,
-            "description": "Units the ceiling still allows, or null when the ledger cannot be\nread. For `requests` in a running engine (bn-ppz): what the ledger\nhas left under the total the engine started with, plus units it drew\nand has not used yet; otherwise the total less the ledger's tally.",
+            "description": "Units the ceiling still allows, or null when the ledger cannot be\nread: the total less `spent`. For `requests` in a running engine\n(bn-ppz): what the ledger has left under the total the engine started\nwith, plus units it has in hand; with no engine running, what the\nledger has left plus `unused`, which the next engine starts with\n(bn-isq4).",
             "format": "uint64",
             "minimum": 0,
             "type": [
@@ -210,7 +210,7 @@ expression: pretty(schema)
           },
           "unused": {
             "default": 0,
-            "description": "`requests` only (bn-3akz): units an engine of this project drew from\nhallpass in a block and never used before it stopped. hallpass\nspends are final (no refund), so they count against the ceiling but\nare not `spent` and not `left`: `spent + unused + left` is the total.",
+            "description": "`requests` only (bn-3akz, bn-isq4): units an engine of this project\ndrew from hallpass in a block and never used before it stopped.\nhallpass spends are final (no refund), so the ledger counts them;\nthe next engine of this project on this pass starts with them in\nhand. With no engine running they are part of `left`; a running\nengine has taken them (its `in_hand`), so this is then 0 unless the\nceiling was lowered below them or the note could not be rewritten\n(they are then not `left`).",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
