@@ -393,6 +393,8 @@ pub struct EngineCtx {
     // bn-1he: the intercept queue (`crate::intercept`).
     // bn-g4f: the rules and the installed stages (`crate::rules`, `pipeline::installed`).
     // bn-1f9: the approval store (`crate::approval`).
+    /// Approvals kept outside the project (plan 13); map-local rules read it.
+    pub approvals: Arc<crate::approval::ApprovalStore>,
     // bn-1nb: attached clients and `@sel`.
 }
 
@@ -791,6 +793,7 @@ pub fn run(
     // bn-1he: the intercept queue (`crate::intercept`).
     // bn-g4f: the rules and the installed stages (`crate::rules`, `pipeline::installed`).
     // bn-1f9: the approval store (`crate::approval`).
+    let approvals = Arc::new(crate::approval::ApprovalStore::new(dirs::state_dir(&env)?));
     // bn-1nb: attached clients and `@sel`.
     let engine_ctx = Arc::new(EngineCtx {
         instance: instance.clone(),
@@ -828,6 +831,7 @@ pub fn run(
         // bn-1he: the intercept queue (`crate::intercept`).
         // bn-g4f: the rules and the installed stages (`crate::rules`, `pipeline::installed`).
         // bn-1f9: the approval store (`crate::approval`).
+        approvals,
         // bn-1nb: attached clients and `@sel`.
     });
     let registry = Arc::new(crate::commands::engine_registry(&engine_ctx)?);
