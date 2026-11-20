@@ -13,13 +13,15 @@
 //! Owner: bn-1a5.
 
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use teapot_store::config::browser::Browser;
+
+use crate::approval::{nofollow_flag, read_trusted};
 
 /// The largest approval file read.
 const MAX_LEN: u64 = 4096;
@@ -50,14 +52,15 @@ pub fn path(state: &Path, project_id: &str) -> PathBuf {
 /// Whether the user approved exactly these values for the project.
 #[must_use]
 pub fn is_approved(state: &Path, project_id: &str, browser: &Browser) -> bool {
-    let mut text = String::new();
-    let read = fs::File::open(path(state, project_id))
-        .and_then(|f| f.take(MAX_LEN).read_to_string(&mut text));
-    read.is_ok()
-        && serde_json::from_str::<Value>(&text)
-            .ok()
-            .and_then(|v| v.get("digest").and_then(Value::as_str).map(str::to_owned))
-            .is_some_and(|d| d == digest(browser))
+    // Fails closed: a symlink, FIFO, foreign owner or loose mode approves
+    // nothing (same checks as the approval store, bn-1f9).
+    let Ok(Some(text)) = read_trusted(&path(state, project_id), MAX_LEN) else {
+        return false;
+    };
+    serde_json::from_slice::<Value>(&text)
+        .ok()
+        .and_then(|v| v.get("digest").and_then(Value::as_str).map(str::to_owned))
+        .is_some_and(|d| d == digest(browser))
 }
 
 /// Records the approval of these values for the project.
@@ -77,6 +80,7 @@ pub fn approve(state: &Path, project_id: &str, browser: &Browser) -> io::Result<
             .write(true)
             .create_new(true)
             .mode(0o600)
+            .custom_flags(nofollow_flag())
             .open(&tmp)?;
         out.write_all(json!({"digest": digest(browser)}).to_string().as_bytes())?;
         out.sync_all()?;
@@ -123,5 +127,72 @@ mod tests {
             .map(|e| e.file_name())
             .collect();
         assert_eq!(names.len(), 1);
+    }
+
+    fn browser() -> Browser {
+        Browser {
+            path: Some("/opt/chrome/chrome".to_owned()),
+            ..Browser::default()
+        }
+    }
+
+    fn put(state: &Path, body: &str, mode: u32) {
+        let file = path(state, "p");
+        fs::create_dir_all(file.parent().expect("dir")).expect("dir");
+        fs::write(&file, body).expect("write");
+        fs::set_permissions(&file, fs::Permissions::from_mode(mode)).expect("chmod");
+    }
+
+    fn good_body() -> String {
+        json!({"digest": digest(&browser())}).to_string()
+    }
+
+    #[test]
+    fn each_defect_refuses_and_the_control_is_accepted() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        put(tmp.path(), &good_body(), 0o600);
+        assert!(is_approved(tmp.path(), "p", &browser()), "control");
+        for (why, body, mode) in [
+            ("group-readable", good_body(), 0o640),
+            ("world-writable", good_body(), 0o666),
+            ("not json", "nope".to_owned(), 0o600),
+            (
+                "too large",
+                format!("{}{}", good_body(), " ".repeat(8192)),
+                0o600,
+            ),
+        ] {
+            put(tmp.path(), &body, mode);
+            assert!(!is_approved(tmp.path(), "p", &browser()), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_symlink_in_place_of_the_file_is_not_followed() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let elsewhere = tmp.path().join("copied.json");
+        fs::write(&elsewhere, good_body()).expect("write");
+        fs::set_permissions(&elsewhere, fs::Permissions::from_mode(0o600)).expect("chmod");
+        let file = path(tmp.path(), "p");
+        fs::create_dir_all(file.parent().expect("dir")).expect("dir");
+        std::os::unix::fs::symlink(&elsewhere, &file).expect("link");
+        assert!(!is_approved(tmp.path(), "p", &browser()));
+        // Approving replaces the link itself and never writes through it.
+        approve(tmp.path(), "p", &browser()).expect("approve");
+        assert_eq!(fs::read_to_string(&elsewhere).expect("read"), good_body());
+        assert!(is_approved(tmp.path(), "p", &browser()));
+    }
+
+    #[test]
+    fn a_directory_or_fifo_in_place_of_the_file_approves_nothing_and_does_not_hang() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let file = path(tmp.path(), "p");
+        fs::create_dir_all(&file).expect("dir in place of the file");
+        assert!(!is_approved(tmp.path(), "p", &browser()));
+        fs::remove_dir(&file).expect("rm");
+        let status = std::process::Command::new("mkfifo").arg(&file).status();
+        if status.is_ok_and(|s| s.success()) {
+            assert!(!is_approved(tmp.path(), "p", &browser()));
+        }
     }
 }

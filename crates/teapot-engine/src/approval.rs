@@ -251,34 +251,9 @@ impl ApprovalStore {
             path: path.clone(),
             why,
         };
-        let file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(nofollow_nonblock())
-            .open(&path)
-        {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Items::new()),
-            // ELOOP: a symlink in the file's place.
-            Err(_) => return Err(untrusted("it cannot be opened (a symlink, or no access)")),
+        let Some(text) = read_trusted(&path, MAX_LEN).map_err(untrusted)? else {
+            return Ok(Items::new());
         };
-        let meta = file.metadata()?;
-        if !meta.is_file() {
-            return Err(untrusted("it is not a regular file"));
-        }
-        if Some(meta.uid()) != my_uid() {
-            return Err(untrusted("it is not owned by the current user"));
-        }
-        if meta.mode() & 0o077 != 0 {
-            return Err(untrusted("it is readable or writable by others"));
-        }
-        if meta.len() > MAX_LEN {
-            return Err(untrusted("it is too large"));
-        }
-        let mut text = Vec::new();
-        file.take(MAX_LEN + 1).read_to_end(&mut text)?;
-        if text.len() as u64 > MAX_LEN {
-            return Err(untrusted("it is too large"));
-        }
         let doc: Doc =
             serde_json::from_slice(&text).map_err(|_| untrusted("it is not valid JSON"))?;
         if doc.version != VERSION {
@@ -341,6 +316,52 @@ impl ApprovalStore {
         }
         Ok(written?)
     }
+}
+
+/// Reads a file that must be trustworthy, treating it as hostile input.
+///
+/// Opens with `O_NOFOLLOW | O_NONBLOCK` (a symlink or FIFO is refused, not
+/// followed or waited on), then checks the opened handle: a regular file,
+/// owned by the current user, no group or other permission bits, at most
+/// `max_len` bytes. `Ok(None)` is a file that does not exist; every other
+/// doubt is `Err` with what is wrong. Shared with `browser/approval.rs`.
+pub(crate) fn read_trusted(path: &Path, max_len: u64) -> Result<Option<Vec<u8>>, &'static str> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(nofollow_nonblock())
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        // ELOOP: a symlink in the file's place.
+        Err(_) => return Err("it cannot be opened (a symlink, or no access)"),
+    };
+    let meta = file.metadata().map_err(|_| "it cannot be inspected")?;
+    if !meta.is_file() {
+        return Err("it is not a regular file");
+    }
+    if Some(meta.uid()) != my_uid() {
+        return Err("it is not owned by the current user");
+    }
+    if meta.mode() & 0o077 != 0 {
+        return Err("it is readable or writable by others");
+    }
+    if meta.len() > max_len {
+        return Err("it is too large");
+    }
+    let mut text = Vec::new();
+    file.take(max_len + 1)
+        .read_to_end(&mut text)
+        .map_err(|_| "it cannot be read")?;
+    if text.len() as u64 > max_len {
+        return Err("it is too large");
+    }
+    Ok(Some(text))
+}
+
+/// `O_NOFOLLOW`, for `custom_flags` (shared with `browser/approval.rs`).
+pub(crate) const fn nofollow_flag() -> i32 {
+    nofollow()
 }
 
 /// The current user's ID.
