@@ -619,6 +619,23 @@ impl CommitMark {
     }
 }
 
+impl CommitMark {
+    /// Whether waiting is over for a reader that needs what the mark covers
+    /// to be in the database or gone for good: it is committed, or the
+    /// writer thread has ended. A writer that failed ([`MarkState::Lost`])
+    /// may still be committing the batch it was writing, and the thread ends
+    /// only after that, so `Lost` alone is not enough. A [`CommitWatch`]
+    /// call follows when this turns true (bn-hg6e).
+    #[must_use]
+    pub fn settled(&self) -> bool {
+        match self.state() {
+            MarkState::Committed => true,
+            MarkState::Pending => false,
+            MarkState::Lost => self.shared.finished.load(Ordering::Acquire),
+        }
+    }
+}
+
 /// Something the queue carries: a record, or a flow start (which gets an ID).
 pub trait Sendable: Sized + Unpin {
     /// Byte cost against the bound.
@@ -790,6 +807,24 @@ mod tests {
         fn commits_changed(&self) {
             self.0.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// bn-hg6e: a failed writer may still be committing the batch it was
+    /// writing, so a lost mark is settled only once the writer has finished.
+    #[test]
+    fn a_lost_mark_is_settled_only_when_the_writer_has_finished() {
+        let tx = sender(10, usize::MAX);
+        tx.try_send(note(1, 0)).expect("a");
+        let mark = tx.mark();
+        assert!(!mark.settled(), "pending");
+        tx.shared.fail(Arc::new(WriteError::Panicked));
+        assert_eq!(mark.state(), MarkState::Lost);
+        assert!(!mark.settled(), "failed, the writer thread still runs");
+        tx.shared.finished.store(true, Ordering::Release);
+        assert!(mark.settled());
+        let done = tx.mark();
+        assert_eq!(done.state(), MarkState::Lost);
+        assert!(done.settled());
     }
 
     #[test]

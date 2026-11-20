@@ -497,6 +497,59 @@ fn budget_reached_on_the_timer_fails_capture_and_releases_senders() {
     rig.assert_consistent();
 }
 
+/// bn-hg6e: the budget fails capture while the writer holds a batch open
+/// (a long batch window). The batch still commits, `commit_senders` names the
+/// failed writer although capture hands out no sender, and its mark settles
+/// only with the batch in the database (`CommitMark::settled`).
+#[test]
+fn a_failed_writer_still_commits_its_batch_and_is_named_by_commit_senders() {
+    let rig = rig();
+    let sup = rig.start_custom(
+        WriterConfig {
+            batch_window: Duration::from_secs(60),
+            ..writer_config()
+        },
+        budget(),
+    );
+    let handle = sup.handle();
+    let tx = handle.sender().expect("capturing");
+    send_flow(&tx, unique(1));
+    // The batch is open: the writer took the records and waits for more.
+    wait_until("the writer to take the batch", || {
+        handle
+            .status()
+            .writer
+            .is_some_and(|w| w.queued_records == 0 && w.committed_records == 0)
+    });
+    let mark = tx.mark();
+
+    // The writer fails from outside, as on the budget timer, but its guard
+    // has measured nothing, so the open batch is still admitted.
+    sup.inner
+        .core()
+        .writer
+        .as_ref()
+        .expect("writer")
+        .fail_capture(WriteError::Budget(BudgetLimit::Free {
+            free: MIN_FREE - 1,
+            min: MIN_FREE,
+        }));
+    let state = handle.state();
+    assert!(state.failure().is_some(), "{state:?}");
+    assert!(handle.sender().is_none(), "capture refuses new flows");
+    let senders = handle.commit_senders();
+    assert_eq!(senders.len(), 1, "the failed writer is still named");
+
+    wait_until("the mark to settle", || mark.settled());
+    assert_eq!(
+        count(&rig.reader(), "SELECT count(*) FROM flows"),
+        1,
+        "the flow was committed after the failure"
+    );
+    drop(sup);
+    rig.assert_consistent();
+}
+
 /// A burst between two measurements: the guard refuses the batch before it
 /// is written, the writer fails with the budget, and nothing of the batch
 /// is in the project.

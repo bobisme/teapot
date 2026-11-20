@@ -341,7 +341,11 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
     /// `send_times`; `send` does not, because the writer commits on a real
     /// thread and a virtual-time lab scenario would deadlock waiting for it.
     pub async fn committed(&self) {
-        if let Some(writer) = self.capture.as_ref().and_then(CaptureHandle::audit_sender) {
+        for writer in self
+            .capture
+            .as_ref()
+            .map_or_default(CaptureHandle::commit_senders)
+        {
             crate::commands::flows::committed_so_far(&writer).await;
         }
     }

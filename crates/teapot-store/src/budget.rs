@@ -775,6 +775,9 @@ struct Core {
     writer: Option<Writer>,
     /// The failed writer's numbers, kept for status after it is joined.
     last_stats: Option<WriterStats>,
+    /// The writer a resume took out and is shutting down: its last batch may
+    /// still be committing ([`CaptureHandle::commit_senders`]).
+    draining: Option<Sender>,
     usage: Option<Usage>,
     warning: Option<BudgetLimit>,
     probe_error: Option<String>,
@@ -1045,6 +1048,21 @@ impl CaptureHandle {
         }
     }
 
+    /// Senders to every writer that may still commit a batch, whatever the
+    /// capture state (bn-hg6e): the running writer, a writer that failed or
+    /// hit the budget (a batch it was writing still commits; new records are
+    /// refused), and one a resume is shutting down. Not for sending: a reader
+    /// that must see everything accepted so far waits on their marks.
+    #[must_use]
+    pub fn commit_senders(&self) -> Vec<Sender> {
+        let core = self.inner.core();
+        core.writer
+            .iter()
+            .map(Writer::sender)
+            .chain(core.draining.clone())
+            .collect()
+    }
+
     /// The capture state.
     #[must_use]
     pub fn state(&self) -> CaptureState {
@@ -1177,6 +1195,7 @@ impl CaptureSupervisor {
                 state: CaptureState::Capturing,
                 writer: None,
                 last_stats: None,
+                draining: None,
                 usage: None,
                 warning: None,
                 probe_error: None,
@@ -1294,7 +1313,10 @@ impl CaptureSupervisor {
             };
             Inner::apply(&mut core, CaptureEvent::ResumeBegin).map_err(|_| ResumeError::Busy)?;
             core.gc_inflight = None;
-            (cleared, core.writer.take())
+            let old = core.writer.take();
+            core.draining = old.as_ref().map(Writer::sender);
+            drop(core);
+            (cleared, old)
         };
         let mut last_flow = 0;
         if let Some(old) = old {

@@ -656,7 +656,10 @@ impl Command for FlowsTail {
          the command that lists it. With --intercept, an `intercept` item also says \
          each time a flow is paused (`change` held, with its row in state intercepted) \
          or leaves the intercept queue (`change` released): a notice to re-read \
-         `intercept queue list`, never the paused message itself. Needs a running engine.",
+         `intercept queue list`, never the paused message itself. Without --since the \
+         tail starts at the moment it subscribes: a flow that finished just before is \
+         not sent (it is in `flows list`); with --since it is replayed from the store \
+         and sent once. Needs a running engine.",
     )
     .args(&[
         ArgHint::positional("filter").value_name("FILTER"),
