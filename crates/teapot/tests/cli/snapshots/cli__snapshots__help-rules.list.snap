@@ -1,0 +1,46 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+List the rules
+
+Usage: teapot rules list [OPTIONS]
+
+Options:
+  -h, --help  Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Shows the rules in the order they run: their number, name, kind, filter (`in:scope` when none was given), whether they are enabled, what state they are in and how many recorded flows each has matched. A `map-local` rule that is not approved shows as `unapproved` and never reads its file. Read-only; works with no engine running.
+
+Examples:
+  # Every rule
+  teapot rules list
+
+  # The same as JSON
+  teapot rules list --json
+
+Agent workflow:
+  # Read the rules
+  teapot rules list --json
+  {"rules":[{"n":1,"name":"set-header-1","kind":"set-header","filter":"host:api.example.com","enabled":true,"status":"running","matched":3,...}],"advice":[...]}
+
+  # Switch one off
+  teapot rules toggle 1
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

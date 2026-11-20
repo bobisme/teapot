@@ -1,0 +1,502 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "RuleDirection": {
+        "description": "Which message a rule acts on.",
+        "oneOf": [
+          {
+            "const": "request",
+            "description": "The request.",
+            "type": "string"
+          },
+          {
+            "const": "response",
+            "description": "The response.",
+            "type": "string"
+          },
+          {
+            "const": "both",
+            "description": "Both.",
+            "type": "string"
+          }
+        ]
+      },
+      "RuleKind": {
+        "description": "What a rule does (`config.toml` `kind`).",
+        "oneOf": [
+          {
+            "const": "block",
+            "description": "Answer `403` locally; nothing is sent.",
+            "type": "string"
+          },
+          {
+            "const": "map-remote",
+            "description": "Send the request to another destination.",
+            "type": "string"
+          },
+          {
+            "const": "map-local",
+            "description": "Answer from a local file (needs an approval).",
+            "type": "string"
+          },
+          {
+            "const": "set-header",
+            "description": "Set or remove a header.",
+            "type": "string"
+          },
+          {
+            "const": "replace",
+            "description": "Replace text in the body or the header values.",
+            "type": "string"
+          }
+        ]
+      },
+      "RuleTarget": {
+        "description": "What a `replace` rule searches.",
+        "oneOf": [
+          {
+            "const": "body",
+            "description": "The body.",
+            "type": "string"
+          },
+          {
+            "const": "headers",
+            "description": "Each header value.",
+            "type": "string"
+          }
+        ]
+      },
+      "RulesAddArgs": {
+        "description": "Arguments of `teapot rules add`.",
+        "properties": {
+          "approve": {
+            "default": false,
+            "description": "`map-local`: approve the file as well; asks you to type the command\nat a terminal.",
+            "type": "boolean"
+          },
+          "args": {
+            "default": [],
+            "description": "What the kind needs. `block`: nothing. `map-remote`: the destination\n(`http://staging.example.com:8080`). `map-local`: the file.\n`set-header`: `'Name: value'`, or `Name` with `--remove`. `replace`:\nthe pattern, then the replacement (default empty).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "content_type": {
+            "default": null,
+            "description": "`map-local`: the `Content-Type` of the answer.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "direction": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RuleDirection"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Act on the request, the response or both (default: the request).\n`block`, `map-remote` and `map-local` act on requests only."
+          },
+          "dry_run": {
+            "default": false,
+            "description": "List the recorded flows the rule would match, and change nothing.",
+            "type": "boolean"
+          },
+          "filter": {
+            "description": "The filter that picks the flows, in the filter language (quote it);\n`-` for none, which means `in:scope`. A `host:` term must name a host\nin scope.",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/$defs/RuleKind",
+            "description": "What the rule does: `block`, `map-remote`, `map-local`, `set-header`\nor `replace`."
+          },
+          "name": {
+            "default": null,
+            "description": "The rule's name (`a-z 0-9 - _ .`, not only digits); default\n`<kind>-<number>`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "order": {
+            "default": null,
+            "description": "Run order; lower runs first (default 0, after the rules already there).",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "regex": {
+            "default": false,
+            "description": "`replace`: the pattern is a regular expression, and `$1` in the\nreplacement names a group.",
+            "type": "boolean"
+          },
+          "remove": {
+            "default": false,
+            "description": "`set-header`: remove the header instead of setting it.",
+            "type": "boolean"
+          },
+          "status": {
+            "default": null,
+            "description": "`map-local`: the status of the answer (default 200).",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "target": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RuleTarget"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "`replace`: search the `body` (default) or the `headers`."
+          }
+        },
+        "required": [
+          "kind",
+          "filter"
+        ],
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/RulesAddArgs"
+  },
+  "command": "rules add",
+  "destructive": 3,
+  "effect": "mutating",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "description": "The command that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "rules.add",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "RuleChange": {
+        "description": "One rule an `add`, `remove`, `toggle`, `approve` or `revoke` looked at.",
+        "properties": {
+          "change": {
+            "description": "`added`, `removed`, `enabled`, `disabled`, `approved`, `revoked`, or,\nfor `--dry-run`, `would-add`.",
+            "type": "string"
+          },
+          "direction": {
+            "$ref": "#/$defs/RuleDirection",
+            "description": "Which message it acts on."
+          },
+          "enabled": {
+            "description": "False for a rule switched off.",
+            "type": "boolean"
+          },
+          "filter": {
+            "description": "Which flows it applies to; `in:scope` when none was given.",
+            "type": "string"
+          },
+          "flow_ids": {
+            "description": "With `--dry-run` on an add: the newest matching flows (at most 20).",
+            "items": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "flows": {
+            "description": "With `--dry-run` on an add: how many recorded flows the filter\nmatches. Null otherwise.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/$defs/RuleKind",
+            "description": "What it does."
+          },
+          "matched": {
+            "description": "How many recorded flows carry the tag `rule:<name>`. Null when the\nstore cannot be read.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "n": {
+            "description": "Its place in the run order (1 runs first); `rules remove`, `toggle`\nand `approve` take it.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "description": "Its name; flows it matched carry the tag `rule:<name>`.",
+            "type": "string"
+          },
+          "status": {
+            "description": "`running`, `off` (switched off), `unapproved` (a `map-local` rule\nwhose file is not approved, so it is never read), `invalid`\n(it did not compile), or `unknown` when the state cannot be read.",
+            "type": "string"
+          },
+          "summary": {
+            "description": "What it does with its arguments: the header, the destination, the\nfile, the pattern.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "n",
+          "name",
+          "kind",
+          "filter",
+          "direction",
+          "enabled",
+          "status",
+          "summary",
+          "change",
+          "flow_ids"
+        ],
+        "type": "object"
+      },
+      "RuleDirection": {
+        "description": "Which message a rule acts on.",
+        "oneOf": [
+          {
+            "const": "request",
+            "description": "The request.",
+            "type": "string"
+          },
+          {
+            "const": "response",
+            "description": "The response.",
+            "type": "string"
+          },
+          {
+            "const": "both",
+            "description": "Both.",
+            "type": "string"
+          }
+        ]
+      },
+      "RuleKind": {
+        "description": "What a rule does (`config.toml` `kind`).",
+        "oneOf": [
+          {
+            "const": "block",
+            "description": "Answer `403` locally; nothing is sent.",
+            "type": "string"
+          },
+          {
+            "const": "map-remote",
+            "description": "Send the request to another destination.",
+            "type": "string"
+          },
+          {
+            "const": "map-local",
+            "description": "Answer from a local file (needs an approval).",
+            "type": "string"
+          },
+          {
+            "const": "set-header",
+            "description": "Set or remove a header.",
+            "type": "string"
+          },
+          {
+            "const": "replace",
+            "description": "Replace text in the body or the header values.",
+            "type": "string"
+          }
+        ]
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "added": {
+        "items": {
+          "$ref": "#/$defs/RuleChange"
+        },
+        "type": "array"
+      },
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      }
+    },
+    "required": [
+      "added",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Add a match-and-replace rule"
+}

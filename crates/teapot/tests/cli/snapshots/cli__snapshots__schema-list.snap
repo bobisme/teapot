@@ -366,6 +366,54 @@ expression: pretty(&listing)
       "summary": "Compare two flows"
     },
     {
+      "command": "rules add",
+      "destructive": 3,
+      "effect": "mutating",
+      "name": "rules.add",
+      "streaming": false,
+      "summary": "Add a match-and-replace rule"
+    },
+    {
+      "command": "rules list",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "rules.list",
+      "streaming": false,
+      "summary": "List the rules"
+    },
+    {
+      "command": "rules remove",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "rules.remove",
+      "streaming": false,
+      "summary": "Delete a rule"
+    },
+    {
+      "command": "rules toggle",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "rules.toggle",
+      "streaming": false,
+      "summary": "Switch a rule off or on"
+    },
+    {
+      "command": "rules approve",
+      "destructive": 3,
+      "effect": "mutating",
+      "name": "rules.approve",
+      "streaming": false,
+      "summary": "Approve a map-local rule's file"
+    },
+    {
+      "command": "rules revoke",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "rules.revoke",
+      "streaming": false,
+      "summary": "Withdraw a map-local rule's approval"
+    },
+    {
       "command": "decode",
       "destructive": 1,
       "effect": "read-only",

@@ -1,0 +1,5 @@
+---
+source: crates/teapot/tests/cli/rules.rs
+expression: "text(&root, &[\"rules\", \"list\", \"--json\"], 0)"
+---
+{"rules":[],"advice":[{"level":"info","type":"no-rules","message":"there are no rules; traffic passes as it is"},{"level":"info","type":"next","message":"teapot rules add set-header host:app.example.com 'X-Test: 1' --dry-run","command":"teapot rules add set-header host:app.example.com 'X-Test: 1' --dry-run"}]}

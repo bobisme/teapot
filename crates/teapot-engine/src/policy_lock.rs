@@ -165,7 +165,8 @@ pub const LOCKED: &[Locked] = &[
     Locked::new("scripts.trust", Rule::Always, "scripts trust"),
     Locked::new("lua.eval", Rule::UnlessAllowEval, "lua eval"),
     // M2 (notes/m2-layout.md): each bone adds its lines directly under its own slot.
-    // bn-2us: a command that approves a map-local rule (bn-1f9: refused while locked).
+    // bn-2us: rules approve (bn-1f9: refused while locked).
+    Locked::new("rules.approve", Rule::Always, "rules approve"),
 ];
 
 /// Mutating commands in the policy nouns that the lock deliberately lets
@@ -243,7 +244,23 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
     // bn-21q: flows replay.
     // bn-2tc: requests send.
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
-    // bn-2us: rules add|list|remove|toggle.
+    // bn-2us: rules add|list|remove|toggle|revoke (approve is in LOCKED).
+    (
+        "rules.add",
+        "a rule edits traffic that already passes the gate; an edited request is originated and meets scope and the pass at write time; a map-local file is read only once approved, and approving is locked",
+    ),
+    (
+        "rules.remove",
+        "stops a rule from running; changes no pass, scope or policy",
+    ),
+    (
+        "rules.toggle",
+        "switches a rule off or on; an unapproved map-local rule stays unread; changes no pass, scope or policy",
+    ),
+    (
+        "rules.revoke",
+        "withdraws a map-local approval, so the rule reads nothing; it only narrows what runs",
+    ),
     // bn-2p7: flows import.
     (
         "flows.import",

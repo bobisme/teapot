@@ -1,0 +1,49 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Switch a rule off or on
+
+Usage: teapot rules toggle [OPTIONS] <N|NAME>
+
+Arguments:
+  <N|NAME>  The rule: its number in `rules list`, or its name.
+
+Options:
+  -h, --help  Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Flips a rule's `enabled` flag in config.toml; a running engine uses the change from the next request. A switched-off rule is kept. Switching a `map-local` rule on does not approve it. Recorded in the audit log.
+
+Examples:
+  # By number
+  teapot rules toggle 1
+
+  # By name
+  teapot rules toggle set-header-1
+
+Agent workflow:
+  # See the state
+  teapot rules list
+
+  # Flip it
+  teapot rules toggle 1 --json
+  {"toggled":[{"n":1,"name":"set-header-1",...,"enabled":false,"change":"disabled"}],"advice":[...]}
+
+Changes state; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

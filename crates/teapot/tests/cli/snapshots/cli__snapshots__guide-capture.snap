@@ -30,3 +30,21 @@ Capture traffic through the proxy
 
 9. Stop it
    teapot proxy stop
+
+10. Change traffic as it passes: add a header to one host's requests
+   teapot rules add set-header host:api.example.test 'X-Test: 1'
+
+11. See the rules in run order, with the flows each matched
+   teapot rules list
+
+12. Switch a rule off, or on again
+   teapot rules toggle 1
+
+13. Delete a rule
+   teapot rules remove 1
+
+14. A map-local rule reads a file, so you approve it at a terminal
+   teapot rules approve fixture
+
+15. Withdraw that approval
+   teapot rules revoke fixture

@@ -401,6 +401,10 @@ const STRUCTURAL_ONLY: &[(&str, &str)] = &[
     // bn-1w9: flows diff.
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
     // bn-2us: rules add|list|remove|toggle.
+    (
+        "rules.approve",
+        "level 3: succeeds only with a typed confirmation at a terminal; off one it exits 4, and that error is checked",
+    ),
     // bn-3g0: decode, encode.
     // bn-2p7: flows import.
     // bn-pfv: flows tag|note|delete.
@@ -587,6 +591,56 @@ fn real_output_validates_against_the_published_schema() {
     seen.case(&lab, &["flows", "values", "tag"], &[0]);
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
     // bn-2us: rules add|list|remove|toggle.
+    seen.case(
+        &lab,
+        &["scope", "add", "example.test", "--subdomains"],
+        &[0],
+    );
+    seen.case(
+        &lab,
+        &[
+            "rules",
+            "add",
+            "set-header",
+            "host:api.example.test",
+            "X-Test: 1",
+        ],
+        &[0],
+    );
+    seen.case(
+        &lab,
+        &[
+            "rules",
+            "add",
+            "block",
+            "host:ads.example.test",
+            "--dry-run",
+        ],
+        &[0],
+    );
+    // A host no scope entry covers: refused, and the error names the fix.
+    seen.case(
+        &lab,
+        &["rules", "add", "block", "host:out.example.net"],
+        &[4],
+    );
+    seen.case(
+        &lab,
+        &["rules", "add", "map-local", "-", "fixture.json"],
+        &[0],
+    );
+    seen.case(&lab, &["rules", "list"], &[0]);
+    seen.case(&lab, &["rules", "toggle", "1"], &[0]);
+    // Level 3 off a terminal.
+    seen.case(&lab, &["rules", "approve", "map-local-1"], &[4]);
+    seen.case(&lab, &["rules", "revoke", "map-local-1"], &[0]);
+    seen.case(&lab, &["rules", "remove", "1"], &[0]);
+    seen.case(&lab, &["rules", "remove", "9"], &[1]);
+    seen.case(
+        &lab,
+        &["scope", "remove", "example.test", "--subdomains"],
+        &[0],
+    );
     // bn-3g0: decode, encode.
     seen.case(&lab, &["decode", "eyJ1c2VyIjoiYWxpY2UifQ=="], &[0]);
     seen.case(&lab, &["encode", "a b", "--as", "url"], &[0]);
@@ -721,6 +775,19 @@ const EXAMPLE_EXITS: &[(&str, i32)] = &[
     ("teapot flows diff 412 431", 1),
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
     // bn-2us: rules add|list|remove|toggle.
+    // Nothing is a rule in a scratch project, so there is nothing to remove or toggle.
+    ("teapot rules remove 2", 1),
+    ("teapot rules remove set-header-1", 1),
+    ("teapot rules toggle 1", 1),
+    ("teapot rules toggle set-header-1", 1),
+    ("teapot rules revoke fixture", 1),
+    // Level 3: a person at a terminal only (--approve, and approve).
+    (
+        "teapot rules add map-local path:/config.json fixtures/config.json --approve",
+        4,
+    ),
+    ("teapot rules approve 3", 4),
+    ("teapot rules approve fixture", 4),
     // bn-3g0: decode, encode.
     // bn-2p7: flows import.
     ("teapot flows import ./capture.har --dry-run", 1), // no such file in a scratch lab
@@ -768,6 +835,8 @@ const FIXTURES: &[(&str, &[&str])] = &[
     // bn-1w9: flows diff.
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
     // bn-2us: rules add|list|remove|toggle.
+    // `rules add` examples name hosts under example.com: put it in scope first.
+    ("rules.add", &["scope"]),
     // bn-3g0: decode, encode.
     // bn-2p7: flows import.
     // bn-pfv: flows tag|note|delete.
@@ -804,6 +873,7 @@ fn help_examples_run_offline() {
                 let setup: &[&str] = match *fixture {
                     "ca" => &["ca", "regenerate", "--yes"],
                     "pass" => &["pass", "attach", "engagement.pass.toml"],
+                    "scope" => &["scope", "add", "example.com", "--subdomains"],
                     _ => &["hosts", "add", "app.example.test=192.0.2.10"],
                 };
                 let out = lab.run(setup);
@@ -1020,6 +1090,18 @@ const NO_CAPTURED: &[(&str, &str)] = &[
     // bn-1w9: flows diff.
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
     // bn-2us: rules add|list|remove|toggle.
+    (
+        "rules.add",
+        "the rule the caller typed, escaped, and counts and flow IDs",
+    ),
+    (
+        "rules.list",
+        "the rules the caller wrote to config.toml, and counts",
+    ),
+    ("rules.remove", "the rule the caller wrote"),
+    ("rules.toggle", "the rule the caller wrote"),
+    ("rules.approve", "the rule the caller wrote"),
+    ("rules.revoke", "the rule the caller wrote"),
     // bn-3g0: decode, encode.
     (
         "decode",

@@ -1,0 +1,5 @@
+---
+source: crates/teapot/tests/cli/rules.rs
+expression: "text(&root, &[\"rules\", \"add\", \"block\", \"-\", \"--name\", \"quiet\", \"--json\"], 0)"
+---
+{"added":[{"change":"added","direction":"request","enabled":true,"filter":"in:scope","flow_ids":[],"flows":null,"kind":"block","matched":0,"n":2,"name":"quiet","status":"running","summary":"answers 403; nothing is sent"}],"advice":[{"level":"info","type":"in-scope-only","message":"the rule has no filter, so it applies to in-scope traffic only"},{"level":"info","type":"next","message":"teapot rules list","command":"teapot rules list"}]}

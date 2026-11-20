@@ -1,0 +1,5 @@
+---
+source: crates/teapot/tests/cli/rules.rs
+expression: "text(&root, &[\"rules\", \"list\", \"--json\"], 0)"
+---
+{"rules":[{"direction":"request","enabled":true,"filter":"host:api.example.test","kind":"set-header","matched":0,"n":1,"name":"set-header-1","status":"running","summary":"set X-Test: 1"},{"direction":"request","enabled":true,"filter":"in:scope","kind":"block","matched":0,"n":2,"name":"quiet","status":"running","summary":"answers 403; nothing is sent"},{"direction":"request","enabled":true,"filter":"path:/x","kind":"map-local","matched":0,"n":3,"name":"map-local-1","status":"unapproved","summary":"answer 200 from fixture.json"}],"advice":[{"level":"warn","type":"unapproved","message":"rule `map-local-1` reads a file and is not approved, so it does nothing","command":"teapot rules approve map-local-1"},{"level":"info","type":"next","message":"teapot flows list tag:rule:*","command":"teapot flows list tag:rule:*"}]}
