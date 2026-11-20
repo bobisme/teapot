@@ -344,7 +344,7 @@ const fn mouse_kind_from_ftui(k: fe::MouseEventKind) -> MouseKind {
     }
 }
 
-const fn mouse_kind_to_ftui(k: MouseKind) -> fe::MouseEventKind {
+pub(in crate::render_backend) const fn mouse_kind_to_ftui(k: MouseKind) -> fe::MouseEventKind {
     match k {
         MouseKind::Down(b) => fe::MouseEventKind::Down(button_to_ftui(b)),
         MouseKind::Up(b) => fe::MouseEventKind::Up(button_to_ftui(b)),

@@ -127,8 +127,11 @@ impl Split {
         if len == 0 {
             return;
         }
+        // `areas` gives the first pane `(len - 1) * permille / 1000` cells, so
+        // round up here and the divider lands on `at`, under the pointer.
         let offset = u32::from(at.saturating_sub(start));
-        let permille = offset * 1000 / u32::from(len);
+        let usable = u32::from(len.saturating_sub(1)).max(1);
+        let permille = (offset * 1000).div_ceil(usable);
         self.set_permille(u16::try_from(permille).unwrap_or(900));
     }
 
