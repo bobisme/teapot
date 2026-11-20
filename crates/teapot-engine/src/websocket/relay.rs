@@ -10,6 +10,11 @@
 //! (the pipeline's rule) instead of growing memory: at most one chunk per
 //! direction is read ahead of capture.
 //!
+//! The relay holds the upstream connection's gate lease (bn-2iq,
+//! `gate::lease`): when the gate revokes it, the relay ends before another
+//! byte moves, the flow is tagged with the reason, and the caller drops both
+//! streams.
+//!
 //! M6: intercept and edit of messages go here, between the
 //! observer and the write; M1 never changes a byte.
 //!
@@ -32,6 +37,7 @@ use super::frames::{Captured, Observed, Observer};
 use super::handshake::{COMPRESSED_TAG, HANDSHAKE_TAG_PREFIX, RAW_UPGRADE_TAG, Switch};
 use crate::capture::flow::{FlowCapture, Marks};
 use crate::clock::SharedClock;
+use crate::gate::{Lease, RevokeReason};
 use crate::pipeline::capture::{CaptureEvent, FlowChange, RecordSink};
 use crate::stream::is_cancelled;
 
@@ -77,6 +83,8 @@ pub enum WsEnd {
     IdleTimeout,
     /// The task was cancelled.
     Cancelled,
+    /// The pass gate revoked the connection's lease (bn-2iq).
+    Revoked(RevokeReason),
 }
 
 /// What a relay moved and recorded.
@@ -227,7 +235,11 @@ impl Pump {
 
 /// Relays between `client` and `server` after a `101` until both directions
 /// end, observing frames when `switch` is a valid WebSocket handshake and
-/// recording each message (module docs).
+/// recording each message, until `lease` is revoked (module docs).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the two sides, what each already sent, and four independent settings"
+)]
 pub async fn relay<C, U, S>(
     cx: &Cx,
     client: &mut C,
@@ -236,6 +248,7 @@ pub async fn relay<C, U, S>(
     switch: Switch,
     limits: WsLimits,
     capture: WsCapture<'_, S>,
+    lease: &Lease,
 ) -> WsReport
 where
     C: AsyncRead + AsyncWrite + Unpin,
@@ -281,11 +294,16 @@ where
     let mut down = Pump::new(WsDirection::ServerToClient, early.to_client, down_observer);
     let idle = limits.idle;
     let mut timer = pin!(asupersync::time::sleep(cx.now(), idle));
+    let mut revoked = pin!(lease.revoked(cx));
     let end = loop {
         rec.drain(&mut up).await;
         rec.drain(&mut down).await;
         timer.set(asupersync::time::sleep(cx.now(), idle));
         let step = poll_fn(|task| {
+            // First, so that nothing moves once the lease is revoked.
+            if let Poll::Ready(r) = revoked.as_mut().poll(task) {
+                return Poll::Ready(Some(WsEnd::Revoked(r.reason)));
+            }
             let mut progressed = false;
             let up_state = up.poll(task, client, server, &mut progressed);
             if let Poll::Ready(Err((side, e))) = up_state {
@@ -321,6 +339,9 @@ where
     if end != WsEnd::Cancelled {
         rec.drain(&mut up).await;
         rec.drain(&mut down).await;
+    }
+    if let WsEnd::Revoked(reason) = end {
+        rec.tag(reason.tag().to_owned()).await;
     }
     WsReport {
         summary: TunnelSummary {

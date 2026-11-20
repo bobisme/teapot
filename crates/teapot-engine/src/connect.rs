@@ -46,7 +46,11 @@
 //! 6. **Raw tunnel** (`crate::tunnel`): the target is dialled through the
 //!    connector's gate ([`TunnelDial`], a fresh connection, never pooled)
 //!    and bytes are relayed both ways, recorded as a `passthrough` flow with
-//!    the byte counts.
+//!    the byte counts. The tunnel holds a gate lease for the address it
+//!    connected to (bn-2iq, `gate::lease`): the window's end, a pass stop or
+//!    a narrowing that removes the address, port or a name the tunnel
+//!    carried (the `CONNECT` authority, the screened server name) closes it,
+//!    and the flow ends `interrupted`, tagged with the reason.
 //!
 //! # Failed client handshakes
 //!
@@ -744,15 +748,15 @@ fn recheck_names(
     facts: &ConnectionFacts,
     target: &ConnectTarget,
     admitted: &Admitted,
-) -> Result<(), Refusal> {
+) -> Result<Permit, Refusal> {
     let permit = gate.check_request(&extract_names(&req.request, facts), req.provenance)?;
     if admitted.addrs.is_empty() {
-        return Ok(());
+        return Ok(permit);
     }
     let ips: Vec<IpAddr> = admitted.addrs.iter().map(SocketAddr::ip).collect();
     match check_addresses(gate, &permit, target, &ips) {
         Err(Denied::Refused(refusal)) => Err(refusal),
-        Ok(_) | Err(Denied::Unresolved(_)) => Ok(()),
+        Ok(_) | Err(Denied::Unresolved(_)) => Ok(permit),
     }
 }
 
@@ -883,7 +887,7 @@ where
     H: InnerHttp,
     C: CaptureSource,
 {
-    let (target, admitted) = match admit_connect(cx, ctx, env, &mut stream, &req).await {
+    let (target, mut admitted) = match admit_connect(cx, ctx, env, &mut stream, &req).await {
         Ok(admitted) => admitted,
         Err(outcome) => return outcome,
     };
@@ -909,7 +913,10 @@ where
             // On a destination that lists names the tunnel is not opened
             // blind: the ClientHello's server name is checked first.
             match screen_hello(cx, ctx, env, &req, &target, &admitted, &mut stream).await {
-                Ok(bytes) => first = bytes,
+                Ok((bytes, permit)) => {
+                    first = bytes;
+                    admitted.permit = permit;
+                }
                 Err(outcome) => return outcome,
             }
         }
@@ -968,8 +975,10 @@ where
 /// bn-1v0: reads the `ClientHello` of a pass-through tunnel on a destination
 /// that lists names, without terminating TLS, and checks its server name
 /// with the gate as interception does (module docs, step 5). `Ok` is every
-/// byte read, to be replayed to the server unchanged; `Err` is the outcome
-/// after a refusal (recorded; nothing is dialled).
+/// byte read, to be replayed to the server unchanged, and the permit with
+/// the server name among its names (bn-2iq: the tunnel's lease is held to
+/// it); `Err` is the outcome after a refusal (recorded; nothing is
+/// dialled).
 async fn screen_hello<S, R, D, T, H, C>(
     cx: &Cx,
     ctx: &ConnContext<R, D>,
@@ -978,7 +987,7 @@ async fn screen_hello<S, R, D, T, H, C>(
     target: &ConnectTarget,
     admitted: &Admitted,
     stream: &mut S,
-) -> Result<Vec<u8>, ConnectOutcome>
+) -> Result<(Vec<u8>, Permit), ConnectOutcome>
 where
     S: ConnStream,
     R: Resolve + 'static,
@@ -1038,10 +1047,10 @@ where
         }),
         ..facts.clone()
     };
-    if let Err(refusal) = recheck_names(env.gate, req, &checked, target, admitted) {
-        return Err(refused(refusal.code(), refusal.line(), Ended::Clean).await);
+    match recheck_names(env.gate, req, &checked, target, admitted) {
+        Ok(permit) => Ok((hello.bytes, permit)),
+        Err(refusal) => Err(refused(refusal.code(), refusal.line(), Ended::Clean).await),
     }
-    Ok(hello.bytes)
 }
 
 /// True when some admitted address is on a pass destination that lists
@@ -1327,9 +1336,14 @@ where
         }
     };
     facts.server_addr = Some(addr);
+    // bn-2iq: the tunnel ends when the pass no longer allows it.
+    let lease = env.gate.lease(addr, Some(&admitted.permit), target.name());
     flow.update(cx, &facts).await;
-    let report = tunnel::relay(cx, &mut client, &mut server, ctx.settings.idle_timeout).await;
-    if end_tag {
+    let idle = ctx.settings.idle_timeout;
+    let report = tunnel::relay(cx, &mut client, &mut server, idle, &lease).await;
+    if let TunnelEnd::Revoked(reason) = report.end {
+        flow.tag(cx, reason.tag()).await;
+    } else if end_tag {
         // bn-1v0: a pass-through flow says how its tunnel ended.
         flow.tag(cx, crate::passthrough::end_tag(report.end)).await;
     }
@@ -1354,6 +1368,11 @@ where
             FlowState::Interrupted,
             Some("cancelled".to_owned()),
             Ended::Cancelled,
+        ),
+        TunnelEnd::Revoked(_) => (
+            FlowState::Interrupted,
+            lease.revocation().map(|r| r.message()),
+            Ended::Clean,
         ),
     };
     flow.end(cx, &ctx.clock, state, error, Some(report.summary))

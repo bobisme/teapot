@@ -1,0 +1,469 @@
+//! Leases: long-lived connections end when the pass no longer allows them
+//! (bn-2iq).
+//!
+//! The gate checks a connection when it opens. A raw or pass-through tunnel,
+//! a WebSocket (or any `101`) relay and a long response body then run for as
+//! long as their two sides keep them up, so without more the window's end, a
+//! revocation, a replaced pass or a narrowing edit would not reach them.
+//! Every such relay therefore holds a [`Lease`], taken from the gate for the
+//! exact address it connected to ([`Gate::lease`]), and selects on
+//! [`Lease::revoked`] beside its own I/O. Nothing polls per byte:
+//!
+//! - **The gate revokes.** After every recheck that changed something (an
+//!   edit applied, a stop latched; `super::watch`) the gate re-asks the
+//!   question it asked at admit for every live lease: the address, its port
+//!   and every name the connection carried, on the live state
+//!   ([`Gate::probe_address`], both passes and a latched stop, counted
+//!   nowhere). A lease that is no longer allowed is revoked and its relay's
+//!   task is woken. A widening edit, or a narrowing that does not touch the
+//!   lease's address, port or names, revokes nothing and wakes nobody.
+//! - **A timer at `valid_until`.** A pass's window ends by the clock, with
+//!   no edit and no recheck tick. The revocation future arms one runtime
+//!   timer at the earliest `valid_until` of the start and the current pass,
+//!   computed from the gate's clock (`SharedClock`: the lab clock in tests,
+//!   so the end is exact in virtual time). When it fires the gate latches
+//!   the stop (`observe_window`) and revokes every lease the stop ends, the
+//!   firing one included. The timer lives inside the relay's own future:
+//!   nothing is spawned per connection.
+//!
+//! Why a lease ends ([`RevokeReason`]) is the tag on its flow:
+//! `pass-window-ended` (the window ended), `pass-stopped` (revoked, replaced,
+//! unreadable or invalid: a latched stop) and `pass-narrowed` (an applied
+//! edit that removed what the connection was admitted for). Each revocation
+//! is counted by reason (`super::status::GateStatus::closed`).
+//!
+//! Relayed traffic admitted off-pass (`pass.relay = "allow"`, an unlisted
+//! address) stays: the same question still allows it, as it would a new
+//! connection. A gate with no pass gives leases that never end.
+//!
+//! In-flight exchanges: plan 9.5 says a stop "stops every job and all
+//! originated traffic" and that requests are sized so that "nothing is sent
+//! that could still be running when the window closes"; it does not let an
+//! exchange outlive a stop or an edit that removed its destination. So the
+//! HTTP/1 loop ends an exchange whose lease is revoked at its next upstream
+//! wait (a request body write, a response read), and refuses the next
+//! request as before. An idle kept-alive client connection needs nothing:
+//! its next request is checked again.
+//!
+//! Owner: bn-2iq (in bn-3e1's gate).
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, Waker};
+
+use asupersync::Cx;
+use asupersync::time::Sleep;
+use hallpass::time::OffsetDateTime;
+use teapot_core::names::canonical::CanonicalName;
+
+use super::decide::{Gate, Permit, State, Stop};
+use super::refusal::Refusal;
+
+/// The tag of a connection the end of the pass window closed.
+pub const PASS_WINDOW_ENDED_TAG: &str = "pass-window-ended";
+/// The tag of a connection a latched pass stop closed.
+pub const PASS_STOPPED_TAG: &str = "pass-stopped";
+/// The tag of a connection a narrowing edit closed.
+pub const PASS_NARROWED_TAG: &str = "pass-narrowed";
+
+/// Why the gate ended a lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RevokeReason {
+    /// The window of the start or the current pass ended.
+    WindowEnded,
+    /// A latched stop other than the window's end: revoked, replaced,
+    /// unreadable or invalid.
+    Stopped,
+    /// An applied edit no longer allows the address, port or a name.
+    Narrowed,
+}
+
+impl RevokeReason {
+    /// The flow tag (and counter key).
+    #[must_use]
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::WindowEnded => PASS_WINDOW_ENDED_TAG,
+            Self::Stopped => PASS_STOPPED_TAG,
+            Self::Narrowed => PASS_NARROWED_TAG,
+        }
+    }
+
+    fn of(stop: Option<&Stop>) -> Self {
+        match stop {
+            Some(stop) if stop.refusal.code() == "expired" => Self::WindowEnded,
+            Some(_) => Self::Stopped,
+            None => Self::Narrowed,
+        }
+    }
+}
+
+/// A revoked lease: why, and the refusal a new connection would get now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Revoked {
+    /// Why.
+    pub reason: RevokeReason,
+    /// The refusal, with hallpass's code and message.
+    pub refusal: Box<Refusal>,
+}
+
+impl Revoked {
+    /// The flow's error text: what closed it.
+    #[must_use]
+    pub fn message(&self) -> String {
+        format!(
+            "closed by the pass gate ({}): {}",
+            self.reason.tag(),
+            self.refusal.line()
+        )
+    }
+}
+
+/// What a live lease was admitted for, and its state.
+#[derive(Debug)]
+struct Cell {
+    addr: SocketAddr,
+    permit: Option<Permit>,
+    name: Option<CanonicalName>,
+    state: Mutex<CellState>,
+}
+
+#[derive(Debug, Default)]
+struct CellState {
+    revoked: Option<Revoked>,
+    waker: Option<Waker>,
+    /// A deadline that already passed and did not end this lease (relayed
+    /// off-pass traffic outlives a stop): never armed again, by any
+    /// [`Revocation`] of this lease.
+    spent: Option<OffsetDateTime>,
+}
+
+impl Cell {
+    fn lock(&self) -> MutexGuard<'_, CellState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The revocation, or registers `waker` for it.
+    fn poll(&self, waker: &Waker) -> Option<Revoked> {
+        let mut state = self.lock();
+        if state.revoked.is_none() {
+            match &state.waker {
+                Some(w) if w.will_wake(waker) => {}
+                _ => state.waker = Some(waker.clone()),
+            }
+        }
+        state.revoked.clone()
+    }
+
+    /// Revokes; false when it already was.
+    fn revoke(&self, revoked: Revoked) -> bool {
+        let waker = {
+            let mut state = self.lock();
+            if state.revoked.is_some() {
+                return false;
+            }
+            state.revoked = Some(revoked);
+            state.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        true
+    }
+
+    /// Wakes the relay without revoking (the deadline moved).
+    fn nudge(&self) {
+        let waker = self.lock().waker.take();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+/// The gate's live leases and its count of closed connections by reason.
+#[derive(Debug, Default)]
+pub(super) struct LeaseTable {
+    next: AtomicU64,
+    live: Mutex<BTreeMap<u64, Arc<Cell>>>,
+    closed: Mutex<BTreeMap<&'static str, u64>>,
+    /// The deadline the live leases were last told about.
+    deadline: Mutex<Option<OffsetDateTime>>,
+}
+
+impl LeaseTable {
+    fn live(&self) -> MutexGuard<'_, BTreeMap<u64, Arc<Cell>>> {
+        self.live.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Connections closed, by reason tag.
+    pub(super) fn closed(&self) -> BTreeMap<String, u64> {
+        self.closed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), *v))
+            .collect()
+    }
+}
+
+/// A long-lived connection's hold on the gate (module docs). Dropping it
+/// releases it.
+#[derive(Debug)]
+pub struct Lease {
+    held: Option<Held>,
+}
+
+#[derive(Debug)]
+struct Held {
+    gate: Gate,
+    id: u64,
+    cell: Arc<Cell>,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if let Some(held) = &self.held {
+            held.gate.inner.leases.live().remove(&held.id);
+        }
+    }
+}
+
+impl Lease {
+    /// A lease that never ends: for a connection no pass binds.
+    #[must_use]
+    pub const fn never() -> Self {
+        Self { held: None }
+    }
+
+    /// The revocation, if the gate has revoked this lease.
+    #[must_use]
+    pub fn revocation(&self) -> Option<Revoked> {
+        self.held
+            .as_ref()
+            .and_then(|h| h.cell.lock().revoked.clone())
+    }
+
+    /// Resolves when the gate revokes this lease (module docs); never for
+    /// [`Lease::never`]. Poll it beside the relay's I/O, first, so that no
+    /// byte moves once it is ready.
+    #[must_use]
+    pub const fn revoked<'a>(&'a self, cx: &'a Cx) -> Revocation<'a> {
+        Revocation {
+            lease: self,
+            cx,
+            timer: None,
+        }
+    }
+
+    /// Runs `fut` until it finishes or the lease is revoked, whichever comes
+    /// first (the revocation is polled first).
+    ///
+    /// # Errors
+    ///
+    /// The revocation, when it came first; `fut` is dropped.
+    pub async fn cut<F: Future>(&self, cx: &Cx, fut: F) -> Result<F::Output, Revoked> {
+        let mut fut = std::pin::pin!(fut);
+        let mut revoked = self.revoked(cx);
+        std::future::poll_fn(|task| {
+            if let Poll::Ready(r) = Pin::new(&mut revoked).poll(task) {
+                return Poll::Ready(Err(r));
+            }
+            fut.as_mut().poll(task).map(Ok)
+        })
+        .await
+    }
+}
+
+/// [`Lease::revoked`]'s future.
+#[derive(Debug)]
+pub struct Revocation<'a> {
+    lease: &'a Lease,
+    cx: &'a Cx,
+    /// The armed timer and the `valid_until` it is for.
+    timer: Option<(OffsetDateTime, Sleep)>,
+}
+
+impl Future for Revocation<'_> {
+    type Output = Revoked;
+
+    fn poll(self: Pin<&mut Self>, task: &mut Context<'_>) -> Poll<Revoked> {
+        let this = self.get_mut();
+        let Some(held) = &this.lease.held else {
+            return Poll::Pending;
+        };
+        loop {
+            if let Some(revoked) = held.cell.poll(task.waker()) {
+                return Poll::Ready(revoked);
+            }
+            let Some(until) = held.gate.deadline() else {
+                return Poll::Pending;
+            };
+            if held.cell.lock().spent == Some(until) {
+                return Poll::Pending;
+            }
+            let left = until - held.gate.now();
+            if !left.is_positive() {
+                this.timer = None;
+                held.cell.lock().spent = Some(until);
+                held.gate.sweep();
+                continue;
+            }
+            let sleep = match &mut this.timer {
+                Some((armed, sleep)) if *armed == until => sleep,
+                slot => {
+                    let nanos = u64::try_from(left.whole_nanoseconds()).unwrap_or(u64::MAX);
+                    let deadline = this.cx.now().saturating_add_nanos(nanos);
+                    &mut slot.insert((until, Sleep::new(deadline))).1
+                }
+            };
+            if Pin::new(sleep).poll(task).is_pending() {
+                return Poll::Pending;
+            }
+            this.timer = None;
+            if this.cx.is_cancel_requested() {
+                // A sleep ends early on cancellation; the relay sees the
+                // cancellation itself. Never armed again.
+                held.cell.lock().spent = Some(until);
+                return Poll::Pending;
+            }
+            // Fired: the next turn sees the clock at or past `until`.
+        }
+    }
+}
+
+impl Gate {
+    /// A lease for a connection the gate admitted to `addr` for `permit`
+    /// (the request's names; `None`: originated traffic carrying only
+    /// `name`) and `name` (the name the target was resolved from, `None`
+    /// for an IP literal): the same question as the admit. Checked again
+    /// now, so a revocation between the admit and this call is not missed:
+    /// such a lease is revoked already. With no pass, a lease that never
+    /// ends.
+    #[must_use]
+    pub fn lease(
+        &self,
+        addr: SocketAddr,
+        permit: Option<&Permit>,
+        name: Option<&CanonicalName>,
+    ) -> Lease {
+        if !matches!(*self.lock(), State::Bound(_)) {
+            return Lease::never();
+        }
+        let cell = Arc::new(Cell {
+            addr,
+            permit: permit.cloned(),
+            name: name.cloned(),
+            state: Mutex::new(CellState::default()),
+        });
+        let table = &self.inner.leases;
+        {
+            let mut told = table
+                .deadline
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if told.is_none() {
+                *told = self.deadline();
+            }
+        }
+        let id = table.next.fetch_add(1, Ordering::Relaxed);
+        table.live().insert(id, Arc::clone(&cell));
+        let lease = Lease {
+            held: Some(Held {
+                gate: self.clone(),
+                id,
+                cell,
+            }),
+        };
+        if let Some(held) = &lease.held {
+            self.judge_lease(&held.cell, None);
+        }
+        lease
+    }
+
+    /// The earliest `valid_until` of the start and the current pass.
+    fn deadline(&self) -> Option<OffsetDateTime> {
+        match &*self.lock() {
+            State::Bound(bound) => Some(
+                bound
+                    .start
+                    .pass
+                    .approval
+                    .valid_until
+                    .min(bound.current.pass.approval.valid_until),
+            ),
+            State::Unbound | State::Failed { .. } => None,
+        }
+    }
+
+    /// Re-asks the admit question for every live lease and revokes those no
+    /// longer allowed (module docs). Called after a recheck that changed
+    /// something and when a lease's window timer fires. Returns how many it
+    /// revoked.
+    pub fn sweep(&self) -> usize {
+        let now = self.now();
+        let stop = match &mut *self.lock() {
+            State::Bound(bound) => {
+                bound.observe_window(now);
+                bound.stop.clone()
+            }
+            State::Unbound | State::Failed { .. } => None,
+        };
+        let deadline = self.deadline();
+        let moved = {
+            let mut told = self
+                .inner
+                .leases
+                .deadline
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let moved = *told != deadline;
+            *told = deadline;
+            moved
+        };
+        let cells: Vec<Arc<Cell>> = self.inner.leases.live().values().cloned().collect();
+        let mut revoked = 0;
+        for cell in &cells {
+            if self.judge_lease(cell, stop.as_ref()) {
+                revoked += 1;
+            } else if moved {
+                // `valid_until` moved earlier: the relay re-arms its timer.
+                cell.nudge();
+            }
+        }
+        revoked
+    }
+
+    /// Revokes `cell` when the live gate no longer admits it; true when it
+    /// did now.
+    fn judge_lease(&self, cell: &Cell, stop: Option<&Stop>) -> bool {
+        let Err(refusal) = self.probe_address(cell.addr, cell.permit.as_ref(), cell.name.as_ref())
+        else {
+            return false;
+        };
+        let stop = stop.cloned().or_else(|| match &*self.lock() {
+            State::Bound(bound) => bound.stop.clone(),
+            State::Unbound | State::Failed { .. } => None,
+        });
+        let reason = RevokeReason::of(stop.as_ref());
+        if !cell.revoke(Revoked {
+            reason,
+            refusal: Box::new(refusal),
+        }) {
+            return false;
+        }
+        tracing::info!(reason = reason.tag(), "connection closed by the pass gate");
+        *self
+            .inner
+            .leases
+            .closed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(reason.tag())
+            .or_insert(0) += 1;
+        true
+    }
+}

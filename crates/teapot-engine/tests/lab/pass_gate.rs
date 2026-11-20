@@ -124,11 +124,13 @@ use teapot_engine::gate::watch::{self, RECHECK_PERIOD};
 use teapot_engine::gate::{GateSettings, RelayPolicy};
 use teapot_engine::listener::{self, ListenerStats, RegionMode, ServeConfig};
 use teapot_engine::obs::counters::CountersSnapshot;
+use teapot_engine::passthrough::Passthrough;
 use teapot_engine::pipeline::provenance::ListenerRole;
 use teapot_engine::relay::http1::{ConnInfo as LoopConn, RelayParts, serve_http1};
 use teapot_engine::relay::timeouts::RelayTimeouts;
 use teapot_engine::stream::ConnStream;
 use teapot_engine::tls::client_config::{TrustSettings, UpstreamTls};
+use teapot_engine::tls::intercept::Interception;
 use teapot_engine::upstream::dial::Dial;
 use teapot_engine::upstream::resolve::{PinTable, PinnedFirst, Resolve};
 use teapot_lab::clock::LabClock;
@@ -142,6 +144,7 @@ use teapot_store::backup::GcGate;
 use teapot_store::blob::BlobConfig;
 use teapot_store::budget::{CaptureHandle, CaptureSupervisor, SupervisorParts, SystemProbes};
 use teapot_store::config::budget::BudgetConfig;
+use teapot_store::config::ignore::IgnoreHosts;
 use teapot_store::open::open_read;
 use teapot_store::project::{Acquired, ProjectDir};
 use teapot_store::writer::WriterConfig;
@@ -530,6 +533,8 @@ struct Setup {
     capture: bool,
     pins: Vec<(&'static str, Vec<IpAddr>)>,
     workers: usize,
+    /// `[ignore-hosts]`: hosts relayed as pass-through tunnels (bn-2iq).
+    ignore: Vec<&'static str>,
 }
 
 impl Default for Setup {
@@ -541,6 +546,7 @@ impl Default for Setup {
             capture: true,
             pins: vec![(PINNED, vec![ip(SHARED_IP)])],
             workers: 2,
+            ignore: Vec::new(),
         }
     }
 }
@@ -666,6 +672,11 @@ where
     let net = world.net.clone();
     let resolver = world.resolver.clone();
     let pki = world.pki.clone();
+    let ignore = IgnoreHosts(setup.ignore.iter().map(|h| (*h).to_owned()).collect());
+    let interception = Arc::new(
+        Interception::default()
+            .with_passthrough(Passthrough::from_config(&ignore).expect("ignore-hosts")),
+    );
     let ctl = Ctl {
         net: net.clone(),
         pass_path: location.as_ref().map(|l| l.path.clone()),
@@ -705,6 +716,7 @@ where
                 ConnContext {
                     capture,
                     minter,
+                    interception,
                     relay: RelayTimeouts {
                         upstream_response: RESPONSE_TIMEOUT,
                         upstream_idle: UPSTREAM_IDLE,
@@ -1940,19 +1952,14 @@ fn the_window_ending_inside_an_intercepted_connection_refuses_the_next_request()
     assert_eq!(net.handle(sock(SHARED_IP, 443)).requests().len(), 1);
 }
 
-/// FINDING (bn-1fe): a raw tunnel opened inside the window keeps carrying
-/// bytes to the peer after `valid_until`. Plan 9.5: a pass that permits
-/// nothing (expired) stops all originated traffic and relayed traffic to a
-/// listed address is held to the same rule; teapot schedules its own stop
-/// before `valid_until`. Today `connect::raw_tunnel` checks the gate once,
-/// at open, and `tunnel::relay` copies until either side closes or the idle
-/// timeout, so the second write below (sent ten seconds after the window
-/// closed) reaches the echo peer. Under `--enforce` playpen kills the engine
-/// at `valid_until`; without it nothing does. The seam is M2's stop path
-/// (bn-5kc, the stop that ends tunnels and jobs). Expected: the peer
-/// receives only the bytes sent inside the window and the tunnel is closed.
+/// Found by this suite (bn-1fe), fixed by bn-2iq: a raw tunnel opened
+/// inside the window kept carrying bytes to the peer after `valid_until`,
+/// since `connect::raw_tunnel` checked the gate once, at open. The tunnel
+/// now holds a gate lease (`gate::lease`) whose timer fires at
+/// `valid_until`: the peer receives only the bytes sent inside the window
+/// and the tunnel is closed. The other relays, triggers and timings are in
+/// `pass_lease` (below).
 #[test]
-#[ignore = "FINDING: a raw tunnel outlives the pass window (see doc comment)"]
 fn the_window_ending_inside_a_raw_tunnel_closes_it() {
     let spec = PassSpec {
         until: UNTIL_SOON,
@@ -1993,8 +2000,8 @@ async fn tunnel_across_the_window(cx: &Cx, ctl: &Ctl) -> (Vec<u8>, Vec<u8>) {
     (first, second)
 }
 
-/// What the engine does today with the tunnel across the window: recorded
-/// so a change shows (the finding above is the expectation).
+/// The tunnel across the window reaches only the echo peer it was opened
+/// to, and nothing comes back after the window.
 #[test]
 fn a_raw_tunnel_across_the_window_is_recorded_as_it_behaves_today() {
     let spec = PassSpec {
@@ -2005,9 +2012,18 @@ fn a_raw_tunnel_across_the_window_is_recorded_as_it_behaves_today() {
         tunnel_across_the_window(&cx, &ctl).await
     });
     assert_eq!(ran.out.0, b"\x00inside");
+    assert!(
+        ran.out.1.is_empty(),
+        "an echo after the window: {:?}",
+        ran.out.1
+    );
     // Only the open destination's echo peer: nothing else was reached.
     assert_dials(&net, &[sock(OPEN_IP, 22)]);
 }
+
+// Long-lived connections when the pass ends or narrows (bn-2iq).
+#[path = "pass_lease.rs"]
+mod pass_lease;
 
 // ---- the pass narrowed while the engine runs --------------------------------------------------
 
