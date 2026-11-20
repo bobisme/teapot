@@ -4,7 +4,7 @@ teapot's own code is `MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`, and
 `license = "MIT OR Apache-2.0"` in every `Cargo.toml`, inherited from the
 workspace). The decision and its reasons are in `notes/plan.md` section 1.1.
 
-`asupersync` and the `ftui` crates are `LicenseRef-MIT-OpenAI-Anthropic-Rider`:
+`asupersync` and the `ftui-*` crates (17 rider crates in total; teapot uses the `ftui-*` crates directly and not the `ftui` facade, which would pull in crossterm) are `LicenseRef-MIT-OpenAI-Anthropic-Rider`:
 MIT plus a rider. The rider stays out of teapot's own licence and travels only in
 `THIRD-PARTY-NOTICES`, which ships with every binary.
 
@@ -24,7 +24,7 @@ project to add `LICENSE-MIT` and `LICENSE-APACHE` before it is published.
 
 `cargo deny check` (config: `deny.toml`) fails if any crate has a licence that is
 not on the allow-list. The rider is allowed only for the named `asupersync`,
-`asupersync-macros`, `franken-*` and `ftui*` crates. A new crate that declares
+`asupersync-macros`, `franken-*` and `ftui-*` crates. A new crate that declares
 the rider, or any other unlisted licence, fails the check.
 
 ## Regenerate THIRD-PARTY-NOTICES

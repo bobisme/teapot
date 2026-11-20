@@ -1004,23 +1004,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ftui"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae0ca9943323b42c8a7392ac3370632639e9d673acc767776571da597192bd26"
-dependencies = [
- "ftui-a11y",
- "ftui-core",
- "ftui-extras",
- "ftui-layout",
- "ftui-render",
- "ftui-runtime",
- "ftui-style",
- "ftui-text",
- "ftui-widgets",
-]
-
-[[package]]
 name = "ftui-a11y"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1053,7 +1036,9 @@ dependencies = [
  "getrandom 0.3.4",
  "getrandom 0.4.3",
  "libc",
+ "serde",
  "signal-hook 0.4.6",
+ "tracing",
  "unicode-display-width",
  "unicode-segmentation",
  "unicode-width",
@@ -1066,7 +1051,33 @@ version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3dd6699670e2b9707e2c29c1407e51c6cf7b77d0ef16880179742d9721eddfab"
 dependencies = [
+ "base64",
+ "ftui-core",
+ "ftui-render",
+ "ftui-style",
+ "ftui-text",
  "web-time",
+]
+
+[[package]]
+name = "ftui-harness"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "881a762255104c3c5deb872963b2efc83c44a2b5dabed112ea6ffd074e22adc6"
+dependencies = [
+ "blake3",
+ "ftui-core",
+ "ftui-extras",
+ "ftui-layout",
+ "ftui-render",
+ "ftui-runtime",
+ "ftui-style",
+ "ftui-text",
+ "ftui-widgets",
+ "proptest",
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1101,6 +1112,7 @@ dependencies = [
  "ftui-core",
  "memchr",
  "smallvec",
+ "tracing",
  "unicode-segmentation",
  "web-time",
 ]
@@ -1698,6 +1710,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3b335231dfd352ffb0f8017f3b6027a4917f7df785ea2143d8af2adc66980ae"
 dependencies = [
  "winapi",
+]
+
+[[package]]
+name = "nu-ansi-term"
+version = "0.50.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2882,7 +2903,16 @@ dependencies = [
 name = "teapot-tui"
 version = "0.1.0"
 dependencies = [
- "ftui",
+ "ftui-core",
+ "ftui-extras",
+ "ftui-harness",
+ "ftui-layout",
+ "ftui-render",
+ "ftui-runtime",
+ "ftui-style",
+ "ftui-text",
+ "ftui-widgets",
+ "toml",
 ]
 
 [[package]]
@@ -3067,6 +3097,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tracing-log"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee855f1f400bd0e5c02d150ae5de3840039a3f54b025156404e34c23c03f47c3"
+dependencies = [
+ "log",
+ "once_cell",
+ "tracing-core",
+]
+
+[[package]]
 name = "tracing-serde"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3082,11 +3123,14 @@ version = "0.3.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cb7f578e5945fb242538965c2d0b04418d38ec25c79d160cd279bf0731c8d319"
 dependencies = [
+ "nu-ansi-term",
  "serde",
  "serde_json",
  "sharded-slab",
+ "smallvec",
  "thread_local",
  "tracing-core",
+ "tracing-log",
  "tracing-serde",
 ]
 

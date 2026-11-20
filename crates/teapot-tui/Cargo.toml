@@ -10,4 +10,15 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-ftui.workspace = true
+ftui-core.workspace = true
+ftui-render.workspace = true
+ftui-style.workspace = true
+ftui-text.workspace = true
+ftui-layout.workspace = true
+ftui-widgets.workspace = true
+ftui-runtime.workspace = true
+ftui-extras.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+ftui-harness.workspace = true

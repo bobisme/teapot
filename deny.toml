@@ -42,10 +42,6 @@ crate = "franken-kernel"
 allow = ["LicenseRef-MIT-OpenAI-Anthropic-Rider"]
 
 [[licenses.exceptions]]
-crate = "ftui"
-allow = ["LicenseRef-MIT-OpenAI-Anthropic-Rider"]
-
-[[licenses.exceptions]]
 crate = "ftui-a11y"
 allow = ["LicenseRef-MIT-OpenAI-Anthropic-Rider"]
 
