@@ -379,6 +379,51 @@ fn show_says_a_cut_body_is_cut() {
     assert_eq!(v["flow"]["response_body_info"]["whole"], false);
 }
 
+// bn-1ti: the TUI reads long bodies a window at a time, as bytes.
+#[test]
+fn show_reads_a_window_of_a_body_as_base64() {
+    let body: Vec<u8> = (0..4096_u32).map(|i| b'a' + (i % 26) as u8).collect();
+    let (_tmp, root) = project(vec![Spec {
+        body: body.clone(),
+        ..spec("/")
+    }]);
+    let args = [
+        "flows",
+        "show",
+        "1",
+        "--part",
+        "response",
+        "--offset",
+        "100",
+        "--max-body",
+        "10",
+        "--base64",
+        "--json",
+    ];
+    let v = json(&run(&root, &args));
+    let (got, _) = teapot_core::codec_text::b64::decode(
+        v["flow"]["response_body_base64"].as_str().expect("base64"),
+        1024,
+    )
+    .expect("decodes");
+    assert_eq!(got, &body[100..110]);
+    assert!(v["flow"]["response_body"].is_null(), "bytes only: {v}");
+    let info = &v["flow"]["response_body_info"];
+    assert_eq!(info["whole"], false, "{info}");
+    assert_eq!(
+        info["rest"],
+        "teapot flows show 1 --part response --offset 110 --max-body 10"
+    );
+    let end = json(&run(
+        &root,
+        &[
+            "flows", "show", "1", "--offset", "4090", "--base64", "--json",
+        ],
+    ));
+    assert_eq!(end["flow"]["response_body_info"]["shown"], 6);
+    assert!(end["flow"]["response_body_info"]["rest"].is_null());
+}
+
 #[test]
 fn tail_without_an_engine_says_how_to_start_one() {
     let (_tmp, root) = project(vec![spec("/")]);

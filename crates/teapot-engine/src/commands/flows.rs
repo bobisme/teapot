@@ -727,7 +727,14 @@ fn cut_advice(
     got: &teapot_store::query::BodyBytes,
     decoding: &str,
 ) -> (String, Advice) {
-    let rest = if args.max_body < MAX_SHOW_BODY && got.stored_len <= MAX_SHOW_BODY {
+    let rest = if args.offset > 0 {
+        // bn-1ti: a window of a long body; the next one follows it.
+        format!(
+            "teapot flows show {id} --part {side} --offset {} --max-body {}",
+            args.offset.saturating_add(got.bytes.len() as u64),
+            args.max_body
+        )
+    } else if args.max_body < MAX_SHOW_BODY && got.stored_len <= MAX_SHOW_BODY {
         format!("teapot flows show {id} --part {side} --max-body {MAX_SHOW_BODY}")
     } else {
         format!("teapot flows export {id} --as raw --part {side} --output /tmp/flow-{id}.http")
@@ -787,14 +794,16 @@ fn body_view(
     };
     let mut advice = capture_advice(id, side, body);
     let max = usize::try_from(args.max_body).unwrap_or(MAX_BODY_READ);
+    // bn-1ti: `--offset` reads a window of a long body.
     let Some(got) = reader
-        .read_body(
+        .read_body_at(
             id,
             kind,
             BodyRead {
                 decode: !args.stored,
                 max_bytes: max,
             },
+            args.offset,
         )
         .map_err(query_error)?
     else {
@@ -814,7 +823,10 @@ fn body_view(
     let mut text = None;
     let mut base64 = None;
     let mut included = true;
-    if info.binary {
+    if args.base64 {
+        // bn-1ti: every body as bytes, for a byte view.
+        base64 = Some(STANDARD.encode(&got.bytes));
+    } else if info.binary {
         if args.binary {
             base64 = Some(STANDARD.encode(&got.bytes));
         } else {
@@ -849,7 +861,8 @@ fn body_view(
     if included {
         info.shown = got.bytes.len() as u64;
     }
-    info.whole = included && !got.cut && body.completeness == Completeness::Complete;
+    info.whole =
+        included && !got.cut && args.offset == 0 && body.completeness == Completeness::Complete;
     if included && got.cut {
         let (rest, warning) = cut_advice(id, side, args, &got, &info.decoding);
         advice.push(warning);
@@ -949,6 +962,7 @@ fn summary_detail(flow: &Flow, id: FlowId, selector: Selector) -> FlowDetail {
         time_ms: duration_ms(flow),
         error: flow.error.clone(),
         tags: flow.annotations.tags.iter().cloned().collect(),
+        note: flow.annotations.note.clone(),
         websocket_messages: flow.websocket.as_ref().map(|m| m.len() as u64),
         request_head: None,
         request_body: None,
@@ -961,9 +975,11 @@ fn summary_detail(flow: &Flow, id: FlowId, selector: Selector) -> FlowDetail {
         provenance: Some(flow.provenance.as_str().to_owned()),
         request_sent_head: None,
         request_sent_body: None,
+        request_sent_body_base64: None,
         request_sent_body_info: None,
         response_sent_head: None,
         response_sent_body: None,
+        response_sent_body_base64: None,
         response_sent_body_info: None,
     }
 }
@@ -1038,6 +1054,7 @@ fn sent_forms(
                 args,
             )?;
             detail.request_sent_body = v.text;
+            detail.request_sent_body_base64 = v.base64;
             detail.request_sent_body_info = Some(v.info);
             advice.extend(v.advice);
         }
@@ -1072,6 +1089,7 @@ fn sent_forms(
                 args,
             )?;
             detail.response_sent_body = v.text;
+            detail.response_sent_body_base64 = v.base64;
             detail.response_sent_body_info = Some(v.info);
             advice.extend(v.advice);
         }

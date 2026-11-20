@@ -8,6 +8,11 @@ expression: pretty(schema)
       "FlowsShowArgs": {
         "description": "Arguments of `teapot flows show`.",
         "properties": {
+          "base64": {
+            "default": false,
+            "description": "Include every body as base64, text or binary, for a byte view (the\nTUI's hex view and long bodies). Implies --binary.",
+            "type": "boolean"
+          },
           "binary": {
             "default": false,
             "description": "Include binary bodies, as base64 (default: described, not included).",
@@ -20,6 +25,13 @@ expression: pretty(schema)
           "max_body": {
             "default": 32768,
             "description": "Most bytes of each body, up to 1048576; a longer body is cut and the\nreply gives the command for more.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "offset": {
+            "default": 0,
+            "description": "Skip this many bytes of each body (of the decoded body, unless\n--stored) before the first one included: read a long body a window\nof --max-body bytes at a time. With an offset no body is whole.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -336,6 +348,13 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "note": {
+            "description": "The flow's note (`flows note`), when it has one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "origin": {
             "description": "What produced the flow (`proxy`, `replay`, ...).",
             "type": "string"
@@ -401,6 +420,13 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "request_sent_body_base64": {
+            "description": "The request body as written upstream, as base64, when it differs from\nthe client's and is binary with `--binary` (or with `--base64`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "request_sent_body_info": {
             "anyOf": [
               {
@@ -453,6 +479,13 @@ expression: pretty(schema)
           },
           "response_sent_body": {
             "description": "The response body as written to the client, as text, when it differs\nfrom the server's.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "response_sent_body_base64": {
+            "description": "The response body as written to the client, as base64, when it\ndiffers from the server's and is binary with `--binary` (or with\n`--base64`).",
             "type": [
               "string",
               "null"

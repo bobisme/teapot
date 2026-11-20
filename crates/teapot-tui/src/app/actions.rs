@@ -384,7 +384,50 @@ pub const ACTIONS: &[ActionDef] = &[
     .hint("reload")
     .help("Take in the flow the message pane fetched"),
     // bn-1ti: hex view, large bodies, OSC 52.
-
+    ActionDef::ui("body.whole", crate::views::flows::large_body::whole)
+        .keys(&[(FLOWS, "w")])
+        .hint("whole")
+        .help("Show the tab's body whole, however long, or close that view"),
+    ActionDef::ui("body.hex", crate::views::flows::large_body::hex_view)
+        .keys(&[(FLOWS, "x")])
+        .hint("hex")
+        .help("Show the tab's body in hex (offset, hex, ASCII), or close that view"),
+    ActionDef::ui("body.start", crate::views::flows::large_body::start)
+        .keys(&[(FLOWS, "<")])
+        .hint("start")
+        .help("Go to the start of the whole body or hex view"),
+    ActionDef::ui("body.end", crate::views::flows::large_body::end)
+        .keys(&[(FLOWS, ">")])
+        .hint("end")
+        .help("Go to the end of the whole body or hex view"),
+    ActionDef::ui(
+        crate::views::flows::large_body::REFRESH,
+        crate::views::flows::large_body::refresh,
+    )
+    .hint("reload")
+    .help("Take in the body bytes a worker read"),
+    ActionDef::ui("copy.url", crate::views::flows::copy::url)
+        .keys(&[(FLOWS, "y u")])
+        .hint("copy")
+        .help("Copy the selected flow's URL"),
+    ActionDef::ui("copy.header", crate::views::flows::copy::header)
+        .keys(&[(FLOWS, "y h")])
+        .hint("copy")
+        .help("Copy a header value of the tab's message (pick it from a list)"),
+    ActionDef::ui("copy.body", crate::views::flows::copy::body)
+        .keys(&[(FLOWS, "y b")])
+        .hint("copy")
+        .help("Copy the tab's body, when it is whole and small enough"),
+    ActionDef::ui("copy.curl", crate::views::flows::copy::curl)
+        .keys(&[(FLOWS, "y c")])
+        .hint("copy")
+        .help("Copy the flow as a curl command (complete: it holds credentials)"),
+    ActionDef::ui(
+        crate::views::flows::copy::DONE,
+        crate::views::flows::copy::done,
+    )
+    .hint("copied")
+    .help("Copy what the export or the header picker gave"),
     // bn-3lf: diff view.
     ActionDef::ui("diff.open", crate::overlays::diff::open)
         .keys(&[(FLOWS, "d")])

@@ -176,6 +176,9 @@ fn a_note_is_set_replaced_and_cleared() {
             .expect("note")
     };
     assert_eq!(note.as_deref(), Some("second thoughts"));
+    // bn-1ti: `flows show` gives the note (the TUI's Notes tab shows it).
+    let shown = json(&root, &["flows", "show", "2"], 0);
+    assert_eq!(shown["flow"]["note"], "second thoughts", "{shown}");
     let cleared = json(&root, &["flows", "note", "2", "--clear"], 0);
     assert_eq!(cleared["noted"]["note"], Value::Null, "{cleared}");
     assert_eq!(cleared["noted"]["previous"], "second thoughts");

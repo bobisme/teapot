@@ -22,11 +22,14 @@ fn question_mark_opens_help_for_flows_and_escape_closes_it() {
     press(&mut sim, '?');
     assert_eq!(sim.model().overlays().top(), Some("help"));
     // bn-3gx: the flow table's keys fill the first page at 80x24; the CLI
-    // lines follow them (on the first page at 160x48).
+    // lines follow them (bn-1ti: since its keys, past the first page at
+    // 160x48 too, so End shows them).
     let screen = large(&mut sim);
     assert!(screen.contains("Keys"));
     assert!(screen.contains("Replay the selected flow"));
-    assert!(screen.contains("teapot flows list"));
+    sim.key(Key::new(KeyCode::End));
+    let end = large(&mut sim);
+    assert!(end.contains("teapot flows list"), "{}", end.text());
     sim.key(Key::new(KeyCode::Esc));
     assert!(sim.model().overlays().is_empty());
     // `?` again closes it too.

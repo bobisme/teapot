@@ -26,6 +26,14 @@
                                       │ u        Show the other form: as received, or as sent upstream / to the client   │
                                       │ z        Fold or unfold the first JSON object or array on screen                 │
                                       │ Z        Fold every JSON object and array, or unfold them all                    │
+                                      │ w        Show the tab's body whole, however long, or close that view             │
+                                      │ x        Show the tab's body in hex (offset, hex, ASCII), or close that view     │
+                                      │ <        Go to the start of the whole body or hex view                           │
+                                      │ >        Go to the end of the whole body or hex view                             │
+                                      │ y u      Copy the selected flow's URL                                            │
+                                      │ y h      Copy a header value of the tab's message (pick it from a list)          │
+                                      │ y b      Copy the tab's body, when it is whole and small enough                  │
+                                      │ y c      Copy the flow as a curl command (complete: it holds credentials)        │
                                       │ d        Compare the marked flows, or the selected flow with its parent          │
                                       │ D        Compare the selected flow with the flow it was replayed from            │
                                       │ S        Add the selected flow's origin to scope (asks first)                    │
@@ -35,14 +43,6 @@
                                       │ teapot flows list         the same table; --filter, --limit                      │
                                       │ teapot flows show <id>    one flow's request and response                        │
                                       │ teapot flows tail         stream new flows as they finish                        │
-                                      │ teapot flows replay <id>  send a flow again                                      │
-                                      │ teapot guide inspect      the walkthrough for reading traffic                    │
-                                      │ teapot stop               halt every job and send                                │
-                                      │ teapot guide              all walkthroughs                                       │
-                                      │                                                                                  │
-                                      │ Terminals                                                                        │
-                                      │ Under tmux, screen, zellij and the WezTerm mux synchronized output is            │
-                                      │ off, so some tearing is expected.                                                │
-                                      │ Esc closes                                                                       │
+                                      │ Up/Down scroll   Esc closes                                                      │
                                       └──────────────────────────────────────────────────────────────────────────────────┘
  q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  : command  Ctrl+p palette  ? help  L log  e edit  i intercept  ↑↓ move  Space mark  o sort

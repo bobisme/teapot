@@ -144,10 +144,17 @@ fn nothing_in_the_tui_prints_to_the_terminal() {
     let mut files = Vec::new();
     rust_files(&crate_dir().join("src"), &mut files);
     let mut found = Vec::new();
+    // bn-1ti: the one deliberate exception, OSC 52 copy, writes a base64
+    // sequence to the frame stream between frames (its module docs; tested
+    // there and in `tests/sim/hex.rs`). Only `io::stdout` is allowed there.
+    let clipboard = crate_dir().join("src/render_backend/clipboard.rs");
     for file in files {
         let text = std::fs::read_to_string(&file).expect("read source");
         for (n, line) in text.lines().enumerate() {
             if line.trim_start().starts_with("//") {
+                continue;
+            }
+            if file == clipboard && line.trim() == "let out = io::stdout();" {
                 continue;
             }
             if banned.iter().any(|b| line.contains(b)) {

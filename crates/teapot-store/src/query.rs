@@ -749,6 +749,26 @@ impl FlowReader {
         kind: MessageKind,
         read: BodyRead,
     ) -> Result<Option<BodyBytes>, QueryError> {
+        self.read_body_at(id, kind, read, 0)
+    }
+
+    /// [`Self::read_body`] from `offset` on: the first `offset` bytes (of the
+    /// stored body, or of the decoded output) are skipped, and `cut` says
+    /// whether more follow the bytes returned (bn-1ti reads long bodies a
+    /// window at a time). An uncoded body is skipped on disk; a coded one is
+    /// decoded from its start, at most `offset + max_bytes` bytes of output
+    /// (the decoders' own cap still applies), and only the window kept.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::read_body`].
+    pub fn read_body_at(
+        &self,
+        id: FlowId,
+        kind: MessageKind,
+        read: BodyRead,
+        offset: u64,
+    ) -> Result<Option<BodyBytes>, QueryError> {
         if read.max_bytes > MAX_BODY_READ {
             return Err(QueryError::BadOption(
                 "max_bytes must be at most MAX_BODY_READ",
@@ -792,52 +812,27 @@ impl FlowReader {
         } else {
             read.max_bytes
         };
+        let io_error = |e| BlobError::Io {
+            path: self.blobs.path_of(&hash),
+            source: e,
+        };
         let mut raw = Vec::new();
-        self.blobs
-            .open_blob(&tx, &hash, Verify::Length)?
-            .take(want as u64)
+        let mut blob = self.blobs.open_blob(&tx, &hash, Verify::Length)?;
+        // Uncoded: the window is skipped to on disk, never read into memory.
+        let skipped = if coded || offset == 0 {
+            0
+        } else {
+            std::io::copy(&mut (&mut blob).take(offset), &mut std::io::sink()).map_err(io_error)?
+        };
+        blob.take(want as u64)
             .read_to_end(&mut raw)
-            .map_err(|e| BlobError::Io {
-                path: self.blobs.path_of(&hash),
-                source: e,
-            })?;
+            .map_err(io_error)?;
         tx.commit()?;
         let body = if coded {
-            let limits = Limits {
-                max_output: read.max_bytes,
-                ..Limits::default()
-            };
-            match decode::decode_body(&headers, &raw, &limits) {
-                Ok(d) => BodyBytes {
-                    cut: !d.is_complete() || (raw.len() as u64) < stored_len,
-                    bytes: d.data,
-                    stored_len,
-                    completeness,
-                    decoding: if d.codings.is_empty() {
-                        Decoding::AsStored
-                    } else {
-                        Decoding::Decoded {
-                            status: d.status,
-                            codings: d.codings,
-                        }
-                    },
-                },
-                Err(e) => {
-                    raw.truncate(read.max_bytes);
-                    BodyBytes {
-                        cut: (raw.len() as u64) < stored_len,
-                        bytes: raw,
-                        stored_len,
-                        completeness,
-                        decoding: Decoding::Unsupported {
-                            reason: chain_reason(&e),
-                        },
-                    }
-                }
-            }
+            decoded_window(&headers, raw, read, offset, stored_len, completeness)
         } else {
             BodyBytes {
-                cut: (raw.len() as u64) < stored_len,
+                cut: skipped.saturating_add(raw.len() as u64) < stored_len,
                 bytes: raw,
                 stored_len,
                 completeness,
@@ -845,6 +840,61 @@ impl FlowReader {
             }
         };
         Ok(Some(body))
+    }
+}
+
+/// The window `offset..offset + max_bytes` of a coded body's decoded output
+/// (`raw` is all of its stored bytes): decoded from the start, at most to the
+/// window's end, the rest dropped (bn-1ti).
+fn decoded_window(
+    headers: &Headers,
+    mut raw: Vec<u8>,
+    read: BodyRead,
+    offset: u64,
+    stored_len: u64,
+    completeness: Completeness,
+) -> BodyBytes {
+    let window = usize::try_from(offset).unwrap_or(usize::MAX);
+    let limits = Limits {
+        // The decoders' output cap (the bomb guard) still holds.
+        max_output: read
+            .max_bytes
+            .saturating_add(window)
+            .min(Limits::default().max_output.max(read.max_bytes)),
+        ..Limits::default()
+    };
+    match decode::decode_body(headers, &raw, &limits) {
+        Ok(mut d) => BodyBytes {
+            cut: !d.is_complete() || (raw.len() as u64) < stored_len,
+            bytes: {
+                d.data.drain(..window.min(d.data.len()));
+                d.data
+            },
+            stored_len,
+            completeness,
+            decoding: if d.codings.is_empty() {
+                Decoding::AsStored
+            } else {
+                Decoding::Decoded {
+                    status: d.status,
+                    codings: d.codings,
+                }
+            },
+        },
+        Err(e) => {
+            // Not decodable: the window is of the stored bytes.
+            raw.drain(..window.min(raw.len()));
+            raw.truncate(read.max_bytes);
+            BodyBytes {
+                cut: offset.saturating_add(raw.len() as u64) < stored_len,
+                bytes: raw,
+                stored_len,
+                completeness,
+                decoding: Decoding::Unsupported {
+                    reason: chain_reason(&e),
+                },
+            }
+        }
     }
 }
 

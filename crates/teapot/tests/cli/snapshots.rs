@@ -801,6 +801,11 @@ const EXAMPLE_EXITS: &[(&str, i32)] = &[
     ("teapot flows show 412", 1),
     ("teapot flows show 412 --max-body 1048576", 1),
     ("teapot flows show 412 --binary --json", 1),
+    // bn-1ti: a window of a long body.
+    (
+        "teapot flows show 412 --part response --offset 1048576 --max-body 1048576",
+        1,
+    ),
     ("teapot flows export path:/login --output login.har", 1),
     (
         "teapot flows export 412 --as raw --part response -o 412.http",

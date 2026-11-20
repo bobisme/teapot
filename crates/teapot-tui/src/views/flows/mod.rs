@@ -51,6 +51,9 @@ pub struct FlowsView {
     table: FlowTable,
     /// The message pane on the right (bn-2un).
     pub(crate) message: MessagePane,
+    // bn-1ti: the whole-body and hex view over the message pane, and copy.
+    pub(crate) body: large_body::BodyPane,
+    pub(crate) copy: copy::Copier,
     split: Split,
     drag: DividerDrag,
     /// The area the split was laid out in last frame (for the drag).
@@ -71,6 +74,8 @@ impl FlowsView {
         Self {
             table: FlowTable::new(),
             message: MessagePane::default(),
+            body: large_body::BodyPane::default(),
+            copy: copy::Copier::default(),
             split: Split::new(Direction::Horizontal, 60),
             drag: DividerDrag::default(),
             area: Cell::new(Rect::default()),
@@ -100,6 +105,22 @@ impl FlowsView {
         // bn-2un: the message pane.
         let selected = self.table.selected_row(store);
         self.message.draw(surface, areas.second, selected.as_ref());
+        // bn-1ti: the whole body or hex view, over the message content.
+        let target = selected.as_ref().and_then(|row| {
+            let side = large_body::Side::of(self.message.tab())?;
+            let form = match self.message.shown() {
+                Some((id, p)) if id == row.id && p.has_sent(self.message.tab()) => {
+                    self.message.form()
+                }
+                _ => message::Form::Received,
+            };
+            Some(large_body::Target {
+                id: row.id,
+                side,
+                form,
+            })
+        });
+        self.body.draw(surface, areas.second, target);
     }
 }
 
@@ -130,6 +151,10 @@ pub(crate) fn on_mouse(app: &mut App, mouse: &Mouse) -> Cmd<Msg> {
     let FlowsView { split, drag, .. } = &mut app.flows;
     if drag.handle(mouse, DIVIDER, split, area) {
         return Cmd::None;
+    }
+    // bn-1ti: the wheel over the whole body or hex view.
+    if let Some(cmd) = large_body::on_mouse(app, mouse) {
+        return cmd;
     }
     if message::on_mouse(app, mouse) {
         return Cmd::None;
