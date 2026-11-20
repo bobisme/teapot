@@ -441,10 +441,11 @@ pub(crate) fn playpen_doctor() -> Doctor {
     let spawned = std::thread::Builder::new()
         .name("teapot-doctor".to_owned())
         .spawn(move || {
-            let output = std::process::Command::new("playpen")
-                .args(["doctor", "--format", "json"])
-                .stdin(std::process::Stdio::null())
-                .output();
+            let output = crate::spawn_retry::output(
+                std::process::Command::new("playpen")
+                    .args(["doctor", "--format", "json"])
+                    .stdin(std::process::Stdio::null()),
+            );
             let _ = tx.send(output);
         });
     if spawned.is_err() {
