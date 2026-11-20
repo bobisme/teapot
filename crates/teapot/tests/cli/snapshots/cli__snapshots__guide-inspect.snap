@@ -25,32 +25,23 @@ Read what was captured
 7. The shape of what `flows list --json` prints
    teapot schema flows list --json
 
-8. Send a flow again with one value changed (needs the engine)
-   teapot flows replay 412 --set json:items[0].qty=-1
-
-9. Send a request that was never captured (scope and the pass still decide)
-   teapot requests send POST https://app.example.test/api/items --body '{"qty":1}'
-
-10. Compare two flows, such as a flow and its replay
-   teapot flows diff 412 431
-
-11. See which tags, sessions or hosts the project holds
+8. See which tags, sessions or hosts the project holds
    teapot flows values tag
 
-12. Read a HAR from a browser or another tool as flows (nothing is sent)
+9. Read a HAR from a browser or another tool as flows (nothing is sent)
    teapot flows import ./capture.har --tag browser
 
-13. Tag flows to come back to (then `flows list tag:todo`)
+10. Tag flows to come back to (then `flows list tag:todo`)
    teapot flows tag 412 todo
 
-14. Write down what you found
+11. Write down what you found
    teapot flows note 412 'token is reflected in the error page'
 
-15. See what a delete would remove, then delete (off a terminal it needs --yes)
+12. See what a delete would remove, then delete (off a terminal it needs --yes)
    teapot flows delete host:ads.example.com --dry-run
 
-16. Find out what an encoded value is
+13. Find out what an encoded value is
    teapot decode eyJ1c2VyIjoiYWxpY2UifQ==
 
-17. Encode a changed value again
+14. Encode a changed value again
    teapot encode '{"user":"bob"}' --as base64

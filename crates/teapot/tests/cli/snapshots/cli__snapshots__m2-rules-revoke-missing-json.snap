@@ -1,0 +1,5 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: "steady(&lab, &shown)"
+---
+{"error":{"code":1,"fix":"teapot rules list","message":"`fixture` is not a rule number or name; there are no rules","reason":"no-such-rule"},"advice":[]}

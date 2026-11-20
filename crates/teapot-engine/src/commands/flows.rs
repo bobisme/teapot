@@ -208,7 +208,7 @@ fn parse_filter(terms: &[String], verb: &str) -> Result<Filter, CommandError> {
     Filter::parse(&source).map_err(|e| filter_error(&source, &e, verb))
 }
 
-fn filter_error(source: &str, error: &ParseError, verb: &str) -> CommandError {
+pub(super) fn filter_error(source: &str, error: &ParseError, verb: &str) -> CommandError {
     let report = error.report(source);
     let mut message = format!(
         "invalid filter at column {}: {}",

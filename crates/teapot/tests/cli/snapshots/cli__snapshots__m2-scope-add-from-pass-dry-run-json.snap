@@ -1,0 +1,5 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: "steady(&lab, &shown)"
+---
+{"added":[{"entry":"app.example.test","flows":0,"path":"/*","status":"would-add","subdomains":false}],"advice":[{"level":"info","type":"dry-run","message":"nothing was added; run the command to add it"},{"level":"info","type":"next","message":"teapot scope add --from-pass","command":"teapot scope add --from-pass"}]}

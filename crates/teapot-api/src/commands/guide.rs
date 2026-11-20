@@ -119,30 +119,60 @@ pub const TOPICS: &[Topic] = &[
                 "teapot proxy capture resume",
             ),
             step("Stop it", "teapot proxy stop"),
-            // M2 (notes/m2-layout.md): one step per new command, under your slot; bn-1c0 regroups them.
-            // bn-2bn: intercept.
+        ],
+    },
+    Topic {
+        name: "intercept",
+        title: "Intercept and edit a request",
+        summary: "pause a request, read it, send it edited or drop it",
+        steps: &[
             step(
-                "Pause the requests to look at",
+                "Intercepting pauses traffic that passes through the proxy; an edit may only send it to hosts in scope",
+                "teapot scope add app.example.test",
+            ),
+            step(
+                "Pause the requests to look at (a filter, as in `flows list`)",
                 "teapot intercept rules add 'host:app.example.test method:POST'",
             ),
-            step("Read the intercept rules", "teapot intercept rules list"),
-            step("Stop pausing on one", "teapot intercept rules remove 1"),
-            step("Is intercepting on", "teapot intercept status"),
-            step("Turn every intercept rule off", "teapot intercept off"),
-            step("And on again", "teapot intercept on"),
             step(
-                "Wait for a paused flow",
+                "Is intercepting on, and what is paused",
+                "teapot intercept status",
+            ),
+            step(
+                "Wait for a paused flow (the client's connection is held until you decide)",
                 "teapot intercept queue list --wait --json",
             ),
             step("Read it whole", "teapot intercept queue show 1 --json"),
             step(
-                "Let it go, edited",
+                "Check an edit first; the flow stays paused",
+                "teapot intercept queue resume 1 --set json:qty=-1 --dry-run --json",
+            ),
+            step(
+                "Let it go, edited (an edit aimed out of scope exits 4 and names the `scope add` fix)",
                 "teapot intercept queue resume 1 --set json:qty=-1",
             ),
-            step("Or drop it", "teapot intercept queue drop 1"),
-            // bn-2us: rules.
+            step("Read what the origin answered", "teapot flows show @last"),
             step(
-                "Change traffic as it passes: add a header to one host's requests",
+                "Or drop a paused flow: the client gets no answer from the origin",
+                "teapot intercept queue drop 1",
+            ),
+            step("Read the intercept rules", "teapot intercept rules list"),
+            step("Stop pausing on one", "teapot intercept rules remove 1"),
+            step("Turn every intercept rule off", "teapot intercept off"),
+            step("And on again", "teapot intercept on"),
+        ],
+    },
+    Topic {
+        name: "rules",
+        title: "Change traffic as it passes",
+        summary: "rewrite headers and bodies automatically with rules, and approve file-reading ones",
+        steps: &[
+            step(
+                "Rules only touch hosts in scope",
+                "teapot scope add example.test --subdomains",
+            ),
+            step(
+                "Add a header to one host's requests",
                 "teapot rules add set-header host:api.example.test 'X-Test: 1'",
             ),
             step(
@@ -152,10 +182,94 @@ pub const TOPICS: &[Topic] = &[
             step("Switch a rule off, or on again", "teapot rules toggle 1"),
             step("Delete a rule", "teapot rules remove 1"),
             step(
-                "A map-local rule reads a file, so you approve it at a terminal",
+                "A map-local rule reads a file, so you approve it at a terminal (level 3: exit 4 elsewhere)",
                 "teapot rules approve fixture",
             ),
             step("Withdraw that approval", "teapot rules revoke fixture"),
+        ],
+    },
+    Topic {
+        name: "replay",
+        title: "Replay with a change and compare",
+        summary: "send a captured request again with one value changed, then diff the two",
+        steps: &[
+            step(
+                "Replays are originated traffic: the target must be in scope",
+                "teapot scope add app.example.test",
+            ),
+            step(
+                "Find a flow worth trying",
+                "teapot flows list host:app.example.test method:POST --limit 5",
+            ),
+            step("Read it", "teapot flows show 412"),
+            step(
+                "Check what it would send, what scope says (`would_refuse`) and what it would cost; nothing is sent",
+                "teapot flows replay 412 --set json:items[0].qty=-1 --dry-run --json",
+            ),
+            step(
+                "Send it with one value changed; the new flow's parent is 412",
+                "teapot flows replay 412 --set json:items[0].qty=-1",
+            ),
+            step("See what changed", "teapot flows diff 412 @last"),
+            step(
+                "Or send the stored bytes exactly, uncorrected",
+                "teapot flows replay 412 --as-sent",
+            ),
+            step(
+                "A request that was never captured: preview it",
+                "teapot requests send POST https://app.example.test/api/items --body '{\"qty\":1}' --dry-run",
+            ),
+            step(
+                "Send it (scope and the pass still decide; exit 2 `outcome-unknown` means bytes were written and no answer came, and it is never sent again)",
+                "teapot requests send POST https://app.example.test/api/items --body '{\"qty\":1}'",
+            ),
+            step("Compare the two sends", "teapot flows diff @-1 @last"),
+        ],
+    },
+    Topic {
+        name: "refused",
+        title: "Why was my request refused",
+        summary: "read a refusal, fix it with the command it names, and lift a stop",
+        steps: &[
+            step(
+                "An empty scope refuses everything: exit 4, and the error names the fix",
+                "teapot requests send GET https://app.example.test/health",
+            ),
+            step("What is in scope", "teapot scope list"),
+            step(
+                "The fix it names: put the host in scope",
+                "teapot scope add app.example.test",
+            ),
+            step(
+                "Preview a send: `would_refuse` says what scope would answer, and nothing is sent",
+                "teapot requests send GET https://app.example.test/health --dry-run",
+            ),
+            step(
+                "Scope is not the pass: would the pass allow that destination, and if not why",
+                "teapot pass check app.example.test:443",
+            ),
+            step(
+                "Take the names the pass lists, after reviewing them with --dry-run",
+                "teapot scope add --from-pass --dry-run",
+            ),
+            step("Then add them", "teapot scope add --from-pass"),
+            step(
+                "Everything refused after a stop (revoked pass, window end, operator): the engine's state",
+                "teapot proxy status --json",
+            ),
+            step(
+                "Halt every job and all traffic teapot sends, at once",
+                "teapot stop --json",
+            ),
+            step(
+                "After a pass stop: fix the pass (re-attach a valid one), then lift the stop; resume refuses while the pass is still revoked or expired",
+                "teapot resume",
+            ),
+            step(
+                "Take one entry out of scope again",
+                "teapot scope remove app.example.test",
+            ),
+            step("Or empty the scope", "teapot scope clear"),
         ],
     },
     Topic {
@@ -190,22 +304,6 @@ pub const TOPICS: &[Topic] = &[
             step(
                 "The shape of what `flows list --json` prints",
                 "teapot schema flows list --json",
-            ),
-            // M2 (notes/m2-layout.md): one step per new command, under your slot; bn-1c0 regroups them.
-            // bn-21q: flows replay.
-            step(
-                "Send a flow again with one value changed (needs the engine)",
-                "teapot flows replay 412 --set json:items[0].qty=-1",
-            ),
-            // bn-2tc: requests send.
-            step(
-                "Send a request that was never captured (scope and the pass still decide)",
-                "teapot requests send POST https://app.example.test/api/items --body '{\"qty\":1}'",
-            ),
-            // bn-1w9: flows diff.
-            step(
-                "Compare two flows, such as a flow and its replay",
-                "teapot flows diff 412 431",
             ),
             // bn-24ts: flows values.
             step(
@@ -273,31 +371,6 @@ pub const TOPICS: &[Topic] = &[
                 "Detach the pass (refused while the policy is locked)",
                 "teapot pass detach --yes",
             ),
-            // M2 (notes/m2-layout.md): one step per new command, under your slot; bn-1c0 regroups them.
-            // bn-3hf: scope.
-            step(
-                "Put a host and its subdomains in scope, so teapot may send to them",
-                "teapot scope add example.com --subdomains",
-            ),
-            step(
-                "Take the names the attached pass lists, after reviewing them",
-                "teapot scope add --from-pass --dry-run",
-            ),
-            step("What is in scope", "teapot scope list"),
-            step(
-                "Take one entry out",
-                "teapot scope remove example.com --subdomains",
-            ),
-            step("Empty the scope", "teapot scope clear"),
-            // bn-1ih: stop, resume.
-            step(
-                "Halt every job and all traffic teapot sends, at once",
-                "teapot stop --json",
-            ),
-            step(
-                "After a revoked pass is lifted, let originated traffic go again",
-                "teapot resume",
-            ),
         ],
     },
     Topic {
@@ -357,7 +430,6 @@ pub const TOPICS: &[Topic] = &[
                 "Anything that changes state can be previewed",
                 "teapot config set proxy.port 9090 --dry-run",
             ),
-            // M2 (notes/m2-layout.md): one step per new command, under your slot; bn-1c0 regroups them.
             // bn-1nb: clients (provisional).
             step(
                 "Act on what a person selected in the TUI (@sel; name the TUI when several are attached)",

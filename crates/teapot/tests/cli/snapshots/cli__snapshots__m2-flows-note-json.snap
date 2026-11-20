@@ -1,0 +1,5 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: "steady(&lab, &shown)"
+---
+{"noted":{"flow":1,"note":"token is reflected","previous":null},"advice":[{"level":"info","type":"next","message":"teapot flows show 1","command":"teapot flows show 1"}]}

@@ -1,0 +1,6 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: "steady(&lab, &shown)"
+---
+app.example.test  -  /*  added  false
+Next: teapot scope list

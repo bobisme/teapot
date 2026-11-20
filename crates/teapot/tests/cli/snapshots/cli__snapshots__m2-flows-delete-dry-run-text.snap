@@ -1,0 +1,14 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: "steady(&lab, &shown)"
+---
+blobs_removed  0
+bytes_freed    0
+collection     not-run
+count          1
+deleted        0
+dry_run        true
+files_removed  0
+flows          [1]
+truncated      false
+Note: 1 flow(s) would be deleted; nothing was  teapot flows delete 1 --yes

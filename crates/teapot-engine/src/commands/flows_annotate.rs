@@ -50,11 +50,11 @@ use teapot_store::config::budget::BudgetConfig;
 use teapot_store::delete::{self, Collection, DELETE_MAX, DeleteError, DeleteReport};
 use teapot_store::lock::{EngineLock, LockError};
 use teapot_store::open::{self, OpenError};
-use teapot_store::query::{FlowReader, ListOptions, QueryError};
-use teapot_store::selector::{self, Selector, SelectorError};
+use teapot_store::query::{FlowReader, ListOptions};
+use teapot_store::selector::{self, Selector};
 
 use super::Offline;
-use super::flows::open_reader;
+use super::flows::{filter_error, open_reader, query_error, selector_error, shell_word};
 use super::projects::{ProjectCtx, existing};
 use crate::engine::EngineCtx;
 
@@ -143,30 +143,6 @@ fn blob_error(error: &BlobError) -> CommandError {
     CommandError::system("blob-store", error.to_string()).with_fix("teapot projects verify")
 }
 
-fn query_error(error: QueryError) -> CommandError {
-    match error {
-        QueryError::Open(OpenError::NotFound { .. }) => {
-            CommandError::usage("no-project", error.to_string()).with_fix("teapot projects init")
-        }
-        other => CommandError::system("store-unreadable", other.to_string())
-            .with_fix("teapot projects verify"),
-    }
-}
-
-fn selector_error(error: &SelectorError, verb: &str) -> CommandError {
-    match error {
-        SelectorError::Invalid(_) => CommandError::usage("invalid-selector", error.to_string())
-            .with_fix(format!("teapot flows {verb} @last")),
-        SelectorError::NoSuchFlow(_) | SelectorError::NotEnoughFlows { .. } => {
-            CommandError::usage("no-such-flow", error.to_string()).with_fix("teapot flows list")
-        }
-        SelectorError::NeedsTui => {
-            CommandError::usage("needs-tui", error.to_string()).with_fix("teapot flows list")
-        }
-        SelectorError::Sqlite(_) => CommandError::system("store-unreadable", error.to_string()),
-    }
-}
-
 fn annotate_error(error: &AnnotateError) -> CommandError {
     match error {
         AnnotateError::NoSuchFlow(_) => {
@@ -214,38 +190,14 @@ fn delete_error(error: &DeleteError) -> CommandError {
 
 // ---- Naming flows -------------------------------------------------------------
 
+/// `text` quoted for a POSIX shell (shared with `flows list`: one rule).
 fn words(text: &str) -> String {
-    let plain = !text.is_empty()
-        && text.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(
-                    b,
-                    b'-' | b'_' | b'.' | b'/' | b':' | b'@' | b',' | b'=' | b'+' | b'%'
-                )
-        });
-    if plain {
-        text.to_owned()
-    } else {
-        format!("'{}'", text.replace('\'', r"'\''"))
-    }
+    shell_word(text)
 }
 
+/// Parses a filter: the error is the one `flows list` gives.
 fn parse_filter(source: &str, verb: &str) -> Result<Filter, CommandError> {
-    Filter::parse(source).map_err(|error| {
-        let report = error.report(source);
-        let mut message = format!(
-            "invalid filter at column {}: {}",
-            report.column, report.message
-        );
-        if let Some(suggestion) = &report.suggestion {
-            let _ = write!(message, "; did you mean `{suggestion}`?");
-        }
-        if let Some(help) = &report.help {
-            let _ = write!(message, " ({help})");
-        }
-        CommandError::usage("invalid-filter", message)
-            .with_fix(format!("teapot flows {verb} --help"))
-    })
+    Filter::parse(source).map_err(|error| filter_error(source, &error, verb))
 }
 
 /// The selectors in `target` when every comma-separated word is one.

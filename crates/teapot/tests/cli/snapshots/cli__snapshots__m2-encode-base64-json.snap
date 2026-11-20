@@ -1,0 +1,5 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: "steady(&lab, &shown)"
+---
+{"encoded":{"bytes_in":14,"bytes_out":20,"format":"base64","output":"eyJ1c2VyIjoiYm9iIn0="},"advice":[]}

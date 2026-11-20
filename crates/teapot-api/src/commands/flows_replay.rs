@@ -283,7 +283,8 @@ impl Command for FlowsReplay {
              (truncated, interrupted, or an incomplete import) is refused rather \
              than sent as another request. Once a byte is written a lost answer is \
              never resent: the flow is tagged outcome-unknown. --dry-run prints the \
-             request, the scope verdict and the units needed against units left, \
+             request, the scope verdict (`would_refuse`, with the `scope add` fix) \
+             and the units needed against units left, \
              and sends and counts nothing (the pass is checked when it is sent: \
              teapot pass check). The global --raw prints the output unescaped. Needs a running engine.",
         )
@@ -315,6 +316,10 @@ impl Command for FlowsReplay {
             ),
             Example::new("Three copies, units reserved first", "teapot flows replay 412 --times 3"),
             Example::new("The stored bytes, exactly", "teapot flows replay 412 --as-sent"),
+            Example::new(
+                "Exact bytes from a file, to the flow's destination",
+                "teapot flows replay 412 --raw-file ./smuggle.http",
+            ),
             Example::new(
                 "A whole edited request from a file (`-` reads standard input)",
                 "teapot flows replay 412 --request ./edited.http",

@@ -1,0 +1,26 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: text
+---
+Change traffic as it passes
+
+1. Rules only touch hosts in scope
+   teapot scope add example.test --subdomains
+
+2. Add a header to one host's requests
+   teapot rules add set-header host:api.example.test 'X-Test: 1'
+
+3. See the rules in run order, with the flows each matched
+   teapot rules list
+
+4. Switch a rule off, or on again
+   teapot rules toggle 1
+
+5. Delete a rule
+   teapot rules remove 1
+
+6. A map-local rule reads a file, so you approve it at a terminal (level 3: exit 4 elsewhere)
+   teapot rules approve fixture
+
+7. Withdraw that approval
+   teapot rules revoke fixture

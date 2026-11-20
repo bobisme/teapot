@@ -4,6 +4,10 @@ expression: "stdout(&teapot(&[\"guide\"]))"
 ---
 start         make a project, check that teapot can run here, learn the commands
 capture       trust the CA, start the engine, send traffic through it, stop it
+intercept     pause a request, read it, send it edited or drop it
+rules         rewrite headers and bodies automatically with rules, and approve file-reading ones
+replay        send a captured request again with one value changed, then diff the two
+refused       read a refusal, fix it with the command it names, and lift a stop
 inspect       find flows, read one, follow new ones, take them elsewhere
 limits        attach a pass, pin names, check what a target would be allowed
 housekeeping  change settings, back a project up and verify it, replace the CA

@@ -1,0 +1,10 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: "steady(&lab, &shown)"
+---
+cancelled   []
+generation  0
+latched     -
+reason      operator
+running     false
+Note: no engine runs for this project; nothing to stop

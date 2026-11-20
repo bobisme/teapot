@@ -1,0 +1,5 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: "steady(&lab, &shown)"
+---
+{"tagged":{"action":"remove","added":0,"count":1,"flows":[1],"removed":1,"tags":["todo"],"truncated":false},"advice":[{"level":"info","type":"next","message":"teapot flows list tag:todo","command":"teapot flows list tag:todo"}]}
