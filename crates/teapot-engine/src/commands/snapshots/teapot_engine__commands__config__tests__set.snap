@@ -16,6 +16,6 @@ expression: "shape(&dir, &changed)"
     "path": "<dir>/.teapot/config.toml",
     "previous": null,
     "saved": true,
-    "value": 8
+    "value": 512
   }
 }

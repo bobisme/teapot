@@ -643,8 +643,8 @@ mod tests {
         let config = dir.join(".teapot/config.toml");
         let before = fs::read_to_string(&config).expect("config");
 
-        let changed = set(&dir, "budget.max-store-mib", "8").expect("set");
-        assert_eq!(changed.value["value"], 8);
+        let changed = set(&dir, "budget.max-store-mib", "512").expect("set");
+        assert_eq!(changed.value["value"], 512);
         assert_eq!(changed.value["saved"], true);
         insta::assert_snapshot!("set", shape(&dir, &changed));
         set(&dir, "log.level", "debug").expect("text");
@@ -668,7 +668,7 @@ mod tests {
 
         let removed =
             call(&dir, "config.unset", json!({"key": "budget.max-store-mib"})).expect("unset");
-        assert_eq!(removed.value["previous"], 8);
+        assert_eq!(removed.value["previous"], 512);
         let got = call(&dir, "config.get", json!({"key": "budget.max-store-mib"})).expect("get");
         assert_eq!(
             (got.value["set"].clone(), got.value["value"].clone()),
@@ -833,6 +833,49 @@ mod tests {
         assert_eq!(
             set(&dir, "log.level", "info").expect_err("same").reason(),
             "config-invalid"
+        );
+    }
+
+    #[test]
+    fn an_out_of_range_value_is_refused_naming_the_range_and_changes_nothing() {
+        let (_tmp, dir) = project();
+        let config = dir.join(".teapot/config.toml");
+        let before = fs::read(&config).expect("config");
+        for (key, value, range) in [
+            ("budget.warn-percent", "5", "must be between 50 and 99"),
+            ("proxy.workers", "0", "is out of range; use 1 to 256"),
+        ] {
+            let err = set(&dir, key, value).expect_err(key);
+            assert_eq!((err.exit(), err.reason()), (Exit::Usage, "invalid-value"));
+            assert!(err.message().contains(key), "{}", err.message());
+            assert!(err.message().contains(range), "{}", err.message());
+            assert_eq!(fs::read(&config).expect("config"), before, "{key}");
+        }
+        // Dry run refuses it too.
+        let err = call(
+            &dir,
+            "config.set",
+            json!({"key": "budget.warn-percent", "value": "5", "dry_run": true}),
+        )
+        .expect_err("dry");
+        assert_eq!(err.reason(), "invalid-value");
+    }
+
+    #[test]
+    fn a_hand_edited_out_of_range_value_is_reported_by_reload_as_start_up_would() {
+        let (_tmp, dir) = project();
+        let config = dir.join(".teapot/config.toml");
+        fs::write(&config, "[budget]\nwarn-percent = 5\n").expect("write");
+        let err = call(&dir, "config.reload", json!({})).expect_err("invalid");
+        assert_eq!((err.exit(), err.reason()), (Exit::Usage, "config-invalid"));
+        // Engine start reports `Config::load`'s error, as this one does.
+        let start = teapot_store::config::Config::load(&config).expect_err("invalid");
+        assert_eq!(err.message(), start.to_string());
+        assert!(
+            err.message()
+                .contains("budget.warn-percent must be between 50 and 99"),
+            "{}",
+            err.message()
         );
     }
 

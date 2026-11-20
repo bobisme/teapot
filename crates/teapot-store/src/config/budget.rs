@@ -47,6 +47,10 @@ pub struct Budget {
 
 impl Section for Budget {
     const NAME: &'static str = "budget";
+
+    fn check_range(&self) -> Result<(), String> {
+        self.resolve().map(drop).map_err(|e| e.to_string())
+    }
 }
 
 /// A value in section `budget` that cannot work.

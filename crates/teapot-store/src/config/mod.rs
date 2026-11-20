@@ -25,6 +25,10 @@
 //!
 //! impl Section for Example {
 //!     const NAME: &'static str = "example";
+//!
+//!     fn check_range(&self) -> Result<(), String> {
+//!         Ok(()) // nothing here has a range
+//!     }
 //! }
 //! ```
 //!
@@ -86,6 +90,21 @@ pub const MAX_CONFIG_LEN: u64 = 1024 * 1024;
 pub trait Section: Serialize + DeserializeOwned + Default {
     /// The top-level key.
     const NAME: &'static str;
+
+    /// Checks the value is inside the ranges its keys allow, by calling the
+    /// section's own `resolve()`-style step (the single source of the
+    /// ranges). The message names the key and the valid range. It runs on
+    /// every [`Config::validate`], so `config set`, `config reload` and engine
+    /// start refuse the same value with the same words.
+    ///
+    /// Only what needs no context is checked here: a path relative to the
+    /// project directory, or anything about the disk or network, stays a
+    /// check at engine start.
+    ///
+    /// # Errors
+    ///
+    /// The message of the section's range error.
+    fn check_range(&self) -> Result<(), String>;
 }
 
 /// A registered section: its name and a check that a value parses as it.
@@ -119,11 +138,11 @@ pub const fn entry<S: Section>() -> SectionEntry {
 }
 
 fn check_value<S: Section>(value: &toml::Value) -> Result<(), String> {
-    value
+    let section = value
         .clone()
         .try_into::<S>()
-        .map(drop)
-        .map_err(|e| e.message().to_owned())
+        .map_err(|e| e.message().to_owned())?;
+    section.check_range()
 }
 
 /// Every section `config.toml` may hold. One line per section, added by the
@@ -473,6 +492,13 @@ mod tests {
 
     impl Section for Example {
         const NAME: &'static str = "example";
+
+        fn check_range(&self) -> Result<(), String> {
+            match self.max_connections {
+                Some(0) => Err("example.max-connections must be between 1 and 4096".to_owned()),
+                _ => Ok(()),
+            }
+        }
     }
 
     /// A section whose value is not a table: a top-level array.
@@ -482,6 +508,10 @@ mod tests {
 
     impl Section for IgnoreList {
         const NAME: &'static str = "ignore-hosts";
+
+        fn check_range(&self) -> Result<(), String> {
+            Ok(())
+        }
     }
 
     static REGISTRY: &[SectionEntry] = &[entry::<Example>(), entry::<IgnoreList>()];
@@ -642,5 +672,43 @@ listen = \"127.0.0.1:8080\"
             Example::default()
         );
         assert!(config.to_text().contains("ignore-hosts"));
+    }
+
+    #[test]
+    fn out_of_range_values_are_refused_naming_key_and_range() {
+        let cases = [
+            ("[proxy]\nworkers = 0\n", "workers = 0", "1 to 256"),
+            (
+                "[budget]\nwarn-percent = 5\n",
+                "budget.warn-percent",
+                "between 50 and 99",
+            ),
+            (
+                "[writer]\nbatch-records = 0\n",
+                "writer.batch-records",
+                "at least 1",
+            ),
+            (
+                "[log]\nkeep-files = 99\n",
+                "log.keep-files",
+                "between 1 and 20",
+            ),
+        ];
+        for (text, key, range) in cases {
+            let err = Config::parse_with(Path::new("c.toml"), text, SECTIONS).expect_err(text);
+            let message = err.to_string();
+            assert!(matches!(err, ConfigError::Section { .. }), "{message}");
+            assert!(
+                message.contains(key) && message.contains(range),
+                "{message}"
+            );
+        }
+        // The same check refuses an edit before it is saved.
+        let mut config = Config::parse_with(Path::new("c.toml"), "", SECTIONS).expect("parse");
+        config.document_mut()["budget"]["warn-percent"] = toml_edit::value(5);
+        assert!(config.validate().is_err());
+        // Sections whose ranges need context validate their types only.
+        let text = "[pass]\npath = \"../elsewhere.toml\"\n[hosts]\n\"a.test\" = \"10.0.0.1\"\n";
+        Config::parse_with(Path::new("c.toml"), text, SECTIONS).expect("valid");
     }
 }

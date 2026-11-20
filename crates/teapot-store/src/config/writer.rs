@@ -42,6 +42,10 @@ pub struct Writer {
 
 impl Section for Writer {
     const NAME: &'static str = "writer";
+
+    fn check_range(&self) -> Result<(), String> {
+        self.resolve().map(drop).map_err(|e| e.to_string())
+    }
 }
 
 /// A value in section `writer` that cannot work.

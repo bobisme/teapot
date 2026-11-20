@@ -77,6 +77,10 @@ pub struct Log {
 
 impl Section for Log {
     const NAME: &'static str = "log";
+
+    fn check_range(&self) -> Result<(), String> {
+        self.resolve().map(drop).map_err(|e| e.to_string())
+    }
 }
 
 /// A value in section `log` that cannot work.

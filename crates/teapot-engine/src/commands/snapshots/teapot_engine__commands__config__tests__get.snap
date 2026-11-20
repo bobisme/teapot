@@ -7,6 +7,6 @@ expression: "shape(&dir, &got)"
   "setting": {
     "key": "budget.max-store-mib",
     "set": true,
-    "value": 8
+    "value": 512
   }
 }
