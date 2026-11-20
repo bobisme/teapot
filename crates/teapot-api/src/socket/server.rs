@@ -30,6 +30,26 @@
 //! bounded queue and are dropped, with a `gap` frame, when the client falls
 //! behind. A bad frame closes that connection only.
 //!
+//! # Shutdown (bn-e4pn)
+//!
+//! When `shutdown` completes the server drains before it closes:
+//!
+//! 1. It stops taking work. A connection that is not running a request (in
+//!    the handshake, or between requests) is sent an `engine-stopping` error
+//!    frame and closed; a connection accepted from now on gets the same and
+//!    is closed. A request already running is left to finish.
+//! 2. The engine has already told its streaming handlers to end (it closes
+//!    the event bus before it stops the server), so each request in flight
+//!    writes its last items and its `done` frame, then its connection gets
+//!    the `engine-stopping` frame and closes.
+//! 3. It waits for every connection to close, up to
+//!    [`ServerConfig::drain_timeout`] on the runtime's clock (virtual time
+//!    under the lab runtime). A client that does not read, or a handler that
+//!    does not end, cannot hold the stop longer than that.
+//! 4. Connections still open at the deadline are cancelled and counted
+//!    ([`ServeReport::cut_off`]); they get [`ServerConfig::shutdown_grace`]
+//!    to unwind. Then the listener closes and the socket file is removed.
+//!
 //! # Cancellation
 //!
 //! The runtime does not notice a client that goes away (spike 1), so while a
@@ -53,6 +73,8 @@ use asupersync::Cx;
 use asupersync::cx::ChildRegionSpec;
 use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
 use asupersync::net::unix::{UnixListener, UnixStream};
+use asupersync::signal::{ShutdownController, ShutdownReceiver};
+use asupersync::sync::Notify;
 use asupersync::types::CancelReason;
 use serde_json::Value;
 use thiserror::Error;
@@ -90,8 +112,22 @@ pub struct ServerConfig {
     /// Bytes of streamed items queued for a slow client before items are
     /// dropped.
     pub max_queued_bytes: usize,
-    /// Time given to connection tasks to stop when the server shuts down.
+    /// Time, after shutdown is asked for, that requests already running get
+    /// to write their reply and their connections to close, before the
+    /// rest are cancelled. On the runtime's clock.
+    pub drain_timeout: Duration,
+    /// Time given to connection tasks to unwind once cancelled, after the
+    /// drain.
     pub shutdown_grace: Duration,
+}
+
+/// How the server's drain ended.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ServeReport {
+    /// Connections still open when [`ServerConfig::drain_timeout`] passed,
+    /// which were cancelled: a client that stopped reading, or a command
+    /// that did not end when the engine stopped.
+    pub cut_off: usize,
 }
 
 impl Default for ServerConfig {
@@ -103,6 +139,10 @@ impl Default for ServerConfig {
             write_timeout: Duration::from_secs(30),
             max_queued_items: 1024,
             max_queued_bytes: 8 << 20,
+            // Well inside playpen's 3 s from SIGTERM to SIGKILL, with the
+            // proxy's own grace (bn-wzw); a handler told to end needs
+            // milliseconds.
+            drain_timeout: Duration::from_millis(1000),
             shutdown_grace: Duration::from_secs(3),
         }
     }
@@ -271,8 +311,10 @@ impl ControlServer {
     }
 
     /// Serves until `shutdown` completes or the calling task is cancelled,
-    /// then cancels every connection, waits up to
-    /// [`ServerConfig::shutdown_grace`] for them, and removes the socket.
+    /// then drains (see the module documentation): requests in flight get
+    /// their reply, up to [`ServerConfig::drain_timeout`]; what is left is
+    /// cancelled and given [`ServerConfig::shutdown_grace`]; the socket is
+    /// removed last.
     ///
     /// # Errors
     ///
@@ -286,7 +328,7 @@ impl ControlServer {
         now: UtcNow,
         config: ServerConfig,
         shutdown: S,
-    ) -> Result<(), ServerError>
+    ) -> Result<ServeReport, ServerError>
     where
         C: Send + Sync + 'static,
         S: Future<Output = ()>,
@@ -306,7 +348,8 @@ impl ControlServer {
             .unwrap_or_default(),
             identity: self.identity.clone(),
             config,
-            active: Arc::new(AtomicUsize::new(0)),
+            conns: Arc::new(Connections::default()),
+            stopping: ShutdownController::new(),
             next_conn: AtomicU64::new(1),
         });
         let uid = own_uid();
@@ -342,7 +385,7 @@ impl ControlServer {
                 // Say nothing to a stranger; just close.
                 continue;
             }
-            let Some(slot) = Slot::take(&shared.active, shared.config.max_connections) else {
+            let Some(slot) = Slot::take(&shared.conns, shared.config.max_connections) else {
                 refuse_busy(&stream);
                 continue;
             };
@@ -356,12 +399,82 @@ impl ControlServer {
                 break Ok(());
             }
         };
+        let cut_off = drain(
+            cx,
+            &self.listener,
+            (&shared.stopping, &shared.conns),
+            shared.config.drain_timeout,
+            uid,
+        )
+        .await;
         let _ = region.cancel(CancelReason::user("control socket shut down"));
         let _ = region.close_within(shared.config.shutdown_grace).await;
         drop(self.listener);
         drop(self.guard);
-        result
+        result.map(|()| ServeReport { cut_off })
     }
+}
+
+/// What ended a wait of the drain.
+enum DrainStep {
+    /// Every connection has closed.
+    Quiet,
+    /// The drain deadline passed.
+    Deadline,
+    /// A connection arrived meanwhile.
+    Accepted(io::Result<UnixStream>),
+}
+
+/// Tells every connection to stop taking requests, refuses new ones, and
+/// waits for the open ones to close, up to the drain deadline. Returns the
+/// number still open at the deadline.
+async fn drain(
+    cx: &Cx,
+    listener: &UnixListener,
+    (stopping, conns): (&ShutdownController, &Connections),
+    timeout: Duration,
+    uid: u32,
+) -> usize {
+    stopping.shutdown();
+    let mut quiet = pin!(conns.changed.wait_until(|| conns.open() == 0));
+    let mut deadline = pin!(asupersync::time::sleep(cx.now(), timeout));
+    let mut accepting = true;
+    loop {
+        let step = poll_fn(|tcx| {
+            if quiet.as_mut().poll(tcx).is_ready() {
+                return Poll::Ready(DrainStep::Quiet);
+            }
+            if deadline.as_mut().poll(tcx).is_ready() {
+                return Poll::Ready(DrainStep::Deadline);
+            }
+            if accepting && let Poll::Ready(r) = listener.poll_accept(tcx) {
+                return Poll::Ready(DrainStep::Accepted(r.map(|(s, _)| s)));
+            }
+            Poll::Pending
+        })
+        .await;
+        match step {
+            DrainStep::Quiet => return 0,
+            DrainStep::Deadline => return conns.open(),
+            DrainStep::Accepted(Ok(stream)) => {
+                if peer_cred(&stream).is_ok_and(|(peer, _)| check_peer(peer, uid).is_ok()) {
+                    refuse(&stream, &stopping_error());
+                }
+            }
+            // Do not spin on a listener that fails; the deadline still comes.
+            DrainStep::Accepted(Err(_)) => accepting = false,
+        }
+    }
+}
+
+/// The frame a connection gets when the engine stops while it waits for a
+/// request.
+fn stopping_error() -> CommandError {
+    CommandError::system(
+        reason::ENGINE_STOPPING,
+        "the engine is stopping; it takes no more requests",
+    )
+    .with_fix("teapot proxy status")
 }
 
 /// The uid and pid of the connecting process (`SO_PEERCRED`, recorded by the
@@ -384,15 +497,20 @@ fn is_transient_accept_error(e: &io::Error) -> bool {
     ) || matches!(e.raw_os_error(), Some(23 | 24 | 105))
 }
 
-/// Tells a client over the connection limit why, without waiting: the frame
-/// is small and the socket buffer is empty.
+/// Tells a client over the connection limit why, without waiting.
 fn refuse_busy(stream: &UnixStream) {
-    use std::io::Write as _;
     let error = CommandError::system(
         reason::TOO_MANY_CONNECTIONS,
         "the engine already serves its maximum number of control connections",
     );
-    if let Ok(frame) = encode(&ServerFrame::error(None, &error), MAX_SERVER_FRAME) {
+    refuse(stream, &error);
+}
+
+/// Sends `error` to a client just accepted and lets the stream close,
+/// without waiting: the frame is small and the socket buffer is empty.
+fn refuse(stream: &UnixStream, error: &CommandError) {
+    use std::io::Write as _;
+    if let Ok(frame) = encode(&ServerFrame::error(None, error), MAX_SERVER_FRAME) {
         let mut socket = stream.as_std();
         let _ = socket.write(&frame);
     }
@@ -405,27 +523,46 @@ struct Shared<C> {
     welcome: Vec<u8>,
     identity: EngineIdentity,
     config: ServerConfig,
-    active: Arc<AtomicUsize>,
+    conns: Arc<Connections>,
+    /// Set when the server starts to drain: connections take no more
+    /// requests.
+    stopping: ShutdownController,
     next_conn: AtomicU64,
 }
 
+/// The open connections: how many, and a notice each time one closes (the
+/// drain waits for none).
+#[derive(Default)]
+struct Connections {
+    open: AtomicUsize,
+    changed: Notify,
+}
+
+impl Connections {
+    fn open(&self) -> usize {
+        self.open.load(Ordering::Acquire)
+    }
+}
+
 /// One of the `max_connections` places; given back on drop.
-struct Slot(Arc<AtomicUsize>);
+struct Slot(Arc<Connections>);
 
 impl Slot {
-    fn take(active: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
-        active
+    fn take(conns: &Arc<Connections>, max: usize) -> Option<Self> {
+        conns
+            .open
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < max).then_some(n + 1)
             })
             .ok()?;
-        Some(Self(Arc::clone(active)))
+        Some(Self(Arc::clone(conns)))
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.0.open.fetch_sub(1, Ordering::AcqRel);
+        self.0.changed.notify_waiters();
     }
 }
 
@@ -437,15 +574,18 @@ enum ReadEnd {
     Timeout,
     /// The bytes broke the frame bound.
     Frame(FrameError),
+    /// The server is draining: no more requests.
+    Stopping,
 }
 
-/// A connection's reading state: its two halves, the frame decoder and the
-/// read buffer.
+/// A connection's reading state: its two halves, the frame decoder, the
+/// read buffer, and the server's drain signal.
 struct Conn<R, W> {
     rd: R,
     wr: W,
     decoder: FrameDecoder,
     scratch: Vec<u8>,
+    stopping: ShutdownReceiver,
 }
 
 /// Reads the hello, answers with the welcome, and checks the hello. `None`
@@ -463,7 +603,7 @@ where
     let config = &shared.config;
     let frame = read_frame(
         cx,
-        &mut conn.rd,
+        (&mut conn.rd, &mut conn.stopping),
         &mut conn.decoder,
         &mut conn.scratch,
         config.handshake_timeout,
@@ -516,6 +656,7 @@ async fn serve_connection<C: Send + Sync + 'static>(
         wr,
         decoder: FrameDecoder::new(MAX_CLIENT_FRAME),
         scratch: vec![0u8; READ_CHUNK],
+        stopping: shared.stopping.subscribe(),
     };
     let config = &shared.config;
     let Some(hello) = handshake(cx, &mut conn, shared).await else {
@@ -530,17 +671,25 @@ async fn serve_connection<C: Send + Sync + 'static>(
         mut wr,
         mut decoder,
         mut scratch,
+        mut stopping,
     } = conn;
 
     loop {
-        let frame =
-            match read_frame(cx, &mut rd, &mut decoder, &mut scratch, config.idle_timeout).await {
-                Ok(frame) => frame,
-                Err(end) => {
-                    close_with(cx, &mut wr, config, None, end).await;
-                    return;
-                }
-            };
+        let frame = match read_frame(
+            cx,
+            (&mut rd, &mut stopping),
+            &mut decoder,
+            &mut scratch,
+            config.idle_timeout,
+        )
+        .await
+        {
+            Ok(frame) => frame,
+            Err(end) => {
+                close_with(cx, &mut wr, config, None, end).await;
+                return;
+            }
+        };
         let request = match decode::<ClientFrame>(&frame, MAX_CLIENT_FRAME) {
             Ok(ClientFrame::Request(r)) => r,
             Ok(ClientFrame::Hello(_)) => {
@@ -611,6 +760,7 @@ async fn close_with<W: AsyncWrite + Unpin>(
             send_error(cx, wr, config, id, &error).await;
         }
         ReadEnd::Frame(e) => send_error(cx, wr, config, id, &e.to_command_error()).await,
+        ReadEnd::Stopping => send_error(cx, wr, config, id, &stopping_error()).await,
     }
 }
 
@@ -629,15 +779,21 @@ async fn send_error<W: AsyncWrite + Unpin>(
 /// Size of each read from a client.
 const READ_CHUNK: usize = 16 * 1024;
 
-/// Reads until the decoder has a whole frame, or `timeout` passes with none.
+/// Reads until the decoder has a whole frame, `timeout` passes with none,
+/// or the server starts to drain (checked first, so a pipelined request is
+/// not started once it has).
 async fn read_frame<R: AsyncRead + Unpin>(
     cx: &Cx,
-    rd: &mut R,
+    (rd, stopping): (&mut R, &mut ShutdownReceiver),
     decoder: &mut FrameDecoder,
     scratch: &mut [u8],
     timeout: Duration,
 ) -> Result<Vec<u8>, ReadEnd> {
+    if stopping.is_shutting_down() {
+        return Err(ReadEnd::Stopping);
+    }
     let mut sleep = pin!(asupersync::time::sleep(cx.now(), timeout));
+    let mut stopped = pin!(stopping.wait());
     loop {
         match decoder.next_frame() {
             Ok(Some(frame)) => return Ok(frame),
@@ -646,15 +802,22 @@ async fn read_frame<R: AsyncRead + Unpin>(
         }
         let read = poll_fn(|tcx| {
             if let Poll::Ready(r) = poll_read(rd, tcx, scratch) {
-                return Poll::Ready(Some(r));
+                return Poll::Ready(Some(Ok(r)));
+            }
+            if stopped.as_mut().poll(tcx).is_ready() {
+                return Poll::Ready(Some(Err(ReadEnd::Stopping)));
             }
             sleep.as_mut().poll(tcx).map(|()| None)
         })
         .await;
-        match read {
+        let read = match read {
             None => return Err(ReadEnd::Timeout),
-            Some(Ok(0) | Err(_)) => return Err(ReadEnd::Gone),
-            Some(Ok(n)) => decoder.push(&scratch[..n]).map_err(ReadEnd::Frame)?,
+            Some(Err(end)) => return Err(end),
+            Some(Ok(read)) => read,
+        };
+        match read {
+            Ok(0) | Err(_) => return Err(ReadEnd::Gone),
+            Ok(n) => decoder.push(&scratch[..n]).map_err(ReadEnd::Frame)?,
         }
     }
 }
