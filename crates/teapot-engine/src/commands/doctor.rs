@@ -1,0 +1,1235 @@
+//! `teapot doctor`: independent checks of the installation.
+//!
+//! Owner: bn-2sw.
+//!
+//! `doctor` is read-only. It changes nothing on disk, starts no engine and
+//! makes no network request. It works with or without an engine: the handler
+//! is stamped on both [`Offline`] and [`EngineCtx`] by [`doctor_handlers!`].
+//!
+//! # Shape
+//!
+//! Each check is a small unit struct behind one trait, [`Check`], and one line
+//! in [`CHECKS`]; a later bone adds its check with one line. A check reads its
+//! surroundings only through a [`DoctorCx`]: the environment (so the data,
+//! state and runtime directories are injected), the working directory, the
+//! clock, and a [`System`] for the facts that come from the machine (kernel,
+//! free disk space, the file-descriptor limit, running `playpen --version`).
+//! Tests build a context over temporary directories and a fake `System`, so
+//! nothing touches the real home.
+//!
+//! A finding is [`Outcome`]: ok, warn or fail with one line of detail and the
+//! fix. `fail` means teapot cannot do something it needs; `warn` means it
+//! works but deserves attention. When any check fails the reply is a failed
+//! gate (exit 3) and still carries every result.
+//!
+//! # Not here
+//!
+//! - `--fix`: every M1 finding is a decision for the owner (modes, a CA, a
+//!   pass file), so nothing is repaired.
+//! - `--target <url>`: M6.
+//! - The browser checks (a Chromium found, its version, and that its sandbox
+//!   starts: renderer seccomp mode and namespaces from `/proc`, plan 9.1)
+//!   need the browser discovery and launcher of bn-1a5. The seam is the
+//!   `bn-1a5` line in [`CHECKS`].
+//! - `playpen doctor --format json` and the verdict on whether enforcement
+//!   will be on: bn-wzw owns the launcher. [`Playpen`] reports presence and
+//!   version only.
+
+use std::ffi::OsStr;
+use std::fs;
+use std::future::{Future, ready};
+use std::io;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use teapot_api::commands::doctor::{CheckStatus, Doctor, DoctorCheck};
+use teapot_api::registry::ClientKind;
+use teapot_api::registry::{CommandError, Handler, NoArgs, Reply};
+use teapot_api::socket::dir::{ProjectKey, SocketPaths};
+use teapot_api::socket::discovery::{Discovered, DiscoveryConfig, LockHolder, discover};
+use teapot_core::dirs::{self, Env};
+use teapot_store::config::Config;
+use teapot_store::config::budget::{Budget, BudgetConfig};
+use teapot_store::config::pass::Pass as PassConfig;
+use teapot_store::config::proxy::{Proxy, ProxySettings};
+use teapot_store::lock::EngineLock;
+use teapot_store::open;
+use teapot_store::project::{Located, ProjectDir};
+use teapot_store::schema;
+
+use super::Offline;
+use crate::ca::authority::CaStore;
+use crate::clock::{SharedClock, SystemClock};
+use crate::engine::EngineCtx;
+use crate::gate::load::{self as pass_load};
+use crate::runtime::{self, ReactorReport, ReactorVerdict, RuntimeError, RuntimeSettings};
+
+const MIB: u64 = 1024 * 1024;
+
+/// Days before the CA's end of validity at which the check starts to warn.
+const CA_WARN_DAYS: i64 = 30;
+
+/// Kernels older than this are not what teapot was tested on.
+const KERNEL_MIN: (u32, u32) = (5, 4);
+
+/// File descriptors one proxied connection can use at its peak: the client's
+/// and the upstream's.
+const FDS_PER_CONNECTION: u64 = 2;
+
+/// Descriptors the engine itself needs beyond its connections (database,
+/// blobs, listeners, logs, the control socket).
+const FDS_HEADROOM: u64 = 128;
+
+/// How long `playpen --version` may take.
+const PLAYPEN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long the engine check waits for a lock holder's socket to appear.
+const ENGINE_GRACE: Duration = Duration::from_millis(500);
+
+// ---- Results ------------------------------------------------------------------
+
+/// What one check found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    /// Ok, warn or fail.
+    pub status: CheckStatus,
+    /// One line.
+    pub detail: String,
+    /// What to do about it; absent for ok.
+    pub fix: Option<String>,
+}
+
+impl Outcome {
+    fn ok(detail: impl Into<String>) -> Self {
+        Self {
+            status: CheckStatus::Ok,
+            detail: one_line(&detail.into()),
+            fix: None,
+        }
+    }
+
+    fn warn(detail: impl Into<String>, fix: impl Into<String>) -> Self {
+        Self {
+            status: CheckStatus::Warn,
+            detail: one_line(&detail.into()),
+            fix: Some(fix.into()),
+        }
+    }
+
+    fn fail(detail: impl Into<String>, fix: impl Into<String>) -> Self {
+        Self {
+            status: CheckStatus::Fail,
+            detail: one_line(&detail.into()),
+            fix: Some(fix.into()),
+        }
+    }
+
+    /// The worst of several findings about one check: the worst status, every
+    /// detail in order, and the first fix of that status.
+    fn worst(parts: &[Self]) -> Self {
+        let status = parts
+            .iter()
+            .map(|p| p.status)
+            .max()
+            .unwrap_or(CheckStatus::Ok);
+        let detail = parts
+            .iter()
+            .map(|p| p.detail.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
+        let fix = parts
+            .iter()
+            .find(|p| p.status == status)
+            .and_then(|p| p.fix.clone());
+        Self {
+            status,
+            detail,
+            fix,
+        }
+    }
+}
+
+/// Text on one line: line breaks become `; ` (a pass file's problems arrive
+/// one per line).
+fn one_line(text: &str) -> String {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    lines.join("; ")
+}
+
+fn shown(path: &Path) -> String {
+    path.display().to_string()
+}
+
+// ---- The machine --------------------------------------------------------------
+
+/// Facts that come from the machine rather than from files under the
+/// injected directories. Tests replace it.
+pub trait System: Sync {
+    /// The operating system: `linux`, `macos`, ...
+    fn os(&self) -> &str;
+
+    /// The kernel release, such as `6.8.0-45-generic`, when it can be read.
+    fn kernel(&self) -> Option<String>;
+
+    /// Bytes available to this user on the file system holding `path`.
+    ///
+    /// # Errors
+    ///
+    /// The `statvfs` error.
+    fn free_bytes(&self, path: &Path) -> io::Result<u64>;
+
+    /// The soft limit on open files; `u64::MAX` when there is none.
+    fn nofile_soft(&self) -> u64;
+
+    /// The first line `exe --version` prints.
+    ///
+    /// # Errors
+    ///
+    /// Why it could not be read.
+    fn version_of(&self, exe: &Path) -> Result<String, String>;
+}
+
+/// This machine.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RealSystem;
+
+impl System for RealSystem {
+    fn os(&self) -> &str {
+        std::env::consts::OS
+    }
+
+    fn kernel(&self) -> Option<String> {
+        let text = fs::read_to_string("/proc/sys/kernel/osrelease").ok()?;
+        Some(text.trim().to_owned()).filter(|t| !t.is_empty())
+    }
+
+    fn free_bytes(&self, path: &Path) -> io::Result<u64> {
+        let stat = rustix::fs::statvfs(path)?;
+        Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+    }
+
+    fn nofile_soft(&self) -> u64 {
+        rustix::process::getrlimit(rustix::process::Resource::Nofile)
+            .current
+            .unwrap_or(u64::MAX)
+    }
+
+    fn version_of(&self, exe: &Path) -> Result<String, String> {
+        let mut child = Command::new(exe)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let stdout = child.stdout.take();
+        let (tx, rx) = mpsc::channel();
+        // The reader and the wait are on their own thread so a program that
+        // hangs costs the timeout, not the command.
+        let handle = std::thread::spawn(move || {
+            let mut text = String::new();
+            if let Some(mut out) = stdout {
+                let mut limited = io::Read::take(&mut out, 4096);
+                let _ = io::Read::read_to_string(&mut limited, &mut text);
+            }
+            let status = child.wait();
+            let _ = tx.send((status, text));
+        });
+        let result = match rx.recv_timeout(PLAYPEN_TIMEOUT) {
+            Ok((Ok(status), text)) if status.success() => text
+                .lines()
+                .next()
+                .map(|l| l.trim().to_owned())
+                .filter(|l| !l.is_empty())
+                .ok_or_else(|| "it printed no version".to_owned()),
+            Ok((Ok(status), _)) => Err(format!("`--version` exited with {status}")),
+            Ok((Err(e), _)) => Err(e.to_string()),
+            // The child is left to the thread; it ends when the program does.
+            Err(_) => return Err("`--version` did not answer in time".to_owned()),
+        };
+        let _ = handle.join();
+        result
+    }
+}
+
+// ---- The context --------------------------------------------------------------
+
+/// Where the reactor result comes from.
+#[derive(Debug, Clone)]
+pub enum ReactorSource {
+    /// Build a runtime and read its reactor, as the engine does at start-up.
+    /// `platform_reactor: false` is `enable_platform_reactor(false)`, which
+    /// gives the timer fallback (tests).
+    Probe {
+        /// Whether to start the platform reactor.
+        platform_reactor: bool,
+    },
+    /// A running engine's own report: building a second runtime inside it
+    /// would tell nothing more.
+    Running(ReactorReport),
+}
+
+/// The engine the check is running inside of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineSelf {
+    /// Its process ID.
+    pub pid: u32,
+    /// Its instance ID.
+    pub instance: String,
+}
+
+/// Everything a check may look at.
+pub struct DoctorCx {
+    /// The environment the directories are worked out from.
+    pub env: Env,
+    /// The working directory, for finding the project.
+    pub cwd: PathBuf,
+    /// `--project`.
+    pub project: Option<PathBuf>,
+    /// A pass file to check first (tests; the command line has no flag for it).
+    pub pass: Option<PathBuf>,
+    /// "Now".
+    pub clock: SharedClock,
+    /// How to learn the reactor.
+    pub reactor: ReactorSource,
+    /// Set when the command runs inside an engine.
+    pub engine: Option<EngineSelf>,
+    /// The CA's location; `None` means the default under the data directory.
+    pub ca_store: Option<CaStore>,
+    /// The machine.
+    pub system: Box<dyn System + Send>,
+}
+
+impl std::fmt::Debug for DoctorCx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DoctorCx")
+            .field("cwd", &self.cwd)
+            .field("project", &self.project)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DoctorCx {
+    /// The project this run is about.
+    fn located(&self) -> Result<Located, teapot_store::project::ProjectError> {
+        teapot_store::project::locate(self.project.as_deref(), &self.cwd, &self.env)
+    }
+
+    /// The project, when it exists.
+    fn existing_project(&self) -> Option<ProjectDir> {
+        self.located()
+            .ok()
+            .map(|l| l.dir)
+            .filter(ProjectDir::exists)
+    }
+
+    /// The settings the other checks measure against: those in `config.toml`,
+    /// or the defaults when the file does not load (the `config` check says so).
+    fn settings(&self) -> Settings {
+        let config = self
+            .existing_project()
+            .and_then(|dir| Config::load(&dir.config_path()).ok());
+        let section = |config: &Config| -> Settings {
+            Settings {
+                budget: config
+                    .section::<Budget>()
+                    .ok()
+                    .and_then(|b| b.resolve().ok())
+                    .unwrap_or_default(),
+                proxy: config
+                    .section::<Proxy>()
+                    .ok()
+                    .and_then(|p| p.settings().ok())
+                    .unwrap_or_default(),
+                pass: config.section::<PassConfig>().unwrap_or_default(),
+            }
+        };
+        config.as_ref().map_or_else(Settings::default, section)
+    }
+}
+
+/// The configured values the checks compare against.
+#[derive(Debug, Default)]
+struct Settings {
+    budget: BudgetConfig,
+    proxy: ProxySettings,
+    pass: PassConfig,
+}
+
+// ---- The checks ---------------------------------------------------------------
+
+/// One independent check.
+pub trait Check: Sync {
+    /// The check's name in the output.
+    fn id(&self) -> &'static str;
+
+    /// Runs it. Never changes anything.
+    fn run(&self, cx: &DoctorCx) -> Outcome;
+}
+
+/// Every check, in the order they are shown. A later bone adds one line.
+pub const CHECKS: &[&dyn Check] = &[
+    &Platform,
+    &Reactor,
+    &Directories,
+    &ConfigFile,
+    &Database,
+    &CertificateAuthority,
+    &EngineState,
+    &PassFile,
+    &Disk,
+    &Playpen,
+    &Descriptors,
+    // bn-1a5: `browser` (Chromium found, its version) and `browser-sandbox`
+    // (the found Chromium starts its sandbox: `Seccomp:` of the renderers'
+    // /proc/<pid>/status, expect 2, and the /proc/<pid>/ns links) go here once
+    // `browser/discover.rs` and the launcher exist.
+];
+
+/// Runs `checks` and returns their results.
+#[must_use]
+pub fn run_checks(cx: &DoctorCx, checks: &[&dyn Check]) -> Vec<DoctorCheck> {
+    checks
+        .iter()
+        .map(|check| {
+            let outcome = check.run(cx);
+            DoctorCheck {
+                id: check.id().to_owned(),
+                status: outcome.status,
+                ok: outcome.status != CheckStatus::Fail,
+                detail: outcome.detail,
+                fix: outcome.fix,
+            }
+        })
+        .collect()
+}
+
+/// The reply for a list of results: exit 3 when any check failed.
+#[must_use]
+pub fn reply(checks: Vec<DoctorCheck>) -> Reply<Vec<DoctorCheck>> {
+    let failed: Vec<&DoctorCheck> = checks
+        .iter()
+        .filter(|c| c.status == CheckStatus::Fail)
+        .collect();
+    let next = failed
+        .iter()
+        .filter_map(|c| c.fix.as_deref())
+        .find(|fix| fix.starts_with("teapot "))
+        .map(str::to_owned);
+    let summary = (!failed.is_empty()).then(|| {
+        let names: Vec<&str> = failed.iter().map(|c| c.id.as_str()).collect();
+        format!("{} check(s) failed: {}", failed.len(), names.join(", "))
+    });
+    let mut reply = Reply::new(checks);
+    if let Some(summary) = summary {
+        reply = reply.fail_gate("checks-failed", summary);
+    }
+    match next {
+        Some(command) => reply.next(command),
+        None => reply,
+    }
+}
+
+// -- platform
+
+/// The operating system and kernel.
+#[derive(Debug, Clone, Copy)]
+pub struct Platform;
+
+impl Check for Platform {
+    fn id(&self) -> &'static str {
+        "platform"
+    }
+
+    fn run(&self, cx: &DoctorCx) -> Outcome {
+        let os = cx.system.os();
+        if os != "linux" {
+            return Outcome::warn(
+                format!("{os}: only Linux is tested, and playpen enforcement is Linux only"),
+                "run teapot on its own gate (`--no-enforce`) or on Linux",
+            );
+        }
+        let Some(kernel) = cx.system.kernel() else {
+            return Outcome::warn(
+                "linux, but the kernel release cannot be read from /proc/sys/kernel/osrelease",
+                "mount /proc",
+            );
+        };
+        match parse_kernel(&kernel) {
+            Some(version) if version >= KERNEL_MIN => Outcome::ok(format!("linux {kernel}")),
+            Some(_) => Outcome::warn(
+                format!(
+                    "linux {kernel} is older than {}.{}, which teapot was not tested on",
+                    KERNEL_MIN.0, KERNEL_MIN.1
+                ),
+                "update the kernel",
+            ),
+            None => Outcome::warn(
+                format!("linux {kernel}: the release is not in major.minor form"),
+                "check `uname -r`",
+            ),
+        }
+    }
+}
+
+/// `6.8.0-45-generic` as `(6, 8)`.
+fn parse_kernel(release: &str) -> Option<(u32, u32)> {
+    let mut parts = release.split(['.', '-', '+']);
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+// -- reactor
+
+/// The I/O reactor asupersync chose.
+#[derive(Debug, Clone, Copy)]
+pub struct Reactor;
+
+impl Check for Reactor {
+    fn id(&self) -> &'static str {
+        "reactor"
+    }
+
+    fn run(&self, cx: &DoctorCx) -> Outcome {
+        let report = match &cx.reactor {
+            ReactorSource::Running(report) => Ok(report.clone()),
+            ReactorSource::Probe { platform_reactor } => {
+                // The runtime is dropped, and its threads stop, before the
+                // result is looked at.
+                runtime::build(RuntimeSettings {
+                    workers: 1,
+                    platform_reactor: *platform_reactor,
+                })
+                .map(|built| built.reactor)
+            }
+        };
+        reactor_outcome(report)
+    }
+}
+
+/// teapot's verdict on a reactor result (see `runtime::check_reactor`).
+fn reactor_outcome(report: Result<ReactorReport, RuntimeError>) -> Outcome {
+    match report {
+        Ok(report) => {
+            let fallback = report
+                .selection_fallback
+                .as_deref()
+                .map_or_else(String::new, |f| format!(" (io_uring not selected: {f})"));
+            match report.verdict {
+                ReactorVerdict::Ready => {
+                    Outcome::ok(format!("the I/O reactor is {}{fallback}", report.backend))
+                }
+                ReactorVerdict::Untested => Outcome::warn(
+                    format!(
+                        "the I/O reactor is {}, which teapot was not tested on{fallback}",
+                        report.backend
+                    ),
+                    "run teapot on Linux",
+                ),
+            }
+        }
+        Err(RuntimeError::FallbackReactor { selection_fallback }) => Outcome::fail(
+            format!(
+                "the I/O reactor is the timer fallback (backend unavailable, selection fallback {selection_fallback}): everything would run, slower, and teapot refuses to start"
+            ),
+            "check that the system allows epoll (a seccomp filter or container policy may block it)",
+        ),
+        Err(other) => Outcome::fail(
+            other.to_string(),
+            "check the system's thread and memory limits",
+        ),
+    }
+}
+
+// -- directories
+
+/// How private a directory must be.
+#[derive(Debug, Clone, Copy)]
+enum Privacy {
+    /// Others must not write; group or other access is a warning.
+    Shared,
+    /// Nobody else may read or write: stored traffic is private.
+    Private,
+}
+
+/// The data, state and runtime directories, and the project's `.teapot/`.
+#[derive(Debug, Clone, Copy)]
+pub struct Directories;
+
+impl Check for Directories {
+    fn id(&self) -> &'static str {
+        "directories"
+    }
+
+    fn run(&self, cx: &DoctorCx) -> Outcome {
+        let uid = rustix::process::getuid().as_raw();
+        let mut parts = Vec::new();
+        let named = [
+            ("data", dirs::data_dir(&cx.env), None),
+            ("state", dirs::state_dir(&cx.env), None),
+            (
+                "runtime",
+                dirs::runtime_dir(&cx.env),
+                dirs::runtime_dir_is_fallback(&cx.env).then_some(
+                    "XDG_RUNTIME_DIR is not set, so the control socket lives under the state directory",
+                ),
+            ),
+        ];
+        for (label, path, note) in named {
+            match path {
+                Ok(path) => {
+                    let mut part = directory(label, &path, uid, Privacy::Shared);
+                    if let (Some(note), CheckStatus::Ok) = (note, part.status) {
+                        part = Outcome::warn(
+                            format!("{} ({note})", part.detail),
+                            "log in through a session that sets XDG_RUNTIME_DIR",
+                        );
+                    }
+                    parts.push(part);
+                }
+                Err(e) => parts.push(Outcome::fail(
+                    format!("{label}: {e}"),
+                    "set HOME (or the XDG variable the message names)",
+                )),
+            }
+        }
+        match cx.located() {
+            Ok(located) if located.dir.exists() => parts.push(directory(
+                "project",
+                located.dir.store(),
+                uid,
+                Privacy::Private,
+            )),
+            Ok(_) => {}
+            Err(e) => parts.push(Outcome::fail(
+                format!("project: {e}"),
+                "use a project of your own: teapot projects init <dir>",
+            )),
+        }
+        Outcome::worst(&parts)
+    }
+}
+
+fn directory(label: &str, path: &Path, uid: u32, privacy: Privacy) -> Outcome {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Outcome::ok(format!(
+                "{label} {} does not exist yet (created on first use)",
+                shown(path)
+            ));
+        }
+        Err(e) => {
+            return Outcome::fail(
+                format!("{label} {} cannot be inspected: {e}", shown(path)),
+                format!("check the permissions of {}", shown(path)),
+            );
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Outcome::fail(
+            format!("{label} {} is a symbolic link", shown(path)),
+            format!("replace the link with a real directory: {}", shown(path)),
+        );
+    }
+    if !meta.is_dir() {
+        return Outcome::fail(
+            format!("{label} {} is not a directory", shown(path)),
+            format!("move {} away", shown(path)),
+        );
+    }
+    let mode = meta.permissions().mode() & 0o7777;
+    if meta.uid() != uid {
+        return Outcome::fail(
+            format!(
+                "{label} {} belongs to uid {}, not you (uid {uid})",
+                shown(path),
+                meta.uid()
+            ),
+            "use a directory of your own",
+        );
+    }
+    let fix = format!("chmod 700 {}", shown(path));
+    let (open_bits, wide) = match privacy {
+        Privacy::Shared => (mode & 0o022, mode & 0o077),
+        Privacy::Private => (mode & 0o077, 0),
+    };
+    if open_bits != 0 {
+        return Outcome::fail(
+            format!(
+                "{label} {} has mode {mode:04o}: other users can get at it",
+                shown(path)
+            ),
+            fix,
+        );
+    }
+    if wide != 0 {
+        return Outcome::warn(
+            format!(
+                "{label} {} has mode {mode:04o}; teapot creates it 0700",
+                shown(path)
+            ),
+            fix,
+        );
+    }
+    Outcome::ok(format!("{label} {} mode {mode:04o}", shown(path)))
+}
+
+// -- config
+
+/// `config.toml` parses and its values are in range.
+#[derive(Debug, Clone, Copy)]
+pub struct ConfigFile;
+
+impl Check for ConfigFile {
+    fn id(&self) -> &'static str {
+        "config"
+    }
+
+    #[allow(
+        clippy::match_same_arms,
+        reason = "the arms bind errors of different types, so they cannot be one pattern"
+    )]
+    fn run(&self, cx: &DoctorCx) -> Outcome {
+        let Some(dir) = cx.existing_project() else {
+            return Outcome::ok("no project here yet, so the defaults apply");
+        };
+        let path = dir.config_path();
+        match Config::load(&path) {
+            Ok(config) => {
+                // `load` checked every section's ranges; resolving the two
+                // that are read at start-up shows the values that will be used.
+                match (
+                    config.section::<Proxy>().map(|p| p.settings()),
+                    config.section::<Budget>().map(|b| b.resolve()),
+                ) {
+                    (Ok(Ok(_)), Ok(Ok(_))) => Outcome::ok(format!("{} is valid", shown(&path))),
+                    (Err(e), _) => Outcome::fail(e.to_string(), config_fix(&path)),
+                    (Ok(Err(e)), _) => Outcome::fail(e.to_string(), config_fix(&path)),
+                    (_, Err(e)) => Outcome::fail(e.to_string(), config_fix(&path)),
+                    (_, Ok(Err(e))) => Outcome::fail(e.to_string(), config_fix(&path)),
+                }
+            }
+            Err(e) => Outcome::fail(e.to_string(), config_fix(&path)),
+        }
+    }
+}
+
+fn config_fix(path: &Path) -> String {
+    format!("edit {}, then run `teapot config reload`", shown(path))
+}
+
+// -- database
+
+/// The project database is a SQLite file of the schema version this build
+/// expects.
+///
+/// It reads the file's 100-byte header and nothing else. Opening the database
+/// with SQLite, even read-only, creates the `-wal` and `-shm` files of a WAL
+/// database, and `doctor` changes nothing on disk. The full check (SQLite's
+/// `integrity_check`, the schema's objects, every blob's hash) reads the whole
+/// store and is `teapot projects verify`.
+#[derive(Debug, Clone, Copy)]
+pub struct Database;
+
+/// Offset of SQLite's `user_version`, which teapot keeps its schema version in.
+const USER_VERSION_OFFSET: usize = 60;
+
+impl Check for Database {
+    fn id(&self) -> &'static str {
+        "database"
+    }
+
+    fn run(&self, cx: &DoctorCx) -> Outcome {
+        let Some(dir) = cx.existing_project() else {
+            return Outcome::ok("no project here yet (`teapot projects init` makes one)");
+        };
+        let path = dir.db_path();
+        let verify = "teapot projects verify";
+        let header = match read_header(&path) {
+            Ok(header) => header,
+            Err(why) => return Outcome::fail(format!("{}: {why}", shown(&path)), verify),
+        };
+        if !header.starts_with(b"SQLite format 3\0") {
+            return Outcome::fail(format!("{} is not a SQLite database", shown(&path)), verify);
+        }
+        let mut raw = [0_u8; 4];
+        raw.copy_from_slice(&header[USER_VERSION_OFFSET..USER_VERSION_OFFSET + 4]);
+        let version = u32::from_be_bytes(raw);
+        match version.cmp(&schema::LATEST) {
+            std::cmp::Ordering::Equal => Outcome::ok(format!(
+                "{} is a SQLite database at schema version {version}; `{verify}` checks it in full",
+                shown(&path)
+            )),
+            std::cmp::Ordering::Greater => Outcome::fail(
+                format!(
+                    "{} has schema version {version}, newer than this teapot's {}",
+                    shown(&path),
+                    schema::LATEST
+                ),
+                "use the teapot that wrote it, or a newer one",
+            ),
+            std::cmp::Ordering::Less => Outcome::warn(
+                format!(
+                    "{} has schema version {version}; this teapot's is {} and the next engine start migrates it",
+                    shown(&path),
+                    schema::LATEST
+                ),
+                "teapot proxy start",
+            ),
+        }
+    }
+}
+
+/// The first 100 bytes of the database file, which must be a regular file.
+fn read_header(path: &Path) -> Result<[u8; 100], String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("is not a regular file".to_owned());
+    }
+    let mut header = [0_u8; 100];
+    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+    io::Read::read_exact(&mut file, &mut header)
+        .map_err(|e| format!("cannot read the header: {e}"))?;
+    Ok(header)
+}
+
+// -- CA
+
+/// The CA is present, loads with safe modes, and is not near its end.
+#[derive(Debug, Clone, Copy)]
+pub struct CertificateAuthority;
+
+impl Check for CertificateAuthority {
+    fn id(&self) -> &'static str {
+        "ca"
+    }
+
+    fn run(&self, cx: &DoctorCx) -> Outcome {
+        let store = match &cx.ca_store {
+            Some(store) => store.clone(),
+            None => match CaStore::default_location(&cx.env) {
+                Ok(store) => store,
+                Err(e) => {
+                    return Outcome::fail(e.to_string(), "set HOME or XDG_DATA_HOME");
+                }
+            },
+        };
+        let absent = |p: PathBuf| {
+            fs::symlink_metadata(p).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        };
+        if absent(store.cert_path()) && absent(store.key_path()) {
+            return Outcome::ok(format!(
+                "no CA in {} yet; the first `teapot proxy start` creates it",
+                shown(store.dir())
+            ));
+        }
+        // `load` refuses a link, a foreign owner, a key readable by others and
+        // a certificate that does not match its key.
+        let ca = match store.load() {
+            Ok(ca) => ca,
+            Err(e) => {
+                return Outcome::fail(e.to_string(), "teapot ca show");
+            }
+        };
+        let now = cx.clock.now_utc();
+        let not_after = ca.not_after();
+        let days = (not_after - now).whole_days();
+        if days < 0 {
+            return Outcome::fail(
+                format!(
+                    "the CA expired on {} ({} days ago); browsers reject everything it signs",
+                    not_after.date(),
+                    -days
+                ),
+                "teapot ca regenerate",
+            );
+        }
+        if days <= CA_WARN_DAYS {
+            return Outcome::warn(
+                format!("the CA expires on {} ({days} days left)", not_after.date()),
+                "teapot ca regenerate",
+            );
+        }
+        Outcome::ok(format!(
+            "the CA loads with safe modes and is valid until {} ({days} days)",
+            not_after.date()
+        ))
+    }
+}
+
+// -- engine
+
+/// Whether an engine holds the project and, if so, whether its control socket
+/// answers.
+#[derive(Debug, Clone, Copy)]
+pub struct EngineState;
+
+impl Check for EngineState {
+    fn id(&self) -> &'static str {
+        "engine"
+    }
+
+    fn run(&self, cx: &DoctorCx) -> Outcome {
+        if let Some(me) = &cx.engine {
+            return Outcome::ok(format!(
+                "this engine (pid {}, instance {}) answered the request",
+                me.pid, me.instance
+            ));
+        }
+        let Some(dir) = cx.existing_project() else {
+            return Outcome::ok("no project here yet, so no engine");
+        };
+        let lock_path = dir.lock_path();
+        let holder = match EngineLock::holder(&lock_path) {
+            Ok(holder) => holder,
+            Err(e) => {
+                return Outcome::fail(
+                    format!("cannot tell whether an engine runs: {e}"),
+                    format!("check the permissions of {}", shown(&lock_path)),
+                );
+            }
+        };
+        let Some(holder) = holder else {
+            // Nobody holds the lock: nothing to ask. (A socket a dead engine
+            // left behind is removed by the next one; finding it would mean
+            // opening the database for the project ID, which creates its
+            // WAL files, and `doctor` changes nothing.)
+            return Outcome::ok("no engine runs for this project");
+        };
+        // An engine runs, so the database is open in it and reading the
+        // project ID leaves no new files.
+        let key = open::open_read(&dir)
+            .ok()
+            .and_then(|conn| open::project_id(&conn).ok())
+            .and_then(|id| ProjectKey::parse(&id.to_string()).ok());
+        let paths = key.as_ref().and_then(|key| {
+            dirs::runtime_dir(&cx.env)
+                .ok()
+                .and_then(|runtime| SocketPaths::new(&runtime, key).ok())
+        });
+        let (Some(key), Some(paths)) = (key, paths) else {
+            return Outcome::fail(
+                format!(
+                    "an engine (pid {}) holds this project, but its control socket path cannot be worked out",
+                    holder.pid
+                ),
+                "teapot proxy status",
+            );
+        };
+        let probe = || {
+            EngineLock::holder(&lock_path).map(|h| {
+                h.map(|h| LockHolder {
+                    pid: h.pid,
+                    instance: h.instance,
+                })
+            })
+        };
+        let config = DiscoveryConfig {
+            start_grace: ENGINE_GRACE,
+            ..DiscoveryConfig::default()
+        };
+        match discover(&paths, &key, ClientKind::Cli, probe, &config) {
+            Ok(Discovered::Running(_)) => Outcome::ok(format!(
+                "engine pid {} holds the project and answers on {}",
+                holder.pid,
+                shown(paths.socket())
+            )),
+            Ok(Discovered::NotRunning { .. }) => {
+                Outcome::ok("no engine runs for this project".to_owned())
+            }
+            Err(e) => Outcome::fail(e.to_string(), "teapot proxy status"),
+        }
+    }
+}
+
+// -- pass
+
+/// The pass file, if one is configured, loads.
+#[derive(Debug, Clone, Copy)]
+pub struct PassFile;
+
+impl Check for PassFile {
+    fn id(&self) -> &'static str {
+        "pass"
+    }
+
+    fn run(&self, cx: &DoctorCx) -> Outcome {
+        let settings = cx.settings();
+        let root = cx
+            .existing_project()
+            .map_or_else(|| cx.cwd.clone(), |dir| dir.root().to_owned());
+        let Some(location) = pass_load::locate(cx.pass.as_deref(), &cx.env, &settings.pass, &root)
+        else {
+            return if settings.pass.required == Some(true) {
+                Outcome::warn(
+                    "no pass is attached and `pass.required` is set, so every request would be refused",
+                    "teapot pass attach <file>",
+                )
+            } else {
+                Outcome::ok("no pass is configured")
+            };
+        };
+        // hallpass's own message, as it says what is wrong with the file.
+        match hallpass::load(&location.path) {
+            Ok(_) => Outcome::ok(format!(
+                "pass {} loads (named by {})",
+                shown(&location.path),
+                serde_json::to_value(location.source)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default()
+            )),
+            Err(e) => Outcome::fail(
+                e.to_string(),
+                format!("teapot pass check {}", shown(&location.path)),
+            ),
+        }
+    }
+}
+
+// -- disk
+
+/// Free space against the `budget` section.
+#[derive(Debug, Clone, Copy)]
+pub struct Disk;
+
+impl Check for Disk {
+    fn id(&self) -> &'static str {
+        "disk"
+    }
+
+    fn run(&self, cx: &DoctorCx) -> Outcome {
+        let budget = cx.settings().budget;
+        let target = cx.existing_project().map_or_else(
+            || dirs::data_dir(&cx.env).ok(),
+            |dir| Some(dir.store().to_owned()),
+        );
+        let Some(target) = target else {
+            return Outcome::warn("no data directory to measure", "set HOME or XDG_DATA_HOME");
+        };
+        let probe = nearest_existing(&target);
+        let free = match cx.system.free_bytes(&probe) {
+            Ok(free) => free,
+            Err(e) => {
+                return Outcome::warn(
+                    format!("cannot read free space of {}: {e}", shown(&probe)),
+                    "check that the directory is on a mounted file system",
+                );
+            }
+        };
+        let free_mib = free / MIB;
+        let min_free_mib = budget.min_free / MIB;
+        let max_store_mib = budget.max_store / MIB;
+        let facts = format!(
+            "{free_mib} MiB free where {} is; the budget keeps {min_free_mib} MiB free and caps the store at {max_store_mib} MiB",
+            shown(&probe)
+        );
+        let set = "teapot config set budget.min-free-mib <MiB>";
+        if free < budget.min_free {
+            return Outcome::fail(
+                format!("{facts}: capture would stop at once"),
+                format!("free disk space, or lower the budget (`{set}`)"),
+            );
+        }
+        if free < budget.min_free.saturating_add(budget.max_store) {
+            return Outcome::warn(
+                format!("{facts}: the store could not grow to its cap"),
+                "free disk space, or lower `budget.max-store-mib` (`teapot config set budget.max-store-mib <MiB>`)",
+            );
+        }
+        Outcome::ok(facts)
+    }
+}
+
+/// `path`, or its closest ancestor that exists.
+fn nearest_existing(path: &Path) -> PathBuf {
+    path.ancestors()
+        .find(|p| fs::symlink_metadata(p).is_ok())
+        .unwrap_or_else(|| Path::new("/"))
+        .to_owned()
+}
+
+// -- playpen
+
+/// playpen is on `PATH`.
+///
+/// bn-wzw owns the launcher and with it `playpen doctor --format json` and
+/// the verdict on whether enforcement will be on; this reports presence and
+/// version only, and does not depend on that code.
+#[derive(Debug, Clone, Copy)]
+pub struct Playpen;
+
+impl Check for Playpen {
+    fn id(&self) -> &'static str {
+        "playpen"
+    }
+
+    fn run(&self, cx: &DoctorCx) -> Outcome {
+        if cx.system.os() != "linux" {
+            return Outcome::ok("not applicable here: enforcement by playpen is Linux only");
+        }
+        let Some(exe) = find_in_path("playpen", cx.env.get("PATH")) else {
+            return Outcome::warn(
+                "playpen is not on PATH; teapot runs on its own gate, without kernel enforcement",
+                "install playpen and put it on PATH",
+            );
+        };
+        match cx.system.version_of(&exe) {
+            Ok(version) => Outcome::ok(format!("{version} at {}", shown(&exe))),
+            Err(why) => Outcome::warn(
+                format!("playpen at {} gave no version: {why}", shown(&exe)),
+                "run `playpen --version` and fix what it reports",
+            ),
+        }
+    }
+}
+
+/// The first executable regular file called `name` in `path`.
+fn find_in_path(name: &str, path: Option<&OsStr>) -> Option<PathBuf> {
+    std::env::split_paths(path?)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name))
+        .find(|candidate| {
+            fs::metadata(candidate)
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+}
+
+// -- file descriptors
+
+/// The open-file limit against the connection cap.
+#[derive(Debug, Clone, Copy)]
+pub struct Descriptors;
+
+impl Check for Descriptors {
+    fn id(&self) -> &'static str {
+        "fds"
+    }
+
+    fn run(&self, cx: &DoctorCx) -> Outcome {
+        let cap = cx.settings().proxy.max_connections as u64;
+        let limit = cx.system.nofile_soft();
+        let wanted = cap
+            .saturating_mul(FDS_PER_CONNECTION)
+            .saturating_add(FDS_HEADROOM);
+        let facts = format!(
+            "the open-file limit is {limit} and `proxy.max-connections` is {cap} (about {wanted} descriptors at the cap)"
+        );
+        let fix = format!(
+            "raise the limit (`ulimit -n {wanted}`), or lower `proxy.max-connections` (`teapot config set proxy.max-connections <n>`)"
+        );
+        if limit < cap {
+            Outcome::fail(
+                format!("{facts}: the engine would run out of descriptors before reaching the cap"),
+                fix,
+            )
+        } else if limit < wanted {
+            Outcome::warn(format!("{facts}: a busy engine could run out"), fix)
+        } else {
+            Outcome::ok(facts)
+        }
+    }
+}
+
+// ---- Handlers -----------------------------------------------------------------
+
+/// What the handler needs from the context it runs in.
+pub trait DoctorHost: Sync {
+    /// The context the checks run in.
+    ///
+    /// # Errors
+    ///
+    /// A system error when the working directory cannot be read.
+    fn doctor_cx(&self) -> Result<DoctorCx, CommandError>;
+}
+
+fn process_env() -> Env {
+    std::env::vars_os().collect()
+}
+
+fn cwd() -> Result<PathBuf, CommandError> {
+    std::env::current_dir().map_err(|e| {
+        CommandError::system(
+            "no-working-directory",
+            format!("cannot read the working directory: {e}"),
+        )
+        .with_fix("teapot doctor --project <dir>")
+    })
+}
+
+impl DoctorHost for Offline {
+    fn doctor_cx(&self) -> Result<DoctorCx, CommandError> {
+        Ok(DoctorCx {
+            env: process_env(),
+            cwd: cwd()?,
+            project: self.project.clone(),
+            pass: None,
+            clock: SystemClock::shared(),
+            reactor: ReactorSource::Probe {
+                platform_reactor: true,
+            },
+            engine: None,
+            ca_store: None,
+            system: Box::new(RealSystem),
+        })
+    }
+}
+
+impl DoctorHost for EngineCtx {
+    fn doctor_cx(&self) -> Result<DoctorCx, CommandError> {
+        Ok(DoctorCx {
+            env: process_env(),
+            cwd: self.project.root().to_owned(),
+            project: Some(self.project.root().to_owned()),
+            pass: None,
+            clock: self.clock.clone(),
+            reactor: ReactorSource::Running(self.runtime.reactor.clone()),
+            engine: Some(EngineSelf {
+                pid: std::process::id(),
+                instance: self.instance.clone(),
+            }),
+            ca_store: Some(self.ca_store.clone()),
+            system: Box::new(RealSystem),
+        })
+    }
+}
+
+/// Runs every check for `host`.
+///
+/// # Errors
+///
+/// As [`DoctorHost::doctor_cx`].
+pub fn doctor(host: &impl DoctorHost) -> Result<Reply<Vec<DoctorCheck>>, CommandError> {
+    let cx = host.doctor_cx()?;
+    Ok(reply(run_checks(&cx, CHECKS)))
+}
+
+/// Stamps out the `Handler` impl for a context type (the orphan rule allows
+/// it only for a concrete type).
+macro_rules! doctor_handlers {
+    ($ctx:ty) => {
+        impl Handler<$ctx> for Doctor {
+            fn run(
+                ctx: &$ctx,
+                _args: NoArgs,
+            ) -> impl Future<Output = Result<Reply<Vec<DoctorCheck>>, CommandError>> + Send {
+                ready(doctor(ctx))
+            }
+        }
+    };
+}
+
+doctor_handlers!(Offline);
+doctor_handlers!(EngineCtx);
+
+#[cfg(test)]
+mod tests;
