@@ -8,6 +8,8 @@
 //! for tests. Lab-runtime tests live in `tests/lab/` (see `Cargo.toml`). Module
 //! owners for M1 are listed in `notes/m1-layout.md`.
 
+pub mod allocator;
+pub mod approval;
 pub mod browser;
 pub mod ca;
 pub mod capture;
@@ -19,6 +21,7 @@ pub mod dispatch;
 pub mod enforce;
 pub mod engine;
 pub mod gate;
+pub mod intercept;
 pub mod listener;
 pub mod obs;
 pub mod passthrough;
@@ -26,8 +29,11 @@ pub mod pipeline;
 pub mod policy_lock;
 pub mod prefixed;
 pub mod relay;
+pub mod replay;
+pub mod rules;
 pub mod runtime;
 pub mod setup_page;
+pub mod stop;
 pub mod stream;
 pub mod tls;
 pub mod tunnel;

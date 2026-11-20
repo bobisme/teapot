@@ -15,6 +15,8 @@ base64.workspace = true
 getrandom.workspace = true
 hallpass.workspace = true
 lru.workspace = true
+# bn-g4f: `replace` rules (regex or literal; pre-declared by bn-1apv).
+regex.workspace = true
 # x509-parser: load the stored root (Issuer::from_ca_cert_der) and read its
 # validity and key on load (bn-2t4). Both already in the tree through asupersync.
 rcgen = { workspace = true, features = ["x509-parser"] }

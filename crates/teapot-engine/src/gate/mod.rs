@@ -23,8 +23,10 @@ pub mod load;
 pub mod pipeline;
 pub mod refusal;
 pub mod relay;
+pub mod scope;
 pub mod status;
 pub mod watch;
+pub mod window;
 
 pub use decide::{Gate, GateSettings, Permit};
 pub use lease::{Lease, RevokeReason, Revoked};

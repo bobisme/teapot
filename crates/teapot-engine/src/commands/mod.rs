@@ -17,14 +17,24 @@
 
 pub mod browser;
 pub mod ca;
+pub mod clients;
 pub mod config;
 pub mod doctor;
 pub mod flows;
+pub mod flows_annotate;
+pub mod flows_diff;
+pub mod flows_import;
+pub mod flows_replay;
 pub mod hosts;
+pub mod intercept;
 pub mod pass;
 pub mod projects;
 pub mod proxy;
+pub mod requests;
+pub mod rules;
 pub mod run;
+pub mod scope;
+pub mod stop;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -104,6 +114,18 @@ pub const OFFLINE: &[Register<Offline>] = &[
     // bn-2nv: guide, schema (the same handler in every context).
     Registry::register::<teapot_api::commands::guide::Guide>,
     Registry::register::<teapot_api::commands::schema::Schema>,
+    // M2 (notes/m2-layout.md): each bone adds its lines directly under its own slot. Offline-capable commands only.
+    // bn-3hf: scope add|remove|list|clear.
+    // bn-1ih: stop, resume.
+    // bn-21q: flows replay.
+    // bn-2tc: requests send.
+    // bn-1w9: flows diff.
+    // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
+    // bn-2us: rules add|list|remove|toggle.
+    // bn-3g0: decode, encode.
+    // bn-2p7: flows import.
+    // bn-pfv: flows tag|note|delete.
+    // bn-1nb: clients (provisional).
 ];
 
 /// The handlers of a running engine, with [`EngineCtx`] as context. Add one
@@ -155,6 +177,18 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     // bn-2nv: guide, schema.
     Registry::register::<teapot_api::commands::guide::Guide>,
     Registry::register::<teapot_api::commands::schema::Schema>,
+    // M2 (notes/m2-layout.md): each bone adds its lines directly under its own slot.
+    // bn-3hf: scope add|remove|list|clear.
+    // bn-1ih: stop, resume.
+    // bn-21q: flows replay.
+    // bn-2tc: requests send.
+    // bn-1w9: flows diff.
+    // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
+    // bn-2us: rules add|list|remove|toggle.
+    // bn-3g0: decode, encode.
+    // bn-2p7: flows import.
+    // bn-pfv: flows tag|note|delete.
+    // bn-1nb: clients (provisional).
 ];
 
 /// The registry a running engine serves on its control socket. Its audit rows

@@ -64,9 +64,12 @@ pub mod browser;
 pub mod budget;
 pub mod hosts;
 pub mod ignore;
+pub mod intercept;
 pub mod log;
 pub mod pass;
 pub mod proxy;
+pub mod rules;
+pub mod scope;
 pub mod writer;
 
 use std::fmt::Write as _;
@@ -149,6 +152,11 @@ fn check_value<S: Section>(value: &toml::Value) -> Result<(), String> {
 /// bone that owns the section's file, each on its own line so merges do not
 /// touch the same hunk.
 pub static SECTIONS: &[SectionEntry] = &[
+    // M2 (notes/m2-layout.md): each bone adds its line directly under its own
+    // slot (`entry::<scope::Scope>(), // bn-1dh`).
+    // bn-1dh: scope::Scope.
+    // bn-g4f: rules::Rules.
+    // bn-1he: intercept::Intercept.
     entry::<proxy::Proxy>(),        // bn-1kw
     entry::<hosts::Hosts>(),        // bn-3as
     entry::<pass::Pass>(),          // bn-3e1

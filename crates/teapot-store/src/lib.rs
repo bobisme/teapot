@@ -5,14 +5,17 @@
 //! Module owners for M1 are listed in `notes/m1-layout.md`. Each module defines
 //! its own error type; there is no crate-wide error enum to edit.
 
+pub mod annotate;
 pub mod audit;
 pub mod backup;
 pub mod blob;
 pub mod budget;
 pub mod config;
+pub mod delete;
 pub mod export;
 pub mod filter_sql;
 pub mod header_blob;
+pub mod import;
 pub mod index;
 pub mod lock;
 pub mod open;

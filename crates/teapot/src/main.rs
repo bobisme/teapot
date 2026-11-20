@@ -19,6 +19,7 @@ mod guide;
 mod quickstart;
 mod route;
 mod schema;
+mod tui;
 
 use std::ffi::OsString;
 use std::io::Write;

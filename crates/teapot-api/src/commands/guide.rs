@@ -119,6 +119,9 @@ pub const TOPICS: &[Topic] = &[
                 "teapot proxy capture resume",
             ),
             step("Stop it", "teapot proxy stop"),
+            // M2 (notes/m2-layout.md): one step per new command, under your slot; bn-1c0 regroups them.
+            // bn-2bn: intercept.
+            // bn-2us: rules.
         ],
     },
     Topic {
@@ -154,6 +157,13 @@ pub const TOPICS: &[Topic] = &[
                 "The shape of what `flows list --json` prints",
                 "teapot schema flows list --json",
             ),
+            // M2 (notes/m2-layout.md): one step per new command, under your slot; bn-1c0 regroups them.
+            // bn-21q: flows replay.
+            // bn-2tc: requests send.
+            // bn-1w9: flows diff.
+            // bn-2p7: flows import.
+            // bn-pfv: flows tag|note|delete.
+            // bn-3g0: decode, encode.
         ],
     },
     Topic {
@@ -188,6 +198,9 @@ pub const TOPICS: &[Topic] = &[
                 "Detach the pass (refused while the policy is locked)",
                 "teapot pass detach --yes",
             ),
+            // M2 (notes/m2-layout.md): one step per new command, under your slot; bn-1c0 regroups them.
+            // bn-3hf: scope.
+            // bn-1ih: stop, resume.
         ],
     },
     Topic {
@@ -247,6 +260,8 @@ pub const TOPICS: &[Topic] = &[
                 "Anything that changes state can be previewed",
                 "teapot config set proxy.port 9090 --dry-run",
             ),
+            // M2 (notes/m2-layout.md): one step per new command, under your slot; bn-1c0 regroups them.
+            // bn-1nb: clients (provisional).
         ],
     },
 ];

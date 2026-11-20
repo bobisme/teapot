@@ -384,6 +384,16 @@ pub struct EngineCtx {
     pub control: std::sync::Weak<crate::commands::proxy::EngineControl>,
     /// The `teapot browser` sessions' own listeners (bn-2bfz).
     pub browser: Arc<crate::browser::listener::BrowserListeners>,
+    // M2 fields (notes/m2-layout.md), one per bone under its slot.
+    // bn-1ih: the stop controller (`crate::stop`).
+    // bn-1xl: the scope snapshot (`gate::scope`).
+    // bn-ppz: the request allocator (`crate::allocator`).
+    // bn-33l: the window self-stop (`gate::window`).
+    // bn-2gv: the replay client (`crate::replay`).
+    // bn-1he: the intercept queue (`crate::intercept`).
+    // bn-g4f: the rules and the installed stages (`crate::rules`, `pipeline::installed`).
+    // bn-1f9: the approval store (`crate::approval`).
+    // bn-1nb: attached clients and `@sel`.
 }
 
 /// The runtime handle the task counts of `proxy status` come from.
@@ -772,6 +782,16 @@ pub fn run(
     // bn-32s: the event bus, shared by the connections and the commands.
     let bus = EventBus::new(BusConfig::default(), Arc::clone(&counters));
     let log_file = log.as_ref().map(|l| l.file().path.clone());
+    // M2 start-up steps (notes/m2-layout.md): one call per bone under its slot.
+    // bn-1ih: the stop controller (`crate::stop`).
+    // bn-1xl: the scope snapshot (`gate::scope`).
+    // bn-ppz: the request allocator (`crate::allocator`).
+    // bn-33l: the window self-stop (`gate::window`).
+    // bn-2gv: the replay client (`crate::replay`).
+    // bn-1he: the intercept queue (`crate::intercept`).
+    // bn-g4f: the rules and the installed stages (`crate::rules`, `pipeline::installed`).
+    // bn-1f9: the approval store (`crate::approval`).
+    // bn-1nb: attached clients and `@sel`.
     let engine_ctx = Arc::new(EngineCtx {
         instance: instance.clone(),
         project_id,
@@ -799,6 +819,16 @@ pub fn run(
         enforced: enforced.is_some(),
         control: Arc::downgrade(&control),
         browser: Arc::default(),
+        // M2 fields (notes/m2-layout.md), as in the struct.
+        // bn-1ih: the stop controller (`crate::stop`).
+        // bn-1xl: the scope snapshot (`gate::scope`).
+        // bn-ppz: the request allocator (`crate::allocator`).
+        // bn-33l: the window self-stop (`gate::window`).
+        // bn-2gv: the replay client (`crate::replay`).
+        // bn-1he: the intercept queue (`crate::intercept`).
+        // bn-g4f: the rules and the installed stages (`crate::rules`, `pipeline::installed`).
+        // bn-1f9: the approval store (`crate::approval`).
+        // bn-1nb: attached clients and `@sel`.
     });
     let registry = Arc::new(crate::commands::engine_registry(&engine_ctx)?);
     // bn-2g9: the connector admits through the loop guard and the gate.
@@ -833,6 +863,8 @@ pub fn run(
             relay: RelayTimeouts::from_settings(&proxy),
             streaming: StreamSettings::from_proxy(&proxy),
             interception,
+            // M2 (notes/m2-layout.md): the installed stages (`pipeline::installed`).
+            // bn-g4f: stages, also carrying bn-1he's intercept stage.
             ..ConnContext::new(
                 clock.clone(),
                 resolver,

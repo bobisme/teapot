@@ -378,6 +378,18 @@ const STRUCTURAL_ONLY: &[(&str, &str)] = &[
         "proxy.capture.resume",
         "succeeds only after capture failed (disk full, writer stopped); a healthy engine answers exit 1, and that error is checked",
     ),
+    // M2 (notes/m2-layout.md): each bone adds its lines directly under its own slot.
+    // bn-3hf: scope add|remove|list|clear.
+    // bn-1ih: stop, resume.
+    // bn-21q: flows replay.
+    // bn-2tc: requests send.
+    // bn-1w9: flows diff.
+    // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
+    // bn-2us: rules add|list|remove|toggle.
+    // bn-3g0: decode, encode.
+    // bn-2p7: flows import.
+    // bn-pfv: flows tag|note|delete.
+    // bn-1nb: clients (provisional).
 ];
 
 impl Validated {
@@ -529,6 +541,19 @@ fn real_output_validates_against_the_published_schema() {
     seen.case(&lab, &["run", "--", "true"], &[0]);
     seen.case(&lab, &["proxy", "stop"], &[0]);
 
+    // M2 (notes/m2-layout.md): each bone adds its lines directly under its own slot. Real-output cases (`seen.case`).
+    // bn-3hf: scope add|remove|list|clear.
+    // bn-1ih: stop, resume.
+    // bn-21q: flows replay.
+    // bn-2tc: requests send.
+    // bn-1w9: flows diff.
+    // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
+    // bn-2us: rules add|list|remove|toggle.
+    // bn-3g0: decode, encode.
+    // bn-2p7: flows import.
+    // bn-pfv: flows tag|note|delete.
+    // bn-1nb: clients (provisional).
+
     // Which commands were checked how.
     let infos = infos();
     let structural: BTreeSet<&str> = STRUCTURAL_ONLY.iter().map(|(n, _)| *n).collect();
@@ -587,6 +612,18 @@ const NOT_RUN: &[(&str, &str)] = &[
     ("flows.tail", "needs a running engine"),
     ("browser", "launches a browser"),
     ("run", "runs the child process through an engine"),
+    // M2 (notes/m2-layout.md): each bone adds its lines directly under its own slot.
+    // bn-3hf: scope add|remove|list|clear.
+    // bn-1ih: stop, resume.
+    // bn-21q: flows replay.
+    // bn-2tc: requests send.
+    // bn-1w9: flows diff.
+    // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
+    // bn-2us: rules add|list|remove|toggle.
+    // bn-3g0: decode, encode.
+    // bn-2p7: flows import.
+    // bn-pfv: flows tag|note|delete.
+    // bn-1nb: clients (provisional).
 ];
 
 /// Examples that exit with something other than 0 in a scratch project, and
@@ -613,6 +650,18 @@ const EXAMPLE_EXITS: &[(&str, i32)] = &[
     ),
     // The backup the example names does not exist yet in a scratch lab.
     ("teapot projects verify --project ~/backups/acme", 1),
+    // M2 (notes/m2-layout.md): each bone adds its lines directly under its own slot.
+    // bn-3hf: scope add|remove|list|clear.
+    // bn-1ih: stop, resume.
+    // bn-21q: flows replay.
+    // bn-2tc: requests send.
+    // bn-1w9: flows diff.
+    // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
+    // bn-2us: rules add|list|remove|toggle.
+    // bn-3g0: decode, encode.
+    // bn-2p7: flows import.
+    // bn-pfv: flows tag|note|delete.
+    // bn-1nb: clients (provisional).
 ];
 
 /// What a command's examples need to exist before they run: `ca` (a CA),
@@ -626,6 +675,18 @@ const FIXTURES: &[(&str, &[&str])] = &[
     ("pass.check", &["pass", "pin"]),
     ("hosts.suggest", &["pass"]),
     ("hosts.remove", &["pin"]),
+    // M2 (notes/m2-layout.md): each bone adds its lines directly under its own slot.
+    // bn-3hf: scope add|remove|list|clear.
+    // bn-1ih: stop, resume.
+    // bn-21q: flows replay.
+    // bn-2tc: requests send.
+    // bn-1w9: flows diff.
+    // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
+    // bn-2us: rules add|list|remove|toggle.
+    // bn-3g0: decode, encode.
+    // bn-2p7: flows import.
+    // bn-pfv: flows tag|note|delete.
+    // bn-1nb: clients (provisional).
 ];
 
 #[test]
@@ -771,7 +832,24 @@ fn exit_codes_documented_are_produced() {
 
 /// Commands that print bytes a peer sent (flow data), and so must escape
 /// them: each is run on hostile data below.
-const SHOWS_CAPTURED: &[&str] = &["flows.list", "flows.show", "flows.tail", "flows.export"];
+const SHOWS_CAPTURED: &[&str] = &[
+    "flows.list",
+    "flows.show",
+    "flows.tail",
+    "flows.export",
+    // M2 (notes/m2-layout.md): each bone adds its lines directly under its own slot.
+    // bn-3hf: scope add|remove|list|clear.
+    // bn-1ih: stop, resume.
+    // bn-21q: flows replay.
+    // bn-2tc: requests send.
+    // bn-1w9: flows diff.
+    // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
+    // bn-2us: rules add|list|remove|toggle.
+    // bn-3g0: decode, encode.
+    // bn-2p7: flows import.
+    // bn-pfv: flows tag|note|delete.
+    // bn-1nb: clients (provisional).
+];
 
 /// Every other command, and why it prints no captured bytes. A new command is
 /// in neither list until someone decides, and the test fails until then.
@@ -828,6 +906,18 @@ const NO_CAPTURED: &[(&str, &str)] = &[
     ("doctor", "facts about the installation"),
     ("guide", "text written here"),
     ("schema", "schemas written here"),
+    // M2 (notes/m2-layout.md): each bone adds its lines directly under its own slot.
+    // bn-3hf: scope add|remove|list|clear.
+    // bn-1ih: stop, resume.
+    // bn-21q: flows replay.
+    // bn-2tc: requests send.
+    // bn-1w9: flows diff.
+    // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
+    // bn-2us: rules add|list|remove|toggle.
+    // bn-3g0: decode, encode.
+    // bn-2p7: flows import.
+    // bn-pfv: flows tag|note|delete.
+    // bn-1nb: clients (provisional).
 ];
 
 #[test]

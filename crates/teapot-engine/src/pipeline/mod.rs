@@ -27,6 +27,7 @@ pub mod capture;
 pub mod driver;
 pub mod gate;
 pub mod headers_phase;
+pub mod installed;
 pub mod provenance;
 pub mod stage;
 
