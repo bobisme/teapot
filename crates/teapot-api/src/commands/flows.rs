@@ -1,3 +1,664 @@
 //! `flows list|show|tail|export` arguments and results.
 //!
 //! Owner: bn-30v.
+//!
+//! The read side of flows (plan 7.1, 7.3): what an agent uses to see what
+//! happened. `list`, `show` and `export` read the project's store and work
+//! with or without a running engine; `tail` follows the engine's event bus and
+//! needs one.
+//!
+//! Flows are named by a selector wherever one flow is meant: a flow ID,
+//! `@last` (the newest flow) or `@-n` (the n-th newest). The reply states what
+//! a selector resolved to. `@sel` (the TUI's selection) is refused until the
+//! TUI exists.
+//!
+//! # Captured data is hostile
+//!
+//! Every string in these results that comes from a flow (hosts, paths, header
+//! names and values, bodies, error text) was written by whoever sent it.
+//! JSON escaping makes it safe in `--json`; the CLI escapes terminal control
+//! sequences in text and pretty output (plan 7.2). Binary bodies are never
+//! put in a result unless `--binary` asks, and then only as base64.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::registry::{ArgHint, Command, CommandSpec, Example, Streaming, ValueHint};
+
+/// Rows `flows list` returns when `--limit` is not given.
+pub const DEFAULT_LIST_LIMIT: u32 = 50;
+/// Most rows one `flows list` call returns.
+pub const MAX_LIST_LIMIT: u32 = 1000;
+/// Body bytes `flows show` returns per body when `--max-body` is not given.
+pub const DEFAULT_MAX_BODY: u64 = 32 * 1024;
+/// Most body bytes `flows show` returns per body.
+///
+/// Two bodies at this size, JSON-escaped at worst, still fit one reply frame
+/// of the control socket; anything longer is for `flows export --as raw
+/// --output FILE`.
+pub const MAX_SHOW_BODY: u64 = 1024 * 1024;
+/// Flows `flows export` takes from a filter when `--limit` is not given.
+pub const DEFAULT_EXPORT_LIMIT: u32 = 100;
+/// Most flows one `flows export` call writes.
+pub const MAX_EXPORT_LIMIT: u32 = 1000;
+
+/// The columns `flows list` and `flows tail` show in text, in order (plan
+/// 7.3); every other field is in `--json` and can be picked with `--fields`.
+pub const LIST_COLUMNS: &[&str] = &[
+    "id", "method", "host", "path", "status", "size", "type", "time",
+];
+
+/// What rows are ordered by, before the flow ID.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum SortBy {
+    /// Flow ID: arrival order. Stable while flows are being captured.
+    #[default]
+    Id,
+    /// Response time (request start to response end).
+    Time,
+    /// Response body size.
+    Size,
+    /// Response status.
+    Status,
+}
+
+/// Newest or oldest first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Order {
+    /// Highest key first.
+    #[default]
+    Newest,
+    /// Lowest key first.
+    Oldest,
+}
+
+const fn default_list_limit() -> u32 {
+    DEFAULT_LIST_LIMIT
+}
+
+/// Arguments of `teapot flows list`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct FlowsListArgs {
+    /// Filter terms (`host:api.example.com status:5xx`); every term must
+    /// match. No filter lists every flow. See `teapot guide filters`.
+    #[serde(default)]
+    pub filter: Vec<String>,
+    /// What to order by: `id`, `time`, `size` or `status`.
+    #[serde(default)]
+    pub sort: SortBy,
+    /// `newest` (default) or `oldest` first.
+    #[serde(default)]
+    pub order: Order,
+    /// Most rows, 1 to 1000.
+    #[serde(default = "default_list_limit")]
+    pub limit: u32,
+    /// Continue after this cursor, from the `next-page` advice of the call
+    /// before (same filter, sort and order).
+    #[serde(default)]
+    pub after: Option<String>,
+    /// Count the matching flows instead of listing them.
+    #[serde(default)]
+    pub count: bool,
+    /// Columns to show in text (the global `--fields`); checked against the
+    /// row's fields.
+    #[serde(default)]
+    pub fields: Vec<String>,
+}
+
+/// One flow in a list: what `flows list` and `flows tail` print.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FlowRow {
+    /// Flow ID.
+    pub id: u64,
+    /// Request method.
+    pub method: Option<String>,
+    /// Destination host.
+    pub host: Option<String>,
+    /// Request path, without the query.
+    pub path: Option<String>,
+    /// Response status.
+    pub status: Option<u16>,
+    /// Response body size for people (`1.2kb`); `length` is the number.
+    pub size: Option<String>,
+    /// Short response type (`json`, `html`, `png`); `content_type` is the
+    /// whole media type.
+    #[serde(rename = "type")]
+    pub kind: Option<String>,
+    /// Response time for people (`83ms`, `30s`); `time_ms` is the number.
+    pub time: Option<String>,
+    /// Response body size in bytes.
+    pub length: Option<u64>,
+    /// Response time in milliseconds.
+    pub time_ms: Option<u64>,
+    /// `live`, `complete`, `error`, `passthrough`, `malformed`,
+    /// `interrupted` or `intercepted`.
+    pub state: String,
+    /// `http` or `https`.
+    pub scheme: Option<String>,
+    /// Destination port.
+    pub port: Option<u16>,
+    /// Request query string.
+    pub query: Option<String>,
+    /// Response media type, lower case.
+    pub content_type: Option<String>,
+    /// Request body size in bytes.
+    pub request_length: Option<u64>,
+    /// When the request started (RFC 3339).
+    pub started_at: String,
+    /// Why the flow failed.
+    pub error: Option<String>,
+    /// A WebSocket flow.
+    pub websocket: bool,
+    /// The flow this one was derived from (a replay).
+    pub parent: Option<u64>,
+}
+
+/// How many flows match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FlowCount {
+    /// Matches found: the exact count when `complete`, else a lower bound.
+    pub matched: u64,
+    /// No more than this many match.
+    pub at_most: u64,
+    /// Every candidate was checked.
+    pub complete: bool,
+}
+
+/// What `flows list` returns: rows, or with `--count` the count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum FlowsListed {
+    /// The page of rows, in order.
+    Rows(Vec<FlowRow>),
+    /// `--count`.
+    Count(FlowCount),
+}
+
+/// `teapot flows list`.
+#[derive(Debug)]
+pub struct FlowsList;
+
+impl Command for FlowsList {
+    type Args = FlowsListArgs;
+    type Output = FlowsListed;
+    const SPEC: CommandSpec = CommandSpec::new("flows.list", "List captured flows", "flows")
+        .about(
+            "Lists the project's flows, newest first, filtered by the filter language \
+             (plan 6.4). Pages are cut by a keyset cursor: the `next-page` advice gives \
+             the cursor and the command for the next page, and paging visits every \
+             matching flow once even while flows are being captured. Filters on bodies \
+             and other terms the index cannot answer are checked flow by flow; that \
+             work is bounded per call, and when it stops early the reply says so \
+             (`scan-stopped`) with the command that continues. Text shows the columns \
+             of `--fields` (default: id method host path status size type time); \
+             --json has every field. Read-only; works with no engine running.",
+        )
+        .args(&[
+            ArgHint::positional("filter").value_name("FILTER"),
+            ArgHint::flag("limit").short('n'),
+            ArgHint::flag("after").value_name("CURSOR"),
+        ])
+        .columns(LIST_COLUMNS)
+        .examples(&[
+            Example::new(
+                "Server errors from one API",
+                "teapot flows list host:api.example.com status:5xx --limit 2",
+            )
+            .output(
+                "412  POST  api.example.com  /v1/orders       500  1.2kb  json  83ms\n\
+                 398  GET   api.example.com  /v1/users/17     502  0      -     30s\n\
+                 Next: teapot flows show 412",
+            ),
+            Example::new("The slowest flows", "teapot flows list --sort time"),
+            Example::new("How many flows logged in", "teapot flows list path:/login --count"),
+            Example::new(
+                "Pick the columns",
+                "teapot flows list --fields id,status,url,time_ms",
+            ),
+        ])
+        .workflow(&[
+            Example::new("Find the flows", "teapot flows list status:5xx --json").output(
+                r#"{"flows":[{"id":412,"method":"POST","host":"api.example.com","path":"/v1/orders","status":500,...}],"advice":[{"level":"info","type":"next-page","message":"after 412","command":"teapot flows list status:5xx --after 412"},...]}"#,
+            ),
+            Example::new("Look at one", "teapot flows show 412 --json"),
+            Example::new("Next page", "teapot flows list status:5xx --after 412 --json"),
+        ]);
+}
+
+/// Which parts of a flow `flows show` returns.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Part {
+    /// Summary, both heads and both bodies.
+    #[default]
+    All,
+    /// Summary, the request head and body.
+    Request,
+    /// Summary, the response head and body.
+    Response,
+    /// Summary and both heads, no bodies.
+    Headers,
+    /// Summary and both bodies, no heads.
+    Body,
+}
+
+const fn default_max_body() -> u64 {
+    DEFAULT_MAX_BODY
+}
+
+/// Arguments of `teapot flows show`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct FlowsShowArgs {
+    /// The flow: an ID, `@last` or `@-n`.
+    pub flow: String,
+    /// `all` (default), `request`, `response`, `headers` or `body`.
+    #[serde(default)]
+    pub part: Part,
+    /// Bodies as stored, without undoing their `Content-Encoding`
+    /// (default: decoded). Terminal escaping stays on.
+    #[serde(default)]
+    pub raw: bool,
+    /// Most bytes of each body, up to 1048576; a longer body is cut and the
+    /// reply gives the command for more.
+    #[serde(default = "default_max_body")]
+    pub max_body: u64,
+    /// Include binary bodies, as base64 (default: described, not included).
+    #[serde(default)]
+    pub binary: bool,
+}
+
+/// What `flows show` knows about one body, whether or not it is included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BodyInfo {
+    /// What the bytes are: `json`, `html`, `text`, `image`, `binary`, ...
+    pub kind: String,
+    /// The `Content-Type` header, if any.
+    pub content_type: Option<String>,
+    /// Bytes captured (as stored, content coding kept).
+    pub captured: u64,
+    /// Bytes the peer sent, when teapot saw them all go by.
+    pub observed: Option<u64>,
+    /// Bytes included in the reply (of the decoded body, unless `--raw`).
+    pub shown: u64,
+    /// `complete`, `truncated` (the capture cap cut it) or `interrupted` (it
+    /// ended early).
+    pub capture: String,
+    /// `as-stored`, `decoded` (with the codings, as `decoded:gzip`),
+    /// `decode-stopped:<why>` or `unsupported:<why>`.
+    pub decoding: String,
+    /// True only when the included bytes are the whole body: captured whole,
+    /// decoded whole, and not cut by `--max-body`. Never true for a body
+    /// that is not included.
+    pub whole: bool,
+    /// The body is binary (not text in any charset).
+    pub binary: bool,
+    /// Why the body's bytes are not included, when they are not.
+    pub omitted: Option<String>,
+    /// The command that shows more of it, when there is more to see.
+    pub rest: Option<String>,
+}
+
+/// `flows show`: one flow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FlowDetail {
+    /// Flow ID.
+    pub id: u64,
+    /// The selector as given, when it was not the plain ID (`@last`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
+    /// Flow state.
+    pub state: String,
+    /// What produced the flow (`proxy`, `replay`, ...).
+    pub origin: String,
+    /// Request method.
+    pub method: Option<String>,
+    /// The request URL.
+    pub url: Option<String>,
+    /// Response status.
+    pub status: Option<u16>,
+    /// Response reason phrase.
+    pub reason: Option<String>,
+    /// When the request started (RFC 3339).
+    pub started_at: String,
+    /// Request start to response end, in milliseconds.
+    pub time_ms: Option<u64>,
+    /// Why the flow failed.
+    pub error: Option<String>,
+    /// Tags.
+    pub tags: Vec<String>,
+    /// WebSocket messages captured, for a WebSocket flow.
+    pub websocket_messages: Option<u64>,
+    /// The request line and headers as received, one per line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_head: Option<String>,
+    /// The request body as text, when it is text and included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_body: Option<String>,
+    /// The request body as base64, when binary and `--binary` was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_body_base64: Option<String>,
+    /// About the request body, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_body_info: Option<BodyInfo>,
+    /// The status line and headers as received, one per line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_head: Option<String>,
+    /// The response body as text, when it is text and included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_body: Option<String>,
+    /// The response body as base64, when binary and `--binary` was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_body_base64: Option<String>,
+    /// About the response body, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_body_info: Option<BodyInfo>,
+}
+
+/// The fields of [`FlowDetail`] text shows, in order; the `*_info` objects
+/// are summed up in advice lines instead.
+pub const SHOW_COLUMNS: &[&str] = &[
+    "id",
+    "selector",
+    "state",
+    "method",
+    "url",
+    "status",
+    "reason",
+    "time_ms",
+    "error",
+    "tags",
+    "request_head",
+    "request_body",
+    "request_body_base64",
+    "response_head",
+    "response_body",
+    "response_body_base64",
+];
+
+/// `teapot flows show <flow>`.
+#[derive(Debug)]
+pub struct FlowsShow;
+
+impl Command for FlowsShow {
+    type Args = FlowsShowArgs;
+    type Output = FlowDetail;
+    const SPEC: CommandSpec = CommandSpec::new("flows.show", "Show one flow", "flow")
+        .about(
+            "Shows a flow's summary, heads and bodies. Bodies are decoded (gzip, br, \
+             zstd, deflate) unless --raw, and cut at --max-body bytes: a cut, \
+             capped or interrupted body is never presented as whole (`whole` is \
+             false, a warning says why, and `rest` gives the command for more). \
+             Binary bodies are described, not printed, unless --binary (base64). \
+             Captured data is escaped in text output, whatever the flags. Read-only; \
+             works with no engine running.",
+        )
+        .args(&[ArgHint::positional("flow").value_name("FLOW")])
+        .columns(SHOW_COLUMNS)
+        .examples(&[
+            Example::new("One flow", "teapot flows show 412"),
+            Example::new("The newest flow's response", "teapot flows show @last --part response"),
+            Example::new("Headers only", "teapot flows show @-2 --part headers"),
+            Example::new("More of a long body", "teapot flows show 412 --max-body 1048576"),
+            Example::new("A binary body, as base64", "teapot flows show 412 --binary --json"),
+        ])
+        .workflow(&[
+            Example::new("Find it", "teapot flows list status:5xx"),
+            Example::new("Read it", "teapot flows show 412 --json").output(
+                r#"{"flow":{"id":412,"state":"complete","method":"POST","url":"https://api.example.com/v1/orders","status":500,...,"response_body":"{\"error\":\"...\"}","response_body_info":{"kind":"json","whole":true,...}},"advice":[...]}"#,
+            ),
+            Example::new("Take it elsewhere", "teapot flows export 412 --as curl"),
+        ]);
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Arguments of `teapot flows tail`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct FlowsTailArgs {
+    /// Filter terms; only finished flows that match are sent.
+    #[serde(default)]
+    pub filter: Vec<String>,
+    /// Send the finished flows after this flow ID first (at most 1000), then
+    /// the new ones. `0` replays from the first flow.
+    #[serde(default)]
+    pub since: Option<String>,
+    /// Stop after this many flows.
+    #[serde(default)]
+    pub max: Option<u64>,
+    /// Columns to show in text (the global `--fields`).
+    #[serde(default)]
+    pub fields: Vec<String>,
+    /// Re-read flows a slow reader missed from the store (default on); off,
+    /// only the gap is reported.
+    #[serde(default = "default_true")]
+    pub recover: bool,
+}
+
+/// One streamed item of `flows tail`. The tag is `item` (`flow` or `gap`),
+/// not `type`, because a flow row has a `type` column.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "item", rename_all = "kebab-case")]
+pub enum TailItem {
+    /// A finished flow that matches.
+    Flow(Box<FlowRow>),
+    /// Flows this stream could not send: the tail fell behind the engine
+    /// and the flows were not re-read. Read them with `command`.
+    Gap(TailGap),
+}
+
+/// A gap in `flows tail`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TailGap {
+    /// Events missed.
+    pub missed: u64,
+    /// Lowest flow ID they were about, if any.
+    pub first: Option<u64>,
+    /// Highest flow ID they were about, if any.
+    pub last: Option<u64>,
+    /// The command that lists them.
+    pub command: Option<String>,
+}
+
+/// How a `flows tail` ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TailEnd {
+    /// Flows sent.
+    pub sent: u64,
+    /// Flows a gap made the stream re-read from the store (included in
+    /// `sent` when they matched).
+    pub recovered: u64,
+    /// Gaps reported to the client without recovery.
+    pub gaps: u64,
+    /// `engine-stopped`, `max-reached` or `client-gone`.
+    pub ended: String,
+    /// The highest flow ID seen: `--since` this to carry on.
+    pub last: Option<u64>,
+}
+
+/// `teapot flows tail`.
+#[derive(Debug)]
+pub struct FlowsTail;
+
+impl Command for FlowsTail {
+    type Args = FlowsTailArgs;
+    type Output = TailEnd;
+    const SPEC: CommandSpec = CommandSpec::new(
+        "flows.tail",
+        "Stream flows as they finish",
+        "tail",
+    )
+    .about(
+        "Streams each flow when it finishes, one line (or one JSON object) per flow, \
+         until the engine stops or --max flows were sent. The filter is checked \
+         against the stored flow, so `flows show` works on every flow it names. A \
+         reader that falls behind never slows the proxy: missed flows are re-read \
+         from the store, and what cannot be re-read is reported as a `gap` item with \
+         the command that lists it. Needs a running engine.",
+    )
+    .args(&[
+        ArgHint::positional("filter").value_name("FILTER"),
+        ArgHint::flag("since").value_name("ID"),
+    ])
+    .columns(LIST_COLUMNS)
+    .examples(&[
+        Example::new("Everything, as it happens", "teapot flows tail"),
+        Example::new("Only errors from one host", "teapot flows tail host:api.example.com status:5xx"),
+        Example::new("Carry on after flow 412", "teapot flows tail --since 412"),
+        Example::new("The next ten flows, as JSON Lines", "teapot flows tail --max 10 --json"),
+    ])
+    .workflow(&[
+        Example::new("Start the engine", "teapot proxy start --detach"),
+        Example::new("Watch", "teapot flows tail --json").output(
+            r#"{"type":"flow","id":431,"method":"GET","host":"app.example.test","path":"/","status":200,...}"#,
+        ),
+        Example::new("Look at one", "teapot flows show 431"),
+    ]);
+}
+
+impl Streaming for FlowsTail {
+    type Item = TailItem;
+}
+
+/// A format `flows export` writes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExportFormat {
+    /// HTTP Archive 1.2 (JSON), redacted by default: for sharing.
+    #[default]
+    Har,
+    /// `curl` command lines, complete: for running again.
+    Curl,
+    /// `HTTPie` command lines, complete.
+    Httpie,
+    /// The captured bytes of one message, complete.
+    Raw,
+}
+
+/// Which message `--as raw` writes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExportPart {
+    /// The request as written upstream, else as received.
+    #[default]
+    Request,
+    /// The request as the client sent it.
+    RequestReceived,
+    /// The response as received from the server.
+    Response,
+    /// The response as written to the client.
+    ResponseSent,
+}
+
+const fn default_export_limit() -> u32 {
+    DEFAULT_EXPORT_LIMIT
+}
+
+/// Arguments of `teapot flows export`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct FlowsExportArgs {
+    /// Flows: IDs, `@last` and `@-n`; or filter terms, which export the
+    /// matching flows, newest first, at most --limit.
+    #[serde(default)]
+    pub flows: Vec<String>,
+    /// `har` (default, redacted), `curl`, `httpie` or `raw` (complete).
+    #[serde(rename = "as", default)]
+    pub format: ExportFormat,
+    /// Write to this file (created or replaced, mode 0600) instead of
+    /// standard output. An engine takes an absolute path only.
+    #[serde(default)]
+    pub output: Option<String>,
+    /// Do not redact: the export keeps cookies, tokens and other credentials.
+    #[serde(default)]
+    pub no_redact: bool,
+    /// HAR only: sizes and types, no bodies.
+    #[serde(default)]
+    pub omit_bodies: bool,
+    /// Raw only: which message.
+    #[serde(default)]
+    pub part: ExportPart,
+    /// With a filter: most flows, 1 to 1000.
+    #[serde(default = "default_export_limit")]
+    pub limit: u32,
+}
+
+/// What `flows export` did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ExportResult {
+    /// The format.
+    pub format: String,
+    /// The flows exported, in order.
+    pub flows: Vec<u64>,
+    /// Whether credentials were redacted.
+    pub redacted: bool,
+    /// Bytes written.
+    pub bytes: u64,
+    /// The file written, with `--output`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// The file's mode, with `--output`: always `0600`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// The export, without `--output`, when it is UTF-8 text. Text output
+    /// prints it alone, as the file would hold it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    /// The export in base64, without `--output`, when it is not UTF-8 (a raw
+    /// message with a binary body).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_base64: Option<String>,
+}
+
+/// `teapot flows export`.
+#[derive(Debug)]
+pub struct FlowsExport;
+
+impl Command for FlowsExport {
+    type Args = FlowsExportArgs;
+    type Output = ExportResult;
+    const SPEC: CommandSpec = CommandSpec::new(
+        "flows.export",
+        "Export flows as HAR, curl, HTTPie or raw",
+        "export",
+    )
+    .about(
+        "Writes flows for use elsewhere. A HAR is meant to be shared, so it is \
+         redacted by default (cookies, authorization, configured sensitive fields \
+         and URL parameters, secret formats); --no-redact keeps everything. curl, \
+         HTTPie and raw exist to be run again, so they are complete. A complete \
+         export says so on standard error. With --output the file is created mode \
+         0600; without it, text output prints the export alone on standard output \
+         (escaped when that is a terminal) and the notes on standard error. Bodies \
+         longer than 20 MB are cut, and the notes say so. Read-only; works with no \
+         engine running.",
+    )
+    .args(&[
+        ArgHint::positional("flows").value_name("FLOW|FILTER"),
+        ArgHint::flag("output")
+            .short('o')
+            .value_name("FILE")
+            .hint(ValueHint::FilePath),
+    ])
+    .document("content")
+    .examples(&[
+        Example::new("The newest flow as a curl command", "teapot flows export @last --as curl"),
+        Example::new(
+            "A redacted HAR of every login flow",
+            "teapot flows export path:/login --output login.har",
+        ),
+        Example::new("The raw response bytes", "teapot flows export 412 --as raw --part response -o 412.http"),
+        Example::new(
+            "A complete HAR (credentials included)",
+            "teapot flows export 412 398 --no-redact -o full.har",
+        ),
+    ])
+    .workflow(&[
+        Example::new("Find the flow", "teapot flows list path:/login"),
+        Example::new("Export it", "teapot flows export 412 --as curl --json").output(
+            r#"{"export":{"format":"curl","flows":[412],"redacted":false,"bytes":187,"content":"curl ..."},"advice":[{"level":"warn","type":"not-redacted",...}]}"#,
+        ),
+    ]);
+}

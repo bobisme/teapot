@@ -1,0 +1,911 @@
+//! Unit tests of the flows handlers that need no engine: flows go in through
+//! the real store writer, the handlers read them back through the offline
+//! registry (as the CLI runs them with no engine), and `flows tail` runs over
+//! a bus built here so its gaps are deterministic.
+
+use std::future::Future;
+use std::os::unix::fs::PermissionsExt as _;
+use std::pin::pin;
+use std::sync::Arc;
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread::{self, Thread};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use teapot_api::registry::{
+    Client, ClientKind, CollectItems, CommandError, Envelope, ErrorClass, Request as CommandRequest,
+};
+use teapot_core::flow::{
+    Annotations, Body, ConnectionFacts, Destination, Flow, FlowId, FlowState, Headers, HttpVersion,
+    Origin, Provenance, Request, RequestLine, Response, Scheme, StatusLine, Timing, WireBytes,
+};
+use teapot_store::project::{Acquired, ProjectDir};
+use teapot_store::queue::Sender;
+use teapot_store::record::{
+    BodyEnd, FlowEnd, FlowStart, MessageDone, MessageHead, MessageKind, Record,
+};
+use teapot_store::writer::{Writer, WriterConfig};
+use time::OffsetDateTime;
+
+use super::*;
+use crate::capture::bus::{BusConfig, EventBus, FlowRef, FlowTransition};
+use crate::commands::offline_registry;
+use crate::obs::counters::Counters;
+
+// ---- Executor -------------------------------------------------------------------
+
+struct ThreadWaker(Thread);
+
+impl Wake for ThreadWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+fn block_on<F: Future>(future: F) -> F::Output {
+    let mut future = pin!(future);
+    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    loop {
+        if let Poll::Ready(out) = future.as_mut().poll(&mut cx) {
+            return out;
+        }
+        thread::park_timeout(Duration::from_millis(50));
+    }
+}
+
+// ---- Store ----------------------------------------------------------------------
+
+const T0: OffsetDateTime = time::macros::datetime!(2026-11-19 10:00:00 UTC);
+
+struct Project {
+    tmp: tempfile::TempDir,
+    dir: ProjectDir,
+    _acquired: Acquired,
+    writer: Writer,
+}
+
+impl Project {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = ProjectDir::new(tmp.path());
+        let acquired = dir.acquire("test").expect("acquire");
+        let config = WriterConfig {
+            batch_window: Duration::from_millis(5),
+            checkpoint_interval: Duration::from_millis(20),
+            ..WriterConfig::default()
+        };
+        let writer = Writer::start(
+            &dir,
+            &acquired.lock,
+            config,
+            teapot_store::blob::BlobConfig::default(),
+        )
+        .expect("writer");
+        Self {
+            tmp,
+            dir,
+            _acquired: acquired,
+            writer,
+        }
+    }
+
+    fn store(&self, flow: &Flow) -> FlowId {
+        let id = store(&self.writer.sender(), flow);
+        self.committed();
+        id
+    }
+
+    fn committed(&self) {
+        // A hang guard of about 60 s (30,000 sleeps of 2 ms), not a
+        // performance bound; counted, since engine sources read no clock.
+        for _ in 0..30_000 {
+            let s = self.writer.stats();
+            if s.queued_records == 0 && s.oldest_uncommitted.is_none() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        panic!("the writer did not commit");
+    }
+
+    fn offline(&self) -> Offline {
+        Offline::new(Some(self.tmp.path().to_owned()))
+    }
+
+    fn reader(&self) -> FlowReader {
+        FlowReader::open(&self.dir).expect("reader")
+    }
+
+    /// Runs a command through the offline registry, as the CLI does.
+    fn invoke(&self, command: &str, args: Value) -> Result<Envelope, CommandError> {
+        let registry = offline_registry(Some(self.tmp.path().to_owned())).expect("registry");
+        let request = CommandRequest::new(command, args, Client::new(ClientKind::Cli), T0);
+        block_on(registry.invoke(&self.offline(), &request, &mut CollectItems::default()))
+    }
+}
+
+fn send(tx: &Sender, record: Record) {
+    tx.send_blocking(record).expect("send");
+}
+
+/// Writes `flow` as the capture path would.
+fn store(tx: &Sender, flow: &Flow) -> FlowId {
+    let id = tx
+        .start_flow_blocking(FlowStart::from_flow(flow))
+        .expect("start");
+    let req = &flow.request;
+    send(
+        tx,
+        Record::Head(Box::new(MessageHead::from_request(
+            id,
+            MessageKind::Request,
+            req,
+        ))),
+    );
+    if let Some(body) = &req.body {
+        let end = BodyEnd::from_body(id, MessageKind::Request, body, req.timing.body_done, None)
+            .expect("body");
+        send(tx, Record::Body(Box::new(end)));
+    }
+    if let Some(res) = &flow.response {
+        send(
+            tx,
+            Record::Head(Box::new(MessageHead::from_response(
+                id,
+                MessageKind::Response,
+                res,
+            ))),
+        );
+        if let Some(body) = &res.body {
+            let end =
+                BodyEnd::from_body(id, MessageKind::Response, body, res.timing.body_done, None)
+                    .expect("body");
+            send(tx, Record::Body(Box::new(end)));
+        } else if let Some(done_at) = res.timing.body_done {
+            send(
+                tx,
+                Record::MessageDone(MessageDone {
+                    flow: id,
+                    kind: MessageKind::Response,
+                    done_at,
+                }),
+            );
+        }
+    }
+    if flow.state.is_final() {
+        send(
+            tx,
+            Record::FlowEnd(FlowEnd {
+                flow: id,
+                state: flow.state,
+                ended_at: flow.request.timing.start + time::Duration::seconds(1),
+                error: flow.error.clone(),
+                tunnel: None,
+            }),
+        );
+    }
+    id
+}
+
+struct Spec<'a> {
+    host: &'a str,
+    path: &'a [u8],
+    method: &'a [u8],
+    status: u16,
+    request_headers: Vec<(Vec<u8>, Vec<u8>)>,
+    response_headers: Vec<(Vec<u8>, Vec<u8>)>,
+    body: Option<Body>,
+    state: FlowState,
+}
+
+impl Default for Spec<'_> {
+    fn default() -> Self {
+        Self {
+            host: "app.example.test",
+            path: b"/",
+            method: b"GET",
+            status: 200,
+            request_headers: vec![(b"host".to_vec(), b"app.example.test".to_vec())],
+            response_headers: vec![(b"content-type".to_vec(), b"text/plain".to_vec())],
+            body: Some(Body::complete_bytes(b"hello\n".to_vec())),
+            state: FlowState::Complete,
+        }
+    }
+}
+
+fn headers(pairs: &[(Vec<u8>, Vec<u8>)]) -> Headers {
+    let mut h = Headers::default();
+    for (n, v) in pairs {
+        h.push(n.clone(), v.clone());
+    }
+    h
+}
+
+fn flow(spec: Spec<'_>) -> Flow {
+    let start = Timing::starting(T0);
+    let mut res_timing = Timing::starting(T0);
+    res_timing.body_done = Some(T0 + time::Duration::milliseconds(83));
+    Flow {
+        id: FlowId(0),
+        state: spec.state,
+        origin: Origin::Proxy,
+        parent: None,
+        provenance: Provenance::Originated,
+        destination: Some(Destination {
+            scheme: Scheme::Http,
+            host: spec.host.to_owned(),
+            port: 80,
+        }),
+        connection: ConnectionFacts::default(),
+        request: Request {
+            line: Some(RequestLine {
+                method: WireBytes(spec.method.to_vec()),
+                target: WireBytes(spec.path.to_vec()),
+                version: HttpVersion::Http11,
+            }),
+            headers: headers(&spec.request_headers),
+            body: None,
+            trailers: None,
+            raw_head: WireBytes::default(),
+            anomalies: Vec::new(),
+            timing: start,
+        },
+        request_sent: None,
+        response: Some(Response {
+            line: Some(StatusLine {
+                version: HttpVersion::Http11,
+                status: spec.status,
+                reason: WireBytes(b"OK".to_vec()),
+            }),
+            headers: headers(&spec.response_headers),
+            body: spec.body,
+            trailers: None,
+            raw_head: WireBytes::default(),
+            anomalies: Vec::new(),
+            timing: res_timing,
+        }),
+        response_sent: None,
+        tunnel: None,
+        websocket: None,
+        error: None,
+        annotations: Annotations::default(),
+    }
+}
+
+fn plain(path: &str, status: u16) -> Flow {
+    flow(Spec {
+        path: path.as_bytes(),
+        status,
+        ..Spec::default()
+    })
+}
+
+fn ids(env: &Envelope) -> Vec<u64> {
+    env.value
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|r| r["id"].as_u64().expect("id"))
+        .collect()
+}
+
+fn advice<'a>(env: &'a Envelope, kind: &str) -> Option<&'a Advice> {
+    env.advice.iter().find(|a| a.kind == kind)
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffff_u32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+/// A gzip member holding `data` in one stored deflate block.
+fn gzip(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff, 1];
+    let len = u16::try_from(data.len()).expect("small");
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&(!len).to_le_bytes());
+    out.extend_from_slice(data);
+    out.extend_from_slice(&crc32(data).to_le_bytes());
+    out.extend_from_slice(&u32::try_from(data.len()).expect("len").to_le_bytes());
+    out
+}
+
+// ---- list -----------------------------------------------------------------------
+
+#[test]
+fn list_rows_have_the_plan_columns_and_human_units() {
+    let p = Project::new();
+    let id = p.store(&flow(Spec {
+        path: b"/v1/orders?x=1",
+        method: b"POST",
+        status: 500,
+        response_headers: vec![(b"content-type".to_vec(), b"application/json".to_vec())],
+        body: Some(Body::complete_bytes(vec![b'x'; 1229])),
+        ..Spec::default()
+    }));
+    let env = p.invoke("flows.list", json!({})).expect("lists");
+    let row = &env.value[0];
+    assert_eq!(row["id"], id.0);
+    assert_eq!(row["method"], "POST");
+    assert_eq!(row["path"], "/v1/orders");
+    assert_eq!(row["query"], "x=1");
+    assert_eq!(row["status"], 500);
+    assert_eq!(row["size"], "1.2kb");
+    assert_eq!(row["length"], 1229);
+    assert_eq!(row["type"], "json");
+    assert_eq!(row["time"], "83ms");
+    assert_eq!(row["time_ms"], 83);
+    assert_eq!(
+        env.advice.last().map(|a| a.message.as_str()),
+        Some(format!("teapot flows show {id}").as_str())
+    );
+    assert!(advice(&env, "next-page").is_none(), "{:?}", env.advice);
+}
+
+#[test]
+fn human_units_read_like_the_plan() {
+    assert_eq!(human_size(0), "0");
+    assert_eq!(human_size(1023), "1023");
+    assert_eq!(human_size(1229), "1.2kb");
+    assert_eq!(human_size(5 << 20), "5.0mb");
+    assert_eq!(human_time(83), "83ms");
+    assert_eq!(human_time(30_000), "30s");
+    assert_eq!(human_time(1_500), "1.5s");
+    assert_eq!(human_time(125_000), "2m5s");
+    assert_eq!(
+        short_type("application/vnd.api+json; charset=utf-8"),
+        "json"
+    );
+    assert_eq!(short_type("text/html"), "html");
+    assert_eq!(short_type("image/png"), "png");
+    assert_eq!(short_type("application/x-www-form-urlencoded"), "form");
+}
+
+#[test]
+fn cursors_page_every_row_once_in_every_order() {
+    let p = Project::new();
+    for i in 0..23_u16 {
+        p.store(&plain(&format!("/p{i}"), 200 + (i % 4) * 100));
+    }
+    for (sort, order) in [
+        ("id", "newest"),
+        ("id", "oldest"),
+        ("status", "newest"),
+        ("status", "oldest"),
+        ("time", "newest"),
+    ] {
+        let mut seen = Vec::new();
+        let mut after: Option<String> = None;
+        let mut pages = 0;
+        loop {
+            let mut args = json!({"sort": sort, "order": order, "limit": 5});
+            if let Some(a) = &after {
+                args["after"] = json!(a);
+            }
+            let env = p.invoke("flows.list", args).expect("page");
+            seen.extend(ids(&env));
+            pages += 1;
+            assert!(pages < 20, "paging does not end");
+            match advice(&env, "next-page") {
+                Some(a) => {
+                    after = Some(a.message.trim_start_matches("after ").to_owned());
+                    let command = a.command.as_deref().expect("command");
+                    assert!(command.contains("--after"), "{command}");
+                    assert!(command.contains("--limit 5"), "{command}");
+                }
+                None => break,
+            }
+        }
+        let mut sorted = seen.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), 23, "{sort} {order}: {seen:?}");
+        assert_eq!(seen.len(), 23, "{sort} {order}: a row came twice: {seen:?}");
+        // 23 rows in pages of 5: the fifth page is the last, and says so.
+        assert_eq!(pages, 5, "{sort} {order}");
+    }
+}
+
+#[test]
+fn count_and_filters() {
+    let p = Project::new();
+    p.store(&plain("/a", 200));
+    p.store(&plain("/b", 500));
+    p.store(&plain("/c", 503));
+    let env = p
+        .invoke(
+            "flows.list",
+            json!({"filter": ["status:5xx"], "count": true}),
+        )
+        .expect("count");
+    assert_eq!(
+        env.value,
+        json!({"matched": 2, "at_most": 2, "complete": true})
+    );
+    let env = p
+        .invoke("flows.list", json!({"filter": ["status:5xx", "path:/c"]}))
+        .expect("list");
+    assert_eq!(ids(&env), [3]);
+}
+
+#[test]
+fn a_filter_syntax_error_is_a_usage_error_with_the_column_and_the_fix() {
+    let p = Project::new();
+    let err = p
+        .invoke("flows.list", json!({"filter": ["host:x", "stauts:500"]}))
+        .expect_err("bad filter");
+    assert_eq!(err.class(), ErrorClass::Usage);
+    assert_eq!(err.reason(), "invalid-filter");
+    let message = err.message();
+    assert!(message.contains("column 8"), "{message}");
+    assert!(message.contains("status"), "{message}");
+    assert!(message.contains("»stauts«"), "{message}");
+    assert!(!message.contains('\n'), "one line: {message}");
+    assert_eq!(err.fix(), Some("teapot flows list 'host:x status:500'"));
+    // Unknown --fields and bad cursors are usage errors too.
+    let err = p
+        .invoke("flows.list", json!({"fields": ["nope"]}))
+        .expect_err("bad field");
+    assert_eq!(err.reason(), "unknown-field");
+    let err = p
+        .invoke("flows.list", json!({"after": "x'; drop"}))
+        .expect_err("bad cursor");
+    assert_eq!(err.reason(), "invalid-cursor");
+}
+
+// ---- show -----------------------------------------------------------------------
+
+#[test]
+fn show_resolves_selectors_and_says_what_they_named() {
+    let p = Project::new();
+    p.store(&plain("/one", 200));
+    let two = p.store(&plain("/two", 200));
+    let env = p
+        .invoke("flows.show", json!({"flow": "@last"}))
+        .expect("show");
+    assert_eq!(env.value["id"], two.0);
+    assert_eq!(env.value["selector"], "@last");
+    assert_eq!(env.value["url"], "http://app.example.test/two");
+    assert_eq!(
+        advice(&env, "resolved").map(|a| a.message.as_str()),
+        Some(format!("@last is flow {two}").as_str())
+    );
+    let env = p
+        .invoke("flows.show", json!({"flow": "@-2"}))
+        .expect("show");
+    assert_eq!(env.value["url"], "http://app.example.test/one");
+    for (bad, why) in [
+        ("@-9", "no-such-flow"),
+        ("@sel", "needs-tui"),
+        ("x", "invalid-selector"),
+    ] {
+        let err = p
+            .invoke("flows.show", json!({"flow": bad}))
+            .expect_err("refused");
+        assert_eq!(err.reason(), why, "{bad}");
+        assert_eq!(err.class(), ErrorClass::Usage);
+    }
+}
+
+#[test]
+fn show_never_presents_a_cut_or_capped_body_as_whole() {
+    let p = Project::new();
+    let long = p.store(&flow(Spec {
+        body: Some(Body::complete_bytes(vec![b'a'; 5000])),
+        ..Spec::default()
+    }));
+    let env = p
+        .invoke(
+            "flows.show",
+            json!({"flow": long.0.to_string(), "max_body": 100}),
+        )
+        .expect("show");
+    let info = &env.value["response_body_info"];
+    assert_eq!(info["whole"], false);
+    assert_eq!(info["shown"], 100);
+    assert_eq!(info["captured"], 5000);
+    assert_eq!(env.value["response_body"].as_str().map(str::len), Some(100));
+    let cut = advice(&env, "body-cut").expect("a warning");
+    assert!(
+        cut.command
+            .as_deref()
+            .is_some_and(|c| c.contains("--max-body")),
+        "{cut:?}"
+    );
+    assert_eq!(info["rest"].as_str(), cut.command.as_deref());
+
+    // Capped at capture: whole is false even though every stored byte shows.
+    let mut capped = Body::complete_bytes(vec![b'b'; 64]);
+    capped.completeness = teapot_core::flow::Completeness::Truncated;
+    capped.observed_len = Some(1 << 30);
+    let capped = p.store(&flow(Spec {
+        body: Some(capped),
+        ..Spec::default()
+    }));
+    let env = p
+        .invoke("flows.show", json!({"flow": capped.0.to_string()}))
+        .expect("show");
+    let info = &env.value["response_body_info"];
+    assert_eq!(info["whole"], false);
+    assert_eq!(info["capture"], "truncated");
+    assert!(advice(&env, "body-truncated").is_some(), "{:?}", env.advice);
+
+    // A whole body is whole.
+    let whole = p.store(&plain("/whole", 200));
+    let env = p
+        .invoke("flows.show", json!({"flow": whole.0.to_string()}))
+        .expect("show");
+    assert_eq!(env.value["response_body_info"]["whole"], true);
+    assert_eq!(env.value["response_body"], "hello\n");
+}
+
+#[test]
+fn show_leaves_binary_bodies_out_unless_asked_and_then_gives_base64() {
+    let p = Project::new();
+    let png = [&b"\x89PNG\r\n\x1a\n"[..], &[0_u8; 32]].concat();
+    let id = p.store(&flow(Spec {
+        response_headers: vec![(b"content-type".to_vec(), b"image/png".to_vec())],
+        body: Some(Body::complete_bytes(png.clone())),
+        ..Spec::default()
+    }));
+    let env = p
+        .invoke("flows.show", json!({"flow": id.0.to_string()}))
+        .expect("show");
+    assert!(env.value.get("response_body").is_none());
+    assert!(env.value.get("response_body_base64").is_none());
+    let info = &env.value["response_body_info"];
+    assert_eq!(info["binary"], true);
+    assert_eq!(info["whole"], false);
+    assert!(info["omitted"].is_string());
+    let env = p
+        .invoke(
+            "flows.show",
+            json!({"flow": id.0.to_string(), "binary": true}),
+        )
+        .expect("show");
+    assert_eq!(env.value["response_body_base64"], STANDARD.encode(&png));
+    assert_eq!(env.value["response_body_info"]["whole"], true);
+}
+
+#[test]
+fn show_parts_and_decoding() {
+    let p = Project::new();
+    let gz = gzip(b"{\"ok\":true}");
+    let id = p.store(&flow(Spec {
+        response_headers: vec![
+            (b"content-type".to_vec(), b"application/json".to_vec()),
+            (b"content-encoding".to_vec(), b"gzip".to_vec()),
+        ],
+        body: Some(Body::complete_bytes(gz)),
+        ..Spec::default()
+    }));
+    let id = id.0.to_string();
+    let env = p.invoke("flows.show", json!({"flow": id})).expect("show");
+    assert_eq!(env.value["response_body"], "{\"ok\":true}");
+    assert_eq!(env.value["response_body_info"]["decoding"], "decoded:gzip");
+    let env = p
+        .invoke("flows.show", json!({"flow": id, "raw": true}))
+        .expect("show");
+    assert_eq!(env.value["response_body_info"]["decoding"], "as-stored");
+    assert_eq!(env.value["response_body_info"]["binary"], true);
+    let env = p
+        .invoke("flows.show", json!({"flow": id, "part": "headers"}))
+        .expect("show");
+    assert!(env.value.get("response_body").is_none());
+    assert!(
+        env.value["response_head"]
+            .as_str()
+            .is_some_and(|h| h.starts_with("HTTP/1.1 200 OK\ncontent-type: application/json"))
+    );
+    let env = p
+        .invoke("flows.show", json!({"flow": id, "part": "request"}))
+        .expect("show");
+    assert!(env.value.get("response_head").is_none());
+    assert_eq!(
+        env.value["request_head"],
+        "GET / HTTP/1.1\nhost: app.example.test"
+    );
+}
+
+#[test]
+fn hostile_bytes_reach_the_result_exactly_and_huge_headers_are_bounded() {
+    let p = Project::new();
+    let evil = b"\x1b]0;pwned\x07\x1b[2J\x00\xff\xfe".to_vec();
+    let huge = vec![b'h'; MAX_HEADER_VALUE * 3];
+    let id = p.store(&flow(Spec {
+        path: b"/\x1b[31mred",
+        request_headers: vec![(b"x-evil".to_vec(), evil), (b"x-huge".to_vec(), huge)],
+        body: Some(Body::complete_bytes(
+            b"line\x1b[2Jone\r\n\x1b]52;c;aGk=\x07tail".to_vec(),
+        )),
+        ..Spec::default()
+    }));
+    let env = p
+        .invoke("flows.show", json!({"flow": id.0.to_string()}))
+        .expect("show");
+    let head = env.value["request_head"].as_str().expect("head");
+    // The control bytes are kept for the CLI to escape; invalid UTF-8 is a
+    // replacement character (JSON cannot carry it).
+    assert!(
+        head.contains("x-evil: \u{1b}]0;pwned\u{7}\u{1b}[2J\u{0}\u{fffd}\u{fffd}"),
+        "{head:?}"
+    );
+    assert!(
+        head.len() < MAX_HEADER_VALUE * 2,
+        "huge header cut: {}",
+        head.len()
+    );
+    assert!(head.contains("[cut: 8192 of 24576 bytes shown]"));
+    assert!(advice(&env, "head-cut").is_some());
+    assert_eq!(
+        env.value["response_body"],
+        "line\u{1b}[2Jone\r\n\u{1b}]52;c;aGk=\u{7}tail"
+    );
+    assert_eq!(env.value["url"], "http://app.example.test/\u{1b}[31mred");
+}
+
+// ---- export ---------------------------------------------------------------------
+
+#[test]
+fn export_writes_mode_0600_and_redacts_a_har_by_default() {
+    let p = Project::new();
+    let id = p.store(&flow(Spec {
+        request_headers: vec![
+            (b"host".to_vec(), b"app.example.test".to_vec()),
+            (b"authorization".to_vec(), b"Bearer sekrit-token".to_vec()),
+        ],
+        ..Spec::default()
+    }));
+    let out = p.tmp.path().join("out.har");
+    let env = p
+        .invoke(
+            "flows.export",
+            json!({"flows": [id.0.to_string()], "output": out.display().to_string()}),
+        )
+        .expect("export");
+    assert_eq!(env.value["redacted"], true);
+    assert_eq!(env.value["mode"], "0600");
+    assert!(env.value.get("content").is_none());
+    let mode = std::fs::metadata(&out).expect("file").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let har = std::fs::read_to_string(&out).expect("har");
+    assert!(!har.contains("sekrit-token"), "{har}");
+    assert!(advice(&env, "not-redacted").is_none());
+
+    // --no-redact keeps it, and says so.
+    let env = p
+        .invoke(
+            "flows.export",
+            json!({"flows": ["@last"], "no_redact": true}),
+        )
+        .expect("export");
+    assert_eq!(env.value["redacted"], false);
+    assert!(
+        env.value["content"]
+            .as_str()
+            .is_some_and(|c| c.contains("sekrit-token"))
+    );
+    assert!(advice(&env, "not-redacted").is_some());
+
+    // curl is complete by default, on stdout as `content`.
+    let env = p
+        .invoke("flows.export", json!({"flows": ["@last"], "as": "curl"}))
+        .expect("export");
+    let content = env.value["content"].as_str().expect("content");
+    assert!(
+        content.starts_with("# teapot flow ") && content.contains("\ncurl "),
+        "{content}"
+    );
+    assert!(advice(&env, "not-redacted").is_some());
+
+    // A filter names flows too; raw takes one flow.
+    let env = p
+        .invoke("flows.export", json!({"flows": ["path:/"], "as": "httpie"}))
+        .expect("export");
+    assert_eq!(env.value["flows"], json!([id.0]));
+    p.store(&plain("/again", 200));
+    let err = p
+        .invoke("flows.export", json!({"flows": ["1", "2"], "as": "raw"}))
+        .expect_err("one only");
+    assert_eq!(err.reason(), "one-flow-only");
+}
+
+// ---- tail -----------------------------------------------------------------------
+
+fn finished(id: FlowId) -> FlowTransition {
+    let _ = id;
+    FlowTransition::Finished {
+        state: FlowState::Complete,
+        error: false,
+    }
+}
+
+fn tail_over(
+    bus: &EventBus,
+    sub: &mut crate::capture::notify::Subscription,
+    p: &Project,
+    args: &FlowsTailArgs,
+) -> (Reply<TailEnd>, Vec<Value>) {
+    let (filter, since) = tail_args(args).expect("args");
+    let _ = bus;
+    let mut sink = Collect(Vec::new());
+    let reply = block_on(run_tail(sub, p.reader(), args, &filter, since, &mut sink)).expect("tail");
+    (reply, sink.0)
+}
+
+struct Collect(Vec<Value>);
+
+impl TailOut for &mut Collect {
+    fn put(&mut self, item: &TailItem) -> bool {
+        self.0.push(serde_json::to_value(item).expect("item"));
+        true
+    }
+}
+
+fn sent_ids(items: &[Value]) -> Vec<u64> {
+    items
+        .iter()
+        .filter(|i| i["item"] == "flow")
+        .map(|i| i["id"].as_u64().expect("id"))
+        .collect()
+}
+
+fn small_bus() -> EventBus {
+    EventBus::new(
+        BusConfig {
+            subscriber_capacity: 2,
+            ..BusConfig::default()
+        },
+        Arc::new(Counters::default()),
+    )
+}
+
+#[test]
+fn tail_recovers_what_a_gap_dropped_from_the_store_and_ends_with_the_bus() {
+    let p = Project::new();
+    let stored: Vec<FlowId> = (0..10)
+        .map(|i| p.store(&plain(&format!("/{i}"), 200)))
+        .collect();
+    let bus = small_bus();
+    let mut sub = bus.subscribe();
+    // The tail is not reading: two events fit, the rest become a gap.
+    for id in &stored {
+        bus.publish_flow(FlowRef::Stored(*id), finished(*id), None);
+    }
+    bus.close();
+    let args = FlowsTailArgs {
+        recover: true,
+        ..FlowsTailArgs::default()
+    };
+    let (reply, items) = tail_over(&bus, &mut sub, &p, &args);
+    let want: Vec<u64> = stored.iter().map(|id| id.0).collect();
+    assert_eq!(sent_ids(&items), want, "every flow once, in order");
+    assert_eq!(reply.value.ended, "engine-stopped");
+    assert_eq!(reply.value.sent, 10);
+    assert!(reply.value.recovered >= 7, "{:?}", reply.value);
+    assert_eq!(reply.value.gaps, 0);
+}
+
+#[test]
+fn tail_without_recovery_reports_the_gap_with_the_command_that_lists_it() {
+    let p = Project::new();
+    let stored: Vec<FlowId> = (0..6)
+        .map(|i| p.store(&plain(&format!("/{i}"), 200)))
+        .collect();
+    let bus = small_bus();
+    let mut sub = bus.subscribe();
+    for id in &stored {
+        bus.publish_flow(FlowRef::Stored(*id), finished(*id), None);
+    }
+    bus.close();
+    let args = FlowsTailArgs {
+        recover: false,
+        filter: vec!["status:200".to_owned()],
+        ..FlowsTailArgs::default()
+    };
+    let (reply, items) = tail_over(&bus, &mut sub, &p, &args);
+    let gap = items
+        .iter()
+        .find(|i| i["item"] == "gap")
+        .expect("a gap item");
+    assert!(gap["missed"].as_u64().is_some_and(|m| m >= 4), "{gap}");
+    assert_eq!(gap["last"], stored[5].0);
+    let command = gap["command"].as_str().expect("command");
+    assert!(
+        command.starts_with("teapot flows list status:200 --order oldest --after "),
+        "{command}"
+    );
+    assert_eq!(reply.value.gaps, 1);
+    assert!(reply.advice.iter().any(|a| a.kind == "tail-gap"));
+}
+
+#[test]
+fn tail_filters_on_the_stored_flow_replays_since_and_sends_each_flow_once() {
+    let p = Project::new();
+    let first = p.store(&plain("/a", 200));
+    let second = p.store(&flow(Spec {
+        path: b"/b",
+        body: Some(Body::complete_bytes(b"a needle here".to_vec())),
+        ..Spec::default()
+    }));
+    let third = p.store(&flow(Spec {
+        path: b"/c",
+        body: Some(Body::complete_bytes(b"another needle".to_vec())),
+        ..Spec::default()
+    }));
+    let bus = EventBus::new(BusConfig::default(), Arc::new(Counters::default()));
+    let mut sub = bus.subscribe();
+    let fourth = p.store(&flow(Spec {
+        path: b"/d",
+        body: Some(Body::complete_bytes(b"needle".to_vec())),
+        ..Spec::default()
+    }));
+    // Live events for flows the replay also sends, and a new one.
+    for id in [second, third, fourth] {
+        bus.publish_flow(FlowRef::Stored(id), finished(id), None);
+    }
+    // Events that are not a finish, and an uncaptured flow, are ignored.
+    bus.publish_flow(FlowRef::Stored(first), FlowTransition::Started, None);
+    bus.publish_flow(FlowRef::Uncaptured(1), finished(first), None);
+    bus.close();
+    let args = FlowsTailArgs {
+        filter: vec!["res.body:needle".to_owned()],
+        since: Some(first.0.to_string()),
+        recover: true,
+        ..FlowsTailArgs::default()
+    };
+    let (reply, items) = tail_over(&bus, &mut sub, &p, &args);
+    assert_eq!(sent_ids(&items), [second.0, third.0, fourth.0]);
+    assert_eq!(reply.value.last, Some(fourth.0));
+    assert_eq!(
+        reply.advice.last().map(|a| a.message.clone()),
+        Some(format!("teapot flows tail --since {}", fourth.0))
+    );
+}
+
+#[test]
+fn tail_stops_at_max() {
+    let p = Project::new();
+    let stored: Vec<FlowId> = (0..4)
+        .map(|i| p.store(&plain(&format!("/{i}"), 200)))
+        .collect();
+    let bus = EventBus::new(BusConfig::default(), Arc::new(Counters::default()));
+    let mut sub = bus.subscribe();
+    for id in &stored {
+        bus.publish_flow(FlowRef::Stored(*id), finished(*id), None);
+    }
+    let args = FlowsTailArgs {
+        max: Some(2),
+        recover: true,
+        ..FlowsTailArgs::default()
+    };
+    let (reply, items) = tail_over(&bus, &mut sub, &p, &args);
+    assert_eq!(sent_ids(&items).len(), 2);
+    assert_eq!(reply.value.ended, "max-reached");
+}
+
+#[test]
+fn tail_offline_is_a_typed_error_with_the_fix() {
+    let p = Project::new();
+    let err = p
+        .invoke("flows.tail", json!({}))
+        .expect_err("needs an engine");
+    assert_eq!(err.reason(), "engine-not-running");
+    assert_eq!(err.class(), ErrorClass::System);
+    assert_eq!(err.fix(), Some("teapot proxy start"));
+    let err = p
+        .invoke("flows.tail", json!({"filter": ["stauts:1"]}))
+        .expect_err("bad filter first");
+    assert_eq!(err.reason(), "invalid-filter");
+}

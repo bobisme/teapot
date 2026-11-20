@@ -484,6 +484,17 @@ pub struct CommandSpec {
     pub workflow: &'static [Example],
     /// CLI hints for arguments that need them; see [`ArgHint`].
     pub args: &'static [ArgHint],
+    /// The fields text and pretty output show by default, in order, when
+    /// `--fields` is not given (bn-30v: plan 7.3's `flows list` columns).
+    /// Empty: every field, `id` first. JSON is not affected.
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub columns: &'static [&'static str],
+    /// The result field that is a document (bn-30v: `flows export`'s
+    /// `content`). When the result has it as a string, text and pretty
+    /// output print it alone on stdout, as a file would hold it (escaped at a
+    /// terminal), and the advice on stderr. JSON is not affected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document: Option<&'static str>,
 }
 
 impl CommandSpec {
@@ -501,6 +512,8 @@ impl CommandSpec {
             examples: &[],
             workflow: &[],
             args: &[],
+            columns: &[],
+            document: None,
         }
     }
 
@@ -558,6 +571,20 @@ impl CommandSpec {
     #[must_use]
     pub const fn args(mut self, args: &'static [ArgHint]) -> Self {
         self.args = args;
+        self
+    }
+
+    /// Sets the default text columns; see [`CommandSpec::columns`].
+    #[must_use]
+    pub const fn columns(mut self, columns: &'static [&'static str]) -> Self {
+        self.columns = columns;
+        self
+    }
+
+    /// Names the document field; see [`CommandSpec::document`].
+    #[must_use]
+    pub const fn document(mut self, field: &'static str) -> Self {
+        self.document = Some(field);
         self
     }
 

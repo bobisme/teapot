@@ -115,10 +115,15 @@ fn cell<'a>(value: &'a Value, style: &Style) -> Cow<'a, str> {
     }
 }
 
-/// The columns of a table: `--fields` if given, otherwise `id` and then every
-/// other key in name order.
+/// The columns of a table: `--fields` (or the command's default columns) if
+/// any row has one of them, otherwise `id` and then every other key in name
+/// order.
 fn columns(rows: &[Value], style: &Style) -> Vec<String> {
-    if !style.fields.is_empty() {
+    let has = |key: &String| {
+        rows.iter()
+            .any(|r| r.as_object().is_some_and(|m| m.contains_key(key)))
+    };
+    if !style.fields.is_empty() && style.fields.iter().any(has) {
         return style.fields.clone();
     }
     let mut keys: Vec<String> = Vec::new();
@@ -195,15 +200,34 @@ fn push_row(out: &mut String, row: &[Cow<'_, str>], widths: &[usize]) {
     }
 }
 
+/// One object: `key  value` lines. With `--fields` (or default columns) the
+/// keys the object has, in that order. A string with line breaks (a body, a
+/// head) is a block: the key on its own line, then each line of the value
+/// indented by two spaces, escaped in block mode, so data cannot start a
+/// line of its own.
 fn record(out: &mut String, map: &Map<String, Value>, style: &Style) {
-    let keys = if style.fields.is_empty() {
-        columns(&[Value::Object(map.clone())], style)
-    } else {
-        style.fields.clone()
-    };
+    let keys: Vec<String> = columns(&[Value::Object(map.clone())], style)
+        .into_iter()
+        .filter(|k| map.contains_key(k))
+        .collect();
     let width = keys.iter().map(|k| k.chars().count()).max().unwrap_or(0);
     for key in &keys {
-        let value = cell(map.get(key.as_str()).unwrap_or(&Value::Null), style);
+        let raw = map.get(key.as_str()).unwrap_or(&Value::Null);
+        if let Value::String(s) = raw
+            && s.contains('\n')
+        {
+            let _ = writeln!(out, "{key}");
+            let body = if style.raw {
+                Cow::Borrowed(s.as_str())
+            } else {
+                escape_str(s, Mode::Block)
+            };
+            for line in body.split('\n') {
+                let _ = writeln!(out, "  {line}");
+            }
+            continue;
+        }
+        let value = cell(raw, style);
         let pad = width - key.chars().count() + 2;
         let _ = writeln!(out, "{key}{}{value}", " ".repeat(pad));
     }
@@ -347,5 +371,31 @@ mod tests {
     fn streamed_item_is_one_unpadded_line() {
         let s = style(Format::Text);
         assert_eq!(item(&json!({"text": "a b", "id": 3}), &s), "3  a b\n");
+    }
+
+    #[test]
+    fn default_columns_skip_keys_a_record_lacks_and_fall_back_when_none_fit() {
+        let mut st = style(Format::Text);
+        st.fields = vec!["id".into(), "status".into(), "url".into()];
+        let out = envelope(&env(json!({"id": 1, "url": "http://x/"}), vec![]), &st);
+        assert_eq!(out, "id   1\nurl  http://x/\n");
+        // A `--count` object has none of the columns: every key.
+        let out = envelope(&env(json!({"matched": 2, "complete": true}), vec![]), &st);
+        assert_eq!(out, "complete  true\nmatched   2\n");
+        let out = envelope(&env(json!([{"matched": 2}]), vec![]), &st);
+        assert_eq!(out, "2\n");
+    }
+
+    #[test]
+    fn a_multi_line_value_is_an_indented_escaped_block() {
+        let st = style(Format::Text);
+        let out = envelope(
+            &env(
+                json!({"id": 1, "head": "GET / HTTP/1.1\nx: \u{1b}[2J\r"}),
+                vec![],
+            ),
+            &st,
+        );
+        assert_eq!(out, "id    1\nhead\n  GET / HTTP/1.1\n  x: \\x1b[2J\\x0d\n");
     }
 }

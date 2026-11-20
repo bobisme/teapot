@@ -53,7 +53,10 @@ pub const ALL: &[Describe] = &[
     CommandInfo::of::<ca::CaInstall>,
     CommandInfo::of::<ca::CaRegenerate>,
     // bn-30v: flows list|show|tail|export.
-
+    CommandInfo::of::<flows::FlowsList>,
+    CommandInfo::of::<flows::FlowsShow>,
+    CommandInfo::of_streaming::<flows::FlowsTail>,
+    CommandInfo::of::<flows::FlowsExport>,
     // bn-lxs: config list|get|set|unset|path|reload, projects init|list|show|remove|backup|verify.
     CommandInfo::of::<config::ConfigList>,
     CommandInfo::of::<config::ConfigGet>,
