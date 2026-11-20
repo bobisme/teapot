@@ -72,6 +72,7 @@ use super::gate_hook::{Admission, Admit, Candidate, CandidateSource};
 use super::pool::{Pool, PoolKey, PoolLimits, TlsParams};
 use super::resolve::{Resolve, ResolveError};
 use crate::clock::SharedClock;
+use crate::gate::decide::Permit;
 use crate::tls::client_config::UpstreamTls;
 use crate::tls::verify::InsecurePolicy;
 
@@ -543,7 +544,37 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         cx: &Cx,
         target: &Target,
     ) -> Result<Connected<D::Stream>, ConnectError> {
-        self.run(cx, target, true).await
+        self.run(cx, target, true, None).await
+    }
+
+    /// As [`Connector::connect`] for a request the gate's request-level
+    /// check passed: the gate asks about every wire name in `permit`, not
+    /// only the target's (bn-3e1).
+    ///
+    /// # Errors
+    ///
+    /// As [`Connector::connect`].
+    pub async fn connect_for(
+        &self,
+        cx: &Cx,
+        target: &Target,
+        permit: &Permit,
+    ) -> Result<Connected<D::Stream>, ConnectError> {
+        self.run(cx, target, true, Some(permit)).await
+    }
+
+    /// As [`Connector::connect_fresh`] with the request's `permit`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Connector::connect`].
+    pub async fn connect_fresh_for(
+        &self,
+        cx: &Cx,
+        target: &Target,
+        permit: &Permit,
+    ) -> Result<Connected<D::Stream>, ConnectError> {
+        self.run(cx, target, false, Some(permit)).await
     }
 
     /// As [`Connector::connect`] but never from the pool: the retry of a
@@ -557,7 +588,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         cx: &Cx,
         target: &Target,
     ) -> Result<Connected<D::Stream>, ConnectError> {
-        self.run(cx, target, false).await
+        self.run(cx, target, false, None).await
     }
 
     /// Gives a finished keep-alive connection back to the pool, under the key
@@ -577,6 +608,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         cx: &Cx,
         target: &Target,
         use_pool: bool,
+        permit: Option<&Permit>,
     ) -> Result<Connected<D::Stream>, ConnectError> {
         let start = cx.now();
         let elapsed = || since(start, cx.now());
@@ -632,7 +664,12 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         let mut allowed: Vec<(SocketAddr, Option<String>)> = Vec::new();
         for ip in addrs {
             let addr = SocketAddr::new(ip, target.port);
-            let admission = self.admit.admit(&Candidate { addr, name, source });
+            let admission = self.admit.admit(&Candidate {
+                addr,
+                name,
+                source,
+                request: permit,
+            });
             if let Admission::Allow { destination } = &admission {
                 allowed.push((addr, destination.clone()));
             }

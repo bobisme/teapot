@@ -3,4 +3,763 @@
 //!
 //! Implements `upstream::gate_hook`.
 //!
+//! # Two check points
+//!
+//! 1. **Request** ([`Gate::check_request`]), before anything is resolved or
+//!    dialled. The request's wire names come from
+//!    `teapot_core::names::extract::extract_names`. Any name that cannot be
+//!    read, any conflict between names (two `Host` headers that disagree, a
+//!    `Host` that differs from the target, the `CONNECT` authority or the
+//!    client's server name) and an unreadable request line refuse the request,
+//!    whatever the pass says (lead decision on bn-24k/bn-2mk: conflicting
+//!    `Host` headers are never forwarded). Then the pass state: no pass with
+//!    `pass.required`, a latched stop, and the window at `clock.now_utc()`.
+//!    The result is a [`Permit`]: the distinct canonical names, whether an IP
+//!    literal is among the sources, and the request's [`Provenance`].
+//! 2. **Address** ([`Gate`] as the connector's [`Admit`]): for every candidate
+//!    socket address (already canonical: IPv4-mapped IPv6 is IPv4) the gate
+//!    asks `Pass::permits_named(&Target { ip, port, protocol: Tcp }, name, now,
+//!    Duration::ZERO)` once per distinct wire name (the permit's names plus
+//!    the name the target was resolved from), and once with no name when a
+//!    source is an IP literal. Every answer must allow; the first refusal is
+//!    the answer, with hallpass's code and message verbatim. The allowing
+//!    destination's label goes into [`Admission::Allow`], which the pool keys
+//!    on.
+//!
+//! # Two passes (decided 2026-11-19)
+//!
+//! Every question goes to the pass loaded at start *and* to the latest valid
+//! pass the watch read ([`decide`]); both must allow. A narrowing edit
+//! therefore applies at the next request and a widening one has no effect
+//! until the next start. Until the file changes the two are the same pass and
+//! it is asked once.
+//!
+//! # No pass
+//!
+//! Plan 1.5 point 3 (recommendation, recorded as the M1 default in 9.5 and
+//! the bone): "Running with no pass. [...] allowed, shown as `unbound` [...];
+//! `pass.required = true` in the user config makes every traffic-sending
+//! command refuse without one." So with no pass every address is admitted
+//! (relayed and originated alike, destination `None`), and with
+//! `pass.required` every request and every address is refused with
+//! `pass-required`. A pass that was named but cannot be loaded at start
+//! "permits nothing" (bone approach): everything is refused, relayed traffic
+//! included, since without a start pass the gate cannot tell a listed
+//! address from an unlisted one.
+//!
+//! # Relay
+//!
+//! See `super::relay`. Under `pass.relay = "allow"`, a relayed request to an
+//! address that no destination of either pass contains is admitted with
+//! destination `None` and counted as `off-pass`; with a pass attached,
+//! `Allow { destination: None }` therefore means off-pass. Everything else is
+//! checked in full.
+//!
+//! # Seams
+//!
+//! - bn-3ad (flow pipeline, unmerged) defines a request-level gate trait of
+//!   its own. Whichever of the two lands second adapts it with a one-line impl
+//!   over [`Gate::check_request`]; the [`Permit`] it returns is what
+//!   `Connector::connect_for` takes.
+//! - M2 (bn-ppz): spending for originated traffic goes after a successful
+//!   [`Gate::check_request`] with [`Provenance::Originated`]; nothing here
+//!   spends.
+//! - Every refusal (request or address) increments the engine's
+//!   `gate_refusals` health counter (`obs::counters`, bn-1du) once the
+//!   engine hands the gate its counters ([`Gate::attach_counters`]), and the
+//!   gate's own count by code (`super::status::GateStatus`).
+//!
 //! Owner: bn-3e1.
+
+use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+
+use hallpass::time::{Duration, OffsetDateTime};
+use hallpass::{
+    Decision, Digest, HostName, LoadedPass, Pass, Protocol, Target, WindowState, embedded_ipv4,
+    ipv6_transition, stamp,
+};
+use serde::Serialize;
+use teapot_core::names::canonical::{CanonicalName, WireHost};
+use teapot_core::names::extract::{Extraction, Finding};
+use teapot_store::config::pass::Pass as PassConfig;
+
+use super::refusal::{Refusal, RefusalCode};
+use super::relay::{Provenance, RelayPolicy};
+use crate::clock::SharedClock;
+use crate::obs::counters::Counters;
+use crate::upstream::gate_hook::{Admission, Admit, Candidate};
+use crate::upstream::pool::PoolKey;
+
+/// How the gate applies a pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct GateSettings {
+    /// The relay policy in force (already forced to block under
+    /// `--enforce`).
+    pub relay: RelayPolicy,
+    /// `pass.required`: refuse everything when no pass is attached.
+    pub required: bool,
+}
+
+impl GateSettings {
+    /// The settings from `[pass]`, with `enforced` for `--enforce`.
+    #[must_use]
+    pub fn from_config(config: &PassConfig, enforced: bool) -> Self {
+        Self {
+            relay: RelayPolicy::effective(config.relay(), enforced),
+            required: config.required(),
+        }
+    }
+}
+
+impl Default for GateSettings {
+    fn default() -> Self {
+        Self {
+            relay: RelayPolicy::Allow,
+            required: false,
+        }
+    }
+}
+
+/// A request that passed the request-level check. Holding one means
+/// [`Gate::check_request`] ran: there is no other constructor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Permit {
+    names: Vec<CanonicalName>,
+    has_address: bool,
+    provenance: Provenance,
+}
+
+impl Permit {
+    /// The distinct canonical wire names, sorted.
+    #[must_use]
+    pub fn names(&self) -> &[CanonicalName] {
+        &self.names
+    }
+
+    /// True when some source is an IP literal.
+    #[must_use]
+    pub const fn has_address(&self) -> bool {
+        self.has_address
+    }
+
+    /// Relayed or originated.
+    #[must_use]
+    pub const fn provenance(&self) -> Provenance {
+        self.provenance
+    }
+
+    /// The questions the gate asks hallpass for one candidate address of a
+    /// target resolved from `target_name` (`None` for an IP literal): each
+    /// distinct name once, then "no name" when a source was an IP literal.
+    ///
+    /// # Errors
+    ///
+    /// `name-unreadable` when a name does not parse as a hallpass
+    /// `HostName` (canonical names always do; this is a defence).
+    pub fn questions(
+        &self,
+        target_name: Option<&CanonicalName>,
+    ) -> Result<Vec<Option<HostName>>, Refusal> {
+        questions(Some(self), target_name)
+    }
+}
+
+fn questions(
+    permit: Option<&Permit>,
+    target_name: Option<&CanonicalName>,
+) -> Result<Vec<Option<HostName>>, Refusal> {
+    let mut names: Vec<&CanonicalName> = permit.map_or_else(Vec::new, |p| p.names.iter().collect());
+    names.extend(target_name);
+    names.sort();
+    names.dedup();
+    let mut out = names
+        .into_iter()
+        .map(|n| host_name(n).map(Some))
+        .collect::<Result<Vec<_>, _>>()?;
+    let ask_none = target_name.is_none() || permit.is_some_and(|p| p.has_address) || out.is_empty();
+    if ask_none {
+        out.push(None);
+    }
+    Ok(out)
+}
+
+fn host_name(name: &CanonicalName) -> Result<HostName, Refusal> {
+    name.as_str().parse::<HostName>().map_err(|e| {
+        Refusal::new(
+            RefusalCode::NameUnreadable,
+            format!("the name {name} cannot be asked about: {e}"),
+        )
+    })
+}
+
+/// A latched pass stop (plan 9.5, "Stop and resume").
+///
+/// Revocation, the end of the window, a pass that became unreadable or
+/// invalid, or another approval in the file. Holds until the pass is valid again and `teapot resume`
+/// ([`Gate::resume`]) is run; a stop at the end of the window needs a new
+/// start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Stop {
+    /// Why, as the refusal every bound request now gets.
+    pub refusal: Refusal,
+    /// When it latched (`2030-01-01T00:00:00Z`).
+    pub at: String,
+    /// Whether `teapot resume` can lift it.
+    pub resumable: bool,
+}
+
+/// A newer pass on disk that would widen what the engine allows: ignored
+/// until the next start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Waiting {
+    /// Its digest.
+    pub digest: String,
+    /// What would change at the next start.
+    pub changes: Vec<String>,
+}
+
+pub(super) enum State {
+    Unbound,
+    /// A pass was named but could not be loaded at start: permits nothing.
+    Failed {
+        path: PathBuf,
+        refusal: Refusal,
+    },
+    Bound(Bound),
+}
+
+pub(super) struct Bound {
+    pub(super) start: Arc<LoadedPass>,
+    pub(super) current: Arc<LoadedPass>,
+    /// The digest of the file as last read (valid or not).
+    pub(super) seen: Digest,
+    pub(super) waiting: Option<Waiting>,
+    pub(super) stop: Option<Stop>,
+}
+
+impl Bound {
+    /// The second pass to ask, when it differs from the start pass.
+    fn second(&self) -> Option<&Pass> {
+        (self.current.digest != self.start.digest).then_some(&self.current.pass)
+    }
+
+    /// Latches `refusal` as a stop unless one is latched already. Returns the
+    /// new stop.
+    pub(super) fn latch(
+        &mut self,
+        refusal: Refusal,
+        resumable: bool,
+        now: OffsetDateTime,
+    ) -> Option<Stop> {
+        if self.stop.is_some() {
+            return None;
+        }
+        tracing::warn!(code = refusal.code(), "pass stop: {}", refusal.message);
+        let stop = Stop {
+            refusal,
+            at: stamp(now),
+            resumable,
+        };
+        self.stop = Some(stop.clone());
+        Some(stop)
+    }
+
+    /// Latches revocation or the end of the window of either pass.
+    pub(super) fn observe_window(&mut self, now: OffsetDateTime) -> Option<Stop> {
+        if self.stop.is_some() {
+            return None;
+        }
+        let found = [&self.start.pass, &self.current.pass]
+            .into_iter()
+            .find_map(|pass| window_stop(pass, now));
+        found.and_then(|(refusal, resumable)| self.latch(refusal, resumable, now))
+    }
+
+    /// True when no destination of either pass contains `ip` and it is not an
+    /// IPv6 form carrying IPv4: what `pass.relay = "allow"` may relay
+    /// off-pass.
+    fn unlisted(&self, ip: IpAddr) -> bool {
+        if let IpAddr::V6(v6) = ip
+            && (embedded_ipv4(v6).is_some() || ipv6_transition(v6).is_some())
+        {
+            return false;
+        }
+        ![&self.start.pass, &self.current.pass]
+            .into_iter()
+            .any(|p| p.destinations.iter().any(|d| d.network.contains(ip)))
+    }
+}
+
+/// The stop a pass's window calls for at `now`: revocation (resumable once
+/// the owner lifts it) or the end of the window (not resumable: a later
+/// `valid_until` is ignored until restart).
+pub(super) fn window_stop(pass: &Pass, now: OffsetDateTime) -> Option<(Refusal, bool)> {
+    let resumable = match pass.window_at(now) {
+        WindowState::Revoked { .. } => true,
+        WindowState::Expired { .. } => false,
+        _ => return None,
+    };
+    pass.check_window(now, Duration::ZERO)
+        .err()
+        .map(|r| (Refusal::from_hallpass(&r, None, None), resumable))
+}
+
+/// The decision for `target` asked with `name`: allowed only when `start`
+/// and `current` both allow, with `start`'s label.
+#[must_use]
+pub fn decide(
+    start: &Pass,
+    current: &Pass,
+    target: &Target,
+    name: Option<&HostName>,
+    now: OffsetDateTime,
+) -> Decision {
+    match decide_both(start, Some(current), target, name, now) {
+        Ok(label) => Decision::Allowed { label },
+        Err(refusal) => Decision::Refused(refusal),
+    }
+}
+
+fn decide_both(
+    start: &Pass,
+    current: Option<&Pass>,
+    target: &Target,
+    name: Option<&HostName>,
+    now: OffsetDateTime,
+) -> Result<String, hallpass::Refusal> {
+    let label = match start.permits_named(target, name, now, Duration::ZERO) {
+        Decision::Allowed { label } => label,
+        Decision::Refused(refusal) => return Err(refusal),
+    };
+    if let Some(current) = current
+        && let Decision::Refused(refusal) = current.permits_named(target, name, now, Duration::ZERO)
+    {
+        return Err(refusal);
+    }
+    Ok(label)
+}
+
+pub(super) struct Inner {
+    pub(super) clock: SharedClock,
+    pub(super) settings: GateSettings,
+    pub(super) state: Mutex<State>,
+    pub(super) refusals: Mutex<BTreeMap<&'static str, u64>>,
+    pub(super) off_pass: AtomicU64,
+    pub(super) questions: AtomicU64,
+    pub(super) counters: OnceLock<Arc<Counters>>,
+}
+
+/// The hallpass gate. Clone it freely; clones share state.
+#[derive(Clone)]
+pub struct Gate {
+    pub(super) inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for Gate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Gate")
+            .field("settings", &self.inner.settings)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Gate {
+    fn with_state(state: State, settings: GateSettings, clock: SharedClock) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                clock,
+                settings,
+                state: Mutex::new(state),
+                refusals: Mutex::new(BTreeMap::new()),
+                off_pass: AtomicU64::new(0),
+                questions: AtomicU64::new(0),
+                counters: OnceLock::new(),
+            }),
+        }
+    }
+
+    /// A gate with no pass: `unbound`.
+    #[must_use]
+    pub fn unbound(settings: GateSettings, clock: SharedClock) -> Self {
+        Self::with_state(State::Unbound, settings, clock)
+    }
+
+    /// A gate bound to `loaded`, the pass read at start.
+    #[must_use]
+    pub fn bound(loaded: LoadedPass, settings: GateSettings, clock: SharedClock) -> Self {
+        let seen = loaded.digest;
+        let start = Arc::new(loaded);
+        Self::with_state(
+            State::Bound(Bound {
+                current: Arc::clone(&start),
+                start,
+                seen,
+                waiting: None,
+                stop: None,
+            }),
+            settings,
+            clock,
+        )
+    }
+
+    /// A gate whose pass at `path` could not be loaded: it permits nothing,
+    /// and every refusal is `refusal`.
+    #[must_use]
+    pub fn failed(
+        path: PathBuf,
+        refusal: Refusal,
+        settings: GateSettings,
+        clock: SharedClock,
+    ) -> Self {
+        Self::with_state(State::Failed { path, refusal }, settings, clock)
+    }
+
+    /// Counts every refusal in the engine's health counters too. The first
+    /// call wins.
+    pub fn attach_counters(&self, counters: Arc<Counters>) {
+        let _ = self.inner.counters.set(counters);
+    }
+
+    /// The settings.
+    #[must_use]
+    pub fn settings(&self) -> GateSettings {
+        self.inner.settings
+    }
+
+    /// True when a pass is attached (loaded or not).
+    #[must_use]
+    pub fn is_bound(&self) -> bool {
+        !matches!(*self.lock(), State::Unbound)
+    }
+
+    pub(super) fn lock(&self) -> MutexGuard<'_, State> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn now(&self) -> OffsetDateTime {
+        self.inner.clock.now_utc()
+    }
+
+    /// Counts `refusal` by code and returns it.
+    pub(super) fn refuse(&self, refusal: Refusal) -> Refusal {
+        if let Some(counters) = self.inner.counters.get() {
+            counters.gate_refused();
+        }
+        *self
+            .inner
+            .refusals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(refusal.code())
+            .or_insert(0) += 1;
+        refusal
+    }
+
+    /// Check point 1: the request, before anything is resolved or dialled.
+    /// See the module docs.
+    ///
+    /// # Errors
+    ///
+    /// The [`Refusal`] the proxy loop answers with a local 403 (or a job
+    /// stops with).
+    pub fn check_request(
+        &self,
+        extraction: &Extraction,
+        provenance: Provenance,
+    ) -> Result<Permit, Refusal> {
+        self.request_check(extraction, provenance)
+            .map_err(|r| self.refuse(r))
+    }
+
+    fn request_check(
+        &self,
+        extraction: &Extraction,
+        provenance: Provenance,
+    ) -> Result<Permit, Refusal> {
+        if let Some((source, error)) = extraction.errors().next() {
+            return Err(Refusal::new(
+                RefusalCode::NameUnreadable,
+                format!(
+                    "the {} cannot be read ({error}), so it cannot be checked against the pass",
+                    source.describe()
+                ),
+            ));
+        }
+        for finding in &extraction.findings {
+            match finding {
+                Finding::RequestLineUnreadable => {
+                    return Err(Refusal::new(
+                        RefusalCode::RequestUnreadable,
+                        "the request line cannot be read, so its target is unknown",
+                    ));
+                }
+                f if f.is_conflict() => {
+                    return Err(Refusal::new(
+                        RefusalCode::NamesConflict(f.code()),
+                        conflict_message(f),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        let names: Vec<CanonicalName> = extraction.distinct_names().into_iter().cloned().collect();
+        for name in &names {
+            host_name(name)?;
+        }
+        let permit = Permit {
+            names,
+            has_address: extraction.has_address(),
+            provenance,
+        };
+
+        let now = self.now();
+        let off_pass_possible = self.inner.settings.relay.lets_off_pass(provenance);
+        let mut state = self.lock();
+        match &mut *state {
+            State::Unbound if self.inner.settings.required => Err(pass_required()),
+            State::Unbound => Ok(permit),
+            State::Failed { refusal, .. } => Err(refusal.clone()),
+            State::Bound(bound) => {
+                bound.observe_window(now);
+                if off_pass_possible {
+                    // An unlisted address may still be relayed; the address
+                    // check decides.
+                    return Ok(permit);
+                }
+                if let Some(stop) = &bound.stop {
+                    return Err(stop.refusal.clone());
+                }
+                for pass in [Some(&bound.start.pass), bound.second()]
+                    .into_iter()
+                    .flatten()
+                {
+                    pass.check_window(now, Duration::ZERO)
+                        .map_err(|r| Refusal::from_hallpass(&r, None, None))?;
+                }
+                Ok(permit)
+            }
+        }
+    }
+
+    /// Check point 2 for one socket address: the destination label that
+    /// allows it (`None`: unbound, or relayed off-pass).
+    ///
+    /// `permit` is the request's (from [`Gate::check_request`]); `None` is
+    /// treated as originated traffic carrying only `target_name`.
+    ///
+    /// # Errors
+    ///
+    /// The first refusal.
+    pub fn check_address(
+        &self,
+        addr: SocketAddr,
+        permit: Option<&Permit>,
+        target_name: Option<&CanonicalName>,
+    ) -> Result<Option<String>, Refusal> {
+        self.address_check(addr, permit, target_name)
+            .map_err(|r| self.refuse(r))
+    }
+
+    fn address_check(
+        &self,
+        addr: SocketAddr,
+        permit: Option<&Permit>,
+        target_name: Option<&CanonicalName>,
+    ) -> Result<Option<String>, Refusal> {
+        let provenance = permit.map_or(Provenance::Originated, |p| p.provenance);
+        let asks = questions(permit, target_name).map_err(|r| r.at(addr))?;
+        let ip = addr.ip().to_canonical();
+        let addr = SocketAddr::new(ip, addr.port());
+        let now = self.now();
+        let mut state = self.lock();
+        match &mut *state {
+            State::Unbound if self.inner.settings.required => Err(pass_required().at(addr)),
+            State::Unbound => Ok(None),
+            State::Failed { refusal, .. } => Err(refusal.clone().at(addr)),
+            State::Bound(bound) => {
+                bound.observe_window(now);
+                if self.inner.settings.relay.lets_off_pass(provenance) && bound.unlisted(ip) {
+                    self.inner.off_pass.fetch_add(1, Ordering::Relaxed);
+                    return Ok(None);
+                }
+                if let Some(stop) = &bound.stop {
+                    return Err(stop.refusal.clone().at(addr));
+                }
+                let target = Target {
+                    ip,
+                    port: addr.port(),
+                    protocol: Protocol::Tcp,
+                };
+                let mut label = None;
+                for name in &asks {
+                    self.inner.questions.fetch_add(1, Ordering::Relaxed);
+                    match decide_both(
+                        &bound.start.pass,
+                        bound.second(),
+                        &target,
+                        name.as_ref(),
+                        now,
+                    ) {
+                        Ok(l) => {
+                            label.get_or_insert(l);
+                        }
+                        Err(refusal) => {
+                            return Err(Refusal::from_hallpass(
+                                &refusal,
+                                Some(addr),
+                                name.as_ref().map(HostName::as_str),
+                            ));
+                        }
+                    }
+                }
+                Ok(label)
+            }
+        }
+    }
+
+    /// True when a pooled connection filed under `key` would still be
+    /// admitted for its own target: used to drop pooled connections after a
+    /// narrowing edit or a stop (`super::watch`).
+    #[must_use]
+    pub fn pool_key_allowed(&self, key: &PoolKey) -> bool {
+        let now = self.now();
+        let state = self.lock();
+        match &*state {
+            State::Unbound => !self.inner.settings.required,
+            State::Failed { .. } => false,
+            State::Bound(bound) => {
+                let ip = key.addr.ip().to_canonical();
+                if key.destination.is_none() {
+                    // An off-pass connection stays only while its address
+                    // is unlisted and the policy still allows off-pass.
+                    return self.inner.settings.relay == RelayPolicy::Allow && bound.unlisted(ip);
+                }
+                if bound.stop.is_some() {
+                    return false;
+                }
+                let name = match &key.host {
+                    WireHost::Name(n) => match host_name(n) {
+                        Ok(n) => Some(n),
+                        Err(_) => return false,
+                    },
+                    WireHost::Address(_) => None,
+                    _ => return false,
+                };
+                let target = Target {
+                    ip,
+                    port: key.addr.port(),
+                    protocol: Protocol::Tcp,
+                };
+                decide_both(
+                    &bound.start.pass,
+                    bound.second(),
+                    &target,
+                    name.as_ref(),
+                    now,
+                )
+                .is_ok_and(|label| key.destination.as_deref() == Some(label.as_str()))
+            }
+        }
+    }
+}
+
+fn pass_required() -> Refusal {
+    Refusal::new(
+        RefusalCode::PassRequired,
+        "pass.required is set and no pass is attached, so no traffic is sent",
+    )
+}
+
+fn conflict_message(finding: &Finding) -> String {
+    match finding {
+        Finding::HostHeadersDisagree { first, second } => format!(
+            "Host header {} and Host header {} name different hosts; a server may read either, so the request is not sent",
+            first + 1,
+            second + 1
+        ),
+        Finding::HostDisagrees { host, with } => format!(
+            "Host header {} names a different host from the {}; a server may read either, so the request is not sent",
+            host + 1,
+            with.describe()
+        ),
+        other => format!(
+            "the names the request carries disagree ({}); the request is not sent",
+            other.code()
+        ),
+    }
+}
+
+impl Admit for Gate {
+    fn admit(&self, candidate: &Candidate<'_>) -> Admission {
+        match self.check_address(candidate.addr, candidate.request, candidate.name) {
+            Ok(destination) => Admission::Allow { destination },
+            Err(refusal) => refusal.to_admission(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use teapot_core::names::canonical::canonicalize_authority;
+
+    fn name(s: &str) -> CanonicalName {
+        match canonicalize_authority(s.as_bytes()) {
+            Ok(WireHost::Name(n)) => n,
+            other => panic!("{s}: {other:?}"),
+        }
+    }
+
+    fn permit(names: &[&str], has_address: bool) -> Permit {
+        let mut names: Vec<CanonicalName> = names.iter().map(|n| name(n)).collect();
+        names.sort();
+        names.dedup();
+        Permit {
+            names,
+            has_address,
+            provenance: Provenance::Originated,
+        }
+    }
+
+    fn texts(q: &[Option<HostName>]) -> Vec<Option<&str>> {
+        q.iter().map(|n| n.as_ref().map(HostName::as_str)).collect()
+    }
+
+    #[test]
+    fn one_name_three_spellings_is_one_question() {
+        // The permit holds the canonical names, deduplicated by extraction.
+        let p = permit(
+            &[
+                "App.Example.test",
+                "app.example.test.",
+                "app.example.test:443",
+            ],
+            false,
+        );
+        let q = p.questions(Some(&name("app.example.test"))).expect("q");
+        assert_eq!(texts(&q), [Some("app.example.test")]);
+    }
+
+    #[test]
+    fn three_names_are_three_questions() {
+        let p = permit(&["a.test", "b.test", "c.test"], false);
+        let q = p.questions(Some(&name("a.test"))).expect("q");
+        assert_eq!(texts(&q), [Some("a.test"), Some("b.test"), Some("c.test")]);
+    }
+
+    #[test]
+    fn an_ip_literal_adds_the_nameless_question() {
+        let p = permit(&["app.test"], true);
+        let q = p.questions(None).expect("q");
+        assert_eq!(texts(&q), [Some("app.test"), None]);
+        let q = questions(None, None).expect("q");
+        assert_eq!(texts(&q), [None]);
+    }
+}

@@ -20,6 +20,7 @@ use std::net::SocketAddr;
 use teapot_core::names::canonical::CanonicalName;
 
 use super::resolve::Source;
+use crate::gate::decide::Permit;
 
 /// Where a candidate address came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -62,6 +63,12 @@ pub struct Candidate<'a> {
     pub name: Option<&'a CanonicalName>,
     /// Where the address came from.
     pub source: CandidateSource,
+    /// The request this connect is for, as the gate's request-level check
+    /// passed it (every wire name of the request, and its provenance), when
+    /// the caller used `Connector::connect_for`. `None` from
+    /// `Connector::connect`: the gate then treats the connect as originated
+    /// traffic carrying only `name` (bn-3e1).
+    pub request: Option<&'a Permit>,
 }
 
 /// The gate's answer for one candidate.
