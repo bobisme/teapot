@@ -46,20 +46,45 @@ pub enum Sent {
     /// Every byte was written and flushed, or the write failed.
     Written(io::Result<()>),
     /// The upstream answered first: bytes read into the buffer (0 is its end
-    /// of stream), or the read failed. The write's progress is in `written`.
+    /// of stream), or the read failed. The write's progress is in its
+    /// [`Progress`].
     Answer(io::Result<usize>),
 }
 
-/// Writes `bytes[*written..]` to `stream`, reading it at the same time when
-/// `read` is set (module docs). `written` counts the bytes written so far,
-/// also when the future is dropped before it ends. The read is polled
-/// first, so an answer that is already there is seen before more is sent.
+/// How far a [`write_or_read`] got; kept also when its future is dropped.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Progress {
+    /// Bytes the stream took.
+    pub written: usize,
+    /// After the first so many of them a flush of the stream completed, so
+    /// everything it took up to there is on the socket; `None` when none
+    /// completed (bn-ude1, `sent` module docs).
+    pub flushed: Option<usize>,
+}
+
+/// Most plaintext handed to a buffering stream before its flush completes:
+/// one TLS record (RFC 8446 5.1), so at most this much is ever in doubt.
+pub const BUFFERED_STEP: usize = 16 * 1024;
+
+/// Writes `bytes[progress.written..]` to `stream`, reading it at the same
+/// time when `read` is set (module docs). `progress` counts the bytes
+/// written so far, also when the future is dropped before it ends. The read
+/// is polled first, so an answer that is already there is seen before more
+/// is sent.
+///
+/// `buffered` says the stream keeps bytes it took before they reach the
+/// socket (TLS: rustls's send buffer). Then it is handed at most
+/// [`BUFFERED_STEP`] bytes at a time, and the next step waits until a flush
+/// of the last completed: `progress.flushed` moves with each flush, and at
+/// most one step is ever taken but not known to be on the socket (bn-ude1,
+/// `sent` module docs). Otherwise every byte taken counts as on the socket.
 pub async fn write_or_read<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     bytes: &[u8],
-    written: &mut usize,
+    progress: &mut Progress,
     buf: &mut [u8],
     read: bool,
+    buffered: bool,
 ) -> Sent {
     poll_fn(|task| {
         if read {
@@ -70,17 +95,41 @@ pub async fn write_or_read<S: AsyncRead + AsyncWrite + Unpin>(
                 Poll::Pending => {}
             }
         }
-        while *written < bytes.len() {
-            match Pin::new(&mut *stream).poll_write(task, &bytes[*written..]) {
+        loop {
+            if buffered && progress.flushed != Some(progress.written) {
+                match Pin::new(&mut *stream).poll_flush(task) {
+                    Poll::Ready(Ok(())) => progress.flushed = Some(progress.written),
+                    Poll::Ready(Err(e)) => return Poll::Ready(Sent::Written(Err(e))),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            if progress.written >= bytes.len() {
+                break;
+            }
+            let rest = &bytes[progress.written..];
+            let step = if buffered {
+                &rest[..rest.len().min(BUFFERED_STEP)]
+            } else {
+                rest
+            };
+            match Pin::new(&mut *stream).poll_write(task, step) {
                 Poll::Ready(Ok(0)) => {
                     return Poll::Ready(Sent::Written(Err(io::ErrorKind::WriteZero.into())));
                 }
-                Poll::Ready(Ok(n)) => *written += n,
+                Poll::Ready(Ok(n)) => progress.written += n,
                 Poll::Ready(Err(e)) => return Poll::Ready(Sent::Written(Err(e))),
                 Poll::Pending => return Poll::Pending,
             }
+            if !buffered {
+                progress.flushed = Some(progress.written);
+            }
         }
-        Pin::new(&mut *stream).poll_flush(task).map(Sent::Written)
+        Pin::new(&mut *stream).poll_flush(task).map(|flushed| {
+            if flushed.is_ok() {
+                progress.flushed = Some(progress.written);
+            }
+            Sent::Written(flushed)
+        })
     })
     .await
 }

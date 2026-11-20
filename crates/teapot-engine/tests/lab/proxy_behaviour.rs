@@ -44,6 +44,8 @@
 //! | Captured bytes equal wire bytes (read through `FlowReader::read_body`) | every test here (`Store::flows`), and `streamed_bodies_are_captured_byte_for_byte_both_ways` |
 //! | bn-22q (a): early answer to a buffered request | here `an_early_answer_reaches_the_client_and_the_rest_of_the_upload_is_not_sent`, `a_buffered_request_cut_by_an_early_answer_records_only_what_was_sent` |
 //! | bn-22q (b): early answer to a streamed request | here `a_streamed_upload_cut_by_an_early_answer_records_only_what_was_sent` (also chunked) |
+//! | bn-ude1 (1): `request_sent` over upstream TLS after a cut upload | here `over_tls_a_cut_upload_records_at_most_what_the_origin_decrypted_and_says_when_it_is_a_bound` |
+//! | bn-ude1 (2): a request head cut mid-write | here `a_head_cut_mid_write_is_recorded_as_the_bytes_that_went_and_tagged_cut` |
 //! | bn-22q (c): server closes unanswered during a streamed upload | here `a_server_closing_unanswered_during_a_streamed_upload_gives_a_clean_502` |
 //! | bn-25s: slow and wedged store on the production path | not here: streaming.rs `a_slow_store_truncates_the_body_capture_and_the_flow_goes_on`, `a_wedged_store_holds_the_capture_only_for_its_bound` stay on `BodyCapture` with a scripted sink. The loop's `Flight` holds a concrete `FlowCapture<Sender>`, so a sink seam is a generic parameter through `relay::http1`, not a small change |
 //! | Every flow reaches a final state; no task is left | every test here (`go`, `run_lab`, `Store::flows`) |
@@ -3385,4 +3387,206 @@ fn a_pooled_tls_connection_never_serves_a_plain_request_to_the_same_address() {
         [addr(TLS_ORIGIN), addr(TLS_ORIGIN)],
         "two connections"
     );
+}
+
+// ---- bn-ude1: the request as sent over TLS and with a cut head ----------------------
+
+/// A TLS origin that reads the request head, answers [`TOO_LARGE`] and
+/// reads nothing for a second, then reads to the end. Everything it
+/// decrypted (head and body) lands in `plaintext`.
+fn tls_early_origin(net: &VirtualNet, pki: &Pki, plaintext: Arc<std::sync::Mutex<Vec<u8>>>) {
+    let acceptor = pki
+        .origin
+        .acceptor("192.0.2.10", Variant::Valid)
+        .expect("acceptor");
+    net.peer(
+        addr(TLS_ORIGIN),
+        Peer::handler(move |cx, conn| {
+            let acceptor = acceptor.clone();
+            let plaintext = Arc::clone(&plaintext);
+            async move {
+                let Ok(mut tls) = acceptor.accept(conn.stream).await else {
+                    return;
+                };
+                let keep = |bytes: &[u8]| {
+                    plaintext
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .extend_from_slice(bytes);
+                };
+                let mut head = Vec::new();
+                let mut buf = vec![0_u8; 4096];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match tls.read(&mut buf).await {
+                        Ok(0) | Err(_) => return keep(&head),
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                keep(&head);
+                if tls.write_all(TOO_LARGE).await.is_err() || tls.flush().await.is_err() {
+                    return;
+                }
+                sleep(cx.now(), Duration::from_secs(1)).await;
+                // Up to the engine's close (no close_notify: an error).
+                while let Ok(n @ 1..) = tls.read(&mut buf).await {
+                    keep(&buf[..n]);
+                }
+            }
+        }),
+    );
+}
+
+/// [`early_answer`] inside an intercepted `CONNECT`, to an origin behind
+/// TLS ([`tls_early_origin`]): the engine's upload is cut while rustls
+/// still holds ciphertext it took as written. Gives the client's answer and
+/// the plaintext the origin decrypted.
+fn tls_early_answer(seed: u64, buffered: bool) -> LabRun<Trace<(Vec<u8>, Vec<u8>)>> {
+    let pki = Pki::new(130);
+    let net = VirtualNet::new();
+    let plaintext = Arc::new(std::sync::Mutex::new(Vec::new()));
+    tls_early_origin(&net, &pki, Arc::clone(&plaintext));
+    let config = pki.teapot.client_config().expect("client config");
+    let opts = Opts {
+        stages: buffered.then(wants_bodies),
+        ..tls_opts(&pki)
+    };
+    go(seed, &net, opts, true, move |cx, net| async move {
+        let (_, tls) = connect_tls(&net, config, false).await;
+        let mut tls = tls.expect("handshake");
+        let head =
+            format!("POST /up HTTP/1.1\r\nhost: 192.0.2.10\r\ncontent-length: {UPLOAD}\r\n\r\n");
+        let mut request = head.into_bytes();
+        request.extend_from_slice(&vec![b'u'; UPLOAD]);
+        // rustls takes at most its buffer per call: send in pieces. The
+        // engine stops reading at some point; the lingering close then
+        // reads and drops the rest.
+        for piece in request.chunks(8 * 1024) {
+            if tls.send(piece).await.is_err() {
+                break;
+            }
+        }
+        let answer = tls.read_until(b"\r\n\r\n").await;
+        drop(tls);
+        // The origin reads what is left once its second is over.
+        sleep(cx.now(), Duration::from_secs(3)).await;
+        let decrypted = plaintext
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        (answer, decrypted)
+    })
+}
+
+/// bn-ude1 (1): over upstream TLS, `request_sent` never holds more than the
+/// origin decrypted. rustls reports plaintext written once it is in its
+/// send buffer, so the loop counts a byte as sent only once a flush of the
+/// TLS stream completed after it. When the upload was cut with ciphertext
+/// still in rustls, the record is that lower bound and the flow carries
+/// `request-sent-lower-bound`; without the tag, the record is exact.
+#[test]
+fn over_tls_a_cut_upload_records_at_most_what_the_origin_decrypted_and_says_when_it_is_a_bound() {
+    for buffered in [false, true] {
+        let mut bounded = 0;
+        for seed in 0..6 {
+            let ran = tls_early_answer(seed, buffered).output;
+            let case = format!("seed {seed}, buffered {buffered}");
+            assert_eq!(
+                status_line(&ran.out.0),
+                "HTTP/1.1 413 Payload Too Large",
+                "{case}"
+            );
+            let decrypted = &ran.out.1;
+            let at = decrypted
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map_or_else(|| panic!("{case}: no head decrypted"), |at| at + 4);
+            let crossed = &decrypted[at..];
+            assert!(crossed.len() < UPLOAD, "{case}: the whole upload went");
+            let flow = ran.flow();
+            assert_eq!(flow.status, Some(413), "{case}: {flow:?}");
+            assert_eq!(flow.msg("request_sent").raw_head, decrypted[..at], "{case}");
+            assert!(
+                !flow.tags.contains(&"request-head-cut".to_owned()),
+                "{case}"
+            );
+            let recorded = flow.body("request_sent");
+            assert_eq!(recorded.completeness, "interrupted", "{case}: {recorded:?}");
+            assert_eq!(
+                recorded.observed,
+                Some(i64::try_from(recorded.bytes.len()).expect("small")),
+                "{case}"
+            );
+            assert!(
+                crossed.starts_with(&recorded.bytes),
+                "{case}: more recorded than crossed"
+            );
+            if flow.tags.contains(&"request-sent-lower-bound".to_owned()) {
+                bounded += 1;
+                // At most one TLS record is in doubt (`upload::BUFFERED_STEP`).
+                let gap = crossed.len() - recorded.bytes.len();
+                assert!(gap <= 16 * 1024, "{case}: {gap} bytes in doubt");
+            } else {
+                assert_eq!(
+                    recorded.bytes.len(),
+                    crossed.len(),
+                    "{case}: untagged must be exact"
+                );
+            }
+        }
+        // The origin stops reading with the pipe full, so the last step
+        // handed to rustls is never known flushed: the bounded path is the
+        // one this scenario takes.
+        assert!(bounded > 0, "buffered {buffered}: the bound never arose");
+    }
+    seeds(|seed| ciphertext(tls_early_answer(seed, false)));
+}
+
+/// The engine's write to the origin fails after `cut` bytes of `request`
+/// (a reset on its end), so the head (with `cut` inside it) is cut.
+fn head_cut(seed: u64, request: &'static [u8], cut: u64) -> LabRun<Trace<Vec<u8>>> {
+    let net = VirtualNet::new();
+    origin_script(&net, vec![Step::ReadToEnd]);
+    net.fault_dialer(
+        addr(ORIGIN),
+        FaultPlan::new().write(DirPlan::new().ordered_reset_after(cut)),
+    );
+    go(
+        seed,
+        &net,
+        Opts::default(),
+        true,
+        send_and_read_all(request.to_vec()),
+    )
+}
+
+/// bn-ude1 (2): a request head cut mid-write is recorded as cut: the head
+/// as sent is the bytes the origin received, the flow is tagged
+/// `request-head-cut`, and no body is recorded as sent.
+#[test]
+fn a_head_cut_mid_write_is_recorded_as_the_bytes_that_went_and_tagged_cut() {
+    const POST: &[u8] = b"POST /p HTTP/1.1\r\nhost: 192.0.2.10\r\ncontent-length: 5\r\n\r\nhello";
+    for (name, request, cut) in [("GET", GET, 20_u64), ("POST", POST, 40)] {
+        let case = move |seed| head_cut(seed, request, cut);
+        let ran = case(131).output;
+        assert_eq!(status_line(&ran.out), "HTTP/1.1 502 Bad Gateway", "{name}");
+        let went = &ran.origin(0).received;
+        assert_eq!(went.len() as u64, cut, "{name}: {}", text(went));
+        let flow = ran.flow();
+        assert_eq!(&flow.msg("request_sent").raw_head, went, "{name}: {flow:?}");
+        assert!(
+            flow.tags.contains(&"request-head-cut".to_owned()),
+            "{name}: {flow:?}"
+        );
+        assert!(
+            !flow.tags.contains(&"request-sent-lower-bound".to_owned()),
+            "{name}"
+        );
+        if let Some(body) = &flow.msg("request_sent").body {
+            assert!(body.bytes.is_empty(), "{name}: {body:?}");
+            assert_eq!(body.completeness, "interrupted", "{name}");
+        }
+        // The head as received is whole.
+        assert!(!flow.msg("request").raw_head.is_empty(), "{name}");
+        seeds_sequential(case);
+    }
 }
