@@ -253,7 +253,8 @@ fn unique(n: u64) -> Vec<u8> {
 }
 
 fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // Hang guard only: slow CI runners need far longer than a developer machine.
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !done() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(2));
@@ -916,7 +917,13 @@ fn a_collection_does_not_delay_commits_beyond_the_bound() {
         let outcome = sup.collect_garbage_now().expect("gc");
         assert!(matches!(outcome, GcOutcome::Collected(r) if r.rows_deleted == 256));
     }
-    std::thread::sleep(Duration::from_millis(50));
+    // The load is still running: commits must keep coming after the collections.
+    wait_until("commits after the collections", || {
+        handle
+            .status()
+            .writer
+            .is_some_and(|s| s.committed_batches > before + 3)
+    });
     stop.store(true, Ordering::Relaxed);
     load.join().expect("load");
     sampler.join().expect("sampler");
