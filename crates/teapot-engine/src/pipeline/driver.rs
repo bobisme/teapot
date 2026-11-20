@@ -83,6 +83,7 @@ use super::headers_phase::{
 use super::provenance::{EditScope, FlowProvenance};
 use super::stage::{LocalReply, StageOutcome, Stages};
 use crate::clock::SharedClock;
+use crate::relay::local_reply;
 
 /// Tag on a flow whose body was streamed although a stage wanted it whole:
 /// the body stages did not run (plan 6.5).
@@ -351,6 +352,13 @@ impl Exchange {
         }
     }
 
+    /// The request as it will be sent, once its head phase ran (bn-2g9: the
+    /// proxy loop asks the gate for a permit on it).
+    #[must_use]
+    pub const fn working_request(&self) -> Option<&Request> {
+        self.working.as_ref()
+    }
+
     /// The flow's provenance as it stands.
     #[must_use]
     pub const fn provenance(&self) -> &FlowProvenance {
@@ -504,6 +512,22 @@ impl Exchange {
         if let Framing::Ambiguous(anomaly) = &framing {
             let text = format!("the request's framing is ambiguous: {}", anomaly.kind);
             self.refuse_request(400, "Bad Request", FlowState::Malformed, &text);
+            return;
+        }
+        // bn-2g9 (lead decision): only HTTP/1.0 and HTTP/1.1 are forwarded.
+        if let Some(line) = self.received.as_ref().and_then(|r| r.line.as_ref())
+            && !matches!(line.version, HttpVersion::Http10 | HttpVersion::Http11)
+        {
+            let text = format!(
+                "the request's version {:?} is not HTTP/1.0 or HTTP/1.1",
+                String::from_utf8_lossy(line.version.as_bytes())
+            );
+            self.refuse_request(
+                505,
+                "HTTP Version Not Supported",
+                FlowState::Malformed,
+                &text,
+            );
             return;
         }
         if matches!(framing, Framing::Tunnel) {
@@ -725,7 +749,7 @@ impl Exchange {
     }
 
     fn refused(&mut self, refusal: &Refusal) {
-        let reply = LocalReply::text(403, "Forbidden", &refusal.to_string());
+        let reply = local_reply::refused(&refusal.code, &refusal.message);
         self.reply_and_finish(&reply, FlowState::Error, Some(refusal.to_string()));
     }
 
@@ -734,7 +758,7 @@ impl Exchange {
             ConnectFailure::Refused(refusal) => self.refused(&refusal),
             ConnectFailure::Failed(reason) => {
                 let text = format!("could not connect upstream: {reason}");
-                let reply = LocalReply::text(502, "Bad Gateway", &text);
+                let reply = local_reply::upstream_failed(&text);
                 self.reply_and_finish(&reply, FlowState::Error, Some(text));
             }
         }
@@ -989,6 +1013,13 @@ impl Exchange {
                     MessageKind::Response,
                     Box::new(response.clone()),
                 ));
+                // bn-2g9 (lead decision): a status outside 100-599 is malformed.
+                if let Some(status) = response.status()
+                    && !(100..=599).contains(&status)
+                {
+                    let text = format!("the response status {status} is outside 100-599");
+                    return self.bad_gateway(FlowState::Malformed, text);
+                }
                 self.received_response = Some(response);
                 self.phase = Phase::RespFraming;
             }
@@ -1456,7 +1487,7 @@ impl Exchange {
     /// stays open only when the whole request was read and the client did not
     /// ask to close.
     fn refuse_request(&mut self, status: u16, reason: &str, state: FlowState, text: &str) {
-        let reply = LocalReply::text(status, reason, text);
+        let reply = local_reply::for_status(status, reason, text);
         self.reply_and_finish(&reply, state, Some(text.to_owned()));
     }
 
@@ -1464,7 +1495,7 @@ impl Exchange {
         if self.client_written {
             return self.finish(state, Some(text));
         }
-        let reply = LocalReply::text(502, "Bad Gateway", &text);
+        let reply = local_reply::for_status(502, "Bad Gateway", &text);
         self.reply_and_finish(&reply, state, Some(text));
     }
 
@@ -1519,7 +1550,7 @@ impl Exchange {
             }
             Err(_) if reply.status != 500 => {
                 // A stage's reply that cannot be written: say so instead.
-                let fallback = LocalReply::text(
+                let fallback = local_reply::for_status(
                     500,
                     "Internal Server Error",
                     "teapot could not write a local reply",
@@ -1598,7 +1629,7 @@ impl Exchange {
             return;
         }
         self.client_asked_close = true;
-        let reply = LocalReply::text(500, "Internal Server Error", text);
+        let reply = local_reply::for_status(500, "Internal Server Error", text);
         self.reply_and_finish(&reply, FlowState::Error, Some(text.to_owned()));
     }
 

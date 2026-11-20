@@ -74,12 +74,9 @@
 //!
 //! # Seams
 //!
-//! - [`InnerHttp`] is the HTTP/1 loop's entry point. bn-2g9 (running in
-//!   parallel) implements it with `relay::http1`; until then
-//!   [`StandinHttp`] puts the dispatcher's stand-in behind it, which answers
-//!   `501`. Dispatcher routing of `CONNECT` to [`serve`] is bn-2g9's too:
-//!   it needs the engine's [`Gate`] and connector, which `ConnContext` does
-//!   not carry yet.
+//! - [`InnerHttp`] is the HTTP/1 loop's entry point, implemented by
+//!   `relay::http1::Http1Loop` (bn-2g9), which also hands `CONNECT` heads
+//!   here with the gate, connector and interception from `ConnContext`.
 //! - [`ConnectEnv::capture`] is any `pipeline::capture::CaptureSource`: the
 //!   store's `CaptureHandle` in production, `NoCapture` without a store.
 //!
@@ -341,28 +338,6 @@ pub trait InnerHttp: Send + Sync {
         S: ConnStream,
         R: Resolve + 'static,
         D: Dial;
-}
-
-/// The dispatcher's HTTP/1 stand-in behind [`InnerHttp`], until bn-2g9's
-/// loop lands: every request inside the tunnel gets teapot's `501`.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct StandinHttp;
-
-impl InnerHttp for StandinHttp {
-    async fn serve_http1<S, R, D>(
-        &self,
-        cx: &Cx,
-        ctx: &ConnContext<R, D>,
-        stream: S,
-        _conn: InnerConn,
-    ) -> Ended
-    where
-        S: ConnStream,
-        R: Resolve + 'static,
-        D: Dial,
-    {
-        crate::dispatch::standin_http1(cx, stream, Vec::new(), ctx).await
-    }
 }
 
 /// Opens the server side of a raw tunnel: a fresh connection to a target

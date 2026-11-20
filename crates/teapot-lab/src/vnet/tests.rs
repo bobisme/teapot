@@ -555,7 +555,13 @@ fn an_http_peer_over_tls_records_the_server_name_and_host() {
 const PROXY: &str = "127.0.0.1:8080";
 const FORWARDED: &[u8] =
     b"GET http://192.0.2.10/a HTTP/1.1\r\nhost: 192.0.2.10\r\nconnection: close\r\n\r\n";
-const FORWARD_REFUSED: &[u8] = b"POST http://192.0.2.10/b HTTP/1.1\r\nhost: 192.0.2.10\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+/// Conflicting length headers: the proxy loop answers `400` and sends nothing
+/// (bn-2g9).
+const FORWARD_REFUSED: &[u8] = b"POST http://192.0.2.10/b HTTP/1.1\r\nhost: 192.0.2.10\r\ncontent-length: 5\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+/// [`FORWARDED`] as the proxy loop sends it: origin form, its own
+/// keep-alive.
+const FORWARDED_UPSTREAM: &[u8] =
+    b"GET /a HTTP/1.1\r\nhost: 192.0.2.10\r\nconnection: keep-alive\r\n\r\n";
 
 /// Runs the engine's real `listener::serve` with the production
 /// `Dispatcher` on the virtual listener, the net as its dialer, and sends
@@ -631,9 +637,10 @@ fn the_engine_serves_on_the_virtual_listener_and_dials_through_the_net() {
     assert_eq!(
         lines,
         [
-            "HTTP/1.1 501 Not Implemented",
+            // A name the (absent) resolver does not know.
+            "HTTP/1.1 502 Bad Gateway",
             "HTTP/1.1 200 OK",
-            "HTTP/1.1 501 Not Implemented",
+            "HTTP/1.1 400 Bad Request",
         ]
     );
     // The client connections into the engine, and the engine's one dial.
@@ -657,17 +664,17 @@ fn the_engine_serves_on_the_virtual_listener_and_dials_through_the_net() {
     // The refused chunked request, sent after a forwarded one on a live
     // upstream, left the origin with exactly the forwarded request's bytes.
     assert_eq!(origin.connections().len(), 1);
-    assert_eq!(origin.connections()[0].far.received, FORWARDED);
-    assert_eq!(origin.bytes_received(), FORWARDED.len() as u64);
+    assert_eq!(origin.connections()[0].far.received, FORWARDED_UPSTREAM);
+    assert_eq!(origin.bytes_received(), FORWARDED_UPSTREAM.len() as u64);
     assert_eq!(origin.requests().len(), 1);
-    assert_eq!(origin.requests()[0].target, "http://192.0.2.10/a");
+    assert_eq!(origin.requests()[0].target, "/a");
 }
 
 #[test]
 fn the_engine_refusing_first_reaches_no_peer() {
     static REQUESTS: &[&[u8]] = &[FORWARD_REFUSED];
     let (net, lines) = engine_run(2, REQUESTS);
-    assert_eq!(lines, ["HTTP/1.1 501 Not Implemented"]);
+    assert_eq!(lines, ["HTTP/1.1 400 Bad Request"]);
     net.assert_no_peer_reached();
     net.assert_untouched(addr(ORIGIN));
 }

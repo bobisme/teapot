@@ -36,7 +36,10 @@ const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(7);
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(11);
 const GRACE: Duration = Duration::from_secs(3);
-const REQUEST: &[u8] = b"GET /x HTTP/1.1\r\nhost: example.test\r\n\r\n";
+/// Relayed to the rig's origin, which answers it and keeps the connection.
+const REQUEST: &[u8] = b"GET /x HTTP/1.1\r\nhost: 192.0.2.8\r\n\r\n";
+/// The origin's answer to every request.
+const ORIGIN_REPLY: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
 
 fn addr(s: &str) -> SocketAddr {
     s.parse().expect("addr")
@@ -52,6 +55,30 @@ fn proxy_addr() -> SocketAddr {
 
 fn upstream_addr() -> SocketAddr {
     addr("192.0.2.9:80")
+}
+
+/// The rig's origin (bn-2g9: the proxy loop relays [`REQUEST`] to it).
+fn origin_addr() -> SocketAddr {
+    addr("192.0.2.8:80")
+}
+
+/// Answers every request head on `stream` with [`ORIGIN_REPLY`] until the
+/// proxy closes the connection.
+async fn serve_origin_conn(mut stream: VirtualTcpStream) {
+    let mut buffered = Vec::new();
+    let mut buf = [0_u8; 1024];
+    loop {
+        while let Some(end) = buffered.windows(4).position(|w| w == b"\r\n\r\n") {
+            buffered.drain(..end + 4);
+            if stream.write_all(ORIGIN_REPLY).await.is_err() {
+                return;
+            }
+        }
+        match stream.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => buffered.extend_from_slice(&buf[..n]),
+        }
+    }
 }
 
 /// Dials lab upstreams: each address is a `VirtualTcpListener` the test serves.
@@ -165,6 +192,8 @@ impl Rig {
         if let Some(upstream) = &config.upstream {
             dial.upstreams.insert(upstream_addr(), upstream.injector());
         }
+        let origin = VirtualTcpListener::new(origin_addr());
+        dial.upstreams.insert(origin_addr(), origin.injector());
         let ctx = Arc::new(ConnContext::new(
             LabClock::default().shared(),
             Arc::new(NoResolver),
@@ -182,6 +211,31 @@ impl Rig {
         let stats = Arc::new(ListenerStats::default());
         let shutdown = Arc::new(ShutdownController::new());
         let mut rx = shutdown.subscribe();
+        let mut origin_rx = shutdown.subscribe();
+        cx.spawn(move |ocx| async move {
+            name_task(&ocx, "origin");
+            loop {
+                let accepted = {
+                    let mut accept = std::pin::pin!(origin.accept());
+                    let mut stop = std::pin::pin!(origin_rx.wait());
+                    std::future::poll_fn(|task| {
+                        if stop.as_mut().poll(task).is_ready() {
+                            return Poll::Ready(None);
+                        }
+                        accept.as_mut().poll(task).map(Some)
+                    })
+                    .await
+                };
+                let Some(Ok((stream, _))) = accepted else {
+                    return;
+                };
+                let _ = ocx.spawn(move |hcx| async move {
+                    name_task(&hcx, "origin conn");
+                    serve_origin_conn(stream).await;
+                });
+            }
+        })
+        .expect("spawn origin");
         let task_stats = Arc::clone(&stats);
         let fails = config.fails;
         let serve = cx
@@ -266,9 +320,9 @@ async fn read_until(stream: &mut VirtualTcpStream, until: &[u8]) -> Vec<u8> {
     }
 }
 
-/// Reads one stand-in reply (it always ends with this line).
+/// Reads one relayed reply (the origin's, which ends with its body).
 async fn read_reply(stream: &mut VirtualTcpStream) -> String {
-    let got = read_until(stream, b"does not relay requests yet\n").await;
+    let got = read_until(stream, b"\r\n\r\nok").await;
     String::from_utf8(got).expect("utf8")
 }
 
@@ -319,7 +373,7 @@ fn connections_are_accepted_and_dispatched_deterministically_in(regions: RegionM
             assert_eq!(stats.active, 0);
             assert_eq!(stats.ended_cancelled, 3, "{stats:?}");
             for (_, replies, _) in &trace {
-                assert_eq!(replies, &["HTTP/1.1 501 Not Implemented"; 2]);
+                assert_eq!(replies, &["HTTP/1.1 200 OK"; 2]);
             }
             drop(open);
             trace
@@ -351,7 +405,7 @@ fn connections_over_the_cap_get_503() {
         let mut held = [rig.connect(), rig.connect()];
         for stream in &mut held {
             stream.write_all(REQUEST).await.expect("write");
-            assert!(read_reply(stream).await.starts_with("HTTP/1.1 501"));
+            assert!(read_reply(stream).await.starts_with("HTTP/1.1 200"));
         }
         let mut third = rig.connect();
         let refused = String::from_utf8(read_until(&mut third, b"").await).expect("utf8");
@@ -365,7 +419,7 @@ fn connections_over_the_cap_get_503() {
         sleep(cx.now(), Duration::from_millis(10)).await;
         let mut fourth = rig.connect();
         fourth.write_all(REQUEST).await.expect("write");
-        assert!(read_reply(&mut fourth).await.starts_with("HTTP/1.1 501"));
+        assert!(read_reply(&mut fourth).await.starts_with("HTTP/1.1 200"));
         drop(fourth);
         sleep(cx.now(), Duration::from_millis(10)).await;
         let (report, stats) = rig.stop(&cx).await;
@@ -408,7 +462,7 @@ fn header_and_idle_timeouts_fire_at_their_virtual_times() {
             // timeout, counted from the reply.
             let mut idle = rig.connect();
             idle.write_all(REQUEST).await.expect("write");
-            assert!(read_reply(&mut idle).await.starts_with("HTTP/1.1 501"));
+            assert!(read_reply(&mut idle).await.starts_with("HTTP/1.1 200"));
             let t0 = secs(&cx);
             assert_eq!(read_until(&mut idle, b"").await, b"");
             let waited = secs(&cx) - t0;
@@ -446,7 +500,8 @@ fn shutdown_cancels_connections_which_end_on_interrupted_without_retrying_in(reg
                 .expect("write");
             let (mut up, _) = upstream.accept().await.expect("upstream accept");
             let head = read_until(&mut up, b"\r\n\r\n").await;
-            assert!(head.starts_with(b"GET http://192.0.2.9/"));
+            // Forwarded in origin form (bn-2g9).
+            assert!(head.starts_with(b"GET / HTTP/1.1\r\n"), "{head:?}");
 
             let asked = cx.now();
             let (report, stats) = rig.stop(&cx).await;
@@ -580,7 +635,7 @@ fn accept_errors_back_off_on_the_timer_and_the_loop_survives() {
         );
         let mut stream = rig.connect();
         stream.write_all(REQUEST).await.expect("write");
-        assert!(read_reply(&mut stream).await.starts_with("HTTP/1.1 501"));
+        assert!(read_reply(&mut stream).await.starts_with("HTTP/1.1 200"));
         // 10 + 20 + 40 ms of back-off before the accept that worked. A loop
         // that spun would hit the lab's step limit instead.
         let at = secs(&cx);
