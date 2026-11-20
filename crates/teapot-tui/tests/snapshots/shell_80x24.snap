@@ -1,0 +1,24 @@
+ teapot shop  proxy :8080  intercept off  session -
+ Flows
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help

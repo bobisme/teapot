@@ -1,9 +1,336 @@
 //! The frame every view sits in (plan 10.1): header, pass line, tabs, view,
-//! filter line, footer.
+//! filter line, status line and footer, with toasts over the view's corner.
 //!
-//! Owner: bn-2kd. Stub from bn-1apv (notes/m2-layout.md); nothing is implemented yet.
+//! ```text
+//! row 0        header        project, proxy, intercept, session, findings, alerts
+//! row 1        pass line     bn-1i1 (no row until a pass is attached)
+//! next         tabs
+//! next ..      body          the focused view's area (`Areas::body`)
+//! 3rd last     filter line   bn-13v draws the filter and counts here
+//! 2nd last     status line   the last command's outcome
+//! last         footer        the keys that work now
+//! ```
+//!
+//! [`Areas::of`] cuts the screen; views draw only inside the rect they are
+//! given. [`Shell`] holds what the frame itself remembers: the focused view
+//! and its keymap context, the header's data, the toasts, the status line, and
+//! the timer that asks the engine for `proxy status` every
+//! [`STATUS_EVERY`] (through the command client, so an attached TUI works the
+//! same).
+//!
+//! # What each bone calls
+//!
+//! - A view draws in `Areas::body` and is told its focus with
+//!   `App::set_context` (which also moves the footer).
+//! - A toast: `App::toast(Level::Error, "text")`; text is escaped.
+//! - Intercept state for the header: `App::set_intercept`.
+//! - The stop key's report and every refused command already become toasts
+//!   (`Shell::on_done`).
+//!
+//! Owner: bn-2kd.
 
 pub mod footer;
 pub mod header;
 pub mod pass_line;
 pub mod toasts;
+
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use teapot_api::commands::stop::Stopped;
+use teapot_api::registry::{CommandError, Envelope, reason};
+
+use self::header::Header;
+use self::toasts::{Level, Toasts, escape};
+use crate::app::actions::{self, CommandDone};
+use crate::app::client::Call;
+use crate::app::keymap::FooterKey;
+use crate::render_backend::{Constraint, Line, Rect, Role, Span, Surface, chrome, layout};
+use crate::views::View;
+
+/// How often the shell asks the engine for `proxy status`.
+pub const STATUS_EVERY: Duration = Duration::from_secs(2);
+
+/// The tag a status poll's reply carries (`CommandDone::action`).
+pub const STATUS_ACTION: actions::ActionId = "shell.status";
+
+/// The widest a toast gets.
+pub const TOAST_WIDTH: u16 = 70;
+
+/// The most toasts drawn at once.
+pub const TOAST_ROWS: u16 = 4;
+
+/// The hit target of a tab (the index is its place in [`View::ALL`]).
+pub const TAB: &str = "shell.tab";
+
+/// The screen cut into the frame's parts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Areas {
+    /// The header line.
+    pub header: Rect,
+    /// The pass line (bn-1i1); empty until a pass is attached.
+    pub pass: Rect,
+    /// The tabs bar.
+    pub tabs: Rect,
+    /// What the focused view draws in.
+    pub body: Rect,
+    /// The filter line (bn-13v).
+    pub filter: Rect,
+    /// The status line.
+    pub status: Rect,
+    /// The footer.
+    pub footer: Rect,
+}
+
+impl Areas {
+    /// Cuts `screen`. `pass` is whether the pass line has a row. On a screen
+    /// too short for the frame the body shrinks first, then the lines at the
+    /// bottom are lost, never the header or the footer.
+    #[must_use]
+    pub fn of(screen: Rect, pass: bool) -> Self {
+        let pass_rows = u16::from(pass);
+        let parts = layout::rows(
+            screen,
+            &[
+                Constraint::Fixed(1),
+                Constraint::Fixed(pass_rows),
+                Constraint::Fixed(1),
+                Constraint::Fill,
+                Constraint::Fixed(1),
+                Constraint::Fixed(1),
+                Constraint::Fixed(1),
+            ],
+        );
+        let at = |i: usize| parts.get(i).copied().unwrap_or_default();
+        Self {
+            header: at(0),
+            pass: at(1),
+            tabs: at(2),
+            body: at(3),
+            filter: at(4),
+            status: at(5),
+            footer: at(6),
+        }
+    }
+}
+
+/// What the frame remembers.
+#[derive(Debug, Clone)]
+pub struct Shell {
+    view: View,
+    context: String,
+    header: Header,
+    toasts: Toasts,
+    status: Option<(Role, String)>,
+    since_poll: Duration,
+    polling: bool,
+}
+
+impl Default for Shell {
+    fn default() -> Self {
+        let view = View::default();
+        Self {
+            view,
+            context: view.context().to_owned(),
+            header: Header::default(),
+            toasts: Toasts::default(),
+            status: None,
+            // The first tick asks at once.
+            since_poll: STATUS_EVERY,
+            polling: false,
+        }
+    }
+}
+
+impl Shell {
+    /// The view with the focus.
+    #[must_use]
+    pub const fn view(&self) -> View {
+        self.view
+    }
+
+    /// Focuses `view`; returns its keymap context.
+    pub fn focus(&mut self, view: View) -> &str {
+        self.view = view;
+        view.context().clone_into(&mut self.context);
+        &self.context
+    }
+
+    /// The keymap context the footer shows keys for.
+    #[must_use]
+    pub fn context(&self) -> &str {
+        &self.context
+    }
+
+    /// Records that focus moved to `context` (`App::set_context` calls it).
+    pub fn set_context(&mut self, context: &str) {
+        context.clone_into(&mut self.context);
+    }
+
+    /// The header's data.
+    #[must_use]
+    pub const fn header(&self) -> &Header {
+        &self.header
+    }
+
+    /// The header's data, to set intercept, session and findings.
+    pub const fn header_mut(&mut self) -> &mut Header {
+        &mut self.header
+    }
+
+    /// The toasts.
+    #[must_use]
+    pub const fn toasts(&self) -> &Toasts {
+        &self.toasts
+    }
+
+    /// Shows a toast.
+    pub fn toast(&mut self, level: Level, text: &str) {
+        self.toasts.push(level, text);
+    }
+
+    /// The status line's text.
+    #[must_use]
+    pub fn status(&self) -> Option<&str> {
+        self.status.as_ref().map(|(_, text)| text.as_str())
+    }
+
+    /// Ages the toasts and the status poll timer by `dt`.
+    pub fn age(&mut self, dt: Duration) {
+        self.toasts.tick(dt);
+        self.since_poll = self.since_poll.saturating_add(dt);
+    }
+
+    /// [`Shell::age`], then true when the engine's status is due: the caller
+    /// sends [`status_call`].
+    pub fn tick(&mut self, dt: Duration) -> bool {
+        self.age(dt);
+        if self.polling || self.since_poll < STATUS_EVERY {
+            return false;
+        }
+        self.polling = true;
+        true
+    }
+
+    /// Asks for the status on the next tick instead of waiting.
+    pub const fn poll_soon(&mut self) {
+        self.since_poll = STATUS_EVERY;
+    }
+
+    /// A command finished. Returns true when the reply was the shell's own
+    /// status poll (nobody else needs it).
+    pub fn on_done(&mut self, done: &CommandDone) -> bool {
+        if done.action == STATUS_ACTION {
+            self.polling = false;
+            self.since_poll = Duration::ZERO;
+            match &done.result {
+                Ok(envelope) => self.header.apply_status(&envelope.value),
+                Err(_) => self.header.offline(),
+            }
+            return true;
+        }
+        match &done.result {
+            // A dialog asks first; the answer comes back as another reply.
+            Err(e)
+                if e.reason() == reason::CONFIRMATION_REQUIRED
+                    && done.call.confirmation == teapot_api::registry::Confirmation::None => {}
+            Err(e) => self.refused(&done.call.command, e),
+            Ok(envelope) => self.succeeded(done, envelope),
+        }
+        false
+    }
+
+    fn refused(&mut self, command: &str, error: &CommandError) {
+        let mut text = format!("{command}: {}", error.message());
+        if let Some(fix) = error.fix() {
+            text = format!("{text} - run: {fix}");
+        }
+        self.toasts.push(Level::Error, &text);
+        self.status = Some((Role::Error, escape(&text)));
+        // A refused stop still changes what the header should say.
+        self.poll_soon();
+    }
+
+    fn succeeded(&mut self, done: &CommandDone, envelope: &Envelope) {
+        if done.action == actions::STOP {
+            self.stop_report(&envelope.value);
+        } else {
+            self.status = Some((
+                Role::Success,
+                escape(&format!("{}: done", done.call.command)),
+            ));
+        }
+        self.poll_soon();
+    }
+
+    /// What the stop key cancelled: a toast, the status line and the header.
+    fn stop_report(&mut self, value: &Value) {
+        let Ok(stopped) = serde_json::from_value::<Stopped>(value.clone()) else {
+            self.toasts.push(Level::Info, "stop sent");
+            return;
+        };
+        let text = if stopped.cancelled.is_empty() {
+            "stop: nothing was running".to_owned()
+        } else {
+            let labels: Vec<&str> = stopped.cancelled.iter().map(|c| c.label.as_str()).collect();
+            format!("stopped {}: {}", stopped.cancelled.len(), labels.join(", "))
+        };
+        self.toasts.push(Level::Info, &text);
+        self.status = Some((Role::Warning, escape(&text)));
+        if !stopped.cancelled.is_empty() {
+            self.header.stopped_now(stopped.cancelled.len());
+        }
+        if let Some(latched) = stopped.latched {
+            self.toasts.push(
+                Level::Error,
+                &format!("pass stop holds ({}): {}", latched.reason, latched.fix),
+            );
+        }
+    }
+
+    /// A click at a recorded tab. True when it was one.
+    pub fn on_tab(&mut self, index: usize) -> bool {
+        match View::ALL.get(index) {
+            Some(&view) => {
+                self.focus(view);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Draws the frame; the caller draws the view in `areas.body` before this
+    /// (toasts go on top) or after the tabs, as `App::view` does.
+    pub fn draw_frame(&self, surface: &mut Surface<'_, '_>, areas: &Areas, keys: &[FooterKey]) {
+        self.header.draw(surface, areas.header);
+        let titles: Vec<&str> = View::ALL.iter().map(|v| v.title()).collect();
+        let selected = View::ALL.iter().position(|v| *v == self.view).unwrap_or(0);
+        chrome::tabs(surface, areas.tabs, &titles, selected, TAB);
+        if let Some((role, text)) = &self.status {
+            surface.line(
+                areas.status,
+                &Line::from_spans([Span::raw(" "), Span::role(text.as_str(), *role)]),
+            );
+        }
+        footer::draw(surface, areas.footer, keys);
+    }
+
+    /// Draws the toasts over the bottom right of `body`.
+    pub fn draw_toasts(&self, surface: &mut Surface<'_, '_>, body: Rect) {
+        let area = Rect::new(body.x, body.y, body.width, body.height.min(TOAST_ROWS));
+        let area = Rect::new(area.x, body.bottom() - area.height, area.width, area.height);
+        let items: Vec<(Role, &str)> = self
+            .toasts
+            .items()
+            .iter()
+            .map(|t| (t.level.role(), t.text.as_str()))
+            .collect();
+        chrome::toast_stack(surface, area, &items, TOAST_WIDTH);
+    }
+}
+
+/// The command a status poll sends.
+#[must_use]
+pub fn status_call() -> Call {
+    Call::new("proxy.status", json!({}))
+}

@@ -19,7 +19,8 @@ pub mod quit;
 pub mod tick;
 
 use crate::render_backend::{
-    Cmd, Confirm, Event, LogBuffer, Modal, ModalStack, Model, Role, Routed, Surface,
+    Cmd, Confirm, Event, LogBuffer, Modal, ModalStack, Model, MouseButton, MouseKind, Routed,
+    Surface,
 };
 
 /// The app's messages.
@@ -65,7 +66,10 @@ pub struct App {
     last_command: Option<actions::CommandDone>,
     // bn-2ws: mouse state (drag in progress).
 
-    // bn-2kd: shell state (focused view, toasts).
+    // bn-2kd: shell state (focused view, toasts, header data) and the time
+    // of the last tick.
+    shell: crate::shell::Shell,
+    last_tick: Option<std::time::Instant>,
 }
 
 impl App {
@@ -88,6 +92,8 @@ impl App {
             // bn-2ws: mouse state.
 
             // bn-2kd: shell state.
+            shell: crate::shell::Shell::default(),
+            last_tick: None,
         }
     }
 
@@ -135,6 +141,57 @@ impl App {
     /// global ones.
     pub fn set_context(&mut self, context: &str) {
         self.keymap.keys_mut().set_active(&[context]);
+        // bn-2kd: the footer shows the keys of this context.
+        self.shell.set_context(context);
+    }
+
+    // bn-2kd: the shell.
+
+    /// The frame's state: focused view, header data, toasts.
+    #[must_use]
+    pub const fn shell(&self) -> &crate::shell::Shell {
+        &self.shell
+    }
+
+    /// Shows a toast (the text is escaped).
+    pub fn toast(&mut self, level: crate::shell::toasts::Level, text: &str) {
+        self.shell.toast(level, text);
+    }
+
+    /// Sets the intercept state the header shows (bn-317).
+    pub const fn set_intercept(&mut self, intercept: Option<crate::shell::header::Intercept>) {
+        self.shell.header_mut().set_intercept(intercept);
+    }
+
+    /// Ages toasts and the status timer by `dt` without asking the engine
+    /// (a test moves time with it; the tick uses [`App::tick_shell`]).
+    pub fn age_shell(&mut self, dt: std::time::Duration) {
+        self.shell.age(dt);
+    }
+
+    /// Ages toasts by `dt` and, when the engine's status is due, asks for it.
+    /// The model's tick calls this with the time since the last tick; a test
+    /// calls it to move time.
+    pub fn tick_shell(&mut self, dt: std::time::Duration) -> Cmd<Msg> {
+        // A client is the only way to ask; with none the header stays at `?`.
+        if self.shell.tick(dt) {
+            if self.client.is_some() {
+                return actions::run_call(
+                    self,
+                    crate::shell::STATUS_ACTION,
+                    crate::shell::status_call(),
+                );
+            }
+            self.shell.on_done(&actions::CommandDone {
+                action: crate::shell::STATUS_ACTION,
+                call: crate::shell::status_call(),
+                result: Err(teapot_api::registry::CommandError::system(
+                    "no-engine",
+                    "no engine is connected",
+                )),
+            });
+        }
+        Cmd::None
     }
 
     /// The reply of the last command an action sent, once.
@@ -190,12 +247,31 @@ impl App {
                 // view with the focus.
             }
 
-            Event::Mouse(_mouse) => {
-                // bn-2ws: mouse — route by `_mouse.hit`.
+            Event::Mouse(mouse) => {
+                // bn-2ws: mouse — route by `mouse.hit`.
+
+                // bn-2kd: a click on a tab focuses its view.
+                if mouse.kind == MouseKind::Down(MouseButton::Left)
+                    && let Some(hit) = mouse.hit
+                    && hit.target == crate::shell::TAB
+                    && self.shell.on_tab(hit.index)
+                {
+                    let context = self.shell.context().to_owned();
+                    self.set_context(&context);
+                }
             }
 
             Event::Tick => {
                 // bn-381: tick — adapt the period.
+
+                // bn-2kd: age toasts, poll the engine's status.
+                let now = std::time::Instant::now();
+                let dt = self.last_tick.map_or(std::time::Duration::ZERO, |last| {
+                    now.saturating_duration_since(last)
+                        .min(std::time::Duration::from_secs(1))
+                });
+                self.last_tick = Some(now);
+                return self.tick_shell(dt);
             }
 
             Event::Dirty => {
@@ -214,6 +290,14 @@ impl Model for App {
 
     fn init(&mut self) -> Cmd<Msg> {
         // bn-381: the first tick period.
+
+        // bn-2kd: a keymap file that was not used is said once.
+        if let Some(problem) = self.keymap_problem() {
+            self.shell.toast(
+                crate::shell::toasts::Level::Error,
+                &format!("keymap: {problem}"),
+            );
+        }
         Cmd::None
     }
 
@@ -223,14 +307,26 @@ impl Model for App {
             Msg::Quit => Cmd::Quit,
             // bn-1vd: actions and their replies.
             msg @ (Msg::Action(_) | Msg::ActionConfirmed(_) | Msg::CommandDone(_)) => {
+                // bn-2kd: refusals and the stop report become toasts; the
+                // shell's own status poll goes no further.
+                if let Msg::CommandDone(done) = &msg
+                    && self.shell.on_done(done)
+                {
+                    return Cmd::None;
+                }
                 actions::update(self, msg)
             }
         }
     }
 
     fn view(&self, surface: &mut Surface<'_, '_>) {
-        // bn-2kd: shell — header, view, footer. Until then, a title line.
-        surface.print(0, 0, "teapot", Role::Header.style());
+        // bn-2kd: shell — header, tabs, view, footer, toasts.
+        // bn-1i1: the pass line has a row once a pass is attached.
+        let areas = crate::shell::Areas::of(surface.area(), false);
+        let keys = self.keymap.footer(&[self.shell.context()]);
+        self.shell.draw_frame(surface, &areas, &keys);
+        // bn-3gx: the flow table and message pane draw in `areas.body`.
+        self.shell.draw_toasts(surface, areas.body);
 
         self.overlays.view(surface);
     }

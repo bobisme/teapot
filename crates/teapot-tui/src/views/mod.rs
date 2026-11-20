@@ -1,6 +1,43 @@
 //! The views behind the tabs bar. M2 has Flows only; later milestones add a
-//! line each.
+//! line each to [`View`] and to [`View::ALL`].
 //!
-//! Owner: bn-2kd. Stub from bn-1apv (notes/m2-layout.md); nothing is implemented yet.
+//! The shell (`crate::shell`) owns which view has the focus and the area it
+//! draws in; a view is a field of `App` with a `draw(surface, area)` method
+//! (notes/m2-layout.md, "Writing a view against `render_backend`").
+//!
+//! Owner: bn-2kd.
+
+use crate::app::actions;
 
 pub mod flows;
+
+/// A view that has a tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum View {
+    /// The flow list with the message pane beside it.
+    #[default]
+    Flows,
+    // M3 and later: Sitemap, Leads, Findings, Jobs, Sessions, Scripts add a
+    // variant here, a line in `ALL`, `title` and `context`.
+}
+
+impl View {
+    /// Every view that has a tab, in tab order.
+    pub const ALL: &'static [Self] = &[Self::Flows];
+
+    /// The tab's text.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Flows => "Flows",
+        }
+    }
+
+    /// The keymap context active while the view has the focus.
+    #[must_use]
+    pub const fn context(self) -> &'static str {
+        match self {
+            Self::Flows => actions::FLOWS,
+        }
+    }
+}
