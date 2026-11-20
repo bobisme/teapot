@@ -624,6 +624,27 @@ impl Gate {
         }
     }
 
+    /// True when a destination of the start or the current pass that holds
+    /// `addr` (TCP, its port) lists names. Pass-through ends the name checks
+    /// (plan 4, "Pinned clients"), so bn-1v0 never passes such an address
+    /// through. Unbound and failed gates restrict no names.
+    #[must_use]
+    pub fn names_restricted(&self, addr: SocketAddr) -> bool {
+        let ip = addr.ip().to_canonical();
+        match &*self.lock() {
+            State::Bound(bound) => [&bound.start.pass, &bound.current.pass]
+                .into_iter()
+                .flat_map(|p| p.destinations.iter())
+                .any(|d| {
+                    !d.names.is_empty()
+                        && d.protocol == Protocol::Tcp
+                        && d.ports.contains(addr.port())
+                        && d.network.contains(ip)
+                }),
+            State::Unbound | State::Failed { .. } => false,
+        }
+    }
+
     /// True when a pooled connection filed under `key` would still be
     /// admitted for its own target: used to drop pooled connections after a
     /// narrowing edit or a stop (`super::watch`).
