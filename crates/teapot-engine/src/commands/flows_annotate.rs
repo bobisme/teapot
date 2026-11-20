@@ -54,6 +54,7 @@ use teapot_store::query::{FlowReader, ListOptions, QueryError};
 use teapot_store::selector::{self, Selector, SelectorError};
 
 use super::Offline;
+use super::flows::open_reader;
 use super::projects::{ProjectCtx, existing};
 use crate::engine::EngineCtx;
 
@@ -337,10 +338,6 @@ fn listed(ids: &[FlowId]) -> (Vec<u64>, bool) {
         ids.iter().take(LISTED_MAX).map(|i| i.0).collect(),
         ids.len() > LISTED_MAX,
     )
-}
-
-fn open_reader(ctx: &impl ProjectCtx) -> Result<FlowReader, CommandError> {
-    FlowReader::open(&existing(ctx)?).map_err(query_error)
 }
 
 fn count(ids: &[FlowId]) -> u64 {
