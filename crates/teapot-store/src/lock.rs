@@ -7,9 +7,14 @@
 //!   taken over, and [`EngineLock::previous`] says who had written it last.
 //! - The holder writes its pid and engine instance ID into the file, so a
 //!   second engine fails with [`LockError::Held`] naming the holder.
-//! - The lock belongs to the open file, not the process: a second
-//!   [`EngineLock::acquire`] in the same process fails too. The file is opened
-//!   close-on-exec (std's default), so child processes never inherit it.
+//! - The lock belongs to the open file description, not the process: a
+//!   second [`EngineLock::acquire`] in the same process fails too. The file is
+//!   opened close-on-exec (std's default), so a child process (playpen, a
+//!   browser) holds a copy of the descriptor only between its fork and its
+//!   exec, never for its life. A crashed engine's lock therefore outlives it
+//!   by at most that window, which `acquire`'s bounded retry covers; a clean
+//!   drop unlocks the description explicitly, which releases every copy at
+//!   once. Never hand this descriptor to a child or fork without exec.
 //! - Read-only opens never take it (`crate::open::open_read`).
 //!
 //! Start-up, migrations, recovery (bn-2qj) and stale-socket removal (bn-2rt)
@@ -29,8 +34,11 @@ use serde::{Deserialize, Serialize};
 /// hostile project must not make us read a huge one.
 const MAX_HOLDER_LEN: u64 = 1024;
 
-/// How many times [`EngineLock::acquire`] looks again at a lock that is held
-/// but names no holder, and how long it waits between looks (100 ms in all).
+/// How many times [`EngineLock::acquire`] looks again at a held lock before
+/// it reports [`LockError::Held`], and how long it waits between looks
+/// (100 ms in all). A real engine holds the lock for its whole life, so the
+/// wait costs nothing but 100 ms on a start that fails anyway; it lets the
+/// brief holds that are not an engine (see `acquire`) go away.
 const HELD_RETRIES: u32 = 20;
 const HELD_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(5);
 
@@ -120,16 +128,21 @@ impl EngineLock {
             match file.try_lock() {
                 Ok(()) => break,
                 Err(TryLockError::WouldBlock) => {
-                    let holder = read_holder(&mut file);
-                    // An engine writes its line as soon as it has the lock, so
-                    // a held lock with no holder line is either an engine in
-                    // that instant or a brief shared probe from
-                    // `EngineLock::holder`. Look again a few times before
-                    // reporting it.
-                    if holder.is_some() || attempt == HELD_RETRIES {
+                    // The file names who wrote it last, not who holds the lock
+                    // now, so a named holder is a claim to check, not proof.
+                    // Brief holds that are not a running engine:
+                    // - an engine between taking the lock and writing its line
+                    //   (the file is empty or names the last, crashed engine);
+                    // - a shared probe from `EngineLock::holder` in another
+                    //   process, over a file a crashed engine left behind;
+                    // - a child that a crashed engine (or another thread of
+                    //   ours) was spawning: it holds a copy of the locked
+                    //   descriptor until its exec closes it.
+                    // Look again for a bounded time before reporting it.
+                    if attempt == HELD_RETRIES {
                         return Err(LockError::Held {
                             path: path.to_owned(),
-                            holder,
+                            holder: read_holder(&mut file),
                         });
                     }
                     attempt += 1;
@@ -156,9 +169,11 @@ impl EngineLock {
     /// nobody does (or the file does not exist). For `proxy status` and engine
     /// discovery.
     ///
-    /// It tests by taking a shared lock for an instant. An engine starting in
-    /// that instant does not fail: [`EngineLock::acquire`] looks again for up
-    /// to 100 ms when a held lock names no holder.
+    /// It tests by taking a shared lock for an instant and releasing it
+    /// explicitly (so a child spawned by another thread in that instant cannot
+    /// keep it). An engine starting in that instant does not fail:
+    /// [`EngineLock::acquire`] looks again for up to 100 ms before it reports
+    /// a held lock.
     ///
     /// # Errors
     ///
@@ -175,7 +190,18 @@ impl EngineLock {
         };
         // A shared lock succeeds only when no engine holds the exclusive one.
         match file.try_lock_shared() {
-            Ok(()) => Ok(None),
+            Ok(()) => {
+                // Release it explicitly rather than by closing the file. The
+                // lock belongs to the open file description, and a child that
+                // another thread is spawning right now holds a copy of this
+                // descriptor until its exec closes it. Closing only our copy
+                // would leave the shared lock held for that window, and an
+                // engine taking over in it would see the lock as held.
+                // Unlocking acts on the description, so it drops it for every
+                // copy at once.
+                let _ = file.unlock();
+                Ok(None)
+            }
             Err(TryLockError::WouldBlock) => Ok(read_holder(&mut file)),
             Err(TryLockError::Error(e)) => Err(io_err(e)),
         }
@@ -240,6 +266,58 @@ mod tests {
 
     /// The child process of `held_by_another_process`.
     const CHILD_ENV: &str = "TEAPOT_TEST_LOCK_PATH";
+    /// Set for `child_holds_lock` to spawn a long-lived grandchild first.
+    const GRANDCHILD_ENV: &str = "TEAPOT_TEST_LOCK_GRANDCHILD";
+
+    const STALE: &[u8] = br#"{"pid":999999,"instance":"crashed"}"#;
+
+    /// Kills a process that is not our child (a grandchild) on drop, so a
+    /// failing test leaves nothing running.
+    struct KillOnDrop(u32);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            if let Some(pid) = rustix::process::Pid::from_raw(self.0.cast_signed()) {
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+            }
+        }
+    }
+
+    fn spawn_lock_child(path: &Path, grandchild: bool) -> std::process::Child {
+        let mut cmd = Command::new(std::env::current_exe().expect("exe"));
+        cmd.args([
+            "--exact",
+            "lock::tests::child_holds_lock",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CHILD_ENV, path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        if grandchild {
+            cmd.env(GRANDCHILD_ENV, "1");
+        }
+        cmd.spawn().expect("spawn")
+    }
+
+    /// Reads the child's stdout up to its "locked" line; returns the
+    /// grandchild pid if it printed one.
+    fn wait_locked(child: &mut std::process::Child) -> Option<u32> {
+        let mut out = BufReader::new(child.stdout.take().expect("stdout"));
+        let mut grandchild = None;
+        let mut line = String::new();
+        while !line.contains("locked") {
+            line.clear();
+            assert!(out.read_line(&mut line).expect("read") > 0, "child ended");
+            // libtest may print the test name on the same line first.
+            if let Some((_, pid)) = line.trim().split_once("grandchild ") {
+                grandchild = Some(pid.parse().expect("pid"));
+            }
+        }
+        grandchild
+    }
 
     #[test]
     fn second_acquire_fails_naming_the_holder() {
@@ -277,7 +355,7 @@ mod tests {
     fn stale_file_is_taken_over() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("lock");
-        std::fs::write(&path, br#"{"pid":999999,"instance":"crashed"}"#).expect("write");
+        std::fs::write(&path, STALE).expect("write");
         assert_eq!(EngineLock::holder(&path).expect("holder"), None);
         let lock = EngineLock::acquire(&path, "new").expect("take over");
         assert_eq!(
@@ -320,36 +398,37 @@ mod tests {
             return;
         };
         let _lock = EngineLock::acquire(Path::new(&path), "child").expect("child lock");
+        // Like an engine spawning playpen or a browser while it holds the
+        // lock: the grandchild outlives this process when it is killed.
+        let mut grandchild = std::env::var_os(GRANDCHILD_ENV).map(|_| {
+            Command::new("sleep")
+                .arg("60")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn grandchild")
+        });
+        if let Some(g) = &grandchild {
+            println!("grandchild {}", g.id());
+        }
         println!("locked");
         let mut sink = String::new();
         let _ = io::stdin().read_line(&mut sink);
+        // Reached only when not killed first.
+        if let Some(g) = &mut grandchild {
+            let _ = g.kill();
+            let _ = g.wait();
+        }
     }
 
     #[test]
     fn held_by_another_process() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("lock");
-        let mut child = Command::new(std::env::current_exe().expect("exe"))
-            .args([
-                "--exact",
-                "lock::tests::child_holds_lock",
-                "--ignored",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(CHILD_ENV, &path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn");
+        let mut child = spawn_lock_child(&path, false);
         let pid = child.id();
-        let mut out = BufReader::new(child.stdout.take().expect("stdout"));
-        let mut line = String::new();
-        while !line.contains("locked") {
-            line.clear();
-            assert!(out.read_line(&mut line).expect("read") > 0, "child ended");
-        }
+        wait_locked(&mut child);
         let err = EngineLock::acquire(&path, "parent").expect_err("held");
         assert!(
             matches!(&err, LockError::Held { holder: Some(h), .. } if h.pid == pid && h.instance == "child"),
@@ -362,5 +441,101 @@ mod tests {
         child.wait().expect("wait");
         let lock = EngineLock::acquire(&path, "parent").expect("after kill");
         assert_eq!(lock.previous().map(|h| h.pid), Some(pid));
+    }
+
+    /// bn-36c regression. `EngineLock::holder` used to drop its shared probe
+    /// lock by closing the file; a child that another thread was spawning at
+    /// that moment held a copy of the descriptor until its exec, so the shared
+    /// lock outlived the probe, and an engine taking over a stale file in that
+    /// window got `Held` naming the crashed engine (about 1 in 200 probes with
+    /// 4 threads spawning). Now the probe unlocks explicitly and `acquire`
+    /// verifies a named holder before giving up.
+    #[test]
+    fn takeover_after_probe_survives_concurrent_spawns() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let spawners: Vec<_> = (0..4)
+            .map(|_| {
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = Command::new("true")
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                })
+            })
+            .collect();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut failures = Vec::new();
+        for i in 0..2000 {
+            let path = dir.path().join(format!("lock{i}"));
+            std::fs::write(&path, STALE).expect("write");
+            match EngineLock::holder(&path) {
+                Ok(None) => {}
+                other => failures.push(format!("{i}: probe {other:?}")),
+            }
+            if let Err(e) = EngineLock::acquire(&path, "new") {
+                failures.push(format!("{i}: take over {e:?}"));
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        for spawner in spawners {
+            spawner.join().expect("spawner");
+        }
+        assert!(
+            failures.is_empty(),
+            "{} failures: {failures:?}",
+            failures.len()
+        );
+    }
+
+    /// A brief hold over a stale file that names a holder (another process's
+    /// `holder` probe, or a child mid-spawn holding a crashed engine's
+    /// descriptor) does not make `acquire` report the crashed engine as
+    /// running.
+    #[test]
+    fn brief_hold_over_named_stale_file_is_waited_out() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("lock");
+        std::fs::write(&path, STALE).expect("write");
+        let other = File::open(&path).expect("open");
+        other.try_lock_shared().expect("shared");
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            other.unlock().expect("unlock");
+        });
+        let lock = EngineLock::acquire(&path, "new").expect("take over");
+        release.join().expect("release");
+        assert_eq!(
+            lock.previous().map(|h| h.instance.as_str()),
+            Some("crashed")
+        );
+    }
+
+    /// A child the engine spawned while holding the lock does not keep the
+    /// project locked after the engine dies: the descriptor is close-on-exec,
+    /// so the long-lived child never had it.
+    #[test]
+    fn child_outliving_a_killed_holder_does_not_keep_the_lock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("lock");
+        let mut child = spawn_lock_child(&path, true);
+        let grandchild = wait_locked(&mut child).expect("grandchild pid");
+        let _guard = KillOnDrop(grandchild);
+        assert!(matches!(
+            EngineLock::acquire(&path, "parent"),
+            Err(LockError::Held { .. })
+        ));
+        child.kill().expect("kill");
+        child.wait().expect("wait");
+        let gpid = rustix::process::Pid::from_raw(grandchild.cast_signed()).expect("pid");
+        rustix::process::test_kill_process(gpid).expect("grandchild still alive");
+        let lock = EngineLock::acquire(&path, "parent").expect("released despite grandchild");
+        assert_eq!(lock.previous().map(|h| h.pid), Some(child.id()));
     }
 }
