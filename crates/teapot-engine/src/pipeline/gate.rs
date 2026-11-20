@@ -17,9 +17,11 @@
 //! this one). It follows plan 1.5 point 3 and 9.5: with no pass, teapot is
 //! "unbound" and says so, relayed traffic is allowed and tagged `unbound`,
 //! and scope is still required for anything teapot originates (an edited
-//! relay included). Scope arrives in M2, so in M1 the scope is empty and the
-//! empty-scope refusal stays (decided 2026-11-19): every originated request
-//! is refused with `scope-required` and the fix named.
+//! relay included). [`UnboundGate`] has no scope of its own, so it is the
+//! empty scope, and the empty-scope refusal stays (decided 2026-11-19):
+//! every originated request is refused with `out-of-scope` and the exact
+//! `teapot scope add <host>` named (bn-1xl, `gate::scope`). The engine's
+//! gate (`gate::Gate`) carries the scope in force instead.
 //!
 //! An allow-everything gate exists only for this module's own tests.
 //!
@@ -81,7 +83,7 @@ impl GateVerdict {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("refused ({code}): {message}")]
 pub struct Refusal {
-    /// Stable code (hallpass's refusal codes, `scope-required`, ...).
+    /// Stable code (hallpass's refusal codes, `out-of-scope`, ...).
     pub code: String,
     /// What happened and how to fix it, in one or two sentences.
     pub message: String,
@@ -127,16 +129,16 @@ impl RequestGate for UnboundGate {
                 tags: vec![UNBOUND_TAG.to_owned()],
             }
         } else {
-            // M2: consult the scope here; still unbound with no pass.
-            GateVerdict::Refuse(Refusal::new(
-                "scope-required",
-                format!(
-                    "teapot sends requests of its own, and edited requests, only to hosts in \
-                     scope; the scope is empty, so the request to {}:{} was not sent. Add the \
-                     host with `teapot scope add {}`",
-                    query.destination.host, query.destination.port, query.destination.host
-                ),
-            ))
+            // bn-1xl: the empty scope refuses, naming the fix.
+            match crate::gate::scope::check_originated(
+                &teapot_core::scope::Scope::default(),
+                query.request,
+                query.facts,
+                query.destination,
+            ) {
+                Ok(()) => GateVerdict::allow(),
+                Err(refusal) => GateVerdict::Refuse(Refusal::new(refusal.code(), refusal.line())),
+            }
         }
     }
 }

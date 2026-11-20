@@ -16,15 +16,17 @@
 //!    [`Permit`] to `Connector::connect_for` ([`Gate::permit_for`]) gets
 //!    every name asked about at each address instead, and does not need the
 //!    rule; it is the seam for the proxy loop (bn-2g9).
-//! 3. Then what [`UnboundGate`] decides about scope, which a pass does not
-//!    replace (plan 9.5, "Scope and pass together": attack traffic needs
-//!    both): with no pass, relayed traffic is allowed and tagged `unbound`
-//!    and originated traffic needs scope; with a pass, relayed traffic is
-//!    allowed (whether it went off-pass is known only at the address check:
-//!    an `Admission::Allow` with no destination) and originated traffic
-//!    still needs scope (empty in M1, so refused with `scope-required`).
+//! 3. Scope, which a pass does not replace (plan 9.5, "Scope and pass
+//!    together": attack traffic needs both). Originated traffic must be
+//!    canonically spelled and in scope (`super::scope`, bn-1xl), with or
+//!    without a pass; this is part of [`Gate::permit_for`], so the HTTP/1
+//!    loop's second call, just before it connects and writes, checks it
+//!    again on the scope then in force. Relayed traffic is not scope-bound.
+//!    With no pass, what is allowed is tagged `unbound`; with a pass,
+//!    relayed traffic is allowed here (whether it went off-pass is known
+//!    only at the address check: an `Admission::Allow` with no destination).
 //!
-//! Owner: bn-3e1.
+//! Owner: bn-3e1; the scope step is bn-1xl's.
 
 use teapot_core::names::canonical::{WireHost, canonicalize_server_name};
 use teapot_core::names::extract::extract_names;
@@ -32,7 +34,7 @@ use teapot_core::names::extract::extract_names;
 use super::decide::{Gate, Permit};
 use super::refusal::{Refusal, RefusalCode};
 use crate::pipeline::gate::{
-    GateQuery, GateVerdict, Refusal as PipelineRefusal, RequestGate, UnboundGate,
+    GateQuery, GateVerdict, Refusal as PipelineRefusal, RequestGate, UNBOUND_TAG,
 };
 
 /// The code for a wire name that is not the destination's.
@@ -40,14 +42,17 @@ pub const DESTINATION_DISAGREES: &str = "destination-disagrees";
 
 impl Gate {
     /// The request-level check for a pipeline query: the [`Permit`] to hand
-    /// to `Connector::connect_for`.
+    /// to `Connector::connect_for`. For originated traffic this includes the
+    /// scope check (`super::scope`).
     ///
     /// # Errors
     ///
     /// The refusal, counted.
     pub fn permit_for(&self, query: &GateQuery<'_>) -> Result<Permit, Refusal> {
         let extraction = extract_names(query.request, query.facts);
-        self.check_request(&extraction, query.provenance.policy())
+        let permit = self.check_request(&extraction, query.provenance.policy())?;
+        self.scope_check(query)?;
+        Ok(permit)
     }
 
     fn destination_rule(&self, query: &GateQuery<'_>, permit: &Permit) -> Result<(), Refusal> {
@@ -85,16 +90,14 @@ impl RequestGate for Gate {
             Err(refusal) => return GateVerdict::Refuse(to_pipeline(&refusal)),
         };
         if !self.is_bound() {
-            return UnboundGate.check(query);
+            // Scope, for originated traffic, was checked in `permit_for`.
+            return GateVerdict::Allow {
+                tags: vec![UNBOUND_TAG.to_owned()],
+            };
         }
         if let Err(refusal) = self.destination_rule(query, &permit) {
             return GateVerdict::Refuse(to_pipeline(&refusal));
         }
-        if query.provenance.is_relayed() {
-            GateVerdict::allow()
-        } else {
-            // Scope still applies to originated traffic (M2 fills it in).
-            UnboundGate.check(query)
-        }
+        GateVerdict::allow()
     }
 }

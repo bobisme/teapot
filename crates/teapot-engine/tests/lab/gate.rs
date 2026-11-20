@@ -1128,10 +1128,10 @@ fn the_pipeline_request_gate_checks_names_and_keeps_the_scope_rule() {
         code(verdict(&get(&["api.example.test"]), &app, &relayed)),
         "destination-disagrees"
     );
-    // Originated traffic still needs scope, which is empty in M1.
+    // Originated traffic still needs scope, which is empty here (bn-1xl).
     assert_eq!(
         code(verdict(&get(&["app.example.test"]), &app, &job)),
-        "scope-required"
+        "out-of-scope"
     );
     // A window that ended refuses first.
     clock.set(datetime!(2030-01-01 02:00 UTC));

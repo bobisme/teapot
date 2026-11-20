@@ -1025,10 +1025,10 @@ fn assert_refusal(reply: Option<&Reply>, status: u16, code: &str) {
     let reply = reply.expect("a reply");
     assert_eq!(reply.status, status, "{reply:?}");
     assert_eq!(reply.code().as_deref(), Some(code), "{reply:?}");
-    if code == "scope-required" {
-        // The pipeline's scope refusal names the command in its message.
+    if code == "out-of-scope" {
+        // The scope refusal's fix is the exact command (bn-1xl).
         assert!(
-            reply.body.contains("`teapot scope add "),
+            reply.body.contains("teapot scope add "),
             "no fix: {reply:?}"
         );
     } else {
@@ -2460,7 +2460,7 @@ fn relay_allow_relays_a_tunnel_to_a_third_party_off_pass() {
 #[test]
 fn originated_traffic_is_never_relayed_off_pass() {
     // A job's listener under `pass.relay = "allow"`: originated, so bound
-    // and scoped; the scope is empty in M1.
+    // and scoped; the scope is empty here.
     let (ran, net, _) = run(
         299,
         Setup::relay(RelayPolicy::Allow),
@@ -2478,11 +2478,11 @@ fn originated_traffic_is_never_relayed_off_pass() {
     assert!(
         matches!(
             third.as_ref().and_then(Reply::code).as_deref(),
-            Some("address-not-listed" | "scope-required")
+            Some("address-not-listed" | "out-of-scope")
         ),
         "{third:?}"
     );
-    assert_refusal(app.as_ref(), 403, "scope-required");
+    assert_refusal(app.as_ref(), 403, "out-of-scope");
     assert_no_peer(&net);
     assert!(
         ran.flows.iter().all(|f| f.provenance == "originated"),
@@ -2525,13 +2525,13 @@ fn with_no_pass_conflicting_or_unreadable_names_are_still_refused() {
 }
 
 #[test]
-fn with_no_pass_originated_traffic_is_refused_scope_required() {
+fn with_no_pass_originated_traffic_is_refused_out_of_scope() {
     let (ran, net, _) = run(304, Setup::unbound(), |_cx, ctl| async move {
         let mut c = ctl.job_client();
         c.write_all(&get(APP)).await.expect("write");
         read_reply(&mut c, false).await
     });
-    assert_refusal(ran.out.as_ref(), 403, "scope-required");
+    assert_refusal(ran.out.as_ref(), 403, "out-of-scope");
     assert!(
         ran.out
             .as_ref()
@@ -2540,11 +2540,7 @@ fn with_no_pass_originated_traffic_is_refused_scope_required() {
         ran.out
     );
     assert_no_peer(&net);
-    assert!(
-        ran.flows[0].refused_with("scope-required"),
-        "{:?}",
-        ran.flows
-    );
+    assert!(ran.flows[0].refused_with("out-of-scope"), "{:?}", ran.flows);
     assert_eq!(ran.flows[0].provenance, "originated");
 }
 

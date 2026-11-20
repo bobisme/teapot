@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use super::envelope::Envelope;
+use super::envelope::{Advice, Envelope};
 
 /// A teapot process exit code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -197,7 +197,8 @@ pub trait Failure: std::error::Error {
 }
 
 /// A failed command: class (exit code), stable reason, message and the fixing
-/// command where one exists.
+/// command where one exists, and advice for the envelope (a scope refusal
+/// carries its `teapot scope add` there too, bn-1xl).
 ///
 /// Its JSON form, printed on stderr by the CLI and sent by the socket, is an
 /// envelope with the collection key `error`:
@@ -215,7 +216,14 @@ pub struct CommandError {
     reason: Cow<'static, str>,
     message: String,
     fix: Option<String>,
+    // Boxed: most errors carry none, and a large error makes every
+    // `Result` that holds one larger.
+    advice: Option<Box<AdviceList>>,
 }
+
+/// The advice of a [`CommandError`], boxed as one allocation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct AdviceList(Vec<Advice>);
 
 impl CommandError {
     /// An error of the given class. `reason` should be kebab-case; this is
@@ -227,6 +235,7 @@ impl CommandError {
             reason: Cow::Borrowed(reason),
             message: message.into(),
             fix: None,
+            advice: None,
         }
     }
 
@@ -250,6 +259,19 @@ impl CommandError {
     pub fn with_fix(mut self, fix: impl Into<String>) -> Self {
         self.fix = Some(fix.into());
         self
+    }
+
+    /// Adds an advice entry to the error envelope.
+    #[must_use]
+    pub fn with_advice(mut self, advice: Advice) -> Self {
+        self.advice.get_or_insert_default().0.push(advice);
+        self
+    }
+
+    /// The advice the error envelope carries.
+    #[must_use]
+    pub fn advice(&self) -> &[Advice] {
+        self.advice.as_ref().map_or(&[], |a| a.0.as_slice())
     }
 
     /// The class.
@@ -294,7 +316,7 @@ impl CommandError {
         Envelope {
             key: Cow::Borrowed("error"),
             value: serde_json::to_value(body).unwrap_or(Value::Null),
-            advice: Vec::new(),
+            advice: self.advice().to_vec(),
             exit: self.exit(),
         }
     }
@@ -312,6 +334,8 @@ impl CommandError {
             reason: body.reason,
             message: body.message,
             fix: body.fix,
+            advice: (!envelope.advice.is_empty())
+                .then(|| Box::new(AdviceList(envelope.advice.clone()))),
         })
     }
 }

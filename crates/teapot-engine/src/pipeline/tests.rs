@@ -1008,7 +1008,7 @@ fn an_edited_relay_is_held_to_scope_by_the_default_gate() {
     );
     let run = drive(&mut ex, b"GET / HTTP/1.1\r\nHost: h.test\r\n\r\n", OK);
     assert_eq!(run.dials(), Vec::<Destination>::new());
-    assert!(run.client().contains("scope-required"), "{}", run.client());
+    assert!(run.client().contains("out-of-scope"), "{}", run.client());
 }
 
 #[test]

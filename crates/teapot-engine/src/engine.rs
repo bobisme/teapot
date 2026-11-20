@@ -390,6 +390,10 @@ pub struct EngineCtx {
     /// stop` and `teapot resume` act here.
     pub stop: crate::stop::StopController,
     // bn-1xl: the scope snapshot (`gate::scope`).
+    /// The scope originated traffic is checked against, shared with the
+    /// gate. `teapot scope` (bn-3hf) saves `config.toml`, then calls
+    /// [`gate::scope::ScopeSnapshot::replace`] here.
+    pub scope: gate::scope::ScopeSnapshot,
     // bn-ppz: the request allocator (`crate::allocator`).
     /// The request allocator (bn-ppz): originated requests draw their
     /// `requests` units here.
@@ -806,6 +810,9 @@ pub fn run(
         shutdown.receiver(),
     );
     // bn-1xl: the scope snapshot (`gate::scope`).
+    // `[[scope]]` was checked when the file was read; this is its value.
+    let scope = gate.scope().clone();
+    scope.replace(config.section::<teapot_store::config::scope::Scope>()?.0);
     // bn-ppz: the request allocator (`crate::allocator`).
     let allocator = crate::allocator::Allocator::start(&gate, &stop, &clock);
     // bn-33l: the window self-stop (`gate::window`).
@@ -853,6 +860,7 @@ pub fn run(
         // bn-1ih: the stop controller (`crate::stop`).
         stop,
         // bn-1xl: the scope snapshot (`gate::scope`).
+        scope,
         // bn-ppz: the request allocator (`crate::allocator`).
         allocator: allocator.clone(),
         // bn-33l: the window self-stop (`gate::window`).
