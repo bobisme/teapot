@@ -39,7 +39,17 @@ hallpass = { path = "vendor/hallpass", default-features = false }
 
 # Approved versions (plan section 1.1): a change needs a new licence review.
 asupersync = { version = "=0.6.2", default-features = true, features = ["tls", "tls-native-roots", "compression"] }
-ftui = "=0.7.0"
+# frankentui: the ftui-* crates directly, never the `ftui` facade (its default
+# features pull in crossterm). Terminal I/O comes from ftui-runtime/native-backend.
+ftui-core = { version = "=0.7.0", features = ["serde"] }
+ftui-render = "=0.7.0"
+ftui-style = "=0.7.0"
+ftui-text = "=0.7.0"
+ftui-layout = "=0.7.0"
+ftui-widgets = "=0.7.0"
+ftui-runtime = { version = "=0.7.0", features = ["native-backend"] }
+ftui-extras = { version = "=0.7.0", features = ["syntax", "clipboard"] }
+ftui-harness = "=0.7.0"
 
 # TLS and certificates. rustls must stay the one 0.23 copy asupersync 0.6.2 uses
 # (ring provider, no aws-lc); keep default-features off so no crate turns aws-lc on.
