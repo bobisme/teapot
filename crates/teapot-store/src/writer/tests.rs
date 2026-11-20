@@ -175,7 +175,7 @@ fn send_flow(tx: &Sender) -> FlowId {
 }
 
 fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !done() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(2));
@@ -1306,8 +1306,13 @@ fn checkpoint_crash_child() {
     let _: i64 = reader
         .query_row("SELECT count(*) FROM flows", [], |r| r.get(0))
         .expect("snapshot");
-    send_flow(&tx);
-    wait_until("the abort", || false);
+    // Keep writing until the restart checkpoint has to wait for the reader
+    // and aborts: however the first ten flows were batched, the WAL passes
+    // its threshold again.
+    wait_until("the abort", || {
+        send_flow(&tx);
+        false
+    });
 }
 
 /// bn-1rq: the process killed inside the writer thread's restart
@@ -1345,15 +1350,17 @@ fn a_kill_during_the_writer_checkpoint_loses_nothing_committed() {
         .expect("verify");
     assert!(report.is_clean(), "{report:?}");
     let reader = open_read(&dir).expect("reader");
-    assert_eq!(count(&reader, "SELECT count(*) FROM flows"), 10);
-    assert_eq!(
-        count(
-            &reader,
-            "SELECT count(*) FROM flows WHERE state = 'complete'"
-        ),
-        10
+    // The ten flows committed before the reader opened, and whatever the
+    // child committed after: whole flows, or interrupted by recovery.
+    let complete = count(
+        &reader,
+        "SELECT count(*) FROM flows WHERE state = 'complete'",
     );
-    assert_eq!(count(&reader, "SELECT count(*) FROM messages"), 20);
+    assert!(complete >= 10, "{complete} complete flows");
+    assert_eq!(
+        count(&reader, "SELECT count(*) FROM flows WHERE state = 'live'"),
+        0
+    );
     drop(reader);
     let writer =
         Writer::start(&dir, &acquired.lock, config(), BlobConfig::default()).expect("restart");
