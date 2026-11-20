@@ -162,7 +162,10 @@ pub(super) fn selector_error(error: &SelectorError, verb: &str) -> CommandError 
 
 pub(super) fn open_reader(ctx: &impl ProjectCtx) -> Result<FlowReader, CommandError> {
     let dir = existing(ctx)?;
-    FlowReader::open(&dir).map_err(query_error)
+    let mut reader = FlowReader::open(&dir).map_err(query_error)?;
+    // bn-3hf: `in:scope` answers from the scope in force.
+    reader.set_scope(super::scope::scope_in_force(ctx));
+    Ok(reader)
 }
 
 /// Single-quotes `word` for a POSIX shell, unless it needs no quotes.
@@ -1838,7 +1841,10 @@ async fn tail_engine(
     // Subscribe first, so nothing that finishes from here on is missed;
     // what finished before is in the store for `--since`.
     let mut subscription = ctx.bus.subscribe();
-    let reader = FlowReader::open(&ctx.project).map_err(query_error)?;
+    let mut reader = FlowReader::open(&ctx.project).map_err(query_error)?;
+    // bn-3hf: `in:scope` answers from the scope the engine enforces. A scope
+    // changed while the tail runs applies to the next `flows tail`.
+    reader.set_scope(ctx.scope.current());
     run_tail(&mut subscription, reader, &args, &filter, since, items).await
 }
 

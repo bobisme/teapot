@@ -61,5 +61,9 @@ Commands:
   teapot resume                Lift a pass stop once the pass file is valid again
   teapot run                   Run a command with the proxy and CA variables set
   teapot schema                Print the JSON schema of a command's arguments and result
+  teapot scope add             Put a host, origin or pattern in scope
+  teapot scope clear           Empty the scope
+  teapot scope list            List the scope
+  teapot scope remove          Take an entry out of scope
   teapot stop                  Halt every job and all traffic teapot originates, now
   teapot version               Show the version and build details for bug reports

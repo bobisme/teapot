@@ -223,6 +223,18 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
     // M2 (notes/m2-layout.md): each bone adds its lines directly under its own slot.
     // (`resume` above is bn-1ih's.)
     // bn-3hf: scope add|remove|list|clear.
+    (
+        "scope.add",
+        "scope is not policy (plan 13): it lists what is interesting and what originated traffic may aim at, and the pass still decides what may be sent",
+    ),
+    (
+        "scope.remove",
+        "narrows what originated traffic may touch; changes no pass or policy",
+    ),
+    (
+        "scope.clear",
+        "narrows what originated traffic may touch to nothing; changes no pass or policy",
+    ),
     // bn-1ih: stop, resume.
     (
         "stop",

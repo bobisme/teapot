@@ -116,6 +116,10 @@ pub const OFFLINE: &[Register<Offline>] = &[
     Registry::register::<teapot_api::commands::schema::Schema>,
     // M2 (notes/m2-layout.md): each bone adds its lines directly under its own slot. Offline-capable commands only.
     // bn-3hf: scope add|remove|list|clear.
+    Registry::register::<teapot_api::commands::scope::ScopeAdd>,
+    Registry::register::<teapot_api::commands::scope::ScopeRemove>,
+    Registry::register::<teapot_api::commands::scope::ScopeList>,
+    Registry::register::<teapot_api::commands::scope::ScopeClear>,
     // bn-1ih: stop, resume.
     Registry::register::<teapot_api::commands::stop::StopCommand>,
     Registry::register::<teapot_api::commands::stop::ResumeCommand>,
@@ -188,6 +192,10 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     Registry::register::<teapot_api::commands::schema::Schema>,
     // M2 (notes/m2-layout.md): each bone adds its lines directly under its own slot.
     // bn-3hf: scope add|remove|list|clear.
+    Registry::register::<teapot_api::commands::scope::ScopeAdd>,
+    Registry::register::<teapot_api::commands::scope::ScopeRemove>,
+    Registry::register::<teapot_api::commands::scope::ScopeList>,
+    Registry::register::<teapot_api::commands::scope::ScopeClear>,
     // bn-1ih: stop, resume.
     Registry::register::<teapot_api::commands::stop::StopCommand>,
     Registry::register::<teapot_api::commands::stop::ResumeCommand>,

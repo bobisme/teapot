@@ -1,0 +1,6 @@
+---
+source: crates/teapot/tests/cli/scope.rs
+expression: "text(&root, &[\"scope\", \"clear\"], 0)"
+---
+Note: the scope is empty already; nothing was changed
+Next: teapot scope add <host>

@@ -109,17 +109,28 @@ pub struct OutOfScope {
     pub source: Option<ScopeSource>,
     /// The host, when it could be read.
     pub host: Option<WireHost>,
+    /// The scheme and port the request was going to; set for
+    /// [`Reason::NotCovered`], so the fix can be the narrow origin entry.
+    #[serde(skip)]
+    pub origin: Option<(Scheme, u16)>,
 }
 
 impl OutOfScope {
     /// The stable code for refusals: `out-of-scope`.
     pub const CODE: &'static str = "out-of-scope";
 
-    /// The entry that would let this name through: the host alone, any
-    /// scheme, port and path. `None` when there is no readable host.
+    /// The entry that would let this name through. For a host no entry
+    /// covers: the host alone, any scheme, port and path. For
+    /// [`Reason::NotCovered`] (some entry covers the host, but not this
+    /// scheme, port or path): the narrow one, `scheme://host:port`, so the fix
+    /// does not open every other port. `None` when there is no readable host.
     #[must_use]
     pub fn fix(&self) -> Option<ScopeEntry> {
-        self.host.as_ref().map(ScopeEntry::exact)
+        let host = self.host.as_ref()?;
+        Some(match (&self.reason, self.origin) {
+            (Reason::NotCovered, Some((scheme, port))) => ScopeEntry::origin(host, scheme, port),
+            _ => ScopeEntry::exact(host),
+        })
     }
 
     /// The exact command that adds [`OutOfScope::fix`]:
@@ -199,6 +210,7 @@ impl Scope {
                 reason: Reason::NoDestination,
                 source: None,
                 host: None,
+                origin: None,
             });
         };
         let mut names = vec![(
@@ -220,6 +232,7 @@ impl Scope {
                 reason: Reason::EmptyScope,
                 source,
                 host,
+                origin: None,
             });
         }
         let facts = Facts {
@@ -235,21 +248,23 @@ impl Scope {
                         reason: Reason::Unreadable(e),
                         source: Some(source),
                         host: None,
+                        origin: None,
                     });
                 }
             };
             if self.entries().iter().any(|e| e.covers(&host, &facts)) {
                 continue;
             }
-            let reason = if self.covers_host(&host) {
-                Reason::NotCovered
+            let (reason, origin) = if self.covers_host(&host) {
+                (Reason::NotCovered, Some((facts.scheme, destination.port)))
             } else {
-                Reason::HostNotCovered
+                (Reason::HostNotCovered, None)
             };
             return Err(OutOfScope {
                 reason,
                 source: Some(source),
                 host: Some(host),
+                origin,
             });
         }
         Ok(())

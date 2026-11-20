@@ -1,0 +1,5 @@
+---
+source: crates/teapot/tests/cli/scope.rs
+expression: "text(&root, &[\"scope\", \"add\", \"other.example\", \"--dry-run\", \"--json\"], 0)"
+---
+{"added":[{"entry":"other.example","flows":1,"path":"/*","status":"would-add","subdomains":false}],"advice":[{"level":"info","type":"dry-run","message":"nothing was added; run the command to add it"},{"level":"info","type":"next","message":"teapot scope add other.example","command":"teapot scope add other.example"}]}

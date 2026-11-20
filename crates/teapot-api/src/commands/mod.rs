@@ -91,6 +91,10 @@ pub const ALL: &[Describe] = &[
     CommandInfo::of::<schema::Schema>,
     // M2 (notes/m2-layout.md): each bone adds its lines directly under its own slot.
     // bn-3hf: scope add|remove|list|clear.
+    CommandInfo::of::<scope::ScopeAdd>,
+    CommandInfo::of::<scope::ScopeRemove>,
+    CommandInfo::of::<scope::ScopeList>,
+    CommandInfo::of::<scope::ScopeClear>,
     // bn-1ih: stop, resume.
     CommandInfo::of::<stop::StopCommand>,
     CommandInfo::of::<stop::ResumeCommand>,

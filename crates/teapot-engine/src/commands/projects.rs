@@ -83,6 +83,12 @@ pub trait ProjectCtx: Sync {
     fn engine_running(&self) -> bool {
         false
     }
+
+    /// The scope a running engine enforces (bn-3hf), or `None` for a process
+    /// that holds no engine: `config.toml`'s `[[scope]]` is then the scope.
+    fn scope_in_force(&self) -> Option<std::sync::Arc<teapot_core::scope::Scope>> {
+        None
+    }
 }
 
 impl ProjectCtx for Offline {
@@ -106,6 +112,10 @@ impl ProjectCtx for EngineCtx {
 
     fn engine_running(&self) -> bool {
         true
+    }
+
+    fn scope_in_force(&self) -> Option<std::sync::Arc<teapot_core::scope::Scope>> {
+        Some(self.scope.current())
     }
 }
 

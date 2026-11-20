@@ -724,10 +724,12 @@ fn a_pooled_connection_is_checked_per_request() {
     );
     let (first, second) = ran.out;
     assert_eq!(first.expect("first").status, 200);
+    // A refusal for scheme, port or path names the narrow origin entry, not
+    // the bare host (bn-3hf, lead decision).
     assert_refused(
         second.as_ref(),
         "out-of-scope",
-        "teapot scope add app.example.test",
+        "teapot scope add http://app.example.test",
     );
     let seen: Vec<String> = net
         .handle(sock(APP_IP, 80))

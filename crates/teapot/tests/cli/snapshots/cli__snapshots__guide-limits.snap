@@ -31,8 +31,23 @@ Keep testing inside an engagement
 9. Detach the pass (refused while the policy is locked)
    teapot pass detach --yes
 
-10. Halt every job and all traffic teapot sends, at once
+10. Put a host and its subdomains in scope, so teapot may send to them
+   teapot scope add example.com --subdomains
+
+11. Take the names the attached pass lists, after reviewing them
+   teapot scope add --from-pass --dry-run
+
+12. What is in scope
+   teapot scope list
+
+13. Take one entry out
+   teapot scope remove example.com --subdomains
+
+14. Empty the scope
+   teapot scope clear
+
+15. Halt every job and all traffic teapot sends, at once
    teapot stop --json
 
-11. After a revoked pass is lifted, let originated traffic go again
+16. After a revoked pass is lifted, let originated traffic go again
    teapot resume

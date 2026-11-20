@@ -1,0 +1,6 @@
+---
+source: crates/teapot/tests/cli/scope.rs
+expression: "text(&root, &[\"scope\", \"remove\", \"example.test\"], 1)"
+---
+Error: example.test is not in scope; the scope holds: https://app.example.test:8443 path /api/* (an entry is the host with its --subdomains and --path as added) (not-in-scope)
+Fix: teapot scope list
