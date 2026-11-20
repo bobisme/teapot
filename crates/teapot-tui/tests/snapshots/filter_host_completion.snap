@@ -1,7 +1,7 @@
  teapot  proxy ?  intercept -  session -
  Flows
-             # Method  Host              Path                         St    Size Type      Time│No flow selected
-                                                                                               │
+             # Method  Host              Path                         St    Size Type      Time│ Request   Response   Timing   Notes
+                                                                                               │No flow selected
                                                                                                │
                                                                                                │
                                                                                                │

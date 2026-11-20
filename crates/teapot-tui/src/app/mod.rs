@@ -280,8 +280,9 @@ impl App {
                     self.set_context(&context);
                 }
 
-                // bn-3gx: the Flows view (divider drag, header, rows, wheel).
-                crate::views::flows::on_mouse(self, &mouse);
+                // bn-3gx: the Flows view (divider drag, header, rows, wheel);
+                // bn-2un: the message pane fetches a flow a click selected.
+                return crate::views::flows::on_mouse(self, &mouse);
             }
 
             Event::Tick => {
@@ -301,11 +302,13 @@ impl App {
             Event::Dirty => {
                 // bn-3tu: Dirty — acknowledge, then read the view store.
                 self.bridge.on_dirty();
-                // bn-3gx: the flow table takes in the new rows.
-                crate::views::flows::on_dirty(self);
+                // bn-3gx: the flow table takes in the new rows; bn-2un: the
+                // message pane fetches a flow the follow selected.
+                let flows = crate::views::flows::on_dirty(self);
 
                 // bn-13v: the filter bar learns hosts and the shown count.
                 crate::overlays::filter_bar::on_dirty(self);
+                return flows;
             }
 
             Event::Resize { .. } | Event::Paste(_) | Event::Focus(_) => {}

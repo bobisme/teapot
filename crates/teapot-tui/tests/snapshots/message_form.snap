@@ -1,0 +1,48 @@
+ teapot  proxy ?  intercept -  session -
+ Flows
+             # Method  Host              Path                         St    Size Type      Time│ Request   Response   Timing   Notes
+             7 GET     api.example.com   /v1/orders/7                200   1.2kb json      83ms│#7 GET https://api.example.com/v1/orders/7 → 200 OK · 83 ms
+                                                                                               │HTTP/1.1 200 OK
+                                                                                               │Content-Type: application/x-www-form-urlencoded
+                                                                                               │Content-Length: 44
+                                                                                               │Server: origin
+                                                                                               │
+                                                                                               │body: form · 44 bytes · application/x-www-form-urlencoded
+                                                                                               │order = 7
+                                                                                               │item = tea
+                                                                                               │note = two cups, hot
+                                                                                               │empty =
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+
+
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  : command  Ctrl+p palette  ? help  L log  e edit  i intercept  j down  Down down  k up  Up up

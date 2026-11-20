@@ -1,7 +1,7 @@
  teapot  proxy ?  intercept -  session -
  Flows
-             # Host       Path               St│No flow selected
-                                               │
+             # Host       Path               St│ Request   Response   Timing   N
+                                               │No flow selected
                                                │
   ┌ config set ──────────────────────────────────────────────────────────────┐
   │ ok                                                                       │

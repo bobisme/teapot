@@ -1,8 +1,8 @@
  teapot shop  proxy :8080  intercept -  session -
  pass example-2026-11  7 h left  412 of 500 requests left
  Flows
-             # Host       Path               St│No flow selected
-                                               │
+             # Host       Path               St│ Request   Response   Timing   N
+                                               │No flow selected
                                                │
                                                │
                                                │

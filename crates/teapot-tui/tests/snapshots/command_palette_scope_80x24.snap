@@ -1,17 +1,17 @@
  teapot  proxy ?  intercept -  session -
  Flows
-             # Host       Path               St│No flow selected
-                                               │
+             # Host       Path               St│ Request   Response   Timing   N
+                                               │No flow selected
                 ╭────────────────── Commands ──────────────────╮
                 │>scope                                        │
                 │> [cmd] scope add  Put a host, origin or patt…│
                 │  [cmd] scope list  List the scope            │
                 │  [cmd] scope clear  Empty the scope          │
                 │  [cmd] scope remove  Take an entry out of sc…│
+                │  [key] Scroll the message half a page up     │
+                │  [key] Scroll the message half a page down   │
+                │  [key] Show the other form: as received, or …│
                 ╰──────────────────────────────────────────────╯
-                                               │
-                                               │
-                                               │
                                                │
                                                │
                                                │

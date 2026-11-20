@@ -340,6 +340,13 @@ expression: pretty(schema)
             "description": "What produced the flow (`proxy`, `replay`, ...).",
             "type": "string"
           },
+          "provenance": {
+            "description": "`relayed` (from a client, changed by nothing) or `originated` (sent\non teapot's account, or a relayed request teapot edited).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "reason": {
             "description": "Response reason phrase; for a flow teapot refused to send (no\nresponse), the refusal code.",
             "type": [
@@ -387,6 +394,31 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "request_sent_body": {
+            "description": "The request body as written upstream, as text, when it differs from\nthe client's.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "request_sent_body_info": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/BodyInfo"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "About the request body as written upstream, when it differs from the\nclient's."
+          },
+          "request_sent_head": {
+            "description": "The request line and headers as written upstream, when they differ\nfrom what the client sent (the next-hop rewrite, or an edit).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "response_body": {
             "description": "The response body as text, when it is text and included.",
             "type": [
@@ -414,6 +446,31 @@ expression: pretty(schema)
           },
           "response_head": {
             "description": "The status line and headers as received, one per line.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "response_sent_body": {
+            "description": "The response body as written to the client, as text, when it differs\nfrom the server's.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "response_sent_body_info": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/BodyInfo"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "About the response body as written to the client, when it differs\nfrom the server's."
+          },
+          "response_sent_head": {
+            "description": "The status line and headers as written to the client, when they\ndiffer from what the server sent (an edit).",
             "type": [
               "string",
               "null"
