@@ -1,0 +1,26 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: text
+---
+Read what was captured
+
+1. The newest flows, filtered
+   teapot flows list host:app.example.test status:5xx --limit 20
+
+2. One flow in full; bodies are cut with the command to get the rest
+   teapot flows show 412
+
+3. Only the response headers of the newest flow
+   teapot flows show @last --part headers
+
+4. Follow new flows as they finish (needs the engine)
+   teapot flows tail host:app.example.test
+
+5. A curl command to replay it
+   teapot flows export 412 --as curl
+
+6. A redacted HAR to share
+   teapot flows export host:app.example.test --output ./app.har
+
+7. The shape of what `flows list --json` prints
+   teapot schema flows list --json

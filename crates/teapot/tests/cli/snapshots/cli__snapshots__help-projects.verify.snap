@@ -1,0 +1,45 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Check every reference and hash in the project
+
+Usage: teapot projects verify [OPTIONS]
+
+Options:
+      --sample <SAMPLE>  How many offenders to list per kind of problem. Counts are always exact.
+  -h, --help             Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+
+Re-hashes every blob and checks the database, the layout and the file modes. Changes nothing and needs no engine. Exits 3 when the project is not clean; exits 2 when it could not be examined at all. With an engine running, a project that is changing can show passing findings: verify a stopped project or a backup for a final answer.
+
+Examples:
+  # Verify this project
+  teapot projects verify
+
+  # Verify a backup
+  teapot projects verify --project ~/backups/acme
+
+Agent workflow:
+  # Back up
+  teapot projects backup ~/backups/acme --json
+
+  # Verify the copy; exit 3 means damage
+  teapot projects verify --project ~/backups/acme --json
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

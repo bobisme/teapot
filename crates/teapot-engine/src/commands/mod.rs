@@ -101,6 +101,9 @@ pub const OFFLINE: &[Register<Offline>] = &[
     Registry::register::<teapot_api::commands::projects::ProjectsVerify>,
     // bn-2sw: doctor.
     Registry::register::<teapot_api::commands::doctor::Doctor>,
+    // bn-2nv: guide, schema (the same handler in every context).
+    Registry::register::<teapot_api::commands::guide::Guide>,
+    Registry::register::<teapot_api::commands::schema::Schema>,
 ];
 
 /// The handlers of a running engine, with [`EngineCtx`] as context. Add one
@@ -149,6 +152,9 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     // bn-1a5: browser, run.
     Registry::register_streaming::<teapot_api::commands::browser::Browser>,
     Registry::register::<teapot_api::commands::run::Run>,
+    // bn-2nv: guide, schema.
+    Registry::register::<teapot_api::commands::guide::Guide>,
+    Registry::register::<teapot_api::commands::schema::Schema>,
 ];
 
 /// The registry a running engine serves on its control socket. Its audit rows

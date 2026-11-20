@@ -1,0 +1,322 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "SchemaArgs": {
+        "description": "Arguments of `teapot schema`.",
+        "properties": {
+          "command": {
+            "default": [],
+            "description": "The command, as words (`flows list`) or dotted (`flows.list`). A noun\nalone (`flows`) lists its commands. Without it, every command is\nlisted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/SchemaArgs"
+  },
+  "command": "schema",
+  "destructive": 1,
+  "effect": "read-only",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "description": "The command that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "schema",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "CommandBrief": {
+        "description": "One command in the list `teapot schema` prints.",
+        "properties": {
+          "command": {
+            "description": "The command, as typed: `flows list`.",
+            "type": "string"
+          },
+          "destructive": {
+            "description": "The highest destructive level, 1 to 3.",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "effect": {
+            "description": "`read-only` or `mutating`.",
+            "type": "string"
+          },
+          "name": {
+            "description": "The dotted name the socket protocol and `--json` errors use.",
+            "type": "string"
+          },
+          "streaming": {
+            "description": "Whether the command streams items before its result.",
+            "type": "boolean"
+          },
+          "summary": {
+            "description": "One-line summary.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "command",
+          "name",
+          "effect",
+          "destructive",
+          "streaming",
+          "summary"
+        ],
+        "type": "object"
+      },
+      "CommandDetail": {
+        "description": "The schemas of one command.",
+        "properties": {
+          "arguments": {
+            "description": "JSON schema of the arguments, as the JSON object the socket takes. On\nthe command line they are flags and positional words; `teapot <command>\n--help` lists them."
+          },
+          "command": {
+            "description": "The command, as typed: `flows list`.",
+            "type": "string"
+          },
+          "destructive": {
+            "description": "The highest destructive level, 1 to 3.",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "effect": {
+            "description": "`read-only` or `mutating`.",
+            "type": "string"
+          },
+          "error": {
+            "description": "JSON schema of the error envelope `--json` prints on standard error\nwhen the command fails."
+          },
+          "item": {
+            "description": "JSON schema of each streamed item (one JSON object per line), for\nstreaming commands."
+          },
+          "name": {
+            "description": "The dotted name the socket protocol and `--json` errors use.",
+            "type": "string"
+          },
+          "result": {
+            "description": "JSON schema of the result envelope that `--json` prints on success."
+          },
+          "streaming": {
+            "description": "Whether the command streams items before its result.",
+            "type": "boolean"
+          },
+          "summary": {
+            "description": "One-line summary.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "command",
+          "name",
+          "summary",
+          "effect",
+          "destructive",
+          "streaming",
+          "arguments",
+          "result",
+          "error"
+        ],
+        "type": "object"
+      },
+      "SchemaOutput": {
+        "anyOf": [
+          {
+            "description": "Without a command, or with a noun: the commands.",
+            "items": {
+              "$ref": "#/$defs/CommandBrief"
+            },
+            "type": "array"
+          },
+          {
+            "$ref": "#/$defs/CommandDetail",
+            "description": "With a command: its schemas."
+          }
+        ],
+        "description": "What `teapot schema` prints: a list of commands, or one command's schemas."
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "schema": {
+        "$ref": "#/$defs/SchemaOutput"
+      }
+    },
+    "required": [
+      "schema",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Print the JSON schema of a command's arguments and result"
+}

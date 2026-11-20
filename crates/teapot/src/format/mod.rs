@@ -232,4 +232,39 @@ mod tests {
         let printed: Value = serde_json::from_slice(&out).expect("JSON");
         assert_eq!(printed, err.to_envelope().to_value());
     }
+
+    /// bn-2nv: a document that holds captured bytes (`flows export`) is
+    /// written as a file would hold it to a pipe, and escaped at a terminal
+    /// unless `--raw` asks otherwise.
+    #[test]
+    fn a_document_is_escaped_at_a_terminal_by_default() {
+        let hostile = "ok\u{1b}]0;pwned\u{7}\u{1b}[2J\r\u{0}\n";
+        let env = Envelope {
+            key: Cow::Borrowed("export"),
+            value: json!({"content": hostile, "bytes": 9}),
+            advice: Vec::new(),
+            exit: Exit::Success,
+        };
+        let write = |style: &Style, terminal: bool| {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            write_document(&mut out, &mut err, &env, "content", style, terminal).expect("writes");
+            String::from_utf8(out).expect("utf-8")
+        };
+        let terminal = write(&style(Format::Text), true);
+        assert!(
+            terminal.chars().all(|c| !c.is_control() || c == '\n'),
+            "{terminal:?}"
+        );
+        assert!(terminal.contains("ok"));
+        assert_eq!(
+            write(&style(Format::Text), false),
+            hostile,
+            "a pipe gets the file"
+        );
+        let raw = Style {
+            raw: true,
+            ..style(Format::Text)
+        };
+        assert_eq!(write(&raw, true), hostile, "--raw is the explicit opt-out");
+    }
 }

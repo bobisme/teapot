@@ -1,0 +1,26 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: text
+---
+How an agent should drive teapot
+
+1. List the topics
+   teapot guide
+
+2. Every command with its effect
+   teapot schema
+
+3. The arguments, result and error shapes of one command
+   teapot schema flows show --json
+
+4. Add --json for the envelope {"<key>": ..., "advice": [...]} on stdout
+   teapot flows list --json
+
+5. Errors are {"error": {...}} on stderr with a `fix` command; the exit code says which kind
+   teapot flows show nonexistent --json
+
+6. Captured data is escaped in text output; --raw turns that off
+   teapot flows show 412 --raw
+
+7. Anything that changes state can be previewed
+   teapot config set proxy.port 9090 --dry-run

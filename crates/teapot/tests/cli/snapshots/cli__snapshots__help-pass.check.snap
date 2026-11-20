@@ -1,0 +1,54 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Ask whether the pass would allow a destination
+
+Usage: teapot pass check [OPTIONS] <URL|HOST:PORT>
+
+Arguments:
+  <URL|HOST:PORT>  A URL (`https://app.example.test/login`) or `HOST:PORT`
+                   (`192.0.2.10:443`, `[2001:db8::1]:8443`).
+
+Options:
+  -h, --help  Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+
+Resolves the host as the connector does (pinned names first, then the system resolver), then asks the gate's own decision for each address with the port and the canonical name. Allowed when at least one address is allowed, as the connector would connect. When every address is refused it exits 4 with the address, hallpass's refusal code and message verbatim, and the fix. Upper case, a trailing dot and internationalized spellings are read as the gate reads them. Sends no traffic and spends nothing.
+
+Examples:
+  # A URL
+  teapot pass check https://app.example.test/login
+
+  # A host and port
+  teapot pass check app.example.test:8443
+
+  # An address
+  teapot pass check 192.0.2.10:443 --json
+
+Agent workflow:
+  # Ask
+  teapot pass check https://app.example.test --json
+
+  # If the name does not resolve, pin it
+  teapot hosts add app.example.test=192.0.2.10
+
+  # Ask again
+  teapot pass check https://app.example.test
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

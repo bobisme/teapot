@@ -1,0 +1,302 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "CaExportArgs": {
+        "description": "Arguments of `teapot ca export`.",
+        "properties": {
+          "der": {
+            "default": false,
+            "description": "Export DER instead of PEM. To get raw DER bytes, use `--out`.",
+            "type": "boolean"
+          },
+          "key_out": {
+            "default": null,
+            "description": "With `--with-key`: the file to write the key to. It is created mode\n0600 and the command refuses if it already exists. The key is never\nprinted.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "out": {
+            "default": null,
+            "description": "Write the certificate to this file; without it the certificate is in\nthe result (`pem`, or `der-base64` with `--der`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "with_key": {
+            "default": false,
+            "description": "Also export the private key. Level 3: needs a typed confirmation at a\nterminal that no flag skips, and `--key-out`.",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/CaExportArgs"
+  },
+  "command": "ca export",
+  "destructive": 3,
+  "effect": "read-only",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "description": "The command that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "ca.export",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "CaExported": {
+        "description": "What `ca export` did. It never contains the key.",
+        "properties": {
+          "certificate_path": {
+            "description": "The file the certificate was written to, if `--out` was given.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "der_base64": {
+            "description": "The DER certificate in base64, when no `--out` was given and `--der`\nwas asked for.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fingerprint_sha256": {
+            "description": "SHA-256 fingerprint of the certificate exported.",
+            "type": "string"
+          },
+          "format": {
+            "description": "`pem` or `der`.",
+            "type": "string"
+          },
+          "key": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ExportedKey"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The key file, when `--with-key` was given."
+          },
+          "pem": {
+            "description": "The PEM certificate, when no `--out` was given and PEM was asked for.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "format",
+          "fingerprint_sha256"
+        ],
+        "type": "object"
+      },
+      "ExportedKey": {
+        "description": "Where the key went.",
+        "properties": {
+          "bytes": {
+            "description": "Its size in bytes.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mode": {
+            "description": "Its mode, always `0600`.",
+            "type": "string"
+          },
+          "path": {
+            "description": "The file the key was written to.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "mode",
+          "bytes"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "export": {
+        "$ref": "#/$defs/CaExported"
+      }
+    },
+    "required": [
+      "export",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Export the CA certificate (and, level 3, its key)"
+}

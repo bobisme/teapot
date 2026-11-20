@@ -76,6 +76,8 @@ pub const ALL: &[Describe] = &[
     // bn-2sw: doctor.
     CommandInfo::of::<doctor::Doctor>,
     // bn-2nv: guide, schema.
+    CommandInfo::of::<guide::Guide>,
+    CommandInfo::of::<schema::Schema>,
 ];
 
 /// The descriptions of every public command.

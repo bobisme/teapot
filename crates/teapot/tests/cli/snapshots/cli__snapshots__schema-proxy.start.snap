@@ -1,0 +1,487 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "ProxyStartArgs": {
+        "description": "Arguments of `teapot proxy start`.",
+        "properties": {
+          "allow_eval": {
+            "default": false,
+            "description": "Keep `lua eval` while the policy is locked.",
+            "type": "boolean"
+          },
+          "detach": {
+            "default": false,
+            "description": "Start the engine in the background and return once it answers on its\ncontrol socket.",
+            "type": "boolean"
+          },
+          "enforce": {
+            "default": null,
+            "description": "`--enforce` / `--no-enforce` (global flags).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "insecure": {
+            "default": false,
+            "description": "Let a failed upstream certificate verification through for every\nhost. The failure is still recorded on the flow.",
+            "type": "boolean"
+          },
+          "listen": {
+            "default": null,
+            "description": "Listen on this address instead of `[proxy] address` and `port`, such\nas `127.0.0.1:8080` (port 0 picks a free one).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lock_policy": {
+            "default": false,
+            "description": "`--lock-policy` (global flag).",
+            "type": "boolean"
+          },
+          "pass": {
+            "default": null,
+            "description": "`--pass FILE` (global flag).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/ProxyStartArgs"
+  },
+  "command": "proxy start",
+  "destructive": 1,
+  "effect": "mutating",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "description": "The command that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "item": {
+    "$defs": {
+      "EngineInfo": {
+        "description": "A running engine, as `proxy start`, `proxy status` and `version` show it.",
+        "properties": {
+          "build": {
+            "description": "The engine's build (its `teapot` version).",
+            "type": "string"
+          },
+          "control_socket": {
+            "description": "The control socket.",
+            "type": "string"
+          },
+          "enforced": {
+            "description": "Whether the engine runs under playpen.",
+            "type": "boolean"
+          },
+          "instance": {
+            "description": "The engine instance ID (also in the lock file and the handshake).",
+            "type": "string"
+          },
+          "listener": {
+            "description": "The proxy listener, `address:port`.",
+            "type": "string"
+          },
+          "pass": {
+            "default": null,
+            "description": "The pass file the engine was started with, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pid": {
+            "description": "The engine's process ID.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "policy_locked": {
+            "description": "Whether the engine's policy is locked for its lifetime (plan 13).",
+            "type": "boolean"
+          },
+          "project": {
+            "description": "The project directory.",
+            "type": "string"
+          },
+          "project_id": {
+            "description": "The project ID.",
+            "type": "string"
+          },
+          "started_at": {
+            "description": "When the engine started, RFC 3339.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "instance",
+          "pid",
+          "project_id",
+          "project",
+          "listener",
+          "control_socket",
+          "started_at",
+          "policy_locked",
+          "enforced",
+          "build"
+        ],
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/EngineInfo"
+  },
+  "name": "proxy.start",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "EngineInfo": {
+        "description": "A running engine, as `proxy start`, `proxy status` and `version` show it.",
+        "properties": {
+          "build": {
+            "description": "The engine's build (its `teapot` version).",
+            "type": "string"
+          },
+          "control_socket": {
+            "description": "The control socket.",
+            "type": "string"
+          },
+          "enforced": {
+            "description": "Whether the engine runs under playpen.",
+            "type": "boolean"
+          },
+          "instance": {
+            "description": "The engine instance ID (also in the lock file and the handshake).",
+            "type": "string"
+          },
+          "listener": {
+            "description": "The proxy listener, `address:port`.",
+            "type": "string"
+          },
+          "pass": {
+            "default": null,
+            "description": "The pass file the engine was started with, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pid": {
+            "description": "The engine's process ID.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "policy_locked": {
+            "description": "Whether the engine's policy is locked for its lifetime (plan 13).",
+            "type": "boolean"
+          },
+          "project": {
+            "description": "The project directory.",
+            "type": "string"
+          },
+          "project_id": {
+            "description": "The project ID.",
+            "type": "string"
+          },
+          "started_at": {
+            "description": "When the engine started, RFC 3339.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "instance",
+          "pid",
+          "project_id",
+          "project",
+          "listener",
+          "control_socket",
+          "started_at",
+          "policy_locked",
+          "enforced",
+          "build"
+        ],
+        "type": "object"
+      },
+      "ProxyStarted": {
+        "description": "The result of `teapot proxy start`.",
+        "properties": {
+          "engine": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/EngineInfo"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The engine. `None` only for an enforced run, whose engine ran inside\nplaypen and printed its own."
+          },
+          "state": {
+            "$ref": "#/$defs/StartState",
+            "description": "How the command ended."
+          },
+          "stopped": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/StopSummary"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "How a foreground engine stopped."
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "type": "object"
+      },
+      "StartState": {
+        "description": "How `proxy start` ended.",
+        "oneOf": [
+          {
+            "const": "running",
+            "description": "Started in the background (`--detach`) and running.",
+            "type": "string"
+          },
+          {
+            "const": "already-running",
+            "description": "An engine was already running for the project; this is it.",
+            "type": "string"
+          },
+          {
+            "const": "stopped",
+            "description": "Ran in the foreground and has stopped.",
+            "type": "string"
+          }
+        ]
+      },
+      "StopSummary": {
+        "description": "How a foreground engine stopped.",
+        "properties": {
+          "capture_error": {
+            "default": null,
+            "description": "The store writer's error, if it had failed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "control_error": {
+            "default": null,
+            "description": "The control server's error, if it stopped with one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lines": {
+            "default": [],
+            "description": "Lines from the playpen launcher (the drop list), when enforced.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "quiescent": {
+            "description": "Every proxy connection ended within the shutdown grace.",
+            "type": "boolean"
+          },
+          "self_stop": {
+            "default": null,
+            "description": "Why the engine stopped itself before its pass's window ended.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "quiescent"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "proxy": {
+        "$ref": "#/$defs/ProxyStarted"
+      }
+    },
+    "required": [
+      "proxy",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": true,
+  "summary": "Run the engine headless; returns the running one if there is one"
+}

@@ -4,7 +4,7 @@
 //!
 //! `config.toml` holds what a person declares and might commit, never secrets
 //! (plan 6.6). Keys are dotted paths: the first part is a section (`proxy`),
-//! the rest a setting in it (`proxy.listen`). A key no section knows is
+//! the rest a setting in it (`proxy.port`). A key no section knows is
 //! refused with the nearest valid key; a value is checked by the section's
 //! own type. `config set` and `config unset` rewrite the file atomically.
 //!
@@ -19,7 +19,7 @@ use crate::registry::{ArgHint, Command, CommandSpec, Example, NoArgs, Secret};
 /// One setting that is present in `config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Setting {
-    /// The dotted key, such as `proxy.listen`.
+    /// The dotted key, such as `proxy.port`.
     pub key: String,
     /// Its value as JSON (strings, numbers, booleans, lists).
     pub value: Value,
@@ -47,18 +47,15 @@ impl Command for ConfigList {
     ])
     .workflow(&[
         Example::new("See what is declared", "teapot config list --json"),
-        Example::new(
-            "Change one",
-            "teapot config set proxy.listen 127.0.0.1:8080",
-        ),
-        Example::new("Check it took", "teapot config get proxy.listen"),
+        Example::new("Change one", "teapot config set proxy.port 8080"),
+        Example::new("Check it took", "teapot config get proxy.port"),
     ]);
 }
 
 /// Arguments of `teapot config get`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ConfigGetArgs {
-    /// The dotted key, such as `proxy.listen`.
+    /// The dotted key, such as `proxy.port`.
     pub key: String,
 }
 
@@ -86,20 +83,17 @@ impl Command for ConfigGet {
          that no section has is an error that names the nearest valid key.",
         )
         .args(&[ArgHint::positional("key").value_name("KEY")])
-        .examples(&[Example::new(
-            "One setting",
-            "teapot config get proxy.listen",
-        )])
+        .examples(&[Example::new("One setting", "teapot config get proxy.port")])
         .workflow(&[
             Example::new("List first if unsure of the key", "teapot config list"),
-            Example::new("Read it", "teapot config get proxy.listen --json"),
+            Example::new("Read it", "teapot config get proxy.port --json"),
         ]);
 }
 
 /// Arguments of `teapot config set`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ConfigSetArgs {
-    /// The dotted key, such as `proxy.listen`.
+    /// The dotted key, such as `proxy.port`.
     pub key: String,
     /// The value, as TOML (`8080`, `true`, `["a", "b"]`) or plain text. Kept
     /// out of the audit log: a secret pasted here must not be recorded.
@@ -146,21 +140,15 @@ impl Command for ConfigSet {
                 ArgHint::positional("value").value_name("VALUE"),
             ])
             .examples(&[
-                Example::new(
-                    "A text setting",
-                    "teapot config set proxy.listen 127.0.0.1:8080",
-                ),
+                Example::new("A text setting", "teapot config set proxy.port 8080"),
                 Example::new(
                     "Preview a change",
-                    "teapot config set proxy.listen 127.0.0.1:9090 --dry-run",
+                    "teapot config set proxy.port 9090 --dry-run",
                 ),
             ])
             .workflow(&[
                 Example::new("Look at what is set", "teapot config list"),
-                Example::new(
-                    "Change it",
-                    "teapot config set proxy.listen 127.0.0.1:8080 --json",
-                ),
+                Example::new("Change it", "teapot config set proxy.port 8080 --json"),
                 Example::new(
                     "Check the file (an engine applies it at its next start)",
                     "teapot config reload",
@@ -196,11 +184,11 @@ impl Command for ConfigUnset {
     .args(&[ArgHint::positional("key").value_name("KEY")])
     .examples(&[Example::new(
         "Back to the default",
-        "teapot config unset proxy.listen",
+        "teapot config unset proxy.port",
     )])
     .workflow(&[
         Example::new("See what is set", "teapot config list"),
-        Example::new("Remove one", "teapot config unset proxy.listen --json"),
+        Example::new("Remove one", "teapot config unset proxy.port --json"),
     ]);
 }
 

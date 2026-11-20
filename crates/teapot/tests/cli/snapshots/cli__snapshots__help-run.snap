@@ -1,0 +1,48 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Run a command with the proxy and CA variables set
+
+Usage: teapot run [OPTIONS] <CMD>...
+
+Arguments:
+  <CMD>...  The command and its arguments, after `--`.
+
+Options:
+  -h, --help  Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+
+Runs the command with HTTP_PROXY, HTTPS_PROXY (and their lowercase forms) naming the engine's listener, NO_PROXY removed so loopback goes through it too, and the CA certificate named for curl (CURL_CA_BUNDLE, SSL_CERT_FILE), Python (REQUESTS_CA_BUNDLE, SSL_CERT_FILE), Node (NODE_EXTRA_CA_CERTS) and Go (SSL_CERT_FILE). Only the command's environment changes. The command gets the terminal; teapot exits with its status (128 + N when signal N ended it) and passes SIGTERM on to it. With --json, teapot's own result goes to standard error. With no engine running, one is started for the command and stopped afterwards. Under enforcement it is refused from outside the sandbox: start it from a shell inside.
+
+Examples:
+  # Fetch a page through the proxy
+  teapot run -- curl https://example.com
+
+  # Run a test suite through it
+  teapot run -- pytest -q
+
+Agent workflow:
+  # Run the tool
+  teapot run --json -- curl -s https://example.com
+  (stderr) {"run":{"exit_code":0,"proxy":"http://127.0.0.1:8080",...},"advice":[]}
+
+  # See what it sent
+  teapot flows list host:example.com
+
+Changes state; needs a running engine.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

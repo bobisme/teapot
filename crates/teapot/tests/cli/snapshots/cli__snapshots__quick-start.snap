@@ -1,0 +1,56 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: quick
+---
+teapot: intercepting proxy and web security testing, driven from the shell.
+
+Learn it:
+  teapot --help                  every command
+  teapot <command> --help        arguments, examples, agent workflow
+  teapot guide                   task recipes
+  teapot schema <command>        JSON schema of arguments and result
+
+Output: text off a terminal. Add --json to any command for the JSON
+envelope {"<key>": ..., "advice": [...]} on stdout; errors go to stderr
+with the command that fixes them. Text ends with a `Next:` line.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.
+
+Commands:
+  teapot browser               Launch a browser that uses the proxy and trusts the CA
+  teapot ca export             Export the CA certificate (and, level 3, its key)
+  teapot ca install            Print the steps that make browsers and the system trust the CA
+  teapot ca regenerate         Replace the CA with a new one (distrusts the old root)
+  teapot ca show               Show the CA: subject, fingerprints, validity and files
+  teapot config get            Show one setting
+  teapot config list           List the settings in config.toml
+  teapot config path           Show where config.toml is
+  teapot config reload         Check config.toml after an edit
+  teapot config set            Set one setting in config.toml
+  teapot config unset          Remove one setting from config.toml
+  teapot doctor                Check the installation and say what is wrong
+  teapot flows export          Export flows as HAR, curl, HTTPie or raw
+  teapot flows list            List captured flows
+  teapot flows show            Show one flow
+  teapot flows tail            Stream flows as they finish
+  teapot guide                 Walk through a task, command by command
+  teapot hosts add             Pin a name to addresses
+  teapot hosts list            List pinned names
+  teapot hosts remove          Remove a pinned name
+  teapot hosts suggest         Suggest pins from the attached pass
+  teapot pass attach           Attach a hallpass pass to this project
+  teapot pass check            Ask whether the pass would allow a destination
+  teapot pass detach           Detach the pass from this project
+  teapot pass show             Show the attached pass and how teapot applies it
+  teapot projects backup       Copy the project, consistently, to a new directory
+  teapot projects init         Create a project in a directory
+  teapot projects list         List the projects on this machine
+  teapot projects remove       Delete the project's .teapot/ directory
+  teapot projects show         Show the project in use and its size
+  teapot projects verify       Check every reference and hash in the project
+  teapot proxy capture resume  Capture to the store again after capture failed
+  teapot proxy start           Run the engine headless; returns the running one if there is one
+  teapot proxy status          Show the running engine and its health counters
+  teapot proxy stop            Stop the running engine gracefully and wait until it is gone
+  teapot run                   Run a command with the proxy and CA variables set
+  teapot schema                Print the JSON schema of a command's arguments and result
+  teapot version               Show the version and build details for bug reports

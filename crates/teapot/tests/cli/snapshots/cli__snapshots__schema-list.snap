@@ -1,0 +1,313 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(&listing)
+---
+{
+  "advice": [],
+  "schema": [
+    {
+      "command": "proxy start",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "proxy.start",
+      "streaming": true,
+      "summary": "Run the engine headless; returns the running one if there is one"
+    },
+    {
+      "command": "proxy stop",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "proxy.stop",
+      "streaming": false,
+      "summary": "Stop the running engine gracefully and wait until it is gone"
+    },
+    {
+      "command": "proxy status",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "proxy.status",
+      "streaming": false,
+      "summary": "Show the running engine and its health counters"
+    },
+    {
+      "command": "proxy capture resume",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "proxy.capture.resume",
+      "streaming": false,
+      "summary": "Capture to the store again after capture failed"
+    },
+    {
+      "command": "version",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "version",
+      "streaming": false,
+      "summary": "Show the version and build details for bug reports"
+    },
+    {
+      "command": "pass attach",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "pass.attach",
+      "streaming": false,
+      "summary": "Attach a hallpass pass to this project"
+    },
+    {
+      "command": "pass show",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "pass.show",
+      "streaming": false,
+      "summary": "Show the attached pass and how teapot applies it"
+    },
+    {
+      "command": "pass detach",
+      "destructive": 2,
+      "effect": "mutating",
+      "name": "pass.detach",
+      "streaming": false,
+      "summary": "Detach the pass from this project"
+    },
+    {
+      "command": "pass check",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "pass.check",
+      "streaming": false,
+      "summary": "Ask whether the pass would allow a destination"
+    },
+    {
+      "command": "hosts add",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "hosts.add",
+      "streaming": false,
+      "summary": "Pin a name to addresses"
+    },
+    {
+      "command": "hosts remove",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "hosts.remove",
+      "streaming": false,
+      "summary": "Remove a pinned name"
+    },
+    {
+      "command": "hosts list",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "hosts.list",
+      "streaming": false,
+      "summary": "List pinned names"
+    },
+    {
+      "command": "hosts suggest",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "hosts.suggest",
+      "streaming": false,
+      "summary": "Suggest pins from the attached pass"
+    },
+    {
+      "command": "ca show",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "ca.show",
+      "streaming": false,
+      "summary": "Show the CA: subject, fingerprints, validity and files"
+    },
+    {
+      "command": "ca export",
+      "destructive": 3,
+      "effect": "read-only",
+      "name": "ca.export",
+      "streaming": false,
+      "summary": "Export the CA certificate (and, level 3, its key)"
+    },
+    {
+      "command": "ca install",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "ca.install",
+      "streaming": false,
+      "summary": "Print the steps that make browsers and the system trust the CA"
+    },
+    {
+      "command": "ca regenerate",
+      "destructive": 2,
+      "effect": "mutating",
+      "name": "ca.regenerate",
+      "streaming": false,
+      "summary": "Replace the CA with a new one (distrusts the old root)"
+    },
+    {
+      "command": "flows list",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "flows.list",
+      "streaming": false,
+      "summary": "List captured flows"
+    },
+    {
+      "command": "flows show",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "flows.show",
+      "streaming": false,
+      "summary": "Show one flow"
+    },
+    {
+      "command": "flows tail",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "flows.tail",
+      "streaming": true,
+      "summary": "Stream flows as they finish"
+    },
+    {
+      "command": "flows export",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "flows.export",
+      "streaming": false,
+      "summary": "Export flows as HAR, curl, HTTPie or raw"
+    },
+    {
+      "command": "config list",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "config.list",
+      "streaming": false,
+      "summary": "List the settings in config.toml"
+    },
+    {
+      "command": "config get",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "config.get",
+      "streaming": false,
+      "summary": "Show one setting"
+    },
+    {
+      "command": "config set",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "config.set",
+      "streaming": false,
+      "summary": "Set one setting in config.toml"
+    },
+    {
+      "command": "config unset",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "config.unset",
+      "streaming": false,
+      "summary": "Remove one setting from config.toml"
+    },
+    {
+      "command": "config path",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "config.path",
+      "streaming": false,
+      "summary": "Show where config.toml is"
+    },
+    {
+      "command": "config reload",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "config.reload",
+      "streaming": false,
+      "summary": "Check config.toml after an edit"
+    },
+    {
+      "command": "projects init",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "projects.init",
+      "streaming": false,
+      "summary": "Create a project in a directory"
+    },
+    {
+      "command": "projects list",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "projects.list",
+      "streaming": false,
+      "summary": "List the projects on this machine"
+    },
+    {
+      "command": "projects show",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "projects.show",
+      "streaming": false,
+      "summary": "Show the project in use and its size"
+    },
+    {
+      "command": "projects remove",
+      "destructive": 2,
+      "effect": "mutating",
+      "name": "projects.remove",
+      "streaming": false,
+      "summary": "Delete the project's .teapot/ directory"
+    },
+    {
+      "command": "projects backup",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "projects.backup",
+      "streaming": false,
+      "summary": "Copy the project, consistently, to a new directory"
+    },
+    {
+      "command": "projects verify",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "projects.verify",
+      "streaming": false,
+      "summary": "Check every reference and hash in the project"
+    },
+    {
+      "command": "browser",
+      "destructive": 3,
+      "effect": "mutating",
+      "name": "browser",
+      "streaming": true,
+      "summary": "Launch a browser that uses the proxy and trusts the CA"
+    },
+    {
+      "command": "run",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "run",
+      "streaming": false,
+      "summary": "Run a command with the proxy and CA variables set"
+    },
+    {
+      "command": "doctor",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "doctor",
+      "streaming": false,
+      "summary": "Check the installation and say what is wrong"
+    },
+    {
+      "command": "guide",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "guide",
+      "streaming": false,
+      "summary": "Walk through a task, command by command"
+    },
+    {
+      "command": "schema",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "schema",
+      "streaming": false,
+      "summary": "Print the JSON schema of a command's arguments and result"
+    }
+  ]
+}

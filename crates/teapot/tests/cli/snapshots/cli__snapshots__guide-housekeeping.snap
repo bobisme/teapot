@@ -1,0 +1,38 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: text
+---
+Settings, backups and the CA
+
+1. Every setting and its value
+   teapot config list
+
+2. Read one
+   teapot config get proxy.port
+
+3. Change one (written atomically)
+   teapot config set proxy.port 9090
+
+4. Remove it again
+   teapot config unset proxy.port
+
+5. After editing config.toml by hand, tell the engine
+   teapot config reload
+
+6. Copy the project
+   teapot projects backup ~/backups/acme
+
+7. Check the copy is whole (exit 3 means damage)
+   teapot projects verify --project ~/backups/acme
+
+8. Preview replacing the CA
+   teapot ca regenerate --dry-run
+
+9. Replace it
+   teapot ca regenerate --yes
+
+10. Preview deleting a project
+   teapot projects remove --dry-run
+
+11. Delete it
+   teapot projects remove --yes

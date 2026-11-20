@@ -311,6 +311,56 @@ fn every_policy_command_is_classified() {
     }
 }
 
+/// bn-2nv: not only the policy nouns. A command that changes state is either
+/// refused while the policy is locked, or listed with the reason it is not, so
+/// a new mutating command cannot arrive without that decision.
+#[test]
+fn every_mutating_command_is_classified() {
+    let mut engine: Registry<crate::engine::EngineCtx> = Registry::new();
+    for register in crate::commands::ENGINE {
+        register(&mut engine).expect("engine registry");
+    }
+    let public = teapot_api::commands::all().expect("declarations");
+    // Every public command has a handler in the engine.
+    for info in &public {
+        assert!(
+            engine.get(info.name()).is_some(),
+            "{} is declared but the engine has no handler",
+            info.name()
+        );
+    }
+    let mut unclassified = Vec::new();
+    for info in public
+        .iter()
+        .filter(|i| i.spec().effect == Effect::Mutating)
+    {
+        let name = info.name();
+        if rule_for(name).is_none() && !NOT_LOCKED.iter().any(|(n, _)| *n == name) {
+            unclassified.push(name);
+        }
+    }
+    assert!(
+        unclassified.is_empty(),
+        "{unclassified:?} change state but are in neither LOCKED nor NOT_LOCKED: decide whether \
+         the policy lock refuses them, and say why not if it does not"
+    );
+    // Nothing is classified twice, and nothing stale is listed: LOCKED may
+    // name commands built later (`scripts.trust`, `lua.eval`), NOT_LOCKED
+    // may not.
+    for (name, why) in NOT_LOCKED {
+        assert!(rule_for(name).is_none(), "{name} is in both lists");
+        assert_ne!(*why, "");
+        // `resume` (plan 9.5) is listed before it is built.
+        if let Some(info) = public.iter().find(|i| i.name() == *name) {
+            assert_eq!(
+                info.spec().effect,
+                Effect::Mutating,
+                "NOT_LOCKED lists {name}, which does not change state"
+            );
+        }
+    }
+}
+
 #[test]
 fn status_reports_what_is_refused_and_what_the_lock_is_not() {
     let unlocked = PolicyLock::unlocked().status(None);

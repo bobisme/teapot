@@ -25,17 +25,18 @@ use crate::exit_codes::{code, stderr, stdout};
 const T0: OffsetDateTime = time::macros::datetime!(2026-11-19 10:00:00 UTC);
 
 /// One flow to store.
-struct Spec {
-    method: &'static [u8],
-    host: &'static str,
-    path: Vec<u8>,
-    status: u16,
-    request_headers: Vec<(Vec<u8>, Vec<u8>)>,
-    content_type: &'static [u8],
-    body: Vec<u8>,
+pub struct Spec {
+    pub method: &'static [u8],
+    pub host: &'static str,
+    pub path: Vec<u8>,
+    pub status: u16,
+    pub request_headers: Vec<(Vec<u8>, Vec<u8>)>,
+    pub content_type: &'static [u8],
+    pub body: Vec<u8>,
 }
 
-fn spec(path: &str) -> Spec {
+/// Shared with `snapshots.rs` (bn-2nv).
+pub fn spec(path: &str) -> Spec {
     Spec {
         method: b"GET",
         host: "api.example.com",
@@ -148,7 +149,7 @@ fn put(tx: &Sender, flow: &Flow) {
 
 /// A project at `<tmp>/p` holding `flows`, committed, with the engine lock
 /// released again (as after `proxy stop`).
-fn project(flows: Vec<Spec>) -> (tempfile::TempDir, std::path::PathBuf) {
+pub fn project(flows: Vec<Spec>) -> (tempfile::TempDir, std::path::PathBuf) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = tmp.path().join("p");
     let dir = ProjectDir::new(&root);
@@ -306,7 +307,7 @@ fn hostile_content_is_neutralised_in_text_output() {
     for args in [
         &["flows", "list"][..],
         &["flows", "show", "1"],
-        &["flows", "show", "1", "--raw"],
+        &["flows", "show", "1", "--stored"],
         &["flows", "show", "@last", "--binary"],
         &["flows", "export", "1", "--as", "curl"],
     ] {

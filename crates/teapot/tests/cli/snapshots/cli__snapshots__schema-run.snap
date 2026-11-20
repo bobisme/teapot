@@ -1,0 +1,320 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "RunArgs": {
+        "description": "Arguments of `teapot run`.",
+        "properties": {
+          "command": {
+            "description": "The command and its arguments, after `--`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "enforce": {
+            "default": null,
+            "description": "`--enforce` / `--no-enforce` (global flags), for the engine this\ncommand starts.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "pass": {
+            "default": null,
+            "description": "`--pass FILE` (global flag), for the engine this command starts.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/RunArgs"
+  },
+  "command": "run",
+  "destructive": 1,
+  "effect": "mutating",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "description": "The command that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "run",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "EnvVar": {
+        "description": "One variable set for the command.",
+        "properties": {
+          "name": {
+            "description": "Its name.",
+            "type": "string"
+          },
+          "value": {
+            "description": "Its value.",
+            "type": "string"
+          },
+          "why": {
+            "description": "Who reads it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "value",
+          "why"
+        ],
+        "type": "object"
+      },
+      "RunOutcome": {
+        "description": "The result of `teapot run`.",
+        "properties": {
+          "ca_file": {
+            "description": "The CA certificate file (PEM) the CA variables name.",
+            "type": "string"
+          },
+          "command": {
+            "description": "The command run.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "enforced": {
+            "description": "Whether the engine runs under playpen.",
+            "type": "boolean"
+          },
+          "engine_started": {
+            "default": false,
+            "description": "This command started the engine (and stopped it again).",
+            "type": "boolean"
+          },
+          "exit_code": {
+            "default": null,
+            "description": "The command's exit code, once it exited normally.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "proxy": {
+            "description": "The proxy, `http://address:port`.",
+            "type": "string"
+          },
+          "set": {
+            "description": "Variables set for the command alone.",
+            "items": {
+              "$ref": "#/$defs/EnvVar"
+            },
+            "type": "array"
+          },
+          "signal": {
+            "default": null,
+            "description": "The signal that ended it, if one did; teapot then exits 128 + it.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "unset": {
+            "description": "Variables removed for the command alone.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "command",
+          "proxy",
+          "ca_file",
+          "enforced",
+          "set",
+          "unset"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "run": {
+        "$ref": "#/$defs/RunOutcome"
+      }
+    },
+    "required": [
+      "run",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Run a command with the proxy and CA variables set"
+}

@@ -2,7 +2,7 @@
 //!
 //! Owner: bn-lxs.
 //!
-//! Keys are dotted paths (`proxy.listen`). The first part must be a registered
+//! Keys are dotted paths (`proxy.port`). The first part must be a registered
 //! section ([`teapot_store::config::SECTIONS`]); the owning section's type
 //! checks the value, so `config set` cannot write what the engine would then
 //! refuse to load. A key no section has is refused with the nearest valid key.
@@ -79,7 +79,7 @@ fn parse_key(key: &str) -> Result<Vec<String>, CommandError> {
         {
             return Err(bad_key(
                 key,
-                "use letters, digits, `-` and `_`, separated by dots, such as `proxy.listen`",
+                "use letters, digits, `-` and `_`, separated by dots, such as `proxy.port`",
             ));
         }
     }

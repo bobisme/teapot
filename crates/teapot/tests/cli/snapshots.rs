@@ -1,2 +1,909 @@
 //! insta snapshots of text and JSON output, every `--help` and every schema
-//! (bn-2nv).
+//! (bn-2nv), and the checks that keep the agent-facing surface honest.
+//!
+//! Everything here is driven from the registry (`teapot_api::commands::all`),
+//! never from a list of command names, so a command that is added is covered
+//! the day it is registered, or fails a test that says what to add:
+//!
+//! - `help_of_every_command`: a snapshot of every command's `--help` (and of
+//!   every noun's), each with `--json`, examples, an agent workflow and the
+//!   exit codes.
+//! - `schema_of_every_command`: a snapshot of every command's schemas as
+//!   `teapot schema <command> --json` prints them, equal to the registry's.
+//! - `guide_*`: the topics, snapshotted; every command is in some topic.
+//! - `real_output_validates_against_the_published_schema`: real output of the
+//!   commands that can run in a scratch project (and with a real engine) is
+//!   checked against the schema `teapot schema` prints; the commands that
+//!   cannot are listed in [`STRUCTURAL_ONLY`] with the reason.
+//! - `help_examples_run_offline`: every example of every command that can run
+//!   without an engine is run in a scratch project and exits with the code
+//!   its help documents.
+//! - `exit_codes_documented_are_produced`: a refusal that can be made offline
+//!   for each of the codes 1, 2, 3 and 4.
+//! - `every_command_is_classified_for_captured_data`: which commands print
+//!   captured bytes; each of those escapes them by default.
+//!
+//! The unit tests in `src/guide.rs` hold the same commands to the real
+//! argument parser, and `teapot-engine/src/policy_lock/tests.rs` to the
+//! policy lock.
+
+use std::collections::BTreeSet;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use serde_json::Value;
+use teapot_api::commands::all;
+use teapot_api::commands::guide::{TOPICS, command_of, split_command_line};
+use teapot_api::registry::{CommandInfo, Effect, error_schema};
+
+use crate::exit_codes::{code, stderr, stdout, teapot};
+use crate::flows::{project, spec};
+use crate::json_schema::check;
+
+/// The public commands, from the registry.
+fn infos() -> Vec<CommandInfo> {
+    all().expect("the declarations are valid")
+}
+
+/// The words of a command: `flows.list` is `["flows", "list"]`.
+fn words(info: &CommandInfo) -> Vec<&'static str> {
+    info.name().split('.').collect()
+}
+
+fn pretty(value: &Value) -> String {
+    let mut text = serde_json::to_string_pretty(value).expect("serializes");
+    text.push('\n');
+    text
+}
+
+// ------------------------------------------------------------------ help
+
+#[test]
+fn help_of_every_command() {
+    let infos = infos();
+    assert!(infos.len() >= 30, "{} commands", infos.len());
+    let mut nouns = BTreeSet::new();
+    for info in &infos {
+        let mut args = words(info);
+        args.push("--help");
+        let out = teapot(&args);
+        assert_eq!(code(&out), 0, "{}: {}", info.name(), stderr(&out));
+        let help = stdout(&out);
+        assert!(
+            help.contains("--json"),
+            "{}: help has no --json",
+            info.name()
+        );
+        assert!(
+            help.contains("Examples:\n  # "),
+            "{}: no examples",
+            info.name()
+        );
+        assert!(help.contains("Agent workflow:\n  # "), "{}", info.name());
+        assert!(
+            help.contains(
+                "Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused."
+            ),
+            "{}: exit codes are not documented",
+            info.name()
+        );
+        for e in info.spec().examples {
+            assert!(help.contains(e.command), "{}: {}", info.name(), e.command);
+        }
+        insta::assert_snapshot!(format!("help-{}", info.name()), help);
+        let parts = words(info);
+        for end in 1..parts.len() {
+            nouns.insert(parts[..end].join(" "));
+        }
+    }
+    // A noun alone lists its verbs.
+    for noun in nouns {
+        let mut args: Vec<&str> = noun.split(' ').collect();
+        args.push("--help");
+        let out = teapot(&args);
+        assert_eq!(code(&out), 0, "{noun}: {}", stderr(&out));
+        let help = stdout(&out);
+        assert!(help.contains("--json"), "{noun}: help has no --json");
+        insta::assert_snapshot!(format!("help-noun-{}", noun.replace(' ', "-")), help);
+    }
+}
+
+#[test]
+fn the_root_help_and_the_quick_start_name_guide_and_schema() {
+    let root = stdout(&teapot(&["--help"]));
+    for command in ["guide", "schema"] {
+        assert!(
+            root.contains(&format!("  {command}  ")),
+            "{command} in:\n{root}"
+        );
+    }
+    let quick = stdout(&teapot(&[]));
+    assert!(quick.contains("teapot guide"), "{quick}");
+    assert!(quick.contains("teapot schema <command>"), "{quick}");
+    insta::assert_snapshot!("quick-start", quick);
+}
+
+// ---------------------------------------------------------------- schema
+
+#[test]
+fn schema_of_every_command() {
+    let infos = infos();
+    let listing = teapot(&["schema", "--json"]);
+    assert_eq!(code(&listing), 0, "{}", stderr(&listing));
+    let listing: Value = serde_json::from_str(stdout(&listing).trim()).expect("JSON");
+    let listed: BTreeSet<&str> = listing["schema"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|c| c["name"].as_str().expect("name"))
+        .collect();
+    let registered: BTreeSet<&str> = infos.iter().map(CommandInfo::name).collect();
+    assert_eq!(listed, registered, "`teapot schema` lists every command");
+    insta::assert_snapshot!("schema-list", pretty(&listing));
+
+    let error = error_schema();
+    for info in &infos {
+        let mut args = vec!["schema"];
+        args.extend(words(info));
+        args.push("--json");
+        let out = teapot(&args);
+        assert_eq!(code(&out), 0, "{}: {}", info.name(), stderr(&out));
+        let printed: Value = serde_json::from_str(stdout(&out).trim()).expect("JSON");
+        let schema = &printed["schema"];
+        let want = info.schema();
+        assert_eq!(schema["name"], info.name());
+        assert_eq!(schema["arguments"], want.arguments, "{}", info.name());
+        assert_eq!(schema["result"], want.result, "{}", info.name());
+        assert_eq!(schema["error"], error, "{}", info.name());
+        assert_eq!(
+            schema.get("item").cloned(),
+            want.item.clone(),
+            "{}: streaming commands publish their item",
+            info.name()
+        );
+        assert_eq!(schema["streaming"], info.is_streaming());
+        // The result is the envelope: the collection key and `advice`.
+        let key = info.spec().collection;
+        assert!(
+            schema["result"]["properties"].get(key).is_some()
+                && schema["result"]["properties"].get("advice").is_some(),
+            "{}: the result schema has no `{key}` and `advice`",
+            info.name()
+        );
+        insta::assert_snapshot!(format!("schema-{}", info.name()), pretty(schema));
+    }
+}
+
+#[test]
+fn schema_names_the_nearest_command_and_lists_a_noun() {
+    let out = teapot(&["schema", "flows", "lst", "--json"]);
+    assert_eq!(code(&out), 1);
+    let error: Value = serde_json::from_str(stderr(&out).trim()).expect("error envelope");
+    assert_eq!(error["error"]["reason"], "unknown-command");
+    assert_eq!(error["error"]["fix"], "teapot schema flows list");
+    let out = teapot(&["schema", "flows", "--json"]);
+    assert_eq!(code(&out), 0);
+    let listed: Value = serde_json::from_str(stdout(&out).trim()).expect("JSON");
+    let names: Vec<&str> = listed["schema"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|c| c["name"].as_str().expect("name"))
+        .collect();
+    assert_eq!(
+        names,
+        ["flows.list", "flows.show", "flows.tail", "flows.export"]
+    );
+    // Dotted names work too.
+    assert_eq!(code(&teapot(&["schema", "flows.list"])), 0);
+}
+
+// ----------------------------------------------------------------- guide
+
+#[test]
+fn guide_topics_and_recipes() {
+    let infos = infos();
+    let out = teapot(&["guide", "--json"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let list: Value = serde_json::from_str(stdout(&out).trim()).expect("JSON");
+    let names: Vec<&str> = list["guide"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|t| t["topic"].as_str().expect("topic"))
+        .collect();
+    assert_eq!(names, TOPICS.iter().map(|t| t.name).collect::<Vec<_>>());
+    insta::assert_snapshot!("guide-list", stdout(&teapot(&["guide"])));
+
+    let mut mentioned = BTreeSet::new();
+    for topic in TOPICS {
+        let out = teapot(&["guide", topic.name, "--json"]);
+        assert_eq!(code(&out), 0, "{}: {}", topic.name, stderr(&out));
+        let printed: Value = serde_json::from_str(stdout(&out).trim()).expect("JSON");
+        let guide = &printed["guide"];
+        let steps = guide["steps"].as_array().expect("steps");
+        assert_eq!(steps.len(), topic.steps.len());
+        for step in steps {
+            let line = step["command"].as_str().expect("command");
+            let info = command_of(&infos, line)
+                .unwrap_or_else(|| panic!("{}: `{line}` is no command", topic.name));
+            mentioned.insert(info.name());
+        }
+        // The text is the recipe alone, steps numbered.
+        let text = stdout(&teapot(&["guide", topic.name]));
+        assert_eq!(text, guide["content"].as_str().expect("content"));
+        insta::assert_snapshot!(format!("guide-{}", topic.name), text);
+    }
+    let missing: Vec<&str> = infos
+        .iter()
+        .map(CommandInfo::name)
+        .filter(|n| !mentioned.contains(n))
+        .collect();
+    assert!(missing.is_empty(), "no recipe mentions {missing:?}");
+
+    let out = teapot(&["guide", "nonesuch", "--json"]);
+    assert_eq!(code(&out), 1);
+    let error: Value = serde_json::from_str(stderr(&out).trim()).expect("error envelope");
+    assert_eq!(error["error"]["reason"], "unknown-topic");
+    assert_eq!(error["error"]["fix"], "teapot guide");
+}
+
+// --------------------------------------------------------------- the lab
+
+const PASS: &str = r#"format = 1
+id = "snapshots-1"
+name = "snapshot tests"
+
+[approval]
+owner = "Owner Ltd"
+reference = "SOW-9"
+operator = "tester"
+valid_from = "2020-01-01T00:00:00Z"
+valid_until = "2099-01-01T00:00:00Z"
+revoked = false
+
+[[destination]]
+label = "app"
+address = "192.0.2.10"
+protocol = "tcp"
+ports = "443"
+names = ["app.example.test"]
+"#;
+
+/// A scratch project holding flows, a private HOME and XDG directories, and a
+/// working directory with the files the examples name. The binary runs here.
+struct Lab {
+    tmp: tempfile::TempDir,
+    project: PathBuf,
+}
+
+impl Lab {
+    fn new() -> Self {
+        let evil = b"\x1b]0;pwned\x07\x1b[2J\x1b]52;c;aGk=\x07\x00\xff\r".to_vec();
+        let (tmp, project) = project(vec![
+            spec("/a"),
+            spec("/b"),
+            crate::flows::Spec {
+                path: b"/\x1b[31mred\x00".to_vec(),
+                request_headers: vec![(b"x-evil".to_vec(), evil.clone())],
+                body: evil,
+                ..spec("/")
+            },
+        ]);
+        for dir in ["home", "run", "work"] {
+            std::fs::create_dir(tmp.path().join(dir)).expect("dir");
+        }
+        std::fs::set_permissions(
+            tmp.path().join("run"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .expect("chmod");
+        let pass = tmp.path().join("work/engagement.pass.toml");
+        std::fs::write(&pass, PASS).expect("pass");
+        std::fs::set_permissions(&pass, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        Self { tmp, project }
+    }
+
+    fn root(&self) -> &Path {
+        self.tmp.path()
+    }
+
+    fn work(&self) -> PathBuf {
+        self.root().join("work")
+    }
+
+    /// `teapot <args>` here, with `--project` and `--json` in front unless
+    /// the arguments name a project themselves.
+    fn run(&self, args: &[&str]) -> Output {
+        self.run_as(args, "json")
+    }
+
+    /// As [`Lab::run`], in the named output format.
+    fn run_as(&self, args: &[&str], format: &str) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_teapot"));
+        if !args.contains(&"--project") {
+            command.arg("--project").arg(&self.project);
+        }
+        command
+            .args(["--format", format])
+            .args(args)
+            .env("HOME", self.root().join("home"))
+            .env("PATH", "/usr/bin:/bin")
+            .env("XDG_RUNTIME_DIR", self.root().join("run"))
+            .env("XDG_DATA_HOME", self.root().join("data"))
+            .env("XDG_STATE_HOME", self.root().join("state"))
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("TEAPOT_PASS")
+            .env_remove("TEAPOT_FORMAT")
+            .env_remove("TEAPOT_PLAYPEN")
+            .env_remove("TEAPOT_ENFORCED")
+            .env_remove("TEAPOT_DETACHED")
+            .env_remove("NO_COLOR")
+            .env("TERM", "xterm")
+            .current_dir(self.work())
+            .stdin(Stdio::null());
+        command.output().expect("teapot runs")
+    }
+}
+
+impl Drop for Lab {
+    fn drop(&mut self) {
+        // An engine this test started must not outlive it.
+        let _ = self.run(&["proxy", "stop", "--timeout", "10"]);
+    }
+}
+
+/// What a run checked.
+#[derive(Default)]
+struct Validated {
+    /// Commands whose real success output was checked against `result`.
+    result: BTreeSet<&'static str>,
+    /// Commands whose streamed items were checked against `item`.
+    item: BTreeSet<&'static str>,
+    /// Commands whose real error output was checked against the error schema.
+    error: BTreeSet<&'static str>,
+}
+
+/// Commands whose output cannot be produced in a test, with why. They are
+/// checked structurally only: the schema is snapshotted and has the envelope
+/// shape (`schema_of_every_command`), but no real output is compared to it.
+const STRUCTURAL_ONLY: &[(&str, &str)] = &[
+    (
+        "browser",
+        "launches a real Chromium inside its sandbox; CI has none (the browser tests are bn-3mn's)",
+    ),
+    (
+        "proxy.capture.resume",
+        "succeeds only after capture failed (disk full, writer stopped); a healthy engine answers exit 1, and that error is checked",
+    ),
+];
+
+impl Validated {
+    /// Runs `args` and checks what came out against the schema of the command
+    /// they run. The exit code must be one of `exits`. Returns the parsed
+    /// envelope: the result on success (exit 0 or 3), the error otherwise.
+    fn case(&mut self, lab: &Lab, args: &[&str], exits: &[i32]) -> Value {
+        let infos = infos();
+        let line = format!("teapot {}", args.join(" "));
+        let info = command_of(&infos, &line).unwrap_or_else(|| panic!("{line} is no command"));
+        let out = lab.run(args);
+        let exit = code(&out);
+        assert!(
+            exits.contains(&exit),
+            "{line}: exit {exit}, wanted {exits:?}\nstdout: {}\nstderr: {}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let name = info.name();
+        let leak = |s: &str| -> &'static str { Box::leak(s.to_owned().into_boxed_str()) };
+        let name_static = leak(name);
+        if exit == 0 || exit == 3 {
+            // `run` owns standard output, so its result is on standard error.
+            let text = if name == "run" {
+                stderr(&out)
+            } else {
+                stdout(&out)
+            };
+            let lines: Vec<Value> = text
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{line}: {e}: {l}")))
+                .collect();
+            let (last, items) = lines.split_last().expect("some output");
+            let errors = check(&info.schema().result, last);
+            assert!(errors.is_empty(), "{line}: {errors:#?}\n{last}");
+            self.result.insert(name_static);
+            if let Some(item) = &info.schema().item {
+                for value in items {
+                    let errors = check(item, value);
+                    assert!(errors.is_empty(), "{line}: item {errors:#?}\n{value}");
+                }
+                if !items.is_empty() {
+                    self.item.insert(name_static);
+                }
+            } else {
+                assert!(
+                    items.is_empty(),
+                    "{line}: items from a non-streaming command"
+                );
+            }
+            last.clone()
+        } else {
+            let value: Value = serde_json::from_str(stderr(&out).trim())
+                .unwrap_or_else(|e| panic!("{line}: {e}: {}", stderr(&out)));
+            let errors = check(&error_schema(), &value);
+            assert!(errors.is_empty(), "{line}: {errors:#?}\n{value}");
+            self.error.insert(name_static);
+            value
+        }
+    }
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one line per case, in the order a session runs them"
+)]
+fn real_output_validates_against_the_published_schema() {
+    let lab = Lab::new();
+    let mut seen = Validated::default();
+    let work = lab.work();
+    let w = |name: &str| work.join(name).to_string_lossy().into_owned();
+    let (new_project, backup, ca_out) = (w("new"), w("backup"), w("ca.pem"));
+
+    // No engine runs yet.
+    seen.case(&lab, &["version"], &[0]);
+    seen.case(&lab, &["proxy", "status"], &[0]);
+    seen.case(&lab, &["proxy", "stop"], &[0]);
+    seen.case(&lab, &["proxy", "capture", "resume"], &[2]);
+    seen.case(&lab, &["flows", "tail"], &[2]);
+    seen.case(&lab, &["doctor"], &[0, 3]);
+    seen.case(&lab, &["guide"], &[0]);
+    seen.case(&lab, &["guide", "capture"], &[0]);
+    seen.case(&lab, &["schema"], &[0]);
+    seen.case(&lab, &["schema", "flows", "list"], &[0]);
+
+    seen.case(&lab, &["flows", "list"], &[0]);
+    seen.case(&lab, &["flows", "show", "1"], &[0]);
+    seen.case(&lab, &["flows", "export", "1", "--as", "curl"], &[0]);
+    seen.case(&lab, &["flows", "export", "1", "2"], &[0]);
+
+    seen.case(&lab, &["ca", "regenerate", "--yes"], &[0]);
+    seen.case(&lab, &["ca", "show"], &[0]);
+    seen.case(&lab, &["ca", "export"], &[0]);
+    seen.case(&lab, &["ca", "export", &ca_out], &[0]);
+    seen.case(&lab, &["ca", "install"], &[0]);
+
+    seen.case(&lab, &["config", "list"], &[0]);
+    seen.case(&lab, &["config", "set", "log.keep-files", "3"], &[0]);
+    seen.case(&lab, &["config", "get", "log.keep-files"], &[0]);
+    seen.case(&lab, &["config", "unset", "log.keep-files"], &[0]);
+    seen.case(&lab, &["config", "path"], &[0]);
+    seen.case(&lab, &["config", "reload"], &[0]);
+
+    seen.case(&lab, &["projects", "init", &new_project], &[0]);
+    seen.case(&lab, &["projects", "list"], &[0]);
+    seen.case(&lab, &["projects", "show"], &[0]);
+    seen.case(&lab, &["projects", "verify"], &[0]);
+    seen.case(&lab, &["projects", "backup", &backup], &[0]);
+    seen.case(
+        &lab,
+        &["projects", "remove", "--yes", "--project", &backup],
+        &[0],
+    );
+
+    seen.case(&lab, &["pass", "attach", "engagement.pass.toml"], &[0]);
+    seen.case(&lab, &["pass", "show"], &[0]);
+    seen.case(&lab, &["hosts", "suggest"], &[0]);
+    seen.case(&lab, &["hosts", "add", "app.example.test=192.0.2.10"], &[0]);
+    seen.case(&lab, &["pass", "check", "app.example.test:443"], &[0]);
+    // A refusal, with its error checked against the error schema.
+    seen.case(&lab, &["pass", "check", "app.example.test:8443"], &[4]);
+    seen.case(&lab, &["hosts", "list"], &[0]);
+    seen.case(&lab, &["hosts", "remove", "app.example.test"], &[0]);
+    seen.case(&lab, &["pass", "detach", "--yes"], &[0]);
+
+    // A real engine, started the way an agent starts it.
+    let started = seen.case(
+        &lab,
+        &["proxy", "start", "--detach", "--listen", "127.0.0.1:0"],
+        &[0],
+    );
+    assert_eq!(started["proxy"]["state"], "running", "{started}");
+    seen.case(&lab, &["proxy", "status"], &[0]);
+    seen.case(&lab, &["version"], &[0]);
+    seen.case(&lab, &["flows", "list"], &[0]);
+    seen.case(&lab, &["flows", "tail", "--since", "0", "--max", "2"], &[0]);
+    // The streamed lines of a flow with hostile bytes are escaped in text.
+    let tail = lab.run_as(&["flows", "tail", "--since", "0", "--max", "3"], "text");
+    assert_eq!(code(&tail), 0, "{}", stderr(&tail));
+    assert!(stdout(&tail).lines().count() >= 3, "{}", stdout(&tail));
+    for (i, c) in stdout(&tail).char_indices() {
+        assert!(
+            !(c.is_control() && c != '\n'),
+            "control {c:?} at {i} in a tailed line"
+        );
+    }
+    seen.case(&lab, &["proxy", "capture", "resume"], &[1]);
+    seen.case(&lab, &["run", "--", "true"], &[0]);
+    seen.case(&lab, &["proxy", "stop"], &[0]);
+
+    // Which commands were checked how.
+    let infos = infos();
+    let structural: BTreeSet<&str> = STRUCTURAL_ONLY.iter().map(|(n, _)| *n).collect();
+    let names: BTreeSet<&str> = infos.iter().map(CommandInfo::name).collect();
+    for name in &structural {
+        assert!(
+            names.contains(name),
+            "STRUCTURAL_ONLY names no command: {name}"
+        );
+        assert!(
+            !seen.result.contains(name),
+            "{name} was validated with real output: take it off STRUCTURAL_ONLY"
+        );
+    }
+    let unchecked: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|n| !seen.result.contains(n) && !structural.contains(n))
+        .collect();
+    assert!(
+        unchecked.is_empty(),
+        "no real output of {unchecked:?} was checked against its schema: add a case, or \
+         list the command in STRUCTURAL_ONLY with the reason"
+    );
+    // `proxy start --detach` streams nothing (a foreground start prints the
+    // engine's start-up lines, which `proxy.rs` checks); its item schema is
+    // checked structurally only.
+    assert!(
+        seen.item.contains("flows.tail"),
+        "no tailed item was checked"
+    );
+    eprintln!(
+        "validated with real output ({}): {:?}\nstreamed items checked: {:?}\nerror output checked for: {:?}\nstructural only: {:?}",
+        seen.result.len(),
+        seen.result,
+        seen.item,
+        seen.error,
+        STRUCTURAL_ONLY
+    );
+}
+
+// ------------------------------------------------- examples run offline
+
+/// Commands whose examples are not run: they start an engine, a browser or
+/// a child process, or need one running.
+const NOT_RUN: &[(&str, &str)] = &[
+    (
+        "proxy.start",
+        "starts an engine (covered by the real-output test)",
+    ),
+    (
+        "proxy.stop",
+        "stops an engine (covered by the real-output test)",
+    ),
+    ("proxy.capture.resume", "needs a running engine"),
+    ("flows.tail", "needs a running engine"),
+    ("browser", "launches a browser"),
+    ("run", "runs the child process through an engine"),
+];
+
+/// Examples that exit with something other than 0 in a scratch project, and
+/// the code they document: the project has three flows (not 412), no
+/// `~/backups/acme` and a CA only once `ca regenerate` has run.
+const EXAMPLE_EXITS: &[(&str, i32)] = &[
+    ("teapot pass detach", 1), // off a terminal it needs --yes
+    ("teapot flows show 412", 1),
+    ("teapot flows show 412 --max-body 1048576", 1),
+    ("teapot flows show 412 --binary --json", 1),
+    ("teapot flows export path:/login --output login.har", 1),
+    (
+        "teapot flows export 412 --as raw --part response -o 412.http",
+        1,
+    ),
+    ("teapot flows export 412 398 --no-redact -o full.har", 1),
+    // Refusals by the pass: the port or the IP address is not what it lists.
+    ("teapot pass check app.example.test:8443", 4),
+    ("teapot pass check 192.0.2.10:443 --json", 4),
+    // Level 3: a person at a terminal only.
+    (
+        "teapot ca export ./teapot-ca.pem --with-key --key-out ./teapot-ca.key",
+        4,
+    ),
+    // The backup the example names does not exist yet in a scratch lab.
+    ("teapot projects verify --project ~/backups/acme", 1),
+];
+
+/// What a command's examples need to exist before they run: `ca` (a CA),
+/// `pass` (the pass attached) and `pin` (`app.example.test` pinned).
+const FIXTURES: &[(&str, &[&str])] = &[
+    ("ca.show", &["ca"]),
+    ("ca.export", &["ca"]),
+    ("ca.install", &["ca"]),
+    ("pass.show", &["pass"]),
+    ("pass.detach", &["pass"]),
+    ("pass.check", &["pass", "pin"]),
+    ("hosts.suggest", &["pass"]),
+    ("hosts.remove", &["pin"]),
+];
+
+#[test]
+fn help_examples_run_offline() {
+    let infos = infos();
+    let skipped: BTreeSet<&str> = NOT_RUN.iter().map(|(n, _)| *n).collect();
+    for name in &skipped {
+        assert!(
+            infos.iter().any(|i| i.name() == *name),
+            "NOT_RUN names no command: {name}"
+        );
+    }
+    let mut ran = 0;
+    let mut mismatches = Vec::new();
+    for info in infos.iter().filter(|i| !skipped.contains(i.name())) {
+        assert!(
+            info.spec().runs_offline() || info.spec().effect == Effect::Mutating,
+            "{}",
+            info.name()
+        );
+        for example in info.spec().examples {
+            // A fresh copy of the lab for every example: some change state.
+            let lab = Lab::new();
+            std::fs::create_dir_all(lab.work().join("~/backups")).expect("backups dir");
+            let fixtures = FIXTURES
+                .iter()
+                .find(|(n, _)| *n == info.name())
+                .map_or(&[][..], |(_, f)| *f);
+            for fixture in fixtures {
+                let setup: &[&str] = match *fixture {
+                    "ca" => &["ca", "regenerate", "--yes"],
+                    "pass" => &["pass", "attach", "engagement.pass.toml"],
+                    _ => &["hosts", "add", "app.example.test=192.0.2.10"],
+                };
+                let out = lab.run(setup);
+                assert_eq!(code(&out), 0, "fixture {setup:?}: {}", stderr(&out));
+            }
+            let args = split_command_line(example.command);
+            let args: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
+            let plain = lab.run(&args);
+            let exit = code(&plain);
+            let want = EXAMPLE_EXITS
+                .iter()
+                .find(|(line, _)| *line == example.command)
+                .map_or(0, |(_, c)| *c);
+            ran += 1;
+            if exit != want {
+                mismatches.push(format!(
+                    "{}: exit {exit}, wanted {want}: {}",
+                    example.command,
+                    stderr(&plain).trim()
+                ));
+            }
+        }
+    }
+    assert!(ran >= 60, "{ran} examples ran");
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    eprintln!("{ran} examples ran offline");
+}
+
+// ------------------------------------------------------------ exit codes
+
+#[test]
+fn exit_codes_documented_are_produced() {
+    let lab = Lab::new();
+    let infos = infos();
+    // (what is documented, the command line, the exit code it documents)
+    let cases: [(&str, &[&str], i32); 5] = [
+        (
+            "1 usage error: an argument that does not exist",
+            &["flows", "list", "--nonesuch"],
+            1,
+        ),
+        (
+            "1: a destructive command with no --yes, off a terminal",
+            &["ca", "regenerate"],
+            1,
+        ),
+        (
+            "2 system error: a command that needs an engine, none running",
+            &["proxy", "capture", "resume"],
+            2,
+        ),
+        (
+            "4 refused: the CA key, off a terminal",
+            &["ca", "export", "--with-key", "--key-out", "k.pem"],
+            4,
+        ),
+        (
+            "3 gate failed: a project that is not whole",
+            &["projects", "verify"],
+            3,
+        ),
+    ];
+    // The project is damaged for the last case only.
+    for (what, args, want) in cases {
+        if want == 3 {
+            let db = lab.project.join(".teapot/flows.db");
+            let candidates: Vec<PathBuf> = std::fs::read_dir(lab.project.join(".teapot"))
+                .expect("store dir")
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x == "db") || p == &db)
+                .collect();
+            assert!(!candidates.is_empty(), "no database in the project");
+            for path in candidates {
+                std::fs::write(&path, b"this is not a database").expect("damage");
+            }
+        }
+        let out = lab.run(args);
+        assert_eq!(code(&out), want, "{what}: {}{}", stdout(&out), stderr(&out));
+        let info = command_of(&infos, &format!("teapot {}", args.join(" "))).expect("command");
+        // The help of the command says what the code means.
+        let mut help_args = words(info);
+        help_args.push("--help");
+        let help = stdout(&teapot(&help_args));
+        let meaning = match want {
+            1 => "1 usage error",
+            2 => "2 system error",
+            3 => "3 gate failed",
+            _ => "4 refused",
+        };
+        assert!(
+            help.contains(meaning),
+            "{}: {meaning} is not in its help",
+            info.name()
+        );
+        if want >= 3 {
+            // A command that exits 3 or 4 says so in its own description.
+            let about = info.spec().about;
+            assert!(
+                about.to_lowercase().contains(&format!("exit {want}"))
+                    || about.to_lowercase().contains(&format!("exits {want}"))
+                    || about.contains(&format!("Exits 0 when no check failed and {want}")),
+                "{}: its description does not mention exit {want}",
+                info.name()
+            );
+        }
+    }
+}
+
+// --------------------------------------------------------- captured data
+
+/// Commands that print bytes a peer sent (flow data), and so must escape
+/// them: each is run on hostile data below.
+const SHOWS_CAPTURED: &[&str] = &["flows.list", "flows.show", "flows.tail", "flows.export"];
+
+/// Every other command, and why it prints no captured bytes. A new command is
+/// in neither list until someone decides, and the test fails until then.
+const NO_CAPTURED: &[(&str, &str)] = &[
+    ("proxy.start", "engine facts and addresses"),
+    ("proxy.stop", "engine facts"),
+    ("proxy.status", "engine facts and counters"),
+    ("proxy.capture.resume", "capture state"),
+    ("version", "build facts"),
+    (
+        "pass.attach",
+        "the pass file's fields, which the operator wrote",
+    ),
+    (
+        "pass.show",
+        "the pass file's fields, which the operator wrote",
+    ),
+    ("pass.detach", "the pass file's path"),
+    (
+        "pass.check",
+        "a destination the caller typed, and the pass's answer",
+    ),
+    (
+        "hosts.add",
+        "pins the caller typed (names validated as DNS names)",
+    ),
+    ("hosts.remove", "pins the caller typed"),
+    ("hosts.list", "pins the caller typed"),
+    (
+        "hosts.suggest",
+        "names from the pass, printed escaped (hosts.rs `safe`)",
+    ),
+    ("ca.show", "certificate facts teapot made"),
+    ("ca.export", "the certificate teapot made"),
+    ("ca.install", "instructions"),
+    ("ca.regenerate", "certificate facts teapot made"),
+    ("config.list", "settings the operator wrote"),
+    ("config.get", "settings the operator wrote"),
+    ("config.set", "settings the operator wrote"),
+    ("config.unset", "settings the operator wrote"),
+    ("config.path", "a path"),
+    ("config.reload", "settings the operator wrote"),
+    ("projects.init", "paths"),
+    ("projects.list", "paths"),
+    ("projects.show", "paths and counts"),
+    ("projects.remove", "paths"),
+    ("projects.backup", "paths"),
+    (
+        "projects.verify",
+        "counts and the names of broken references",
+    ),
+    ("browser", "paths and the browser's own facts"),
+    ("run", "the exit status of a command the caller named"),
+    ("doctor", "facts about the installation"),
+    ("guide", "text written here"),
+    ("schema", "schemas written here"),
+];
+
+#[test]
+fn every_command_is_classified_for_captured_data() {
+    let infos = infos();
+    let listed: BTreeSet<&str> = SHOWS_CAPTURED
+        .iter()
+        .copied()
+        .chain(NO_CAPTURED.iter().map(|(n, _)| *n))
+        .collect();
+    let names: BTreeSet<&str> = infos.iter().map(CommandInfo::name).collect();
+    let unclassified: Vec<&&str> = names.iter().filter(|n| !listed.contains(**n)).collect();
+    assert!(
+        unclassified.is_empty(),
+        "{unclassified:?} is in neither SHOWS_CAPTURED nor NO_CAPTURED: decide whether it \
+         can print bytes a peer sent, and if so test that it escapes them"
+    );
+    let stale: Vec<&&str> = listed.iter().filter(|n| !names.contains(**n)).collect();
+    assert!(stale.is_empty(), "classified but not registered: {stale:?}");
+    assert_eq!(
+        listed.len(),
+        SHOWS_CAPTURED.len() + NO_CAPTURED.len(),
+        "a command is in both lists"
+    );
+}
+
+#[test]
+fn commands_that_show_captured_data_escape_it_by_default() {
+    // Hostile bytes in every place a flow carries them; text and pretty
+    // output of each command that shows captured data has no control byte.
+    // (The document path at a terminal is checked in `format::tests`.)
+    let evil = b"\x1b]0;pwned\x07\x1b[2J\x1b]52;c;aGk=\x07\x00\xff\r".to_vec();
+    let (_tmp, root) = project(vec![crate::flows::Spec {
+        path: b"/\x1b[31mred\x00".to_vec(),
+        request_headers: vec![(b"x-evil".to_vec(), evil.clone())],
+        body: [&b"body\x1b[2J\r\n"[..], &evil].concat(),
+        ..spec("/")
+    }]);
+    let run = |args: &[&str], format: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_teapot"));
+        command
+            .args(args)
+            .args(["--project"])
+            .arg(&root)
+            .args(["--format", format])
+            .env("HOME", &root)
+            .env("TERM", "xterm")
+            .env("NO_COLOR", "1")
+            .current_dir(&root)
+            .stdin(Stdio::null());
+        command.output().expect("runs")
+    };
+    let inert = |what: &str, text: &str| {
+        for (i, c) in text.char_indices() {
+            assert!(
+                !(c.is_control() && c != '\n'),
+                "{what}: control {c:?} at {i} in {text:?}"
+            );
+        }
+    };
+    let lines: [(&str, &[&str]); 3] = [
+        ("flows.list", &["flows", "list"]),
+        ("flows.show", &["flows", "show", "1"]),
+        ("flows.export", &["flows", "export", "1", "--as", "curl"]),
+    ];
+    for (name, args) in lines {
+        assert!(SHOWS_CAPTURED.contains(&name));
+        for format in ["text", "pretty"] {
+            let out = run(args, format);
+            assert_eq!(code(&out), 0, "{name} {format}: {}", stderr(&out));
+            // `flows export` writes a document as a file would hold it when
+            // standard output is not a terminal; the others always escape.
+            if name != "flows.export" {
+                inert(&format!("{name} {format}"), &stdout(&out));
+            }
+            inert(&format!("{name} {format} stderr"), &stderr(&out));
+        }
+    }
+}

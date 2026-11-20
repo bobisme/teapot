@@ -186,6 +186,29 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
         "proxy.capture.resume",
         "restarts capture to the store after a disk or writer failure; widens nothing",
     ),
+    // bn-2nv: classified so that every mutating command is (see the test
+    // `every_mutating_command_is_classified`).
+    (
+        "hosts.add",
+        "a pin chooses which address an allowed name resolves to; the gate still checks the resolved address against the pass, and under --enforce playpen does",
+    ),
+    (
+        "hosts.remove",
+        "an unpinned name resolves as before or not at all under --enforce; the pass is unchanged",
+    ),
+    (
+        "ca.regenerate",
+        "replaces the CA that signs intercepted certificates; it changes what clients trust, not what the pass permits",
+    ),
+    (
+        "projects.init",
+        "creates a project directory; changes no existing pass, and refuses a project an engine holds",
+    ),
+    (
+        "projects.remove",
+        "deletes a project's store; refuses a project an engine holds, so it cannot unlock a running policy",
+    ),
+    ("projects.backup", "copies a project; changes nothing in it"),
     // bn-1a5.
     (
         "browser",

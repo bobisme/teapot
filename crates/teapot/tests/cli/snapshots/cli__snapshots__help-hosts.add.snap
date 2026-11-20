@@ -1,0 +1,55 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Pin a name to addresses
+
+Usage: teapot hosts add [OPTIONS] <NAME=ADDR>
+
+Arguments:
+  <NAME=ADDR>  `NAME=ADDR`, or `NAME=ADDR,ADDR` for several addresses in the order to
+               try them.
+
+Options:
+      --replace  Replace the addresses when the name is already pinned to others.
+  -h, --help     Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+
+Fixes what a name resolves to for this project: the connector looks here before the system resolver, and under --enforce the pin is passed to playpen as `--host NAME=ADDR`. The name is written in canonical form (lower case, internationalized labels as `xn--`); an IP address is not a name. A name already pinned to other addresses needs `--replace`. Edits config.toml atomically and keeps your comments. A running engine reads pins at start, so restart it to apply.
+
+Examples:
+  # Pin one address
+  teapot hosts add app.example.test=192.0.2.10
+
+  # Pin two, tried in order
+  teapot hosts add api.example.test=192.0.2.11,2001:db8::11
+
+  # Change an existing pin
+  teapot hosts add app.example.test=192.0.2.20 --replace
+
+Agent workflow:
+  # See what the pass lists
+  teapot hosts suggest --json
+
+  # Pin one
+  teapot hosts add app.example.test=192.0.2.10
+
+  # Check the gate agrees
+  teapot pass check app.example.test:443
+
+Changes state; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

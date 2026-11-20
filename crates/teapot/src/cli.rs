@@ -302,9 +302,6 @@ impl Parsed<'_> {
         if g.dry_run {
             set.push(("dry_run", Value::Bool(true)));
         }
-        if g.raw {
-            set.push(("raw", Value::Bool(true)));
-        }
         if !g.fields.is_empty() {
             set.push((
                 "fields",
@@ -334,7 +331,7 @@ impl Parsed<'_> {
                 format!("--{}", name.replace('_', "-"))
             };
             match name {
-                "raw" | "fields" => {}
+                "fields" => {}
                 "dry_run" if info.spec().effect == Effect::ReadOnly => {}
                 "dry_run" => {
                     return Err(CommandError::usage(

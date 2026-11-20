@@ -1,0 +1,29 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: text
+---
+Set up a project and check the installation
+
+1. Check the installation; every failed check names its fix
+   teapot doctor
+
+2. Which build is this (put it in bug reports)
+   teapot version
+
+3. Make a project here (a .teapot directory; safe to repeat)
+   teapot projects init
+
+4. See it
+   teapot projects show
+
+5. Every project teapot knows
+   teapot projects list
+
+6. Where the settings live, and what can be set
+   teapot config path
+
+7. The commands, with their effect and destructive level
+   teapot schema
+
+8. Any command's own help has examples and an agent workflow
+   teapot flows list --help
