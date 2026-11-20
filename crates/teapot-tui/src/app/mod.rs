@@ -61,6 +61,9 @@ pub struct App {
     selection: Option<attach::Selection>,
     tail_filter: Option<(attach::TailFilter, u64)>,
 
+    // bn-3gx: the Flows view (flow table; bn-2un's message pane).
+    pub(crate) flows: crate::views::flows::FlowsView,
+
     // bn-381: tick state (last input, current period).
     tick: tick::Tick,
 
@@ -93,6 +96,8 @@ impl App {
             overlays: ModalStack::new(),
             log,
             // bn-3tu: the view store and bridge handle.
+            // bn-3gx: the Flows view.
+            flows: crate::views::flows::FlowsView::new(),
 
             // bn-381: tick state.
             tick: tick::Tick::new(),
@@ -274,6 +279,9 @@ impl App {
                     let context = self.shell.context().to_owned();
                     self.set_context(&context);
                 }
+
+                // bn-3gx: the Flows view (divider drag, header, rows, wheel).
+                crate::views::flows::on_mouse(self, &mouse);
             }
 
             Event::Tick => {
@@ -293,6 +301,8 @@ impl App {
             Event::Dirty => {
                 // bn-3tu: Dirty — acknowledge, then read the view store.
                 self.bridge.on_dirty();
+                // bn-3gx: the flow table takes in the new rows.
+                crate::views::flows::on_dirty(self);
 
                 // bn-13v: the filter bar learns hosts and the shown count.
                 crate::overlays::filter_bar::on_dirty(self);
@@ -352,6 +362,7 @@ impl Model for App {
         self.filter.draw(surface, areas.filter);
 
         // bn-3gx: the flow table and message pane draw in `areas.body`.
+        self.draw_flows(surface, areas.body);
         self.shell.draw_toasts(surface, areas.body);
 
         self.overlays.view(surface);

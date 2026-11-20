@@ -1,4 +1,961 @@
-//! The flow table on `VirtualizedList`: columns, typed sort keys, header click,
-//! follow, selection (drives `@sel`), in-scope, replay and intercepted rows.
+//! The flow table (plan 10.1, 10.2): columns `#  Method  Host  Path  St  Size
+//! Type  Time` over the view store, typed sort keys, a clickable header,
+//! follow, selection and marks.
 //!
-//! Owner: bn-3gx. Stub from bn-1apv (notes/m2-layout.md); nothing is implemented yet.
+//! - **Rows come from the view store** (`crate::bridge::store`), drawn under
+//!   its lock. The table never copies a row: it keeps sequence numbers. Its
+//!   own window of the store (`first..end`, the epoch) moves only in
+//!   [`FlowTable::sync`], called on each Dirty, so keys and clicks act on the
+//!   rows the person saw, whatever the feed appended since.
+//! - **Order.** By default rows are in arrival order, newest last, and the
+//!   table follows the tail: the newest row is selected as rows arrive. A
+//!   sort ([`Sort`]) is by a typed key ([`SortKey`]: id, status, size, time,
+//!   host) compared as numbers or text, never as cell text, with ties in
+//!   arrival order. A sorted table keeps an index of sequence numbers: built
+//!   once (O(n log n)) when the sort or the store's epoch changes, then each
+//!   Dirty sorts only the new rows and merges them in (O(n) worst case, O(k)
+//!   when they sort last), and trims rows the store dropped.
+//! - **Selection** is by sequence number and flow id, so it survives rows
+//!   being trimmed from the front and the store being replaced (it is found
+//!   again by id). It is what `@sel` names (bn-1nb) and what the message
+//!   pane shows (bn-2un). **Marks** are a set of flow ids (`Space`), for
+//!   views that act on two flows (bn-3lf diff).
+//! - **Look.** A three-cell marker column: `*` marked, `●` in scope, `‖`
+//!   intercepted. In-scope rows have their host in the success colour
+//!   (scope from [`FlowTable::set_scope`]); intercepted rows are drawn in
+//!   the warning style; a replay shows its parent in the `#` cell
+//!   (`431↻12`). Statuses are coloured by class. Captured text is drawn
+//!   with control and bidirectional-override characters replaced.
+//! - **Drawing** is O(rows on screen): the header, then
+//!   `render_backend::list::VirtualList` asks for the visible rows only.
+//!
+//! Owner: bn-3gx.
+
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
+
+use teapot_api::commands::flows::FlowRow;
+use teapot_core::flow::{
+    ConnectionFacts, Destination, Headers, HttpVersion, Request, RequestLine, Scheme, Timing,
+    WireBytes,
+};
+use teapot_core::scope::Scope;
+
+use crate::bridge::store::{Row, ViewStore};
+use crate::render_backend::list::{ListCell, ListRow, VirtualList, draw_row};
+use crate::render_backend::{
+    Constraint, Mouse, MouseButton, MouseKind, Rect, Role, Style, Surface, layout,
+};
+
+/// Hit target of the table's whole area (the wheel works anywhere on it).
+pub const PANE: &str = "flows.pane";
+/// Hit target of a row; the index is the row's position in display order.
+pub const ROW: &str = "flows.row";
+/// Hit target of a sortable column header; the index is the
+/// [`SortKey`]'s position in [`SortKey::ALL`].
+pub const HEADER: &str = "flows.header";
+
+/// What a sorted table compares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SortKey {
+    /// Flow id.
+    Id,
+    /// Response status, as a number; no status sorts first.
+    Status,
+    /// Response body size in bytes.
+    Size,
+    /// Response time in milliseconds.
+    Time,
+    /// Destination host, as text.
+    Host,
+}
+
+impl SortKey {
+    /// Every key, in the order `o` cycles through them.
+    pub const ALL: [Self; 5] = [Self::Id, Self::Status, Self::Size, Self::Time, Self::Host];
+
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|k| *k == self).unwrap_or(0)
+    }
+
+    fn compare(self, a: &FlowRow, b: &FlowRow) -> Ordering {
+        match self {
+            Self::Id => a.id.cmp(&b.id),
+            Self::Status => a.status.cmp(&b.status),
+            Self::Size => a.length.cmp(&b.length),
+            Self::Time => a.time_ms.cmp(&b.time_ms),
+            Self::Host => a.host.as_deref().cmp(&b.host.as_deref()),
+        }
+    }
+}
+
+/// Which way a sort runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Dir {
+    /// Smallest first.
+    Asc,
+    /// Largest first.
+    Desc,
+}
+
+/// The table's order.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Sort {
+    /// As the flows arrived, newest last (the default; follows the tail).
+    #[default]
+    Arrival,
+    /// By a key; ties stay in arrival order.
+    By(SortKey, Dir),
+}
+
+impl Sort {
+    /// What a click on `key`'s header does: ascending, then descending, then
+    /// back to arrival order.
+    #[must_use]
+    pub fn clicked(self, key: SortKey) -> Self {
+        match self {
+            Self::By(k, Dir::Asc) if k == key => Self::By(key, Dir::Desc),
+            Self::By(k, Dir::Desc) if k == key => Self::Arrival,
+            _ => Self::By(key, Dir::Asc),
+        }
+    }
+
+    /// The next key ascending (`o`): arrival, then each of [`SortKey::ALL`],
+    /// then arrival again.
+    #[must_use]
+    pub fn next(self) -> Self {
+        match self {
+            Self::Arrival => Self::By(SortKey::ALL[0], Dir::Asc),
+            Self::By(k, _) => SortKey::ALL
+                .get(k.index() + 1)
+                .map_or(Self::Arrival, |k| Self::By(*k, Dir::Asc)),
+        }
+    }
+
+    /// The same key the other way (`O`); arrival order stays.
+    #[must_use]
+    pub const fn reversed(self) -> Self {
+        match self {
+            Self::Arrival => Self::Arrival,
+            Self::By(k, Dir::Asc) => Self::By(k, Dir::Desc),
+            Self::By(k, Dir::Desc) => Self::By(k, Dir::Asc),
+        }
+    }
+
+    /// Compares two rows (sequence numbers `sa`, `sb`) in this order. A
+    /// total order: ties are broken by sequence number.
+    fn compare(self, (sa, a): (u64, &FlowRow), (sb, b): (u64, &FlowRow)) -> Ordering {
+        let by = match self {
+            Self::Arrival => Ordering::Equal,
+            Self::By(key, Dir::Asc) => key.compare(a, b),
+            Self::By(key, Dir::Desc) => key.compare(b, a),
+        };
+        by.then(sa.cmp(&sb))
+    }
+}
+
+/// The table's columns, left to right.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Column {
+    Marks,
+    Id,
+    Method,
+    Host,
+    Path,
+    Status,
+    Size,
+    Type,
+    Time,
+}
+
+impl Column {
+    const fn title(self) -> &'static str {
+        match self {
+            Self::Marks => "",
+            Self::Id => "#",
+            Self::Method => "Method",
+            Self::Host => "Host",
+            Self::Path => "Path",
+            Self::Status => "St",
+            Self::Size => "Size",
+            Self::Type => "Type",
+            Self::Time => "Time",
+        }
+    }
+
+    const fn sort_key(self) -> Option<SortKey> {
+        match self {
+            Self::Id => Some(SortKey::Id),
+            Self::Host => Some(SortKey::Host),
+            Self::Status => Some(SortKey::Status),
+            Self::Size => Some(SortKey::Size),
+            Self::Time => Some(SortKey::Time),
+            Self::Marks | Self::Method | Self::Path | Self::Type => None,
+        }
+    }
+
+    const fn right_aligned(self) -> bool {
+        matches!(self, Self::Id | Self::Status | Self::Size | Self::Time)
+    }
+}
+
+/// Blank columns between two cells.
+const GAP: u16 = 1;
+
+/// Fixed widths; Host and Path share what is left.
+const FIXED: [(Column, u16); 7] = [
+    (Column::Marks, 3),
+    (Column::Id, 10),
+    (Column::Method, 7),
+    (Column::Status, 3),
+    (Column::Size, 7),
+    (Column::Type, 6),
+    (Column::Time, 7),
+];
+
+/// Columns given up, in this order, when Host and Path would get fewer than
+/// this many columns between them.
+const DROP_ORDER: [Column; 4] = [Column::Type, Column::Time, Column::Size, Column::Method];
+const MIN_FLEX: u16 = 24;
+
+/// Column widths for a row `width` columns wide: the columns shown, in order.
+fn columns(width: u16) -> Vec<(Column, u16)> {
+    let mut fixed: Vec<(Column, u16)> = FIXED.to_vec();
+    let flex = |fixed: &[(Column, u16)]| {
+        let used: u16 = fixed.iter().map(|(_, w)| *w).sum();
+        // Every column, Host and Path included, is followed by a gap but the last.
+        let gaps = GAP * u16::try_from(fixed.len() + 1).unwrap_or(u16::MAX);
+        width.saturating_sub(used).saturating_sub(gaps)
+    };
+    for drop in DROP_ORDER {
+        if flex(&fixed) >= MIN_FLEX {
+            break;
+        }
+        fixed.retain(|(c, _)| *c != drop);
+    }
+    let rest = flex(&fixed);
+    let host = rest * 2 / 5;
+    let path = rest.saturating_sub(host);
+    let width_of = |c: Column| fixed.iter().find(|(f, _)| *f == c).map(|(_, w)| *w);
+    let order = [
+        Column::Marks,
+        Column::Id,
+        Column::Method,
+        Column::Host,
+        Column::Path,
+        Column::Status,
+        Column::Size,
+        Column::Type,
+        Column::Time,
+    ];
+    order
+        .into_iter()
+        .filter_map(|c| match c {
+            Column::Host => Some((c, host)),
+            Column::Path => Some((c, path)),
+            _ => width_of(c).map(|w| (c, w)),
+        })
+        .collect()
+}
+
+/// `text` with control characters and bidirectional overrides replaced, so
+/// captured text cannot move the cursor or reorder the line (plan 7.2).
+fn clean(text: &str) -> Cow<'_, str> {
+    let bad =
+        |c: char| c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+    if text.chars().any(bad) {
+        Cow::Owned(
+            text.chars()
+                .map(|c| if bad(c) { '\u{FFFD}' } else { c })
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+/// Whether the summary `row` is in `scope`: the scope's own check
+/// (`Scope::check`) on the request the summary describes (its method,
+/// destination, path and query). The summary has no wire names (Host
+/// header, SNI), so this is the destination's answer; `in:scope` in a filter
+/// asks about the whole flow.
+fn in_scope(scope: &Scope, row: &FlowRow) -> bool {
+    if scope.is_empty() {
+        return false;
+    }
+    let (Some(host), Some(scheme)) = (row.host.as_deref(), row.scheme.as_deref()) else {
+        return false;
+    };
+    let scheme = match scheme {
+        "https" => Scheme::Https,
+        "http" => Scheme::Http,
+        _ => return false,
+    };
+    let port = row.port.unwrap_or(match scheme {
+        Scheme::Https => 443,
+        _ => 80,
+    });
+    let mut target = row.path.clone().unwrap_or_else(|| "/".to_owned());
+    if let Some(query) = row.query.as_deref() {
+        target.push('?');
+        target.push_str(query);
+    }
+    let request = Request {
+        line: Some(RequestLine {
+            method: WireBytes::new(row.method.as_deref().unwrap_or("GET").as_bytes().to_vec()),
+            target: WireBytes::new(target.into_bytes()),
+            version: HttpVersion::Http11,
+        }),
+        headers: Headers::new(),
+        body: None,
+        trailers: None,
+        raw_head: WireBytes::default(),
+        anomalies: Vec::new(),
+        timing: Timing::starting(time::OffsetDateTime::UNIX_EPOCH),
+    };
+    let destination = Destination {
+        scheme,
+        host: host.to_owned(),
+        port,
+    };
+    scope
+        .check(&request, &ConnectionFacts::default(), Some(&destination))
+        .is_ok()
+}
+
+fn status_role(row: &FlowRow) -> Role {
+    match row.status {
+        Some(200..=299) => Role::Success,
+        Some(300..=399) => Role::Accent,
+        Some(400..=499) => Role::Warning,
+        Some(500..=599) => Role::Error,
+        Some(_) => Role::Text,
+        None if row.state == "error" => Role::Error,
+        None => Role::Muted,
+    }
+}
+
+/// The selected row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Selected {
+    seq: u64,
+    id: u64,
+}
+
+/// The flow table. See the module docs.
+#[derive(Debug)]
+pub struct FlowTable {
+    list: VirtualList,
+    sort: Sort,
+    /// Sequence numbers in display order; empty in arrival order.
+    order: Vec<u64>,
+    /// The part of the store the table has taken in: `first..end`.
+    first: u64,
+    end: u64,
+    /// The store's epoch at the last sync; `None` before the first.
+    epoch: Option<u64>,
+    selected: Option<Selected>,
+    follow: bool,
+    marked: BTreeSet<u64>,
+    scope: Scope,
+}
+
+impl Default for FlowTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FlowTable {
+    /// An empty table in arrival order, following the tail.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            list: VirtualList::new(),
+            sort: Sort::Arrival,
+            order: Vec::new(),
+            first: 0,
+            end: 0,
+            epoch: None,
+            selected: None,
+            follow: true,
+            marked: BTreeSet::new(),
+            scope: Scope::default(),
+        }
+    }
+
+    // --- what other views read -------------------------------------------
+
+    /// The selected flow's id: what `@sel` names.
+    #[must_use]
+    pub fn selected_id(&self) -> Option<u64> {
+        self.selected.map(|s| s.id)
+    }
+
+    /// The selected flow's summary row, if the store still holds it.
+    #[must_use]
+    pub fn selected_row(&self, store: &ViewStore) -> Option<Row> {
+        let sel = self.selected?;
+        store.get(sel.seq).filter(|r| r.id == sel.id).cloned()
+    }
+
+    /// The marked flows' ids, smallest first.
+    #[must_use]
+    pub const fn marked(&self) -> &BTreeSet<u64> {
+        &self.marked
+    }
+
+    /// Whether new rows move the selection to the newest.
+    #[must_use]
+    pub const fn is_following(&self) -> bool {
+        self.follow
+    }
+
+    /// The current order.
+    #[must_use]
+    pub const fn sort(&self) -> Sort {
+        self.sort
+    }
+
+    /// Rows in the table.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        if self.sort == Sort::Arrival {
+            usize::try_from(self.end - self.first).unwrap_or(usize::MAX)
+        } else {
+            self.order.len()
+        }
+    }
+
+    /// Whether the table has no rows.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Rows the last draw built (it builds only the rows on screen).
+    #[must_use]
+    pub const fn rows_built(&self) -> usize {
+        self.list.built()
+    }
+
+    /// The scope in-scope rows are coloured by (bn-2to and the attach code
+    /// set it from `scope list`; empty until then: no row is in scope).
+    pub fn set_scope(&mut self, scope: Scope) {
+        self.scope = scope;
+    }
+
+    // --- the store -------------------------------------------------------
+
+    /// Takes in what changed in `store` since the last sync: call it on each
+    /// Dirty, under the store's lock. See the module docs.
+    pub fn sync(&mut self, store: &ViewStore) {
+        let replaced = self.epoch != Some(store.epoch());
+        // Rows arrived and left between two looks: rebuild from what is held.
+        let gap = store.first_seq() > self.end;
+        if replaced || gap {
+            self.rebuild(store);
+        } else {
+            let first = store.first_seq();
+            if first > self.first {
+                if self.sort == Sort::Arrival {
+                    self.list
+                        .shift_up(usize::try_from(first - self.first).unwrap_or(usize::MAX));
+                } else {
+                    self.order.retain(|&s| s >= first);
+                }
+                self.first = first;
+            }
+            let end = store.end_seq();
+            if end > self.end {
+                if self.sort != Sort::Arrival {
+                    self.merge(store, self.end..end);
+                }
+                self.end = end;
+            }
+        }
+        self.reselect(store);
+    }
+
+    fn compare(&self, store: &ViewStore, a: u64, b: u64) -> Ordering {
+        match (store.get(a), store.get(b)) {
+            (Some(ra), Some(rb)) => self.sort.compare((a, ra), (b, rb)),
+            _ => a.cmp(&b),
+        }
+    }
+
+    /// Takes the whole store in again (a new epoch, a gap, a new sort).
+    fn rebuild(&mut self, store: &ViewStore) {
+        self.first = store.first_seq();
+        self.end = store.end_seq();
+        self.epoch = Some(store.epoch());
+        self.order.clear();
+        if self.sort != Sort::Arrival {
+            self.order.extend(self.first..self.end);
+            let mut order = std::mem::take(&mut self.order);
+            order.sort_unstable_by(|&a, &b| self.compare(store, a, b));
+            self.order = order;
+        }
+        // Positions mean nothing any more; the selection is found again.
+        self.list = VirtualList::new();
+    }
+
+    /// Sorts the new rows `seqs` and merges them into the order, from the
+    /// back, in place.
+    fn merge(&mut self, store: &ViewStore, seqs: std::ops::Range<u64>) {
+        let mut new: Vec<u64> = seqs.collect();
+        new.sort_unstable_by(|&a, &b| self.compare(store, a, b));
+        let mut order = std::mem::take(&mut self.order);
+        let old = order.len();
+        order.resize(old + new.len(), 0);
+        let (mut i, mut j) = (old, new.len());
+        for k in (0..order.len()).rev() {
+            if j == 0 {
+                break;
+            }
+            if i > 0 && self.compare(store, order[i - 1], new[j - 1]) == Ordering::Greater {
+                order[k] = order[i - 1];
+                i -= 1;
+            } else {
+                order[k] = new[j - 1];
+                j -= 1;
+            }
+        }
+        self.order = order;
+    }
+
+    /// The sequence number shown at `pos`.
+    fn seq_at(&self, pos: usize) -> Option<u64> {
+        if self.sort == Sort::Arrival {
+            let seq = self.first.checked_add(u64::try_from(pos).ok()?)?;
+            (seq < self.end).then_some(seq)
+        } else {
+            self.order.get(pos).copied()
+        }
+    }
+
+    /// Where `seq` is shown.
+    fn pos_of(&self, store: &ViewStore, seq: u64) -> Option<usize> {
+        if seq < self.first || seq >= self.end {
+            return None;
+        }
+        if self.sort == Sort::Arrival {
+            usize::try_from(seq - self.first).ok()
+        } else {
+            self.order
+                .binary_search_by(|&s| self.compare(store, s, seq))
+                .ok()
+        }
+    }
+
+    fn selected_pos(&self, store: &ViewStore) -> Option<usize> {
+        self.pos_of(store, self.selected?.seq)
+    }
+
+    fn select_pos(&mut self, store: &ViewStore, pos: usize) {
+        self.selected = self
+            .seq_at(pos)
+            .and_then(|seq| store.get(seq).map(|r| Selected { seq, id: r.id }));
+    }
+
+    /// After the window moved: follow the tail, keep the selected flow, or
+    /// find it again by id; failing that, select the first row.
+    fn reselect(&mut self, store: &ViewStore) {
+        let len = self.len();
+        if len == 0 {
+            self.selected = None;
+            return;
+        }
+        if self.follow {
+            self.select_pos(store, len - 1);
+            return;
+        }
+        let Some(sel) = self.selected else {
+            return;
+        };
+        if store.get(sel.seq).is_some_and(|r| r.id == sel.id)
+            && self.pos_of(store, sel.seq).is_some()
+        {
+            return;
+        }
+        let found = (self.first..self.end).find(|&s| store.get(s).is_some_and(|r| r.id == sel.id));
+        match found {
+            Some(seq) => self.selected = Some(Selected { seq, id: sel.id }),
+            None => self.select_pos(store, 0),
+        }
+    }
+
+    // --- moving ----------------------------------------------------------
+
+    /// Moves the selection `delta` rows (negative: up). Stops following.
+    pub fn move_by(&mut self, store: &ViewStore, delta: isize) {
+        let len = self.len();
+        if len == 0 {
+            return;
+        }
+        self.follow = false;
+        let from = self
+            .selected_pos(store)
+            .unwrap_or(if delta < 0 { len } else { 0 });
+        let to = from.saturating_add_signed(delta).min(len - 1);
+        self.select_pos(store, to);
+    }
+
+    /// Moves a page down (`pages` > 0) or up.
+    pub fn page(&mut self, store: &ViewStore, pages: isize) {
+        let page = isize::try_from(self.list.page().saturating_sub(1).max(1)).unwrap_or(1);
+        self.move_by(store, page.saturating_mul(pages));
+    }
+
+    /// Selects the first row. Stops following.
+    pub fn first(&mut self, store: &ViewStore) {
+        self.follow = false;
+        self.select_pos(store, 0);
+    }
+
+    /// Selects the last row and follows new ones.
+    pub fn last(&mut self, store: &ViewStore) {
+        self.follow = true;
+        self.reselect(store);
+    }
+
+    /// Selects the row shown at `pos` (a click). Stops following.
+    pub fn select(&mut self, store: &ViewStore, pos: usize) {
+        if pos < self.len() {
+            self.follow = false;
+            self.select_pos(store, pos);
+        }
+    }
+
+    /// Marks the selected flow, or unmarks it.
+    pub fn toggle_mark(&mut self) {
+        if let Some(id) = self.selected_id()
+            && !self.marked.remove(&id)
+        {
+            self.marked.insert(id);
+        }
+    }
+
+    /// Orders the table by `sort`, keeping the selected flow selected.
+    pub fn set_sort(&mut self, store: &ViewStore, sort: Sort) {
+        if sort == self.sort {
+            return;
+        }
+        self.sort = sort;
+        if sort != Sort::Arrival {
+            self.follow = false;
+        }
+        self.rebuild(store);
+        self.reselect(store);
+    }
+
+    /// Handles a mouse event over the table: a header click sorts, a row
+    /// click selects, the wheel moves the selection. True if it was the
+    /// table's.
+    pub fn on_mouse(&mut self, store: &ViewStore, mouse: &Mouse) -> bool {
+        if let Some(wheel) = crate::render_backend::hit::wheel_over_any(mouse, &[PANE, ROW, HEADER])
+        {
+            if wheel.rows() != 0 {
+                self.move_by(store, wheel.rows());
+            }
+            return true;
+        }
+        if mouse.kind != MouseKind::Down(MouseButton::Left) {
+            return false;
+        }
+        match mouse.hit {
+            Some(hit) if hit.target == HEADER => {
+                if let Some(key) = SortKey::ALL.get(hit.index) {
+                    self.set_sort(store, self.sort.clicked(*key));
+                }
+                true
+            }
+            Some(hit) if hit.target == ROW => {
+                self.select(store, hit.index);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    // --- drawing ---------------------------------------------------------
+
+    /// Draws the header and the visible rows in `area`.
+    pub fn draw(&self, surface: &mut Surface<'_, '_>, area: Rect, store: &ViewStore) {
+        let [head, body] = layout::rows(area, &[Constraint::Fixed(1), Constraint::Fill])[..] else {
+            return;
+        };
+        let len = self.len();
+        let cols = columns(VirtualList::content_width(body, len));
+        self.draw_header(surface, head, &cols);
+        let selected = self.selected_pos(store);
+        self.list.draw(
+            surface,
+            body,
+            len,
+            selected,
+            (PANE, ROW),
+            |pos, is_selected| {
+                self.seq_at(pos)
+                    .and_then(|seq| store.get(seq))
+                    .map_or_else(ListRow::default, |row| self.row(row, &cols, is_selected))
+            },
+        );
+    }
+
+    fn draw_header(&self, surface: &mut Surface<'_, '_>, area: Rect, cols: &[(Column, u16)]) {
+        let header = Role::Header.style();
+        let mut x = area.x;
+        let mut cells = Vec::with_capacity(cols.len());
+        for &(col, width) in cols {
+            let mut title = col.title().to_owned();
+            if let (Some(key), Sort::By(k, dir)) = (col.sort_key(), self.sort)
+                && key == k
+            {
+                title.push(if dir == Dir::Asc { '▲' } else { '▼' });
+            }
+            let mut cell = ListCell::new(title, width, header);
+            if col.right_aligned() {
+                cell = cell.right();
+            }
+            cells.push(cell);
+            if let Some(key) = col.sort_key() {
+                surface.record_hit(Rect::new(x, area.y, width, 1), HEADER, key.index());
+            }
+            x = x.saturating_add(width).saturating_add(GAP);
+        }
+        draw_row(
+            surface,
+            area,
+            &ListRow {
+                cells,
+                gap: GAP,
+                style: Style::new(),
+            },
+        );
+    }
+
+    fn row<'a>(&self, row: &'a FlowRow, cols: &[(Column, u16)], selected: bool) -> ListRow<'a> {
+        let intercepted = row.state == "intercepted";
+        let scoped = in_scope(&self.scope, row);
+        let mut style = if intercepted {
+            Role::Warning.style()
+        } else {
+            Style::new()
+        };
+        if selected {
+            style = style.patch(Role::Selected.style());
+        }
+        let text = |s: &'a Option<String>| clean(s.as_deref().unwrap_or(""));
+        let cells = cols
+            .iter()
+            .map(|&(col, width)| {
+                let (content, role): (Cow<'a, str>, Role) = match col {
+                    Column::Marks => {
+                        let marks: String = [
+                            if self.marked.contains(&row.id) {
+                                '*'
+                            } else {
+                                ' '
+                            },
+                            if scoped { '●' } else { ' ' },
+                            if intercepted { '‖' } else { ' ' },
+                        ]
+                        .iter()
+                        .collect();
+                        (Cow::Owned(marks), Role::Accent)
+                    }
+                    Column::Id => (
+                        Cow::Owned(row.parent.map_or_else(
+                            || row.id.to_string(),
+                            |parent| format!("{}↻{parent}", row.id),
+                        )),
+                        if row.parent.is_some() {
+                            Role::Accent
+                        } else {
+                            Role::Muted
+                        },
+                    ),
+                    Column::Method => (text(&row.method), Role::Text),
+                    Column::Host => (
+                        text(&row.host),
+                        if scoped { Role::Success } else { Role::Text },
+                    ),
+                    Column::Path => (text(&row.path), Role::Text),
+                    Column::Status => (
+                        Cow::Owned(row.status.map_or_else(
+                            || {
+                                if row.state == "error" {
+                                    "err".to_owned()
+                                } else {
+                                    String::new()
+                                }
+                            },
+                            |s| s.to_string(),
+                        )),
+                        status_role(row),
+                    ),
+                    Column::Size => (text(&row.size), Role::Muted),
+                    Column::Type => (text(&row.kind), Role::Muted),
+                    Column::Time => (text(&row.time), Role::Muted),
+                };
+                let cell = ListCell::new(content, width, role.style());
+                if col.right_aligned() {
+                    cell.right()
+                } else {
+                    cell
+                }
+            })
+            .collect();
+        ListRow {
+            cells,
+            gap: GAP,
+            style,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    fn row(id: u64, status: Option<u16>) -> Row {
+        Arc::new(
+            serde_json::from_value(serde_json::json!({
+                "id": id, "state": "complete", "started_at": "", "websocket": false,
+                "status": status, "host": format!("h{}.example", id % 3),
+            }))
+            .expect("a flow row"),
+        )
+    }
+
+    fn shown(table: &FlowTable, store: &ViewStore) -> Vec<u64> {
+        (0..table.len())
+            .filter_map(|p| table.seq_at(p).and_then(|s| store.get(s)).map(|r| r.id))
+            .collect()
+    }
+
+    #[test]
+    fn status_sorts_as_a_number_with_ties_in_arrival_order() {
+        let mut store = ViewStore::new(16);
+        store.append(
+            [(1, 200), (2, 99), (3, 1000), (4, 200), (5, 404)]
+                .map(|(id, s)| row(id, Some(s)))
+                .to_vec(),
+        );
+        let mut t = FlowTable::new();
+        t.sync(&store);
+        t.set_sort(&store, Sort::By(SortKey::Status, Dir::Asc));
+        assert_eq!(shown(&t, &store), [2, 1, 4, 5, 3]);
+        t.set_sort(&store, Sort::By(SortKey::Status, Dir::Desc));
+        assert_eq!(shown(&t, &store), [3, 5, 1, 4, 2]);
+    }
+
+    #[test]
+    fn new_rows_merge_into_a_sorted_table_and_trimmed_rows_leave_it() {
+        let mut store = ViewStore::new(4);
+        let mut t = FlowTable::new();
+        store.append(vec![row(1, Some(500)), row(2, Some(200))]);
+        t.sync(&store);
+        t.set_sort(&store, Sort::By(SortKey::Status, Dir::Asc));
+        store.append(vec![row(3, Some(300)), row(4, Some(100)), row(5, None)]);
+        t.sync(&store);
+        assert_eq!(shown(&t, &store), [5, 4, 2, 3, 1]);
+        // Past the high-water mark the store drops its oldest rows (1, 2).
+        store.append(vec![row(6, Some(250))]);
+        t.sync(&store);
+        assert_eq!(store.rows().len(), 4);
+        assert_eq!(shown(&t, &store), [5, 4, 6, 3]);
+        // A full rebuild gives the same order as the incremental one.
+        let mut fresh = FlowTable::new();
+        fresh.sync(&store);
+        fresh.set_sort(&store, Sort::By(SortKey::Status, Dir::Asc));
+        assert_eq!(shown(&fresh, &store), shown(&t, &store));
+    }
+
+    #[test]
+    fn follow_selects_the_newest_and_a_move_stops_it() {
+        let mut store = ViewStore::new(100);
+        let mut t = FlowTable::new();
+        store.append((1..=5).map(|i| row(i, Some(200))).collect());
+        t.sync(&store);
+        assert_eq!(t.selected_id(), Some(5));
+        t.move_by(&store, -2);
+        assert_eq!(t.selected_id(), Some(3));
+        assert!(!t.is_following());
+        store.append(vec![row(6, Some(200))]);
+        t.sync(&store);
+        assert_eq!(t.selected_id(), Some(3), "a fixed selection stays");
+        t.last(&store);
+        assert_eq!(t.selected_id(), Some(6));
+        store.append(vec![row(7, Some(200))]);
+        t.sync(&store);
+        assert_eq!(t.selected_id(), Some(7));
+    }
+
+    #[test]
+    fn the_selection_survives_trimming_and_a_replaced_store() {
+        let mut store = ViewStore::new(4);
+        let mut t = FlowTable::new();
+        store.append((1..=5).map(|i| row(i, Some(200))).collect());
+        t.sync(&store);
+        t.move_by(&store, -1);
+        assert_eq!(t.selected_id(), Some(4));
+        store.append(vec![row(6, Some(200))]); // drops 1 and 2
+        t.sync(&store);
+        assert_eq!(t.selected_id(), Some(4));
+        assert_eq!(t.selected_row(&store).map(|r| r.id), Some(4));
+        store.replace(vec![
+            row(3, Some(200)),
+            row(4, Some(200)),
+            row(9, Some(200)),
+        ]);
+        t.sync(&store);
+        assert_eq!(t.selected_id(), Some(4), "found again by id");
+        store.replace(vec![row(10, Some(200))]);
+        t.sync(&store);
+        assert_eq!(t.selected_id(), Some(10), "gone: the first row");
+    }
+
+    #[test]
+    fn header_clicks_cycle_ascending_descending_arrival() {
+        let s = Sort::Arrival.clicked(SortKey::Status);
+        assert_eq!(s, Sort::By(SortKey::Status, Dir::Asc));
+        assert_eq!(
+            s.clicked(SortKey::Status),
+            Sort::By(SortKey::Status, Dir::Desc)
+        );
+        assert_eq!(
+            s.clicked(SortKey::Status).clicked(SortKey::Status),
+            Sort::Arrival
+        );
+        assert_eq!(s.clicked(SortKey::Host), Sort::By(SortKey::Host, Dir::Asc));
+        let mut cycle = vec![Sort::Arrival];
+        while cycle.len() < 7 {
+            cycle.push(cycle.last().copied().unwrap_or_default().next());
+        }
+        assert_eq!(cycle.last(), Some(&Sort::Arrival));
+    }
+
+    #[test]
+    fn columns_fit_the_width_and_drop_the_least_useful_first() {
+        for width in [20u16, 40, 60, 80, 100, 160, 320] {
+            let cols = columns(width);
+            let used: u16 = cols.iter().map(|(_, w)| *w).sum::<u16>()
+                + GAP * u16::try_from(cols.len() - 1).unwrap_or(0);
+            assert!(used <= width, "{width}: {used}");
+            assert!(cols.iter().any(|(c, _)| *c == Column::Path));
+        }
+        assert_eq!(columns(160).len(), 9);
+        assert!(!columns(60).iter().any(|(c, _)| *c == Column::Type));
+    }
+
+    #[test]
+    fn captured_text_is_cleaned() {
+        assert_eq!(clean("/a\x1b[2Jb\u{202E}c"), "/a\u{FFFD}[2Jb\u{FFFD}c");
+        assert!(matches!(clean("/plain"), Cow::Borrowed(_)));
+    }
+}

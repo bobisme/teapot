@@ -1,24 +1,24 @@
  teapot shop  proxy :8080  intercept -  se STOPPED pass-revoked - teapot resume
  pass example-2026-11  STOPPED pass-revoked - run: teapot resume
  Flows
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+             # Host       Path               St│No flow selected
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
 
 
  q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help

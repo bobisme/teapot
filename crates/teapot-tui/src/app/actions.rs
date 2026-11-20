@@ -243,7 +243,42 @@ pub const ACTIONS: &[ActionDef] = &[
     // bn-2kd: app shell.
 
     // bn-3gx: flow table.
-
+    ActionDef::ui("flows.down", crate::views::flows::down)
+        .keys(&[(FLOWS, "j"), (FLOWS, "Down")])
+        .hint("down")
+        .help("Select the next flow"),
+    ActionDef::ui("flows.up", crate::views::flows::up)
+        .keys(&[(FLOWS, "k"), (FLOWS, "Up")])
+        .hint("up")
+        .help("Select the previous flow"),
+    ActionDef::ui("flows.page-down", crate::views::flows::page_down)
+        .keys(&[(FLOWS, "PageDown")])
+        .hint("page")
+        .help("Move a page down"),
+    ActionDef::ui("flows.page-up", crate::views::flows::page_up)
+        .keys(&[(FLOWS, "PageUp")])
+        .hint("page")
+        .help("Move a page up"),
+    ActionDef::ui("flows.first", crate::views::flows::first)
+        .keys(&[(FLOWS, "Home"), (FLOWS, "g g")])
+        .hint("first")
+        .help("Select the oldest flow"),
+    ActionDef::ui("flows.last", crate::views::flows::last)
+        .keys(&[(FLOWS, "End"), (FLOWS, "G")])
+        .hint("follow")
+        .help("Select the newest flow and follow new ones"),
+    ActionDef::ui("flows.mark", crate::views::flows::mark)
+        .keys(&[(FLOWS, "Space")])
+        .hint("mark")
+        .help("Mark or unmark the selected flow"),
+    ActionDef::ui("flows.sort", crate::views::flows::sort_next)
+        .keys(&[(FLOWS, "o")])
+        .hint("sort")
+        .help("Sort by the next column (id, status, size, time, host, arrival)"),
+    ActionDef::ui("flows.sort-reverse", crate::views::flows::sort_reverse)
+        .keys(&[(FLOWS, "O")])
+        .hint("reverse")
+        .help("Reverse the sort order"),
     // bn-2un: HTTP message view.
 
     // bn-1ti: hex view, large bodies, OSC 52.

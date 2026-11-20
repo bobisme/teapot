@@ -1,0 +1,24 @@
+             # Host       Path               St│#4 POST https://api.example.com/
+ ●           1 example.co /item/1           200│
+*●           2 api.exampl /v1/orders        500│
+             3 cdn.other. /app.js           200│
+ ●         4↻2 api.exampl /v1/orders        201│
+ ●‖          5 example.co /login               │
+             6 tracker.ot /p�[2J            err│
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │

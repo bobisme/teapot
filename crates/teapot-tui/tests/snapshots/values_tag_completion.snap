@@ -1,24 +1,24 @@
  teapot  proxy ?  intercept -  session -
  Flows
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-             flows tag
-             login
-             todo
+             # Host       Path               St│No flow selected
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+             flows tag                         │
+             login                             │
+             todo                              │
  filter: tag:                                                0 shown · 3 hidden
          ^^^^ `tag:` needs a value
    help: write the value right after the colon, like `tag:todo`

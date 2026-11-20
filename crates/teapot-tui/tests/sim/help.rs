@@ -21,7 +21,9 @@ fn question_mark_opens_help_for_flows_and_escape_closes_it() {
     let mut sim = app();
     press(&mut sim, '?');
     assert_eq!(sim.model().overlays().top(), Some("help"));
-    let screen = small(&mut sim);
+    // bn-3gx: the flow table's keys fill the first page at 80x24; the CLI
+    // lines follow them (on the first page at 160x48).
+    let screen = large(&mut sim);
     assert!(screen.contains("Keys"));
     assert!(screen.contains("Replay the selected flow"));
     assert!(screen.contains("teapot flows list"));

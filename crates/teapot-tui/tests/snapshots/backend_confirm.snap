@@ -1,24 +1,24 @@
  teapot  proxy ?  intercept -  session -
  Flows
-
-
-
-
-
-
-
+             # Host       Path               St│No flow selected
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
                       ┌Delete flows──────────────────────┐
                       │                                  │
                       │ Delete 3 flows and their bodies? │
                       │                                  │
                       │ [ Delete ]  [ Keep ]             │
                       └──────────────────────────────────┘
-
-
-
-
-
-
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
 
 
  q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help
