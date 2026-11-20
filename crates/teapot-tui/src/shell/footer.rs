@@ -1,3 +1,81 @@
-//! Footer: the keys of the focused context, from the keymap labels.
+//! Footer: the keys of the focused context, from the keymap labels
+//! ([`Keymap::footer`](crate::app::keymap::Keymap::footer)).
 //!
-//! Owner: bn-2kd. Stub from bn-1apv (notes/m2-layout.md); nothing is implemented yet.
+//! What fits is shown whole: when the keys are wider than the screen, the
+//! last ones are dropped, but `stop` and `help` stay, because the person must
+//! always see how to stop and where to look for the rest.
+//!
+//! Owner: bn-2kd.
+
+use crate::app::keymap::FooterKey;
+use crate::render_backend::{Line, Rect, Role, Span, Surface};
+
+/// The hints that are never dropped.
+const KEEP: &[&str] = &["stop", "help"];
+
+/// Space between two keys.
+const GAP: usize = 2;
+
+fn entry_width(key: &FooterKey) -> usize {
+    key.chord.chars().count() + 1 + key.hint.chars().count()
+}
+
+/// The keys that fit in `width` cells, in their order.
+#[must_use]
+pub fn fit(keys: &[FooterKey], width: usize) -> Vec<&FooterKey> {
+    let mut shown: Vec<&FooterKey> = keys.iter().collect();
+    let total = |shown: &[&FooterKey]| {
+        shown.iter().map(|k| entry_width(k)).sum::<usize>()
+            + GAP * shown.len().saturating_sub(1)
+            + 1
+    };
+    while total(&shown) > width {
+        let Some(at) = shown.iter().rposition(|k| !KEEP.contains(&k.hint)) else {
+            break;
+        };
+        shown.remove(at);
+    }
+    shown
+}
+
+/// Draws `keys` in `area`.
+pub fn draw(surface: &mut Surface<'_, '_>, area: Rect, keys: &[FooterKey]) {
+    let mut spans = vec![Span::raw(" ")];
+    for (n, key) in fit(keys, usize::from(area.width)).into_iter().enumerate() {
+        if n > 0 {
+            spans.push(Span::raw("  "));
+        }
+        spans.push(Span::role(key.chord.clone(), Role::Accent));
+        spans.push(Span::role(format!(" {}", key.hint), Role::Muted));
+    }
+    surface.line(area, &Line::from_spans(spans));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(chord: &str, hint: &'static str) -> FooterKey {
+        FooterKey {
+            chord: chord.to_owned(),
+            hint,
+        }
+    }
+
+    #[test]
+    fn what_does_not_fit_is_dropped_from_the_end_but_stop_and_help_stay() {
+        let keys = [
+            key("q", "quit"),
+            key("Ctrl+x", "stop"),
+            key("r", "replay"),
+            key("f", "filter"),
+            key("?", "help"),
+            key("i", "intercept"),
+        ];
+        assert_eq!(fit(&keys, 200).len(), 6);
+        let hints: Vec<_> = fit(&keys, 30).iter().map(|k| k.hint).collect();
+        assert_eq!(hints, ["quit", "stop", "help"]);
+        let tiny: Vec<_> = fit(&keys, 1).iter().map(|k| k.hint).collect();
+        assert_eq!(tiny, ["stop", "help"]);
+    }
+}
