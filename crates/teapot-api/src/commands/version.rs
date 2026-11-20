@@ -1,3 +1,97 @@
-//! `version` result with build details.
+//! `version` result with build details for bug reports.
+//!
+//! The build details are those of the process that answers: the engine when
+//! one runs for the project (the CLI sends every command to it), the CLI
+//! otherwise. `answered_by` says which, and `engine` names the instance.
 //!
 //! Owner: bn-6vy.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use super::proxy::EngineInfo;
+use crate::registry::{Command, CommandSpec, Example, NoArgs};
+use crate::socket::protocol::{BUILD_VERSION, PROTOCOL_VERSION};
+
+/// Which process answered `version`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum AnsweredBy {
+    /// The CLI's own process: no engine runs.
+    Cli,
+    /// The running engine.
+    Engine,
+}
+
+/// The result of `teapot version`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VersionInfo {
+    /// The teapot version.
+    pub version: String,
+    /// The control socket protocol version.
+    pub protocol: u32,
+    /// The operating system the binary was built for.
+    pub os: String,
+    /// The CPU architecture the binary was built for.
+    pub arch: String,
+    /// `debug` or `release`.
+    pub profile: String,
+    /// The git commit, when the build recorded one (`TEAPOT_GIT_COMMIT` at
+    /// build time).
+    #[serde(default)]
+    pub commit: Option<String>,
+    /// Which process answered.
+    pub answered_by: AnsweredBy,
+    /// The engine, when it answered.
+    #[serde(default)]
+    pub engine: Option<EngineInfo>,
+}
+
+impl VersionInfo {
+    /// This binary's build details, answered by `answered_by`.
+    #[must_use]
+    pub fn this_build(answered_by: AnsweredBy) -> Self {
+        Self {
+            version: BUILD_VERSION.to_owned(),
+            protocol: PROTOCOL_VERSION,
+            os: std::env::consts::OS.to_owned(),
+            arch: std::env::consts::ARCH.to_owned(),
+            profile: if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            }
+            .to_owned(),
+            commit: option_env!("TEAPOT_GIT_COMMIT").map(str::to_owned),
+            answered_by,
+            engine: None,
+        }
+    }
+}
+
+/// `teapot version`: version and build details.
+#[derive(Debug)]
+pub struct Version;
+
+impl Command for Version {
+    type Args = NoArgs;
+    type Output = VersionInfo;
+    const SPEC: CommandSpec = CommandSpec::new(
+        "version",
+        "Show the version and build details for bug reports",
+        "version",
+    )
+    .about(
+        "Prints the teapot version, the control protocol version, the target and the build \
+         profile. When an engine runs for the project, the engine answers and names itself, \
+         so a report shows what actually runs.",
+    )
+    .examples(&[
+        Example::new("Show the version", "teapot version"),
+        Example::new("As JSON for a bug report", "teapot version --json"),
+    ])
+    .workflow(&[
+        Example::new("Collect build details", "teapot version --json"),
+        Example::new("And the machine's state", "teapot doctor --json"),
+    ]);
+}

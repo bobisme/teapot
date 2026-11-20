@@ -774,7 +774,8 @@ mod tests {
             .expect("parses");
         let err = p.apply_globals(&c).expect_err("refused");
         assert_eq!(err.reason(), reason::UNKNOWN_ARGUMENT);
-        assert_eq!(err.fix(), Some("teapot debug echo --help"));
+        // bn-6vy: the fix names the command that takes it.
+        assert_eq!(err.fix(), Some("teapot proxy start --pass ..."));
     }
 
     #[test]

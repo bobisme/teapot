@@ -1,0 +1,915 @@
+//! Process tests of `proxy start|stop|status`, `proxy capture resume` and
+//! `version` (bn-6vy): the built binary, real engines on loopback, a
+//! private HOME and XDG directories in a temporary directory, and a fake
+//! playpen on `PATH` for the enforcement decision.
+//!
+//! Every wait has a hang guard of at least 30 s; nothing asserts a
+//! wall-clock duration. Each test ends by checking that no process it
+//! started is left (its command lines name the test's directory).
+
+use std::fs;
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::net::TcpStream;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStderr, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+use asupersync::Cx;
+use asupersync::runtime::RuntimeBuilder;
+use asupersync::time::sleep;
+use serde_json::Value;
+use teapot_api::commands::proxy::{ProxyStop, ProxyStopArgs, ProxyStopped};
+use teapot_api::registry::{CommandError, Handler, Registry, Reply};
+use teapot_api::socket::dir::{ProjectKey, SocketPaths};
+use teapot_api::socket::handshake::EngineIdentity;
+use teapot_api::socket::server::{ControlServer, ServerConfig, UtcNow};
+use teapot_store::lock::EngineLock;
+use teapot_store::project::ProjectDir;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
+use crate::exit_codes::{code, stderr, stdout};
+
+/// Hang guard for one wait (an engine up, a line, a process gone): far
+/// above what it takes, so a slow machine never trips it.
+const GUARD: Duration = Duration::from_secs(45);
+
+/// What `proxy status --json` carries under `health` (bn-1du's snapshot,
+/// with the pass line, index backlog, policy lock, playpen slot and
+/// `ignore-hosts` pass-through report filled in by the engine).
+const HEALTH: &[&str] = &[
+    "/at",
+    "/uptime_secs",
+    "/connections/accepted",
+    "/connections/active",
+    "/connections/over_cap",
+    "/counters/flows/completed",
+    "/counters/flows/refused",
+    "/counters/upstream/dials",
+    "/counters/upstream/dial_failures",
+    "/counters/upstream/open",
+    "/counters/tls/client_handshakes",
+    "/counters/tls/upstream_failures",
+    "/counters/gate_refusals",
+    "/counters/events_dropped",
+    "/capture/state",
+    "/capture/reason",
+    "/capture/since",
+    "/capture/store_bytes",
+    "/capture/free_bytes",
+    "/capture/max_store_bytes",
+    "/capture/min_free_bytes",
+    "/capture/warning",
+    "/capture/writer/queued_bytes",
+    "/capture/writer/queued_records",
+    "/capture/writer/oldest_uncommitted_ms",
+    "/capture/writer/committed_records",
+    "/capture/flows_not_captured",
+    "/capture/gc_runs",
+    "/capture/resumes",
+    "/process/runtime/workers",
+    "/process/runtime/reactor/backend",
+    "/process/tasks/total",
+    "/process/open_fds",
+    "/log",
+    "/pending/index_backlog",
+    "/pending/pass",
+    "/pending/playpen_last_drops",
+    "/policy_lock/locked",
+    "/policy_lock/reasons",
+    "/passthrough/ignore_hosts",
+    "/passthrough/auto_switch_after",
+    "/passthrough/client_trusts_ca",
+    "/passthrough/switched",
+    "/passthrough/findings",
+];
+
+struct World {
+    tmp: tempfile::TempDir,
+}
+
+impl World {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        for dir in ["bin", "run", "p"] {
+            fs::create_dir(tmp.path().join(dir)).expect("dir");
+        }
+        fs::set_permissions(tmp.path().join("run"), fs::Permissions::from_mode(0o700))
+            .expect("chmod");
+        Self { tmp }
+    }
+
+    fn root(&self) -> &Path {
+        self.tmp.path()
+    }
+
+    fn project(&self) -> PathBuf {
+        self.root().join("p")
+    }
+
+    fn dir(&self) -> ProjectDir {
+        ProjectDir::new(self.project())
+    }
+
+    /// The binary with a private HOME and XDG directories, `PATH` the
+    /// test's own `bin` (nothing but a fake playpen, when a test puts one
+    /// there) and the project given.
+    fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_teapot"));
+        cmd.args(args)
+            .arg("--project")
+            .arg(self.project())
+            .env("HOME", self.root())
+            .env("PATH", self.root().join("bin"))
+            .env("XDG_RUNTIME_DIR", self.root().join("run"))
+            .env("XDG_DATA_HOME", self.root().join("data"))
+            .env("XDG_STATE_HOME", self.root().join("state"))
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("TEAPOT_PASS")
+            .env_remove("TEAPOT_FORMAT")
+            .env_remove("TEAPOT_PLAYPEN")
+            .env_remove("TEAPOT_ENFORCED")
+            .env_remove("TEAPOT_DETACHED")
+            .env_remove("NO_COLOR")
+            .current_dir(self.root())
+            .stdin(Stdio::null());
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().expect("teapot runs")
+    }
+
+    /// Runs with `--json`; the exit code and the parsed last line of stdout.
+    fn json(&self, args: &[&str]) -> (i32, Value) {
+        let mut all = args.to_vec();
+        all.push("--json");
+        let out = self.run(&all);
+        let text = if code(&out) == 0 {
+            stdout(&out)
+        } else {
+            stderr(&out)
+        };
+        let last = text
+            .lines()
+            .rev()
+            .find(|l| l.starts_with('{'))
+            .unwrap_or("null");
+        let value = serde_json::from_str(last).unwrap_or_else(|e| {
+            panic!(
+                "not JSON ({e}): stdout {} stderr {}",
+                stdout(&out),
+                stderr(&out)
+            )
+        });
+        (code(&out), value)
+    }
+
+    fn config(&self, text: &str) {
+        let store = self.project().join(".teapot");
+        fs::create_dir_all(&store).expect("store dir");
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).expect("chmod");
+        fs::write(store.join("config.toml"), text).expect("config");
+    }
+
+    /// `proxy start --detach` on a free loopback port; the engine.
+    fn start_detached(&self, extra: &[&str]) -> Value {
+        let mut args = vec!["proxy", "start", "--detach", "--listen", "127.0.0.1:0"];
+        args.extend_from_slice(extra);
+        let (exit, value) = self.json(&args);
+        assert_eq!(exit, 0, "{value:#}");
+        assert_eq!(value["proxy"]["state"], "running", "{value:#}");
+        value["proxy"]["engine"].clone()
+    }
+
+    fn status(&self) -> Value {
+        let (exit, value) = self.json(&["proxy", "status"]);
+        assert_eq!(exit, 0, "{value:#}");
+        value["proxy"].clone()
+    }
+
+    fn health(&self) -> Value {
+        self.status()["health"].clone()
+    }
+
+    fn stop(&self) -> Value {
+        let (exit, value) = self.json(&["proxy", "stop"]);
+        assert_eq!(exit, 0, "{value:#}");
+        value["proxy"].clone()
+    }
+
+    /// Processes whose command line names this test's directory.
+    fn leftovers(&self) -> Vec<String> {
+        let needle = self.root().to_string_lossy().into_owned();
+        let me = std::process::id().to_string();
+        let mut out = Vec::new();
+        for entry in fs::read_dir("/proc").expect("proc").flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.bytes().all(|b| b.is_ascii_digit()) || name == me {
+                continue;
+            }
+            let Ok(raw) = fs::read(entry.path().join("cmdline")) else {
+                continue;
+            };
+            let line = String::from_utf8_lossy(&raw).replace('\0', " ");
+            if line.contains(&needle) && !line.trim().is_empty() {
+                out.push(format!("{name}: {line}"));
+            }
+        }
+        out
+    }
+
+    /// Waits until no process of this test is left.
+    fn assert_no_leftovers(&self) {
+        wait_for("no process of the test left", || {
+            self.leftovers().is_empty()
+        });
+    }
+
+    /// The engine is gone: lock free, socket removed.
+    fn assert_gone(&self, engine: &Value) {
+        let socket = PathBuf::from(engine["control_socket"].as_str().expect("socket"));
+        assert!(
+            fs::symlink_metadata(&socket).is_err(),
+            "socket {} left",
+            socket.display()
+        );
+        assert_eq!(
+            EngineLock::holder(&self.dir().lock_path()).expect("lock readable"),
+            None,
+            "the lock is still held"
+        );
+        let pid = engine["pid"].as_u64().expect("pid");
+        wait_for("the engine process to exit", || {
+            !Path::new(&format!("/proc/{pid}")).exists()
+        });
+    }
+
+    /// A fake playpen in `bin`: `--version`, `run --help`, `doctor` (ok or
+    /// failing), and `run ... --report R ... -- CMD...`, which runs CMD with
+    /// the environment kept (as playpen does), passes SIGTERM on and writes
+    /// a report.
+    fn fake_playpen(&self, doctor_ok: bool) {
+        let doctor = if doctor_ok {
+            r#"{"ok":true,"checks":[{"name":"namespaces","ok":true,"detail":"fine"}]}"#
+        } else {
+            r#"{"ok":false,"checks":[{"name":"nftables","ok":false,"detail":"nft is not installed"}]}"#
+        };
+        let script = format!(
+            r#"#!/bin/sh
+case "$1" in
+--version) echo "playpen 0.1.0"; exit 0 ;;
+doctor) echo '{doctor}'; [ "{ok}" = yes ]; exit $? ;;
+run)
+  if [ "$2" = "--help" ]; then echo "Usage: playpen run --pass P --only L --host H --expose D --report R --display -- CMD"; exit 0; fi
+  shift
+  report=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --report) report="$2"; shift 2 ;;
+      --display) shift ;;
+      --) shift; break ;;
+      *) shift 2 ;;
+    esac
+  done
+  "$@" &
+  pid=$!
+  trap 'kill -TERM $pid 2>/dev/null' TERM
+  while :; do
+    wait $pid
+    code=$?
+    kill -0 $pid 2>/dev/null || break
+  done
+  printf '{{"outcome":"ran","exit_code":%d,"playpen_exit_status":%d,"dropped":{{"packets":0,"destinations":[]}}}}' $code $code > "$report"
+  exit $code ;;
+esac
+exit 1
+"#,
+            ok = if doctor_ok { "yes" } else { "no" },
+        );
+        let path = self.root().join("bin/playpen");
+        fs::write(&path, script).expect("fake playpen");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    /// A pass valid for a day, attached in `config.toml` with `extra` lines
+    /// in `[pass]`.
+    fn attach_pass(&self, extra: &str) -> PathBuf {
+        self.attach_pass_until(extra, OffsetDateTime::now_utc() + time::Duration::days(1))
+    }
+
+    fn attach_pass_until(&self, extra: &str, valid_until: OffsetDateTime) -> PathBuf {
+        let now = OffsetDateTime::now_utc();
+        let stamp = |at: OffsetDateTime| {
+            at.replace_nanosecond(0)
+                .expect("ns")
+                .format(&Rfc3339)
+                .expect("format")
+        };
+        let text = format!(
+            "format = 1\nid = \"teapot-proxy-cli\"\nname = \"teapot proxy cli tests\"\n\n[approval]\n\
+             owner = \"teapot tests\"\nreference = \"bn-6vy\"\noperator = \"teapot tests\"\n\
+             valid_from = {}\nvalid_until = {}\nrevoked = false\n\n\
+             [[destination]]\nlabel = \"local\"\naddress = \"127.0.0.1\"\nprotocol = \"tcp\"\nports = 8080\n",
+            stamp(now - time::Duration::hours(1)),
+            stamp(valid_until),
+        );
+        let path = self.root().join("engagement.pass.toml");
+        fs::write(&path, text).expect("pass");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod");
+        self.config(&format!("[pass]\npath = \"{}\"\n{extra}", path.display()));
+        path
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        // Best effort after a failed assertion: stop the engine, then kill
+        // whatever of this test is left, so nothing outlives it.
+        let _ = self.command(&["proxy", "stop", "--timeout", "10"]).output();
+        for line in self.leftovers() {
+            if let Some(pid) = line.split(':').next() {
+                let _ = Command::new("kill").args(["-KILL", pid]).status();
+            }
+        }
+    }
+}
+
+/// Polls `done` until it holds; panics after [`GUARD`].
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let began = Instant::now();
+    while !done() {
+        assert!(began.elapsed() < GUARD, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// A foreground `proxy start --json`: the child, and the engine it printed
+/// first.
+struct Foreground {
+    child: Child,
+    lines: mpsc::Receiver<String>,
+    stderr: Option<ChildStderr>,
+}
+
+impl Foreground {
+    fn start(world: &World, extra: &[&str]) -> (Self, Value) {
+        let mut args = vec!["proxy", "start", "--listen", "127.0.0.1:0", "--json"];
+        args.extend_from_slice(extra);
+        let mut child = world
+            .command(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        let out = child.stdout.take().expect("stdout");
+        let (tx, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let stderr = child.stderr.take();
+        let mut fg = Self {
+            child,
+            lines,
+            stderr,
+        };
+        let first = fg.next_line();
+        let engine: Value = serde_json::from_str(&first).expect("the engine as JSON");
+        (fg, engine)
+    }
+
+    fn next_line(&mut self) -> String {
+        match self.lines.recv_timeout(GUARD) {
+            Ok(line) => line,
+            Err(e) => {
+                let _ = self.child.kill();
+                let mut err = String::new();
+                if let Some(s) = self.stderr.as_mut() {
+                    let _ = s.read_to_string(&mut err);
+                }
+                panic!("no line from the foreground engine ({e}): {err}");
+            }
+        }
+    }
+
+    fn signal(&self, name: &str) {
+        let status = Command::new("kill")
+            .arg(format!("-{name}"))
+            .arg(self.child.id().to_string())
+            .status()
+            .expect("kill");
+        assert!(status.success());
+    }
+
+    /// Waits for the exit; the exit code, the last stdout line and stderr.
+    fn finish(self) -> (i32, Value, String) {
+        let (exit, rest, err) = self.finish_lines();
+        let last = rest
+            .iter()
+            .rev()
+            .find(|l| l.starts_with('{'))
+            .map_or(Value::Null, |l| serde_json::from_str(l).expect("JSON"));
+        (exit, last, err)
+    }
+
+    /// Waits for the exit; the exit code, the stdout lines after the first
+    /// and stderr.
+    fn finish_lines(mut self) -> (i32, Vec<String>, String) {
+        let began = Instant::now();
+        let status = loop {
+            if let Some(status) = self.child.try_wait().expect("wait") {
+                break status;
+            }
+            assert!(
+                began.elapsed() < GUARD,
+                "the foreground engine did not exit"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        let mut err = String::new();
+        if let Some(mut s) = self.stderr.take() {
+            let _ = s.read_to_string(&mut err);
+        }
+        // Everything until stdout closes, with a hang guard.
+        let mut rest = Vec::new();
+        loop {
+            match self.lines.recv_timeout(GUARD) {
+                Ok(line) => rest.push(line),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => panic!("stdout did not close: {err}"),
+            }
+        }
+        (status.code().unwrap_or(-1), rest, err)
+    }
+}
+
+// ---------------------------------------------------------------- tests
+
+#[test]
+fn start_twice_returns_the_same_engine_and_status_shows_its_health() {
+    let world = World::new();
+    // No engine: status and stop say so and succeed.
+    let status = world.status();
+    assert_eq!(status["running"], false, "{status:#}");
+    assert!(status["health"].is_null());
+
+    let engine = world.start_detached(&[]);
+    let instance = engine["instance"].as_str().expect("instance").to_owned();
+    assert_eq!(engine["enforced"], false);
+    assert_eq!(engine["policy_locked"], false);
+
+    // Idempotent: a second start, foreground or detached, returns it.
+    for args in [vec!["proxy", "start"], vec!["proxy", "start", "--detach"]] {
+        let (exit, again) = world.json(&args);
+        assert_eq!(exit, 0, "{again:#}");
+        assert_eq!(again["proxy"]["state"], "already-running");
+        assert_eq!(again["proxy"]["engine"]["instance"], instance.as_str());
+    }
+
+    // Asking for other settings is refused, with the fix.
+    let (exit, refused) = world.json(&["proxy", "start", "--listen", "127.0.0.1:1"]);
+    assert_eq!(exit, 2, "{refused:#}");
+    assert_eq!(refused["error"]["reason"], "engine-running");
+    assert!(
+        refused["error"]["fix"]
+            .as_str()
+            .is_some_and(|f| f.contains("teapot proxy stop")),
+        "{refused:#}"
+    );
+
+    // Status, from another process over the socket.
+    let status = world.status();
+    assert_eq!(status["running"], true);
+    assert_eq!(status["engine"]["instance"], instance.as_str());
+    assert_eq!(status["engine"]["listener"], engine["listener"]);
+    let health = &status["health"];
+    for pointer in HEALTH {
+        assert!(
+            health.pointer(pointer).is_some(),
+            "{pointer} missing: {health:#}"
+        );
+    }
+    assert_eq!(health["capture"]["state"], "capturing");
+    assert!(health["pending"]["index_backlog"].is_u64(), "{health:#}");
+    assert_eq!(health["pending"]["pass"], "unbound");
+    // Text output too.
+    let text = stdout(&world.run(&["proxy", "status"]));
+    assert!(
+        text.contains(engine["listener"].as_str().expect("listener")),
+        "{text}"
+    );
+
+    // version: the engine answers and names itself.
+    let (exit, version) = world.json(&["version"]);
+    assert_eq!(exit, 0);
+    assert_eq!(version["version"]["answered_by"], "engine");
+    assert_eq!(version["version"]["engine"]["instance"], instance.as_str());
+    assert_eq!(version["version"]["protocol"], 1);
+
+    // Nothing to resume while capturing: a usage error.
+    let (exit, resume) = world.json(&["proxy", "capture", "resume"]);
+    assert_eq!(exit, 1, "{resume:#}");
+    assert_eq!(resume["error"]["reason"], "capture-not-failed");
+
+    // Stop: graceful, and nothing is left.
+    let stopped = world.stop();
+    assert_eq!(stopped["was_running"], true);
+    assert_eq!(stopped["stopped"], true);
+    assert_eq!(stopped["instance"], instance.as_str());
+    world.assert_gone(&engine);
+    assert_eq!(world.status()["running"], false);
+    let again = world.stop();
+    assert_eq!(again["was_running"], false);
+    let (_, version) = world.json(&["version"]);
+    assert_eq!(version["version"]["answered_by"], "cli");
+    world.assert_no_leftovers();
+}
+
+#[test]
+fn a_request_through_the_engine_raises_the_flow_count() {
+    let world = World::new();
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let origin = testbed.http_addr();
+    let engine = world.start_detached(&[]);
+    assert_eq!(world.health()["counters"]["flows"]["completed"], 0);
+
+    let listener = engine["listener"].as_str().expect("listener");
+    let mut stream = TcpStream::connect(listener).expect("connect");
+    stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+    write!(
+        stream,
+        "GET http://{origin}/hello HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"
+    )
+    .expect("write");
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply).expect("read");
+    assert!(
+        reply.starts_with(b"HTTP/1.1 200"),
+        "{}",
+        String::from_utf8_lossy(&reply)
+    );
+
+    wait_for("the flow in the counters and the store", || {
+        let health = world.health();
+        health["counters"]["flows"]["completed"] == 1
+            && health["capture"]["writer"]["committed_records"]
+                .as_u64()
+                .is_some_and(|n| n >= 1)
+    });
+    let health = world.health();
+    assert_eq!(health["connections"]["accepted"], 1);
+    assert_eq!(health["counters"]["upstream"]["dials"], 1);
+
+    world.stop();
+    world.assert_gone(&engine);
+    testbed.shutdown();
+    world.assert_no_leftovers();
+}
+
+#[test]
+fn capture_resume_while_the_disk_is_still_short_is_exit_2_with_the_fix() {
+    let world = World::new();
+    // No filesystem has an exbibyte free: capture fails at the first look.
+    world.config("[budget]\nmin-free-mib = 1099511627776\ncheck-ms = 100\n");
+    let engine = world.start_detached(&[]);
+    wait_for("capture to fail", || {
+        world.health()["capture"]["state"] == "capture-failed"
+    });
+    let (exit, status) = world.json(&["proxy", "status"]);
+    assert_eq!(exit, 0);
+    assert_eq!(
+        status["proxy"]["health"]["capture"]["reason"],
+        "budget-free"
+    );
+    assert!(
+        status["advice"].as_array().is_some_and(|a| a
+            .iter()
+            .any(|x| x["command"] == "teapot proxy capture resume")),
+        "{status:#}"
+    );
+
+    let (exit, resume) = world.json(&["proxy", "capture", "resume"]);
+    assert_eq!(exit, 2, "{resume:#}");
+    assert_eq!(resume["error"]["reason"], "capture-still-exhausted");
+    assert!(
+        resume["error"]["fix"]
+            .as_str()
+            .is_some_and(|f| f.contains("[budget]")),
+        "{resume:#}"
+    );
+    // Still failed, and the engine still runs and stops cleanly.
+    assert_eq!(world.health()["capture"]["state"], "capture-failed");
+    world.stop();
+    world.assert_gone(&engine);
+    world.assert_no_leftovers();
+}
+
+#[test]
+fn a_foreground_engine_stops_cleanly_on_sigterm_and_on_sigint() {
+    for signal in ["TERM", "INT"] {
+        let world = World::new();
+        let (fg, engine) = Foreground::start(&world, &[]);
+        assert_eq!(world.status()["engine"]["instance"], engine["instance"]);
+        fg.signal(signal);
+        let (exit, last, err) = fg.finish();
+        assert_eq!(exit, 0, "SIG{signal}: {err}");
+        assert_eq!(last["proxy"]["state"], "stopped", "{last:#}");
+        assert_eq!(last["proxy"]["stopped"]["quiescent"], true, "{last:#}");
+        assert!(err.contains(&format!("SIG{signal} received")), "{err}");
+        world.assert_gone(&engine);
+        world.assert_no_leftovers();
+    }
+}
+
+#[test]
+fn a_held_project_without_an_answering_engine_is_exit_2_with_the_fix() {
+    let world = World::new();
+    let out = world.run(&["projects", "init"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    // Something holds the engine lock but serves no socket.
+    let lock = EngineLock::acquire(&world.dir().lock_path(), "not-an-engine").expect("lock");
+    let (exit, refused) = world.json(&["proxy", "start"]);
+    assert_eq!(exit, 2, "{refused:#}");
+    assert_eq!(refused["error"]["reason"], "engine-unreachable");
+    assert_eq!(refused["error"]["fix"], "teapot proxy status");
+    drop(lock);
+    world.assert_no_leftovers();
+}
+
+// ------------------------------------------------- the enforcement decision
+
+#[test]
+fn with_a_pass_and_playpen_the_engine_runs_enforced_by_default() {
+    let world = World::new();
+    world.fake_playpen(true);
+    world.attach_pass("");
+    let engine = world.start_detached(&[]);
+    assert_eq!(engine["enforced"], true, "{engine:#}");
+    assert_eq!(engine["policy_locked"], true, "{engine:#}");
+    let status = world.status();
+    assert_eq!(status["health"]["policy_lock"]["locked"], true);
+    assert!(
+        status["health"]["pending"]["pass"]
+            .as_str()
+            .is_some_and(|p| p.starts_with("bound")),
+        "{status:#}"
+    );
+    let stopped = world.stop();
+    assert_eq!(stopped["stopped"], true);
+    world.assert_gone(&engine);
+    world.assert_no_leftovers();
+    // The launcher kept playpen's report of the finished run.
+    assert!(
+        world.project().join(".teapot/playpen-report.json").exists(),
+        "no kept report"
+    );
+}
+
+/// Starts in the foreground, stops it from another process, and returns
+/// the engine and what was printed on stderr.
+fn foreground_run(world: &World, extra: &[&str]) -> (Value, String) {
+    let (fg, engine) = Foreground::start(world, extra);
+    world.stop();
+    let (exit, last, err) = fg.finish();
+    assert_eq!(exit, 0, "{err}");
+    assert_eq!(last["proxy"]["state"], "stopped", "{last:#}");
+    world.assert_gone(&engine);
+    world.assert_no_leftovers();
+    (engine, err)
+}
+
+#[test]
+fn no_enforce_runs_without_playpen_and_says_so() {
+    let world = World::new();
+    world.fake_playpen(true);
+    world.attach_pass("");
+    let (engine, err) = foreground_run(&world, &["--no-enforce"]);
+    assert_eq!(engine["enforced"], false);
+    assert_eq!(
+        engine["policy_locked"], true,
+        "a pass still locks the policy"
+    );
+    assert!(
+        err.contains("not enforced by playpen: --no-enforce was given"),
+        "{err}"
+    );
+}
+
+#[test]
+fn pass_enforce_false_runs_without_playpen_and_says_so() {
+    let world = World::new();
+    world.fake_playpen(true);
+    world.attach_pass("enforce = false\n");
+    let (engine, err) = foreground_run(&world, &[]);
+    assert_eq!(engine["enforced"], false);
+    assert!(
+        err.contains("not enforced by playpen: pass.enforce = false in config.toml"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_failing_playpen_doctor_runs_without_and_says_so_unless_enforce_was_asked() {
+    let world = World::new();
+    world.fake_playpen(false);
+    world.attach_pass("");
+    let (engine, err) = foreground_run(&world, &[]);
+    assert_eq!(engine["enforced"], false);
+    assert!(
+        err.contains(
+            "not enforced by playpen: playpen doctor failed: nftables: nft is not installed"
+        ),
+        "{err}"
+    );
+
+    // With --enforce it is an error and nothing starts.
+    let (exit, refused) = world.json(&["proxy", "start", "--enforce", "--listen", "127.0.0.1:0"]);
+    assert_eq!(exit, 2, "{refused:#}");
+    assert_eq!(refused["error"]["reason"], "playpen-doctor-failed");
+    assert_eq!(refused["error"]["fix"], "playpen doctor");
+    assert_eq!(world.status()["running"], false);
+    world.assert_no_leftovers();
+}
+
+#[test]
+fn an_enforced_engine_whose_pass_window_ends_exits_4() {
+    let world = World::new();
+    world.fake_playpen(true);
+    // The engine stops itself 2 s before the window ends.
+    world.attach_pass_until("", OffsetDateTime::now_utc() + time::Duration::seconds(6));
+    let (fg, engine) = Foreground::start(&world, &[]);
+    assert_eq!(engine["enforced"], true, "{engine:#}");
+    let (exit, _, err) = fg.finish();
+    assert_eq!(exit, 4, "{err}");
+    let last = err
+        .lines()
+        .rev()
+        .find(|l| l.starts_with('{'))
+        .map_or_default(|l| serde_json::from_str::<Value>(l).expect("JSON"));
+    assert_eq!(last["error"]["reason"], "pass-window-ended", "{err}");
+    world.assert_gone(&engine);
+    world.assert_no_leftovers();
+}
+
+#[test]
+fn an_enforced_foreground_start_prints_its_items_then_one_final_envelope() {
+    let world = World::new();
+    world.fake_playpen(true);
+    world.attach_pass("");
+    let (fg, engine) = Foreground::start(&world, &["--enforce"]);
+    assert_eq!(engine["enforced"], true, "{engine:#}");
+    world.stop();
+    let (exit, rest, err) = fg.finish_lines();
+    assert_eq!(exit, 0, "{err}");
+    // stdout: N stream items (the engine), then exactly one final envelope.
+    let mut lines = vec![engine.clone()];
+    lines.extend(
+        rest.iter()
+            .map(|l| serde_json::from_str::<Value>(l).expect("every stdout line is JSON")),
+    );
+    let finals: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.get("advice").is_some())
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(finals, vec![lines.len() - 1], "{lines:#?}");
+    for item in &lines[..lines.len() - 1] {
+        assert_eq!(item["instance"], engine["instance"], "{item:#}");
+    }
+    // The one envelope: the engine's own result with the launcher's lines.
+    let last = &lines[lines.len() - 1]["proxy"];
+    assert_eq!(last["state"], "stopped", "{last:#}");
+    assert_eq!(last["engine"]["instance"], engine["instance"], "{last:#}");
+    assert_eq!(last["stopped"]["quiescent"], true, "{last:#}");
+    assert!(last["stopped"]["lines"].is_array(), "{last:#}");
+    // And stderr has no second envelope, success or error.
+    assert!(!err.lines().any(|l| l.starts_with('{')), "{err}");
+    assert!(
+        !world.project().join(".teapot/engine-result.json").exists(),
+        "the inner result was not taken"
+    );
+    world.assert_gone(&engine);
+    world.assert_no_leftovers();
+}
+
+// ------------------------------------------------- a stop that never ends
+
+/// A stub engine: it answers `proxy stop` and does nothing.
+struct Stub;
+
+impl Handler<Stub> for ProxyStop {
+    fn run(
+        _ctx: &Stub,
+        _args: ProxyStopArgs,
+    ) -> impl Future<Output = Result<Reply<ProxyStopped>, CommandError>> + Send {
+        std::future::ready(Ok(Reply::new(ProxyStopped {
+            was_running: true,
+            instance: Some(STUB.to_owned()),
+            pid: Some(std::process::id()),
+            stopped: false,
+        })))
+    }
+}
+
+const STUB: &str = "stub-engine";
+
+/// Holds the engine lock as [`STUB`] and serves the control socket with
+/// only `proxy stop`, until dropped.
+struct StubEngine {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    _lock: EngineLock,
+}
+
+impl StubEngine {
+    fn start(world: &World) -> Self {
+        let out = world.run(&["projects", "init"]);
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+        let dir = world.dir();
+        let id = teapot_store::open::project_id(&teapot_store::open::open_read(&dir).expect("db"))
+            .expect("project id");
+        let key = ProjectKey::parse(&id.to_string()).expect("key");
+        let lock = EngineLock::acquire(&dir.lock_path(), STUB).expect("lock");
+        let paths = SocketPaths::new(&world.root().join("run/teapot"), &key).expect("paths");
+        let server =
+            ControlServer::bind(&paths, EngineIdentity::this_process(key, STUB)).expect("bind");
+        let mut registry = Registry::new();
+        registry.register::<ProxyStop>().expect("register");
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let rt = RuntimeBuilder::new()
+                    .worker_threads(1)
+                    .build()
+                    .expect("runtime");
+                rt.block_on(async move {
+                    let cx = Cx::current().expect("cx");
+                    let now: UtcNow = Arc::new(|| OffsetDateTime::UNIX_EPOCH);
+                    let shutdown = async {
+                        while !stop.load(Ordering::SeqCst) {
+                            sleep(cx.now(), Duration::from_millis(25)).await;
+                        }
+                    };
+                    server
+                        .serve(
+                            &cx,
+                            Arc::new(registry),
+                            Arc::new(Stub),
+                            now,
+                            ServerConfig::default(),
+                            shutdown,
+                        )
+                        .await
+                        .expect("serve");
+                });
+            })
+        };
+        Self {
+            stop,
+            thread: Some(thread),
+            _lock: lock,
+        }
+    }
+}
+
+impl Drop for StubEngine {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[test]
+fn a_stop_the_engine_accepts_but_never_finishes_is_exit_2_with_the_fix() {
+    let world = World::new();
+    let stub = StubEngine::start(&world);
+    let (exit, refused) = world.json(&["proxy", "stop", "--timeout", "1"]);
+    assert_eq!(exit, 2, "{refused:#}");
+    assert_eq!(
+        refused["error"]["reason"], "engine-stop-timeout",
+        "{refused:#}"
+    );
+    let pid = std::process::id();
+    assert_eq!(
+        refused["error"]["fix"],
+        format!("teapot proxy stop --timeout 2, or kill -TERM {pid}"),
+        "{refused:#}"
+    );
+    // The stub still holds the project: nothing was taken from it.
+    let holder = EngineLock::holder(&world.dir().lock_path()).expect("lock readable");
+    assert_eq!(holder.map(|h| h.instance).as_deref(), Some(STUB));
+    drop(stub);
+    assert_eq!(world.status()["running"], false);
+    world.assert_no_leftovers();
+}

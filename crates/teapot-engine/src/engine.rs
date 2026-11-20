@@ -146,6 +146,12 @@ pub struct EngineOptions {
     /// exposed directory, the shutdown grace is capped, and the engine stops
     /// itself before the pass's window ends.
     pub enforced: Option<Enforced>,
+    /// `proxy start --listen` (bn-6vy): this address and exactly this port
+    /// instead of `[proxy] address` and `port`.
+    pub listen: Option<SocketAddr>,
+    /// `proxy start --insecure` (bn-6vy): a failed upstream certificate
+    /// verification is let through for every host (and recorded).
+    pub insecure: bool,
 }
 
 impl EngineOptions {
@@ -170,6 +176,8 @@ impl EngineOptions {
                 allow_eval: false,
             },
             enforced: None,
+            listen: None,
+            insecure: false,
         }
     }
 }
@@ -363,6 +371,13 @@ pub struct EngineCtx {
     /// Client-side TLS, shared with the connections; its pass-through
     /// report goes into the health snapshot (bn-1v0).
     pub interception: Arc<Interception>,
+    /// The control socket (bn-6vy, `proxy status`).
+    pub control_socket: PathBuf,
+    /// The engine runs under playpen (bn-6vy, `proxy status`).
+    pub enforced: bool,
+    /// The lock, the capture supervisor and the indexer (bn-6vy: `proxy
+    /// capture resume`, the index backlog). Weak: only `run` keeps them.
+    pub control: std::sync::Weak<crate::commands::proxy::EngineControl>,
 }
 
 /// The runtime handle the task counts of `proxy status` come from.
@@ -430,6 +445,11 @@ impl EngineCtx {
         health.pending.playpen_last_drops = self.playpen_last_drops;
         health.pending.pass = Some(pass_line(&self.gate));
         health.passthrough = Some(self.interception.passthrough().status());
+        health.pending.index_backlog = self
+            .control
+            .upgrade()
+            .and_then(|c| c.index_status())
+            .map(|s| s.backlog_flows);
         health
     }
 }
@@ -602,12 +622,15 @@ pub fn run(
         linger_before_teardown,
         policy,
         enforced,
+        listen,
+        insecure,
     } = options;
     let clock = SystemClock::shared();
 
     // 1. Settings.
     let config = Config::load(&project.config_path())?;
     let proxy = config.section::<Proxy>()?.settings()?;
+    let proxy = crate::commands::proxy::apply_listen(proxy, listen);
     // bn-3as: `[hosts]` pins in front of the system resolver.
     let resolver = Arc::new(system_resolver::production(&config.section::<Hosts>()?));
     let writer = config.section::<Writer>()?.resolve()?;
@@ -654,6 +677,13 @@ pub fn run(
     // 4. The project, under the engine lock.
     let instance = instance_id()?;
     let acquired = project.acquire(&instance)?;
+    let project_id = acquired.id;
+    // bn-6vy: the lock, and later the supervisor and indexer, live here so
+    // `proxy capture resume` can reach them; dropped last.
+    let control = Arc::new(crate::commands::proxy::EngineControl::new(
+        project.clone(),
+        acquired.lock,
+    ));
     // bn-3p1: tell the CLI's own process that this engine's policy is locked.
     let policy_marker = policy_lock
         .publish(&project, &instance, pass_in_force(&gate))
@@ -662,13 +692,13 @@ pub fn run(
     // 5. Logging, keyed by the project, written only by the lock holder.
     let log = log
         .map(|options| {
-            crate::obs::log::install(&env, &acquired.id.to_string(), &log_config, options, &clock)
+            crate::obs::log::install(&env, &project_id.to_string(), &log_config, options, &clock)
         })
         .transpose()?;
-    tracing::info!(engine = %instance, project = %acquired.id, "engine starting");
+    tracing::info!(engine = %instance, project = %project_id, "engine starting");
 
     // 6. Recovery, before any writer.
-    let recovery = recovery::recover(&project, &acquired.lock)?;
+    let recovery = recovery::recover(&project, control.lock())?;
 
     // 7. Capture: the supervisor owns the store writer. Dropped on any later
     // failure, which stops its threads before the lock goes.
@@ -686,12 +716,18 @@ pub fn run(
             },
             gate: gc_gate.clone(),
         },
-        &acquired.lock,
+        control.lock(),
     )?;
     let capture = supervisor.handle();
+    control.adopt_capture(supervisor);
+    let watched_capture = capture.clone();
+    // bn-6vy (for bn-2r0): full-text indexing off the commit path.
+    if let Err(e) = control.start_indexer() {
+        tracing::warn!(error = %e, "no full-text indexing: the indexer did not start");
+    }
 
     // 8. The control socket, under the lock.
-    let key = ProjectKey::parse(&acquired.id.to_string())?;
+    let key = ProjectKey::parse(&project_id.to_string())?;
     let paths = SocketPaths::new(&dirs::runtime_dir(&env)?, &key)?;
     // bn-wzw: under playpen the socket must be in the exposed directory.
     if let Some(enforced) = &enforced {
@@ -731,7 +767,7 @@ pub fn run(
     let log_file = log.as_ref().map(|l| l.file().path.clone());
     let engine_ctx = Arc::new(EngineCtx {
         instance: instance.clone(),
-        project_id: acquired.id,
+        project_id,
         listener: bound.addr,
         runtime: rt.report(),
         stats: Arc::clone(&stats),
@@ -752,6 +788,9 @@ pub fn run(
         gate,
         playpen_last_drops: crate::enforce::report::last_drops(&project),
         interception: Arc::clone(&interception),
+        control_socket: server.path().to_owned(),
+        enforced: enforced.is_some(),
+        control: Arc::downgrade(&control),
     });
     let registry = Arc::new(crate::commands::engine_registry(&engine_ctx)?);
     // bn-2g9: the connector admits through the loop guard and the gate.
@@ -768,6 +807,12 @@ pub fn run(
         connector: ConnectorSettings {
             enforced: enforced.is_some() || policy_enforce,
             ..ConnectorSettings::default()
+        },
+        // bn-6vy: `proxy start --insecure`.
+        insecure: if insecure {
+            crate::tls::verify::InsecurePolicy::everywhere()
+        } else {
+            crate::tls::verify::InsecurePolicy::strict()
         },
         ..RelayParts::new(Arc::clone(&conn_gate), vec![bound.addr])
     };
@@ -794,7 +839,7 @@ pub fn run(
     let watch_connector = Arc::clone(&conn_ctx.connector);
     let started = Started {
         instance,
-        project_id: acquired.id,
+        project_id,
         project_root: project.root().to_owned(),
         listener: bound.addr,
         port_moved: bound.port_moved,
@@ -825,6 +870,8 @@ pub fn run(
     };
     let control_stop = EngineShutdown::new();
     let gate_stop = EngineShutdown::new();
+    let capture_stop = EngineShutdown::new();
+    let teardown = Arc::clone(&control);
     let now: UtcNow = {
         let clock = clock.clone();
         Arc::new(move || clock.now_utc())
@@ -900,6 +947,15 @@ pub fn run(
                 .await;
             })
         };
+        // bn-6vy: `CaptureChanged` on the event bus.
+        let capture_watch = {
+            let stop = capture_stop.receiver();
+            let capture = watched_capture;
+            let bus = bus.clone();
+            cx.spawn(move |wcx| async move {
+                crate::commands::proxy::watch_capture(&wcx, capture, bus, stop).await;
+            })
+        };
         let mut wait = shutdown.receiver();
         let proxy_report = listener::serve(
             &cx,
@@ -917,13 +973,11 @@ pub fn run(
         }
         // Connections are gone: drain the store writer before the socket goes,
         // so a client that asks for status until the end sees capture stop.
-        let capture_error = match supervisor.shutdown() {
-            Ok(_) => None,
-            Err(e) => {
-                tracing::error!(error = %e, "the store writer had failed");
-                Some(e.to_string())
-            }
-        };
+        capture_stop.request();
+        if let Ok(mut handle) = capture_watch {
+            let _ = handle.join(&cx).await;
+        }
+        let capture_error = teardown.shutdown_capture();
         // bn-32s: the writer has finished, so every held event is out; end
         // the subscriptions so streaming commands finish before the socket.
         bus.close();
@@ -963,7 +1017,7 @@ pub fn run(
     // runs once another may start.
     drop(rt);
     drop(policy_marker);
-    drop(acquired);
+    drop(control);
     result
 }
 
