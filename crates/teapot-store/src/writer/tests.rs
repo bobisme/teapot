@@ -22,7 +22,7 @@ use crate::project::{Acquired, ProjectDir};
 use crate::queue::{SendError, TrySendError};
 use crate::record::{
     Annotation, AnnotationChange, AuditEvent, BodyChunk, BodyContent, BodyEnd, FlowEnd, FlowStart,
-    FlowUpdate, MessageHead, MessageKind, Record, StartLine, WsRecord,
+    FlowUpdate, MessageDone, MessageHead, MessageKind, Record, StartLine, WsRecord,
 };
 
 fn project() -> (tempfile::TempDir, ProjectDir, Acquired) {
@@ -1018,4 +1018,115 @@ fn throughput() {
         count(&reader, "SELECT count(*) FROM flows"),
         i64::from(flows)
     );
+}
+
+/// bn-1jv: a response with no body section (204, 304, HEAD) gets its
+/// `duration_ns` from `MessageDone`, the same as one with a body.
+#[test]
+fn a_response_without_a_body_gets_a_duration_from_message_done() {
+    let (_tmp, dir, acquired) = project();
+    let writer =
+        Writer::start(&dir, &acquired.lock, config(), BlobConfig::default()).expect("start");
+    let tx = writer.sender();
+    let mut ids = Vec::new();
+    for status in [204, 304, 200] {
+        let id = tx.start_flow_blocking(start()).expect("start");
+        tx.send_blocking(request_head(id)).expect("head");
+        tx.send_blocking(response_head(id, status)).expect("head");
+        ids.push(id);
+    }
+    // Before the end record there is no duration.
+    wait_until("the heads", || {
+        count(
+            &open_read(&dir).expect("reader"),
+            "SELECT count(*) FROM messages",
+        ) == 6
+    });
+    let reader = open_read(&dir).expect("reader");
+    assert_eq!(
+        count(
+            &reader,
+            "SELECT count(*) FROM flows WHERE duration_ns IS NOT NULL"
+        ),
+        0
+    );
+    for id in &ids[..2] {
+        tx.send_blocking(Record::MessageDone(MessageDone {
+            flow: *id,
+            kind: MessageKind::Response,
+            done_at: at(20),
+        }))
+        .expect("done");
+    }
+    // A message that has a body cannot be ended this way, and neither can
+    // one with no head: both are rejected alone.
+    tx.send_blocking(body(ids[2], MessageKind::Response, b"x".to_vec()))
+        .expect("body");
+    tx.send_blocking(Record::MessageDone(MessageDone {
+        flow: ids[2],
+        kind: MessageKind::Response,
+        done_at: at(99),
+    }))
+    .expect("done");
+    tx.send_blocking(Record::MessageDone(MessageDone {
+        flow: ids[0],
+        kind: MessageKind::ResponseSent,
+        done_at: at(99),
+    }))
+    .expect("done");
+    wait_until("the rejections", || writer.stats().rejected_records == 2);
+    writer.shutdown().expect("shutdown");
+    let reader = open_read(&dir).expect("reader");
+    let durations: Vec<Option<i64>> = {
+        let mut stmt = reader
+            .prepare("SELECT duration_ns FROM flows ORDER BY id")
+            .expect("prepare");
+        stmt.query_map([], |r| r.get(0))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows")
+    };
+    // Request starts at 0; the response ended at 20 ms.
+    assert_eq!(durations, [Some(20_000_000); 3]);
+    assert_eq!(
+        count(
+            &reader,
+            "SELECT count(*) FROM messages WHERE kind = 'response' AND body_hash IS NULL"
+        ),
+        2,
+        "no body row is made for a bodyless response"
+    );
+}
+
+/// bn-1jv: an empty WebSocket message list round-trips. The upgrade is a
+/// `FlowUpdate` with `websocket` set; a message is not needed to make it one.
+#[test]
+fn a_websocket_flow_with_no_message_is_still_a_websocket_flow() {
+    let (_tmp, dir, acquired) = project();
+    let writer =
+        Writer::start(&dir, &acquired.lock, config(), BlobConfig::default()).expect("start");
+    let tx = writer.sender();
+    let id = tx.start_flow_blocking(start()).expect("start");
+    let other = tx.start_flow_blocking(start()).expect("start");
+    let mut update = FlowUpdate::new(id);
+    update.websocket = true;
+    tx.send_blocking(Record::FlowUpdate(Box::new(update)))
+        .expect("update");
+    // Sending it again, or a later update that does not say so, changes nothing.
+    let mut again = FlowUpdate::new(id);
+    again.websocket = true;
+    tx.send_blocking(Record::FlowUpdate(Box::new(again)))
+        .expect("update");
+    tx.send_blocking(Record::FlowUpdate(Box::new(FlowUpdate::new(id))))
+        .expect("update");
+    writer.shutdown().expect("shutdown");
+    let reader = open_read(&dir).expect("reader");
+    let flag = |flow: FlowId| {
+        count(
+            &reader,
+            &format!("SELECT websocket FROM flows WHERE id = {}", flow.0),
+        )
+    };
+    assert_eq!((flag(id), flag(other)), (1, 0));
+    assert_eq!(count(&reader, "SELECT count(*) FROM ws_messages"), 0);
 }

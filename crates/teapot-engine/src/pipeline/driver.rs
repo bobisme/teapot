@@ -1284,6 +1284,10 @@ impl Exchange {
                 trailers.clone(),
             );
             self.capture(CaptureEvent::Body(Box::new(record)));
+        } else {
+            // bn-1jv: no body section, so no Body record to carry the end time.
+            let now = self.now();
+            self.capture(CaptureEvent::MessageDone(MessageKind::Response, now));
         }
         let mut body = has_body.then_some(bytes);
         let request = self

@@ -19,6 +19,9 @@
 //!    (the schema requires hash, captured length, completeness and delivery
 //!    together). The body of a message as received also sets `req_size` or
 //!    `res_size`. A message with no body section gets no body records.
+//!    A message with no body section (204, 304, a response to HEAD) gets no
+//!    body records but one [`Record::MessageDone`] carrying its end time, so
+//!    `duration_ns` is set for it too.
 //! 4. [`Record::FlowUpdate`] whenever the destination, connection facts,
 //!    provenance or the live/intercepted state change.
 //! 5. [`Record::FlowEnd`] once: the final state, end time, error text and
@@ -175,6 +178,9 @@ pub enum Record {
     BodyChunk(BodyChunk),
     /// A body is complete (or ended): its content and lengths.
     Body(Box<BodyEnd>),
+    /// A message with no body section ended (204, 304, HEAD): only its end
+    /// time, so `duration_ns` is set as for a message with a body.
+    MessageDone(MessageDone),
     /// The flow ended.
     FlowEnd(FlowEnd),
     /// A WebSocket message on the flow.
@@ -194,6 +200,7 @@ impl Record {
             Self::Head(r) => Some(r.flow),
             Self::BodyChunk(r) => Some(r.flow),
             Self::Body(r) => Some(r.flow),
+            Self::MessageDone(r) => Some(r.flow),
             Self::FlowEnd(r) => Some(r.flow),
             Self::WebSocket(r) => Some(r.flow),
             Self::Annotate(r) => Some(r.flow),
@@ -213,6 +220,7 @@ impl Record {
                 Self::Body(r) => {
                     r.content.cost() + r.trailers.as_ref().map_or(0, Headers::blob_len)
                 }
+                Self::MessageDone(_) => 0,
                 Self::FlowEnd(r) => r.error.as_ref().map_or(0, String::len),
                 Self::WebSocket(r) => r.payload.cost(),
                 Self::Annotate(r) => r.change.cost(),
@@ -248,6 +256,11 @@ pub struct FlowUpdate {
     pub provenance: Option<Provenance>,
     /// `live` or `intercepted`; a final state goes in [`FlowEnd`].
     pub state: Option<FlowState>,
+    /// The flow upgraded to WebSocket: it now has a (possibly empty) message
+    /// list. Sent when the upgrade is accepted, before any [`WsRecord`], so
+    /// a WebSocket flow that carried no message is still one (decision of
+    /// bn-1jv: an empty list round-trips as `Some(vec![])`). Never unset.
+    pub websocket: bool,
 }
 
 impl FlowUpdate {
@@ -260,6 +273,7 @@ impl FlowUpdate {
             connection: None,
             provenance: None,
             state: None,
+            websocket: false,
         }
     }
 }
@@ -371,6 +385,21 @@ impl BodyContent {
             Self::Bytes(bytes) => bytes.len(),
         }
     }
+}
+
+/// The end of a message that has no body section (HEAD, 204, 304).
+///
+/// It is the only record that carries such a message's end time. A message
+/// with a body ends with [`BodyEnd`] instead. Sent at most once per message,
+/// after its head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MessageDone {
+    /// The flow.
+    pub flow: FlowId,
+    /// Which message.
+    pub kind: MessageKind,
+    /// When the message ended.
+    pub done_at: OffsetDateTime,
 }
 
 /// The end of a message body.

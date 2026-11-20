@@ -1119,6 +1119,43 @@ fn records_for_a_normal_exchange_carry_the_flow_id_in_order() {
     assert_eq!(counters.counts(), super::capture::CaptureCounts::default());
 }
 
+/// bn-1jv: a response with no body section sends its end time as a
+/// `MessageDone`, since no `Body` record carries it; one with a body does not.
+#[test]
+fn a_bodyless_response_records_its_end_time() {
+    let cases: [(&[u8], &[u8], bool); 3] = [
+        (
+            b"GET / HTTP/1.1\r\nHost: h.test\r\n\r\n",
+            b"HTTP/1.1 204 No Content\r\n\r\n",
+            true,
+        ),
+        (
+            b"HEAD / HTTP/1.1\r\nHost: h.test\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n",
+            true,
+        ),
+        (b"GET / HTTP/1.1\r\nHost: h.test\r\n\r\n", OK, false),
+    ];
+    for (request, response, bodyless) in cases {
+        let mut ex = exchange_with(Stages::default(), Arc::new(AllowAll), relayed());
+        let run = drive(&mut ex, request, response);
+        let sink = Arc::new(FakeSink::default());
+        let counters = Arc::new(CaptureCounters::default());
+        let mut recorder = FlowRecorder::new(Some(Arc::clone(&sink)), counters);
+        record_all(&mut recorder, &run);
+        let got = std::mem::take(&mut *sink.got.lock().unwrap_or_else(PoisonError::into_inner));
+        let done = got
+            .iter()
+            .filter(|r| matches!(r, Record::MessageDone(d) if d.kind == MessageKind::Response))
+            .count();
+        let bodies = got
+            .iter()
+            .filter(|r| matches!(r, Record::Body(b) if b.kind == MessageKind::Response))
+            .count();
+        assert_eq!((done, bodies), if bodyless { (1, 0) } else { (0, 1) });
+    }
+}
+
 #[test]
 fn an_uncaptured_flow_is_relayed_and_counted() {
     let counters = Arc::new(CaptureCounters::default());
