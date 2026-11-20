@@ -80,7 +80,9 @@ use crate::clock::SharedClock;
 pub use crate::enforce::shutdown::SELF_STOP_LEAD;
 use crate::enforce::shutdown::self_stop_message;
 use crate::engine::EngineShutdown;
-use crate::stop::{StopController, StopReason, StopRecord, StopRefused, Ticket, Work};
+use crate::stop::{
+    Interruption, StopController, StopReason, StopRecord, StopRefused, Ticket, Work,
+};
 
 /// The longest the self-stop sleeps before it reads the window end again:
 /// the watch's re-read period, so an earlier `valid_until` is seen within
@@ -337,6 +339,43 @@ impl Window {
     /// [`WindowRefused`].
     pub fn check_many(&self, per_request: Duration, n: u32) -> Result<(), WindowRefused> {
         self.check(per_request.saturating_mul(n))
+    }
+
+    /// The stop path's generation now ([`StopController::generation`]): a
+    /// multi-request command reads it before its first request and ends
+    /// when it moves ([`Window::stopped_since`], bn-3e5).
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.stop.generation()
+    }
+
+    /// The engine-wide stop that came after `generation`, as it reaches
+    /// work that has written nothing yet; `None` when there was none. An
+    /// operator stop latches nothing, so a `--times N` command checks this
+    /// between its requests: it is one piece of work, and a stop ends it
+    /// (bn-3e5).
+    #[must_use]
+    pub fn stopped_since(&self, generation: u64) -> Option<Interruption> {
+        if self.stop.generation() == generation {
+            return None;
+        }
+        let last = self
+            .stop
+            .status()
+            .history
+            .into_iter()
+            .rev()
+            .find(|r| r.generation > generation);
+        let (reason, message, at) = last.map_or_else(
+            || (StopReason::Operator, String::new(), String::new()),
+            |r| (r.reason, r.message, r.at),
+        );
+        Some(Interruption {
+            reason,
+            message,
+            at,
+            sent_before_stop: 0,
+        })
     }
 
     /// The stop path's admission ([`StopController::admit`]), then

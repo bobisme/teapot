@@ -348,7 +348,9 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
 
     /// Sends `send` `times` times, one after another (`--times N`): the
     /// window is checked once for all of them, then each send is checked
-    /// alone; all `times` units are reserved before the first dial.
+    /// alone; all `times` units are reserved before the first dial. A stop
+    /// ends the run: one that cuts a request is that request's outcome, one
+    /// that comes between two requests is in [`Batch::ended_by`].
     ///
     /// # Errors
     ///
@@ -364,9 +366,28 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         }
         let mut units = None;
         let mut batch = Batch::default();
+        // bn-3e5: the batch is one piece of work. An operator stop latches
+        // nothing, so without this the requests after one it cut (or after
+        // a stop between two of them) would be admitted and sent.
+        let generation = self.window.generation();
         for i in 0..times {
+            if i > 0
+                && let Some(stopped) = self.window.stopped_since(generation)
+            {
+                batch.ended_by = Some(SendError::Stopped(Box::new(stopped)));
+                break;
+            }
             match self.one(cx, send, &prepared, &mut units, times).await {
-                Ok(replayed) => batch.sent.push(replayed),
+                Ok(replayed) => {
+                    let cut = replayed
+                        .hops
+                        .iter()
+                        .any(|h| matches!(h.outcome, Outcome::Stopped { .. }));
+                    batch.sent.push(replayed);
+                    if cut {
+                        break;
+                    }
+                }
                 Err(error) if i == 0 => return Err(error),
                 Err(error) => {
                     batch.ended_by = Some(error);
