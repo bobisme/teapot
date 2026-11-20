@@ -1,0 +1,24 @@
+ teapot  proxy ?  intercept -  session -
+ ┌Edit request #1 · http://shop.example.test/v1/orders────────────────────────┐
+ │ POST /v1/orders HTTP/1.1                                                   │N
+ │ Host: shop.example.test                                                    │t
+ │ Content-Type: application/json                                             │
+ │ Content-Length: 34                                                         │
+ │                                                                            │
+ │ {"items":[{"sku":"tea","qty":1}]}                                          │
+ │                                                                            │
+ │                                                                            │t
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │ ────────────────────────────────────────────────────────────────────────── │
+ │ A send takes 1 unit and makes a new flow from #1.                          │
+ │ Ctrl+s send (1 unit)  Ctrl+d diff  Ctrl+p older  Ctrl+n newer  Ctrl+r orig │
+ └────────────────────────────────────────────────────────────────────────────┘
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move

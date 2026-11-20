@@ -277,10 +277,53 @@ pub const ACTIONS: &[ActionDef] = &[
         .hint("log")
         .help("Show the in-app log"),
     // bn-14o: request editor.
-    ActionDef::pending("editor.open", "bn-14o")
+    ActionDef::ui("editor.open", crate::overlays::request_editor::open)
         .keys(&[(FLOWS, "e")])
         .hint("edit")
         .help("Edit the selected request and send it"),
+    ActionDef::ui("editor.send", crate::overlays::request_editor::send)
+        .keys(&[(EDITOR, "Ctrl+s")])
+        .hint("send")
+        .help("Send the edited request (one unit of the requests ceiling)"),
+    ActionDef::ui("editor.diff", crate::overlays::request_editor::open_diff)
+        .keys(&[(EDITOR, "Ctrl+d")])
+        .hint("diff")
+        .help("Compare the original with the send shown"),
+    ActionDef::ui("editor.older", crate::overlays::request_editor::older)
+        .keys(&[(EDITOR, "Ctrl+p")])
+        .hint("older")
+        .help("Show the previous send: its text and its response"),
+    ActionDef::ui("editor.newer", crate::overlays::request_editor::newer)
+        .keys(&[(EDITOR, "Ctrl+n")])
+        .hint("newer")
+        .help("Show the next send"),
+    ActionDef::ui("editor.reset", crate::overlays::request_editor::reset)
+        .keys(&[(EDITOR, "Ctrl+r")])
+        .hint("original")
+        .help("Put back the original request"),
+    ActionDef::ui(
+        "editor.focus",
+        crate::overlays::request_editor::switch_focus,
+    )
+    .keys(&[(EDITOR, "Ctrl+o")])
+    .hint("focus")
+    .help("Move the keys between the request and the response (arrows scroll it)"),
+    ActionDef::ui("editor.help", crate::overlays::request_editor::open_help)
+        .keys(&[(EDITOR, "F1")])
+        .hint("help")
+        .help("Show the editor's keys"),
+    ActionDef::ui(
+        crate::overlays::request_editor::REFRESH,
+        crate::overlays::request_editor::refresh,
+    )
+    .hint("reload")
+    .help("Take in what the editor's worker read or sent"),
+    ActionDef::ui(
+        crate::overlays::request_editor::SEND_CONFIRMED,
+        crate::overlays::request_editor::send_confirmed,
+    )
+    .hint("send")
+    .help("Send the request the scope dialog added a host for"),
     // bn-317: intercept editor and queue.
     ActionDef::pending("intercept.open", "bn-317")
         .keys(&[(GLOBAL, "i")])
