@@ -26,6 +26,24 @@
 //! row of a call always fits the body budget ([`MIN_BODY_BUDGET`]), so paging
 //! always makes progress.
 //!
+//! # How a page is read in order
+//!
+//! A list ordered by flow id wants its rows in id order so it can stop at
+//! the end of the page. When SQLite's plan for the statement reads them in
+//! that order (one index range, an index-backed set, the primary key), the
+//! statement runs as planned. When the plan would sort every candidate first
+//! (`USE TEMP B-TREE FOR ORDER BY`, seen with `EXPLAIN QUERY PLAN` before the
+//! call; an `OR` of index ranges such as `host:`, `status:5xx` or `time:`),
+//! the call first counts candidates, at most `W = sqrt(limit * newest id)`
+//! of them (through the same indexes, so at most `W` index entries). Fewer
+//! than `W`: sorting them is cheap, and the planned statement runs. Otherwise
+//! the call walks the primary key from the cursor through a window of `W` ids
+//! with no index (`NOT INDEXED`), testing each row, and stops as soon as the
+//! page is full; only when the window leaves the page short (the matches are
+//! older than the window) does it run the planned statement on the ids
+//! beyond it. With matches spread evenly no step reads much more than `W`
+//! rows. The cursor and the answer are the same either way (bn-qui).
+//!
 //! # Order and paging
 //!
 //! Rows are ordered by a [`SortKey`] and then by flow id, newest or oldest
@@ -522,40 +540,48 @@ impl FlowReader {
         if compiled.matches_nothing() {
             return Ok(page);
         }
-        let (sql, params) = list_sql(&compiled, opts);
         let tx = self.conn.unchecked_transaction()?;
         {
             let mut residual = Residual::new(filter, &compiled, &tx, &self.blobs, opts.scan);
-            let mut stmt = tx.prepare_cached(&sql)?;
-            let mut rows = bind(&mut stmt, &params)?;
             let mut last = opts.after;
-            while let Some(r) = rows.next()? {
-                let summary = Summary::read(r)?;
-                let exact: bool = r.get(SUMMARY_LEN)?;
-                let here = Cursor {
-                    key: r.get(SUMMARY_LEN + 1)?,
-                    id: summary.id,
-                };
-                let matched = if exact {
-                    true
-                } else {
-                    match residual.decide(summary.id)? {
-                        Decision::Stop(stop) => {
-                            page.scan.stopped = Some(stop);
+            for access in list_plan(&tx, &compiled, opts)? {
+                let (sql, params) = list_sql(&compiled, opts, access);
+                let mut stmt = tx.prepare_cached(&sql)?;
+                let mut rows = bind(&mut stmt, &params)?;
+                let mut done = false;
+                while let Some(r) = rows.next()? {
+                    let summary = Summary::read(r)?;
+                    let exact: bool = r.get(SUMMARY_LEN)?;
+                    let here = Cursor {
+                        key: r.get(SUMMARY_LEN + 1)?,
+                        id: summary.id,
+                    };
+                    let matched = if exact {
+                        true
+                    } else {
+                        match residual.decide(summary.id)? {
+                            Decision::Stop(stop) => {
+                                page.scan.stopped = Some(stop);
+                                page.next = last;
+                                done = true;
+                                break;
+                            }
+                            Decision::Matched(m) => m,
+                        }
+                    };
+                    page.scan.examined += 1;
+                    last = Some(here);
+                    if matched {
+                        page.flows.push(summary);
+                        if page.flows.len() == opts.limit {
                             page.next = last;
+                            done = true;
                             break;
                         }
-                        Decision::Matched(m) => m,
                     }
-                };
-                page.scan.examined += 1;
-                last = Some(here);
-                if matched {
-                    page.flows.push(summary);
-                    if page.flows.len() == opts.limit {
-                        page.next = last;
-                        break;
-                    }
+                }
+                if done {
+                    break;
                 }
             }
             residual.report(&mut page.scan);
@@ -583,24 +609,22 @@ impl FlowReader {
         }
         let with = compiled.with_clause();
         let params = compiled.params();
-        let one = |sql: &str| -> Result<u64, QueryError> {
-            let mut stmt = self.conn.prepare_cached(sql)?;
-            let n: Option<i64> = bind(&mut stmt, params)?
-                .next()?
-                .map(|r| r.get(0))
-                .transpose()?;
-            Ok(n.and_then(|n| u64::try_from(n).ok()).unwrap_or(0))
-        };
         let tx = self.conn.unchecked_transaction()?;
-        count.matched = one(&format!(
-            "{with}SELECT count(*) FROM flows WHERE {}",
-            compiled.sure()
-        ))?;
+        let (sure, candidates) = {
+            let mut stmt = tx.prepare_cached(&count_sql(&compiled))?;
+            let mut rows = bind(&mut stmt, params)?;
+            let row = rows.next()?;
+            let n = |i| -> Result<u64, QueryError> {
+                let v: Option<i64> = row.map(|r| r.get(i)).transpose()?;
+                Ok(v.and_then(|v| u64::try_from(v).ok()).unwrap_or(0))
+            };
+            (n(0)?, n(1)?)
+        };
+        count.matched = sure;
         count.at_most = count.matched;
         count.scan.examined = count.matched;
-        if !compiled.is_exact() {
+        if candidates > 0 {
             let unsure = format!("({}) AND NOT ({})", compiled.maybe(), compiled.sure());
-            let candidates = one(&format!("{with}SELECT count(*) FROM flows WHERE {unsure}"))?;
             let mut residual = Residual::new(filter, &compiled, &tx, &self.blobs, scan);
             let mut decided = 0_u64;
             {
@@ -783,8 +807,164 @@ fn chain_reason(e: &ChainError) -> String {
     e.to_string()
 }
 
+/// How one list statement reads `flows` (module docs, "How a page is read
+/// in order").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Access {
+    /// Walk the primary key (`NOT INDEXED`) instead of SQLite's plan.
+    walk: bool,
+    /// Only ids above this (a [`SortKey::Id`] list: the cursor or a window).
+    above: Option<i64>,
+    /// Only ids below this.
+    below: Option<i64>,
+}
+
+impl Access {
+    /// SQLite's plan, from the cursor.
+    fn planned(opts: &ListOptions) -> Self {
+        let mut access = Self {
+            walk: false,
+            above: None,
+            below: None,
+        };
+        if opts.sort == SortKey::Id
+            && let Some(after) = opts.after
+        {
+            let id = after.id.to_rowid().unwrap_or(i64::MAX);
+            match opts.order {
+                Order::NewestFirst => access.below = Some(id),
+                Order::OldestFirst => access.above = Some(id),
+            }
+        }
+        access
+    }
+}
+
+/// The statements a list runs, in order, each going on where the one before
+/// it stopped (module docs, "How a page is read in order").
+fn list_plan(
+    conn: &Connection,
+    compiled: &CompiledFilter,
+    opts: &ListOptions,
+) -> Result<Vec<Access>, QueryError> {
+    let planned = Access::planned(opts);
+    if opts.sort != SortKey::Id {
+        return Ok(vec![planned]);
+    }
+    let (sql, params) = list_sql(compiled, opts, planned);
+    if !sorts_everything(conn, &sql, &params)? {
+        return Ok(vec![planned]);
+    }
+    let newest: Option<i64> = conn
+        .prepare_cached("SELECT max(id) FROM flows")?
+        .query_row([], |r| r.get(0))?;
+    let Some(newest) = newest else {
+        return Ok(vec![planned]);
+    };
+    let window = walk_window(opts.limit, newest);
+    if candidates(conn, compiled, planned, window)? < window {
+        return Ok(vec![planned]);
+    }
+    let walk = |above, below| Access {
+        walk: true,
+        above,
+        below,
+    };
+    Ok(match opts.order {
+        Order::NewestFirst => {
+            let start = planned.below.unwrap_or_else(|| newest.saturating_add(1));
+            let end = start.saturating_sub(window);
+            if end <= 1 {
+                vec![walk(None, Some(start))]
+            } else {
+                vec![
+                    walk(Some(end - 1), Some(start)),
+                    Access {
+                        below: Some(end),
+                        ..planned
+                    },
+                ]
+            }
+        }
+        Order::OldestFirst => {
+            let start = planned.above.unwrap_or(0);
+            let end = start.saturating_add(window);
+            if end >= newest {
+                vec![walk(Some(start), None)]
+            } else {
+                vec![
+                    walk(Some(start), Some(end + 1)),
+                    Access {
+                        above: Some(end),
+                        ..planned
+                    },
+                ]
+            }
+        }
+    })
+}
+
+/// How many rows in `access`'s id range `maybe` selects, counting at most
+/// `most`.
+fn candidates(
+    conn: &Connection,
+    compiled: &CompiledFilter,
+    access: Access,
+    most: i64,
+) -> Result<i64, QueryError> {
+    let mut params = compiled.params().to_vec();
+    let mut wheres = vec![format!("({})", compiled.maybe())];
+    for (bound, op) in [(access.above, ">"), (access.below, "<")] {
+        if let Some(id) = bound {
+            params.push(Value::Integer(id));
+            wheres.push(format!("flows.id {op} ?{}", params.len()));
+        }
+    }
+    params.push(Value::Integer(most));
+    let sql = format!(
+        "{}SELECT count(*) FROM (SELECT 1 FROM flows WHERE {} LIMIT ?{})",
+        compiled.with_clause(),
+        wheres.join(" AND "),
+        params.len()
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let n = bind(&mut stmt, &params)?
+        .next()?
+        .map(|r| r.get::<_, i64>(0))
+        .transpose()?;
+    Ok(n.unwrap_or(0))
+}
+
+/// Ids a list walks before it falls back to the planned statement:
+/// `sqrt(limit * newest)`, at least `limit`. At the density where a walk of
+/// that many rows just fails to fill the page, about as many matches lie
+/// beyond it, so neither half costs much more than the other.
+fn walk_window(limit: usize, newest: i64) -> i64 {
+    let span = u64::try_from(newest).unwrap_or(0);
+    let limit = limit as u64;
+    let w = limit.saturating_mul(span).isqrt().max(limit);
+    i64::try_from(w).unwrap_or(i64::MAX)
+}
+
+/// True when SQLite's plan for `sql` sorts its rows for the statement's own
+/// `ORDER BY` (a temp b-tree at the top level of the plan, not one inside a
+/// set it builds), so it reads every candidate before the first row comes
+/// out.
+fn sorts_everything(conn: &Connection, sql: &str, params: &[Value]) -> Result<bool, QueryError> {
+    let mut stmt = conn.prepare_cached(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+    let mut rows = bind(&mut stmt, params)?;
+    while let Some(r) = rows.next()? {
+        let parent: i64 = r.get(1)?;
+        let detail: String = r.get(3)?;
+        if parent == 0 && detail.starts_with("USE TEMP B-TREE FOR") && detail.contains("ORDER BY") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The list statement and its parameters.
-fn list_sql(compiled: &CompiledFilter, opts: &ListOptions) -> (String, Vec<Value>) {
+fn list_sql(compiled: &CompiledFilter, opts: &ListOptions, access: Access) -> (String, Vec<Value>) {
     let mut params: Vec<Value> = compiled.params().to_vec();
     let mut bind = |v: Value| {
         params.push(v);
@@ -796,16 +976,21 @@ fn list_sql(compiled: &CompiledFilter, opts: &ListOptions) -> (String, Vec<Value
         Order::OldestFirst => (">", "ASC"),
     };
     let mut wheres = vec![format!("({})", compiled.maybe())];
-    if let Some(after) = opts.after {
-        let id = bind(Value::Integer(after.id.to_rowid().unwrap_or(i64::MAX)));
-        if opts.sort == SortKey::Id {
-            wheres.push(format!("flows.id {cmp} {id}"));
-        } else {
-            let k = bind(Value::Integer(after.key));
-            wheres.push(format!(
-                "({key} {cmp} {k} OR ({key} = {k} AND flows.id {cmp} {id}))"
-            ));
+    if opts.sort == SortKey::Id {
+        if let Some(above) = access.above {
+            let p = bind(Value::Integer(above));
+            wheres.push(format!("flows.id > {p}"));
         }
+        if let Some(below) = access.below {
+            let p = bind(Value::Integer(below));
+            wheres.push(format!("flows.id < {p}"));
+        }
+    } else if let Some(after) = opts.after {
+        let id = bind(Value::Integer(after.id.to_rowid().unwrap_or(i64::MAX)));
+        let k = bind(Value::Integer(after.key));
+        wheres.push(format!(
+            "({key} {cmp} {k} OR ({key} = {k} AND flows.id {cmp} {id}))"
+        ));
     }
     let order = if opts.sort == SortKey::Id {
         format!("flows.id {dir}")
@@ -818,13 +1003,30 @@ fn list_sql(compiled: &CompiledFilter, opts: &ListOptions) -> (String, Vec<Value
         i64::try_from(opts.limit.saturating_add(opts.scan.flows)).unwrap_or(i64::MAX),
     ));
     let sql = format!(
-        "{}SELECT {SUMMARY_COLUMNS}, ({}) AS exact, {key} AS sort_key FROM flows \
+        "{}SELECT {SUMMARY_COLUMNS}, ({}) AS exact, {key} AS sort_key FROM flows{} \
          WHERE {} ORDER BY {order} LIMIT {limit}",
         compiled.with_clause(),
         compiled.sure(),
+        if access.walk { " NOT INDEXED" } else { "" },
         wheres.join(" AND "),
     );
     (sql, params)
+}
+
+/// The statement a count starts with: the rows SQL is sure of, and the
+/// other candidates (for the evaluator), in one pass over the `maybe` rows,
+/// so the sets a filter uses are built once, not once per number (bn-qui).
+fn count_sql(compiled: &CompiledFilter) -> String {
+    let with = compiled.with_clause();
+    let maybe = compiled.maybe();
+    if compiled.is_exact() {
+        return format!("{with}SELECT count(*), 0 FROM flows WHERE {maybe}");
+    }
+    let sure = compiled.sure();
+    format!(
+        "{with}SELECT coalesce(sum(CASE WHEN ({sure}) THEN 1 ELSE 0 END), 0), \
+         coalesce(sum(CASE WHEN ({sure}) THEN 0 ELSE 1 END), 0) FROM flows WHERE {maybe}"
+    )
 }
 
 /// The outcome of deciding one row in memory.
@@ -911,9 +1113,9 @@ struct StoreContext<'a> {
     /// Bytes read for the flow being decided.
     this_flow: Cell<u64>,
     exhausted: Cell<bool>,
-    /// Bodies of the flow being decided, read once each.
-    #[allow(clippy::option_option)] // None: not read yet; Some(None): read, no text.
-    cache: RefCell<[Option<Option<String>>; 2]>,
+    /// Bodies of the flow being decided, read once each (`None`: not read
+    /// yet).
+    cache: RefCell<[Option<BodyText<'static>>; 2]>,
 }
 
 impl<'a> StoreContext<'a> {
@@ -939,17 +1141,17 @@ impl<'a> StoreContext<'a> {
         self.used.set(self.used.get() + self.this_flow.get());
     }
 
-    /// The text of one body, `None` for no text; reads and decodes it.
+    /// The text of one body; reads and decodes it.
     fn read_text(
         &self,
         side: BodySide,
         headers: &Headers,
         body: &Body,
         max: usize,
-    ) -> Option<String> {
+    ) -> BodyText<'static> {
         let hash = match &body.content {
             BodyRef::Hash(hash) => *hash,
-            _ => return None,
+            _ => return BodyText::Unavailable,
         };
         // A coded body is decoded from all its stored bytes (at most the
         // decoders' input cap); a plain one is read up to the limit.
@@ -962,7 +1164,7 @@ impl<'a> StoreContext<'a> {
         let spent = self.used.get() + self.this_flow.get();
         if spent.saturating_add(want) > self.budget {
             self.exhausted.set(true);
-            return None;
+            return BodyText::Unavailable;
         }
         let mut bytes = Vec::new();
         let read = self
@@ -974,12 +1176,14 @@ impl<'a> StoreContext<'a> {
             .set(self.this_flow.get() + bytes.len() as u64);
         if read.is_err() {
             // As the indexer: an unreadable body has no text.
-            return None;
+            return BodyText::Unavailable;
         }
+        // The evaluator's own reading, binary rule included.
         let scratch = scratch_flow(side, headers.clone(), bytes);
         match inline_body_text(&scratch, side, max) {
-            BodyText::Text(text) => Some(text.into_owned()),
-            BodyText::Absent | BodyText::Unavailable => None,
+            BodyText::Text(text) => BodyText::Text(Cow::Owned(text.into_owned())),
+            BodyText::Binary => BodyText::Binary,
+            BodyText::Absent | BodyText::Unavailable => BodyText::Unavailable,
         }
     }
 }
@@ -1001,14 +1205,13 @@ impl FlowContext for StoreContext<'_> {
         }
         let slot = usize::from(side == BodySide::Response);
         let cached = self.cache.borrow()[slot].clone();
-        let text = cached.unwrap_or_else(|| {
+        cached.unwrap_or_else(|| {
             let text = self.read_text(side, headers, body, max);
             if !self.exhausted.get() {
                 self.cache.borrow_mut()[slot] = Some(text.clone());
             }
             text
-        });
-        text.map_or(BodyText::Unavailable, |t| BodyText::Text(Cow::Owned(t)))
+        })
     }
 }
 

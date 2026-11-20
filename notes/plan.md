@@ -470,6 +470,7 @@ a b        AND                 a or b      OR          -a  /  not a      NOT    
 ```
 
 - Compiles to a predicate over a flow, and where possible to SQL so history queries stay fast. Body search uses the FTS index.
+- Text search does not look inside binary bodies (decided 2026-11-19, bn-qui): a body whose decoded bytes sniff as binary or as an image (magic number, a NUL, or more than 1 in 20 control characters; the bytes decide, not the declared type) never matches a bare word or a `body:` term, plain or regular expression. `has:body` and `size:` still count it. One function in teapot-core (`filter::eval::is_binary_body`) is the rule for the evaluator and the store's index alike.
 - On the command line `not a` is the form to use, because a leading `-` reads as a flag. `--filter '<expr>'` takes any expression, `-a` included, and the TUI filter bar accepts both.
 - The TUI offers completion for field names and for values seen in the project (hosts, tags, sessions).
 - Errors point at the offending token and suggest the nearest field.

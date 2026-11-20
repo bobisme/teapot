@@ -375,8 +375,65 @@ fn body_terms() {
 #[test]
 fn body_with_invalid_utf8_is_searched_lossily() {
     let mut f = flow();
-    f.request.body = Some(Body::complete_bytes(b"\xff\xfe needle \xc3".to_vec()));
+    f.request.body = Some(Body::complete_bytes(b"caf\xe9 \xfe needle \xc3".to_vec()));
     assert!(run("req.body:needle", &f));
+    // `\xff\xfe` is a UTF-16 byte order mark: as UTF-16 these bytes are
+    // junk with a cut character, which sniffs as binary (bn-qui).
+    f.request.body = Some(Body::complete_bytes(b"\xff\xfe needle \xc3".to_vec()));
+    assert!(!run("req.body:needle", &f));
+}
+
+#[test]
+fn binary_bodies_are_not_searched() {
+    use std::io::Write as _;
+    let mut f = flow();
+    let set = |f: &mut Flow, bytes: Vec<u8>| {
+        if let Some(r) = f.response.as_mut() {
+            r.body = Some(Body::complete_bytes(bytes));
+        }
+    };
+    // Text that would match, behind an image magic number, after a NUL, and
+    // in a control-heavy body: none of it is searched.
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend_from_slice(b" needle Stack Trace");
+    let mut nul = b"needle ".to_vec();
+    nul.push(0);
+    let control: Vec<u8> = b"needle\x01\x02\x03\x04\x05\x06".to_vec();
+    for bytes in [png.clone(), nul, control] {
+        assert!(is_binary_body(&bytes));
+        set(&mut f, bytes);
+        for q in [
+            "res.body:needle",
+            "body:needle",
+            "needle",
+            "res.body~/needle/",
+        ] {
+            assert!(!run(q, &f), "{q}");
+        }
+        assert!(run("not res.body:needle", &f));
+        // The body is still there for the terms that do not read its text.
+        assert!(run("has:body", &f));
+        assert!(run("res.size:>5", &f));
+        // URL and headers are still searched.
+        assert!(run("users", &f));
+    }
+    // Binary behind a content coding: judged on the decoded bytes.
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gz.write_all(&png).ok();
+    set(&mut f, gz.finish().unwrap_or_default());
+    if let Some(r) = f.response.as_mut() {
+        r.headers.push("Content-Encoding", "gzip");
+    }
+    assert!(!run("res.body:needle", &f));
+    // The bytes decide, not the declared type: text labelled `image/png` is
+    // searched, and the empty body is not binary.
+    let mut f = flow();
+    if let Some(r) = f.response.as_mut() {
+        r.headers.set(b"content-type", "image/png");
+    }
+    assert!(run("res.body:\"stack trace\"", &f));
+    assert!(!is_binary_body(b""));
+    assert!(!is_binary_body(b"caf\xe9 au lait"));
 }
 
 #[test]

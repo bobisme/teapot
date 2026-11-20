@@ -18,9 +18,9 @@
 use std::borrow::Cow;
 
 use teapot_core::decode::{self, Coding, Limits};
-use teapot_core::filter::eval::MAX_BODY_TEXT;
+use teapot_core::filter::eval::{MAX_BODY_TEXT, is_binary_body};
 use teapot_core::flow::Headers;
-use teapot_core::sniff::{self, Kind, SNIFF_WINDOW};
+use teapot_core::sniff::SNIFF_WINDOW;
 
 /// The destination columns of a `flows` row (all set or none, by a CHECK).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -193,13 +193,15 @@ impl BodyText {
 
 /// How many stored bytes [`body_text`] needs for a body read as is: enough
 /// for `cap` bytes of text (a character that starts before the cap is whole)
-/// and for the sniffing window. A coded body needs all of its bytes.
+/// and for the sniffing window plus one byte, so the sniffer knows whether
+/// the body goes on past its window as it does in the evaluator. A coded body
+/// needs all of its bytes.
 pub(super) const fn plain_prefix(cap: usize) -> usize {
     let need = cap.saturating_add(3);
     if need > SNIFF_WINDOW {
         need
     } else {
-        SNIFF_WINDOW
+        SNIFF_WINDOW + 1
     }
 }
 
@@ -243,8 +245,8 @@ pub(super) fn body_text(key: &str, bytes: &[u8], cap: usize) -> BodyText {
             decode_fault: fault,
         };
     }
-    let verdict = sniff::sniff(None, &decoded);
-    if matches!(verdict.kind, Kind::Binary | Kind::Image { .. }) {
+    // The filter language's own rule: such a body is never searched.
+    if is_binary_body(&decoded) {
         return BodyText {
             state: BodyState::Binary,
             text: String::new(),

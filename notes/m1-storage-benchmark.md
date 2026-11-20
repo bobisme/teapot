@@ -312,7 +312,7 @@ Proposed follow-up: profile the indexer (batch size, `flow_text` cost of 1.8 KB
 a flow) and decide whether `body:` should say "index N flows behind" in its
 answer (the status line shows `backlog_flows` already).
 
-### 3. Text search decides every binary-body flow in memory
+### 3. Text search decides every binary-body flow in memory (fixed: bn-qui)
 
 `EXPLAIN QUERY PLAN` of a body search: `MULTI-INDEX OR` of the FTS match and a
 materialised set `nc` of "flows the index does not cover", which is
@@ -323,21 +323,103 @@ nothing (4,993 for the 15-flow needle: 15 matches plus the 4,978). Each is read
 back and decided by the evaluator (50 us), which is the whole 250 to 280 ms
 warm. `login`, `header:` and `url:` pay the same through their rows (21,629
 scanned for 16,651 matches; 8,735 for 3,845). The index itself answers in
-under 1 ms. Fix options (a design call, so a bone): treat binary as covered
-when the evaluator can never match a text needle in it, or store the binary
-flag on `flows` so the evaluator skips the body read, or cache the verdict per
-body hash like the index does for text.
+under 1 ms.
 
-### 4. `host:` list 100 sorts all matches (46 to 49 ms)
+**Fix (bn-qui, lead decision: text search does not look inside bodies that
+sniff as binary).** The definition changed, in the evaluator and the store
+together:
+
+- `teapot_core::filter::eval::is_binary_body` is the one rule: the sniffer
+  classes the decoded bytes as binary or an image, judged on the bytes alone.
+  The evaluator's `inline_body_text` answers `BodyText::Binary` for such a
+  body, and a bare word or `body:` term (plain or regex) never matches inside
+  it. The indexer's `binary` state uses the same function, so "nothing in the
+  index" is now the evaluator's answer too. Filter help and plan 6.4 say so.
+- `NOT_COVERED_SQL` no longer lists `binary`; not-yet-indexed flows and
+  `partial`/`cut` bodies stay in the residual scan. `url:`, `header:` and
+  `has:cookie` use a new `BACKLOG_SQL` (watermark and `index_waiting` only),
+  since `flow_text` is written with the watermark and never depends on a body.
+- A bare word is sure for an indexed flow whose URL or headers hit, whatever
+  its bodies.
+- The `maybe` of every index-backed term is now one materialised set (hits
+  `UNION ALL` not-covered), which SQLite reads in id order: the `MULTI-INDEX
+  OR` and its `USE TEMP B-TREE FOR ORDER BY` are gone from text lists.
+- A count builds the filter's sets once (sure and unsure counted in one
+  statement over the candidates) instead of three times.
+
+Scanned is now the number of matches (0 for the absent needle, 3,845 for
+`header:authorization`, which the evaluator still decides because the index
+does not keep the name/value split). Numbers in the table below.
+
+### 4. `host:` list 100 sorts all matches (46 to 49 ms) (fixed: bn-qui)
 
 Plan: `MULTI-INDEX OR` of four index ranges on `flows_host_rev`, then `USE TEMP
 B-TREE FOR ORDER BY`, so all 30,000 or 60,000 matches are sorted to return 100.
 `status:5xx` and `time:` plans have the same temp b-tree (7 ms; 5,000
 matches). Cost grows with matches, so 1,000,000 flows would take 0.5 s.
-Not fixed: a compound index does not help an `OR` of ranges. Proposed
-follow-up: compile `host:` to one range (the exact name and its subdomains are
-two ranges only because of how the key is built) or order by `id` through the
-primary key and test the host column (this is the `sure`/`maybe` split's job).
+A compound index does not help an `OR` of ranges.
+
+**Fix (bn-qui), chosen by plan shape at run time.** Before a list ordered by
+id, the reader runs `EXPLAIN QUERY PLAN` on its statement. Plans that read in
+id order already (one index range, an index-backed set, the primary key) run
+as they are. A plan that sorts (`host:`, `status:5xx`, `time:`, `path:`, an
+`or` of such terms) first counts its candidates through the same covering
+indexes, at most `W = sqrt(limit x newest id)` (3,162 here). Fewer than `W`:
+sorting them is cheap and the planned statement runs. Otherwise the list walks
+the primary key from the cursor through a window of `W` ids with `NOT INDEXED`
+(`SEARCH flows USING INTEGER PRIMARY KEY (rowid>? AND rowid<?)`, no temp
+b-tree), stopping at the 100th match, and runs the planned statement beyond the
+window only if the page is still short. `crates/teapot-store/src/query/tests.rs`
+asserts these plans (`common_list_queries_read_rows_in_order_without_sorting_them`,
+`ordered_and_sparse_list_queries_run_as_planned`); the differential tests page
+through every example in both orders so the walk and its fallback are held to
+the evaluator. The `PLAN` lines the benchmark prints are still those of the
+planned statement, not of the walk the list runs instead.
+
+Cost of the choice: when many candidates are all older than the window, the
+walk reads `W` rows for nothing before the sort (not seen in this corpus).
+A list of everything (`limit` 100,000) is one walk over the whole table:
+`host:*.target.test` all warm 105 -> 110 ms, inside T5.
+
+### Findings 3 and 4: before and after (bn-qui)
+
+Same machine, same command (`STORE_BENCH_SEGMENT=1000
+STORE_BENCH_BODY_PERCENT=25`), same corpus (4,978 binary bodies both times),
+2026-11-19; load average 9 to 14 in both runs. Before is bn-2js's code
+(commit 050f362), after is bn-qui. ms; warm is the median of 5.
+
+| Filter | Matches | list 100 cold before / after | list 100 warm before / after | count cold before / after | count warm before / after | scanned before / after |
+|---|---|---|---|---|---|---|
+| `status:5xx` | 4,841 | 231 / 6.3 | 7.0 / 0.23 | 1.0 / 0.5 | 0.08 / 0.08 | 4,841 / 4,841 |
+| `host:api.target.test` | 30,118 | 505 / 3.0 | 45 / 0.36 | 17 / 12 | 4.9 / 2.4 | 30,118 / 30,118 |
+| `host:*.target.test` | 60,303 | 517 / 2.8 | 51 / 0.25 | 33 / 27 | 8.5 / 5.8 | 60,303 / 60,303 |
+| `time:>1s` | 4,882 | 252 / 5.4 | 8.1 / 0.22 | 1.0 / 0.5 | 0.08 / 0.08 | 4,882 / 4,882 |
+| `time:>1s time:<2s` | 3,880 | 207 / 6.7 | 6.4 / 0.30 | 0.9 / 0.5 | 0.12 / 0.11 | 3,880 / 3,880 |
+| `path:/api/v1/items/42` | 39 | 4.0 / 3.7 | 0.08 / 0.16 | 0.2 / 0.2 | 0.03 / 0.01 | 39 / 39 |
+| `header:authorization` | 3,845 | 468 / 27 | 29 / 4.9 | 1,003 / 481 | 93 / 32 | 8,735 / 3,845 |
+| `url:items/42` | 398 | 445 / 18 | 28 / 1.6 | 776 / 74 | 65 / 4.2 | 5,376 / 398 |
+| `login` | 16,651 | 636 / 135 | 51 / 23 | 1,896 / 494 | 334 / 33 | 21,629 / 16,651 |
+| `body:"zxqv-canary"` | 15 | 1,592 / 96 | 256 / 12 | 1,654 / 98 | 286 / 12 | 4,993 / 15 |
+| `body:"invalid credentials"` | 14,467 | 630 / 139 | 47 / 19 | 1,865 / 486 | 320 / 28 | 19,445 / 14,467 |
+| `body:"add to basket"` | 5,236 | 573 / 147 | 44 / 18 | 1,855 / 350 | 317 / 21 | 10,214 / 5,236 |
+| `body:"no-such-needle-anywhere"` | 0 | 1,626 / 91 | 254 / 11 | 1,627 / 89 | 252 / 12 | 4,978 / 0 |
+
+Against bn-qui's targets: text-search list 100 warm 11 to 23 ms (under 50) and
+cold 91 to 147 ms (under 500): **met**. `host:`, `status:` and `time:` list 100
+warm 0.22 to 0.36 ms (under 15): **met**, and cold 2.8 to 6.7 ms. Counts for
+text filters (reported, no bn-qui target): warm 4 to 33 ms, cold 74 to 494 ms,
+so T4 (50 ms warm, 500 ms cold) is now met for every text filter, `login`,
+`body:"invalid credentials"` and `header:authorization` cold within 4 %
+of the limit. `header:` count still decides each of its 3,845 hits in memory
+(the index has no name/value split). Every answer equalled the generator's.
+Also changed, not in the table: loading every match (`all`) of a text filter,
+warm 56 to 300 ms before and 4 to 43 ms after, cold 0.75 to 1.9 s before
+and 69 to 499 ms after (T5 now met for all of them); `type:html` count, cold
+495 -> 45 ms and warm 25 -> 11 ms (one pass over the candidates instead of
+two); `host:` `all` warm 63 -> 65 and 105 -> 110 ms (the walk, above). The
+other columns (other filters, `get`, body reads, capture) moved inside the
+run-to-run spread. An earlier after run without the count change gave the
+same list figures (text list 100 warm 13 to 22 ms, cold 108 to 166 ms).
 
 ### 5. Smaller points
 

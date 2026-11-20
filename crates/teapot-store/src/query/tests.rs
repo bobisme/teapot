@@ -305,7 +305,8 @@ fn gzip(data: &[u8]) -> Vec<u8> {
 }
 
 /// A body and the headers it needs: plain text, gzip, an unknown coding,
-/// binary, large (a blob file), truncated.
+/// binary (an image, text with a NUL, the same behind gzip), text that is
+/// not UTF-8, large (a blob file), truncated.
 fn random_body(rng: &mut Rng, headers: &mut Headers) -> Option<Body> {
     let text = rng.pick(BODIES).as_bytes().to_vec();
     let mut body = match rng.below(10) {
@@ -318,11 +319,19 @@ fn random_body(rng: &mut Rng, headers: &mut Headers) -> Option<Body> {
             headers.push("Content-Encoding", "compress");
             Body::complete_bytes(text)
         }
-        3 => {
-            let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
-            png.extend_from_slice(b" binary-only-word Hello World");
-            Body::complete_bytes(png)
-        }
+        3 => match rng.below(3) {
+            0 => {
+                let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+                png.extend_from_slice(b" binary-only-word Hello World");
+                Body::complete_bytes(png)
+            }
+            1 => Body::complete_bytes(b"Hello World\0binary-only-word login".to_vec()),
+            _ => {
+                headers.push("Content-Encoding", "gzip");
+                Body::complete_bytes(gzip(b"Hello World\0binary-only-word login"))
+            }
+        },
+        7 => Body::complete_bytes(b"caf\xe9 Hello \xff World login".to_vec()),
         4 if rng.chance(15) => {
             let mut big = b"start ".to_vec();
             big.resize(300 * 1024, b'q');
@@ -599,6 +608,65 @@ fn parse(src: &str) -> Filter {
     teapot_core::filter::parse(src).unwrap_or_else(|e| panic!("{src}: {e:?}"))
 }
 
+/// The evaluator's body reading before bn-qui: a binary body searched as
+/// lossy text like any other.
+struct Lossy;
+
+impl FlowContext for Lossy {
+    fn body_text<'a>(&'a self, flow: &'a Flow, side: BodySide, max: usize) -> BodyText<'a> {
+        match inline_body_text(flow, side, max) {
+            BodyText::Binary => {
+                let message = match side {
+                    BodySide::Request => Some((&flow.request.headers, &flow.request.body)),
+                    BodySide::Response => flow.response.as_ref().map(|r| (&r.headers, &r.body)),
+                };
+                let Some((headers, Some(body))) = message else {
+                    return BodyText::Absent;
+                };
+                let BodyRef::Bytes(bytes) = &body.content else {
+                    return BodyText::Unavailable;
+                };
+                let bytes = if headers.contains(b"content-encoding") {
+                    decode::decode_body(headers, bytes.as_bytes(), &Limits::default())
+                        .map_or_else(|_| Vec::new(), |d| d.data)
+                } else {
+                    bytes.as_bytes().to_vec()
+                };
+                BodyText::Text(Cow::Owned(String::from_utf8_lossy(&bytes).into_owned()))
+            }
+            other => other,
+        }
+    }
+}
+
+/// True when a body of `flow` is one the binary rule (bn-qui) applies to.
+fn has_binary_body(flow: &Flow) -> bool {
+    [BodySide::Request, BodySide::Response]
+        .into_iter()
+        .any(|side| inline_body_text(flow, side, MAX_BODY_TEXT) == BodyText::Binary)
+}
+
+/// The binary rule changes no answer for a flow whose bodies are not binary:
+/// there the evaluator gives what it gave before bn-qui. Returns how many
+/// flows the rule did change.
+fn same_answers_without_binary_bodies(world: &World, filter: &Filter, src: &str) -> usize {
+    let matcher = Matcher::new(filter);
+    let mut changed = 0;
+    for (id, flow) in &world.flows {
+        let now = matcher.matches_default(flow);
+        let before = matcher.matches(flow, &Lossy);
+        if has_binary_body(flow) {
+            changed += usize::from(now != before);
+        } else {
+            assert_eq!(
+                now, before,
+                "{src}: flow {id} changed without a binary body"
+            );
+        }
+    }
+    changed
+}
+
 fn all_ids(reader: &FlowReader, filter: &Filter, order: Order) -> Vec<FlowId> {
     let page = reader
         .list(
@@ -633,28 +701,37 @@ fn check(world: &World, reader: &FlowReader, src: &str, paged: bool) {
     assert_eq!(count.matched, want.len() as u64, "count of {src:?}");
     assert_eq!(count.at_most, count.matched);
     assert!(reader.connection().is_autocommit());
+    same_answers_without_binary_bodies(world, &filter, src);
     if paged {
-        let mut seen = Vec::new();
-        let mut after = None;
-        loop {
-            let page = reader
-                .list(
-                    &filter,
-                    &ListOptions {
-                        after,
-                        limit: 7,
-                        order: Order::OldestFirst,
-                        ..ListOptions::default()
-                    },
-                )
-                .expect("page");
-            seen.extend(page.flows.iter().map(|s| s.id));
-            match page.next {
-                Some(next) => after = Some(next),
-                None => break,
+        // Pages of 7 are small against the flows, so a filter SQLite would
+        // sort walks a window of ids and then runs the planned statement
+        // beyond it (`list_plan`), page after page.
+        for order in [Order::OldestFirst, Order::NewestFirst] {
+            let mut seen = Vec::new();
+            let mut after = None;
+            loop {
+                let page = reader
+                    .list(
+                        &filter,
+                        &ListOptions {
+                            after,
+                            limit: 7,
+                            order,
+                            ..ListOptions::default()
+                        },
+                    )
+                    .expect("page");
+                seen.extend(page.flows.iter().map(|s| s.id));
+                match page.next {
+                    Some(next) => after = Some(next),
+                    None => break,
+                }
             }
+            if order == Order::NewestFirst {
+                seen.reverse();
+            }
+            assert_eq!(seen, want, "paged {src:?} {order:?}");
         }
-        assert_eq!(seen, want, "paged {src:?}");
     }
 }
 
@@ -847,10 +924,27 @@ fn every_example_returns_the_evaluators_set() {
                 .is_some_and(|r| r.timing.body_done.is_some())
     }));
     for src in EXAMPLES {
-        check(&world, &reader, src, false);
+        check(&world, &reader, src, true);
     }
-    check(&world, &reader, "", true);
-    check(&world, &reader, "login or status:5xx", true);
+    // The binary rule is not vacuous here: it changes some answers.
+    let changed: usize = [
+        "body:binary-only-word",
+        "binary-only-word",
+        "login",
+        "body:hello",
+    ]
+    .iter()
+    .map(|src| same_answers_without_binary_bodies(&world, &parse(src), src))
+    .sum();
+    assert!(changed >= 3, "the binary rule changed {changed} answers");
+    assert!(
+        world
+            .flows
+            .iter()
+            .filter(|(_, f)| has_binary_body(f))
+            .count()
+            >= 5
+    );
 }
 
 /// A random filter from the grammar: terms from a vocabulary that hits what
@@ -960,6 +1054,25 @@ fn random_filters_over_random_flows_equal_the_evaluator() {
             let want = world.want(&filter);
             let got = all_ids(&reader, &filter, Order::OldestFirst);
             prop_assert_eq!(&got, &want, "filter {:?}", src);
+            same_answers_without_binary_bodies(&world, &filter, &src);
+            // A small page, which walks a window of ids when SQLite would
+            // sort (`list_plan`).
+            let page = reader
+                .list(
+                    &filter,
+                    &ListOptions {
+                        limit: 5,
+                        ..ListOptions::default()
+                    },
+                )
+                .expect("page");
+            let newest: Vec<FlowId> = want.iter().rev().take(5).copied().collect();
+            prop_assert_eq!(
+                page.flows.iter().map(|s| s.id).collect::<Vec<_>>(),
+                newest,
+                "page {:?}",
+                src
+            );
             let count = reader.count(&filter, ScanLimits::default()).expect("count");
             prop_assert!(count.complete);
             prop_assert_eq!(count.matched, want.len() as u64, "count {:?}", src);
@@ -1372,7 +1485,13 @@ fn injection_attempts_in_every_field_are_inert() {
                 continue;
             };
             let compiled = crate::filter_sql::compile(&filter);
-            let (sql, _) = list_sql(&compiled, &ListOptions::default());
+            let opts = ListOptions::default();
+            let walk = Access {
+                walk: true,
+                above: Some(1),
+                below: Some(9),
+            };
+            let (sql, _) = list_sql(&compiled, &opts, walk);
             for text in [compiled.statement_text(), sql] {
                 assert!(
                     !text.contains("zq9"),
@@ -1403,9 +1522,28 @@ fn injection_attempts_in_every_field_are_inert() {
 // ---------------------------------------------------------------------------
 // Query plans.
 
+/// The plan of the first statement a default list (a page of 100, newest
+/// first) runs for `src`, and whether it walks the primary key.
+fn first_plan(reader: &FlowReader, src: &str) -> (Vec<String>, bool) {
+    let compiled = crate::filter_sql::compile(&parse(src));
+    let opts = ListOptions::default();
+    let access = list_plan(reader.connection(), &compiled, &opts).expect("list plan")[0];
+    (explain(reader, &compiled, &opts, access), access.walk)
+}
+
 fn plan(reader: &FlowReader, src: &str) -> Vec<String> {
     let compiled = crate::filter_sql::compile(&parse(src));
-    let (sql, params) = list_sql(&compiled, &ListOptions::default());
+    let opts = ListOptions::default();
+    explain(reader, &compiled, &opts, Access::planned(&opts))
+}
+
+fn explain(
+    reader: &FlowReader,
+    compiled: &CompiledFilter,
+    opts: &ListOptions,
+    access: Access,
+) -> Vec<String> {
+    let (sql, params) = list_sql(compiled, opts, access);
     let mut stmt = reader
         .connection()
         .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
@@ -1413,7 +1551,10 @@ fn plan(reader: &FlowReader, src: &str) -> Vec<String> {
     let mut rows = bind(&mut stmt, &params).expect("plan");
     let mut out = Vec::new();
     while let Some(r) = rows.next().expect("row") {
-        out.push(r.get::<_, String>(3).expect("detail"));
+        // Lines of the statement itself, not of a set it builds, are marked.
+        let top = r.get::<_, i64>(1).expect("parent") == 0;
+        let detail = r.get::<_, String>(3).expect("detail");
+        out.push(if top { format!("^{detail}") } else { detail });
     }
     out
 }
@@ -1441,8 +1582,158 @@ fn common_filters_use_an_index_not_a_full_scan() {
         let text = plan.join("\n");
         assert!(text.contains(index), "{src}: no {index} in\n{text}");
         assert!(
-            !plan.iter().any(|line| line.starts_with("SCAN flows")),
+            !plan.iter().any(|line| line.starts_with("^SCAN flows")),
             "{src}: full scan in\n{text}"
+        );
+    }
+}
+
+/// Plans of the common list queries (bn-qui): the statement a page runs
+/// first never sorts every match before the first row (`USE TEMP B-TREE FOR
+/// ORDER BY` at the top of the plan). An `OR` of index ranges with many
+/// candidates walks the primary key in order; with few it sorts those few;
+/// an index-backed text term reads its one set in id order.
+#[test]
+fn common_list_queries_read_rows_in_order_without_sorting_them() {
+    let world = world(0x5eed_0008, 40, 0);
+    let reader = world.reader();
+    let sorts = |plan: &[String]| {
+        plan.iter()
+            .any(|l| l.starts_with("^USE TEMP B-TREE FOR ORDER BY"))
+    };
+    // Shapes SQLite would sort. A page of 2 against 40 flows walks a window
+    // of sqrt(2 * 40) = 8 ids when at least 8 flows are candidates.
+    for src in [
+        "host:api.example.com",
+        "host:*.example.com",
+        "status:5xx",
+        "status:>=400",
+        "time:>1s",
+        "time:>1s time:<5s",
+        "login or status:5xx",
+    ] {
+        assert!(
+            sorts(&plan(&reader, src)),
+            "{src}: the planned statement sorts"
+        );
+        let filter = parse(src);
+        let compiled = crate::filter_sql::compile(&filter);
+        let newest = i64::try_from(world.flows.len()).expect("n");
+        assert!(
+            candidates(
+                reader.connection(),
+                &compiled,
+                Access::planned(&ListOptions::default()),
+                99
+            )
+            .expect("candidates")
+                >= walk_window(2, newest),
+            "{src}: too few candidates to test the walk"
+        );
+        for order in [Order::NewestFirst, Order::OldestFirst] {
+            let opts = ListOptions {
+                limit: 2,
+                order,
+                ..ListOptions::default()
+            };
+            let steps = list_plan(reader.connection(), &compiled, &opts).expect("list plan");
+            assert_eq!(steps.len(), 2, "{src}: {steps:?}");
+            assert!(steps[0].walk && !steps[1].walk, "{src}: {steps:?}");
+            let window = explain(&reader, &compiled, &opts, steps[0]).join("\n");
+            assert!(
+                window.contains("^SEARCH flows USING INTEGER PRIMARY KEY (rowid>? AND rowid<?)")
+                    && !window.contains("^USE TEMP B-TREE"),
+                "{src}: {window}"
+            );
+            // Both steps together give the evaluator's page.
+            let page = reader.list(&filter, &opts).expect("list");
+            let mut want = world.want(&filter);
+            if order == Order::NewestFirst {
+                want.reverse();
+            }
+            want.truncate(2);
+            let got: Vec<FlowId> = page.flows.iter().map(|s| s.id).collect();
+            assert_eq!(got, want, "{src} {order:?}");
+        }
+    }
+}
+
+/// The other half of the plans (bn-qui): few candidates are sorted, not
+/// walked; shapes SQLite reads in order run as planned; a text term is one
+/// set read in id order.
+#[test]
+fn ordered_and_sparse_list_queries_run_as_planned() {
+    let world = world(0x5eed_0009, 40, 0);
+    let reader = world.reader();
+    let sorts = |plan: &[String]| {
+        plan.iter()
+            .any(|l| l.starts_with("^USE TEMP B-TREE FOR ORDER BY"))
+    };
+    // Few candidates: the planned statement sorts them, nothing is walked.
+    for src in ["host:nowhere.example", "path:/admin", "status:>=600"] {
+        let compiled = crate::filter_sql::compile(&parse(src));
+        let opts = ListOptions::default();
+        let steps = list_plan(reader.connection(), &compiled, &opts).expect("list plan");
+        assert_eq!(steps, [Access::planned(&opts)], "{src}");
+    }
+    // Shapes already in order: run as planned.
+    for src in [
+        "",
+        "login",
+        "body:\"stack trace\"",
+        "res.body:hello",
+        "header:authorization",
+        "url:login",
+        "has:cookie",
+        "status:404",
+        "method:post",
+        "is:replay",
+        "login status:404",
+    ] {
+        let (first, walk) = first_plan(&reader, src);
+        let text = first.join("\n");
+        assert!(!walk, "{src}: walked\n{text}");
+        assert!(!sorts(&first), "{src}: sorts\n{text}");
+        assert!(
+            !first.iter().any(|l| l.starts_with("^MULTI-INDEX OR")),
+            "{src}\n{text}"
+        );
+    }
+    // A count reads the candidates, not the table.
+    for src in ["login", "body:hello", "status:5xx", "host:api.example.com"] {
+        let compiled = crate::filter_sql::compile(&parse(src));
+        let sql = count_sql(&compiled);
+        let mut stmt = reader
+            .connection()
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("explain");
+        let mut rows = bind(&mut stmt, compiled.params()).expect("plan");
+        while let Some(r) = rows.next().expect("row") {
+            let top = r.get::<_, i64>(1).expect("parent") == 0;
+            let detail = r.get::<_, String>(3).expect("detail");
+            assert!(
+                !(top && detail.starts_with("SCAN flows")),
+                "{src}: {detail}"
+            );
+        }
+    }
+    // A text term's set holds its hits and the flows the index does not
+    // cover; `header:` and `url:` never wait on a body (bn-qui).
+    for (src, uses_nc) in [
+        ("login", true),
+        ("body:hello", true),
+        ("header:authorization", false),
+        ("url:login", false),
+        ("has:cookie", false),
+    ] {
+        let compiled = crate::filter_sql::compile(&parse(src));
+        let with = compiled.with_clause();
+        assert_eq!(with.contains(" nc AS "), uses_nc, "{src}: {with}");
+        // The backlog alone, for the URL and header index.
+        assert_eq!(
+            with.contains(" bl AS "),
+            !src.starts_with("body:"),
+            "{src}: {with}"
         );
     }
 }

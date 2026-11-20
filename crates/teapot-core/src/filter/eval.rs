@@ -55,8 +55,18 @@
 //!
 //! - [`BodyText::Absent`] (no body): false.
 //! - [`BodyText::Unavailable`] (not decodable, blob not at hand): false.
+//! - [`BodyText::Binary`] (the body sniffs as binary, see below): false.
 //! - [`BodyText::Text`]: searched; a body longer than the limit is searched up
 //!   to the limit, so text past it is never found.
+//!
+//! **Binary bodies are not searched.** A body whose decoded bytes the sniffer
+//! classes as binary or as an image ([`is_binary_body`]: magic numbers, a NUL,
+//! or more than 1 in 20 control characters in the first 64 KiB, judged on the
+//! bytes alone, not the declared `Content-Type`) never matches a bare word or a
+//! `body:` term, plain or `~/regex/`, so `not body:x` is true for it. Lossy
+//! UTF-8 of random bytes would make any short needle match somewhere, which is
+//! noise, and it lets the store's full-text index, which holds no text for such
+//! bodies, answer alone (bn-qui). `has:body` and `size:` still see the body.
 //!
 //! Evaluation is two-valued, so "unknown" is false and `not body:x` is true
 //! for a body that could not be read. A caller for which that matters (a
@@ -65,12 +75,13 @@
 //! The default context ([`DefaultContext`]) reads bodies stored inline
 //! (`BodyRef::Bytes`), undoing their content coding with the decoders'
 //! limits (bn-3tf, [`crate::decode`]), lossy as UTF-8; an unknown coding, a
-//! body that decodes to nothing, and blob references are `Unavailable`. It answers "no" to `in:scope`,
+//! body that decodes to nothing, and blob references are `Unavailable`, and a
+//! body [`is_binary_body`] classes as binary is `Binary`. It answers "no" to `in:scope`,
 //! `has:finding` and `is:noise`, and reads `session:` from the flow's
 //! annotations.
 //!
 //! The bare word searches the URL, header names and values of both messages,
-//! then both bodies, as plain text without case.
+//! then both bodies that are not binary, as plain text without case.
 
 use std::borrow::Cow;
 
@@ -107,6 +118,9 @@ pub enum BodyText<'a> {
     Absent,
     /// There is a body but its text cannot be had here.
     Unavailable,
+    /// The decoded body is binary ([`is_binary_body`]): text search does not
+    /// look inside it.
+    Binary,
     /// The decoded text.
     Text(Cow<'a, str>),
 }
@@ -143,6 +157,11 @@ pub trait FlowContext {
 
     /// Decoded text of a body, at most `max` bytes (a longer answer is cut by
     /// the evaluator). Default: [`inline_body_text`].
+    ///
+    /// An implementation that reads bodies from elsewhere answers
+    /// [`BodyText::Binary`] where [`is_binary_body`] holds for the decoded
+    /// bytes (the evaluator cannot tell from lossy text); [`inline_body_text`]
+    /// over a copy of the message does both.
     fn body_text<'a>(&'a self, flow: &'a Flow, side: BodySide, max: usize) -> BodyText<'a> {
         inline_body_text(flow, side, max)
     }
@@ -154,13 +173,35 @@ pub struct DefaultContext;
 
 impl FlowContext for DefaultContext {}
 
+/// True when text search treats a decoded body as binary and does not look
+/// inside it.
+///
+/// The sniffer ([`crate::sniff::sniff`]) classes the bytes as binary or as
+/// an image, with no declared type: the bytes alone decide, so the answer
+/// does not depend on which message headers a caller has.
+///
+/// This is the one definition: the evaluator applies it through
+/// [`inline_body_text`], and the store's indexer uses it to decide which
+/// bodies hold no text, so the index and the evaluator agree. The sniffer
+/// reads at most [`crate::sniff::SNIFF_WINDOW`] bytes and whether there are
+/// more, so a caller with a prefix of the body passes at least one byte more
+/// than the window. An empty body is not binary.
+#[must_use]
+pub fn is_binary_body(decoded: &[u8]) -> bool {
+    matches!(
+        crate::sniff::sniff(None, decoded).kind,
+        crate::sniff::Kind::Binary | crate::sniff::Kind::Image { .. }
+    )
+}
+
 /// A body that is stored inline, content-decoded, as text.
 ///
 /// At most `max` bytes of output, the other decode limits at their defaults.
 /// A decode that
 /// stops early still gives the text it produced; an unknown coding or one that
 /// produced nothing is [`BodyText::Unavailable`], as is a blob reference; no
-/// body is [`BodyText::Absent`]. Invalid UTF-8 is replaced, not refused.
+/// body is [`BodyText::Absent`]; decoded bytes that [`is_binary_body`] classes
+/// as binary are [`BodyText::Binary`]. Invalid UTF-8 is replaced, not refused.
 #[must_use]
 pub fn inline_body_text(flow: &Flow, side: BodySide, max: usize) -> BodyText<'_> {
     let (body, headers) = match side {
@@ -183,6 +224,9 @@ pub fn inline_body_text(flow: &Flow, side: BodySide, max: usize) -> BodyText<'_>
         })
     });
     if !coded {
+        if is_binary_body(bytes) {
+            return BodyText::Binary;
+        }
         let bytes = bytes.get(..max).unwrap_or(bytes);
         return BodyText::Text(String::from_utf8_lossy(bytes));
     }
@@ -191,6 +235,7 @@ pub fn inline_body_text(flow: &Flow, side: BodySide, max: usize) -> BodyText<'_>
         ..crate::decode::Limits::default()
     };
     match crate::decode::decode_body(headers, bytes, &limits) {
+        Ok(decoded) if is_binary_body(&decoded.data) => BodyText::Binary,
         Ok(decoded) if !decoded.data.is_empty() || decoded.is_complete() => BodyText::Text(
             Cow::Owned(String::from_utf8_lossy(&decoded.data).into_owned()),
         ),
@@ -665,7 +710,7 @@ fn eval_leaf<C: FlowContext + ?Sized>(leaf: &Leaf, view: &mut View<'_, C>) -> bo
                     BodyCheck::Contains(needle) => contains_fold(text.as_bytes(), needle),
                     BodyCheck::Regex(re) => re.is_match(&text),
                 },
-                BodyText::Absent | BodyText::Unavailable => false,
+                BodyText::Absent | BodyText::Unavailable | BodyText::Binary => false,
             };
             match side {
                 Side::Request => check(view.body_text(BodySide::Request)),
@@ -716,7 +761,7 @@ fn eval_text<C: FlowContext + ?Sized>(needle: &[u8], view: &mut View<'_, C>) -> 
         .into_iter()
         .any(|side| match view.body_text(side) {
             BodyText::Text(text) => contains_fold(text.as_bytes(), needle),
-            BodyText::Absent | BodyText::Unavailable => false,
+            BodyText::Absent | BodyText::Unavailable | BodyText::Binary => false,
         })
 }
 

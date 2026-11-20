@@ -48,10 +48,19 @@
 //! | `is:tls` | `https` sure; TLS facts in the connection JSON maybe | a hostile JSON shape is decided by the evaluator |
 //! | `has:response/body` | `messages` rows: exact | |
 //! | `tag:`, `session:` | `flow_tags` / `session` with `LIKE`: exact (whole value, ASCII case folded) | |
-//! | bare word, `body:` text | FTS5 (`flow_text`, `body_text`): exact on covered flows | not covered ([`crate::index::NOT_COVERED_SQL`]), needles of 1-2 characters or over 1,024 bytes, needles with a newline or U+FFFD: unknown |
-//! | `url:`, `header:`, `has:cookie` | FTS5 superset (lower-cased text) | case-sensitive or name/value structure the index does not keep: always checked in memory |
+//! | bare word, `body:` text | FTS5 (`flow_text`, `body_text`): exact on covered flows | not covered ([`crate::index::NOT_COVERED_SQL`]; for the URL and header half of a bare word only the backlog, [`crate::index::BACKLOG_SQL`]), needles of 1-2 characters or over 1,024 bytes, needles with a newline or U+FFFD: unknown |
+//! | `url:`, `header:`, `has:cookie` | FTS5 superset (lower-cased text); not covered is the backlog only, never a body | case-sensitive or name/value structure the index does not keep: always checked in memory |
 //! | any `~/regex/` | unknown (narrowed where cheap: a body regex needs a body) | SQLite has no regex |
 //! | `in:scope`, `is:noise`, `has:finding` | false, as the evaluator's context answers in M1 | M2/M3 add the columns (bn-55p seam) |
+//!
+//! # Index-backed terms are one set
+//!
+//! The `maybe` of an index-backed term is `flows.id IN m`, where `m` is one
+//! materialized set: the FTS hits and the flows the index does not cover,
+//! unioned. SQLite walks such a set in id order, so a list ordered by id
+//! reads its rows in order and stops at the page's end. Written as `hits OR
+//! not covered`, the same condition became a `MULTI-INDEX OR` that fetched
+//! and sorted every candidate row before the first page (bn-qui).
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -64,7 +73,7 @@ use teapot_core::filter::ast::{
 };
 use teapot_core::flow::{FlowState, Origin, Scheme};
 
-use crate::index::{NOT_COVERED_SQL, fts_phrase};
+use crate::index::{BACKLOG_SQL, NOT_COVERED_SQL, fts_phrase};
 
 /// The `host_rev` column value for a host: ASCII lower-cased, then reversed
 /// character by character. The writer stores it beside `host`; the compiler
@@ -293,8 +302,8 @@ impl Builder {
             return name.clone();
         }
         let body = sql(self);
-        let name = if key == "nc" {
-            "nc".to_owned()
+        let name = if matches!(key, "nc" | "bl") {
+            key.to_owned()
         } else {
             format!("s{}", self.sets.len() + 1)
         };
@@ -303,10 +312,27 @@ impl Builder {
         name
     }
 
-    /// Flows the full-text index does not cover yet (or not whole).
-    fn not_covered(&mut self) -> Sql {
-        let nc = self.set("nc", |_| NOT_COVERED_SQL.to_owned());
-        Sql::expr(format!("flows.id IN {nc}"))
+    /// The set of flows the body index does not cover yet (or not whole).
+    fn not_covered(&mut self) -> String {
+        self.set("nc", |_| NOT_COVERED_SQL.to_owned())
+    }
+
+    /// The set of flows not indexed at all yet: no URL or header text.
+    fn backlog(&mut self) -> String {
+        self.set("bl", |_| BACKLOG_SQL.to_owned())
+    }
+
+    /// The union of `sets` as one set (module docs, "Index-backed terms are
+    /// one set").
+    fn union(&mut self, sets: &[&str]) -> String {
+        let key = format!("union\0{}", sets.join("\0"));
+        self.set(&key, |_| {
+            sets.iter()
+                .map(|s| format!("SELECT * FROM {s}"))
+                .collect::<Vec<_>>()
+                // `IN` drops the repeats; `UNION` would sort every part.
+                .join(" UNION ALL ")
+        })
     }
 
     fn expr(&mut self, expr: &Expr) -> Cond {
@@ -476,39 +502,49 @@ impl Builder {
         Sql::and(parts)
     }
 
-    /// A bare word: the URL, header names and values, and both bodies.
+    /// A bare word: the URL, header names and values, and both bodies. A
+    /// URL or header hit is sure once the flow is indexed, whatever its
+    /// bodies; a body hit once its bodies are covered.
     fn text(&mut self, needle: &str) -> Cond {
         let Some(phrase) = fts_phrase(needle) else {
             return Cond::unknown();
         };
-        let hits = self.set(&format!("text\0{phrase}"), |b| {
+        let heads = self.set(&format!("flow_text\0{phrase}"), |b| {
             let p = b.param(phrase.clone());
-            format!(
-                "SELECT rowid FROM flow_text WHERE flow_text MATCH {p} \
-                 UNION SELECT l.flow_id FROM body_text AS t JOIN body_links AS l \
-                 ON l.body_id = (t.rowid >> 20) WHERE body_text MATCH {p}"
-            )
+            format!("SELECT rowid FROM flow_text WHERE flow_text MATCH {p}")
         });
-        self.indexed(&hits, reliable(needle))
-    }
-
-    /// An FTS hit set: exact on covered flows when `reliable`, a superset
-    /// otherwise; flows not covered are unknown.
-    fn indexed(&mut self, hits: &str, reliable: bool) -> Cond {
-        let hit = Sql::expr(format!("flows.id IN {hits}"));
+        let bodies = self.body_hits("", &phrase);
+        let backlog = self.backlog();
         let nc = self.not_covered();
+        let maybe = self.union(&[&heads, &bodies, &nc]);
+        let sure = if reliable(needle) {
+            Sql::or([
+                Sql::and([in_set(&heads), in_set(&backlog).not()]),
+                Sql::and([in_set(&bodies), in_set(&nc).not()]),
+            ])
+        } else {
+            Sql::False
+        };
         Cond {
-            maybe: Sql::or([hit.clone(), nc.clone()]),
-            sure: if reliable {
-                Sql::and([hit, nc.not()])
-            } else {
-                Sql::False
-            },
+            maybe: in_set(&maybe),
+            sure,
         }
     }
 
+    /// Flows with a body (of the side `kind` names) whose indexed text has
+    /// `phrase`.
+    fn body_hits(&mut self, kind: &str, phrase: &str) -> String {
+        self.set(&format!("body\0{kind}\0{phrase}"), |b| {
+            let p = b.param(phrase.to_owned());
+            format!(
+                "SELECT l.flow_id FROM body_text AS t JOIN body_links AS l \
+                 ON l.body_id = (t.rowid >> 20) WHERE body_text MATCH {p}{kind}"
+            )
+        })
+    }
+
     /// A superset from `flow_text` (a column-filtered FTS5 query): never
-    /// sure.
+    /// sure; flows not indexed yet are unknown.
     fn flow_text_superset(&mut self, query: Option<String>) -> Cond {
         let Some(query) = query else {
             return Cond::unknown();
@@ -517,7 +553,12 @@ impl Builder {
             let p = b.param(query.clone());
             format!("SELECT rowid FROM flow_text WHERE flow_text MATCH {p}")
         });
-        self.indexed(&hits, false)
+        let backlog = self.backlog();
+        let maybe = self.union(&[&hits, &backlog]);
+        Cond {
+            maybe: in_set(&maybe),
+            sure: Sql::False,
+        }
     }
 
     fn body(&mut self, side: Side, test: &BodyTest) -> Cond {
@@ -531,14 +572,17 @@ impl Builder {
                     Side::Response => " AND l.kind = 'response'",
                     Side::Either => "",
                 };
-                let hits = self.set(&format!("body\0{kind}\0{phrase}"), |b| {
-                    let p = b.param(phrase.clone());
-                    format!(
-                        "SELECT l.flow_id FROM body_text AS t JOIN body_links AS l \
-                         ON l.body_id = (t.rowid >> 20) WHERE body_text MATCH {p}{kind}"
-                    )
-                });
-                self.indexed(&hits, reliable(needle))
+                let hits = self.body_hits(kind, &phrase);
+                let nc = self.not_covered();
+                let maybe = self.union(&[&hits, &nc]);
+                Cond {
+                    maybe: in_set(&maybe),
+                    sure: if reliable(needle) {
+                        Sql::and([in_set(&hits), in_set(&nc).not()])
+                    } else {
+                        Sql::False
+                    },
+                }
             }
             // A regular expression needs a body to look at; which bodies it
             // matches, only the evaluator knows.
@@ -789,6 +833,11 @@ impl Builder {
             )),
         }
     }
+}
+
+/// `flows.id IN set`.
+fn in_set(set: &str) -> Sql {
+    Sql::expr(format!("flows.id IN {set}"))
 }
 
 /// True when an FTS phrase match for `needle` is exactly the evaluator's
