@@ -71,6 +71,10 @@ pub struct HealthSnapshot {
     /// The pass watch (bn-5kc): checks made and the last edit judged; set
     /// by the engine, `None` in a bare snapshot or with no pass.
     pub pass_watch: Option<crate::gate::watch::WatchStatus>,
+    /// The request allocator (bn-ppz): the `requests` ceiling's units left,
+    /// in hand and drawn; set by the engine, `None` in a bare snapshot and
+    /// when the pass sets no `requests` ceiling.
+    pub requests: Option<crate::allocator::RequestsStatus>,
 }
 
 /// Numbers whose source is not built yet; each is `null` until its bone
@@ -308,6 +312,7 @@ impl HealthSnapshot {
             browser: None,
             stop: None,
             pass_watch: None,
+            requests: None,
         }
     }
 }
