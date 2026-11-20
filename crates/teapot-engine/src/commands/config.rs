@@ -213,6 +213,46 @@ fn edit_error(error: &ConfigError, key: &str, parts: &[String]) -> CommandError 
     load_error(error)
 }
 
+/// [`edit_error`] for a value given to `config set`, with the value taken out
+/// of the message: it is a secret argument (it may be a pasted token), and a
+/// validation message can quote it (``unknown variant `...` ``).
+fn set_error(error: &ConfigError, key: &str, parts: &[String], value: &str) -> CommandError {
+    if let ConfigError::Section { message, .. } = error
+        && unknown_field(message).is_none()
+        && let Some(message) = replace_word(message, value, "<value>")
+    {
+        return CommandError::usage("invalid-value", format!("`{key}`: {message}"))
+            .with_fix(format!("teapot config get {key}"));
+    }
+    edit_error(error, key, parts)
+}
+
+/// `text` with each whole-word occurrence of `word` (not inside a longer run
+/// of letters and digits) replaced by `with`; `None` when there is none.
+fn replace_word(text: &str, word: &str, with: &str) -> Option<String> {
+    if word.is_empty() {
+        return None;
+    }
+    let is_word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut found = false;
+    while let Some(at) = rest.find(word) {
+        let before = rest[..at].chars().last().or_else(|| out.chars().last());
+        let after = rest[at + word.len()..].chars().next();
+        out.push_str(&rest[..at]);
+        if is_word(before) || is_word(after) {
+            out.push_str(word);
+        } else {
+            out.push_str(with);
+            found = true;
+        }
+        rest = &rest[at + word.len()..];
+    }
+    out.push_str(rest);
+    found.then_some(out)
+}
+
 fn load_error(error: &ConfigError) -> CommandError {
     match error {
         ConfigError::Io { .. } => CommandError::system("config-unreadable", error.to_string()),
@@ -453,7 +493,7 @@ pub(crate) fn set(
     let Some(config) = chosen else {
         return Err(first_error.map_or_else(
             || bad_key(key, "the value was not accepted"),
-            |e| edit_error(&e, key, &parts),
+            |e| set_error(&e, key, &parts, args.value.expose()),
         ));
     };
     let value = lookup(&config, &parts).map(to_json);
@@ -834,6 +874,19 @@ mod tests {
             set(&dir, "log.level", "info").expect_err("same").reason(),
             "config-invalid"
         );
+    }
+
+    #[test]
+    fn a_refused_value_is_not_quoted_back() {
+        let (_tmp, dir) = project();
+        let err = set(&dir, "log.level", "tok-SECRET").expect_err("refused");
+        assert!(!err.message().contains("tok-SECRET"), "{}", err.message());
+        assert!(err.message().contains("<value>"), "{}", err.message());
+        assert_eq!(
+            super::replace_word("between 50 and 5, 5x", "5", "<v>").as_deref(),
+            Some("between 50 and <v>, 5x")
+        );
+        assert_eq!(super::replace_word("50", "5", "<v>"), None);
     }
 
     #[test]
