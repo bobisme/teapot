@@ -934,3 +934,6 @@
 1795146054834238	teapot-gyf0rt	itc:AQ		item.assign	bn-1rq	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:UaARPWNVzLIt3ipr_P09fk2S-9j0otKZ_IOey1EOGVY
 1795146055093321	teapot-gyf0rt	itc:AQ		item.move	bn-qui	{"state":"doing"}	blake3:kw1KFojOc1MCMrtiGeaUvo4RxeTc421vEZJArJmdQDc
 1795146055107625	teapot-gyf0rt	itc:AQ		item.assign	bn-qui	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:rVIM_WH7e88B3CilWu-FNVwH3DV8QwHxHjyS0dN019c
+1795146752914752	teapot-gyf0rt	itc:AQ		item.move	bn-nto	{"reason":"Merged c49a781; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:4OvDd8nRXYqPwIOlnWih46ObDncEbyuVjETwB42hNsY
+1795146752948716	teapot-gyf0rt	itc:AQ		item.comment	bn-nto	{"body":"Lead: accepted. Percent-encoded Host stays name-unreadable (never decoded, refused everywhere): that satisfies the intent of the criterion. pass check warns rather than refuses for typed non-canonical names: accepted."}	blake3:8OByFd9XW2nAZC85rIOHIVNKFn3c0xgUVm14KkogTAs
+1795146863585593	teapot-gyf0rt	itc:AQ		item.move	bn-2iq	{"reason":"Merged 5ad60a1; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:mfHY1fBhpdYuul0r4_dlvfBxpWUivmetG5px_hgnHwQ
