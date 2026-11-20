@@ -94,14 +94,19 @@
 //!   [`fts_phrase`] returns `None`; the query evaluates such a term in memory
 //!   over the rows the other terms selected.
 //! - **Not covered by the index; evaluate in memory** ([`NOT_COVERED_SQL`]):
-//!   flows above the watermark or in `index_waiting` (the backlog), and
-//!   bodies whose state is `partial` (being written), `cut` (text beyond
-//!   [`IndexerConfig::max_body_text`]; never with the default cap, which is
-//!   the evaluator's own 20 MiB limit) or `binary`. The evaluator searches
-//!   binary bodies as lossy text; the
-//!   index does not (sniffed binary is skipped, as the bone asks), so a query
-//!   that must equal the evaluator scans those bodies. `unavailable` and
-//!   `unreadable` bodies have no text to the evaluator either: nothing to scan.
+//!   flows above the watermark or in `index_waiting` (the backlog,
+//!   [`BACKLOG_SQL`]), and bodies whose state is `partial` (being written) or
+//!   `cut` (text beyond [`IndexerConfig::max_body_text`]; never with the
+//!   default cap, which is the evaluator's own 20 MiB limit). A `binary` body
+//!   is covered: the indexer and the evaluator use the same rule
+//!   (`teapot_core::filter::eval::is_binary_body`), and the evaluator never
+//!   searches such a body, so "no text in the index" is its answer too
+//!   (bn-qui). `unavailable` and `unreadable` bodies have no text to the
+//!   evaluator either: nothing to scan.
+//! - **URL and header text** (`flow_text`) is written in the batch that moves
+//!   the watermark past the flow (or takes it out of `index_waiting`), so for
+//!   `url:`, `header:` and `has:cookie` only the backlog ([`BACKLOG_SQL`]) is
+//!   not covered, whatever state the flow's bodies are in.
 //! - A needle that contains a newline, or U+FFFD where the stored bytes were
 //!   not UTF-8, can match the index where the evaluator does not (fields are
 //!   joined by newlines; invalid bytes are replaced): such a needle needs the
@@ -174,14 +179,32 @@ pub const DEFAULT_MAX_BODY_TEXT: usize = MAX_BODY_TEXT;
 /// `body_text` rowids are `body id << CHUNK_SHIFT | chunk number`.
 const CHUNK_SHIFT: u32 = 20;
 
-/// Flows the query must evaluate in memory because the index does not cover
-/// them (module docs, "What a query can rely on"): the backlog, and flows
-/// with a `cut` or `binary` body. One column, `flow_id`.
-pub const NOT_COVERED_SQL: &str = "\
-SELECT id AS flow_id FROM flows WHERE id > (SELECT watermark FROM index_state)
-UNION SELECT flow_id FROM index_waiting
+/// The backlog as SQL text (one column, `flow_id`); a macro so that
+/// [`NOT_COVERED_SQL`] can be built from it with `concat!`.
+macro_rules! backlog_sql {
+    () => {
+        "SELECT id AS flow_id FROM flows WHERE id > (SELECT watermark FROM index_state)
+UNION SELECT flow_id FROM index_waiting"
+    };
+}
+
+/// Flows the indexer has not indexed yet. One column, `flow_id`.
+///
+/// Above the watermark, or waiting for a live flow to end: their URL and
+/// header text is not in `flow_text` (module docs, "What a query can rely
+/// on").
+pub const BACKLOG_SQL: &str = backlog_sql!();
+
+/// Flows a body search must evaluate in memory. One column, `flow_id`.
+///
+/// The index does not cover them (module docs, "What a query can rely on"):
+/// the backlog, and flows with a `partial` or `cut` body.
+pub const NOT_COVERED_SQL: &str = concat!(
+    backlog_sql!(),
+    "
 UNION SELECT l.flow_id FROM body_links AS l JOIN body_index AS b ON b.id = l.body_id
-      WHERE b.state IN ('partial', 'cut', 'binary')";
+      WHERE b.state IN ('partial', 'cut')"
+);
 
 /// The indexer's settings. The defaults suit an engine; tests shrink them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

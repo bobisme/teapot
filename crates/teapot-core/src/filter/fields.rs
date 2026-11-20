@@ -119,7 +119,9 @@ pub const NAME_RULES: TextRules = TextRules {
 pub const HEADER_VALUE_IGNORE_CASE: bool = true;
 
 /// Plain text in `body:`, and bare words anywhere, is a substring compared
-/// without ASCII case. Regular expressions use their own `i` flag.
+/// without ASCII case. Regular expressions use their own `i` flag. Neither
+/// looks inside a body that sniffs as binary
+/// ([`is_binary_body`](super::eval::is_binary_body)).
 pub const BODY_IGNORE_CASE: bool = true;
 
 /// Matching rules for a text field. Case rules apply to globs, regular
@@ -309,10 +311,18 @@ pub static FIELDS: &[FieldInfo] = &[
     body(
         "body",
         Side::Either,
-        "request or response body contains text",
+        "request or response body contains text (bodies that sniff as binary are not searched)",
     ),
-    body("req.body", Side::Request, "request body contains text"),
-    body("res.body", Side::Response, "response body contains text"),
+    body(
+        "req.body",
+        Side::Request,
+        "request body contains text (not searched when it sniffs as binary)",
+    ),
+    body(
+        "res.body",
+        Side::Response,
+        "response body contains text (not searched when it sniffs as binary)",
+    ),
     field(
         "is",
         FieldKind::Is,

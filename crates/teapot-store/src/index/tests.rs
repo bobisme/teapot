@@ -654,7 +654,8 @@ fn binary_bodies_are_not_indexed_as_text() {
     assert_eq!(state, "binary");
     assert_eq!(count(&conn, "SELECT count(*) FROM body_text_docsize"), 0);
     assert_eq!(indexer.status().binary_bodies, 1);
-    // The query must scan it to equal the evaluator.
+    // The evaluator does not search a binary body either (bn-qui), so the
+    // index covers it and no query reads it back.
     let not_covered: i64 = conn
         .query_row(
             &format!("SELECT count(*) FROM ({NOT_COVERED_SQL})"),
@@ -662,7 +663,7 @@ fn binary_bodies_are_not_indexed_as_text() {
             |r| r.get(0),
         )
         .expect("count");
-    assert_eq!(not_covered, 1);
+    assert_eq!(not_covered, 0);
     let _ = image;
     drop(indexer);
     drop(writer);
