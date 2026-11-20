@@ -112,6 +112,14 @@ impl CommandClient for Store {
         call: &Call,
         _items: &mut (dyn ItemSink + Send),
     ) -> Result<Envelope, CommandError> {
+        // bn-2un: the message pane fetches the selected flow; not this fake's
+        // business.
+        if call.command == "flows.show" {
+            return Err(CommandError::usage(
+                "no-such-flow",
+                "this fake answers flows.list only",
+            ));
+        }
         self.calls.lock().expect("lock").push(call.clone());
         let args: FlowsListArgs =
             serde_json::from_value(call.args.clone()).expect("flows.list args");

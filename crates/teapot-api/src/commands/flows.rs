@@ -390,6 +390,34 @@ pub struct FlowDetail {
     /// `captured` is 0 and `omitted` says why when there is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_body_info: Option<BodyInfo>,
+    /// `relayed` (from a client, changed by nothing) or `originated` (sent
+    /// on teapot's account, or a relayed request teapot edited).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<String>,
+    /// The request line and headers as written upstream, when they differ
+    /// from what the client sent (the next-hop rewrite, or an edit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_sent_head: Option<String>,
+    /// The request body as written upstream, as text, when it differs from
+    /// the client's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_sent_body: Option<String>,
+    /// About the request body as written upstream, when it differs from the
+    /// client's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_sent_body_info: Option<BodyInfo>,
+    /// The status line and headers as written to the client, when they
+    /// differ from what the server sent (an edit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_sent_head: Option<String>,
+    /// The response body as written to the client, as text, when it differs
+    /// from the server's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_sent_body: Option<String>,
+    /// About the response body as written to the client, when it differs
+    /// from the server's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_sent_body_info: Option<BodyInfo>,
 }
 
 /// The fields of [`FlowDetail`] text shows, in order; the `*_info` objects

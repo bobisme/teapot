@@ -950,6 +950,13 @@ fn summary_detail(flow: &Flow, id: FlowId, selector: Selector) -> FlowDetail {
         response_body: None,
         response_body_base64: None,
         response_body_info: None,
+        provenance: Some(flow.provenance.as_str().to_owned()),
+        request_sent_head: None,
+        request_sent_body: None,
+        request_sent_body_info: None,
+        response_sent_head: None,
+        response_sent_body: None,
+        response_sent_body_info: None,
     }
 }
 
@@ -978,6 +985,90 @@ fn check_max_body(args: &FlowsShowArgs) -> Result<(), CommandError> {
         )));
     }
     Ok(())
+}
+
+/// The forms `flows show` adds for what teapot wrote (bn-2un): the request
+/// as sent upstream and the response as sent to the client, each part only
+/// where it differs from what was received. Adds to `advice`; returns
+/// whether a head was cut.
+fn sent_forms(
+    reader: &FlowReader,
+    flow: &Flow,
+    id: FlowId,
+    args: &FlowsShowArgs,
+    detail: &mut FlowDetail,
+    advice: &mut Vec<Advice>,
+) -> Result<bool, CommandError> {
+    let heads = matches!(
+        args.part,
+        Part::All | Part::Request | Part::Response | Part::Headers
+    );
+    let bodies = matches!(
+        args.part,
+        Part::All | Part::Request | Part::Response | Part::Body
+    );
+    let want_request = !matches!(args.part, Part::Response);
+    let want_response = !matches!(args.part, Part::Request);
+    let mut head_cut = false;
+    if want_request && let Some(sent) = &flow.request_sent {
+        if heads {
+            let head = head_text(request_first_line(sent), &sent.headers, &mut head_cut);
+            if detail.request_head.as_ref() != Some(&head) {
+                detail.request_sent_head = Some(head);
+            }
+        }
+        if bodies
+            && let Some(body) = &sent.body
+            && flow.request.body.as_ref().map(|b| &b.content) != Some(&body.content)
+        {
+            let v = body_view(
+                reader,
+                id,
+                MessageKind::RequestSent,
+                &sent.headers,
+                body,
+                args,
+            )?;
+            detail.request_sent_body = v.text;
+            detail.request_sent_body_info = Some(v.info);
+            advice.extend(v.advice);
+        }
+    }
+    if want_response
+        && let Some(sent) = &flow.response_sent
+        && let Some(received) = &flow.response
+    {
+        if heads {
+            let first = response_first_line(sent);
+            let head = head_text(first, &sent.headers, &mut head_cut);
+            let mut ignored = false;
+            let got = head_text(
+                response_first_line(received),
+                &received.headers,
+                &mut ignored,
+            );
+            if got != head {
+                detail.response_sent_head = Some(head);
+            }
+        }
+        if bodies
+            && let Some(body) = &sent.body
+            && received.body.as_ref().map(|b| &b.content) != Some(&body.content)
+        {
+            let v = body_view(
+                reader,
+                id,
+                MessageKind::ResponseSent,
+                &sent.headers,
+                body,
+                args,
+            )?;
+            detail.response_sent_body = v.text;
+            detail.response_sent_body_info = Some(v.info);
+            advice.extend(v.advice);
+        }
+    }
+    Ok(head_cut)
 }
 
 fn show(ctx: &impl ProjectCtx, args: &FlowsShowArgs) -> Result<Reply<FlowDetail>, CommandError> {
@@ -1028,6 +1119,9 @@ fn show(ctx: &impl ProjectCtx, args: &FlowsShowArgs) -> Result<Reply<FlowDetail>
         detail.request_body_info = Some(v.info);
         advice.extend(v.advice);
     }
+    // bn-2un: what went upstream (or back to the client), where it differs.
+    let sent_cut = sent_forms(&reader, &flow, id, args, &mut detail, &mut advice)?;
+    head_cut |= sent_cut;
     if let Some(response) = &flow.response {
         if want_response && heads {
             detail.response_head = Some(head_text(

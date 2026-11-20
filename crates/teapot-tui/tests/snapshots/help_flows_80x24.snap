@@ -1,6 +1,6 @@
  teapot  proxy ?  intercept -  session -
  ┌Help────────────────────────────────────────────────────────────────────────┐
- │ Keys                                                                       │
+ │ Keys                                                                       │N
  │ q         Quit teapot                                                      │
  │ Ctrl+c    Quit teapot                                                      │
  │ Ctrl+x    Stop every job and send teapot started                           │

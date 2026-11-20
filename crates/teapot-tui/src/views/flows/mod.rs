@@ -16,9 +16,11 @@
 //! - [`App::flows_mut`] then [`table::FlowTable::set_scope`]: the scope rows
 //!   are coloured by (bn-2to, bn-1nb).
 //!
-//! bn-2un adds the message pane here (one line, in `draw`).
+//! The message pane (bn-2un, [`message`]) draws in the right half and
+//! follows the selection: everything here that can move the selection
+//! returns the pane's fetch ([`message::follow`]).
 //!
-//! Owner: bn-3gx.
+//! Owner: bn-3gx; bn-2un since bn-3gx merged.
 
 pub mod body;
 pub mod copy;
@@ -33,8 +35,9 @@ use std::cell::Cell;
 use crate::app::{App, Msg};
 use crate::bridge::store::{Row, ViewStore};
 use crate::render_backend::hit::DividerDrag;
-use crate::render_backend::{Cmd, Direction, Line, Mouse, Rect, Role, Span, Split, Surface};
+use crate::render_backend::{Cmd, Direction, Mouse, Rect, Role, Split, Surface};
 
+use self::message::MessagePane;
 use self::table::FlowTable;
 
 /// Hit target of the divider between the table and the message pane.
@@ -44,6 +47,8 @@ pub const DIVIDER: &str = "flows.divider";
 #[derive(Debug)]
 pub struct FlowsView {
     table: FlowTable,
+    /// The message pane on the right (bn-2un).
+    pub(crate) message: MessagePane,
     split: Split,
     drag: DividerDrag,
     /// The area the split was laid out in last frame (for the drag).
@@ -63,6 +68,7 @@ impl FlowsView {
     pub fn new() -> Self {
         Self {
             table: FlowTable::new(),
+            message: MessagePane::default(),
             split: Split::new(Direction::Horizontal, 60),
             drag: DividerDrag::default(),
             area: Cell::new(Rect::default()),
@@ -89,32 +95,9 @@ impl FlowsView {
             surface.print(areas.divider.x, y, "│", Role::Border.style());
         }
         surface.record_hit(areas.divider, DIVIDER, 0);
-        // bn-2un: the message pane draws in `areas.second`; until then, the
-        // selected flow's request line.
-        self.draw_selected(surface, areas.second, store);
-    }
-
-    fn draw_selected(&self, surface: &mut Surface<'_, '_>, area: Rect, store: &ViewStore) {
-        let line = self.table.selected_row(store).map_or_else(
-            || Line::from_spans([Span::role("No flow selected", Role::Muted)]),
-            |row| {
-                let url = format!(
-                    "{}://{}{}",
-                    row.scheme.as_deref().unwrap_or("?"),
-                    row.host.as_deref().unwrap_or("?"),
-                    row.path.as_deref().unwrap_or(""),
-                );
-                Line::from_spans([
-                    Span::role(format!("#{} ", row.id), Role::Muted),
-                    Span::role(
-                        format!("{} ", row.method.as_deref().unwrap_or("")),
-                        Role::Header,
-                    ),
-                    Span::raw(url.chars().filter(|c| !c.is_control()).collect::<String>()),
-                ])
-            },
-        );
-        surface.line(area, &line);
+        // bn-2un: the message pane.
+        let selected = self.table.selected_row(store);
+        self.message.draw(surface, areas.second, selected.as_ref());
     }
 }
 
@@ -124,20 +107,28 @@ fn with_table<R>(app: &mut App, f: impl FnOnce(&mut FlowTable, &ViewStore) -> R)
     bridge.with_store(|store| f(&mut flows.table, store))
 }
 
-/// The Dirty slot: take in the rows the bridge reported.
-pub(crate) fn on_dirty(app: &mut App) {
+/// The Dirty slot: take in the rows the bridge reported; the message pane
+/// follows a selection that moved.
+pub(crate) fn on_dirty(app: &mut App) -> Cmd<Msg> {
     with_table(app, FlowTable::sync);
+    message::follow(app)
 }
 
-/// The mouse slot: the divider drag, then the table. True if the event was
-/// the view's.
-pub(crate) fn on_mouse(app: &mut App, mouse: &Mouse) -> bool {
+/// The mouse slot: the divider drag, the message pane, then the table; the
+/// message pane follows a selection a click moved.
+pub(crate) fn on_mouse(app: &mut App, mouse: &Mouse) -> Cmd<Msg> {
     let area = app.flows.area.get();
     let FlowsView { split, drag, .. } = &mut app.flows;
     if drag.handle(mouse, DIVIDER, split, area) {
-        return true;
+        return Cmd::None;
     }
-    with_table(app, |table, store| table.on_mouse(store, mouse))
+    if message::on_mouse(app, mouse) {
+        return Cmd::None;
+    }
+    if with_table(app, |table, store| table.on_mouse(store, mouse)) {
+        return message::follow(app);
+    }
+    Cmd::None
 }
 
 // The actions of `app/actions.rs` (context `flows`).
@@ -145,37 +136,37 @@ pub(crate) fn on_mouse(app: &mut App, mouse: &Mouse) -> bool {
 /// `j`, Down: the next flow.
 pub fn down(app: &mut App) -> Cmd<Msg> {
     with_table(app, |t, s| t.move_by(s, 1));
-    Cmd::None
+    message::follow(app)
 }
 
 /// `k`, Up: the previous flow.
 pub fn up(app: &mut App) -> Cmd<Msg> {
     with_table(app, |t, s| t.move_by(s, -1));
-    Cmd::None
+    message::follow(app)
 }
 
 /// `PageDown`: a page down.
 pub fn page_down(app: &mut App) -> Cmd<Msg> {
     with_table(app, |t, s| t.page(s, 1));
-    Cmd::None
+    message::follow(app)
 }
 
 /// `PageUp`: a page up.
 pub fn page_up(app: &mut App) -> Cmd<Msg> {
     with_table(app, |t, s| t.page(s, -1));
-    Cmd::None
+    message::follow(app)
 }
 
 /// Home, `g g`: the first flow.
 pub fn first(app: &mut App) -> Cmd<Msg> {
     with_table(app, FlowTable::first);
-    Cmd::None
+    message::follow(app)
 }
 
 /// End, `G`: the newest flow, and follow new ones.
 pub fn last(app: &mut App) -> Cmd<Msg> {
     with_table(app, FlowTable::last);
-    Cmd::None
+    message::follow(app)
 }
 
 /// Space: mark or unmark the selected flow.
@@ -187,13 +178,13 @@ pub fn mark(app: &mut App) -> Cmd<Msg> {
 /// `o`: sort by the next key.
 pub fn sort_next(app: &mut App) -> Cmd<Msg> {
     with_table(app, |t, s| t.set_sort(s, t.sort().next()));
-    Cmd::None
+    message::follow(app)
 }
 
 /// `O`: reverse the sort.
 pub fn sort_reverse(app: &mut App) -> Cmd<Msg> {
     with_table(app, |t, s| t.set_sort(s, t.sort().reversed()));
-    Cmd::None
+    message::follow(app)
 }
 
 impl App {

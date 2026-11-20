@@ -295,7 +295,57 @@ pub const ACTIONS: &[ActionDef] = &[
         .hint("reverse")
         .help("Reverse the sort order"),
     // bn-2un: HTTP message view.
-
+    ActionDef::ui("message.next-tab", crate::views::flows::message::next_tab)
+        .keys(&[(FLOWS, "Tab")])
+        .hint("tab")
+        .help("Show the next message tab (Request, Response, Timing, Notes)"),
+    ActionDef::ui("message.prev-tab", crate::views::flows::message::prev_tab)
+        .keys(&[(FLOWS, "BackTab")])
+        .hint("tab")
+        .help("Show the previous message tab"),
+    ActionDef::ui(
+        "message.scroll-down",
+        crate::views::flows::message::scroll_down,
+    )
+    .keys(&[(FLOWS, "J")])
+    .hint("scroll")
+    .help("Scroll the message a line down"),
+    ActionDef::ui("message.scroll-up", crate::views::flows::message::scroll_up)
+        .keys(&[(FLOWS, "K")])
+        .hint("scroll")
+        .help("Scroll the message a line up"),
+    ActionDef::ui(
+        "message.half-page-down",
+        crate::views::flows::message::half_page_down,
+    )
+    .keys(&[(FLOWS, "Ctrl+d")])
+    .hint("scroll")
+    .help("Scroll the message half a page down"),
+    ActionDef::ui(
+        "message.half-page-up",
+        crate::views::flows::message::half_page_up,
+    )
+    .keys(&[(FLOWS, "Ctrl+u")])
+    .hint("scroll")
+    .help("Scroll the message half a page up"),
+    ActionDef::ui("message.form", crate::views::flows::message::toggle_form)
+        .keys(&[(FLOWS, "u")])
+        .hint("upstream")
+        .help("Show the other form: as received, or as sent upstream / to the client"),
+    ActionDef::ui("message.fold", crate::views::flows::message::fold)
+        .keys(&[(FLOWS, "z")])
+        .hint("fold")
+        .help("Fold or unfold the first JSON object or array on screen"),
+    ActionDef::ui("message.fold-all", crate::views::flows::message::fold_all)
+        .keys(&[(FLOWS, "Z")])
+        .hint("fold all")
+        .help("Fold every JSON object and array, or unfold them all"),
+    ActionDef::ui(
+        crate::views::flows::message::REFRESH,
+        crate::views::flows::message::refresh,
+    )
+    .hint("reload")
+    .help("Take in the flow the message pane fetched"),
     // bn-1ti: hex view, large bodies, OSC 52.
 
     // bn-3lf: diff view.
