@@ -724,6 +724,18 @@ fn capture_advice(id: FlowId, side: &str, body: &Body) -> Vec<Advice> {
                 body.captured_len
             ),
         )),
+        // bn-2xer: read while it streams.
+        Completeness::Partial => advice.push(
+            Advice::new(
+                AdviceLevel::Info,
+                "body-partial",
+                format!(
+                    "flow {id}: the {side} body is still arriving: {} bytes so far",
+                    body.captured_len
+                ),
+            )
+            .with_command(format!("teapot flows show {id} --part {side}")),
+        ),
     }
     advice
 }
@@ -1052,7 +1064,7 @@ fn sent_forms(
         }
         if bodies
             && let Some(body) = &sent.body
-            && flow.request.body.as_ref().map(|b| &b.content) != Some(&body.content)
+            && !same_body(flow.request.body.as_ref(), body)
         {
             let v = body_view(
                 reader,
@@ -1087,7 +1099,7 @@ fn sent_forms(
         }
         if bodies
             && let Some(body) = &sent.body
-            && received.body.as_ref().map(|b| &b.content) != Some(&body.content)
+            && !same_body(received.body.as_ref(), body)
         {
             let v = body_view(
                 reader,
@@ -1104,6 +1116,33 @@ fn sent_forms(
         }
     }
     Ok(head_cut)
+}
+
+/// Whether teapot's form of a body (`sent`) is the one it received: the
+/// same stored bytes, or (bn-2xer) a body still arriving. A streamed body is
+/// written to both forms from the same bytes, but each form's pieces are
+/// committed on their own, so a live read can find one a piece ahead of the
+/// other (or already stored whole): a prefix of the other, never a change.
+fn same_body(received: Option<&Body>, sent: &Body) -> bool {
+    let Some(received) = received else {
+        return false;
+    };
+    if received.content == sent.content {
+        return true;
+    }
+    let live = |b: &Body| b.completeness == Completeness::Partial;
+    if !live(received) && !live(sent) {
+        return false;
+    }
+    match (&received.content, &sent.content) {
+        (BodyRef::Bytes(a), BodyRef::Bytes(b)) => {
+            let (a, b) = (a.as_bytes(), b.as_bytes());
+            a.starts_with(b) || b.starts_with(a)
+        }
+        // One form already stored whole, the other still in pieces: the
+        // same stream, a commit apart.
+        _ => true,
+    }
 }
 
 /// Says which body is which when teapot changed a message, so the client's

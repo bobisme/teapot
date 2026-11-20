@@ -34,6 +34,10 @@ name_enum! {
         Truncated = "truncated",
         /// The body ended early: the peer closed or reset, or teapot stopped.
         Interrupted = "interrupted",
+        /// The body is still arriving: the bytes are what the store had
+        /// committed when it was read (bn-2xer). Only ever read back, never
+        /// stored: when the body ends it is one of the others.
+        Partial = "partial",
     }
 }
 

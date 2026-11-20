@@ -216,11 +216,13 @@ impl World {
     /// A step of a recipe or an example, as it runs here: the names of the
     /// docs become this world's origin and `id` the flow the docs call 412.
     fn rewrite(&self, line: &str, id: &str) -> String {
-        line.replace("https://app.example.test", &format!("http://{}", self.addr))
+        // The flow number first: afterwards the line holds this world's
+        // port, which may itself contain "412".
+        line.replace("412", id)
+            .replace("https://app.example.test", &format!("http://{}", self.addr))
             .replace("app.example.test:443", &self.addr.to_string())
             .replace("app.example.test", "127.0.0.1")
             .replace("app.example.com", "127.0.0.1")
-            .replace("412", id)
     }
 
     /// The argument vector of a documented command line, rewritten.

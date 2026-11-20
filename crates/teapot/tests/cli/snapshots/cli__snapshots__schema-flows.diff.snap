@@ -456,7 +456,8 @@ expression: pretty(schema)
         "enum": [
           "complete",
           "truncated",
-          "interrupted"
+          "interrupted",
+          "partial"
         ],
         "type": "string"
       },
@@ -814,6 +815,11 @@ expression: pretty(schema)
           {
             "const": "interrupted",
             "description": "The body ended early.",
+            "type": "string"
+          },
+          {
+            "const": "partial",
+            "description": "The body is still arriving: only what was stored so far (bn-2xer).",
             "type": "string"
           },
           {

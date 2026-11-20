@@ -169,6 +169,109 @@ fn flows_left_live_or_intercepted_become_interrupted() {
             "interrupted"
         ]
     );
+    // bn-2xer: a recovered flow says why it ended.
+    let errors: Vec<Option<String>> = fx
+        .conn
+        .prepare("SELECT error FROM flows ORDER BY id")
+        .expect("prepare")
+        .query_map([], |r| r.get(0))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows");
+    let stopped = Some(ENGINE_STOPPED.to_owned());
+    assert_eq!(
+        errors,
+        [stopped.clone(), stopped.clone(), None, None, stopped]
+    );
+}
+
+/// A message row with a head and no body, for piece tests.
+fn insert_message(conn: &Connection, flow: i64, kind: &str, observed: Option<i64>) -> i64 {
+    conn.execute(
+        "INSERT INTO messages (flow_id, kind, headers, raw_head, started_at, body_observed) \
+         VALUES (?1, ?2, x'00', x'', 1, ?3)",
+        (flow, kind, observed),
+    )
+    .expect("message");
+    conn.last_insert_rowid()
+}
+
+/// Acceptance (bn-2xer): the committed pieces of bodies that never ended
+/// become interrupted bodies (inline or file), with the observed length the
+/// writer last recorded, and the pieces go; a body whose only piece is empty
+/// is an empty interrupted body. Running recovery again finds nothing.
+#[test]
+fn pieces_of_unended_bodies_become_interrupted_bodies() {
+    let mut fx = Fixture::new(config());
+    fx.conn
+        .execute(
+            "INSERT INTO flows (state, origin, provenance, started_at) VALUES ('live', 'proxy', 'relayed', 1)",
+            [],
+        )
+        .expect("flow");
+    let flow = fx.conn.last_insert_rowid();
+    let request = insert_message(&fx.conn, flow, "request", None);
+    let response = insert_message(&fx.conn, flow, "response", Some(500_000));
+    // Over the default inline limit, which recovery stores with.
+    let big = pattern(300 * 1024, 9);
+    let pieces: [(i64, i64, &[u8]); 4] = [
+        (request, 0, b""),
+        (response, 0, b"data: one\n\n"),
+        (response, 1, &big),
+        (response, 2, b"tail"),
+    ];
+    for (message, seq, bytes) in pieces {
+        fx.conn
+            .execute(
+                "INSERT INTO body_pieces (message_id, seq, bytes) VALUES (?1, ?2, ?3)",
+                (message, seq, bytes),
+            )
+            .expect("piece");
+    }
+    fx.restart();
+    let report = recover(&fx.dir, fx.lock()).expect("recover");
+    assert_eq!(report.bodies_kept, 2, "{report:?}");
+    assert_eq!(report.flows_interrupted, 1, "{report:?}");
+    let again = recover(&fx.dir, fx.lock()).expect("again");
+    assert!(again.is_clean(), "{again:?}");
+
+    let row = |kind: &str| -> (Vec<u8>, i64, i64, String, String) {
+        fx.conn
+            .query_row(
+                "SELECT body_hash, body_captured, body_observed, body_completeness, \
+                 body_delivery FROM messages WHERE kind = ?1",
+                [kind],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .expect("row")
+    };
+    let mut want = b"data: one\n\n".to_vec();
+    want.extend_from_slice(&big);
+    want.extend_from_slice(b"tail");
+    let (hash, captured, observed, completeness, delivery) = row("response");
+    let hash = BodyHash(hash.try_into().expect("32 bytes"));
+    assert_eq!(fx.read(&hash, Verify::Rehash).expect("blob"), want);
+    assert!(fx.store.path_of(&hash).is_file(), "stored as a file");
+    assert_eq!(captured, i64::try_from(want.len()).expect("small"));
+    assert_eq!(observed, 500_000, "the length seen so far is kept");
+    assert_eq!(
+        (completeness.as_str(), delivery.as_str()),
+        ("interrupted", "streamed")
+    );
+    let (hash, captured, observed, completeness, _) = row("request");
+    let hash = BodyHash(hash.try_into().expect("32 bytes"));
+    assert_eq!(fx.read(&hash, Verify::Rehash).expect("blob"), b"");
+    assert_eq!((captured, observed), (0, 0));
+    assert_eq!(completeness, "interrupted");
+    let (left, response_size, request_size): (i64, i64, i64) = fx
+        .conn
+        .query_row(
+            "SELECT (SELECT count(*) FROM body_pieces), res_size, req_size FROM flows",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .expect("row");
+    assert_eq!((left, response_size, request_size), (0, 500_000, 0));
 }
 
 #[test]

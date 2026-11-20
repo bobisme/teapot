@@ -128,6 +128,11 @@ fn completeness(info: &BodyInfo) -> Vec<Pieces> {
             "INTERRUPTED after {} bytes: not the whole body",
             grouped(info.observed.unwrap_or(info.captured))
         ))),
+        // bn-2xer: read while it streams.
+        "partial" => out.push(warning(format!(
+            "LIVE: {} bytes so far, still arriving: not the whole body",
+            grouped(info.observed.unwrap_or(info.captured).max(info.captured))
+        ))),
         "complete" | "none" => {}
         other => out.push(warning(format!(
             "capture {}: maybe not the whole body",
@@ -618,6 +623,15 @@ mod tests {
             assert!(notes.contains("not the whole body"), "{notes}");
             assert!(notes.contains(&capture.to_ascii_uppercase()), "{notes}");
         }
+        // bn-2xer: a body read while it streams.
+        let mut live = info("text");
+        live.capture = "partial".to_owned();
+        live.whole = false;
+        live.captured = 3;
+        live.observed = Some(3);
+        let notes = text(&render(Some("abc"), Some(&live)).notes).join("\n");
+        assert!(notes.contains("LIVE: 3 bytes so far"), "{notes}");
+        assert!(notes.contains("not the whole body"), "{notes}");
         let mut cut = info("text");
         cut.whole = false;
         cut.shown = 4;

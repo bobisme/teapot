@@ -737,6 +737,8 @@ impl FlowReader {
 
     /// The body of one message of flow `id`, bounded, decoded on request.
     /// `None` when the flow or message does not exist or has no body section.
+    /// A body still arriving is read up to the last commit, with completeness
+    /// [`Completeness::Partial`] (bn-2xer).
     ///
     /// # Errors
     ///
@@ -780,30 +782,21 @@ impl FlowReader {
         let tx = self.conn.unchecked_transaction()?;
         let row: Option<BodyRow> = tx
             .prepare_cached(
-                "SELECT headers, body_hash, body_captured, body_completeness FROM messages \
+                "SELECT headers, body_hash, body_captured, body_completeness, id FROM messages \
                  WHERE flow_id = ?1 AND kind = ?2",
             )?
             .query_row((rowid, kind.as_str()), |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
             })
             .optional()?;
-        let Some((headers, Some(hash), captured, completeness)) = row else {
+        let Some((headers, hash, captured, completeness, message)) = row else {
             return Ok(None);
         };
         let unreadable = |what: &str| QueryError::Unreadable {
             id,
             what: what.to_owned(),
         };
-        let hash = <[u8; 32]>::try_from(hash.as_slice())
-            .map(BodyHash)
-            .map_err(|_| unreadable("a body hash is not 32 bytes"))?;
-        let completeness: Completeness = completeness
-            .as_deref()
-            .unwrap_or("")
-            .parse()
-            .map_err(|_| unreadable("unknown completeness"))?;
         let headers = Headers::from_blob(&headers).map_err(|_| unreadable("header blob"))?;
-        let stored_len = u64::try_from(captured.unwrap_or(0)).unwrap_or(0);
         let coded = read.decode && headers.contains(b"content-encoding");
         // A coded body is decoded from all of its stored bytes, at most the
         // decoders' input cap (the capture limit).
@@ -812,21 +805,31 @@ impl FlowReader {
         } else {
             read.max_bytes
         };
-        let io_error = |e| BlobError::Io {
-            path: self.blobs.path_of(&hash),
-            source: e,
-        };
-        let mut raw = Vec::new();
-        let mut blob = self.blobs.open_blob(&tx, &hash, Verify::Length)?;
-        // Uncoded: the window is skipped to on disk, never read into memory.
-        let skipped = if coded || offset == 0 {
-            0
+        // Uncoded: the first `offset` bytes are skipped (a stored body on
+        // disk, a live one as its pieces are joined); coded: decoded from the
+        // start and windowed after.
+        let skip = if coded { 0 } else { offset };
+        let (raw, skipped, stored_len, completeness) = if let Some(hash) = hash {
+            self.read_stored(
+                &tx,
+                id,
+                &hash,
+                (captured, completeness.as_deref()),
+                skip,
+                want,
+            )?
         } else {
-            std::io::copy(&mut (&mut blob).take(offset), &mut std::io::sink()).map_err(io_error)?
+            // A body still arriving (bn-2xer): its committed pieces.
+            let skip = usize::try_from(skip).unwrap_or(usize::MAX);
+            let Some((mut raw, total)) =
+                load::live_pieces(&tx, id, message, want.saturating_add(skip))?
+            else {
+                return Ok(None);
+            };
+            let skipped = raw.len().min(skip);
+            raw.drain(..skipped);
+            (raw, skipped as u64, total, Completeness::Partial)
         };
-        blob.take(want as u64)
-            .read_to_end(&mut raw)
-            .map_err(io_error)?;
         tx.commit()?;
         let body = if coded {
             decoded_window(&headers, raw, read, offset, stored_len, completeness)
@@ -898,8 +901,53 @@ fn decoded_window(
     }
 }
 
-/// A message's headers, body hash, captured length and completeness.
-type BodyRow = (Vec<u8>, Option<Vec<u8>>, Option<i64>, Option<String>);
+impl FlowReader {
+    /// Up to `want` bytes of a stored body after its first `skip` (skipped
+    /// on disk, never read into memory), how many were skipped, its captured
+    /// length and its completeness (`meta`: the row's `body_captured` and
+    /// `body_completeness`), for [`Self::read_body_at`].
+    fn read_stored(
+        &self,
+        tx: &Connection,
+        id: FlowId,
+        hash: &[u8],
+        meta: (Option<i64>, Option<&str>),
+        skip: u64,
+        want: usize,
+    ) -> Result<(Vec<u8>, u64, u64, Completeness), QueryError> {
+        let (captured, completeness) = meta;
+        let unreadable = |what: &str| QueryError::Unreadable {
+            id,
+            what: what.to_owned(),
+        };
+        let hash = <[u8; 32]>::try_from(hash)
+            .map(BodyHash)
+            .map_err(|_| unreadable("a body hash is not 32 bytes"))?;
+        let completeness: Completeness = completeness
+            .unwrap_or("")
+            .parse()
+            .map_err(|_| unreadable("unknown completeness"))?;
+        let stored_len = u64::try_from(captured.unwrap_or(0)).unwrap_or(0);
+        let io_error = |e| BlobError::Io {
+            path: self.blobs.path_of(&hash),
+            source: e,
+        };
+        let mut raw = Vec::new();
+        let mut blob = self.blobs.open_blob(tx, &hash, Verify::Length)?;
+        let skipped = if skip == 0 {
+            0
+        } else {
+            std::io::copy(&mut (&mut blob).take(skip), &mut std::io::sink()).map_err(io_error)?
+        };
+        blob.take(want as u64)
+            .read_to_end(&mut raw)
+            .map_err(io_error)?;
+        Ok((raw, skipped, stored_len, completeness))
+    }
+}
+
+/// A message's headers, body hash, captured length, completeness and row id.
+type BodyRow = (Vec<u8>, Option<Vec<u8>>, Option<i64>, Option<String>, i64);
 
 /// Binds the parameters `stmt` uses (`?1` to its highest placeholder; a
 /// condition may leave some of a compiled filter's parameters unused) and

@@ -1165,3 +1165,30 @@ fn tail_intercept_says_missed_after_a_bus_gap() {
         "{items:#?}"
     );
 }
+
+/// bn-2xer: a body still arriving is kept in pieces per form (as received,
+/// as sent), committed on their own, so `flows show` can read one a piece
+/// ahead of the other. That is the same stream, not a change by teapot; a
+/// whole body that differs still is one.
+#[test]
+fn a_live_body_a_piece_ahead_of_its_sent_form_is_not_a_change() {
+    let live = |bytes: &[u8]| Body {
+        completeness: Completeness::Partial,
+        delivery: teapot_core::flow::Delivery::Streamed { from: 0 },
+        ..Body::complete_bytes(bytes.to_vec())
+    };
+    let received = live(b"data: one\n\ndata: two\n\n");
+    assert!(same_body(Some(&received), &live(b"data: one\n\n")));
+    assert!(same_body(Some(&live(b"data: one\n\n")), &received));
+    assert!(same_body(Some(&received), &received.clone()));
+    assert!(!same_body(Some(&received), &live(b"data: six\n\n")));
+    let mut stored = received.clone();
+    stored.content = BodyRef::Hash(teapot_core::flow::BodyHash([7; 32]));
+    stored.completeness = Completeness::Complete;
+    assert!(same_body(Some(&stored), &live(b"data: one\n\n")));
+    assert!(!same_body(
+        Some(&Body::complete_bytes(b"a".to_vec())),
+        &Body::complete_bytes(b"b".to_vec())
+    ));
+    assert!(!same_body(None, &received));
+}

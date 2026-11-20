@@ -142,6 +142,7 @@ fn reason(code: &str) -> &'static str {
     match code {
         "truncated" => "cut at the capture limit",
         "interrupted" => "ended early",
+        "partial" => "still arriving",
         "decode_truncated" => "decoding stopped at a limit",
         "decode_malformed" => "content coding is corrupt",
         "unavailable" => "bytes are not in the store",

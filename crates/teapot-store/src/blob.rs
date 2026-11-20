@@ -744,6 +744,26 @@ impl BlobWriter {
         self.observed
     }
 
+    /// A copy of the bytes kept so far from offset `from`, at most `max` of
+    /// them: what the writer keeps of a body that is still arriving (bn-2xer,
+    /// `crate::writer`, "Live bodies"). Empty when `from` is at or past the
+    /// end. Writing may go on afterwards.
+    ///
+    /// # Errors
+    ///
+    /// I/O errors flushing or reading the temporary file.
+    pub fn read_captured(&mut self, from: u64, max: usize) -> Result<Vec<u8>, BlobError> {
+        let len = self.captured.saturating_sub(from).min(max as u64);
+        let len = usize::try_from(len).unwrap_or(max);
+        match &mut self.sink {
+            Sink::Memory(buf) => Ok(usize::try_from(from)
+                .ok()
+                .and_then(|start| buf.get(start..start.saturating_add(len)))
+                .map_or_else(Vec::new, <[u8]>::to_vec)),
+            Sink::File(temp) => temp.read_at(from, len),
+        }
+    }
+
     /// Ends the body. The result is not stored yet: pass it to
     /// [`BlobStore::make_durable`].
     ///
@@ -929,7 +949,10 @@ impl TempFile {
         push_hex(&mut name, &random);
         let path = dir.join(name);
         // create_new: O_EXCL, which also refuses a symbolic link at the name.
+        // Readable too: the writer reads back a body still arriving
+        // (`BlobWriter::read_captured`).
         let file = OpenOptions::new()
+            .read(true)
             .write(true)
             .create_new(true)
             .mode(0o600)
@@ -951,6 +974,18 @@ impl TempFile {
 
     fn flush(&mut self) -> Result<(), BlobError> {
         self.out.flush().map_err(io_err(&self.path))
+    }
+
+    /// `len` bytes from `offset`, after flushing what is buffered.
+    fn read_at(&mut self, offset: u64, len: usize) -> Result<Vec<u8>, BlobError> {
+        use std::os::unix::fs::FileExt as _;
+        self.flush()?;
+        let mut buf = vec![0; len];
+        self.out
+            .get_ref()
+            .read_exact_at(&mut buf, offset)
+            .map_err(io_err(&self.path))?;
+        Ok(buf)
     }
 
     fn sync(&mut self) -> Result<(), BlobError> {

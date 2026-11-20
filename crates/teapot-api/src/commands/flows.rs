@@ -336,7 +336,8 @@ pub struct BodyInfo {
     /// Bytes included in the reply (of the decoded body, unless `--stored`).
     pub shown: u64,
     /// `complete`, `truncated` (the capture cap cut it), `interrupted` (it
-    /// ended early) or `none` (no body was captured: see `omitted`).
+    /// ended early), `partial` (still arriving: what was stored so far) or
+    /// `none` (no body was captured: see `omitted`).
     pub capture: String,
     /// `as-stored`, `decoded` (with the codings, as `decoded:gzip`),
     /// `decode-stopped:<why>` or `unsupported:<why>`.

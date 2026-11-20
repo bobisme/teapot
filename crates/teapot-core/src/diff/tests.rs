@@ -244,7 +244,12 @@ fn json_added_removed_and_type_changes() {
 
 #[test]
 fn a_truncated_or_interrupted_body_is_never_the_same() {
-    for completeness in [Completeness::Truncated, Completeness::Interrupted] {
+    for completeness in [
+        Completeness::Truncated,
+        Completeness::Interrupted,
+        // bn-2xer: a body still arriving.
+        Completeness::Partial,
+    ] {
         let whole = json_flow(r#"{"a":1,"b":2}"#);
         let cut = incomplete(json_flow(r#"{"a":1,"b":2}"#), completeness);
         // The same bytes on both sides: cannot be called equal.
@@ -254,6 +259,7 @@ fn a_truncated_or_interrupted_body_is_never_the_same() {
         assert!(!d.summary.identical);
         let reason = match completeness {
             Completeness::Truncated => IncompleteReason::Truncated,
+            Completeness::Partial => IncompleteReason::Partial,
             _ => IncompleteReason::Interrupted,
         };
         assert_eq!(

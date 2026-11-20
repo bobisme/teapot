@@ -830,6 +830,11 @@ fn warning(info: &BodyInfo) -> Option<String> {
             info.observed.map_or_else(|| "more".to_owned(), grouped)
         )),
         "interrupted" => Some("INTERRUPTED: the body ended early".to_owned()),
+        // bn-2xer: read while it streams.
+        "partial" => Some(format!(
+            "LIVE: still arriving, {} bytes so far",
+            grouped(info.captured)
+        )),
         _ => None,
     };
     let decode = info
