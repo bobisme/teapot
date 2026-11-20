@@ -833,6 +833,9 @@ where
                 let upstream = Upstream {
                     server_addr: conn.addr(),
                     server_tls: conn.record.tls.as_ref().and_then(TlsRecord::server_tls),
+                    // With a pass attached, an admission with no
+                    // destination is off-pass (gate::decide, "Relay").
+                    off_pass: conn.record.destination.is_none() && ctx.gate.is_bound(),
                 };
                 fl.leg = Some(Leg {
                     conn,

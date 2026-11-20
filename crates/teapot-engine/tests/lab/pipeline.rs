@@ -107,6 +107,7 @@ fn the_default_gate_relays_a_client_request_through_the_driver() {
         actions.extend(exchange.handle(Input::Connected(Upstream {
             server_addr: "192.0.2.10:80".parse().expect("addr"),
             server_tls: None,
+            off_pass: false,
         })));
         (wants, actions, exchange.wants())
     });

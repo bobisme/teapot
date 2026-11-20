@@ -11,7 +11,9 @@
 //!   fixing step ([`hallpass_fix`]).
 //! - teapot's own codes cover what hallpass does not judge: a wire name that
 //!   cannot be read (`name-unreadable`), names that disagree
-//!   (`host-headers-disagree`, `host-disagrees`), a request line that cannot
+//!   (`host-headers-disagree`, `host-disagrees`), a name written other than
+//!   in canonical form on a destination that lists names
+//!   (`name-not-canonical`, bn-nto), a request line that cannot
 //!   be read, no pass where one is required (`pass-required`), and a pass that
 //!   stopped being usable while the engine ran (`pass-unreadable`,
 //!   `pass-invalid`, `pass-replaced`).
@@ -25,6 +27,7 @@
 //!
 //! Owner: bn-3e1.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::net::SocketAddr;
 
@@ -43,6 +46,12 @@ pub enum RefusalCode {
     /// Two names the request carries disagree; the code is the finding's
     /// (`teapot_core::names::extract::Finding::code`).
     NamesConflict(&'static str),
+    /// On a destination that lists names, a name is written other than in
+    /// its canonical form by more than ASCII letter case (a trailing dot, a
+    /// full-stop variant, a Unicode spelling). teapot judged the canonical
+    /// name but does not rewrite relayed bytes, and a server may route the
+    /// spelling as written to another virtual host (bn-nto).
+    NameNotCanonical,
     /// The request line could not be read, so its target is unknown.
     RequestUnreadable,
     /// `pass.required` is set and no pass is attached.
@@ -64,6 +73,7 @@ impl RefusalCode {
             Self::Pass(code) => code.as_str(),
             Self::NameUnreadable => "name-unreadable",
             Self::NamesConflict(code) => code,
+            Self::NameNotCanonical => "name-not-canonical",
             Self::RequestUnreadable => "request-line-unreadable",
             Self::PassRequired => "pass-required",
             Self::PassUnreadable => "pass-unreadable",
@@ -95,8 +105,9 @@ pub struct Refusal {
     /// hallpass's message; it names the address. Display-safe.
     pub message: String,
     /// The step (usually a command) that fixes it, when there is one.
-    /// Display-safe.
-    pub fix: Option<&'static str>,
+    /// Display-safe. Fixed text, except for `name-not-canonical`, whose fix
+    /// names the canonical spelling.
+    pub fix: Option<Cow<'static, str>>,
     /// The socket address refused, when the refusal is about one.
     pub address: Option<SocketAddr>,
     /// The canonical name asked about, when there was one.
@@ -110,9 +121,27 @@ impl Refusal {
         Self {
             code,
             message: safe(message.as_ref()),
-            fix: teapot_fix(code),
+            fix: teapot_fix(code).map(Cow::Borrowed),
             address: None,
             name: None,
+        }
+    }
+
+    /// `name-not-canonical` for `name` (canonical, so display-safe), found
+    /// in `source` (a fixed description such as `Host header 1`). The wire
+    /// spelling itself is never quoted.
+    #[must_use]
+    pub fn not_canonical(source: &str, name: &str) -> Self {
+        Self {
+            code: RefusalCode::NameNotCanonical,
+            message: safe(&format!(
+                "the {source} writes {name} in another spelling (a trailing dot, a full-stop variant or Unicode); this destination lists names and a server may route that spelling to another host, so the request is not sent"
+            )),
+            fix: Some(Cow::Owned(safe(&format!(
+                "write the host as `{name}` (ASCII, no trailing dot; letter case does not matter); teapot does not rewrite what the client sent"
+            )))),
+            address: None,
+            name: Some(safe(name).into_boxed_str()),
         }
     }
 
@@ -127,7 +156,7 @@ impl Refusal {
         Self {
             code: RefusalCode::Pass(refusal.code),
             message: safe(&refusal.message),
-            fix: hallpass_fix(refusal.code),
+            fix: hallpass_fix(refusal.code).map(Cow::Borrowed),
             address,
             name: name.map(|n| safe(n).into_boxed_str()),
         }
@@ -163,7 +192,7 @@ impl Refusal {
         out.push_str(self.code.as_str());
         out.push_str("): ");
         out.push_str(&self.message);
-        if let Some(fix) = self.fix {
+        if let Some(fix) = &self.fix {
             out.push_str("; fix: ");
             out.push_str(fix);
         }
@@ -238,6 +267,9 @@ const fn teapot_fix(code: RefusalCode) -> Option<&'static str> {
         RefusalCode::NamesConflict(_) => {
             Some("send one host name: every Host header, the target and the server name must agree")
         }
+        RefusalCode::NameNotCanonical => Some(
+            "write each host name in canonical form: ASCII (`xn--` for an internationalized name), no trailing dot",
+        ),
         RefusalCode::PassRequired => Some(ATTACH_OR_FLAG),
         RefusalCode::PassUnreadable => Some(
             "restore the pass file (owned by you, mode 0600 or 0644, not a link), then `teapot resume`",
@@ -316,6 +348,7 @@ mod tests {
                 RefusalCode::NamesConflict("host-headers-disagree"),
                 "host-headers-disagree",
             ),
+            (RefusalCode::NameNotCanonical, "name-not-canonical"),
             (RefusalCode::RequestUnreadable, "request-line-unreadable"),
             (RefusalCode::PassRequired, "pass-required"),
             (RefusalCode::PassUnreadable, "pass-unreadable"),

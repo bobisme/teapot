@@ -251,6 +251,7 @@ fn drive_cut(exchange: &mut Exchange, request: &[u8], response: &[u8], step: usi
             Want::Connection => Input::Connected(Upstream {
                 server_addr: server(),
                 server_tls: None,
+                off_pass: false,
             }),
             Want::Response | Want::RequestOrResponse => {
                 let from_client = if exchange.wants() == Want::RequestOrResponse {
@@ -1446,7 +1447,7 @@ proptest! {
                     Step::Event { event, .. } => Input::Response(event),
                     _ => upstream.close().map_or(Input::UpstreamClosed, Input::Response),
                 },
-                4 => Input::Connected(Upstream { server_addr: server(), server_tls: None }),
+                4 => Input::Connected(Upstream { server_addr: server(), server_tls: None, off_pass: false }),
                 5 => Input::ConnectFailed(ConnectFailure::Failed("x".to_owned())),
                 _ => Input::Abort { reason: "stop".to_owned(), reply: None },
             };
