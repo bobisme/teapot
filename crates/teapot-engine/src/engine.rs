@@ -839,6 +839,9 @@ pub fn run(
         crate::gate::window::RequestTime::from_proxy(&proxy),
     );
     let self_stop_window = window.clone();
+    // bn-3uzz: one live set of teapot's own listeners for the proxy's connector
+    // and the replay client's; the browser's listeners join it later.
+    let own_listeners = crate::relay::loop_guard::OwnListeners::new(vec![bound.addr]);
     // bn-2gv: the replay client (`crate::replay`).
     let replay = crate::replay::start(&crate::replay::EngineStart {
         gate: &gate,
@@ -848,7 +851,7 @@ pub fn run(
         bus: &bus,
         clock: &clock,
         resolver: &resolver,
-        listener: bound.addr,
+        listeners: &own_listeners,
         proxy: &proxy,
         enforced: enforced.is_some() || policy_enforce,
         insecure,
@@ -949,6 +952,7 @@ pub fn run(
         } else {
             crate::tls::verify::InsecurePolicy::strict()
         },
+        shared: Some(own_listeners),
         ..RelayParts::new(Arc::clone(&conn_gate), vec![bound.addr])
     };
     let conn_ctx = Arc::new(

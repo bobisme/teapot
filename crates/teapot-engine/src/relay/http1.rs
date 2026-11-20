@@ -234,6 +234,10 @@ pub struct RelayParts {
     /// Where a failed upstream certificate verification is let through
     /// (`proxy start --insecure`, bn-6vy); strict by default.
     pub insecure: InsecurePolicy,
+    /// A live set shared with other connectors (bn-3uzz): when set, it is
+    /// guarded instead of a copy of [`RelayParts::listeners`], so a listener
+    /// that joins later is guarded by every connector built from it.
+    pub shared: Option<OwnListeners>,
 }
 
 impl RelayParts {
@@ -246,7 +250,15 @@ impl RelayParts {
             tls: None,
             connector: ConnectorSettings::default(),
             insecure: InsecurePolicy::strict(),
+            shared: None,
         }
+    }
+
+    /// The set this connector guards: the shared one, else a fresh one.
+    fn set(&self) -> OwnListeners {
+        self.shared
+            .clone()
+            .unwrap_or_else(|| OwnListeners::new(self.listeners.clone()))
     }
 
     /// The connector: admits through the loop guard and the gate, connects
@@ -260,7 +272,7 @@ impl RelayParts {
         dialer: &Arc<D>,
         settings: &ConnSettings,
     ) -> Connector<R, D> {
-        let listeners = OwnListeners::new(self.listeners.clone());
+        let listeners = self.set();
         self.connector_guarding(listeners, clock, resolver, dialer, settings)
     }
 
@@ -302,7 +314,7 @@ impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
         let gate = Arc::clone(&parts.gate);
         // bn-2bfz: one set for the guard and the context, so a listener
         // that joins later is guarded by both.
-        let listeners = OwnListeners::new(parts.listeners.clone());
+        let listeners = parts.set();
         let connector = parts.connector_guarding(
             listeners.clone(),
             &self.clock,

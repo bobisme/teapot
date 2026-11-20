@@ -526,8 +526,10 @@ pub struct EngineStart<'a> {
     pub clock: &'a SharedClock,
     /// The engine's resolver (`[hosts]` pins first).
     pub resolver: &'a Arc<ProductionResolver>,
-    /// The proxy listener (the loop guard refuses sends to it).
-    pub listener: std::net::SocketAddr,
+    /// teapot's own listening addresses, live and shared with the proxy's
+    /// connector (bn-3uzz): the loop guard refuses sends to any of them,
+    /// including one that joins after start-up (the browser's).
+    pub listeners: &'a crate::relay::loop_guard::OwnListeners,
     /// Section `proxy`.
     pub proxy: &'a teapot_store::config::proxy::ProxySettings,
     /// Under playpen or `--enforce`: sandbox refusals are `egress-blocked`.
@@ -569,7 +571,8 @@ pub fn start(parts: &EngineStart<'_>) -> EngineReplay {
         } else {
             crate::tls::verify::InsecurePolicy::strict()
         },
-        ..RelayParts::new(Arc::new(parts.gate.clone()), vec![parts.listener])
+        shared: Some(parts.listeners.clone()),
+        ..RelayParts::new(Arc::new(parts.gate.clone()), Vec::new())
     }
     .connector(
         parts.clock,
