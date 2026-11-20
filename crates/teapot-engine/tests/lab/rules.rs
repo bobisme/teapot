@@ -44,7 +44,7 @@ use teapot_engine::relay::timeouts::RelayTimeouts;
 use teapot_engine::rules::map_local::{Disk, LocalFiles};
 use teapot_engine::rules::stage::{RULE_REFUSED_TAG, RulesStage};
 use teapot_engine::rules::{Disabled, DisabledWhy, LoadContext, RuleSet, Rules};
-use teapot_engine::stop::StopController;
+use teapot_engine::stop::{OPERATOR_STOPPED_TAG, StopController, StopReason};
 use teapot_engine::tls::client_config::{TrustSettings, UpstreamTls};
 use teapot_lab::clock::LabClock;
 use teapot_lab::driver::{Lab, name_task};
@@ -118,7 +118,7 @@ impl Pki {
 
 /// A peer on every address a case could reach (plain on 80, HTTPS with the
 /// host's own certificate on 443), so a wrong dial shows.
-fn world(pki: &Pki) -> (VirtualNet, ScriptedResolver) {
+fn world(pki: &Pki, silent_app: bool) -> (VirtualNet, ScriptedResolver) {
     let net = VirtualNet::new();
     for (ip, name, answer) in [
         (APP_IP, APP, OK),
@@ -126,7 +126,11 @@ fn world(pki: &Pki) -> (VirtualNet, ScriptedResolver) {
         (OFFPASS_IP, OFFPASS, OK),
         (THIRD_IP, THIRD, OK),
     ] {
-        net.peer(sock(ip, 80), Peer::http(HttpPeer::new().respond(answer)));
+        if silent_app && ip == APP_IP {
+            net.peer(sock(ip, 80), Peer::silent());
+        } else {
+            net.peer(sock(ip, 80), Peer::http(HttpPeer::new().respond(answer)));
+        }
         let acceptor = pki.origin.acceptor(name, Variant::Valid).expect("acceptor");
         net.peer(
             sock(ip, 443),
@@ -283,6 +287,8 @@ struct Setup {
     /// Names of `map-local` rules to approve before the set is compiled.
     approve: Vec<&'static str>,
     buffer_limit: Option<u64>,
+    /// The app's peers accept and never answer.
+    silent_app: bool,
 }
 
 impl Setup {
@@ -294,6 +300,7 @@ impl Setup {
             rules: rules.to_owned(),
             approve: Vec::new(),
             buffer_limit: None,
+            silent_app: false,
         }
     }
 
@@ -314,6 +321,7 @@ impl Setup {
 struct Ctl {
     net: VirtualNet,
     rules: Rules,
+    stop: StopController,
     /// Trusts teapot's minter, for HTTPS through an intercepted tunnel.
     tls: rustls::ClientConfig,
 }
@@ -362,7 +370,7 @@ where
     Fut: Future<Output = T> + Send + 'static,
 {
     let pki = Pki::new(seed);
-    let (net, resolver) = world(&pki);
+    let (net, resolver) = world(&pki, setup.silent_app);
     let store = Store::start();
     let capture = Some(store.handle());
     let dir = tempfile::tempdir().expect("tempdir");
@@ -443,6 +451,7 @@ where
     let ctl = Ctl {
         net: net.clone(),
         rules,
+        stop: stop.clone(),
         tls: pki.teapot.client_config().expect("client config"),
     };
     let minter = Arc::new(MinterSlot::new(pki.teapot.minter()));
@@ -1385,4 +1394,86 @@ enabled = false
     assert_refused(after.as_ref(), "blocked-by-rule", &["rule `on`"]);
     assert_eq!(ran.disabled[0].why, DisabledWhy::Off);
     assert_eq!(net.handle(sock(APP_IP, 80)).requests().len(), 1);
+}
+
+// ---- stop (bn-27oj) ----------------------------------------------------------------
+
+/// What a client saw of a request sent while the peer never answers, and
+/// when (virtual time) it saw it, from the moment a stop was ordered.
+struct Cut {
+    reply: Option<Reply>,
+    waited: Duration,
+}
+
+fn stop_during_silent_peer(seed: u64, rules: &str, stop_it: bool) -> (Ran<Cut>, VirtualNet) {
+    let setup = Setup {
+        silent_app: true,
+        ..Setup::bound(scope(&[APP]), RelayPolicy::Block, rules)
+    };
+    run(seed, &setup, move |cx, ctl| async move {
+        let stopper = ctl.stop.clone();
+        let ordered = Arc::new(std::sync::Mutex::new(None));
+        if stop_it {
+            let slot = Arc::clone(&ordered);
+            cx.spawn(move |scx| async move {
+                sleep(scx.now(), Duration::from_secs(2)).await;
+                *slot.lock().expect("slot") = Some(scx.now());
+                stopper.stop(StopReason::Operator, "lab");
+            })
+            .expect("spawn stopper");
+        }
+        let reply = send(ctl.client(), &get("/", APP)).await;
+        let at = cx.now();
+        let from = ordered.lock().expect("slot").unwrap_or(at);
+        Cut {
+            reply,
+            waited: Duration::from_nanos(at.duration_since(from)),
+        }
+    })
+}
+
+#[test]
+fn a_stop_cuts_a_rule_edited_request_waiting_on_a_silent_peer() {
+    let rules = r#"
+[[rules]]
+name = "debug"
+kind = "set-header"
+header = "X-Debug"
+value = "1"
+"#;
+    let (ran, net) = stop_during_silent_peer(30, rules, true);
+    // The peer would time the wait out after 11 s: the stop ended it at once.
+    assert!(
+        ran.out.waited <= Duration::from_secs(1),
+        "{:?}",
+        ran.out.waited
+    );
+    let reply = ran.out.reply.expect("a reply");
+    assert_eq!(reply.code().as_deref(), Some("operator"), "{reply:?}");
+    assert_eq!(
+        net.dials().len(),
+        1,
+        "the request was sent once, never retried"
+    );
+    let flow = edited(&ran.flows, "debug");
+    assert_eq!(flow.provenance, Provenance::Originated);
+    assert!(
+        has_tag(flow, OPERATOR_STOPPED_TAG),
+        "{:?}",
+        flow.annotations
+    );
+}
+
+#[test]
+fn a_stop_does_not_cut_an_unedited_relayed_request_waiting_on_the_peer() {
+    // No rule edits the request: it is relayed traffic, which a stop never
+    // touches. It waits until the upstream response timeout (11 s).
+    let (ran, _net) = stop_during_silent_peer(31, "", true);
+    let reply = ran.out.reply.expect("a reply");
+    assert_ne!(reply.code().as_deref(), Some("operator"), "{reply:?}");
+    assert!(
+        ran.flows.iter().all(|f| !has_tag(f, OPERATOR_STOPPED_TAG)),
+        "{:?}",
+        ran.flows
+    );
 }
