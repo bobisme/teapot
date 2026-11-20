@@ -1,0 +1,24 @@
+ teapot  proxy ?  intercept -  session -
+ Flows
+             # Host       Path               St│No flow selected
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+  ┌ scope list ──────────────────────────────────────────────────────────────┐
+  │ failed: no engine is connected, so there is nothing to send the command  │
+  │ to (exit 2, no-engine)                                                   │
+  │ fix: teapot proxy start                                                  │
+  │ Enter :proxy start  Esc close  Up/Down scroll                            │
+  └──────────────────────────────────────────────────────────────────────────┘
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+           scope.list: no engine is connected, so there is nothing to send the c
+
+ scope.list: no engine is connected, so there is nothing to send the command to
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help
