@@ -81,6 +81,9 @@ pub struct App {
 
     // bn-13v: the filter bar (the filter in force, its counts, completion).
     pub(crate) filter: crate::overlays::filter_bar::FilterBar,
+
+    // bn-2to: the scope as last listed and the change a dialog confirmed.
+    pub(crate) scope: crate::overlays::scope::ScopeHandle,
 }
 
 impl App {
@@ -114,6 +117,9 @@ impl App {
 
             // bn-13v: the filter bar.
             filter: crate::overlays::filter_bar::FilterBar::default(),
+
+            // bn-2to: the scope dialogs' shared state.
+            scope: crate::overlays::scope::ScopeHandle::default(),
         }
     }
 

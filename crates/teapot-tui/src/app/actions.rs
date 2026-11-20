@@ -351,7 +351,17 @@ pub const ACTIONS: &[ActionDef] = &[
     // bn-3lf: diff view.
 
     // bn-2to: scope in the TUI.
-
+    ActionDef::ui("scope.add-selected", crate::overlays::scope::add_selected)
+        .keys(&[(FLOWS, "S")])
+        .hint("scope+")
+        .help("Add the selected flow's origin to scope (asks first)"),
+    ActionDef::ui("scope.open", crate::overlays::scope::open)
+        .keys(&[(FLOWS, "s")])
+        .hint("scope")
+        .help("Show the scope (d removes an entry)"),
+    ActionDef::ui(crate::overlays::scope::APPLY, crate::overlays::scope::apply)
+        .hint("scope")
+        .help("Carry out the scope change a dialog confirmed"),
     // bn-1cq: quit behaviour.
 ];
 
@@ -502,8 +512,10 @@ fn on_done(app: &mut App, done: CommandDone) -> Cmd<Msg> {
         Err(e) => tracing::warn!("{}: {} ({})", done.call.command, e.message(), e.reason()),
     }
     // bn-2kd: show it as a toast; bn-fh0: the result overlay for `:` (above).
+    // bn-2to: a scope change goes on to refresh the table's scope.
+    let next = crate::overlays::scope::on_done(app, &done);
     app.last_command = Some(done);
-    Cmd::None
+    next
 }
 
 #[cfg(test)]
