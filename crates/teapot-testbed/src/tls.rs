@@ -1,7 +1,7 @@
 //! TLS endpoint configuration: a CA and a leaf certificate minted at start with
 //! rcgen, so no key or certificate is stored in git.
 //!
-//! The leaf covers `localhost`, `127.0.0.1` and `::1`. The CA is returned too, so a
+//! The leaf covers `localhost`, `other.testbed.test` (the second virtual host), `127.0.0.1` and `::1`. The CA is returned too, so a
 //! client can trust it (`--ca-out` on the binary writes it as PEM). The key algorithm
 //! is selectable: Ed25519 has fixed-length signatures and, with the fixed-length
 //! serials and fixed validity dates used here, gives the same certificate sizes and
@@ -128,7 +128,10 @@ pub fn mint_offering(alg: KeyAlg, alpn: &[&[u8]]) -> Result<TestbedTls, TlsError
     let issuer = Issuer::new(ca, ca_key);
 
     let leaf_key = KeyPair::generate_for(alg.rcgen())?;
-    let mut leaf = CertificateParams::new(vec!["localhost".to_string()])?;
+    let mut leaf = CertificateParams::new(vec![
+        "localhost".to_string(),
+        crate::endpoints::orders::OTHER_HOST.to_string(),
+    ])?;
     leaf.subject_alt_names.push(SanType::IpAddress(
         "127.0.0.1"
             .parse()

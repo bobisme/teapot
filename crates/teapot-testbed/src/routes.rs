@@ -1,5 +1,7 @@
 //! The documented path table, and the dispatcher that maps a path to an endpoint.
 //!
+//! A request whose `Host` is `other.testbed.test` is served by the same table, except that `/hello` answers with a different body (a stand-in for an out-of-scope host).
+//!
 //! Every path is exact (no prefix matching); parameters go in the query string.
 //! Unknown paths get a plain `404`. The same table is served at `/` and printed by
 //! `teapot-testbed --help`; a unit test checks that the rows below list exactly
@@ -11,7 +13,9 @@
 //! | `/` | This table, as text | none |
 //! | `/hello` | `200`, short text body, `Content-Length` | none |
 //! | `/echo` | What the origin received: method, target, headers in order, body length and SHA-256 | none |
+//! | `/echo/json` | What the origin received as JSON: method, target, version, headers in order, body, body length and SHA-256 | none |
 //! | `/echo/raw` | The request head byte for byte, then the body | none |
+//! | `/v1/orders` | `POST` a JSON order: `200` summary, `500` with a stack-trace-like body when any `items[].qty` is negative, `400` for a body that is not an order | none |
 //! | `/status` | An empty response with the given status | `code` (200) |
 //! | `/expect` | `Expect: 100-continue` handling, then reports the body length | `mode` = `continue` (send `100`), `silent` (no `100`), `reject` (`417`, body unread, close) |
 //! | `/chunked` | Chunked body, one write per chunk | `chunks` (3), `size` (16), `delay_ms` (0) |
@@ -49,7 +53,7 @@
 use std::fmt::Write as _;
 use std::io;
 
-use crate::endpoints::{bomb, chunked, interop, malformed, plain, slow, sse, websocket};
+use crate::endpoints::{bomb, chunked, interop, malformed, orders, plain, slow, sse, websocket};
 use crate::server::{Conn, Next, Request, Stream};
 
 /// Which endpoint a path belongs to.
@@ -61,8 +65,12 @@ pub enum Kind {
     Hello,
     /// [`plain::echo`]
     Echo,
+    /// [`orders::echo_json_endpoint`]
+    EchoJson,
     /// [`plain::echo_raw`]
     EchoRaw,
+    /// [`orders::orders`]
+    Orders,
     /// [`plain::status`]
     Status,
     /// [`plain::expect`]
@@ -151,9 +159,21 @@ pub const ROUTES: &[Route] = &[
         "",
     ),
     route(
+        "/echo/json",
+        Kind::EchoJson,
+        "what the origin received as JSON: method, target, version, headers in order, body, length, SHA-256",
+        "",
+    ),
+    route(
         "/echo/raw",
         Kind::EchoRaw,
         "the request head byte for byte, then the body",
+        "",
+    ),
+    route(
+        "/v1/orders",
+        Kind::Orders,
+        "POST a JSON order: 200 summary; 500 with a stack-trace-like body for a negative items[].qty; 400 for a non-order",
         "",
     ),
     route(
@@ -385,11 +405,16 @@ where
             .respond(req, 404, &[("Content-Type", "text/plain")], b"not found\n")
             .await;
     };
+    if route.kind == Kind::Hello && orders::is_other_host(req) {
+        return orders::other_host(conn, req).await;
+    }
     match route.kind {
         Kind::Index => plain::index(conn, req).await,
         Kind::Hello => plain::hello(conn, req).await,
         Kind::Echo => plain::echo(conn, req).await,
+        Kind::EchoJson => orders::echo_json_endpoint(conn, req).await,
         Kind::EchoRaw => plain::echo_raw(conn, req).await,
+        Kind::Orders => orders::orders(conn, req).await,
         Kind::Status => plain::status(conn, req).await,
         Kind::Expect => plain::expect(conn, req).await,
         Kind::Chunked => chunked::chunked(conn, req).await,

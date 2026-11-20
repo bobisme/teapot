@@ -20,7 +20,7 @@ use asupersync::net::tcp::{VirtualTcpListener, VirtualTcpStream};
 use asupersync::tls::{Certificate, TlsConnector};
 use teapot_lab::driver::{Lab, name_task};
 use teapot_lab::seed_loop::SeedLoop;
-use teapot_testbed::endpoints::{chunked, malformed, plain, slow, websocket};
+use teapot_testbed::endpoints::{chunked, malformed, orders, plain, slow, websocket};
 use teapot_testbed::routes::ROUTES;
 use teapot_testbed::server::{self, ConnRecord, Options, Recorder, StartError, Testbed};
 use teapot_testbed::tls::{self, KeyAlg};
@@ -86,6 +86,26 @@ fn get(target: &str) -> Vec<u8> {
 
 fn get_keep(target: &str) -> Vec<u8> {
     format!("GET {target} HTTP/1.1\r\nHost: testbed\r\n\r\n").into_bytes()
+}
+
+fn post_json(target: &str, host: &str, body: &str) -> Vec<u8> {
+    format!(
+        "POST {target} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+/// The answer has this status and its body contains `needle`.
+fn check_orders(got: &[u8], status: u16, needle: &str) -> Result<(), String> {
+    let (head, body) = split_head(got)?;
+    if !head.starts_with(&format!("HTTP/1.1 {status} ")) {
+        return Err(format!("status is not {status}"));
+    }
+    String::from_utf8_lossy(body)
+        .contains(needle)
+        .then_some(())
+        .ok_or_else(|| format!("body lacks {needle:?}"))
 }
 
 fn cat(parts: &[&[u8]]) -> Vec<u8> {
@@ -212,6 +232,65 @@ fn catalogue() -> Vec<Case> {
                 )
                 .as_bytes(),
                 &echo_body,
+            ]),
+        ),
+        with(
+            "/echo/json",
+            post_json("/echo/json?a=1", "testbed", r#"{"k":"v"}"#),
+            ReadMode::ToEof,
+            |got| {
+                let (head, body) = split_head(got)?;
+                if !head.contains("Content-Type: application/json") {
+                    return Err("not JSON".to_owned());
+                }
+                let v: serde_json::Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+                let want = serde_json::json!({
+                    "method": "POST",
+                    "target": "/echo/json?a=1",
+                    "version": "HTTP/1.1",
+                    "headers": [
+                        ["Host", "testbed"],
+                        ["Content-Type", "application/json"],
+                        ["Content-Length", "9"],
+                        ["Connection", "close"],
+                    ],
+                    "body": r#"{"k":"v"}"#,
+                    "body_length": 9,
+                    "body_sha256": plain::sha256_hex(br#"{"k":"v"}"#),
+                });
+                (v == want).then_some(()).ok_or_else(|| format!("got {v}"))
+            },
+        ),
+        with(
+            "/v1/orders",
+            post_json("/v1/orders", "testbed", r#"{"items":[{"sku":"a","qty":2},{"qty":3}]}"#),
+            ReadMode::ToEof,
+            |got| check_orders(got, 200, r#"{"items":2,"status":"ok","total_qty":5}"#),
+        ),
+        with(
+            "/v1/orders",
+            post_json("/v1/orders", "testbed", r#"{"items":[{"sku":"a","qty":-1}]}"#),
+            ReadMode::ToEof,
+            |got| check_orders(got, 500, "IllegalStateException: quantity -1 below zero for items[0]"),
+        ),
+        with(
+            "/v1/orders",
+            post_json("/v1/orders", "testbed", "nope"),
+            ReadMode::ToEof,
+            |got| check_orders(got, 400, "body is not JSON"),
+        ),
+        with(
+            "/v1/orders",
+            get("/v1/orders"),
+            ReadMode::ToEof,
+            |got| check_orders(got, 405, "POST only"),
+        ),
+        exact(
+            "/hello",
+            format!("GET /hello HTTP/1.1\r\nHost: {}:1234\r\nConnection: close\r\n\r\n", orders::OTHER_HOST).into_bytes(),
+            cat(&[
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 26\r\nConnection: close\r\n\r\n",
+                orders::OTHER_HELLO,
             ]),
         ),
         exact(
@@ -1143,4 +1222,68 @@ fn the_lab_catalogue_is_deterministic_per_seed() {
         lab.run(seed, move |cx| lab_catalogue(cx, cases, tls))
     });
     assert!(summary.distinct_schedules >= 2, "{summary:?}");
+}
+
+/// Plan 7.3's sequence against the testbed: an order succeeds, the same order
+/// replayed with `items[0].qty=-1` fails with a 500, and the failure is visible
+/// in what the origin received (`/echo/json`) and in a 5xx filter. A request to
+/// the second virtual host is distinguishable from the main one.
+#[test]
+fn the_plan_7_3_sequence_runs_against_the_orders_endpoints() {
+    let testbed = Testbed::start().expect("start");
+    let addr = testbed.http_addr();
+    let send = |req: Vec<u8>| {
+        let case = with("/v1/orders", req, ReadMode::ToEof, |_| Ok(()));
+        send_plain(addr, &case)
+    };
+    let original = r#"{"items":[{"sku":"tea","qty":2}],"note":"x"}"#;
+    let edited = r#"{"items":[{"sku":"tea","qty":-1}],"note":"x"}"#;
+    let first = send(post_json("/v1/orders", "testbed", original));
+    check_orders(&first, 200, r#""total_qty":2"#).expect("original");
+    let replay = send(post_json("/v1/orders", "testbed", edited));
+    check_orders(&replay, 500, "quantity -1 below zero for items[0]").expect("replay");
+    let echoed = send(post_json("/echo/json", "testbed", edited));
+    let (_, body) = split_head(&echoed).expect("head");
+    let v: serde_json::Value = serde_json::from_slice(body).expect("json");
+    assert_eq!(v["body"], edited, "the edit is what the origin saw");
+    let other = send(
+        format!(
+            "GET /hello HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            orders::OTHER_HOST
+        )
+        .into_bytes(),
+    );
+    assert!(String::from_utf8_lossy(&other).ends_with("hello from the other host\n"));
+    let main = send(get("/hello"));
+    assert!(String::from_utf8_lossy(&main).ends_with("hello from the testbed\n"));
+    testbed.shutdown();
+}
+
+/// The second virtual host over TLS: the leaf covers its name.
+#[test]
+fn the_other_host_is_covered_by_the_tls_leaf() {
+    let testbed = Testbed::start().expect("start");
+    let config = rustls_client(testbed.ca_der());
+    let case = with(
+        "/hello",
+        format!(
+            "GET /hello HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            orders::OTHER_HOST
+        )
+        .into_bytes(),
+        ReadMode::ToEof,
+        |got| {
+            String::from_utf8_lossy(got)
+                .ends_with("hello from the other host\n")
+                .then_some(())
+                .ok_or_else(|| "wrong host".to_owned())
+        },
+    );
+    case.verify(&send_tls(
+        testbed.https_addr(),
+        &config,
+        orders::OTHER_HOST,
+        &case,
+    ));
+    testbed.shutdown();
 }
