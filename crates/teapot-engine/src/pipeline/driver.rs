@@ -689,14 +689,17 @@ impl Exchange {
             self.received_body = Some(bytes.clone());
             self.working_body = Some(bytes);
         }
-        if let (Some(working), Some(destination)) =
-            (self.working.as_mut(), self.destination.as_mut())
-        {
+        if let (Some(working), Some(destination), Some(original)) = (
+            self.working.as_mut(),
+            self.destination.as_mut(),
+            self.original_destination.as_ref(),
+        ) {
             let outcome = run_request_body(
                 &self.parts.stages,
                 working,
                 &mut self.working_body,
                 destination,
+                original,
                 &mut self.tags,
                 &self.parts.facts,
             );

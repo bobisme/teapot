@@ -110,6 +110,7 @@ pub(crate) fn run_request_body(
     request: &mut Request,
     body: &mut Option<Vec<u8>>,
     destination: &mut Destination,
+    original: &Destination,
     tags: &mut Vec<String>,
     facts: &ConnectionFacts,
 ) -> StageOutcome {
@@ -118,6 +119,7 @@ pub(crate) fn run_request_body(
             request,
             body: Some(body),
             destination,
+            original,
             tags,
             stream: None,
             facts,

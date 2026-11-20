@@ -21,7 +21,10 @@
 //! which this stage cannot make: the pass's address check needs the
 //! resolved address). What is checked is what would be sent, so a
 //! `map-remote` from an out-of-scope host to an in-scope one is allowed: the
-//! out-of-scope host is never contacted.
+//! out-of-scope host is never contacted. Once the request's destination was
+//! moved (by this rule or an earlier one), it is judged as it will be sent,
+//! without the client tunnel's `CONNECT` authority and server name, as the
+//! gate judges it (`gate::pipeline::judged_facts`, bn-etr1).
 //!
 //! A header rule that changes `Host` moves the destination with it
 //! (`map_remote::host_destination`): a destination change, one unit
@@ -51,6 +54,7 @@ use super::map_local::{Disk, LocalFiles};
 use super::replace::{Applied, MAX_OUTPUT, is_encoded};
 use super::{Action, Compiled, Rules, map_remote};
 use crate::gate::Refusal;
+use crate::gate::pipeline::judged_facts;
 use crate::gate::scope::{ScopeSnapshot, check_originated};
 use crate::pipeline::stage::{LocalReply, RequestEdit, ResponseEdit, Stage, StageOutcome};
 use crate::relay::local_reply::{self, Problem};
@@ -131,8 +135,9 @@ impl RulesStage {
             if !edit_request(rule, edit) {
                 continue;
             }
+            let facts = judged_facts(edit.facts(), edit.destination_moved());
             if let Err(refusal) =
-                check_originated(&scope, edit.request(), edit.facts(), edit.destination())
+                check_originated(&scope, edit.request(), &facts, edit.destination())
             {
                 edit.tag(RULE_REFUSED_TAG);
                 return StageOutcome::Reply(refuse_edit(&rule.name, &refusal));
