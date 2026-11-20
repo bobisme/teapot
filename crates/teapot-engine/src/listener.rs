@@ -357,7 +357,9 @@ impl ListenerStats {
         }
     }
 
-    fn record(&self, ended: &Ended) {
+    fn record(&self, id: ConnectionId, ended: &Ended) {
+        // bn-1du: `Ended` may quote an upstream error, so it is escaped.
+        tracing::debug!(connection = %id, ended = %crate::obs::mask::debug(ended), "connection ended");
         let counter = match ended {
             Ended::Clean => &self.ended_clean,
             Ended::ClientGone => &self.ended_client_gone,
@@ -529,7 +531,7 @@ where
             RegionMode::Shared => conns.cx().spawn(move |ccx| async move {
                 let _slot = slot;
                 let ended = handler.handle(&ccx, conn, &ctx).await;
-                task_stats.record(&ended);
+                task_stats.record(id, &ended);
             }),
             RegionMode::PerConnection => {
                 let region_stats = Arc::clone(&stats);
@@ -548,7 +550,7 @@ where
                         }
                     };
                     let ended = handler.handle(region.cx(), conn, &ctx).await;
-                    task_stats.record(&ended);
+                    task_stats.record(id, &ended);
                     // Dropping the region closes it: any task the connection
                     // started in it is cancelled with it.
                     drop(region);

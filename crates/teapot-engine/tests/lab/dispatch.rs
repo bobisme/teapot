@@ -165,16 +165,15 @@ impl Rig {
         if let Some(upstream) = &config.upstream {
             dial.upstreams.insert(upstream_addr(), upstream.injector());
         }
-        let ctx = Arc::new(ConnContext {
-            clock: LabClock::default().shared(),
-            resolver: Arc::new(NoResolver),
-            dialer: Arc::new(dial),
-            minter: None,
-            settings: ConnSettings {
+        let ctx = Arc::new(ConnContext::new(
+            LabClock::default().shared(),
+            Arc::new(NoResolver),
+            Arc::new(dial),
+            ConnSettings {
                 upstream_timeout: UPSTREAM_TIMEOUT,
                 ..ConnSettings::new(HEADER_TIMEOUT, IDLE_TIMEOUT)
             },
-        });
+        ));
         let serve_config = ServeConfig {
             max_connections: config.max_connections,
             shutdown_grace: GRACE,

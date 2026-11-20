@@ -5,28 +5,41 @@
 //! Each step that fails undoes the ones before it, so a failed start leaves
 //! no socket file and no held lock behind:
 //!
-//! 1. Read `[proxy]` from `config.toml` (a plain read; nothing is created).
+//! 1. Read `[proxy]`, `[hosts]`, `[writer]`, `[budget]` and `[log]` from `config.toml`
+//!    (a plain read; nothing is created).
 //! 2. Build the runtime with the configured worker count and refuse the
 //!    timer-fallback reactor (`runtime::build`).
-//! 3. Take the project: [`ProjectDir::acquire`] under the engine lock, with a
+//! 3. Load the per-install CA, or create it on first start
+//!    (`CaStore::load_or_create` in `<data>/ca`), and build the leaf minter.
+//!    Before the project is taken: a CA that cannot be used (too-open key
+//!    mode, foreign owner) stops start-up with nothing to undo, and a CA
+//!    created here is kept for the next start.
+//! 4. Take the project: [`ProjectDir::acquire`] under the engine lock, with a
 //!    fresh random engine instance ID. Migrations run under the lock.
-//! 4. Start-up recovery (`teapot_store::recovery::recover`), still before any
+//! 5. Logging, when [`EngineOptions::log`] asks for it (bn-1du): the file is
+//!    keyed by project ID, so only the lock holder writes it, and everything
+//!    after this step is logged.
+//! 6. Start-up recovery (`teapot_store::recovery::recover`), still before any
 //!    writer.
-//! 5. The store writer (bn-2m6).
-//! 6. Bind the control socket under the lock (`ControlServer::bind` removes a
+//! 7. The capture supervisor and its store writer
+//!    (`teapot_store::budget::CaptureSupervisor`), with the engine's clock as
+//!    its wall clock. A failure of any later step drops it, which stops the
+//!    writer and its threads before the lock is released.
+//! 8. Bind the control socket under the lock (`ControlServer::bind` removes a
 //!    stale socket only because the lock proves its engine is dead).
-//! 7. Bind the proxy listener: loopback unless configured; a non-loopback
+//! 9. Bind the proxy listener: loopback unless configured; a non-loopback
 //!    address is warned about in the summary ([`Started::summary`]).
-//! 8. Signals: SIGINT and SIGTERM ask for the graceful shutdown below; a
-//!    second one exits at once with status 2.
-//! 9. Serve: the proxy listener and the control socket, until shutdown.
+//! 10. Signals: SIGINT and SIGTERM ask for the graceful shutdown below; a
+//!     second one exits at once with status 2.
+//! 11. Serve: the proxy listener and the control socket, until shutdown.
 //!
 //! # Shutdown
 //!
 //! Asked for by a signal, by [`EngineShutdown::request`] (`proxy stop`,
 //! bn-6vy) or by a test. The reverse order: stop accepting proxy
 //! connections, cancel their regions and give them the grace period, drain
-//! the store writer, stop the control socket and remove its file, stop the
+//! the store writer (`CaptureSupervisor::shutdown`: final commit, WAL
+//! truncated), stop the control socket and remove its file, stop the
 //! runtime, release the lock.
 //!
 //! Owner: bn-1kw. Wiring calls added by bn-32s, bn-1du, bn-2rt, bn-3p1, bn-wzw.
@@ -41,26 +54,43 @@ use std::task::Poll;
 use std::time::Duration;
 
 use asupersync::Cx;
+use asupersync::runtime::RuntimeHandle;
 use asupersync::signal::{ShutdownController, ShutdownReceiver, SignalKind, signal};
 use serde::Serialize;
-use teapot_api::registry::RegistryError;
+use teapot_api::registry::{CommandError, RegistryError};
 use teapot_api::socket::dir::{BadProjectKey, ProjectKey, SocketDirError, SocketPaths};
 use teapot_api::socket::handshake::EngineIdentity;
 use teapot_api::socket::server::{ControlServer, ServerConfig, ServerError, UtcNow};
 use teapot_core::dirs::{self, DirsError, Env};
+use teapot_store::backup::GcGate;
+use teapot_store::blob::BlobConfig;
+use teapot_store::budget::{
+    CaptureHandle, CaptureSupervisor, SuperviseError, SupervisorParts, SystemProbes,
+};
+use teapot_store::config::budget::{BadBudgetConfig, Budget};
 use teapot_store::config::hosts::Hosts;
+use teapot_store::config::log::{BadLogConfig, Log};
 use teapot_store::config::proxy::{Proxy, ProxyConfigError, ProxySettings};
+use teapot_store::config::writer::{BadWriterConfig, Writer};
 use teapot_store::config::{Config, ConfigError};
 use teapot_store::project::{ProjectDir, ProjectError, ProjectId};
 use teapot_store::recovery::{self, RecoveryError, RecoveryReport};
 use time::OffsetDateTime;
 
+use crate::ca::authority::{CaError, CaStore, CaSubject, CertificateAuthority};
+use crate::ca::mint::RingKeys;
+use crate::ca::resolver::{Minter, MinterParts};
+use crate::ca::serial::OsRandom;
 use crate::clock::{SharedClock, SystemClock};
-use crate::dispatch::{ConnContext, ConnSettings, Dispatcher};
+use crate::commands::ca::CaHost;
+use crate::dispatch::{ConnContext, ConnSettings, Dispatcher, MinterSlot};
 use crate::listener::{
     self, Exposure, ListenError, ListenSpec, ListenerStats, RegionMode, ServeConfig, ServeError,
     ServeReport,
 };
+use crate::obs::counters::Counters;
+use crate::obs::log::{LogError, LogHandle, LogOptions};
+use crate::obs::status::{self, HealthSnapshot};
 use crate::runtime::{self, RuntimeError, RuntimeReport, RuntimeSettings};
 use crate::upstream::dial::TcpDialer;
 use crate::upstream::resolve::{Resolve, ResolveError, Resolved};
@@ -82,6 +112,10 @@ pub struct EngineOptions {
     pub handle_signals: bool,
     /// Start the platform reactor. Always true outside tests.
     pub platform_reactor: bool,
+    /// Log to `<state>/logs/<project-id>.log` (and to stderr if asked).
+    /// `None` installs no subscriber: tests that run several engines in one
+    /// process, or a caller that set up tracing itself.
+    pub log: Option<LogOptions>,
     /// Wait this long after shutdown is asked for, before tearing anything
     /// down. For tests of the second-signal path only.
     #[doc(hidden)]
@@ -98,6 +132,10 @@ impl EngineOptions {
             env,
             handle_signals: true,
             platform_reactor: true,
+            log: Some(LogOptions {
+                level: None,
+                stderr: false,
+            }),
             linger_before_teardown: None,
         }
     }
@@ -155,8 +193,18 @@ pub struct Started {
     pub proxy: ProxySettings,
     /// What start-up recovery did.
     pub recovery: RecoveryReport,
+    /// Where the CA lives, and whether this start created it.
+    pub ca_dir: PathBuf,
+    /// True when no CA existed and this start created one (the user must
+    /// trust it: `teapot ca install`).
+    pub ca_created: bool,
+    /// The log file, when the engine logs.
+    pub log_file: Option<PathBuf>,
     /// Asks this engine to stop.
     pub shutdown: EngineShutdown,
+    /// The engine's command context: health, capture, minter (tests and an
+    /// in-process TUI).
+    pub engine: Arc<EngineCtx>,
 }
 
 impl Started {
@@ -206,19 +254,25 @@ impl Started {
         if !self.recovery.is_clean() {
             lines.push(format!("store recovery: {:?}", self.recovery));
         }
+        if self.ca_created {
+            lines.push(format!(
+                "created a new CA in {}; trust it with `teapot ca install`",
+                self.ca_dir.display()
+            ));
+        }
+        if let Some(log) = &self.log_file {
+            lines.push(format!("log {}", log.display()));
+        }
         lines
     }
 }
 
 /// The context of command handlers in a running engine (`Registry<EngineCtx>`).
-/// bn-6vy builds `proxy status` from it; bn-1du adds its counters.
+/// bn-6vy builds `proxy status` from [`EngineCtx::health`].
 ///
-/// SEAM (bn-p77, merged on main after this bone started): implement
-/// `commands::ca::CaHost` for `EngineCtx` (`adopt` builds
-/// `Minter::new(ca, MinterParts::production(clock))` and swaps it into the
-/// connections' context; `relative_paths_ok` false) and invoke
-/// `ca_handlers!(EngineCtx)`. The swap needs the `ConnContext::minter` slot to
-/// become swappable (an `RwLock<Option<Arc<Minter>>>` or similar).
+/// It implements [`CaHost`], so the `ca` commands run in the engine: `ca
+/// regenerate` writes the new root and [`CaHost::adopt`] puts a minter for it
+/// into the connections' [`MinterSlot`].
 #[derive(Debug)]
 pub struct EngineCtx {
     /// The engine instance ID.
@@ -237,6 +291,32 @@ pub struct EngineCtx {
     pub clock: SharedClock,
     /// When the engine started.
     pub started_at: OffsetDateTime,
+    /// Health counters, shared with every connection.
+    pub counters: Arc<Counters>,
+    /// Capture to the store: state, writer numbers, senders.
+    pub capture: CaptureHandle,
+    /// The connections' minter, swapped by `ca regenerate`.
+    pub minter: Arc<MinterSlot>,
+    /// The CA's location.
+    pub ca_store: CaStore,
+    /// The owner named in a new root.
+    pub ca_subject: CaSubject,
+    /// Keeps blob collection and `projects backup` apart (bn-287).
+    pub gc_gate: GcGate,
+    /// Logging, when the engine logs.
+    pub log: Option<LogHandle>,
+    /// The runtime, for live task counts.
+    pub tasks: TaskSource,
+}
+
+/// The runtime handle the task counts of `proxy status` come from.
+#[derive(Clone)]
+pub struct TaskSource(pub RuntimeHandle);
+
+impl std::fmt::Debug for TaskSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TaskSource")
+    }
 }
 
 /// How the engine stopped.
@@ -246,6 +326,8 @@ pub struct Stopped {
     pub proxy: ServeReport,
     /// The control server's error, if it stopped with one.
     pub control_error: Option<String>,
+    /// The store writer's error, if it had failed.
+    pub capture_error: Option<String>,
 }
 
 /// A status line for `proxy status` (bn-6vy): what the engine reports about
@@ -270,7 +352,52 @@ impl EngineCtx {
             connections: self.stats.snapshot(),
         }
     }
+
+    /// Everything `proxy status --json` shows about the engine's health
+    /// (bn-1du; bn-6vy prints it).
+    #[must_use]
+    pub fn health(&self) -> HealthSnapshot {
+        HealthSnapshot::new(status::Sources {
+            now: self.clock.now_utc(),
+            started_at: self.started_at,
+            connections: self.stats.snapshot(),
+            counters: self.counters.snapshot(),
+            capture: &self.capture.status(),
+            runtime: &self.runtime,
+            tasks: status::task_counts(&self.tasks.0),
+            log: self.log.as_ref().map(LogHandle::status),
+        })
+    }
 }
+
+impl CaHost for EngineCtx {
+    fn ca_store(&self) -> Result<CaStore, CommandError> {
+        Ok(self.ca_store.clone())
+    }
+
+    fn clock(&self) -> SharedClock {
+        self.clock.clone()
+    }
+
+    fn subject(&self) -> CaSubject {
+        self.ca_subject.clone()
+    }
+
+    /// The engine's working directory is not the caller's.
+    fn relative_paths_ok(&self) -> bool {
+        false
+    }
+
+    /// New handshakes mint under the new root from now on.
+    fn adopt(&self, ca: &Arc<CertificateAuthority>) -> bool {
+        let minter = Minter::new(Arc::clone(ca), MinterParts::production(self.clock.clone()));
+        self.minter.replace(Arc::new(minter));
+        tracing::info!("the engine now mints under the regenerated CA");
+        true
+    }
+}
+
+crate::commands::ca::ca_handlers!(EngineCtx);
 
 /// The engine could not start, or failed while running.
 #[derive(Debug, thiserror::Error)]
@@ -318,6 +445,24 @@ pub enum EngineError {
     /// Signal handling could not be installed.
     #[error("cannot install SIGINT/SIGTERM handling: {0}")]
     Signals(io::Error),
+    /// Section `writer` is unusable.
+    #[error(transparent)]
+    WriterConfig(#[from] BadWriterConfig),
+    /// Section `budget` is unusable.
+    #[error(transparent)]
+    BudgetConfig(#[from] BadBudgetConfig),
+    /// Section `log` is unusable.
+    #[error(transparent)]
+    LogConfig(#[from] BadLogConfig),
+    /// The CA could not be loaded or created.
+    #[error(transparent)]
+    Ca(#[from] CaError),
+    /// Logging could not be set up.
+    #[error(transparent)]
+    Log(#[from] LogError),
+    /// The capture supervisor (store writer, disk monitor) could not start.
+    #[error(transparent)]
+    Capture(#[from] SuperviseError),
 }
 
 /// A resolver that knows no name, for tests that must not resolve. The
@@ -367,6 +512,7 @@ pub fn run(
         env,
         handle_signals,
         platform_reactor,
+        log,
         linger_before_teardown,
     } = options;
     let clock = SystemClock::shared();
@@ -376,6 +522,9 @@ pub fn run(
     let proxy = config.section::<Proxy>()?.settings()?;
     // bn-3as: `[hosts]` pins in front of the system resolver.
     let resolver = Arc::new(system_resolver::production(&config.section::<Hosts>()?));
+    let writer = config.section::<Writer>()?.resolve()?;
+    let budget = config.section::<Budget>()?.resolve()?;
+    let log_config = config.section::<Log>()?.resolve()?;
 
     // 2. Runtime, refusing the fallback reactor.
     let rt = runtime::build(RuntimeSettings {
@@ -383,22 +532,62 @@ pub fn run(
         platform_reactor,
     })?;
 
-    // 3. The project, under the engine lock.
+    // 3. The CA and its minter.
+    let ca_store = CaStore::default_location(&env)?;
+    let user = env.get("USER").map_or_default(|u| u.to_string_lossy());
+    let ca_subject = CaSubject::new(&user);
+    let (ca, ca_created) = ca_store.load_or_create(
+        &ca_subject,
+        &RingKeys::ecdsa_p256(),
+        &OsRandom,
+        clock.now_utc(),
+    )?;
+    let minter = Arc::new(MinterSlot::new(Arc::new(Minter::new(
+        Arc::new(ca),
+        MinterParts::production(clock.clone()),
+    ))));
+
+    // 4. The project, under the engine lock.
     let instance = instance_id()?;
     let acquired = project.acquire(&instance)?;
 
-    // 4. Recovery, before any writer.
+    // 5. Logging, keyed by the project, written only by the lock holder.
+    let log = log
+        .map(|options| {
+            crate::obs::log::install(&env, &acquired.id.to_string(), &log_config, options, &clock)
+        })
+        .transpose()?;
+    tracing::info!(engine = %instance, project = %acquired.id, "engine starting");
+
+    // 6. Recovery, before any writer.
     let recovery = recovery::recover(&project, &acquired.lock)?;
 
-    // 5. The store writer.
-    start_store_writer(&project, &acquired.lock)?;
+    // 7. Capture: the supervisor owns the store writer. Dropped on any later
+    // failure, which stops its threads before the lock goes.
+    let gc_gate = GcGate::new();
+    let supervisor = CaptureSupervisor::start(
+        SupervisorParts {
+            dir: project.clone(),
+            writer,
+            blobs: BlobConfig::default(),
+            budget,
+            probes: Arc::new(SystemProbes),
+            clock: {
+                let clock = clock.clone();
+                Arc::new(move || clock.now_utc())
+            },
+            gate: gc_gate.clone(),
+        },
+        &acquired.lock,
+    )?;
+    let capture = supervisor.handle();
 
-    // 6. The control socket, under the lock.
+    // 8. The control socket, under the lock.
     let key = ProjectKey::parse(&acquired.id.to_string())?;
     let paths = SocketPaths::new(&dirs::runtime_dir(&env)?, &key)?;
     let server = ControlServer::bind(&paths, EngineIdentity::this_process(key, &instance))?;
 
-    // 7. The proxy listener.
+    // 9. The proxy listener.
     let bound = listener::bind(ListenSpec {
         address: proxy.address,
         port: proxy.port,
@@ -408,7 +597,7 @@ pub fn run(
         tracing::warn!("{warning}");
     }
 
-    // 8. Signals.
+    // 10. Signals.
     let signals = if handle_signals {
         Some((
             signal(SignalKind::interrupt()).map_err(EngineError::Signals)?,
@@ -420,6 +609,8 @@ pub fn run(
 
     let shutdown = EngineShutdown::new();
     let stats = Arc::new(ListenerStats::default());
+    let counters = Counters::shared();
+    let log_file = log.as_ref().map(|l| l.file().path.clone());
     let engine_ctx = Arc::new(EngineCtx {
         instance: instance.clone(),
         project_id: acquired.id,
@@ -429,15 +620,26 @@ pub fn run(
         shutdown: shutdown.clone(),
         clock: clock.clone(),
         started_at: clock.now_utc(),
+        counters: Arc::clone(&counters),
+        capture: capture.clone(),
+        minter: Arc::clone(&minter),
+        ca_store: ca_store.clone(),
+        ca_subject,
+        gc_gate,
+        log,
+        tasks: TaskSource(rt.runtime.handle()),
     });
     let registry = Arc::new(crate::commands::engine_registry()?);
     let conn_ctx = Arc::new(ConnContext {
-        clock: clock.clone(),
-        resolver,
-        dialer: Arc::new(TcpDialer),
-        // bn-3cn: load the CA here and pass its minter.
-        minter: None,
-        settings: ConnSettings::new(proxy.header_timeout, proxy.idle_timeout),
+        minter,
+        capture: Some(capture),
+        counters,
+        ..ConnContext::new(
+            clock.clone(),
+            resolver,
+            Arc::new(TcpDialer),
+            ConnSettings::new(proxy.header_timeout, proxy.idle_timeout),
+        )
     });
     let started = Started {
         instance,
@@ -451,11 +653,16 @@ pub fn run(
         runtime: rt.report(),
         proxy: proxy.clone(),
         recovery,
+        ca_dir: ca_store.dir().to_owned(),
+        ca_created,
+        log_file,
         shutdown: shutdown.clone(),
+        engine: Arc::clone(&engine_ctx),
     };
+    tracing::info!(listener = %started.listener, "engine started");
     on_started(&started);
 
-    // 9. Serve until shutdown, then tear down in reverse.
+    // 11. Serve until shutdown, then tear down in reverse.
     let serve_config = ServeConfig {
         max_connections: proxy.max_connections,
         shutdown_grace: proxy.shutdown_grace,
@@ -512,7 +719,15 @@ pub fn run(
         if let Some(linger) = linger {
             asupersync::time::sleep(cx.now(), linger).await;
         }
-        // bn-2m6: drain the store writer here, before the socket goes.
+        // Connections are gone: drain the store writer before the socket goes,
+        // so a client that asks for status until the end sees capture stop.
+        let capture_error = match supervisor.shutdown() {
+            Ok(_) => None,
+            Err(e) => {
+                tracing::error!(error = %e, "the store writer had failed");
+                Some(e.to_string())
+            }
+        };
         control_stop.request();
         let control_error = match control {
             Ok(mut handle) => match handle.join(&cx).await {
@@ -532,28 +747,15 @@ pub fn run(
         Ok(Stopped {
             proxy: proxy_report?,
             control_error,
+            capture_error,
         })
     });
+    tracing::info!("engine stopped");
     // The runtime stops before the lock is released: nothing of this engine
     // runs once another may start.
     drop(rt);
     drop(acquired);
     result
-}
-
-/// Starts the store writer: the one call bn-ndu's disk-budget supervisor
-/// replaces.
-///
-/// SEAM (bn-2m6, merged on main after this bone started): call
-/// `teapot_store::writer::Writer::start(project, lock, WriterConfig, BlobConfig)`
-/// here, return the handle, put its `Sender` in [`ConnContext`] and call
-/// `Writer::shutdown` at the "drain the store writer" step in [`run`].
-#[allow(clippy::unnecessary_wraps)] // the writer start is fallible once wired
-const fn start_store_writer(
-    _project: &ProjectDir,
-    _lock: &teapot_store::lock::EngineLock,
-) -> Result<(), EngineError> {
-    Ok(())
 }
 
 /// The first SIGINT or SIGTERM asks for a graceful shutdown; the second

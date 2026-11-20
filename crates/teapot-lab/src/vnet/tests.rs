@@ -578,13 +578,12 @@ fn engine_run(seed: u64, requests: &'static [&'static [u8]]) -> (VirtualNet, Vec
             let net = task_net;
             let peers = net.start(&cx).expect("start");
             let listener = net.listen(addr(PROXY));
-            let ctx = Arc::new(ConnContext {
-                clock: LabClock::default().shared(),
-                resolver: Arc::new(NoResolver),
-                dialer: Arc::new(net.clone()),
-                minter: None,
-                settings: ConnSettings::new(Duration::from_secs(5), Duration::from_secs(7)),
-            });
+            let ctx = Arc::new(ConnContext::new(
+                LabClock::default().shared(),
+                Arc::new(NoResolver),
+                Arc::new(net.clone()),
+                ConnSettings::new(Duration::from_secs(5), Duration::from_secs(7)),
+            ));
             let config = ServeConfig {
                 max_connections: 16,
                 shutdown_grace: Duration::from_secs(1),

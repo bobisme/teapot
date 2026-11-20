@@ -81,6 +81,12 @@ pub const OFFLINE: &[Register<Offline>] = &[
 /// `Handler<EngineCtx>`.
 pub const ENGINE: &[Register<EngineCtx>] = &[
     // bn-6vy: proxy status, proxy stop, version.
+
+    // bn-p77 (wired by bn-1du): ca show|export|install|regenerate.
+    Registry::register::<teapot_api::commands::ca::CaShow>,
+    Registry::register::<teapot_api::commands::ca::CaExport>,
+    Registry::register::<teapot_api::commands::ca::CaInstall>,
+    Registry::register::<teapot_api::commands::ca::CaRegenerate>,
 ];
 
 /// The registry a running engine serves on its control socket.

@@ -33,5 +33,3 @@ pub mod tls;
 pub mod tunnel;
 pub mod upstream;
 pub mod websocket;
-
-use asupersync as _; // Linked now so the licence tooling covers it; first real use lands with the listener.
