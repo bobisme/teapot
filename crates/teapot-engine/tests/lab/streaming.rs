@@ -13,21 +13,28 @@
 //! net's `Counted` ends (what crossed each wire), never from teapot's own
 //! report.
 //!
+//! The early-answer scenarios (bn-22q) have an origin that answers while the
+//! engine's write of the upload is blocked on a full pipe, with every
+//! timeout set to a day.
+//!
 //! The two store tests (a slow store, a wedged store) drive
 //! `streaming::BodyCapture`, the capture call the proxy loop makes for every
 //! capture action, with a scripted sink. The production store's sender has no
 //! deterministic way to stall.
 
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::Poll;
 use std::time::Duration;
 
 use asupersync::Cx;
-use asupersync::io::{AsyncRead, AsyncWrite};
+use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
 use asupersync::signal::ShutdownController;
 use asupersync::time::sleep;
+use asupersync::tls::TlsConnector;
 use asupersync::types::Time;
 use teapot_core::codec::event::Event;
 use teapot_core::codec::limits::Limits;
@@ -37,7 +44,7 @@ use teapot_core::flow::{
 };
 use teapot_engine::capture::bus::{BusConfig, EventBus};
 use teapot_engine::capture::flow::{FlowCapture, Marks};
-use teapot_engine::dispatch::{ConnContext, ConnSettings, Dispatcher};
+use teapot_engine::dispatch::{ConnContext, ConnSettings, Dispatcher, MinterSlot};
 use teapot_engine::engine::NoResolver;
 use teapot_engine::gate::{Gate, GateSettings};
 use teapot_engine::listener::{self, ListenerStats, RegionMode, ServeConfig};
@@ -52,10 +59,12 @@ use teapot_engine::relay::http1::RelayParts;
 use teapot_engine::relay::streaming::{BodyCapture, StreamSettings};
 use teapot_engine::relay::timeouts::RelayTimeouts;
 use teapot_engine::stream::{read_some, write_all};
+use teapot_engine::tls::client_config::{TrustSettings, UpstreamTls};
 use teapot_lab::clock::LabClock;
 use teapot_lab::driver::{Lab, Run as LabRun, name_task};
 use teapot_lab::fault::{DirPlan, FaultPlan};
 use teapot_lab::peer::{Peer, PeerConn};
+use teapot_lab::pki::{LabPki, Variant};
 use teapot_lab::seed_loop::SeedLoop;
 use teapot_lab::vnet::{ConnInfo, Initiator, NetStream, VirtualNet};
 use teapot_store::backup::GcGate;
@@ -252,6 +261,26 @@ struct Setup {
     trace: usize,
     /// Faults on the origin's end of every connection.
     origin_plan: Option<FaultPlan>,
+    /// TLS: teapot's CA in the minter slot (interception) and the origins'
+    /// CA trusted upstream (bn-22q).
+    pki: Option<Pki>,
+}
+
+/// teapot's CA and the origins' CA, made outside any task.
+#[derive(Clone)]
+struct Pki {
+    teapot: LabPki,
+    origin: LabPki,
+}
+
+impl Pki {
+    fn new(seed: u64) -> Self {
+        let clock = LabClock::default().shared();
+        Self {
+            teapot: LabPki::new(seed, clock.clone()).expect("teapot pki"),
+            origin: LabPki::new(seed + 1, clock).expect("origin pki"),
+        }
+    }
 }
 
 impl Default for Setup {
@@ -269,6 +298,7 @@ impl Default for Setup {
             max_steps: 20_000_000,
             trace: 1 << 16,
             origin_plan: None,
+            pki: None,
         }
     }
 }
@@ -353,7 +383,18 @@ where
             let listener = net.listen(addr(PROXY));
             let clock = LabClock::default().shared();
             let gate = Arc::new(Gate::unbound(GateSettings::default(), clock.clone()));
+            let tls = setup.pki.as_ref().map(|pki| {
+                UpstreamTls::new(
+                    clock.clone(),
+                    &TrustSettings::only(vec![pki.origin.root().cert_der().to_vec()]),
+                )
+                .expect("upstream tls")
+            });
+            let minter = Arc::new(setup.pki.as_ref().map_or_else(MinterSlot::default, |pki| {
+                MinterSlot::new(pki.teapot.minter())
+            }));
             let ctx = ConnContext {
+                minter,
                 capture: handle,
                 capture_counters: capture,
                 relay: setup.relay,
@@ -368,7 +409,10 @@ where
                     },
                 )
             }
-            .with_relay(RelayParts::new(gate, vec![addr(PROXY)]));
+            .with_relay(RelayParts {
+                tls,
+                ..RelayParts::new(gate, vec![addr(PROXY)])
+            });
             let counters = Arc::clone(&ctx.counters);
             let shutdown = Arc::new(ShutdownController::new());
             let mut rx = shutdown.subscribe();
@@ -1529,6 +1573,608 @@ fn an_early_final_response_stops_the_upload() {
         *origin_got.lock().expect("lock") < len,
         "the whole upload was sent anyway"
     );
+}
+
+// ----- an early answer while the upload is blocked (bn-22q) ---------------------------
+
+/// What a client that uploads while it reads saw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Upload {
+    statuses: Vec<u16>,
+    /// The final response's head.
+    head: Vec<u8>,
+    end: MsgEnd,
+    /// When the final response head had arrived whole.
+    answered_at: Option<Time>,
+    /// Bytes written after the request head.
+    wrote: u64,
+}
+
+/// Takes the response events in `pending`; true once the final response
+/// ended (or broke).
+fn take_events(
+    reader: &mut MessageReader,
+    pending: &mut Vec<u8>,
+    up: &mut Upload,
+    now: Time,
+) -> bool {
+    loop {
+        match reader.feed(pending) {
+            Step::Event {
+                event, consumed, ..
+            } => {
+                pending.drain(..consumed);
+                match event {
+                    Event::Head(head) => {
+                        if let Some(line) = head.start.status_line() {
+                            up.statuses.push(line.status);
+                            if line.status >= 200 {
+                                up.answered_at = Some(now);
+                                up.head.clone_from(&head.raw);
+                            }
+                        }
+                    }
+                    Event::End(_) if up.answered_at.is_some() => {
+                        up.end = MsgEnd::Complete;
+                        return true;
+                    }
+                    Event::Interrupted(_) => {
+                        up.end = MsgEnd::Interrupted;
+                        return true;
+                    }
+                    Event::Malformed(_) | Event::HeadOverLimit(_) => {
+                        up.end = MsgEnd::Malformed;
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            Step::NeedMore => {
+                pending.clear();
+                return false;
+            }
+            Step::Paused { .. } | Step::Stopped { .. } => return true,
+        }
+    }
+}
+
+/// The next piece of a `len`-byte pattern body from `offset`, in pieces of
+/// 4 KiB, chunked or not; `None` once all of it (and the last chunk) is out.
+fn next_piece(offset: &mut u64, len: u64, chunked: bool, last_sent: &mut bool) -> Option<Vec<u8>> {
+    if *offset < len {
+        let n = (len - *offset).min(4_096);
+        let mut piece = Vec::new();
+        if chunked {
+            piece.extend_from_slice(format!("{n:x}\r\n").as_bytes());
+        }
+        piece.extend((*offset..*offset + n).map(|i| pat(i, REQ_SALT)));
+        if chunked {
+            piece.extend_from_slice(b"\r\n");
+        }
+        *offset += n;
+        return Some(piece);
+    }
+    if chunked && !*last_sent {
+        *last_sent = true;
+        return Some(b"0\r\n\r\n".to_vec());
+    }
+    None
+}
+
+/// Writes `head`, then a `len`-byte pattern body, while reading the response
+/// at the same time (a client that reads while it uploads, as browsers and
+/// curl do); returns once the final response ended or the stream did.
+async fn upload_reading<S: AsyncRead + AsyncWrite + Unpin>(
+    cx: &Cx,
+    stream: &mut S,
+    head: &[u8],
+    len: u64,
+    chunked: bool,
+) -> Upload {
+    write_all(stream, head).await.expect("head");
+    let mut reader = MessageReader::responses(b"POST", Limits::default());
+    let mut up = Upload {
+        statuses: Vec::new(),
+        head: Vec::new(),
+        end: MsgEnd::Nothing,
+        answered_at: None,
+        wrote: 0,
+    };
+    let (mut pending, mut buf) = (Vec::new(), vec![0_u8; 8_192]);
+    let (mut piece, mut at) = (Vec::<u8>::new(), 0);
+    let (mut offset, mut last_sent, mut writing, mut closed) = (0, false, true, false);
+    poll_fn(|task| {
+        let mut moved = true;
+        while moved {
+            moved = false;
+            if take_events(&mut reader, &mut pending, &mut up, cx.now()) {
+                return Poll::Ready(());
+            }
+            if closed {
+                if let Some(Event::End(_)) = reader.close()
+                    && up.answered_at.is_some()
+                {
+                    up.end = MsgEnd::Complete;
+                } else if up.answered_at.is_some() {
+                    up.end = MsgEnd::Interrupted;
+                }
+                return Poll::Ready(());
+            }
+            let mut rb = ReadBuf::new(&mut buf);
+            match Pin::new(&mut *stream).poll_read(task, &mut rb) {
+                Poll::Ready(Ok(())) if rb.filled().is_empty() => closed = true,
+                Poll::Ready(Ok(())) => pending.extend_from_slice(rb.filled()),
+                Poll::Ready(Err(_)) => closed = true,
+                Poll::Pending => {}
+            }
+            moved |= closed || !pending.is_empty();
+            if writing && at == piece.len() {
+                match next_piece(&mut offset, len, chunked, &mut last_sent) {
+                    Some(next) => (piece, at) = (next, 0),
+                    None => writing = false,
+                }
+            }
+            if writing {
+                match Pin::new(&mut *stream).poll_write(task, &piece[at..]) {
+                    Poll::Ready(Ok(n)) if n > 0 => {
+                        at += n;
+                        up.wrote += n as u64;
+                        moved = true;
+                    }
+                    Poll::Ready(_) => {
+                        // The engine closed: it wants no more of the upload.
+                        writing = false;
+                        moved = true;
+                    }
+                    Poll::Pending => {}
+                }
+            }
+        }
+        Poll::Pending
+    })
+    .await;
+    up
+}
+
+/// What an early-answering origin saw.
+#[derive(Debug, Default)]
+struct EarlyLog {
+    /// When the answer was written.
+    answered_at: Option<Time>,
+    /// Body bytes it read before answering.
+    read: u64,
+}
+
+/// How an early-answering origin behaves.
+#[derive(Clone, Copy)]
+struct Early {
+    /// Send `100 Continue` after the head.
+    interim: bool,
+    /// Body bytes read before the answer.
+    after: u64,
+    /// The final answer.
+    answer: &'static [u8],
+}
+
+/// Reads the request head byte by byte (nothing past it), then as `early`
+/// says: the interim answer, `after` raw body bytes, a second of reading
+/// nothing (the engine's write blocks on the full pipe), the final answer.
+/// Then it reads nothing for ten seconds (the engine must not need it to), and
+/// drains to the end.
+async fn answer_early<S: AsyncRead + AsyncWrite + Unpin>(
+    cx: &Cx,
+    stream: &mut S,
+    early: Early,
+    log: &Mutex<EarlyLog>,
+) {
+    let mut head = Vec::new();
+    let mut byte = [0_u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if !matches!(read_some(stream, &mut byte).await, Ok(1)) {
+            return;
+        }
+        head.push(byte[0]);
+    }
+    if early.interim
+        && write_all(stream, b"HTTP/1.1 100 Continue\r\n\r\n")
+            .await
+            .is_err()
+    {
+        return;
+    }
+    let mut buf = vec![0_u8; 4_096];
+    let mut read = 0;
+    while read < early.after {
+        let want = usize::try_from(early.after - read).map_or(buf.len(), |w| w.min(buf.len()));
+        match read_some(stream, &mut buf[..want]).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => read += n as u64,
+        }
+    }
+    // Stop reading and give the engine time to fill the pipe and block in
+    // its write: the answer must arrive while the write waits.
+    sleep(cx.now(), secs(1)).await;
+    if write_all(stream, early.answer).await.is_err() {
+        return;
+    }
+    {
+        let mut log = log.lock().expect("lock");
+        log.answered_at = Some(cx.now());
+        log.read = read;
+    }
+    sleep(cx.now(), secs(10)).await;
+    drain(stream).await;
+}
+
+/// The early-answering origin, plain or behind TLS (`pki`).
+fn early_origin(early: Early, pki: Option<&Pki>, log: &Arc<Mutex<EarlyLog>>) -> Peer {
+    let acceptor = pki.map(|p| {
+        p.origin
+            .acceptor(ORIGIN_IP, Variant::Valid)
+            .expect("acceptor")
+    });
+    let log = Arc::clone(log);
+    Peer::handler(move |cx, conn: PeerConn| {
+        let log = Arc::clone(&log);
+        let acceptor = acceptor.clone();
+        async move {
+            match acceptor {
+                None => {
+                    let mut stream = conn.stream;
+                    answer_early(&cx, &mut stream, early, &log).await;
+                }
+                Some(acceptor) => {
+                    let Ok(mut tls) = acceptor.accept(conn.stream).await else {
+                        return;
+                    };
+                    answer_early(&cx, &mut tls, early, &log).await;
+                }
+            }
+        }
+    })
+}
+
+const ORIGIN_IP: &str = "192.0.2.10";
+const ORIGIN_TLS: &str = "192.0.2.10:443";
+
+/// How the client sends its upload.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Via {
+    Plain,
+    /// `CONNECT` to the origin's port 443, TLS through teapot's leaf, the
+    /// upload inside.
+    ConnectTls,
+}
+
+/// One early-answer case: what the origin does, how the client uploads.
+#[derive(Clone, Copy)]
+struct EarlyCase {
+    name: &'static str,
+    early: Early,
+    via: Via,
+    chunked: bool,
+    expect: bool,
+}
+
+/// The upload: large next to every buffer on the way (pipes, read-ahead,
+/// one piece), so the engine's write really blocks once the origin stops.
+const UPLOAD: u64 = 1 << 20;
+
+fn upload_head(case: &EarlyCase) -> Vec<u8> {
+    let framing = if case.chunked {
+        "Transfer-Encoding: chunked".to_owned()
+    } else {
+        format!("Content-Length: {UPLOAD}")
+    };
+    let expect = if case.expect {
+        "Expect: 100-continue\r\n"
+    } else {
+        ""
+    };
+    let target = match case.via {
+        Via::Plain => format!("http://{ORIGIN_IP}/upload"),
+        Via::ConnectTls => "/upload".to_owned(),
+    };
+    format!("POST {target} HTTP/1.1\r\nHost: {ORIGIN_IP}\r\n{expect}{framing}\r\n\r\n").into_bytes()
+}
+
+/// Every timeout a day: only the engine noticing the answer can end the
+/// upload in time.
+fn day_setup(case: &EarlyCase) -> Setup {
+    let day = secs(86_400);
+    Setup {
+        relay: RelayTimeouts {
+            upstream_response: day,
+            upstream_idle: day,
+            capture_give_up: secs(30),
+        },
+        idle: day,
+        pki: (case.via == Via::ConnectTls).then(|| Pki::new(41)),
+        ..Setup::default()
+    }
+}
+
+/// The client side of one case: plain, or inside `CONNECT` and TLS.
+async fn early_client(cx: Cx, mut stream: NetStream, case: EarlyCase, pki: Option<Pki>) -> Upload {
+    let head = upload_head(&case);
+    match case.via {
+        Via::Plain => upload_reading(&cx, &mut stream, &head, UPLOAD, case.chunked).await,
+        Via::ConnectTls => {
+            let connect = format!("CONNECT {ORIGIN_TLS} HTTP/1.1\r\nHost: {ORIGIN_TLS}\r\n\r\n");
+            write_all(&mut stream, connect.as_bytes())
+                .await
+                .expect("connect");
+            let mut reply = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !reply.ends_with(b"\r\n\r\n") {
+                assert!(
+                    matches!(read_some(&mut stream, &mut byte).await, Ok(1)),
+                    "no connect reply"
+                );
+                reply.push(byte[0]);
+            }
+            assert!(
+                reply.starts_with(b"HTTP/1.1 200"),
+                "{}",
+                String::from_utf8_lossy(&reply)
+            );
+            let config = pki
+                .expect("pki")
+                .teapot
+                .client_config()
+                .expect("client config");
+            let mut tls = TlsConnector::new(config)
+                .connect(ORIGIN_IP, stream)
+                .await
+                .expect("handshake with teapot's leaf");
+            upload_reading(&cx, &mut tls, &head, UPLOAD, case.chunked).await
+        }
+    }
+}
+
+fn origin_addr(via: Via) -> SocketAddr {
+    match via {
+        Via::Plain => addr(ORIGIN),
+        Via::ConnectTls => addr(ORIGIN_TLS),
+    }
+}
+
+/// Runs one case on the production path and checks every criterion.
+fn run_early_case(case: EarlyCase, seed: u64) {
+    let name = case.name;
+    let setup = day_setup(&case);
+    let pki = setup.pki.clone();
+    let log = Arc::new(Mutex::new(EarlyLog::default()));
+    let peer_log = Arc::clone(&log);
+    let peer_pki = pki.clone();
+    let at = origin_addr(case.via);
+    let out = scenario(
+        "early-answer",
+        seed,
+        setup,
+        move |net| {
+            let peer = early_origin(case.early, peer_pki.as_ref(), &peer_log);
+            if at == addr(ORIGIN) {
+                peer
+            } else {
+                net.peer(at, peer);
+                Peer::silent()
+            }
+        },
+        move |cx, stream, net| async move {
+            let up = early_client(cx, stream, case, pki).await;
+            (up, net.handle(at).connections())
+        },
+    );
+    let (up, origin_conns) = out.client;
+    let (answered, read) = {
+        let log = log.lock().expect("lock");
+        (log.answered_at.expect("the origin answered"), log.read)
+    };
+    let status = early_status(case.early.answer);
+    let mut want = Vec::new();
+    if case.early.interim {
+        want.push(100);
+    }
+    want.push(status);
+    assert_eq!(up.statuses, want, "{name}");
+    assert_eq!(up.end, MsgEnd::Complete, "{name}");
+    // The client had the answer at the instant the origin sent it: no
+    // timeout (all a day) was involved.
+    assert_eq!(up.answered_at, Some(answered), "{name}: answer late");
+    assert_eq!(out.counters.flows.timed_out, 0, "{name}");
+    // The client connection is not reused: the body was not read.
+    assert_eq!(
+        header_value(&up.head, "connection").as_deref(),
+        Some("close"),
+        "{name}"
+    );
+    // The upstream closed at that instant, with the upload stopped: at most
+    // the origin's pipe past what it read (plus TLS records' overhead).
+    let conn = origin_conns.first().expect("one origin connection");
+    assert_eq!(origin_conns.len(), 1, "{name}");
+    assert_eq!(
+        conn.near.dropped_at,
+        Some(answered),
+        "{name}: upstream left open"
+    );
+    let sent = conn.near.bytes_out;
+    let head_len = upload_head(&case).len() as u64;
+    assert!(
+        sent <= read + head_len + PIPE + 16_384 + 8_192,
+        "{name}: sent {sent}"
+    );
+    assert!(
+        up.wrote < UPLOAD,
+        "{name}: the client sent its whole upload"
+    );
+    // The flow: the response, and a request body cut short.
+    let flow = out
+        .flows
+        .iter()
+        .find(|f| f.status == Some(i64::from(status)))
+        .unwrap_or_else(|| panic!("{name}: no flow with {status}: {:?}", out.flows));
+    assert_eq!(flow.state, "complete", "{name}: {flow:?}");
+    for kind in ["request", "request_sent"] {
+        let m = flow.msg(kind);
+        assert_eq!(
+            m.completeness.as_deref(),
+            Some("interrupted"),
+            "{name}: {kind} {m:?}"
+        );
+        let observed = m.observed.expect("observed");
+        assert!(
+            observed >= i64::try_from(read).expect("small")
+                && observed < len_i64(UPLOAD).expect("len"),
+            "{name}: {kind} observed {observed}"
+        );
+    }
+    assert_eq!(
+        flow.msg("response").completeness.as_deref(),
+        Some("complete"),
+        "{name}"
+    );
+}
+
+fn early_status(answer: &[u8]) -> u16 {
+    String::from_utf8_lossy(&answer[9..12])
+        .parse()
+        .expect("status")
+}
+
+const TOO_LARGE: &[u8] = b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n";
+const FAILED: &[u8] = b"HTTP/1.1 417 Expectation Failed\r\nContent-Length: 0\r\n\r\n";
+
+const fn early_case(name: &'static str, via: Via, chunked: bool) -> EarlyCase {
+    EarlyCase {
+        name,
+        early: Early {
+            interim: false,
+            after: 100_000,
+            answer: TOO_LARGE,
+        },
+        via,
+        chunked,
+        expect: false,
+    }
+}
+
+#[test]
+fn an_early_413_reaches_the_client_while_the_upload_is_blocked() {
+    run_early_case(early_case("content-length", Via::Plain, false), 31);
+}
+
+#[test]
+fn an_early_413_stops_a_blocked_chunked_upload() {
+    run_early_case(early_case("chunked", Via::Plain, true), 32);
+}
+
+#[test]
+fn an_early_413_stops_a_blocked_upload_inside_connect_and_tls() {
+    run_early_case(early_case("connect-tls", Via::ConnectTls, false), 33);
+    run_early_case(early_case("connect-tls-chunked", Via::ConnectTls, true), 34);
+}
+
+#[test]
+fn a_100_continue_then_an_early_answer_stops_the_upload() {
+    // 100, part of the body, then 413.
+    run_early_case(
+        EarlyCase {
+            early: Early {
+                interim: true,
+                after: 100_000,
+                answer: TOO_LARGE,
+            },
+            expect: true,
+            ..early_case("100-then-413", Via::Plain, false)
+        },
+        35,
+    );
+    // 417 at once to a client that did not wait for the 100.
+    run_early_case(
+        EarlyCase {
+            early: Early {
+                interim: false,
+                after: 0,
+                answer: FAILED,
+            },
+            expect: true,
+            ..early_case("417", Via::Plain, false)
+        },
+        36,
+    );
+}
+
+#[test]
+fn the_client_connection_closes_in_stages_after_an_early_answer() {
+    // RFC 9112 9.6: half-close, read and drop what the client still sends,
+    // then close; never a close with the client's upload unread.
+    let case = early_case("linger", Via::Plain, false);
+    let log = Arc::new(Mutex::new(EarlyLog::default()));
+    let peer_log = Arc::clone(&log);
+    let out = scenario(
+        "early-answer-linger",
+        37,
+        day_setup(&case),
+        move |_| early_origin(case.early, None, &peer_log),
+        move |cx, mut stream, net| async move {
+            let head = upload_head(&case);
+            let up = upload_reading(&cx, &mut stream, &head, UPLOAD, false).await;
+            // More of the upload after the answer: the engine still takes it.
+            let more = write_all(&mut stream, &body(3 * PIPE, REQ_SALT)).await;
+            sleep(cx.now(), secs(2)).await;
+            let left = cx.now();
+            drop(stream);
+            sleep(cx.now(), secs(1)).await;
+            let conn = net
+                .connections()
+                .into_iter()
+                .find(|c| c.initiator == Initiator::Client)
+                .expect("client connection");
+            (up, more.is_ok(), left, conn)
+        },
+    );
+    let (up, more, left, conn) = out.client;
+    let answered = log.lock().expect("lock").answered_at.expect("answered");
+    assert_eq!(up.answered_at, Some(answered));
+    // The engine's end: shut down at the answer, then read on, and dropped
+    // only when the client closed.
+    assert_eq!(conn.far.shutdown_at, Some(answered));
+    assert!(more, "the engine stopped reading the client at the answer");
+    assert_eq!(conn.far.dropped_at, Some(left));
+}
+
+#[test]
+fn an_early_answer_is_deterministic_under_the_seed_loop() {
+    let case = EarlyCase {
+        early: Early {
+            interim: true,
+            after: 70_001,
+            answer: TOO_LARGE,
+        },
+        expect: true,
+        ..early_case("seeds", Via::Plain, true)
+    };
+    SeedLoop::new(0..6).check(|seed| {
+        let setup = Setup {
+            store: false,
+            workers: 2,
+            ..day_setup(&case)
+        };
+        let log = Arc::new(Mutex::new(EarlyLog::default()));
+        scenario_run(
+            "early-answer-seeds",
+            seed,
+            setup,
+            None,
+            Arc::default(),
+            move |_| early_origin(case.early, None, &log),
+            move |cx, stream, _| async move {
+                let up = early_client(cx.clone(), stream, case, None).await;
+                (up, cx.now())
+            },
+        )
+    });
 }
 
 #[test]
