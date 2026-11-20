@@ -1,0 +1,10 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: "stdout(&teapot(&[\"guide\"]))"
+---
+start         make a project, check that teapot can run here, learn the commands
+capture       trust the CA, start the engine, send traffic through it, stop it
+inspect       find flows, read one, follow new ones, take them elsewhere
+limits        attach a pass, pin names, check what a target would be allowed
+housekeeping  change settings, back a project up and verify it, replace the CA
+agents        the output contract, exit codes and how to find any command's shape

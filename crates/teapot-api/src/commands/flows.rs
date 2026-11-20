@@ -215,7 +215,7 @@ impl Command for FlowsList {
             Example::new("How many flows logged in", "teapot flows list path:/login --count"),
             Example::new(
                 "Pick the columns",
-                "teapot flows list --fields id,status,url,time_ms",
+                "teapot flows list --fields id,status,path,time_ms",
             ),
         ])
         .workflow(&[
@@ -257,9 +257,10 @@ pub struct FlowsShowArgs {
     #[serde(default)]
     pub part: Part,
     /// Bodies as stored, without undoing their `Content-Encoding`
-    /// (default: decoded). Terminal escaping stays on.
+    /// (default: decoded). Terminal escaping is a separate matter: the
+    /// global `--raw` turns it off.
     #[serde(default)]
-    pub raw: bool,
+    pub stored: bool,
     /// Most bytes of each body, up to 1048576; a longer body is cut and the
     /// reply gives the command for more.
     #[serde(default = "default_max_body")]
@@ -280,7 +281,7 @@ pub struct BodyInfo {
     pub captured: u64,
     /// Bytes the peer sent, when teapot saw them all go by.
     pub observed: Option<u64>,
-    /// Bytes included in the reply (of the decoded body, unless `--raw`).
+    /// Bytes included in the reply (of the decoded body, unless `--stored`).
     pub shown: u64,
     /// `complete`, `truncated` (the capture cap cut it) or `interrupted` (it
     /// ended early).
@@ -387,11 +388,11 @@ impl Command for FlowsShow {
     const SPEC: CommandSpec = CommandSpec::new("flows.show", "Show one flow", "flow")
         .about(
             "Shows a flow's summary, heads and bodies. Bodies are decoded (gzip, br, \
-             zstd, deflate) unless --raw, and cut at --max-body bytes: a cut, \
+             zstd, deflate) unless --stored, and cut at --max-body bytes: a cut, \
              capped or interrupted body is never presented as whole (`whole` is \
              false, a warning says why, and `rest` gives the command for more). \
              Binary bodies are described, not printed, unless --binary (base64). \
-             Captured data is escaped in text output, whatever the flags. Read-only; \
+             Captured data is escaped in text output unless the global --raw is given. Read-only; \
              works with no engine running.",
         )
         .args(&[ArgHint::positional("flow").value_name("FLOW")])
@@ -466,10 +467,10 @@ pub struct TailGap {
 /// How a `flows tail` ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TailEnd {
-    /// Flows sent.
-    pub sent: u64,
-    /// Flows a gap made the stream re-read from the store (included in
-    /// `sent` when they matched).
+    /// Flows a gap made the stream re-read from the store and send again
+    /// (there is no count of flows sent: the control socket may drop an item
+    /// for a slow reader and cannot say so, so such a count would be a guess;
+    /// count the items you read, and use `last` to carry on).
     pub recovered: u64,
     /// Gaps reported to the client without recovery.
     pub gaps: u64,
@@ -493,7 +494,7 @@ impl Command for FlowsTail {
     )
     .about(
         "Streams each flow when it finishes, one line (or one JSON object) per flow, \
-         until the engine stops or --max flows were sent. The filter is checked \
+         until the engine stops or --max flows were handed to the reader. The filter is checked \
          against the stored flow, so `flows show` works on every flow it names. A \
          reader that falls behind never slows the proxy: missed flows are re-read \
          from the store, and what cannot be re-read is reported as a `gap` item with \

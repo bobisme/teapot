@@ -1,0 +1,67 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+List captured flows
+
+Usage: teapot flows list [OPTIONS] [FILTER]...
+
+Arguments:
+  [FILTER]...  Filter terms (`host:api.example.com status:5xx`); every term must
+               match. No filter lists every flow. See `teapot guide filters`.
+
+Options:
+      --after <CURSOR>  Continue after this cursor, from the `next-page` advice of the call
+                        before (same filter, sort and order).
+      --count           Count the matching flows instead of listing them.
+  -n, --limit <LIMIT>   Most rows, 1 to 1000. [default: 50]
+      --order <ORDER>   `newest` (default) or `oldest` first. [default: newest] [possible values: newest, oldest]
+      --sort <SORT>     What to order by: `id`, `time`, `size` or `status`. [default: id] [possible values: id, time, size, status]
+  -h, --help            Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+
+Lists the project's flows, newest first, filtered by the filter language (plan 6.4). Pages are cut by a keyset cursor: the `next-page` advice gives the cursor and the command for the next page, and paging visits every matching flow once even while flows are being captured. Filters on bodies and other terms the index cannot answer are checked flow by flow; that work is bounded per call, and when it stops early the reply says so (`scan-stopped`) with the command that continues. Text shows the columns of `--fields` (default: id method host path status size type time); --json has every field. Read-only; works with no engine running.
+
+Examples:
+  # Server errors from one API
+  teapot flows list host:api.example.com status:5xx --limit 2
+  412  POST  api.example.com  /v1/orders       500  1.2kb  json  83ms
+  398  GET   api.example.com  /v1/users/17     502  0      -     30s
+  Next: teapot flows show 412
+
+  # The slowest flows
+  teapot flows list --sort time
+
+  # How many flows logged in
+  teapot flows list path:/login --count
+
+  # Pick the columns
+  teapot flows list --fields id,status,path,time_ms
+
+Agent workflow:
+  # Find the flows
+  teapot flows list status:5xx --json
+  {"flows":[{"id":412,"method":"POST","host":"api.example.com","path":"/v1/orders","status":500,...}],"advice":[{"level":"info","type":"next-page","message":"after 412","command":"teapot flows list status:5xx --after 412"},...]}
+
+  # Look at one
+  teapot flows show 412 --json
+
+  # Next page
+  teapot flows list status:5xx --after 412 --json
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

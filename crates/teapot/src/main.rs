@@ -116,11 +116,6 @@ fn run(
     };
     let mut style = parsed.globals.style(env);
     let info = parsed.info;
-    // bn-30v: a command's own `--raw` (`flows show`: bodies as stored) is
-    // filled from the global flag, and terminal escaping stays on.
-    if info.arg("raw").is_some() {
-        style.raw = false;
-    }
     if style.fields.is_empty() {
         style.fields = info
             .spec()

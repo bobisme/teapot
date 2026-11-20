@@ -1,0 +1,32 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: text
+---
+Capture traffic through the proxy
+
+1. The CA that signs intercepted certificates
+   teapot ca show
+
+2. How to trust it on this machine
+   teapot ca install
+
+3. Write the certificate to a file for another tool
+   teapot ca export ./teapot-ca.pem
+
+4. Start the engine in the background
+   teapot proxy start --detach --listen 127.0.0.1:8080
+
+5. A browser already set up to use it
+   teapot browser https://app.example.test/
+
+6. Or run one command through it
+   teapot run -- curl -s https://app.example.test/
+
+7. Is it healthy
+   teapot proxy status --json
+
+8. After a disk or writer failure, restart capture
+   teapot proxy capture resume
+
+9. Stop it
+   teapot proxy stop

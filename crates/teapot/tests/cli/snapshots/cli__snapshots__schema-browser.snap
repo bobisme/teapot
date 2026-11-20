@@ -1,0 +1,502 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "BrowserArgs": {
+        "description": "Arguments of `teapot browser`.",
+        "properties": {
+          "approve_config": {
+            "default": false,
+            "description": "Approve the project's `browser.path` and `browser.args` as they are\nnow (a typed confirmation at a terminal), then launch.",
+            "type": "boolean"
+          },
+          "enforce": {
+            "default": null,
+            "description": "`--enforce` / `--no-enforce` (global flags), for the engine this\ncommand starts.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "headless": {
+            "default": false,
+            "description": "Run without a window: load the page, report it, close the browser.",
+            "type": "boolean"
+          },
+          "pass": {
+            "default": null,
+            "description": "`--pass FILE` (global flag), for the engine this command starts.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "timeout": {
+            "default": 30,
+            "description": "Seconds a headless page may take to load.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "url": {
+            "default": null,
+            "description": "The page to open. Needed with --headless.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/BrowserArgs"
+  },
+  "command": "browser",
+  "destructive": 3,
+  "effect": "mutating",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "description": "The command that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "item": {
+    "$defs": {
+      "BrowserLaunched": {
+        "description": "The browser as launched: the stream item of `teapot browser`.",
+        "properties": {
+          "args": {
+            "description": "Every argument it was started with.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "executable": {
+            "description": "The executable.",
+            "type": "string"
+          },
+          "found_by": {
+            "description": "How it was found: `config`, `path` or `playwright`.",
+            "type": "string"
+          },
+          "headless": {
+            "description": "Whether it runs headless.",
+            "type": "boolean"
+          },
+          "pid": {
+            "description": "The browser's process ID.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "profile": {
+            "description": "The throwaway profile directory (mode 0700), removed on exit.",
+            "type": "string"
+          },
+          "proxy": {
+            "description": "The proxy it uses, `http://address:port`.",
+            "type": "string"
+          },
+          "spki_pin": {
+            "description": "The base64 SHA-256 of the CA's public key, the only certificate pin\nthe browser accepts besides its normal roots.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pid",
+          "executable",
+          "found_by",
+          "profile",
+          "proxy",
+          "spki_pin",
+          "headless",
+          "args"
+        ],
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/BrowserLaunched"
+  },
+  "name": "browser",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "BrowserClosed": {
+        "description": "The result of `teapot browser`.",
+        "properties": {
+          "ended_by": {
+            "description": "Who ended it: `browser` (closed by the user or itself), `teapot`\n(headless run done), `cancelled` (the command went away).",
+            "type": "string"
+          },
+          "engine_started": {
+            "default": false,
+            "description": "This command started the engine (and stopped it again).",
+            "type": "boolean"
+          },
+          "exit_code": {
+            "default": null,
+            "description": "Its exit code, when it exited normally.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "launched": {
+            "$ref": "#/$defs/BrowserLaunched",
+            "description": "The browser as launched."
+          },
+          "page": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/PageLoad"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The page, for a headless run."
+          },
+          "profile_removed": {
+            "description": "The profile directory is gone.",
+            "type": "boolean"
+          },
+          "sandbox": {
+            "$ref": "#/$defs/SandboxReport",
+            "description": "Renderer sandbox, read from `/proc` while it ran."
+          },
+          "signal": {
+            "default": null,
+            "description": "The signal that ended it, if one did.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "launched",
+          "ended_by",
+          "sandbox",
+          "profile_removed"
+        ],
+        "type": "object"
+      },
+      "BrowserLaunched": {
+        "description": "The browser as launched: the stream item of `teapot browser`.",
+        "properties": {
+          "args": {
+            "description": "Every argument it was started with.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "executable": {
+            "description": "The executable.",
+            "type": "string"
+          },
+          "found_by": {
+            "description": "How it was found: `config`, `path` or `playwright`.",
+            "type": "string"
+          },
+          "headless": {
+            "description": "Whether it runs headless.",
+            "type": "boolean"
+          },
+          "pid": {
+            "description": "The browser's process ID.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "profile": {
+            "description": "The throwaway profile directory (mode 0700), removed on exit.",
+            "type": "string"
+          },
+          "proxy": {
+            "description": "The proxy it uses, `http://address:port`.",
+            "type": "string"
+          },
+          "spki_pin": {
+            "description": "The base64 SHA-256 of the CA's public key, the only certificate pin\nthe browser accepts besides its normal roots.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pid",
+          "executable",
+          "found_by",
+          "profile",
+          "proxy",
+          "spki_pin",
+          "headless",
+          "args"
+        ],
+        "type": "object"
+      },
+      "PageLoad": {
+        "description": "A headless page load.",
+        "properties": {
+          "error": {
+            "default": null,
+            "description": "The browser's network error, such as `net::ERR_CERT_AUTHORITY_INVALID`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "href": {
+            "default": null,
+            "description": "Where the page ended up (`location.href`), once loaded.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "default": null,
+            "description": "The page title, once loaded.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "description": "The URL asked for.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "type": "object"
+      },
+      "Renderer": {
+        "description": "One renderer process and its seccomp mode.",
+        "properties": {
+          "pid": {
+            "description": "Its process ID (as this engine sees it).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "seccomp": {
+            "description": "`Seccomp:` of `/proc/<pid>/status`: 2 is a filter (the sandbox).",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "pid",
+          "seccomp"
+        ],
+        "type": "object"
+      },
+      "SandboxReport": {
+        "description": "What `/proc` showed of the browser's sandbox.",
+        "properties": {
+          "detail": {
+            "description": "In words.",
+            "type": "string"
+          },
+          "renderers": {
+            "description": "The renderers seen.",
+            "items": {
+              "$ref": "#/$defs/Renderer"
+            },
+            "type": "array"
+          },
+          "verified": {
+            "description": "A renderer was seen and every one ran seccomp mode 2.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "verified",
+          "renderers",
+          "detail"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "browser": {
+        "$ref": "#/$defs/BrowserClosed"
+      }
+    },
+    "required": [
+      "browser",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": true,
+  "summary": "Launch a browser that uses the proxy and trusts the CA"
+}

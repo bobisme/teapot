@@ -1,0 +1,293 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "CaInstallArgs": {
+        "description": "Arguments of `teapot ca install`.",
+        "properties": {
+          "platform": {
+            "$ref": "#/$defs/Platform",
+            "default": "auto",
+            "description": "Print the steps for this platform instead of the current one."
+          }
+        },
+        "type": "object"
+      },
+      "Platform": {
+        "description": "Which platform's steps to print.",
+        "oneOf": [
+          {
+            "const": "auto",
+            "description": "The platform teapot is running on.",
+            "type": "string"
+          },
+          {
+            "const": "linux",
+            "description": "Linux: NSS databases (Chromium, Chrome, Firefox) and the system bundle.",
+            "type": "string"
+          },
+          {
+            "const": "macos",
+            "description": "macOS: the login and system keychains.",
+            "type": "string"
+          }
+        ]
+      }
+    },
+    "$ref": "#/$defs/CaInstallArgs"
+  },
+  "command": "ca install",
+  "destructive": 1,
+  "effect": "read-only",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "description": "The command that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "ca.install",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "CaInstructions": {
+        "description": "What `ca install` prints. It performs none of it.",
+        "properties": {
+          "certificate_path": {
+            "description": "The certificate file the commands use (the CA's own public file).",
+            "type": "string"
+          },
+          "fingerprint_sha256": {
+            "description": "The fingerprint to compare with what the trust store shows.",
+            "type": "string"
+          },
+          "performed": {
+            "description": "Always false: teapot changes no trust store itself.",
+            "type": "boolean"
+          },
+          "platform": {
+            "description": "The platform the steps are for: `linux` or `macos`.",
+            "type": "string"
+          },
+          "targets": {
+            "description": "The places to trust the root, user level first.",
+            "items": {
+              "$ref": "#/$defs/InstallTarget"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "platform",
+          "certificate_path",
+          "fingerprint_sha256",
+          "performed",
+          "targets"
+        ],
+        "type": "object"
+      },
+      "InstallTarget": {
+        "description": "One place the root can be trusted, and the commands that do it.",
+        "properties": {
+          "commands": {
+            "description": "The exact commands, in order, with the real certificate path quoted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "covers": {
+            "description": "What it covers, one line.",
+            "type": "string"
+          },
+          "name": {
+            "description": "Short name: `chromium`, `firefox`, `system-debian`, `login-keychain`.",
+            "type": "string"
+          },
+          "scope": {
+            "description": "`user` (no administrator rights) or `system` (needs `sudo`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "covers",
+          "scope",
+          "commands"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "install": {
+        "$ref": "#/$defs/CaInstructions"
+      }
+    },
+    "required": [
+      "install",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Print the steps that make browsers and the system trust the CA"
+}

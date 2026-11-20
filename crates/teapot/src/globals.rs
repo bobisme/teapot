@@ -14,7 +14,7 @@
 //! says to hide it; the plan's decision is the later one and wins.
 //!
 //! Some globals are also command arguments: when a command declares an
-//! argument named `dry_run`, `raw`, `fields`, `pass`, `enforce` or
+//! argument named `dry_run`, `fields`, `pass`, `enforce` or
 //! `lock_policy`, the global flag fills it (see [`SHARED`]). The engine-start
 //! flags (`--pass`, `--enforce`, `--no-enforce`, `--lock-policy`) are refused
 //! on a command that does not take them, rather than silently ignored.
@@ -31,7 +31,7 @@ use crate::format::{Format, Style};
 pub const HEADING: &str = "Global options";
 
 /// Global flag ids that may also be a command's argument of the same name.
-pub const SHARED: &[&str] = &["dry_run", "raw", "fields", "pass", "enforce", "lock_policy"];
+pub const SHARED: &[&str] = &["dry_run", "fields", "pass", "enforce", "lock_policy"];
 
 /// Every global flag id. A command argument with one of these names that is
 /// not in [`SHARED`] is a declaration the CLI cannot build.

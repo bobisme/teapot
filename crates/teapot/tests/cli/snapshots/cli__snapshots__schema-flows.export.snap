@@ -1,0 +1,357 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "ExportFormat": {
+        "description": "A format `flows export` writes.",
+        "oneOf": [
+          {
+            "const": "har",
+            "description": "HTTP Archive 1.2 (JSON), redacted by default: for sharing.",
+            "type": "string"
+          },
+          {
+            "const": "curl",
+            "description": "`curl` command lines, complete: for running again.",
+            "type": "string"
+          },
+          {
+            "const": "httpie",
+            "description": "`HTTPie` command lines, complete.",
+            "type": "string"
+          },
+          {
+            "const": "raw",
+            "description": "The captured bytes of one message, complete.",
+            "type": "string"
+          }
+        ]
+      },
+      "ExportPart": {
+        "description": "Which message `--as raw` writes.",
+        "oneOf": [
+          {
+            "const": "request",
+            "description": "The request as written upstream, else as received.",
+            "type": "string"
+          },
+          {
+            "const": "request-received",
+            "description": "The request as the client sent it.",
+            "type": "string"
+          },
+          {
+            "const": "response",
+            "description": "The response as received from the server.",
+            "type": "string"
+          },
+          {
+            "const": "response-sent",
+            "description": "The response as written to the client.",
+            "type": "string"
+          }
+        ]
+      },
+      "FlowsExportArgs": {
+        "description": "Arguments of `teapot flows export`.",
+        "properties": {
+          "as": {
+            "$ref": "#/$defs/ExportFormat",
+            "default": "har",
+            "description": "`har` (default, redacted), `curl`, `httpie` or `raw` (complete)."
+          },
+          "flows": {
+            "default": [],
+            "description": "Flows: IDs, `@last` and `@-n`; or filter terms, which export the\nmatching flows, newest first, at most --limit.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "limit": {
+            "default": 100,
+            "description": "With a filter: most flows, 1 to 1000.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "no_redact": {
+            "default": false,
+            "description": "Do not redact: the export keeps cookies, tokens and other credentials.",
+            "type": "boolean"
+          },
+          "omit_bodies": {
+            "default": false,
+            "description": "HAR only: sizes and types, no bodies.",
+            "type": "boolean"
+          },
+          "output": {
+            "default": null,
+            "description": "Write to this file (created or replaced, mode 0600) instead of\nstandard output. An engine takes an absolute path only.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "part": {
+            "$ref": "#/$defs/ExportPart",
+            "default": "request",
+            "description": "Raw only: which message."
+          }
+        },
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/FlowsExportArgs"
+  },
+  "command": "flows export",
+  "destructive": 1,
+  "effect": "read-only",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "description": "The command that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "flows.export",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ExportResult": {
+        "description": "What `flows export` did.",
+        "properties": {
+          "bytes": {
+            "description": "Bytes written.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "content": {
+            "description": "The export, without `--output`, when it is UTF-8 text. Text output\nprints it alone, as the file would hold it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "content_base64": {
+            "description": "The export in base64, without `--output`, when it is not UTF-8 (a raw\nmessage with a binary body).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "flows": {
+            "description": "The flows exported, in order.",
+            "items": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "format": {
+            "description": "The format.",
+            "type": "string"
+          },
+          "mode": {
+            "description": "The file's mode, with `--output`: always `0600`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "description": "The file written, with `--output`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "redacted": {
+            "description": "Whether credentials were redacted.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "format",
+          "flows",
+          "redacted",
+          "bytes"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "export": {
+        "$ref": "#/$defs/ExportResult"
+      }
+    },
+    "required": [
+      "export",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Export flows as HAR, curl, HTTPie or raw"
+}

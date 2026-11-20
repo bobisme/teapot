@@ -25,7 +25,7 @@
 //! | log, `trace` | never | yes | yes |
 //! | audit `args` | never | never | never |
 //! | local replies, CLI errors | never | | |
-//! | default HAR export | never (one body: see below) | yes | yes |
+//! | default HAR export (`flows export`) | never (one body: see below) | yes | yes |
 //! | anything else written | never | never | never |
 //!
 //! The default HAR redaction (`teapot-store/src/export/redact.rs`) masks
@@ -49,14 +49,12 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use serde_json::Value;
-use teapot_core::flow::{BodyHash, FlowId};
+use teapot_core::flow::BodyHash;
 use teapot_engine::ca::authority::CERT_MODE;
 use teapot_engine::engine::{self, EngineOptions};
 use teapot_engine::obs::log::LogOptions;
 use teapot_store::blob::{BlobConfig, BlobStore, Verify};
-use teapot_store::export::{self, ExportItem, ExportOptions, Format};
 use teapot_store::project::ProjectDir;
-use teapot_store::query::FlowReader;
 
 use crate::exit_codes::{stderr, stdout};
 use crate::kill::{GUARD, Scratch, exchange, recover, start_engine, wait_exit, walk};
@@ -438,29 +436,33 @@ fn assert_stored(dir: &ProjectDir) {
     assert!(ws >= 2, "both WebSocket messages are rows: {ws}");
 }
 
-/// The default HAR of every flow.
-fn har(dir: &ProjectDir) -> Vec<u8> {
-    let reader = FlowReader::open(dir).expect("reader");
-    let conn = teapot_store::open::open_read(dir).expect("reader");
-    let max: i64 = conn
-        .query_row("SELECT coalesce(max(id), 0) FROM flows", [], |r| r.get(0))
-        .expect("max");
-    let flows: Vec<_> = (1..=u64::try_from(max).expect("id"))
-        .filter_map(|id| reader.get(FlowId(id)).expect("get"))
+/// The default HAR of every flow, from the real `teapot flows export`
+/// (no engine runs, so the CLI reads the store itself).
+fn har(scratch: &Scratch) -> Vec<u8> {
+    let listed = scratch.teapot(&["flows", "list", "--limit", "1000"]);
+    assert_eq!(listed.status.code(), Some(0), "{}", stderr(&listed));
+    let listed: Value = serde_json::from_str(stdout(&listed).trim()).expect("one JSON object");
+    let ids: Vec<String> = listed["flows"]
+        .as_array()
+        .expect("flows")
+        .iter()
+        .map(|f| f["id"].to_string())
         .collect();
+    let mut args = vec!["flows", "export"];
+    args.extend(ids.iter().map(String::as_str));
+    let out = scratch.teapot(&args);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let reply: Value = serde_json::from_str(stdout(&out).trim()).expect("one JSON object");
+    let export = &reply["export"];
+    assert_eq!(export["format"], "har", "{export}");
+    assert_eq!(export["redacted"], true, "the default export is redacted");
+    let flows = export["flows"].as_array().expect("flows");
     assert!(flows.len() >= 4, "{} flows", flows.len());
-    let bodies: Vec<_> = flows
-        .iter()
-        .map(|f| export::load_bodies(&reader, f).expect("bodies"))
-        .collect();
-    let items: Vec<_> = flows
-        .iter()
-        .zip(&bodies)
-        .map(|(flow, bodies)| ExportItem { flow, bodies })
-        .collect();
-    export::render(Format::Har, &items, &ExportOptions::for_format(Format::Har))
-        .expect("render")
-        .bytes
+    export["content"]
+        .as_str()
+        .expect("a HAR is UTF-8 text")
+        .as_bytes()
+        .to_vec()
 }
 
 /// The log: one JSON object per line; secrets on none, host names only at
@@ -649,7 +651,7 @@ fn every_marker_stays_in_the_project() {
     for marker in SECRETS {
         assert!(!contains(&replies, marker), "{marker} in a local reply");
     }
-    let har = har(&dir);
+    let har = har(&scratch);
     for marker in SECRETS {
         if BODIES.contains(&marker) {
             assert!(

@@ -1,0 +1,62 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Export flows as HAR, curl, HTTPie or raw
+
+Usage: teapot flows export [OPTIONS] [FLOW|FILTER]...
+
+Arguments:
+  [FLOW|FILTER]...  Flows: IDs, `@last` and `@-n`; or filter terms, which export the
+                    matching flows, newest first, at most --limit.
+
+Options:
+      --as <AS>        `har` (default, redacted), `curl`, `httpie` or `raw` (complete). [default: har] [possible values: har, curl, httpie, raw]
+      --limit <LIMIT>  With a filter: most flows, 1 to 1000. [default: 100]
+      --no-redact      Do not redact: the export keeps cookies, tokens and other credentials.
+      --omit-bodies    HAR only: sizes and types, no bodies.
+  -o, --output <FILE>  Write to this file (created or replaced, mode 0600) instead of
+                       standard output. An engine takes an absolute path only.
+      --part <PART>    Raw only: which message. [default: request] [possible values: request, request-received, response, response-sent]
+  -h, --help           Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+
+Writes flows for use elsewhere. A HAR is meant to be shared, so it is redacted by default (cookies, authorization, configured sensitive fields and URL parameters, secret formats); --no-redact keeps everything. curl, HTTPie and raw exist to be run again, so they are complete. A complete export says so on standard error. With --output the file is created mode 0600; without it, text output prints the export alone on standard output (escaped when that is a terminal) and the notes on standard error. Bodies longer than 20 MB are cut, and the notes say so. Read-only; works with no engine running.
+
+Examples:
+  # The newest flow as a curl command
+  teapot flows export @last --as curl
+
+  # A redacted HAR of every login flow
+  teapot flows export path:/login --output login.har
+
+  # The raw response bytes
+  teapot flows export 412 --as raw --part response -o 412.http
+
+  # A complete HAR (credentials included)
+  teapot flows export 412 398 --no-redact -o full.har
+
+Agent workflow:
+  # Find the flow
+  teapot flows list path:/login
+
+  # Export it
+  teapot flows export 412 --as curl --json
+  {"export":{"format":"curl","flows":[412],"redacted":false,"bytes":187,"content":"curl ..."},"advice":[{"level":"warn","type":"not-redacted",...}]}
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

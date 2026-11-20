@@ -365,7 +365,7 @@ fn tail_receives_flows_as_they_happen_and_ends_when_the_engine_stops() {
         .expect("tail thread")
         .expect("tail ended cleanly");
     assert_eq!(end.value["ended"], "engine-stopped", "{:?}", end.value);
-    assert_eq!(end.value["sent"], 3);
+    assert!(end.value.get("sent").is_none());
     assert_eq!(end.value["last"].as_u64().map(|l| l >= 5), Some(true));
     assert!(items.try_recv().is_err(), "nothing after the end");
     testbed.shutdown();

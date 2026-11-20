@@ -1,0 +1,344 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "NoArgs": {
+        "additionalProperties": false,
+        "description": "Arguments of a command that takes none.",
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/NoArgs"
+  },
+  "command": "ca show",
+  "destructive": 1,
+  "effect": "read-only",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "description": "The command that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "ca.show",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "CaFile": {
+        "description": "One file or directory of the CA and whether its mode and owner are safe.",
+        "properties": {
+          "exists": {
+            "description": "Whether it exists.",
+            "type": "boolean"
+          },
+          "mode": {
+            "description": "Its permission bits in octal, such as `0600`; empty when missing.",
+            "type": "string"
+          },
+          "owner_is_you": {
+            "description": "Whether it belongs to the user running teapot.",
+            "type": "boolean"
+          },
+          "path": {
+            "description": "Where it is.",
+            "type": "string"
+          },
+          "problem": {
+            "description": "What is wrong, with the command that fixes it; absent when safe.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "role": {
+            "description": "What it is: `directory`, `key` or `certificate`.",
+            "type": "string"
+          },
+          "safe": {
+            "description": "Whether mode, owner and type are what teapot requires.",
+            "type": "boolean"
+          },
+          "symlink": {
+            "description": "Whether it is a symbolic link (teapot refuses to follow one).",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "role",
+          "path",
+          "exists",
+          "mode",
+          "owner_is_you",
+          "symlink",
+          "safe"
+        ],
+        "type": "object"
+      },
+      "CaInfo": {
+        "description": "The CA as `ca show` reports it. The key is never part of it.",
+        "properties": {
+          "certificate_path": {
+            "description": "The certificate file.",
+            "type": "string"
+          },
+          "days_remaining": {
+            "description": "Whole days until it expires; negative once expired.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "directory": {
+            "description": "The CA directory.",
+            "type": "string"
+          },
+          "expired": {
+            "description": "Whether the certificate has expired.",
+            "type": "boolean"
+          },
+          "files": {
+            "description": "The directory and both files, with their modes and owners.",
+            "items": {
+              "$ref": "#/$defs/CaFile"
+            },
+            "type": "array"
+          },
+          "fingerprint_sha256": {
+            "description": "SHA-256 of the certificate's DER, as colon-separated hexadecimal. This\nis what browsers and `openssl x509 -fingerprint -sha256` show.",
+            "type": "string"
+          },
+          "key_path": {
+            "description": "The key file (its location only).",
+            "type": "string"
+          },
+          "not_after": {
+            "description": "End of validity, RFC 3339.",
+            "type": "string"
+          },
+          "not_before": {
+            "description": "Start of validity, RFC 3339.",
+            "type": "string"
+          },
+          "problem": {
+            "description": "Why not, with the fix; absent when usable.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "safe": {
+            "description": "Whether every file passes its mode and owner check.",
+            "type": "boolean"
+          },
+          "serial": {
+            "description": "The certificate's serial number, hexadecimal.",
+            "type": "string"
+          },
+          "spki_pin": {
+            "description": "The same hash in base64, the form of a `--spki-pin`.",
+            "type": "string"
+          },
+          "spki_sha256": {
+            "description": "SHA-256 of the public key's DER (`SubjectPublicKeyInfo`), as\ncolon-separated hexadecimal.",
+            "type": "string"
+          },
+          "subject": {
+            "description": "The certificate's subject.",
+            "type": "string"
+          },
+          "usable": {
+            "description": "Whether teapot can load the CA (files present, safe, a matching pair).",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "subject",
+          "serial",
+          "fingerprint_sha256",
+          "spki_sha256",
+          "spki_pin",
+          "not_before",
+          "not_after",
+          "expired",
+          "days_remaining",
+          "usable",
+          "safe",
+          "directory",
+          "certificate_path",
+          "key_path",
+          "files"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "ca": {
+        "$ref": "#/$defs/CaInfo"
+      }
+    },
+    "required": [
+      "ca",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Show the CA: subject, fingerprints, validity and files"
+}

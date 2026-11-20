@@ -765,7 +765,7 @@ fn body_view(
             id,
             kind,
             BodyRead {
-                decode: !args.raw,
+                decode: !args.stored,
                 max_bytes: max,
             },
         )
@@ -1379,6 +1379,8 @@ struct Tail<'a> {
     scratch: Scratch,
     sent_ids: HashSet<u64>,
     order: VecDeque<u64>,
+    /// Flows handed to the sink: what `--max` counts. A slow reader's outbox
+    /// may still drop one, so this is never reported as a count sent.
     sent: u64,
     recovered: u64,
     gaps: u64,
@@ -1586,7 +1588,6 @@ impl<'a> Tail<'a> {
 
     fn end(&self, ended: &str) -> TailEnd {
         TailEnd {
-            sent: self.sent,
             recovered: self.recovered,
             gaps: self.gaps,
             ended: ended.to_owned(),

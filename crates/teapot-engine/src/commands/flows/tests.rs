@@ -595,7 +595,7 @@ fn show_parts_and_decoding() {
     assert_eq!(env.value["response_body"], "{\"ok\":true}");
     assert_eq!(env.value["response_body_info"]["decoding"], "decoded:gzip");
     let env = p
-        .invoke("flows.show", json!({"flow": id, "raw": true}))
+        .invoke("flows.show", json!({"flow": id, "stored": true}))
         .expect("show");
     assert_eq!(env.value["response_body_info"]["decoding"], "as-stored");
     assert_eq!(env.value["response_body_info"]["binary"], true);
@@ -792,7 +792,6 @@ fn tail_recovers_what_a_gap_dropped_from_the_store_and_ends_with_the_bus() {
     let want: Vec<u64> = stored.iter().map(|id| id.0).collect();
     assert_eq!(sent_ids(&items), want, "every flow once, in order");
     assert_eq!(reply.value.ended, "engine-stopped");
-    assert_eq!(reply.value.sent, 10);
     assert!(reply.value.recovered >= 7, "{:?}", reply.value);
     assert_eq!(reply.value.gaps, 0);
 }

@@ -1,0 +1,510 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "FlowsTailArgs": {
+        "description": "Arguments of `teapot flows tail`.",
+        "properties": {
+          "fields": {
+            "default": [],
+            "description": "Columns to show in text (the global `--fields`).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "filter": {
+            "default": [],
+            "description": "Filter terms; only finished flows that match are sent.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "max": {
+            "default": null,
+            "description": "Stop after this many flows.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "recover": {
+            "default": true,
+            "description": "Re-read flows a slow reader missed from the store (default on); off,\nonly the gap is reported.",
+            "type": "boolean"
+          },
+          "since": {
+            "default": null,
+            "description": "Send the finished flows after this flow ID first (at most 1000), then\nthe new ones. `0` replays from the first flow.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/FlowsTailArgs"
+  },
+  "command": "flows tail",
+  "destructive": 1,
+  "effect": "read-only",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "description": "The command that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "item": {
+    "$defs": {
+      "FlowRow": {
+        "description": "One flow in a list: what `flows list` and `flows tail` print.",
+        "properties": {
+          "content_type": {
+            "description": "Response media type, lower case.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error": {
+            "description": "Why the flow failed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "host": {
+            "description": "Destination host.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "Flow ID.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "length": {
+            "description": "Response body size in bytes.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "method": {
+            "description": "Request method.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parent": {
+            "description": "The flow this one was derived from (a replay).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "path": {
+            "description": "Request path, without the query.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "port": {
+            "description": "Destination port.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "query": {
+            "description": "Request query string.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "request_length": {
+            "description": "Request body size in bytes.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "scheme": {
+            "description": "`http` or `https`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "size": {
+            "description": "Response body size for people (`1.2kb`); `length` is the number.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "started_at": {
+            "description": "When the request started (RFC 3339).",
+            "type": "string"
+          },
+          "state": {
+            "description": "`live`, `complete`, `error`, `passthrough`, `malformed`,\n`interrupted` or `intercepted`.",
+            "type": "string"
+          },
+          "status": {
+            "description": "Response status.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "time": {
+            "description": "Response time for people (`83ms`, `30s`); `time_ms` is the number.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "time_ms": {
+            "description": "Response time in milliseconds.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "type": {
+            "description": "Short response type (`json`, `html`, `png`); `content_type` is the\nwhole media type.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "websocket": {
+            "description": "A WebSocket flow.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "state",
+          "started_at",
+          "websocket"
+        ],
+        "type": "object"
+      },
+      "TailGap": {
+        "description": "A gap in `flows tail`.",
+        "properties": {
+          "command": {
+            "description": "The command that lists them.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "first": {
+            "description": "Lowest flow ID they were about, if any.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "last": {
+            "description": "Highest flow ID they were about, if any.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "missed": {
+            "description": "Events missed.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "missed"
+        ],
+        "type": "object"
+      },
+      "TailItem": {
+        "description": "One streamed item of `flows tail`. The tag is `item` (`flow` or `gap`),\nnot `type`, because a flow row has a `type` column.",
+        "oneOf": [
+          {
+            "$ref": "#/$defs/FlowRow",
+            "description": "A finished flow that matches.",
+            "properties": {
+              "item": {
+                "const": "flow",
+                "type": "string"
+              }
+            },
+            "required": [
+              "item"
+            ],
+            "type": "object"
+          },
+          {
+            "$ref": "#/$defs/TailGap",
+            "description": "Flows this stream could not send: the tail fell behind the engine\nand the flows were not re-read. Read them with `command`.",
+            "properties": {
+              "item": {
+                "const": "gap",
+                "type": "string"
+              }
+            },
+            "required": [
+              "item"
+            ],
+            "type": "object"
+          }
+        ]
+      }
+    },
+    "$ref": "#/$defs/TailItem"
+  },
+  "name": "flows.tail",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "TailEnd": {
+        "description": "How a `flows tail` ended.",
+        "properties": {
+          "ended": {
+            "description": "`engine-stopped`, `max-reached` or `client-gone`.",
+            "type": "string"
+          },
+          "gaps": {
+            "description": "Gaps reported to the client without recovery.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last": {
+            "description": "The highest flow ID seen: `--since` this to carry on.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "recovered": {
+            "description": "Flows a gap made the stream re-read from the store and send again\n(there is no count of flows sent: the control socket may drop an item\nfor a slow reader and cannot say so, so such a count would be a guess;\ncount the items you read, and use `last` to carry on).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "recovered",
+          "gaps",
+          "ended"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "tail": {
+        "$ref": "#/$defs/TailEnd"
+      }
+    },
+    "required": [
+      "tail",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": true,
+  "summary": "Stream flows as they finish"
+}

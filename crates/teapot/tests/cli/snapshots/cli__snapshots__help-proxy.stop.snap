@@ -1,0 +1,49 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Stop the running engine gracefully and wait until it is gone
+
+Usage: teapot proxy stop [OPTIONS]
+
+Options:
+      --timeout <TIMEOUT>  Seconds to wait for the engine to be gone before giving up (exit 2). [default: 30]
+  -h, --help               Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+
+Asks the engine for the same graceful shutdown as SIGTERM: stop accepting, give open connections the shutdown grace, drain the store writer, remove the control socket, release the project. Waits up to --timeout seconds for it to be gone (exit 2 if it is not). With no engine running it changes nothing and succeeds.
+
+Examples:
+  # Stop the engine
+  teapot proxy stop
+
+  # Wait at most 5 s
+  teapot proxy stop --timeout 5
+
+Agent workflow:
+  # See what runs
+  teapot proxy status --json
+
+  # Stop it
+  teapot proxy stop --json
+  {"proxy":{"was_running":true,"stopped":true,...},"advice":[]}
+
+  # Start it again with other settings
+  teapot proxy start --detach
+
+Changes state; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

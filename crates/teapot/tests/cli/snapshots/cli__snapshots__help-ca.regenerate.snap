@@ -1,0 +1,48 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Replace the CA with a new one (distrusts the old root)
+
+Usage: teapot ca regenerate [OPTIONS]
+
+Options:
+  -h, --help  Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+
+Creates a new root key and certificate and replaces the old ones. EVERY browser profile, device and tool that trusted the old root stops trusting teapot's certificates until it trusts the new one (`teapot ca install`), and the old key is gone. Use it when the key may have leaked or the root has expired. A running engine switches to the new root at once; certificates it minted before no longer match it. Needs `--yes` when not interactive; `--dry-run` shows what would be replaced.
+
+Examples:
+  # See what would be replaced
+  teapot ca regenerate --dry-run
+
+  # Replace it, from a script
+  teapot ca regenerate --yes
+
+Agent workflow:
+  # Preview
+  teapot ca regenerate --dry-run --json
+
+  # Replace
+  teapot ca regenerate --yes
+
+  # Trust the new root
+  teapot ca install
+
+Changes state; runs without an engine when none is running.
+Destructive (level 2): confirm with --yes when not at a terminal.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

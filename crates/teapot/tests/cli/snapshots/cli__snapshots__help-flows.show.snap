@@ -1,0 +1,67 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Show one flow
+
+Usage: teapot flows show [OPTIONS] <FLOW>
+
+Arguments:
+  <FLOW>  The flow: an ID, `@last` or `@-n`.
+
+Options:
+      --binary               Include binary bodies, as base64 (default: described, not included).
+      --max-body <MAX_BODY>  Most bytes of each body, up to 1048576; a longer body is cut and the
+                             reply gives the command for more. [default: 32768]
+      --part <PART>          `all` (default), `request`, `response`, `headers` or `body`. [default: all] [possible values: all, request, response, headers, body]
+      --stored               Bodies as stored, without undoing their `Content-Encoding`
+                             (default: decoded). Terminal escaping is a separate matter: the
+                             global `--raw` turns it off.
+  -h, --help                 Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+
+Shows a flow's summary, heads and bodies. Bodies are decoded (gzip, br, zstd, deflate) unless --stored, and cut at --max-body bytes: a cut, capped or interrupted body is never presented as whole (`whole` is false, a warning says why, and `rest` gives the command for more). Binary bodies are described, not printed, unless --binary (base64). Captured data is escaped in text output unless the global --raw is given. Read-only; works with no engine running.
+
+Examples:
+  # One flow
+  teapot flows show 412
+
+  # The newest flow's response
+  teapot flows show @last --part response
+
+  # Headers only
+  teapot flows show @-2 --part headers
+
+  # More of a long body
+  teapot flows show 412 --max-body 1048576
+
+  # A binary body, as base64
+  teapot flows show 412 --binary --json
+
+Agent workflow:
+  # Find it
+  teapot flows list status:5xx
+
+  # Read it
+  teapot flows show 412 --json
+  {"flow":{"id":412,"state":"complete","method":"POST","url":"https://api.example.com/v1/orders","status":500,...,"response_body":"{\"error\":\"...\"}","response_body_info":{"kind":"json","whole":true,...}},"advice":[...]}
+
+  # Take it elsewhere
+  teapot flows export 412 --as curl
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.
