@@ -1,8 +1,1324 @@
-//! The request editor.
+//! The request editor: edit a captured request, send it, see the response
+//! under the editor and compare it with the original, without leaving the
+//! TUI (the Repeater of plan 3.2 in the TUI).
 //!
-//! Edit, send (`flows replay --request -` or `--raw`; `requests send` for a new
-//! request), response split, diff against the original, send history.
+//! `e` on the Flows view opens the selected flow's request: its head (one
+//! header per line, as received) and its body, decoded. The text is the
+//! person's to change; it is sent as typed.
 //!
-//! Shared with the intercept editor (bn-317).
+//! # Sending
 //!
-//! Owner: bn-14o. Stub from bn-1apv (notes/m2-layout.md); nothing is implemented yet.
+//! `Ctrl+S` sends the text with `flows.replay <id>` and `request` set to the
+//! text, through the command client on a [`Cmd::task`] worker, exactly what
+//! `teapot flows replay <id> --request FILE` sends: the engine parses it,
+//! corrects `Content-Length` and puts it through the stop, the window, scope,
+//! the pass and the requests ceiling before anything is dialled. The editor
+//! never reads the store or opens a connection. A send takes one unit of the
+//! pass's `requests` ceiling (the footer says so before the key is pressed);
+//! each send is a new flow whose parent is the edited one.
+//!
+//! - **Out of scope** (an empty scope too): the refusal opens the dialog
+//!   "Add <host> to scope and send?" ([`scope::offer_add_and_send`]). Yes
+//!   runs `scope add <host>` and then sends the same text again; Escape adds
+//!   nothing and sends nothing. A refusal whose fix is not one plain host
+//!   (scope covers the host for another port) is shown inline with its fix.
+//! - **Other refusals** (the pass, the window, the ceiling, a stop) and an
+//!   unknown outcome (exit 2, `outcome-unknown`: the server may have acted,
+//!   the flow is named in the message) are shown inline with the engine's
+//!   message and fix. Nothing is retried.
+//! - **Sent**: the new flow's summary (status, length, time, and the diff
+//!   summary against the original) and its response, fetched with
+//!   `flows.show` on a worker, appear in a split under the editor. `Ctrl+D`
+//!   opens the diff view ([`diff::open_pair`]) of the original and the send
+//!   shown.
+//!
+//! The stop key (`Ctrl+X`) works while the editor is open: the app handles
+//! it before any overlay.
+//!
+//! # History
+//!
+//! Every send of this editor is remembered (at most [`MAX_HISTORY`]):
+//! `Ctrl+P` and `Ctrl+N` step through them, putting the text that was sent
+//! back in the editor and showing its response. `Ctrl+R` puts back the
+//! original request.
+//!
+//! # Hostile bytes
+//!
+//! The editor's text starts as captured bytes, so the editor draws every
+//! line itself through [`body::escape_line`] (a control character is shown
+//! as `\x1b`, never written to the terminal); the response, the refusal
+//! messages and the summary are escaped the same way.
+//!
+//! # Keys
+//!
+//! The editor's own keys are actions in the `editor` context
+//! (`app/actions.rs`), so a user keymap rebinds them; the editor reads them
+//! when it opens. Editing keys are the text area's
+//! ([`render_backend::text_area`](crate::render_backend::text_area)):
+//! arrows, Home/End, PageUp/PageDown, Shift to select, `Ctrl+Z` undo,
+//! `Ctrl+Y` redo, `Ctrl+A` select all, `Ctrl+K` delete to the end of the
+//! line. Esc closes the editor.
+//!
+//! # For the intercept editor (bn-317)
+//!
+//! [`RequestText`] is the editing widget on its own: [`RequestText::new`]
+//! with any request text (start line, headers, a blank line, the body),
+//! [`RequestText::handle`] for key and paste events,
+//! [`RequestText::draw`] in any area (HTTP highlighting, escaping, the
+//! cursor), and [`RequestText::text`] for the edited text, exactly as typed.
+//! [`request_text`] turns a [`FlowDetail`] into that text, or says why the
+//! flow cannot be edited as text.
+//!
+//! Not here: a raw toggle (bytes sent uncorrected), since the engine takes
+//! raw bytes only from a file (`--raw-file`); and a new request
+//! (`requests send`) from an empty editor.
+//!
+//! Owner: bn-14o.
+
+use std::cell::{Cell, RefCell};
+use std::fmt::Write as _;
+use std::rc::{Rc, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use serde_json::json;
+use teapot_api::commands::flows::{FlowDetail, MAX_SHOW_BODY};
+use teapot_api::commands::flows_replay::FlowReplayed;
+use teapot_api::registry::CommandError;
+use teapot_core::scope::OutOfScope;
+
+use crate::app::actions::{self, ActionId};
+use crate::app::client::{Call, SharedClient};
+use crate::app::{App, Msg};
+use crate::overlays::{diff, help, scope};
+use crate::render_backend::highlight::{self, Class, Lang, Piece, Pieces};
+use crate::render_backend::keys::{Chord, Keys};
+use crate::render_backend::text_area::{Pos, TextArea};
+use crate::render_backend::{
+    Cmd, Event, Handled, KeyCode, Line, Modal, Rect, Role, Span, Style, Surface,
+};
+use crate::shell::toasts::Level;
+use crate::views::flows::body;
+use crate::views::flows::message::{self, Prepared};
+use crate::views::flows::tokenize;
+
+/// The action a worker answers with: takes in what it left.
+pub const REFRESH: ActionId = "editor.refresh";
+/// The action the scope dialog delivers after a confirmed `scope add`:
+/// sends the text that was refused.
+pub const SEND_CONFIRMED: ActionId = "editor.send-confirmed";
+
+/// Units of the pass's `requests` ceiling one send takes (a replay, or a
+/// new request, is one; plan 6.5, decided 2026-11-19).
+pub const UNITS_PER_SEND: u64 = 1;
+
+/// Sends one editor remembers.
+pub const MAX_HISTORY: usize = 50;
+
+/// Body bytes fetched for editing: as much as `flows show` gives (a longer
+/// body is not whole, so it is not edited here; `flows replay --request
+/// FILE` takes up to four times that).
+const FETCH_REQUEST: u64 = MAX_SHOW_BODY;
+
+/// Head lines looked through for the blank line that ends the head.
+const MAX_HEAD_LINES: usize = 1000;
+
+// ---- the text of a request ---------------------------------------------------
+
+/// Why a flow cannot be edited as text.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum NotEditable {
+    /// The flow has no request head (a failed connection).
+    #[error("flow {0} has no request head to edit")]
+    NoHead(u64),
+    /// The body is binary.
+    #[error(
+        "flow {0}'s request body is binary, so it cannot be edited as text: use `teapot flows replay {0} --set ...` or `--raw-file`"
+    )]
+    Binary(u64),
+    /// Only part of the body is known or included.
+    #[error(
+        "flow {id}'s request body is not whole ({why}), so editing it would send another request: use `teapot flows replay {id} --set ...`"
+    )]
+    Partial {
+        /// The flow.
+        id: u64,
+        /// What `flows show` said about it.
+        why: String,
+    },
+}
+
+/// The text the editor starts with for `detail`.
+///
+/// The request line and the headers in received order and spelling, one
+/// per line (`\n`), a blank line, and the body as text. When the body was decoded for showing
+/// (`Content-Encoding: gzip`), the `Content-Encoding` header is left out: the
+/// decoded text is what is sent.
+///
+/// # Errors
+///
+/// [`NotEditable`] when there is no head, or the body is binary or not
+/// whole.
+pub fn request_text(detail: &FlowDetail) -> Result<String, NotEditable> {
+    let id = detail.id;
+    let head = detail
+        .request_head
+        .as_deref()
+        .ok_or(NotEditable::NoHead(id))?;
+    let mut decoded = false;
+    let body = match &detail.request_body_info {
+        None => "",
+        Some(info) if info.binary => return Err(NotEditable::Binary(id)),
+        Some(info) if info.captured == 0 && info.observed.unwrap_or(0) == 0 => "",
+        Some(info) if !info.whole => {
+            return Err(NotEditable::Partial {
+                id,
+                why: format!("capture {}, {}", info.capture, info.decoding),
+            });
+        }
+        Some(info) => {
+            decoded = info.decoding.starts_with("decoded:");
+            detail.request_body.as_deref().unwrap_or("")
+        }
+    };
+    let mut lines: Vec<&str> = head
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    if lines.is_empty() {
+        return Err(NotEditable::NoHead(id));
+    }
+    if decoded {
+        let first = lines.remove(0);
+        lines.retain(|l| !header_is(l, "content-encoding"));
+        lines.insert(0, first);
+    }
+    let mut text = lines.join("\n");
+    text.push_str("\n\n");
+    text.push_str(body);
+    Ok(text)
+}
+
+/// Whether `line` is a header named `name` (any case).
+fn header_is(line: &str, name: &str) -> bool {
+    line.split_once(':')
+        .is_some_and(|(n, _)| n.trim().eq_ignore_ascii_case(name))
+}
+
+// ---- the editing widget ------------------------------------------------------
+
+/// A request being edited: the text area with HTTP highlighting, drawn
+/// escaped, scrolled to keep the cursor in view. See the module docs (for
+/// bn-317).
+#[derive(Debug, Default)]
+pub struct RequestText {
+    area: TextArea,
+    /// The first line and the first column drawn at the last frame.
+    top: Cell<usize>,
+    left: Cell<usize>,
+    /// Rows the last frame had for text (PageUp/PageDown move by it).
+    page: Cell<usize>,
+}
+
+impl RequestText {
+    /// The widget holding `text`, the cursor at its start.
+    #[must_use]
+    pub fn new(text: &str) -> Self {
+        Self {
+            area: TextArea::new(text),
+            ..Self::default()
+        }
+    }
+
+    /// The text, exactly as edited.
+    #[must_use]
+    pub fn text(&self) -> String {
+        self.area.text()
+    }
+
+    /// Replaces the text (the undo history starts again).
+    pub fn set_text(&mut self, text: &str) {
+        self.area.set_text(text);
+        self.top.set(0);
+        self.left.set(0);
+    }
+
+    /// The cursor.
+    #[must_use]
+    pub fn cursor(&self) -> Pos {
+        self.area.cursor()
+    }
+
+    /// Gives a key or paste event to the text. True when something changed.
+    /// Escape, Tab and Back-Tab are the owner's.
+    pub fn handle(&mut self, event: &Event) -> bool {
+        let page = self.page.get().max(2) - 1;
+        self.area.handle(event, page)
+    }
+
+    /// The line that ends the head (the first empty one), if it is near the
+    /// top.
+    fn head_end(&self) -> usize {
+        let count = self.area.line_count();
+        (0..count.min(MAX_HEAD_LINES))
+            .find(|&i| self.area.line(i).is_some_and(|l| l.is_empty()))
+            .unwrap_or(count)
+    }
+
+    /// Whether the head says the body is JSON.
+    fn json_body(&self, head_end: usize) -> bool {
+        (1..head_end).any(|i| {
+            self.area.line(i).is_some_and(|l| {
+                header_is(&l, "content-type") && l.to_ascii_lowercase().contains("json")
+            })
+        })
+    }
+
+    /// Draws the text in `area`; with `focused` the terminal cursor is put at
+    /// the edit position.
+    pub fn draw(&self, surface: &mut Surface<'_, '_>, area: Rect, focused: bool) {
+        if area.is_empty() {
+            return;
+        }
+        let height = usize::from(area.height);
+        let width = usize::from(area.width);
+        self.page.set(height);
+        let cursor = self.area.cursor();
+        let selection = self.area.selection();
+        // Scroll so the cursor is on screen.
+        let mut top = self.top.get();
+        if cursor.line < top {
+            top = cursor.line;
+        } else if cursor.line >= top + height {
+            top = cursor.line + 1 - height;
+        }
+        self.top.set(top);
+        let cursor_text = self.area.line(cursor.line).unwrap_or_default();
+        let cursor_col = escaped_width(cursor_text.get(..cursor.byte).unwrap_or(&cursor_text));
+        let mut left = self.left.get();
+        if cursor_col < left {
+            left = cursor_col;
+        } else if cursor_col + 1 > left + width {
+            left = cursor_col + 1 - width;
+        }
+        self.left.set(left);
+
+        let head_end = self.head_end();
+        let json = self.json_body(head_end);
+        for row in 0..height {
+            let index = top + row;
+            let Some(text) = self.area.line(index) else {
+                break;
+            };
+            let pieces = highlighted(index, &text, head_end, json);
+            let spans = selected_spans(&pieces, index, selection);
+            let Ok(y) = u16::try_from(row) else { break };
+            surface.line(area.row(y), &Line::from_spans(columns(spans, left, width)));
+        }
+        if focused
+            && let (Ok(x), Ok(y)) = (
+                u16::try_from(cursor_col - left),
+                u16::try_from(cursor.line - top),
+            )
+        {
+            surface.set_cursor(area.x.saturating_add(x), area.y.saturating_add(y));
+        }
+    }
+}
+
+/// The columns `text` takes once escaped.
+fn escaped_width(text: &str) -> usize {
+    body::escape_line(&[Piece::new(text, Class::Plain)])
+        .iter()
+        .map(|p| highlight::width(&p.text))
+        .sum()
+}
+
+/// One line's pieces, not yet escaped: the request line, a header, the
+/// blank line, or a body line (JSON highlighted when the head says so).
+fn highlighted(index: usize, text: &str, head_end: usize, json: bool) -> Pieces {
+    if index == 0 {
+        return tokenize::http_head(text)
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+    }
+    if index < head_end {
+        return tokenize::header_line(text);
+    }
+    if index > head_end && json {
+        return highlight::highlight(text, Lang::Json)
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+    }
+    vec![Piece::new(text, Class::Plain)]
+}
+
+/// The pieces of line `index` escaped and styled, the selected part
+/// reversed.
+fn selected_spans(
+    pieces: &[Piece],
+    index: usize,
+    selection: Option<(Pos, Pos)>,
+) -> Vec<Span<'static>> {
+    // The selected bytes of this line.
+    let range = selection.and_then(|(a, b)| {
+        if index < a.line || index > b.line {
+            return None;
+        }
+        let from = if index == a.line { a.byte } else { 0 };
+        let to = if index == b.line { b.byte } else { usize::MAX };
+        Some((from, to))
+    });
+    let mut out = Vec::new();
+    let mut at = 0;
+    for piece in pieces {
+        let end = at + piece.text.len();
+        let mut cut = vec![at, end];
+        if let Some((from, to)) = range {
+            for edge in <[usize; 2]>::from((from, to)) {
+                if edge > at && edge < end && piece.text.is_char_boundary(edge - at) {
+                    cut.push(edge);
+                }
+            }
+        }
+        cut.sort_unstable();
+        cut.dedup();
+        for pair in cut.windows(2) {
+            let (s, e) = (pair[0], pair[1]);
+            let Some(text) = piece.text.get(s - at..e - at) else {
+                continue;
+            };
+            let on = range.is_some_and(|(from, to)| s >= from && e <= to);
+            for shown in body::escape_line(&[Piece::new(text, piece.class)]) {
+                let style = if on {
+                    shown.class.style().reverse()
+                } else {
+                    shown.class.style()
+                };
+                out.push(Span::styled(shown.text, style));
+            }
+        }
+        at = end;
+    }
+    out
+}
+
+/// `spans` with the first `left` columns dropped and cut to `width`.
+fn columns(spans: Vec<Span<'static>>, left: usize, width: usize) -> Vec<Span<'static>> {
+    let mut out = Vec::new();
+    let mut col = 0;
+    let mut buf = [0_u8; 4];
+    for span in spans {
+        let mut keep = String::new();
+        for c in span.text.chars() {
+            let w = highlight::width(c.encode_utf8(&mut buf));
+            if col >= left && col + w <= left + width {
+                keep.push(c);
+            }
+            col += w;
+        }
+        if !keep.is_empty() {
+            out.push(Span::styled(keep, span.style));
+        }
+        if col >= left + width {
+            break;
+        }
+    }
+    out
+}
+
+/// `text` as one escaped line of `role`, for messages that may carry
+/// captured bytes (a refusal names the host as the request wrote it).
+fn escaped(text: &str, role: Role) -> Vec<Span<'static>> {
+    let class = Class::Plain;
+    body::escape_line(&[Piece::new(text.replace('\n', " "), class)])
+        .into_iter()
+        .map(|p| {
+            let style = if p.class == Class::Escape {
+                p.class.style()
+            } else {
+                role.style()
+            };
+            Span::styled(p.text, style)
+        })
+        .collect()
+}
+
+// ---- the editor's state -------------------------------------------------------
+
+/// What a worker leaves for the UI thread.
+#[derive(Debug)]
+enum Arrival {
+    /// The flow to edit, read with `flows.show`.
+    Loaded(Result<Box<FlowDetail>, String>),
+    /// A send finished.
+    Sent {
+        text: String,
+        result: Result<Box<FlowReplayed>, CommandError>,
+    },
+    /// The response of a send, read with `flows.show`.
+    Response {
+        flow: u64,
+        result: Result<Box<Prepared>, String>,
+    },
+}
+
+type Inbox = Arc<Mutex<Vec<Arrival>>>;
+
+fn lock(inbox: &Mutex<Vec<Arrival>>) -> MutexGuard<'_, Vec<Arrival>> {
+    inbox.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One send of this editor.
+#[derive(Debug)]
+struct Sent {
+    /// The text that was sent.
+    text: String,
+    /// The new flow.
+    flow: Option<u64>,
+    /// One line: status, length, time and the diff summary.
+    summary: String,
+    /// The response's lines, escaped, once fetched.
+    response: Option<Vec<Pieces>>,
+    /// Why the response could not be shown.
+    failure: Option<String>,
+}
+
+/// Where the editor's keys go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Focus {
+    Request,
+    Response,
+}
+
+/// The editor, shared by the overlay and the actions (UI thread only).
+struct Session {
+    client: SharedClient,
+    /// The flow being edited.
+    flow: u64,
+    /// Where its request went (`flows show`'s URL).
+    url: String,
+    /// The text it started with; `None` until loaded.
+    original: Option<String>,
+    /// Why it cannot be edited.
+    failure: Option<String>,
+    text: RequestText,
+    /// Lines under the editor: what happened last.
+    banner: Vec<(Role, String)>,
+    sending: bool,
+    /// A refused text waiting on the scope dialog.
+    pending: Option<String>,
+    history: Vec<Sent>,
+    /// The send whose response is shown.
+    shown: Option<usize>,
+    focus: Focus,
+    response_scroll: usize,
+    response_page: Cell<usize>,
+    keys: Keys<ActionId>,
+    footer: Vec<(String, &'static str)>,
+    inbox: Inbox,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("flow", &self.flow)
+            .field("sending", &self.sending)
+            .field("history", &self.history.len())
+            .finish_non_exhaustive()
+    }
+}
+
+thread_local! {
+    /// The open editor, if any (the overlay holds the only strong handle,
+    /// so closing it ends the session).
+    static CURRENT: RefCell<Weak<RefCell<Session>>> = const { RefCell::new(Weak::new()) };
+}
+
+fn current() -> Option<Rc<RefCell<Session>>> {
+    CURRENT.with(|c| c.borrow().upgrade())
+}
+
+/// What `flows show` gives the editor: the request body as long as a replay
+/// takes. Blocks: call it on a worker.
+fn fetch(client: &SharedClient, id: u64) -> Result<FlowDetail, CommandError> {
+    let call = Call::new(
+        "flows.show",
+        json!({ "flow": id.to_string(), "max_body": FETCH_REQUEST }),
+    );
+    let envelope = client.call(&call)?;
+    serde_json::from_value(envelope.value).map_err(|e| {
+        CommandError::system(
+            "bad-reply",
+            format!("flows.show answered something else: {e}"),
+        )
+    })
+}
+
+/// The `flows.replay` call that sends `text` as flow `flow`'s request: the
+/// same call `teapot flows replay <flow> --request FILE` makes once the CLI
+/// has read the file.
+#[must_use]
+pub fn send_call(flow: u64, text: &str) -> Call {
+    Call::new(
+        "flows.replay",
+        json!({ "flow": flow.to_string(), "request": text }),
+    )
+}
+
+/// The host of a scope refusal's fix when it is `teapot scope add <host>`
+/// and nothing more; `None` for a narrower entry (an origin, a path).
+fn fix_host(fix: Option<&str>) -> Option<String> {
+    let host = fix?.strip_prefix("teapot scope add ")?;
+    let plain = !host.is_empty()
+        && !host.contains("://")
+        && !host.contains(['\'', '"', ' ', '/'])
+        && !host.starts_with('-');
+    plain.then(|| host.to_owned())
+}
+
+fn grouped(n: u64) -> String {
+    body::grouped(n)
+}
+
+/// One line for a finished send.
+fn summary(r: &FlowReplayed) -> String {
+    let mut out = r.id.map_or_else(
+        || "Sent (not recorded)".to_owned(),
+        |id| format!("Sent as #{id}"),
+    );
+    match r.status {
+        Some(s) => {
+            let _ = write!(out, " · {s}");
+        }
+        None => out.push_str(" · no response"),
+    }
+    if let Some(len) = r.length {
+        let _ = write!(out, " · {} B", grouped(len));
+    }
+    if let Some(ms) = r.time_ms {
+        let _ = write!(out, " · {ms} ms");
+    }
+    if let Some(d) = &r.diff {
+        if d.identical {
+            let _ = write!(out, " · same as #{}", r.parent);
+        } else {
+            let _ = write!(
+                out,
+                " · vs #{}: status {}, body similarity {:.2}",
+                r.parent, d.status, d.body_similarity
+            );
+        }
+    }
+    out
+}
+
+impl Session {
+    fn ready_banner(&mut self) {
+        self.banner = vec![(
+            Role::Muted,
+            format!(
+                "A send takes {UNITS_PER_SEND} unit and makes a new flow from #{}.",
+                self.flow
+            ),
+        )];
+    }
+
+    /// Starts sending `text`.
+    fn start_send(&mut self, text: String) -> Cmd<Msg> {
+        self.sending = true;
+        self.banner = vec![(Role::Muted, "Sending…".to_owned())];
+        let client = self.client.clone();
+        let inbox = Arc::clone(&self.inbox);
+        let flow = self.flow;
+        Cmd::task(move || {
+            let result = client.call(&send_call(flow, &text)).and_then(|envelope| {
+                serde_json::from_value::<FlowReplayed>(envelope.value)
+                    .map(Box::new)
+                    .map_err(|e| {
+                        CommandError::system(
+                            "bad-reply",
+                            format!("flows.replay answered something else: {e}"),
+                        )
+                    })
+            });
+            lock(&inbox).push(Arrival::Sent { text, result });
+            Msg::Action(REFRESH)
+        })
+    }
+
+    /// Fetches the response of the send `flow`.
+    fn fetch_response(&self, flow: u64) -> Cmd<Msg> {
+        let client = self.client.clone();
+        let inbox = Arc::clone(&self.inbox);
+        Cmd::task(move || {
+            let result = message::fetch(&client, flow)
+                .map(|detail| Box::new(message::prepare(detail)))
+                .map_err(|e| e.message().to_owned());
+            lock(&inbox).push(Arrival::Response { flow, result });
+            Msg::Action(REFRESH)
+        })
+    }
+
+    /// Takes in one arrival. Returns the follow-up command and, for a scope
+    /// refusal, the host to offer.
+    fn take(&mut self, arrival: Arrival) -> (Cmd<Msg>, Option<String>) {
+        match arrival {
+            Arrival::Loaded(Ok(detail)) => {
+                self.url = detail.url.clone().unwrap_or_default();
+                match request_text(&detail) {
+                    Ok(text) => {
+                        self.text.set_text(&text);
+                        self.original = Some(text);
+                        self.ready_banner();
+                    }
+                    Err(e) => self.failure = Some(e.to_string()),
+                }
+            }
+            Arrival::Loaded(Err(why)) => {
+                self.failure = Some(format!("flow {} could not be read: {why}", self.flow));
+            }
+            Arrival::Sent { text, result } => {
+                self.sending = false;
+                return self.sent(text, result);
+            }
+            Arrival::Response { flow, result } => {
+                if let Some(entry) = self.history.iter_mut().find(|s| s.flow == Some(flow)) {
+                    match result {
+                        Ok(prepared) => {
+                            let lines = prepared
+                                .message(message::Tab::Response, message::Form::Received)
+                                .map_or_else(Vec::new, |m| {
+                                    m.lines().into_iter().map(|(p, _)| p).collect()
+                                });
+                            entry.response = Some(lines);
+                        }
+                        Err(why) => entry.failure = Some(why),
+                    }
+                }
+            }
+        }
+        (Cmd::None, None)
+    }
+
+    fn sent(
+        &mut self,
+        text: String,
+        result: Result<Box<FlowReplayed>, CommandError>,
+    ) -> (Cmd<Msg>, Option<String>) {
+        match result {
+            Ok(replayed) => {
+                let line = summary(&replayed);
+                self.banner = vec![(Role::Success, line.clone())];
+                for note in &replayed.notes {
+                    self.banner.push((Role::Muted, note.clone()));
+                }
+                if let Some(end) = &replayed.ended_by {
+                    self.banner.push((Role::Warning, end.clone()));
+                }
+                if self.history.len() >= MAX_HISTORY {
+                    self.history.remove(0);
+                }
+                self.history.push(Sent {
+                    text,
+                    flow: replayed.id,
+                    summary: line,
+                    response: None,
+                    failure: None,
+                });
+                self.shown = Some(self.history.len() - 1);
+                self.response_scroll = 0;
+                let cmd = replayed.id.map_or(Cmd::None, |id| self.fetch_response(id));
+                (cmd, None)
+            }
+            Err(e) => {
+                let host = (e.reason() == OutOfScope::CODE)
+                    .then(|| fix_host(e.fix()))
+                    .flatten();
+                self.banner = vec![(
+                    Role::Error,
+                    format!(
+                        "Not sent ({}, exit {}): {}",
+                        e.reason(),
+                        e.exit().code(),
+                        e.message()
+                    ),
+                )];
+                if let Some(fix) = e.fix() {
+                    self.banner.push((Role::Warning, format!("Fix: {fix}")));
+                }
+                for advice in e.advice() {
+                    if let Some(command) = &advice.command
+                        && Some(command.as_str()) != e.fix()
+                    {
+                        self.banner.push((Role::Muted, format!("Next: {command}")));
+                    }
+                }
+                if host.is_some() {
+                    self.pending = Some(text);
+                }
+                (Cmd::None, host)
+            }
+        }
+    }
+
+    /// Shows send `index` of the history: its text in the editor.
+    fn show(&mut self, index: usize) {
+        if let Some(entry) = self.history.get(index) {
+            let text = entry.text.clone();
+            let line = entry.summary.clone();
+            self.text.set_text(&text);
+            self.shown = Some(index);
+            self.response_scroll = 0;
+            self.banner = vec![(
+                Role::Muted,
+                format!("Send {} of {}: {line}", index + 1, self.history.len()),
+            )];
+        }
+    }
+}
+
+// ---- the overlay -------------------------------------------------------------
+
+/// The request editor overlay. See the module docs.
+pub struct RequestEditor {
+    session: Rc<RefCell<Session>>,
+}
+
+impl std::fmt::Debug for RequestEditor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestEditor")
+            .field("session", &self.session.borrow())
+            .finish()
+    }
+}
+
+impl RequestEditor {
+    /// The text in the editor.
+    #[must_use]
+    pub fn text(&self) -> String {
+        self.session.borrow().text.text()
+    }
+}
+
+/// The text in the open editor, if one is open (for tests and bn-317).
+#[must_use]
+pub fn open_text() -> Option<String> {
+    current().map(|s| s.borrow().text.text())
+}
+
+/// The editor's keys as the keymap binds them in the `editor` context, and
+/// their footer entries.
+fn editor_keys(app: &App) -> (Keys<ActionId>, Vec<(String, &'static str)>) {
+    let mut keys = Keys::new();
+    let mut footer = Vec::new();
+    for binding in app.keymap().keys().bindings() {
+        if binding.context.as_deref() != Some(actions::EDITOR) {
+            continue;
+        }
+        let Ok(chord) = Chord::parse(&binding.chord) else {
+            continue;
+        };
+        keys.bind(
+            &chord,
+            None,
+            binding.action,
+            binding.label.as_deref().unwrap_or(""),
+        );
+        let hint = app.keymap().find(binding.action).map_or("", |d| d.hint);
+        footer.push((binding.chord, hint));
+    }
+    (keys, footer)
+}
+
+impl Modal<Msg> for RequestEditor {
+    fn name(&self) -> &'static str {
+        actions::EDITOR
+    }
+
+    fn handle(&mut self, event: &Event) -> Handled<Msg> {
+        let mut s = self.session.borrow_mut();
+        // An event here means the scope dialog is closed: a send it was
+        // asked about and did not confirm is dropped.
+        s.pending = None;
+        if let Event::Key(key) = event {
+            if key.code == KeyCode::Esc {
+                return Handled::Close;
+            }
+            if let Some(id) = s.keys.lookup("", *key) {
+                return Handled::Emit(Msg::Action(id));
+            }
+        }
+        if s.original.is_none() {
+            return Handled::Consumed;
+        }
+        match (s.focus, event) {
+            (Focus::Response, Event::Key(key)) => {
+                let page = s.response_page.get().max(2) - 1;
+                s.response_scroll = match key.code {
+                    KeyCode::Up => s.response_scroll.saturating_sub(1),
+                    KeyCode::Down => s.response_scroll + 1,
+                    KeyCode::PageUp => s.response_scroll.saturating_sub(page),
+                    KeyCode::PageDown => s.response_scroll + page,
+                    KeyCode::Home => 0,
+                    _ => s.response_scroll,
+                };
+            }
+            (Focus::Request, Event::Key(_) | Event::Paste(_)) => {
+                s.text.handle(event);
+            }
+            _ => {}
+        }
+        Handled::Consumed
+    }
+
+    fn view(&self, surface: &mut Surface<'_, '_>, screen: Rect) {
+        let s = self.session.borrow();
+        let area = screen.inset(1);
+        surface.fill(area, Style::new());
+        let title = if s.url.is_empty() {
+            format!("Edit request #{}", s.flow)
+        } else {
+            format!("Edit request #{} · {}", s.flow, s.url)
+        };
+        let title: String = escaped(&title, Role::Header)
+            .iter()
+            .map(|span| span.text.to_string())
+            .collect();
+        let inner = surface.panel(area, &title, Style::new());
+        let body = Rect::new(
+            inner.x.saturating_add(1),
+            inner.y,
+            inner.width.saturating_sub(2),
+            inner.height,
+        );
+        if body.height < 3 {
+            return;
+        }
+        let footer_y = body.bottom().saturating_sub(1);
+        draw_footer(surface, Rect::new(body.x, footer_y, body.width, 1), &s);
+        let usable = body.height - 1;
+
+        if let Some(why) = &s.failure {
+            surface.line(
+                body.row(0),
+                &Line::from_spans(escaped(&format!("Cannot edit: {why}"), Role::Error)),
+            );
+            return;
+        }
+        if s.original.is_none() {
+            surface.line(
+                body.row(0),
+                &Line::from_spans([Span::role("Reading the request…", Role::Muted)]),
+            );
+            return;
+        }
+
+        let banner_rows = u16::try_from(s.banner.len()).unwrap_or(u16::MAX).min(4);
+        let entry = s.shown.and_then(|i| s.history.get(i));
+        let response_rows = if entry.is_some() {
+            usable.saturating_sub(banner_rows) * 2 / 5
+        } else {
+            0
+        };
+        let editor_rows = usable.saturating_sub(banner_rows + response_rows + 1);
+        let editor = Rect::new(body.x, body.y, body.width, editor_rows);
+        s.text.draw(surface, editor, s.focus == Focus::Request);
+
+        let rule_y = body.y + editor_rows;
+        surface.line(
+            Rect::new(body.x, rule_y, body.width, 1),
+            &Line::from_spans([Span::role(
+                "─".repeat(usize::from(body.width)),
+                Role::Border,
+            )]),
+        );
+        for (i, (role, text)) in s.banner.iter().take(usize::from(banner_rows)).enumerate() {
+            let Ok(i) = u16::try_from(i) else { break };
+            surface.line(
+                Rect::new(body.x, rule_y + 1 + i, body.width, 1),
+                &Line::from_spans(escaped(text, *role)),
+            );
+        }
+        if let Some(entry) = entry {
+            let top = rule_y + 1 + banner_rows;
+            let pane = Rect::new(body.x, top, body.width, response_rows);
+            draw_response(surface, pane, &s, entry);
+        }
+    }
+}
+
+fn draw_footer(surface: &mut Surface<'_, '_>, area: Rect, s: &Session) {
+    let mut spans = Vec::new();
+    for (chord, hint) in &s.footer {
+        let hint = if *hint == "send" {
+            format!("send ({UNITS_PER_SEND} unit)")
+        } else {
+            (*hint).to_owned()
+        };
+        spans.push(Span::role(chord.clone(), Role::Accent));
+        spans.push(Span::role(format!(" {hint}  "), Role::Muted));
+    }
+    spans.push(Span::role("Esc", Role::Accent));
+    spans.push(Span::role(" close", Role::Muted));
+    surface.line(area, &Line::from_spans(spans));
+}
+
+fn draw_response(surface: &mut Surface<'_, '_>, area: Rect, s: &Session, entry: &Sent) {
+    if area.height == 0 {
+        return;
+    }
+    let focus = if s.focus == Focus::Response {
+        Role::Accent
+    } else {
+        Role::Header
+    };
+    let index = s.shown.map_or(0, |i| i + 1);
+    let title = entry
+        .flow
+        .map_or_else(|| "Response".to_owned(), |id| format!("Response of #{id}"));
+    let head = [
+        Span::role(title, focus),
+        Span::role(
+            format!("  send {index} of {}", s.history.len()),
+            Role::Muted,
+        ),
+    ];
+    surface.line(area.row(0), &Line::from_spans(head));
+    let rows = usize::from(area.height.saturating_sub(1));
+    s.response_page.set(rows);
+    let width = usize::from(area.width);
+    let Some(lines) = &entry.response else {
+        let text = entry.failure.as_ref().map_or_else(
+            || "Reading the response…".to_owned(),
+            |why| format!("The response could not be read: {why}"),
+        );
+        surface.line(area.row(1), &Line::from_spans(escaped(&text, Role::Muted)));
+        return;
+    };
+    let from = s.response_scroll.min(lines.len().saturating_sub(1));
+    for (i, pieces) in lines.iter().skip(from).take(rows).enumerate() {
+        let Ok(y) = u16::try_from(i + 1) else { break };
+        let spans: Vec<Span<'static>> = pieces
+            .iter()
+            .map(|p| Span::styled(p.text.clone(), p.class.style()))
+            .collect();
+        surface.line(area.row(y), &Line::from_spans(columns(spans, 0, width)));
+    }
+}
+
+// ---- actions -----------------------------------------------------------------
+
+/// `e`: opens the editor on the selected flow's request and reads it (on a
+/// worker).
+pub fn open(app: &mut App) -> Cmd<Msg> {
+    let Some(flow) = app.selected_flow() else {
+        app.toast(Level::Info, "Select a flow to edit its request");
+        return Cmd::None;
+    };
+    let Some(client) = app.client.clone() else {
+        app.toast(
+            Level::Error,
+            "No engine is connected, so nothing can be sent: teapot proxy start",
+        );
+        return Cmd::None;
+    };
+    let (keys, footer) = editor_keys(app);
+    let inbox: Inbox = Arc::default();
+    let session = Rc::new(RefCell::new(Session {
+        client: client.clone(),
+        flow,
+        url: String::new(),
+        original: None,
+        failure: None,
+        text: RequestText::default(),
+        banner: Vec::new(),
+        sending: false,
+        pending: None,
+        history: Vec::new(),
+        shown: None,
+        focus: Focus::Request,
+        response_scroll: 0,
+        response_page: Cell::new(0),
+        keys,
+        footer,
+        inbox: Arc::clone(&inbox),
+    }));
+    CURRENT.with(|c| *c.borrow_mut() = Rc::downgrade(&session));
+    app.open(RequestEditor { session });
+    Cmd::task(move || {
+        let result = fetch(&client, flow)
+            .map(Box::new)
+            .map_err(|e| e.message().to_owned());
+        lock(&inbox).push(Arrival::Loaded(result));
+        Msg::Action(REFRESH)
+    })
+}
+
+/// [`REFRESH`]: takes in what the workers left (the request, a send's
+/// result, a response) and opens the scope dialog for a scope refusal.
+pub fn refresh(app: &mut App) -> Cmd<Msg> {
+    let Some(session) = current() else {
+        return Cmd::None;
+    };
+    let arrivals: Vec<Arrival> = {
+        let s = session.borrow();
+        let mut inbox = lock(&s.inbox);
+        std::mem::take(&mut *inbox)
+    };
+    let mut cmds = Vec::new();
+    let mut offer = None;
+    {
+        let mut s = session.borrow_mut();
+        for arrival in arrivals {
+            let (cmd, host) = s.take(arrival);
+            cmds.push(cmd);
+            offer = offer.or(host);
+        }
+    }
+    if let Some(host) = offer
+        && let Err(e) = scope::offer_add_and_send(app, &host, Msg::Action(SEND_CONFIRMED))
+    {
+        let mut s = session.borrow_mut();
+        s.pending = None;
+        s.banner
+            .push((Role::Error, format!("{host} cannot be a scope entry: {e}")));
+    }
+    Cmd::Batch(cmds)
+}
+
+/// `Ctrl+S`: sends the text in the editor.
+pub fn send(_app: &mut App) -> Cmd<Msg> {
+    let Some(session) = current() else {
+        return Cmd::None;
+    };
+    let mut s = session.borrow_mut();
+    if s.sending || s.original.is_none() {
+        return Cmd::None;
+    }
+    s.pending = None;
+    let text = s.text.text();
+    s.start_send(text)
+}
+
+/// [`SEND_CONFIRMED`]: the scope dialog added the host; sends the text it
+/// was asked about. Nothing when no send waits for it.
+pub fn send_confirmed(_app: &mut App) -> Cmd<Msg> {
+    let Some(session) = current() else {
+        return Cmd::None;
+    };
+    let mut s = session.borrow_mut();
+    match s.pending.take() {
+        Some(text) if !s.sending => s.start_send(text),
+        _ => Cmd::None,
+    }
+}
+
+/// `Ctrl+D`: the diff view of the original and the send shown.
+pub fn open_diff(app: &mut App) -> Cmd<Msg> {
+    let Some(session) = current() else {
+        return Cmd::None;
+    };
+    let pair = {
+        let s = session.borrow();
+        s.shown
+            .and_then(|i| s.history.get(i))
+            .and_then(|e| e.flow)
+            .map(|new| (s.flow, new))
+    };
+    if let Some((original, new)) = pair {
+        return diff::open_pair(app, original, new);
+    }
+    session.borrow_mut().banner = vec![(
+        Role::Muted,
+        "Send it first: the diff compares the original with a send.".to_owned(),
+    )];
+    Cmd::None
+}
+
+/// `Ctrl+R`: puts the original request back.
+pub fn reset(_app: &mut App) -> Cmd<Msg> {
+    if let Some(session) = current() {
+        let mut s = session.borrow_mut();
+        if let Some(text) = s.original.clone() {
+            s.text.set_text(&text);
+            s.shown = None;
+            s.focus = Focus::Request;
+            s.ready_banner();
+        }
+    }
+    Cmd::None
+}
+
+/// `Ctrl+P`: the send before the one shown.
+pub fn older(_app: &mut App) -> Cmd<Msg> {
+    if let Some(session) = current() {
+        let mut s = session.borrow_mut();
+        let at = s.shown.unwrap_or(s.history.len());
+        if at > 0 {
+            s.show(at - 1);
+        }
+    }
+    Cmd::None
+}
+
+/// `Ctrl+N`: the send after the one shown.
+pub fn newer(_app: &mut App) -> Cmd<Msg> {
+    if let Some(session) = current() {
+        let mut s = session.borrow_mut();
+        if let Some(at) = s.shown
+            && at + 1 < s.history.len()
+        {
+            s.show(at + 1);
+        }
+    }
+    Cmd::None
+}
+
+/// `Ctrl+O`: moves the keys between the request and the response.
+pub fn switch_focus(_app: &mut App) -> Cmd<Msg> {
+    if let Some(session) = current() {
+        let mut s = session.borrow_mut();
+        s.focus = match s.focus {
+            Focus::Request if s.shown.is_some() => Focus::Response,
+            _ => Focus::Request,
+        };
+    }
+    Cmd::None
+}
+
+/// `F1`: the editor's keys and the matching CLI commands.
+pub fn open_help(app: &mut App) -> Cmd<Msg> {
+    help::open_for(app, &[actions::EDITOR])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn detail(head: &str, body: Option<&str>, info: Option<&serde_json::Value>) -> FlowDetail {
+        serde_json::from_value(json!({
+            "id": 7, "state": "complete", "origin": "proxy",
+            "started_at": "2026-11-20T10:00:00Z", "tags": [],
+            "request_head": head, "request_body": body,
+            "request_body_info": info,
+        }))
+        .expect("a detail")
+    }
+
+    fn info(capture: &str, decoding: &str, whole: bool, binary: bool) -> serde_json::Value {
+        json!({
+            "kind": "json", "content_type": "application/json", "captured": 9,
+            "observed": 9, "shown": 9, "capture": capture, "decoding": decoding,
+            "whole": whole, "binary": binary,
+        })
+    }
+
+    #[test]
+    fn the_text_is_the_head_a_blank_line_and_the_body() {
+        let d = detail(
+            "POST /v1/orders HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\n",
+            Some("{\"qty\":1}"),
+            Some(&info("complete", "as-stored", true, false)),
+        );
+        assert_eq!(
+            request_text(&d).expect("text"),
+            "POST /v1/orders HTTP/1.1\nHost: a\nContent-Type: application/json\n\n{\"qty\":1}"
+        );
+    }
+
+    #[test]
+    fn a_decoded_body_drops_content_encoding_and_partial_or_binary_bodies_are_refused() {
+        let d = detail(
+            "POST / HTTP/1.1\nContent-Encoding: gzip\nHost: a",
+            Some("{}"),
+            Some(&info("complete", "decoded:gzip", true, false)),
+        );
+        assert_eq!(
+            request_text(&d).expect("text"),
+            "POST / HTTP/1.1\nHost: a\n\n{}"
+        );
+        let d = detail(
+            "POST / HTTP/1.1",
+            None,
+            Some(&info("truncated", "as-stored", false, false)),
+        );
+        assert!(matches!(request_text(&d), Err(NotEditable::Partial { .. })));
+        let d = detail(
+            "POST / HTTP/1.1",
+            None,
+            Some(&info("complete", "as-stored", true, true)),
+        );
+        assert_eq!(request_text(&d), Err(NotEditable::Binary(7)));
+        let d = detail("GET / HTTP/1.1\nHost: a\n", None, None);
+        assert_eq!(
+            request_text(&d).expect("text"),
+            "GET / HTTP/1.1\nHost: a\n\n"
+        );
+    }
+
+    #[test]
+    fn only_a_plain_host_fix_opens_the_dialog() {
+        assert_eq!(
+            fix_host(Some("teapot scope add 127.0.0.1")).as_deref(),
+            Some("127.0.0.1")
+        );
+        assert_eq!(
+            fix_host(Some("teapot scope add other.testbed.test")).as_deref(),
+            Some("other.testbed.test")
+        );
+        assert_eq!(fix_host(Some("teapot scope add http://a.test:8080")), None);
+        assert_eq!(fix_host(Some("teapot scope add a.test --path '/x'")), None);
+        assert_eq!(fix_host(Some("name the host plainly")), None);
+        assert_eq!(fix_host(None), None);
+    }
+
+    #[test]
+    fn a_selection_is_reversed_and_control_characters_are_escaped() {
+        let pieces = vec![Piece::new("ab\u{1b}[2Jcd", Class::Plain)];
+        let spans = selected_spans(&pieces, 0, None);
+        let text: String = spans.iter().map(|s| s.text.to_string()).collect();
+        assert_eq!(text, "ab\\x1b[2Jcd");
+        assert!(spans.iter().all(|s| !s.text.contains('\u{1b}')));
+        assert_eq!(escaped_width("a\u{1b}"), 5);
+
+        let pieces = vec![Piece::new("ab", Class::Key), Piece::new("cd", Class::Plain)];
+        let sel = Some((Pos { line: 0, byte: 1 }, Pos { line: 0, byte: 3 }));
+        let reversed: String = selected_spans(&pieces, 0, sel)
+            .iter()
+            .filter(|s| {
+                s.style
+                    .attrs
+                    .contains(crate::render_backend::Attrs::REVERSE)
+            })
+            .map(|s| s.text.to_string())
+            .collect();
+        assert_eq!(reversed, "bc");
+        // A selection over several lines covers the whole middle line.
+        let sel = Some((Pos { line: 0, byte: 1 }, Pos { line: 2, byte: 0 }));
+        let all: String = selected_spans(&pieces, 1, sel)
+            .iter()
+            .filter(|s| {
+                s.style
+                    .attrs
+                    .contains(crate::render_backend::Attrs::REVERSE)
+            })
+            .map(|s| s.text.to_string())
+            .collect();
+        assert_eq!(all, "abcd");
+    }
+
+    #[test]
+    fn columns_scroll_and_cut() {
+        let spans = vec![Span::styled("abcdef", Style::new())];
+        let text: String = columns(spans, 2, 3)
+            .iter()
+            .map(|s| s.text.to_string())
+            .collect();
+        assert_eq!(text, "cde");
+    }
+}

@@ -1,0 +1,24 @@
+ teapot  proxy ?  intercept -  session -
+ ┌Help────────────────────────────────────────────────────────────────────────┐
+ │ Keys                                                                       │N
+ │ q       Quit teapot                                                        │t
+ │ Ctrl+c  Quit teapot                                                        │
+ │ Ctrl+x  Stop every job and send teapot started                             │
+ │ :       Open the command line                                              │
+ │ ?       Show the keys that work here                                       │
+ │ L       Show the in-app log                                                │
+ │ Ctrl+s  Send the edited request (one unit of the requests ceiling)         │t
+ │ Ctrl+d  Compare the original with the send shown                           │
+ │ Ctrl+p  Show the previous send: its text and its response                  │
+ │ Ctrl+n  Show the next send                                                 │
+ │ Ctrl+r  Put back the original request                                      │
+ │ Ctrl+o  Move the keys between the request and the response (arrows scroll  │
+ │ F1      Show the editor's keys                                             │
+ │ i       Open the intercept queue                                           │
+ │                                                                            │
+ │ The same from a shell or an agent                                          │
+ │ teapot flows replay <id> --request -   send an edited request              │
+ │ teapot requests send <method> <url>   send a new request                   │
+ │ Up/Down scroll   Esc closes                                                │
+ └────────────────────────────────────────────────────────────────────────────┘
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move

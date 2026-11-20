@@ -2920,6 +2920,7 @@ dependencies = [
  "teapot-core",
  "teapot-engine",
  "teapot-store",
+ "teapot-testbed",
  "tempfile",
  "thiserror",
  "time",

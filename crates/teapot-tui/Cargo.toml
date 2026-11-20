@@ -39,3 +39,6 @@ ftui-harness.workspace = true
 tempfile.workspace = true
 teapot-engine.workspace = true
 teapot-store.workspace = true
+# bn-14o: the request editor's end-to-end tests send to the testbed's
+# orders API on loopback through a real engine.
+teapot-testbed.workspace = true
