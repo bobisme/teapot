@@ -13,7 +13,7 @@ use crate::filter_sql::host_key;
 use crate::queue::Item;
 use crate::record::{
     Annotation, AnnotationChange, AuditEvent, BodyChunk, BodyContent, BodyEnd, FlowEnd, FlowStart,
-    FlowUpdate, MessageHead, MessageKind, Record, StartLine, WsRecord, to_nanos,
+    FlowUpdate, MessageDone, MessageHead, MessageKind, Record, StartLine, WsRecord, to_nanos,
 };
 
 /// Why one record was rejected.
@@ -113,6 +113,7 @@ impl<S: BlobSink> Run<S> {
             Item::Record(record) => match record {
                 Record::FlowUpdate(r) => self.update(*r),
                 Record::Head(r) => self.head(&r),
+                Record::MessageDone(r) => self.message_done(&r),
                 Record::BodyChunk(r) => self.chunk(&r),
                 Record::Body(r) => self.body(*r),
                 Record::FlowEnd(r) => self.end(&r),
@@ -191,7 +192,7 @@ impl<S: BlobSink> Run<S> {
                  port = coalesce(?4, port), connection = coalesce(?5, connection), \
                  server_chain_hash = CASE WHEN ?5 IS NULL THEN server_chain_hash ELSE ?6 END, \
                  provenance = coalesce(?7, provenance), state = coalesce(?8, state), \
-                 host_rev = coalesce(?9, host_rev) WHERE id = ?1",
+                 host_rev = coalesce(?9, host_rev), websocket = websocket OR ?10 WHERE id = ?1",
             )?
             .execute((
                 int(update.flow.0)?,
@@ -203,6 +204,7 @@ impl<S: BlobSink> Run<S> {
                 update.provenance.map(Provenance::as_str),
                 update.state.map(FlowState::as_str),
                 dest.map(|d| host_key(&d.host)),
+                update.websocket,
             ))?;
         if changed == 0 {
             return Err(RecordError::UnknownFlow(update.flow).into());
@@ -283,6 +285,30 @@ impl<S: BlobSink> Run<S> {
                     .execute((flow, status, media_type(&head.headers)))?;
             }
             MessageKind::RequestSent | MessageKind::ResponseSent => {}
+        }
+        Ok(())
+    }
+
+    /// The end of a message with no body section: sets `body_done_at` (and
+    /// so `duration_ns` for a response) without creating a body.
+    fn message_done(&self, done: &MessageDone) -> Result<(), Fault> {
+        let flow = int(done.flow.0)?;
+        let changed = self
+            .conn
+            .prepare_cached(
+                "UPDATE messages SET body_done_at = ?3 WHERE flow_id = ?1 AND kind = ?2 \
+                 AND body_hash IS NULL",
+            )?
+            .execute((flow, done.kind.as_str(), to_nanos(done.done_at)))?;
+        if changed == 0 {
+            return Err(RecordError::NoHead {
+                flow: done.flow,
+                kind: done.kind,
+            }
+            .into());
+        }
+        if done.kind == MessageKind::Response {
+            self.set_duration(flow)?;
         }
         Ok(())
     }

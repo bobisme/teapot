@@ -13,7 +13,7 @@
 //! | `Body` | `BodyEnded` |
 //! | `Update`, `Tag` | `Updated`, `Tagged` |
 //! | `End` | `Finished` |
-//! | `Chunk` | nothing (not a transition) |
+//! | `Chunk`, `MessageDone` | nothing (not a transition) |
 //!
 //! An event that reached the store is published with the store's commit mark,
 //! so the bus holds it until it is readable. One that did not (capture off
@@ -153,7 +153,7 @@ fn transition(event: &CaptureEvent) -> Option<FlowTransition> {
             kind: *kind,
             status: response.line.as_ref().map(|line| line.status),
         },
-        CaptureEvent::Chunk(..) => return None,
+        CaptureEvent::Chunk(..) | CaptureEvent::MessageDone(..) => return None,
         CaptureEvent::Body(body) => FlowTransition::BodyEnded {
             kind: body.kind,
             completeness: body.completeness,

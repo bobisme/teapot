@@ -57,7 +57,7 @@ use teapot_store::budget::CaptureHandle;
 use teapot_store::queue::Sender;
 use teapot_store::record::{
     Annotation, AnnotationChange, BodyChunk, BodyContent, BodyEnd, FlowEnd, FlowStart, FlowUpdate,
-    MessageHead, MessageKind, Record,
+    MessageDone, MessageHead, MessageKind, Record,
 };
 use time::OffsetDateTime;
 
@@ -75,6 +75,9 @@ pub enum CaptureEvent {
     Chunk(MessageKind, Vec<u8>),
     /// A body ended: its captured bytes, lengths and completeness.
     Body(Box<BodyRecord>),
+    /// A message with no body section (204, 304, HEAD) ended at this time
+    /// (bn-1jv: the store's `duration_ns` needs it).
+    MessageDone(MessageKind, OffsetDateTime),
     /// Facts of the live flow changed.
     Update(Box<FlowChange>),
     /// A tag for the flow.
@@ -111,6 +114,8 @@ pub struct FlowChange {
     pub connection: Option<ConnectionFacts>,
     /// A new policy provenance (an edit made a relayed request originated).
     pub provenance: Option<Provenance>,
+    /// The flow upgraded to WebSocket (an empty message list from now on).
+    pub websocket: bool,
 }
 
 /// The end of the flow.
@@ -148,7 +153,13 @@ impl CaptureEvent {
                 done_at: body.done_at,
                 trailers: body.trailers,
             })),
+            Self::MessageDone(kind, done_at) => Record::MessageDone(MessageDone {
+                flow,
+                kind,
+                done_at,
+            }),
             Self::Update(change) => Record::FlowUpdate(Box::new(FlowUpdate {
+                websocket: change.websocket,
                 destination: change.destination,
                 connection: change.connection.map(Box::new),
                 provenance: change.provenance,

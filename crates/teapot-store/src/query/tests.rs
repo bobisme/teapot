@@ -27,8 +27,8 @@ use crate::index::{Indexer, IndexerConfig, IndexerState};
 use crate::project::{Acquired, ProjectDir};
 use crate::queue::Sender;
 use crate::record::{
-    Annotation, AnnotationChange, BodyEnd, FlowEnd, FlowStart, FlowUpdate, MessageHead,
-    MessageKind, Record, WsRecord,
+    Annotation, AnnotationChange, BodyEnd, FlowEnd, FlowStart, FlowUpdate, MessageDone,
+    MessageHead, MessageKind, Record, WsRecord,
 };
 use crate::writer::{Writer, WriterConfig};
 
@@ -134,7 +134,20 @@ fn store(tx: &Sender, flow: &Flow) -> FlowId {
             )
             .expect("body");
             send(tx, Record::Body(Box::new(end)));
+        } else if let Some(done_at) = res.timing.body_done {
+            let done = MessageDone {
+                flow: id,
+                kind: MessageKind::Response,
+                done_at,
+            };
+            send(tx, Record::MessageDone(done));
         }
+    }
+    if flow.websocket.is_some() {
+        // The upgrade itself: a WebSocket flow with no message is still one.
+        let mut update = FlowUpdate::new(id);
+        update.websocket = true;
+        send(tx, Record::FlowUpdate(Box::new(update)));
     }
     for message in flow.websocket.iter().flatten() {
         let ws = WsRecord::from_message(id, message).expect("ws");
@@ -436,10 +449,9 @@ fn random_flow(rng: &mut Rng) -> Flow {
             reason: WireBytes::from("Reason"),
         });
         let body = random_body(rng, &mut headers);
-        // The store records a body's end only with the body: a response
-        // without a body section keeps no end time (bn-2m6 gap, see the
-        // report), so none is generated for it.
-        let body_done = body.as_ref().and_then(|_| {
+        // A response with no body section (204, 304, HEAD) ends too: the
+        // store takes its end time from a `MessageDone` record (bn-1jv).
+        let body_done = {
             let after: &[i64] = &[
                 0,
                 1,
@@ -451,7 +463,7 @@ fn random_flow(rng: &mut Rng) -> Flow {
                 30_000_000_000,
             ];
             (!rng.chance(10)).then(|| start + time::Duration::nanoseconds(*rng.pick(after)))
-        });
+        };
         Response {
             line,
             headers,
@@ -480,6 +492,9 @@ fn random_flow(rng: &mut Rng) -> Flow {
     let session =
         (*rng.pick(&[None, None, Some("admin"), Some("Admin"), Some("user")])).map(str::to_owned);
     let websocket = rng.chance(8).then(|| {
+        if rng.chance(30) {
+            return Vec::new();
+        }
         vec![WsMessage {
             seq: 0,
             direction: WsDirection::ClientToServer,
@@ -815,6 +830,22 @@ const EXAMPLES: &[&str] = &[
 fn every_example_returns_the_evaluators_set() {
     let world = world(0x5eed_0001, 120, 50);
     let reader = world.reader();
+    // The set must hold what bn-1jv found untested, or the comparison is vacuous.
+    let has = |f: &dyn Fn(&Flow) -> bool| world.flows.iter().filter(|(_, fl)| f(fl)).count() >= 3;
+    assert!(has(&|f| f.state == FlowState::Live));
+    assert!(has(&|f| f.state == FlowState::Intercepted));
+    assert!(has(&|f| f.websocket.as_ref().is_some_and(Vec::is_empty)));
+    assert!(has(&|f| {
+        f.response
+            .as_ref()
+            .is_some_and(|r| r.body.is_none() && r.timing.body_done.is_some())
+    }));
+    assert!(has(&|f| {
+        f.state == FlowState::Live
+            && f.response
+                .as_ref()
+                .is_some_and(|r| r.timing.body_done.is_some())
+    }));
     for src in EXAMPLES {
         check(&world, &reader, src, false);
     }
