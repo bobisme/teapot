@@ -1,0 +1,4 @@
+# teapot flow 7: HTTPie, complete (not redacted), contains the credentials that were sent
+# note: the captured request had anomalies (bare_lf, whitespace_before_colon); the command sends a well-formed request
+# note: this request cannot be expressed as an HTTPie command: the request target is not the URL's own path and query, and HTTPie cannot send another
+# no command: see the note above

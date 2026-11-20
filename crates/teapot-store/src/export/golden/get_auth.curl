@@ -1,0 +1,13 @@
+# teapot flow 1: curl, complete (not redacted), contains the credentials that were sent
+curl \
+  --noproxy '*' \
+  --globoff \
+  --path-as-is \
+  --http1.1 \
+  -X 'GET' \
+  --url 'https://api.example.com/api/items?page=2&access_token=tok-abc-123' \
+  -H 'Host: api.example.com' \
+  -H 'Authorization: Bearer abc.def.ghi-123456' \
+  -H 'Cookie: sid=abc123; theme=dark' \
+  -H 'User-Agent: test/1.0' \
+  -H 'Accept: application/json'

@@ -1,0 +1,11 @@
+# teapot flow 6: curl, complete (not redacted), contains the credentials that were sent
+curl \
+  --noproxy '*' \
+  --globoff \
+  --path-as-is \
+  --http1.0 \
+  -X 'GET' \
+  --url 'http://old.test/old' \
+  -H 'Host:' \
+  -H 'User-Agent:' \
+  -H 'Accept:'

@@ -1,0 +1,7 @@
+GET /api/items?page=2&access_token=tok-abc-123 HTTP/1.1
+Host: api.example.com
+Authorization: Bearer abc.def.ghi-123456
+Cookie: sid=abc123; theme=dark
+User-Agent: test/1.0
+Accept: application/json
+

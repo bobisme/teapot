@@ -1,0 +1,6 @@
+POST /login HTTP/1.1
+Host: app.test:8080
+Content-Type: application/x-www-form-urlencoded
+Content-Length: 45
+
+user=bob%40x.test&password=hunter2&remember=1

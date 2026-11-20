@@ -1,0 +1,12 @@
+# teapot flow 6: HTTPie, complete (not redacted), contains the credentials that were sent
+# note: the request was HTTP/1.0; HTTPie sends HTTP/1.1
+# note: the request had no Host header; HTTPie sends one from the URL
+http \
+  --ignore-stdin \
+  --path-as-is \
+  'GET' \
+  'http://old.test/old' \
+  'User-Agent:' \
+  'Accept:' \
+  'Accept-Encoding:' \
+  'Connection:'

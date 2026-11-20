@@ -1,0 +1,12 @@
+# teapot flow 3: HTTPie, complete (not redacted), contains the credentials that were sent
+printf '{"item":"x","card":{"number":"4111","cvv":"123"},"token":"t-1","n":[1,2]}' | \
+http \
+  --path-as-is \
+  'POST' \
+  'https://shop.example.com:8443/v1/orders' \
+  'Host:shop.example.com:8443' \
+  'Content-Type:application/json' \
+  'User-Agent:' \
+  'Accept:' \
+  'Accept-Encoding:' \
+  'Connection:'

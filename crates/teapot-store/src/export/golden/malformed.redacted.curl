@@ -1,0 +1,17 @@
+# teapot flow 7: curl, redacted
+# note: the captured request had anomalies (bare_lf, whitespace_before_colon); the command sends a well-formed request
+# note: redacted: masked values will not authenticate
+# note: a header was left out: header name X-Sp  is not a token
+curl \
+  --noproxy '*' \
+  --globoff \
+  --path-as-is \
+  --http1.1 \
+  -X 'GET' \
+  --url 'http://bad.test:8081' \
+  --request-target '/a b#c' \
+  -H 'Host: bad.test' \
+  -H 'X-Evil: it'\''s "q" $(id) `id` \ %s ;' \
+  -H 'X-Bin: ÿþ' \
+  -H 'User-Agent:' \
+  -H 'Accept:'

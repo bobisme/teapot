@@ -1,0 +1,18 @@
+# teapot flow 5: curl, redacted
+# note: redacted: masked values will not authenticate
+curl \
+  --noproxy '*' \
+  --globoff \
+  --path-as-is \
+  --http1.1 \
+  -X 'GET' \
+  --url 'http://dup.test/dup' \
+  -H 'Host: dup.test' \
+  -H 'X-Dup: 1' \
+  -H 'Accept: text/html' \
+  -H 'X-Dup: 2' \
+  -H 'Accept: text/plain' \
+  -H 'Cookie: a=[REDACTED]' \
+  -H 'Cookie: b=[REDACTED]' \
+  -H 'X-Empty;' \
+  -H 'User-Agent:'

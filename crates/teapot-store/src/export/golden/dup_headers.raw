@@ -1,0 +1,10 @@
+GET /dup HTTP/1.1
+Host: dup.test
+X-Dup: 1
+Accept: text/html
+X-Dup: 2
+Accept: text/plain
+Cookie: a=1
+Cookie: b=2
+X-Empty:
+
