@@ -22,7 +22,8 @@
 //! 1. **Spelling** (lead decision 2026-11-20): a wire name written other than
 //!    in canonical form by more than ASCII letter case (a trailing dot, a
 //!    full-stop variant, a Unicode spelling) is refused with
-//!    `name-not-canonical` on every destination, named or not. Scope judges
+//!    `name-not-canonical` on every destination, named or not (a raw send
+//!    is the exception, "Raw sends" below). Scope judges
 //!    the canonical name; a server may route the spelling as written to
 //!    another virtual host, and for a pass destination that lists no names
 //!    scope is the only name rule.
@@ -63,7 +64,11 @@
 //! anywhere in the bytes, body included. When in doubt it is a name: a line
 //! that only looks like a header is still checked. The permit it returns
 //! names every one of them, so the pass's address check asks about each at
-//! every address.
+//! every address. Unlike other originated traffic, a raw send may write a
+//! name in a non-canonical spelling (lead decision 2026-11-20): scope judges
+//! the canonical name, the pass's own name rule still applies on
+//! destinations that list names, and the replay client tags the flow
+//! `host-noncanonical` (bn-2gv).
 //!
 //! # Seams
 //!
@@ -153,6 +158,17 @@ pub fn check_originated(
 ) -> Result<(), Refusal> {
     let extraction = extract_names(request, facts);
     not_canonical(&extraction)?;
+    check_scope(scope, request, facts, destination)
+}
+
+/// The scope half of [`check_originated`] alone: every name judged by its
+/// canonical form, with no spelling rule (a raw send's, bn-2gv).
+fn check_scope(
+    scope: &Scope,
+    request: &Request,
+    facts: &ConnectionFacts,
+    destination: &Destination,
+) -> Result<(), Refusal> {
     scope
         .check(request, facts, Some(destination))
         .map_err(|out| out_of_scope(&out, destination))
@@ -242,13 +258,18 @@ impl Gate {
     /// The request-level check for a raw send (plan 6.2) of `bytes` to
     /// `destination`, on a connection with `facts` (default for a plain
     /// send; the upstream server name for TLS): every name the bytes carry
-    /// (module docs, "Raw sends") must be in scope and canonically spelled,
-    /// and the pass state must allow originated traffic. The [`Permit`]
-    /// names every one of them; hand it to `Connector::connect_for` so the
-    /// pass's address check asks about each.
+    /// (module docs, "Raw sends") must be in scope, and the pass state must
+    /// allow originated traffic. The [`Permit`] names every one of them;
+    /// hand it to `Connector::connect_for` so the pass's address check asks
+    /// about each.
     ///
     /// Names that disagree with each other are not refused here (a raw send
-    /// may carry them on purpose); each is judged on its own.
+    /// may carry them on purpose); each is judged on its own. Nor is a
+    /// non-canonical spelling (lead decision 2026-11-20, bn-2gv): scope
+    /// judges the canonical name, a pass destination that lists names still
+    /// refuses the spelling at the address check, and
+    /// [`Permit::noncanonical`] tells the sender to tag the flow
+    /// `host-noncanonical`.
     ///
     /// # Errors
     ///
@@ -263,7 +284,7 @@ impl Gate {
         let scope = self.inner.scope.current();
         let mut extraction = Extraction::default();
         for request in &requests {
-            check_originated(&scope, request, facts, destination).map_err(|r| self.refuse(r))?;
+            check_scope(&scope, request, facts, destination).map_err(|r| self.refuse(r))?;
             extraction.names.extend(extract_names(request, facts).names);
         }
         self.check_request(&extraction, Provenance::Originated)

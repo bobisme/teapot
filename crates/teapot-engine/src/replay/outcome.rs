@@ -1,4 +1,302 @@
 //! The result of a send: the new flow, or an unknown outcome when the connection
 //! was lost after writing (never retried, plan 16.1 change 5), or a refusal.
 //!
-//! Owner: bn-2gv. Stub from bn-1apv (notes/m2-layout.md); nothing is implemented yet.
+//! A send that wrote nothing ends in a [`SendError`]: refused by a check
+//! (exit 4), or failed before the first byte (connect failed, exit 2). A
+//! send that started writing always ends in a [`Hop`] with its flow, and
+//! its [`Outcome`] says whether the server's answer is known:
+//!
+//! - [`Outcome::Complete`]: the whole response was read.
+//! - [`Outcome::Unknown`]: bytes were written but no complete response came
+//!   (timeout, connection lost, a response that cannot be read). The flow
+//!   ends `interrupted` (or `malformed`) with the tag [`OUTCOME_UNKNOWN_TAG`].
+//!   The server may have acted on the request, so it is never sent again
+//!   automatically.
+//! - [`Outcome::Stopped`]: a stop cut it ([`crate::stop`]); the flow ends
+//!   `interrupted` with the stop's tag. Never retried either.
+//!
+//! Owner: bn-2gv.
+
+use std::time::Duration;
+
+use serde::Serialize;
+use teapot_api::registry::{Advice, CommandError, ErrorClass};
+use teapot_core::codec::serialize::ForwardError;
+use teapot_core::flow::{Completeness, Destination, FlowId, FlowState};
+
+use crate::allocator::AllocError;
+use crate::gate::refusal::Refusal;
+use crate::gate::window::Refused;
+use crate::relay::loop_guard::LOOP_DETECTED;
+use crate::stop::Interruption;
+use crate::upstream::connector::{ConnectError, ConnectErrorKind};
+use crate::upstream::egress::EGRESS_BLOCKED;
+use crate::upstream::gate_hook::Admission;
+
+/// The tag on a flow whose request was written but whose answer is not
+/// known (module docs).
+pub const OUTCOME_UNKNOWN_TAG: &str = "outcome-unknown";
+
+/// How one request ended, once bytes were written (module docs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "outcome", rename_all = "kebab-case")]
+pub enum Outcome {
+    /// The whole response was read.
+    Complete,
+    /// The request was written, in whole or in part, and no complete
+    /// response came. Never retried.
+    Unknown {
+        /// What happened, in words.
+        reason: String,
+    },
+    /// A stop cut the send. Never retried.
+    Stopped {
+        /// The stop, and the bytes written before it.
+        interruption: Interruption,
+    },
+}
+
+impl Outcome {
+    /// True for [`Outcome::Complete`].
+    #[must_use]
+    pub const fn is_complete(&self) -> bool {
+        matches!(self, Self::Complete)
+    }
+}
+
+/// One request written and its answer: a replay, or one redirect hop of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Hop {
+    /// The new flow (`None` while capture is off: the request was still
+    /// sent, and the flow is counted as not captured).
+    pub flow: Option<FlowId>,
+    /// Where it went.
+    pub destination: Destination,
+    /// How it ended.
+    pub outcome: Outcome,
+    /// The flow's final state.
+    pub state: FlowState,
+    /// The response status, when a final response head arrived.
+    pub status: Option<u16>,
+    /// Response body bytes read (decoded of chunk framing), when a response
+    /// head arrived.
+    pub length: Option<u64>,
+    /// Request bytes written.
+    pub sent_bytes: u64,
+    /// From the connection's start to the end of the exchange.
+    #[serde(serialize_with = "millis")]
+    pub elapsed: Duration,
+    /// The tags put on the flow.
+    pub tags: Vec<String>,
+    /// The `Location` of a redirect response, as sent (lossy UTF-8, at most
+    /// [`super::send::MAX_LOCATION`] bytes).
+    pub location: Option<String>,
+}
+
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's serialize_with passes a reference"
+)]
+fn millis<S: serde::Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_u64(u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// One replay: the request and every redirect hop followed, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replayed {
+    /// The first is the request itself; the rest are redirect hops
+    /// (`follow`).
+    pub hops: Vec<Hop>,
+    /// The check that refused the next redirect hop, when one did. That hop
+    /// was not sent; the redirect response is kept in the last hop's flow.
+    pub follow_refused: Option<SendError>,
+}
+
+impl Replayed {
+    /// The last hop: the request's own answer, or the last redirect's.
+    #[must_use]
+    pub fn last(&self) -> Option<&Hop> {
+        self.hops.last()
+    }
+}
+
+/// `--times N`: the replays sent, in order, and what ended the run early.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Batch {
+    /// Each replay sent.
+    pub sent: Vec<Replayed>,
+    /// The refusal that stopped the run before the next replay (the first
+    /// replay's refusal is the send's error instead).
+    pub ended_by: Option<SendError>,
+}
+
+/// Nothing (more) was written: a check refused, or the request could not be
+/// sent at all.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SendError {
+    /// The source flow's request body is only a prefix (plan 6.6): sending
+    /// it would send another request.
+    #[error(
+        "the source request body is {0}: only part of it was captured, so a replay would send a different request; nothing was sent"
+    )]
+    BodyIncomplete(Completeness),
+    /// The request cannot be written as one unambiguous HTTP/1 message.
+    #[error("the request cannot be sent: {0}; nothing was sent")]
+    Unsendable(String),
+    /// The destination's host is not a name or an address teapot can
+    /// connect to.
+    #[error("the destination host {0:?} cannot be connected to; nothing was sent")]
+    Destination(String),
+    /// The stop path or the window refused admission.
+    #[error(transparent)]
+    Admission(#[from] Refused),
+    /// The scope or the pass refused the request (request-level), or every
+    /// address was refused at connect.
+    #[error("{}", .0.line())]
+    Gate(Box<Refusal>),
+    /// The allocator refused the request units.
+    #[error(transparent)]
+    Units(#[from] AllocError),
+    /// A stop reached the send before its first byte was written.
+    #[error("{}", .0.error())]
+    Stopped(Box<Interruption>),
+    /// The gate refused every address the destination resolved to (or the
+    /// sandbox did): nothing was dialled, or nothing was written.
+    #[error("{message}")]
+    AddressRefused {
+        /// The first address's refusal code (`address-not-listed`,
+        /// `loop-detected`, `egress-blocked`, ...).
+        code: &'static str,
+        /// What was refused, address by address.
+        message: String,
+    },
+    /// The connection could not be made (nothing refused it: unreachable,
+    /// unresolved, timed out, TLS failed). Nothing was written.
+    #[error("{0}")]
+    Connect(String),
+}
+
+impl SendError {
+    pub(super) fn gate(refusal: Refusal) -> Self {
+        Self::Gate(Box::new(refusal))
+    }
+
+    pub(super) fn unsendable(error: &ForwardError) -> Self {
+        Self::Unsendable(error.to_string())
+    }
+
+    /// A failed connect: every address refused (exit 4) or a failure
+    /// (exit 2).
+    pub(super) fn connect(error: &ConnectError) -> Self {
+        let message = hallpass::display_safe(&error.to_string()).into_owned();
+        match &error.kind {
+            ConnectErrorKind::Refused { .. } => {
+                let code = error
+                    .record
+                    .candidates
+                    .iter()
+                    .find_map(|c| match &c.admission {
+                        Admission::Refuse { code, .. } => Some(static_code(code)),
+                        Admission::Allow { .. } => None,
+                    })
+                    .unwrap_or(ADDRESS_REFUSED);
+                Self::AddressRefused { code, message }
+            }
+            ConnectErrorKind::EgressBlocked { .. } => Self::AddressRefused {
+                code: EGRESS_BLOCKED,
+                message,
+            },
+            _ => Self::Connect(message),
+        }
+    }
+
+    /// True for the refusals of a check (exit 4), false for failures.
+    #[must_use]
+    pub fn is_refusal(&self) -> bool {
+        CommandError::from(self).class() == ErrorClass::Refused
+    }
+}
+
+/// The `reason` of an address refusal whose code teapot does not know.
+const ADDRESS_REFUSED: &str = "address-refused";
+
+/// The address refusal codes the connector can report, as static text for
+/// the command's `reason`. An unknown code reads as [`ADDRESS_REFUSED`].
+fn static_code(code: &str) -> &'static str {
+    use hallpass::RefusalCode as H;
+    const KNOWN: [hallpass::RefusalCode; 10] = [
+        H::NotYetValid,
+        H::Expired,
+        H::Revoked,
+        H::WindowTooShort,
+        H::EmbeddedIpv4,
+        H::NetworkOrBroadcast,
+        H::AddressNotListed,
+        H::PortNotListed,
+        H::NameRequired,
+        H::NameNotListed,
+    ];
+    const TEAPOT: [&str; 5] = [
+        "name-not-canonical",
+        "name-unreadable",
+        "pass-required",
+        LOOP_DETECTED,
+        EGRESS_BLOCKED,
+    ];
+    KNOWN
+        .iter()
+        .map(|c| c.as_str())
+        .chain(TEAPOT)
+        .find(|known| *known == code)
+        .unwrap_or(ADDRESS_REFUSED)
+}
+
+impl From<&SendError> for CommandError {
+    /// Exit 4 for every refusal (scope and pass refusals through
+    /// `CommandError::from(&Refusal)`, so an `out-of-scope` refusal carries
+    /// the exact `teapot scope add` as fix and `next` advice); exit 2 for a
+    /// failed connect; exit 1 for a request that cannot be written.
+    fn from(error: &SendError) -> Self {
+        match error {
+            SendError::BodyIncomplete(_) => Self::refused("body-incomplete", error.to_string())
+                .with_advice(Advice::next(
+                    "edit the request (--set-body) or send a new one with teapot requests send",
+                )),
+            SendError::Unsendable(_) => Self::usage("request-unsendable", error.to_string()),
+            SendError::Destination(_) => Self::usage("destination-unusable", error.to_string()),
+            SendError::Admission(refused) => refused.clone().into(),
+            SendError::Gate(refusal) => Self::from(&**refusal),
+            SendError::Units(alloc) => alloc.clone().into(),
+            SendError::Stopped(interruption) => Self::new(
+                ErrorClass::Refused,
+                interruption.reason.as_str(),
+                error.to_string(),
+            ),
+            SendError::AddressRefused { code, message } => {
+                Self::refused(code, message.clone()).with_fix("teapot pass show")
+            }
+            SendError::Connect(_) => Self::system("connect-failed", error.to_string()),
+        }
+    }
+}
+
+impl From<SendError> for CommandError {
+    fn from(error: SendError) -> Self {
+        Self::from(&error)
+    }
+}
+
+impl std::fmt::Display for Outcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Complete => f.write_str("complete"),
+            Self::Unknown { reason } => write!(
+                f,
+                "the outcome is unknown: {reason}; the server may have acted on the request, so it was not sent again"
+            ),
+            Self::Stopped { interruption } => f.write_str(&interruption.error()),
+        }
+    }
+}
+
+impl std::error::Error for Outcome {}

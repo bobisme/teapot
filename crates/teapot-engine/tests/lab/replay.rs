@@ -1,3 +1,1088 @@
-//! Lab tests of the replay client: order of checks, unknown outcome, no retry.
+//! Lab tests of the replay client (bn-2gv): order of checks, unknown outcome,
+//! no retry.
 //!
-//! Owner: bn-2gv. Stub from bn-1apv (notes/m2-layout.md); nothing is implemented yet.
+//! The client runs as the engine builds it (`replay::ReplayClient` over the
+//! gate loaded from a real pass file, the stop path, the window, the
+//! allocator spending a real ledger, the connector with the loop guard and a
+//! real store), on the lab runtime, the lab clock and the virtual network.
+//! Every claim about what reached a server is read at the peer (the virtual
+//! network's dial log, byte counts and parsed requests); every claim about
+//! what was recorded is read back from the store.
+
+use std::fmt::Write as _;
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use asupersync::Cx;
+use asupersync::io::AsyncReadExt;
+use asupersync::time::sleep;
+use hallpass::StateDir;
+use teapot_api::registry::{CommandError, Exit};
+use teapot_core::flow::{
+    Body, BodyRef, Completeness, Delivery, Destination, Flow, FlowId, FlowState, Headers,
+    HttpVersion, Origin, Provenance, Request, RequestLine, Response, Scheme, Timing, WireBytes,
+};
+use teapot_core::scope::{Scope, ScopeEntry};
+use teapot_engine::allocator::{Allocator, COUNTER, SpendOn, Spender, StateDirSpender};
+use teapot_engine::capture::bus::{BusConfig, EventBus};
+use teapot_engine::dispatch::ConnSettings;
+use teapot_engine::gate::load::{self, PassLocation, PassSource};
+use teapot_engine::gate::window::{RequestTime, Window};
+use teapot_engine::gate::{Gate, GateSettings, RelayPolicy};
+use teapot_engine::obs::counters::Counters;
+use teapot_engine::relay::http1::RelayParts;
+use teapot_engine::replay::{
+    HOST_NONCANONICAL_TAG, Message, OUTCOME_UNKNOWN_TAG, Outcome, ReplayClient, ReplayParts,
+    ReplaySettings, Send as Replay, SendError,
+};
+use teapot_engine::stop::{StopController, StopReason};
+use teapot_lab::clock::LabClock;
+use teapot_lab::driver::Lab;
+use teapot_lab::peer::{HttpPeer, Peer};
+use teapot_lab::resolver::{ScriptedResolver, Step};
+use teapot_lab::vnet::VirtualNet;
+use teapot_store::backup::GcGate;
+use teapot_store::blob::BlobConfig;
+use teapot_store::budget::{CaptureHandle, CaptureSupervisor, SupervisorParts, SystemProbes};
+use teapot_store::config::budget::BudgetConfig;
+use teapot_store::open::open_read;
+use teapot_store::project::{Acquired, ProjectDir};
+use teapot_store::query::{BodyRead, FlowReader};
+use teapot_store::record::MessageKind;
+use teapot_store::writer::WriterConfig;
+use time::OffsetDateTime;
+
+const LISTENER: &str = "127.0.0.1:8080";
+
+const APP: &str = "app.example.test";
+const REDIR: &str = "redir.example.test";
+const HOP: &str = "hop.example.test";
+const FOLLOW: &str = "follow.example.test";
+const DROP: &str = "drop.example.test";
+const SILENT: &str = "silent.example.test";
+const NAMED: &str = "named.example.test";
+const THIRD: &str = "third.example.net";
+const APP_IP: &str = "192.0.2.10";
+const REDIR_IP: &str = "192.0.2.30";
+const HOP_IP: &str = "192.0.2.31";
+const FOLLOW_IP: &str = "192.0.2.32";
+const DROP_IP: &str = "192.0.2.40";
+const SILENT_IP: &str = "192.0.2.41";
+const NAMED_IP: &str = "192.0.2.50";
+const THIRD_IP: &str = "198.51.100.9";
+
+const UNTIL: &str = "2030-01-01T01:00:00Z";
+/// Twenty seconds after the lab clock's base date: less than one request's
+/// time ([`TIME`]) before the self-stop.
+const UNTIL_SOON: &str = "2030-01-01T00:00:20Z";
+
+const MAX_STEPS: u64 = 2_000_000;
+
+const OK: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+const TO_THIRD: &[u8] =
+    b"HTTP/1.1 302 Found\r\nlocation: http://third.example.net/next\r\ncontent-length: 0\r\n\r\n";
+const TO_HOP: &[u8] =
+    b"HTTP/1.1 307 Temporary Redirect\r\nlocation: http://hop.example.test:80/next?n=1\r\ncontent-length: 0\r\n\r\n";
+
+/// One request's time: 5 s connect, 10 s head, 10 s body idle (25 s).
+const TIME: RequestTime = RequestTime {
+    connect: Duration::from_secs(5),
+    head: Duration::from_secs(10),
+    body_idle: Duration::from_secs(10),
+};
+
+fn sock(ip: &str, port: u16) -> SocketAddr {
+    SocketAddr::new(ip.parse::<IpAddr>().expect("ip"), port)
+}
+
+fn scope(entries: &[&str]) -> Scope {
+    let mut s = Scope::default();
+    for text in entries {
+        let entry = ScopeEntry::parse(text).unwrap_or_else(|e| panic!("{text}: {e}"));
+        assert_eq!(s.add(entry), Ok(true));
+    }
+    s
+}
+
+fn http(host: &str) -> Destination {
+    Destination {
+        scheme: Scheme::Http,
+        host: host.to_owned(),
+        port: 80,
+    }
+}
+
+// ---- the world --------------------------------------------------------------------
+
+/// Counts the request heads a peer read before it dropped the connection.
+#[derive(Clone, Default)]
+struct Heads(Arc<AtomicUsize>);
+
+impl Heads {
+    fn get(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// A peer that reads one request head, counts it and drops the connection
+/// without answering: the server acted, the client never learns.
+fn dropping(heads: Heads) -> Peer {
+    Peer::handler(move |_cx, conn| {
+        let heads = heads.clone();
+        async move {
+            let mut stream = conn.stream;
+            let mut got = Vec::new();
+            let mut buf = [0_u8; 512];
+            loop {
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => got.extend_from_slice(&buf[..n]),
+                }
+                if got.windows(4).any(|w| w == b"\r\n\r\n") {
+                    heads.0.fetch_add(1, Ordering::SeqCst);
+                    return;
+                }
+            }
+        }
+    })
+}
+
+/// A peer on every address a case could reach, so a wrong dial shows.
+fn world(heads: &Heads) -> (VirtualNet, ScriptedResolver) {
+    let net = VirtualNet::new();
+    net.peer(sock(APP_IP, 80), Peer::http(HttpPeer::new().respond(OK)));
+    net.peer(
+        sock(REDIR_IP, 80),
+        Peer::http(HttpPeer::new().respond(TO_THIRD)),
+    );
+    net.peer(sock(HOP_IP, 80), Peer::http(HttpPeer::new().respond(OK)));
+    net.peer(
+        sock(FOLLOW_IP, 80),
+        Peer::http(HttpPeer::new().respond(TO_HOP)),
+    );
+    net.peer(sock(DROP_IP, 80), dropping(heads.clone()));
+    net.peer(sock(SILENT_IP, 80), Peer::silent());
+    net.peer(sock(NAMED_IP, 80), Peer::http(HttpPeer::new().respond(OK)));
+    net.peer(sock(THIRD_IP, 80), Peer::http(HttpPeer::new().respond(OK)));
+    let ip = |s: &str| [s.parse::<IpAddr>().expect("ip")];
+    let resolver = ScriptedResolver::new()
+        .script(APP, [Step::answer(ip(APP_IP))])
+        .script(REDIR, [Step::answer(ip(REDIR_IP))])
+        .script(HOP, [Step::answer(ip(HOP_IP))])
+        .script(FOLLOW, [Step::answer(ip(FOLLOW_IP))])
+        .script(DROP, [Step::answer(ip(DROP_IP))])
+        .script(SILENT, [Step::answer(ip(SILENT_IP))])
+        .script(NAMED, [Step::answer(ip(NAMED_IP))])
+        .script(THIRD, [Step::answer(ip(THIRD_IP))]);
+    (net, resolver)
+}
+
+/// The pass: every lab address but the third party's, the named one with
+/// its name listed; `ceiling` as its `requests` ceiling.
+fn pass_text(until: &str, revoked: bool, ceiling: Option<u64>) -> String {
+    let mut text = format!(
+        r#"format = 1
+id = "replay-lab"
+name = "replay lab"
+
+[approval]
+owner = "Owner"
+reference = "lab"
+operator = "tester"
+valid_from = "2029-12-31T00:00:00Z"
+valid_until = "{until}"
+revoked = {revoked}
+"#
+    );
+    for (label, ip) in [
+        ("app", APP_IP),
+        ("redirector", REDIR_IP),
+        ("hop", HOP_IP),
+        ("follow", FOLLOW_IP),
+        ("drop", DROP_IP),
+        ("silent", SILENT_IP),
+    ] {
+        let _ = write!(
+            text,
+            "\n[[destination]]\nlabel = \"{label}\"\naddress = \"{ip}\"\nprotocol = \"tcp\"\nports = 80\n"
+        );
+    }
+    let _ = write!(
+        text,
+        "\n[[destination]]\nlabel = \"named\"\naddress = \"{NAMED_IP}\"\nprotocol = \"tcp\"\nports = 80\nnames = [\"{NAMED}\"]\n"
+    );
+    if let Some(n) = ceiling {
+        let _ = write!(text, "\n[ceilings]\n{COUNTER} = {n}\n");
+    }
+    text
+}
+
+fn write_pass(path: &Path, text: &str) {
+    std::fs::write(path, text).expect("write pass");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+}
+
+// ---- the store ----------------------------------------------------------------------
+
+/// A project in a temporary directory with a running capture supervisor.
+struct Store {
+    _tmp: tempfile::TempDir,
+    dir: ProjectDir,
+    _acquired: Acquired,
+    supervisor: Option<CaptureSupervisor>,
+}
+
+impl Store {
+    fn start() -> Self {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = ProjectDir::new(tmp.path());
+        let acquired = dir.acquire("replay-test").expect("acquire");
+        let supervisor = CaptureSupervisor::start(
+            SupervisorParts {
+                dir: dir.clone(),
+                writer: WriterConfig {
+                    batch_window: Duration::from_millis(5),
+                    ..WriterConfig::default()
+                },
+                blobs: BlobConfig::default(),
+                // /tmp is small: the lowest free-space floor, a small ceiling.
+                budget: BudgetConfig {
+                    max_store: 64 * 1024 * 1024,
+                    min_free: 16 * 1024 * 1024,
+                    check_interval: Duration::from_secs(600),
+                    ..BudgetConfig::default()
+                },
+                probes: Arc::new(SystemProbes),
+                clock: Arc::new(|| OffsetDateTime::UNIX_EPOCH + time::Duration::days(20_000)),
+                gate: GcGate::new(),
+            },
+            &acquired.lock,
+        )
+        .expect("supervisor");
+        Self {
+            _tmp: tmp,
+            dir,
+            _acquired: acquired,
+            supervisor: Some(supervisor),
+        }
+    }
+
+    fn handle(&self) -> CaptureHandle {
+        self.supervisor.as_ref().expect("running").handle()
+    }
+
+    /// Stops the writer (every record committed) and reads every flow back.
+    fn flows(mut self) -> Stored {
+        if let Some(supervisor) = self.supervisor.take() {
+            supervisor.shutdown().expect("writer");
+        }
+        let conn = open_read(&self.dir).expect("reader");
+        let ids: Vec<i64> = conn
+            .prepare("SELECT id FROM flows ORDER BY id")
+            .expect("prepare")
+            .query_map((), |r| r.get(0))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows");
+        let reader = FlowReader::open(&self.dir).expect("flow reader");
+        let flows = ids
+            .into_iter()
+            .map(|id| {
+                let id = FlowId::from_rowid(id).expect("id");
+                let flow = reader.get(id).expect("get").expect("flow");
+                let bodies = [
+                    MessageKind::Request,
+                    MessageKind::RequestSent,
+                    MessageKind::Response,
+                ]
+                .map(|kind| {
+                    reader
+                        .read_body(id, kind, BodyRead::default())
+                        .expect("body")
+                        .map(|b| b.bytes)
+                });
+                (flow, bodies)
+            })
+            .collect();
+        Stored { flows }
+    }
+}
+
+/// The flows read back, each with its request, request-as-sent and
+/// response bodies.
+struct Stored {
+    flows: Vec<(Flow, [Option<Vec<u8>>; 3])>,
+}
+
+impl Stored {
+    fn flow(&self, i: usize) -> &Flow {
+        &self.flows[i].0
+    }
+
+    fn body(&self, i: usize, kind: MessageKind) -> Option<&[u8]> {
+        let at = match kind {
+            MessageKind::Request => 0,
+            MessageKind::RequestSent => 1,
+            _ => 2,
+        };
+        self.flows[i].1[at].as_deref()
+    }
+
+    const fn len(&self) -> usize {
+        self.flows.len()
+    }
+}
+
+fn has_tag(flow: &Flow, tag: &str) -> bool {
+    flow.annotations.tags.contains(tag)
+}
+
+// ---- the engine's side ---------------------------------------------------------------
+
+type Client = ReplayClient<ScriptedResolver, VirtualNet>;
+
+struct Setup {
+    /// `(valid_until, revoked, requests ceiling)`; `None`: no pass.
+    pass: Option<(&'static str, bool, Option<u64>)>,
+    scope: Scope,
+    /// `requests` units spent before the engine starts.
+    prespent: u64,
+}
+
+impl Setup {
+    const fn bound(scope: Scope) -> Self {
+        Self {
+            pass: Some((UNTIL, false, None)),
+            scope,
+            prespent: 0,
+        }
+    }
+}
+
+/// What a scenario can reach.
+#[derive(Clone)]
+struct Ctl {
+    client: Client,
+    gate: Gate,
+    stop: StopController,
+    net: VirtualNet,
+    pass: Option<PathBuf>,
+}
+
+struct Ran<T> {
+    out: T,
+    stored: Stored,
+    net: VirtualNet,
+    /// The ledger's own tally of `requests` after the run.
+    ledger: u64,
+}
+
+fn ledger(pass: Option<&Path>) -> u64 {
+    pass.and_then(|p| hallpass::load(p).ok())
+        .and_then(|loaded| hallpass::tally(&loaded).ok())
+        .map_or(0, |t| t.spent(COUNTER))
+}
+
+/// Runs the replay client on a fresh world with `setup`, then `scenario`.
+#[allow(
+    clippy::too_many_lines,
+    reason = "the whole engine side is built here in start-up order, as engine.rs does"
+)]
+fn run<T, F, Fut>(seed: u64, heads: &Heads, setup: Setup, scenario: F) -> Ran<T>
+where
+    T: std::marker::Send + 'static,
+    F: FnOnce(Cx, Ctl) -> Fut + std::marker::Send + 'static,
+    Fut: Future<Output = T> + std::marker::Send + 'static,
+{
+    let (net, resolver) = world(heads);
+    let store = Store::start();
+    let capture = store.handle();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let clock = LabClock::default().shared();
+    let state = StateDir::new(dir.path().join("state").join("hallpass"));
+    let location = setup.pass.map(|(until, revoked, ceiling)| {
+        let path = dir.path().join("engagement.pass.toml");
+        write_pass(&path, &pass_text(until, revoked, ceiling));
+        PassLocation {
+            path,
+            source: PassSource::Flag,
+        }
+    });
+    if setup.prespent > 0 {
+        let path = &location.as_ref().expect("a pass").path;
+        let outcome = StateDirSpender(state.clone())
+            .spend(
+                path,
+                &hallpass::SpendRequest {
+                    counter: COUNTER,
+                    amount: setup.prespent,
+                    note: Some("an earlier run"),
+                    expect_digest: None,
+                    needed: hallpass::time::Duration::ZERO,
+                },
+                clock.now_utc(),
+            )
+            .expect("spend");
+        assert!(outcome.refusal.is_none(), "{outcome:?}");
+    }
+    let gate = load::open(
+        location.as_ref(),
+        GateSettings {
+            relay: RelayPolicy::Block,
+            required: false,
+        },
+        clock.clone(),
+    );
+    gate.scope().replace(setup.scope);
+    let pass_path = location.map(|l| l.path);
+    let lab_net = net.clone();
+    let lab = Lab::new("replay")
+        .workers(2)
+        .max_steps(MAX_STEPS)
+        .run(seed, move |cx| async move {
+            let net = lab_net;
+            let peers = net.start(&cx).expect("peers");
+            let stop = StopController::new(gate.clone(), clock.clone());
+            let window = Window::new(gate.clone(), stop.clone(), clock.clone(), TIME);
+            let allocator = Allocator::with(
+                &gate,
+                &stop,
+                &clock,
+                Arc::new(StateDirSpender(state)),
+                SpendOn::Caller,
+            );
+            let connector = RelayParts::new(
+                Arc::new(gate.clone()),
+                vec![LISTENER.parse().expect("addr")],
+            )
+            .connector(
+                &clock,
+                &Arc::new(resolver),
+                &Arc::new(net.clone()),
+                &ConnSettings {
+                    upstream_timeout: TIME.connect,
+                    ..ConnSettings::new(Duration::from_secs(5), Duration::from_secs(60))
+                },
+            );
+            let client = ReplayClient::new(ReplayParts {
+                connector: Arc::new(connector),
+                gate: gate.clone(),
+                window,
+                allocator,
+                capture: Some(capture),
+                bus: EventBus::new(BusConfig::default(), Counters::shared()),
+                clock: clock.clone(),
+                settings: ReplaySettings::new(TIME),
+            });
+            let ctl = Ctl {
+                client,
+                gate,
+                stop,
+                net: net.clone(),
+                pass: pass_path,
+            };
+            let pass = ctl.pass.clone();
+            let out = scenario(cx.clone(), ctl).await;
+            peers.stop(&cx).await;
+            (out, pass)
+        });
+    let (out, pass) = lab.output;
+    let ledger = ledger(pass.as_deref());
+    let stored = store.flows();
+    drop(dir);
+    Ran {
+        out,
+        stored,
+        net,
+        ledger,
+    }
+}
+
+// ---- requests ---------------------------------------------------------------------------
+
+fn request(method: &str, target: &str, host: &str, body: Option<&[u8]>) -> Request {
+    let mut headers = Headers::default();
+    headers.push("Host", host);
+    if let Some(body) = body {
+        headers.push("Content-Length", body.len().to_string());
+    }
+    let mut raw = format!("{method} {target} HTTP/1.1\r\nHost: {host}\r\n");
+    if let Some(body) = body {
+        let _ = write!(raw, "Content-Length: {}\r\n", body.len());
+    }
+    raw.push_str("\r\n");
+    Request {
+        line: Some(RequestLine {
+            method: WireBytes::from(method),
+            target: WireBytes::from(target),
+            version: HttpVersion::Http11,
+        }),
+        headers,
+        body: body.map(|b| Body::complete_bytes(b.to_vec())),
+        trailers: None,
+        raw_head: WireBytes(raw.into_bytes()),
+        anomalies: Vec::new(),
+        timing: Timing::starting(OffsetDateTime::UNIX_EPOCH),
+    }
+}
+
+fn replay_of(req: Request, body: Option<&[u8]>, to: &str, parent: Option<FlowId>) -> Replay {
+    Replay::replay(
+        Message::Request {
+            request: Box::new(req),
+            body: body.map(<[u8]>::to_vec),
+        },
+        http(to),
+        parent,
+    )
+}
+
+fn get(host: &str) -> Replay {
+    replay_of(request("GET", "/", host, None), None, host, None)
+}
+
+fn raw(bytes: &[u8], to: &str) -> Replay {
+    Replay::replay(Message::Raw(bytes.to_vec()), http(to), None)
+}
+
+/// The exit-4 command error of a refusal.
+#[track_caller]
+fn refused(error: &SendError, reason: &str) -> CommandError {
+    let command = CommandError::from(error);
+    assert_eq!(command.exit(), Exit::Refused, "{error}");
+    assert_eq!(command.reason(), reason, "{error}");
+    command
+}
+
+// ---- the tests ----------------------------------------------------------------------------
+
+#[test]
+fn a_replay_is_recorded_with_origin_parent_provenance_and_both_request_forms() {
+    let heads = Heads::default();
+    let ran = run(
+        1,
+        &heads,
+        Setup::bound(scope(&[APP])),
+        |cx, ctl| async move {
+            let first = ctl.client.send(&cx, &get(APP)).await.expect("first");
+            let parent = first.hops[0].flow.expect("captured");
+            // A proxy-form target and a proxy credential: the request as given
+            // keeps them, the request as written does not.
+            let mut req = request("POST", "http://app.example.test/api?x=1", APP, Some(b"a=1"));
+            req.headers.push("Proxy-Authorization", "Basic c2VjcmV0");
+            let replay = replay_of(req, Some(b"a=1"), APP, Some(parent));
+            let second = ctl.client.send(&cx, &replay).await.expect("replay");
+            (parent, second)
+        },
+    );
+    let (parent, second) = ran.out;
+    let hop = &second.hops[0];
+    assert_eq!(hop.outcome, Outcome::Complete);
+    assert_eq!((hop.status, hop.length), (Some(200), Some(2)));
+    assert!(second.follow_refused.is_none());
+
+    let seen = ran.net.handle(sock(APP_IP, 80)).requests();
+    assert_eq!(seen.len(), 2);
+    let flow = ran.stored.flow(1);
+    assert_eq!(Some(flow.id), hop.flow);
+    assert_eq!(flow.origin, Origin::Replay);
+    assert_eq!(flow.parent, Some(parent));
+    assert_eq!(flow.provenance, Provenance::Originated);
+    assert_eq!(flow.state, FlowState::Complete);
+    // As given: the proxy-form target, the credential.
+    let given = &flow.request;
+    assert_eq!(
+        given.line.as_ref().map(|l| l.target.0.as_slice()),
+        Some(&b"http://app.example.test/api?x=1"[..])
+    );
+    assert!(given.headers.get(b"proxy-authorization").is_some());
+    // As written: exactly what the peer read.
+    let sent = flow.request_sent.as_ref().expect("request as sent");
+    assert_eq!(sent.raw_head.0, seen[1].head);
+    assert!(seen[1].head.starts_with(b"POST /api?x=1 HTTP/1.1\r\n"));
+    assert!(sent.headers.get(b"proxy-authorization").is_none());
+    assert_eq!(ran.stored.body(1, MessageKind::Request), Some(&b"a=1"[..]));
+    assert_eq!(
+        ran.stored.body(1, MessageKind::RequestSent),
+        Some(&b"a=1"[..])
+    );
+    assert_eq!(seen[1].body, b"a=1");
+    assert_eq!(ran.stored.body(1, MessageKind::Response), Some(&b"ok"[..]));
+    assert_eq!(flow.response.as_ref().and_then(Response::status), Some(200));
+    assert_eq!(
+        flow.connection.server_addr,
+        Some(sock(APP_IP, 80)),
+        "the address the gate allowed"
+    );
+}
+
+#[test]
+fn a_replay_of_a_truncated_body_is_refused_with_the_reason_and_sends_nothing() {
+    let heads = Heads::default();
+    let ran = run(
+        2,
+        &heads,
+        Setup::bound(scope(&[APP])),
+        |cx, ctl| async move {
+            let mut req = request("POST", "/upload", APP, Some(b"abc"));
+            req.body = Some(Body {
+                content: BodyRef::Bytes(WireBytes::from("abc")),
+                captured_len: 3,
+                observed_len: Some(30_000_000),
+                completeness: Completeness::Truncated,
+                delivery: Delivery::Streamed { from: 0 },
+            });
+            let truncated = ctl
+                .client
+                .send(&cx, &replay_of(req, Some(b"abc"), APP, None))
+                .await
+                .expect_err("truncated");
+            let mut interrupted = raw(b"POST / HTTP/1.1\r\nHost: app.example.test\r\n\r\n", APP);
+            interrupted.source_body = Some(Completeness::Interrupted);
+            let interrupted = ctl
+                .client
+                .send(&cx, &interrupted)
+                .await
+                .expect_err("interrupted");
+            (truncated, interrupted)
+        },
+    );
+    let (truncated, interrupted) = ran.out;
+    for (error, word) in [(&truncated, "truncated"), (&interrupted, "interrupted")] {
+        assert!(matches!(error, SendError::BodyIncomplete(_)), "{error:?}");
+        let command = refused(error, "body-incomplete");
+        assert!(command.message().contains(word), "{command:?}");
+        assert!(
+            command.message().contains("nothing was sent"),
+            "{command:?}"
+        );
+    }
+    ran.net.assert_no_peer_reached();
+    assert_eq!(ran.stored.len(), 0);
+}
+
+#[test]
+fn a_connection_dropped_after_writing_is_an_unknown_outcome_and_never_retried() {
+    let heads = Heads::default();
+    let ran = run(
+        3,
+        &heads,
+        Setup::bound(scope(&[DROP, SILENT])),
+        |cx, ctl| async move {
+            let dropped = ctl.client.send(&cx, &get(DROP)).await.expect("written");
+            let start = cx.now();
+            let silent = ctl.client.send(&cx, &get(SILENT)).await.expect("written");
+            let waited = Duration::from_nanos(cx.now().as_nanos() - start.as_nanos());
+            (dropped, silent, waited)
+        },
+    );
+    let (dropped, silent, waited) = ran.out;
+    assert_eq!(heads.get(), 1, "the server saw the request exactly once");
+    assert_eq!(
+        ran.net.dials_to(sock(DROP_IP, 80)).len(),
+        1,
+        "no second dial"
+    );
+    assert_eq!(
+        ran.net.dials_to(sock(SILENT_IP, 80)).len(),
+        1,
+        "no second dial"
+    );
+    for (replayed, i) in [(&dropped, 0), (&silent, 1)] {
+        let hop = &replayed.hops[0];
+        assert!(
+            matches!(&hop.outcome, Outcome::Unknown { .. }),
+            "{:?}",
+            hop.outcome
+        );
+        assert!(hop.sent_bytes > 0);
+        assert!(hop.tags.iter().any(|t| t == OUTCOME_UNKNOWN_TAG));
+        let flow = ran.stored.flow(i);
+        assert_eq!(flow.state, FlowState::Interrupted, "{flow:?}");
+        assert!(has_tag(flow, OUTCOME_UNKNOWN_TAG), "{flow:?}");
+        let error = flow.error.as_deref().unwrap_or_default();
+        assert!(error.contains("not sent again"), "{error}");
+        assert!(flow.request_sent.is_some(), "what was written is kept");
+    }
+    // The silent server: the head timeout, in virtual time.
+    assert!(waited >= TIME.head, "{waited:?}");
+    assert!(
+        ran.stored
+            .flow(1)
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("no response head within 10 s"),
+        "{:?}",
+        ran.stored.flow(1).error
+    );
+}
+
+/// One case of the check order: what fails, and the refusal expected.
+struct Order {
+    revoked: bool,
+    until: &'static str,
+    scope: Scope,
+    /// `(ceiling, prespent)`.
+    units: (u64, u64),
+    to: &'static str,
+    reason: &'static str,
+}
+
+#[test]
+fn every_check_refuses_in_order_and_no_refusal_reaches_a_peer() {
+    // Each case fixes the check the case before it failed on, so the
+    // refusal moves one step on: stop, window, scope, units, pass address.
+    let cases = [
+        Order {
+            revoked: true,
+            until: UNTIL_SOON,
+            scope: Scope::default(),
+            units: (5, 0),
+            to: THIRD,
+            reason: "pass-revoked",
+        },
+        Order {
+            revoked: false,
+            until: UNTIL_SOON,
+            scope: Scope::default(),
+            units: (5, 5),
+            to: THIRD,
+            reason: "window-too-short",
+        },
+        Order {
+            revoked: false,
+            until: UNTIL,
+            scope: Scope::default(),
+            units: (5, 5),
+            to: THIRD,
+            reason: "out-of-scope",
+        },
+        Order {
+            revoked: false,
+            until: UNTIL,
+            scope: scope(&[THIRD]),
+            units: (5, 5),
+            to: THIRD,
+            reason: "ceiling-reached",
+        },
+        Order {
+            revoked: false,
+            until: UNTIL,
+            scope: scope(&[THIRD]),
+            units: (5, 0),
+            to: THIRD,
+            reason: "address-not-listed",
+        },
+    ];
+    for (i, case) in cases.into_iter().enumerate() {
+        let heads = Heads::default();
+        let reason = case.reason;
+        let setup = Setup {
+            pass: Some((case.until, case.revoked, Some(case.units.0))),
+            scope: case.scope,
+            prespent: case.units.1,
+        };
+        let revoked = case.revoked;
+        let to = case.to;
+        let ran = run(10 + i as u64, &heads, setup, move |cx, ctl| async move {
+            if revoked {
+                // The gate latches what the watch would see.
+                let _ = ctl.gate.recheck();
+            }
+            ctl.client.send(&cx, &get(to)).await.expect_err("refused")
+        });
+        let error = &ran.out;
+        refused(error, reason);
+        ran.net.assert_no_peer_reached();
+        assert_eq!(
+            ran.stored.len(),
+            0,
+            "{reason}: no flow without a byte written"
+        );
+        // Units are drawn only once scope and pass allowed the request.
+        let drew = reason == "address-not-listed";
+        assert_eq!(ran.ledger, if drew { 1 } else { case.units.1 }, "{reason}");
+    }
+}
+
+#[test]
+fn with_an_empty_scope_a_send_exits_4_with_the_scope_add_command() {
+    let heads = Heads::default();
+    let ran = run(
+        20,
+        &heads,
+        Setup::bound(Scope::default()),
+        |cx, ctl| async move {
+            ctl.client
+                .send(&cx, &get(APP))
+                .await
+                .expect_err("empty scope")
+        },
+    );
+    let command = refused(&ran.out, "out-of-scope");
+    assert_eq!(command.fix(), Some("teapot scope add app.example.test"));
+    assert!(
+        command.message().contains("the scope is empty"),
+        "{command:?}"
+    );
+    let json = serde_json::to_value(command.to_envelope()).expect("json");
+    assert_eq!(json["error"]["code"], 4);
+    assert_eq!(json["error"]["fix"], "teapot scope add app.example.test");
+    assert_eq!(json["advice"][0]["type"], "next");
+    assert_eq!(
+        json["advice"][0]["command"],
+        "teapot scope add app.example.test"
+    );
+    ran.net.assert_no_peer_reached();
+}
+
+#[test]
+fn after_an_operator_stop_a_new_replay_is_admitted_at_once() {
+    let heads = Heads::default();
+    let ran = run(
+        21,
+        &heads,
+        Setup::bound(scope(&[APP, SILENT])),
+        |cx, ctl| async move {
+            // A replay waiting on a server that never answers, cut by the stop.
+            let waiting = {
+                let client = ctl.client.clone();
+                cx.spawn(move |scx| async move { client.send(&scx, &get(SILENT)).await })
+                    .expect("spawn")
+            };
+            sleep(cx.now(), Duration::from_secs(1)).await;
+            let record = ctl.stop.stop(StopReason::Operator, "operator stop");
+            let mut waiting = waiting;
+            let cut = waiting.join(&cx).await.expect("join");
+            // At once, no resume: admitted and sent.
+            let after = ctl.client.send(&cx, &get(APP)).await;
+            (record.cancelled.len(), cut, after)
+        },
+    );
+    let (cancelled, cut, after) = ran.out;
+    assert_eq!(cancelled, 1);
+    let cut = cut.expect("written before the stop");
+    match &cut.hops[0].outcome {
+        Outcome::Stopped { interruption } => assert_eq!(interruption.reason, StopReason::Operator),
+        other => panic!("{other:?}"),
+    }
+    let after = after.expect("admitted at once");
+    assert_eq!(after.hops[0].status, Some(200));
+    assert_eq!(ran.net.handle(sock(APP_IP, 80)).requests().len(), 1);
+    let flow = ran.stored.flow(0);
+    assert_eq!(flow.state, FlowState::Interrupted);
+    assert!(has_tag(flow, "operator-stopped"), "{flow:?}");
+    assert_eq!(ran.stored.flow(1).state, FlowState::Complete);
+}
+
+#[test]
+fn during_a_latched_pass_stop_a_replay_is_refused_with_exit_4_until_resume() {
+    let heads = Heads::default();
+    let ran = run(
+        22,
+        &heads,
+        Setup::bound(scope(&[APP])),
+        |cx, ctl| async move {
+            let pass = ctl.pass.clone().expect("pass");
+            write_pass(&pass, &pass_text(UNTIL, true, None));
+            let _ = ctl.gate.recheck();
+            let during = ctl.client.send(&cx, &get(APP)).await.expect_err("latched");
+            // Revoked twice over: an operator stop lifts nothing.
+            ctl.stop.stop(StopReason::Operator, "operator stop");
+            let still = ctl
+                .client
+                .send(&cx, &get(APP))
+                .await
+                .expect_err("still latched");
+            write_pass(&pass, &pass_text(UNTIL, false, None));
+            ctl.stop.resume().expect("resume");
+            let resumed = ctl.client.send(&cx, &get(APP)).await;
+            (during, still, resumed)
+        },
+    );
+    let (during, still, resumed) = ran.out;
+    for error in [&during, &still] {
+        let command = refused(error, "pass-revoked");
+        assert!(
+            command.fix().is_some_and(|f| f.contains("teapot resume")),
+            "{command:?}"
+        );
+    }
+    assert_eq!(resumed.expect("resumed").hops[0].status, Some(200));
+    assert_eq!(
+        ran.net.handle(sock(APP_IP, 80)).requests().len(),
+        1,
+        "only after resume"
+    );
+}
+
+#[test]
+fn a_redirect_off_scope_during_a_replay_is_refused_and_the_redirect_kept() {
+    let heads = Heads::default();
+    let ran = run(
+        23,
+        &heads,
+        Setup::bound(scope(&[REDIR])),
+        |cx, ctl| async move {
+            let mut send = get(REDIR);
+            send.follow = 3;
+            ctl.client
+                .send(&cx, &send)
+                .await
+                .expect("the redirect itself")
+        },
+    );
+    let replayed = ran.out;
+    assert_eq!(replayed.hops.len(), 1);
+    assert_eq!(replayed.hops[0].status, Some(302));
+    let refusal = replayed.follow_refused.as_ref().expect("hop refused");
+    let command = refused(refusal, "out-of-scope");
+    assert_eq!(command.fix(), Some("teapot scope add third.example.net"));
+    ran.net.assert_untouched(sock(THIRD_IP, 80));
+    assert_eq!(
+        ran.stored.len(),
+        1,
+        "the redirect's flow, nothing for the hop"
+    );
+    let flow = ran.stored.flow(0);
+    assert_eq!(flow.state, FlowState::Complete);
+    assert_eq!(flow.response.as_ref().and_then(Response::status), Some(302));
+}
+
+#[test]
+fn a_followed_redirect_is_a_new_checked_flow_whose_parent_is_the_redirect() {
+    let heads = Heads::default();
+    let ran = run(
+        24,
+        &heads,
+        Setup {
+            pass: Some((UNTIL, false, Some(10))),
+            scope: scope(&[FOLLOW, HOP]),
+            prespent: 0,
+        },
+        |cx, ctl| async move {
+            let mut req = request("POST", "/start", FOLLOW, Some(b"x=1"));
+            req.headers.push("Authorization", "Bearer t");
+            req.headers.push("Cookie", "s=1");
+            let mut send = replay_of(req, Some(b"x=1"), FOLLOW, None);
+            send.follow = 2;
+            ctl.client.send(&cx, &send).await.expect("sent")
+        },
+    );
+    let replayed = ran.out;
+    assert_eq!(replayed.hops.len(), 2, "{replayed:?}");
+    assert!(replayed.follow_refused.is_none());
+    assert_eq!(replayed.hops[0].status, Some(307));
+    assert_eq!(replayed.hops[1].status, Some(200));
+    assert_eq!(replayed.hops[1].destination, http(HOP));
+    assert_eq!(ran.ledger, 2, "one unit for each request");
+    // A 307 keeps the method and the body; another origin loses the
+    // credentials.
+    let seen = ran.net.handle(sock(HOP_IP, 80)).requests();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].method, "POST");
+    assert_eq!(seen[0].target, "/next?n=1");
+    assert_eq!(seen[0].host.as_deref(), Some(HOP));
+    assert_eq!(seen[0].body, b"x=1");
+    let head = String::from_utf8_lossy(&seen[0].head).to_ascii_lowercase();
+    assert!(!head.contains("authorization"), "{head}");
+    assert!(!head.contains("cookie"), "{head}");
+    let first = ran.stored.flow(0);
+    let second = ran.stored.flow(1);
+    assert_eq!(second.parent, Some(first.id));
+    assert_eq!(second.origin, Origin::Replay);
+    assert_eq!(second.provenance, Provenance::Originated);
+}
+
+#[test]
+fn raw_bytes_are_written_exactly_and_a_noncanonical_host_is_tagged() {
+    let heads = Heads::default();
+    let exact: &[u8] = b"GET /raw HTTP/1.1\r\nHost: APP.example.test.\r\nX-Odd :  spaced\r\n\r\n";
+    let ran = run(
+        25,
+        &heads,
+        Setup::bound(scope(&[APP, NAMED])),
+        move |cx, ctl| async move {
+            let sent = ctl.client.send(&cx, &raw(exact, APP)).await;
+            // The pass lists names for this destination: its own rule refuses
+            // the spelling at the address check.
+            let named = ctl
+                .client
+                .send(
+                    &cx,
+                    &raw(
+                        b"GET / HTTP/1.1\r\nHost: named.example.test.\r\n\r\n",
+                        NAMED,
+                    ),
+                )
+                .await;
+            // A second Host out of scope, anywhere in the bytes.
+            let smuggled = ctl
+                .client
+                .send(
+                    &cx,
+                    &raw(
+                        b"GET / HTTP/1.1\r\nHost: app.example.test\r\n\r\nGET / HTTP/1.1\r\nHost: third.example.net\r\n\r\n",
+                        APP,
+                    ),
+                )
+                .await;
+            (sent, named, smuggled)
+        },
+    );
+    let (sent, named, smuggled) = ran.out;
+    let sent = sent.expect("in scope, canonical name in scope");
+    assert_eq!(sent.hops[0].status, Some(200));
+    assert!(sent.hops[0].tags.iter().any(|t| t == HOST_NONCANONICAL_TAG));
+    let seen = ran.net.handle(sock(APP_IP, 80)).requests();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].head, exact, "written exactly, nothing fixed");
+    let flow = ran.stored.flow(0);
+    assert!(has_tag(flow, HOST_NONCANONICAL_TAG), "{flow:?}");
+    assert_eq!(
+        flow.request_sent.as_ref().map(|r| r.raw_head.0.as_slice()),
+        Some(exact)
+    );
+    assert_eq!(flow.request.raw_head.0, exact);
+
+    refused(&named.expect_err("named destination"), "name-not-canonical");
+    ran.net.assert_untouched(sock(NAMED_IP, 80));
+    let command = refused(&smuggled.expect_err("smuggled"), "out-of-scope");
+    assert_eq!(command.fix(), Some("teapot scope add third.example.net"));
+    ran.net.assert_untouched(sock(THIRD_IP, 80));
+    assert_eq!(ran.stored.len(), 1);
+}
+
+#[test]
+fn times_n_reserves_every_unit_before_the_first_dial() {
+    let heads = Heads::default();
+    let ran = run(
+        26,
+        &heads,
+        Setup {
+            pass: Some((UNTIL, false, Some(3))),
+            scope: scope(&[APP]),
+            prespent: 0,
+        },
+        |cx, ctl| async move {
+            let too_many = ctl.client.send_times(&cx, &get(APP), 4).await;
+            let dials_after_refusal = ctl.net.dials().len();
+            let three = ctl.client.send_times(&cx, &get(APP), 3).await;
+            (too_many, dials_after_refusal, three)
+        },
+    );
+    let (too_many, dials_after_refusal, three) = ran.out;
+    refused(&too_many.expect_err("4 of 3"), "ceiling-reached");
+    assert_eq!(dials_after_refusal, 0, "all or none, before any dial");
+    let three = three.expect("3 of 3");
+    assert_eq!(three.sent.len(), 3);
+    assert!(three.ended_by.is_none());
+    assert_eq!(ran.net.handle(sock(APP_IP, 80)).requests().len(), 3);
+    assert_eq!(ran.ledger, 3);
+}
