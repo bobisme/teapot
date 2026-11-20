@@ -81,19 +81,18 @@ pub fn for_status(status: u16, reason: &str, message: &str) -> LocalReply {
 }
 
 /// The `403` for a refusal known only by code and text (the pipeline's
-/// `Refusal`, the connector's admission refusal): the text is the gate's
-/// one line, which already names the address and the fix.
+/// `Refusal`, the connector's admission refusal).
+///
+/// The text is the gate's one line, which names the address and ends in
+/// `; fix: ...`. The fix goes on its own line, so a long message cut at [`MAX_TEXT`]
+/// never takes the fix with it (bn-1fe).
 #[must_use]
 pub fn refused(code: &str, message: &str) -> LocalReply {
-    reply(
-        403,
-        "Forbidden",
-        &Problem {
-            code,
-            message,
-            fix: None,
-        },
-    )
+    let (message, fix) = match message.rsplit_once("; fix: ") {
+        Some((message, fix)) => (message, Some(fix)),
+        None => (message, None),
+    };
+    reply(403, "Forbidden", &Problem { code, message, fix })
 }
 
 /// The `403` for a typed gate refusal: its code, its message (with the
@@ -239,6 +238,20 @@ mod tests {
             reply.headers.get(b"content-type"),
             Some(&b"text/plain; charset=utf-8"[..])
         );
+    }
+
+    #[test]
+    fn a_long_refusal_keeps_its_fix_on_its_own_line() {
+        let message = format!(
+            "{} refused: {}; fix: run `teapot pass show`",
+            "a".repeat(20),
+            "b".repeat(500)
+        );
+        let text = body(&refused("name-not-listed", &message));
+        assert!(text.ends_with("\nfix: run `teapot pass show`\n"), "{text}");
+        assert!(!text.contains("; fix:"), "{text}");
+        let text = body(&refused("x", "no fix here"));
+        assert!(!text.contains("fix:"), "{text}");
     }
 
     #[test]
