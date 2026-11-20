@@ -63,7 +63,7 @@ pub struct App {
     // bn-1vd: the keymap (defaults plus the user's) with the key dispatcher,
     // the command client, and the last command's reply.
     keymap: keymap::Keymap,
-    client: Option<client::SharedClient>,
+    pub(crate) client: Option<client::SharedClient>,
     last_command: Option<actions::CommandDone>,
     // bn-2ws: mouse state (drag in progress).
 
@@ -71,6 +71,9 @@ pub struct App {
     // of the last tick.
     shell: crate::shell::Shell,
     last_tick: Option<std::time::Instant>,
+
+    // bn-13v: the filter bar (the filter in force, its counts, completion).
+    pub(crate) filter: crate::overlays::filter_bar::FilterBar,
 }
 
 impl App {
@@ -96,6 +99,9 @@ impl App {
             // bn-2kd: shell state.
             shell: crate::shell::Shell::default(),
             last_tick: None,
+
+            // bn-13v: the filter bar.
+            filter: crate::overlays::filter_bar::FilterBar::default(),
         }
     }
 
@@ -280,6 +286,9 @@ impl App {
             Event::Dirty => {
                 // bn-3tu: Dirty — acknowledge, then read the view store.
                 self.bridge.on_dirty();
+
+                // bn-13v: the filter bar learns hosts and the shown count.
+                crate::overlays::filter_bar::on_dirty(self);
             }
 
             Event::Resize { .. } | Event::Paste(_) | Event::Focus(_) => {}
@@ -328,6 +337,10 @@ impl Model for App {
         let areas = crate::shell::Areas::of(surface.area(), self.shell.pass().has_row());
         let keys = self.keymap.footer(&[self.shell.context()]);
         self.shell.draw_frame(surface, &areas, &keys);
+
+        // bn-13v: the filter line (the open bar draws itself as an overlay).
+        self.filter.draw(surface, areas.filter);
+
         // bn-3gx: the flow table and message pane draw in `areas.body`.
         self.shell.draw_toasts(surface, areas.body);
 

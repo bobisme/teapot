@@ -197,15 +197,21 @@ pub const ACTIONS: &[ActionDef] = &[
         .keys(&[(FLOWS, "r")])
         .hint("replay")
         .help("Replay the selected flow"),
-    // bn-13v: filter bar. Replace `pending` with `ui(.., filter_bar::open)`.
-    ActionDef::pending("filter.open", "bn-13v")
+    // bn-13v: filter bar.
+    ActionDef::ui("filter.open", crate::overlays::filter_bar::open)
         .keys(&[(FLOWS, "f")])
         .hint("filter")
         .help("Filter the flow list"),
-    ActionDef::pending("search.open", "bn-13v")
+    ActionDef::ui("search.open", crate::overlays::filter_bar::search)
         .keys(&[(FLOWS, "/")])
         .hint("search")
         .help("Search flows"),
+    ActionDef::ui(
+        crate::overlays::filter_bar::REFRESH,
+        crate::overlays::filter_bar::refresh,
+    )
+    .hint("refilter")
+    .help("Run the filter again and rebuild the flow list"),
     // bn-fh0: command line and palette.
     ActionDef::pending("command.open", "bn-fh0")
         .keys(&[(GLOBAL, ":")])
