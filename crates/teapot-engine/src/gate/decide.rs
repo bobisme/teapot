@@ -408,6 +408,9 @@ pub(super) struct Inner {
     pub(super) counters: OnceLock<Arc<Counters>>,
     /// Long-lived connections the gate can end (bn-2iq, `super::lease`).
     pub(super) leases: super::lease::LeaseTable,
+    /// The scope originated traffic is checked against (bn-1xl,
+    /// `super::scope`); empty until the engine loads `[[scope]]`.
+    pub(super) scope: super::scope::ScopeSnapshot,
 }
 
 /// The hallpass gate. Clone it freely; clones share state.
@@ -436,6 +439,7 @@ impl Gate {
                 questions: AtomicU64::new(0),
                 counters: OnceLock::new(),
                 leases: super::lease::LeaseTable::default(),
+                scope: super::scope::ScopeSnapshot::default(),
             }),
         }
     }

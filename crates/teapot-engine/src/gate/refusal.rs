@@ -63,6 +63,10 @@ pub enum RefusalCode {
     PassInvalid,
     /// The pass file now holds another approval (`id` or owner changed).
     PassReplaced,
+    /// An originated request (teapot's own, or a relayed one teapot edited)
+    /// names a host or path outside the scope (bn-1xl, `super::scope`). Its
+    /// fix is the exact `teapot scope add <host>`, set per refusal.
+    OutOfScope,
 }
 
 impl RefusalCode {
@@ -79,6 +83,7 @@ impl RefusalCode {
             Self::PassUnreadable => "pass-unreadable",
             Self::PassInvalid => "pass-invalid",
             Self::PassReplaced => "pass-replaced",
+            Self::OutOfScope => teapot_core::scope::OutOfScope::CODE,
         }
     }
 }
@@ -280,6 +285,8 @@ const fn teapot_fix(code: RefusalCode) -> Option<&'static str> {
         RefusalCode::PassReplaced => Some(
             "restore the approval this engine started under and run `teapot resume`, or stop teapot and start it again under the new one",
         ),
+        // The fix names the refused host; `super::scope` sets it.
+        RefusalCode::OutOfScope => None,
     }
 }
 
@@ -354,6 +361,7 @@ mod tests {
             (RefusalCode::PassUnreadable, "pass-unreadable"),
             (RefusalCode::PassInvalid, "pass-invalid"),
             (RefusalCode::PassReplaced, "pass-replaced"),
+            (RefusalCode::OutOfScope, "out-of-scope"),
         ] {
             assert_eq!(Refusal::new(code, "x").code(), spelling);
         }
