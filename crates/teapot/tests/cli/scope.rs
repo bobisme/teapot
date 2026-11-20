@@ -318,6 +318,39 @@ fn flows_list_answers_in_scope_from_the_cli() {
     assert_eq!(out["flows"][0]["path"], "/d", "{out}");
 }
 
+/// bn-1ca5: every flows command that takes a filter answers `in:scope`.
+#[test]
+fn tag_export_and_delete_answer_in_scope() {
+    let (_tmp, root) = recorded();
+    json(&root, &["scope", "add", "app.example.test"], 0);
+
+    let tagged = json(&root, &["flows", "tag", "in:scope", "inside"], 0);
+    assert_eq!(tagged["tagged"]["count"], 2, "{tagged}");
+    let found = json(
+        &root,
+        &["flows", "list", "tag:inside", "--fields", "path"],
+        0,
+    );
+    let mut paths: Vec<&str> = found["flows"]
+        .as_array()
+        .expect("flows")
+        .iter()
+        .map(|f| f["path"].as_str().unwrap_or("?"))
+        .collect();
+    paths.sort_unstable();
+    assert_eq!(paths, ["/a", "/b"], "{found}");
+
+    let exported = json(&root, &["flows", "export", "in:scope"], 0);
+    let flows = exported["export"]["flows"].as_array().expect("flows");
+    assert_eq!(flows.len(), 2, "{exported}");
+
+    let deleted = json(&root, &["flows", "delete", "in:scope", "--yes"], 0);
+    assert_eq!(deleted["deleted"]["deleted"], 2, "{deleted}");
+    assert_eq!(flows_in_scope(&root), Vec::<String>::new());
+    let rest = json(&root, &["flows", "list", "--count"], 0);
+    assert_eq!(rest["flows"]["matched"], 2, "{rest}");
+}
+
 #[test]
 fn remove_and_clear_narrow_the_scope() {
     let (_tmp, root) = recorded();
