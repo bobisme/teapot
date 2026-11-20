@@ -408,7 +408,7 @@ fn local_reply(status: &str, close: bool) -> Vec<u8> {
 }
 
 /// The HTTP/1 stand-in (see the module doc).
-async fn standin_http1<S, R, D>(
+pub(crate) async fn standin_http1<S, R, D>(
     cx: &Cx,
     mut stream: S,
     first: Vec<u8>,
