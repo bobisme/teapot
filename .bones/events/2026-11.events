@@ -848,3 +848,23 @@
 1795137826373718	teapot-gyf0rt	itc:AQ		item.move	bn-1uw	{"state":"doing"}	blake3:u_nr5Wweok5ICW4iu4uXhcKsFxF25thjIdRLQnnhIz0
 1795137826381193	teapot-gyf0rt	itc:AQ		item.assign	bn-1uw	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:OmI94a9y9u_P4Y-19g_J-7fM7fguE8Q3ehAiYz5xNXw
 1795137939806898	teapot-gyf0rt	itc:AQ		item.move	bn-23b	{"reason":"Merged b6ae007; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:vzhvLyh-BT5KULeoORhKRDRiogY6NGCafqbX4RBW7XA
+1795138006575752	teapot-gyf0rt	itc:AQ		item.move	bn-2g9	{"state":"doing"}	blake3:7GeQ_ycOzu_N4k1cjPhqHNrs-Q0XAvEP1fjAdJl01qA
+1795138006581051	teapot-gyf0rt	itc:AQ		item.assign	bn-2g9	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:EEQIO0MFpAG8ELeSFbaxYPhn-G7hWkFHp_rY-Cln2Kk
+1795138006874562	teapot-gyf0rt	itc:AQ		item.move	bn-3cn	{"state":"doing"}	blake3:vKVuPjvRqvAcZj2Ujj6yFklrysyWL6MmrTOhTyC2Fzk
+1795138006889273	teapot-gyf0rt	itc:AQ		item.assign	bn-3cn	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:smtopTQTW0bOFfxz5iK9zk7D1qX3hodU9hOAfelTfB4
+1795138007135725	teapot-gyf0rt	itc:AQ		item.move	bn-1gh	{"state":"doing"}	blake3:hHqOrDbYxdZb_xGallva5FCBoYVZSj0incOdRHCjfTs
+1795138007141414	teapot-gyf0rt	itc:AQ		item.assign	bn-1gh	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:cR9O85NLN_rGbXabRjtsKdQ4LAy_o5_Fj_wzCnMvAf8
+1795138539910710	teapot-gyf0rt	itc:AQ		item.move	bn-32s	{"reason":"Merged 04e1e24; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:8s5halVsB64u-FjvxLRDhuXyPL42OJQ7jSYYzadYoxs
+1795138576184930	teapot-gyf0rt	itc:AQ		item.create	bn-2zu	{"description":"Run 44653558358. (1) just check: 'No space left on device' and ld bus error while linking debug test binaries on the hosted runner. Build CI without debug info and without incremental state. (2) fuzz job: the prebuilt cargo-fuzz binary is a musl build and defaults --target to x86_64-unknown-linux-musl, which the toolchain lacks. Pass the host triple explicitly in the just recipes.\n\n# Acceptance criteria\n- [ ] CI green on main for both jobs","kind":"bug","labels":["m1","ci"],"parent":"bn-ek1","size":"xs","title":"CI red: runner out of disk in just check; fuzz job builds for musl"}	blake3:R0LJGlgR-SldqDBox6FbNi6THcx4ZzDzsJwe8K8OH7A
+1795138576442596	teapot-gyf0rt	itc:AQ		item.move	bn-2zu	{"state":"doing"}	blake3:HayDUNrnj6PthPbUb5kqFEkz8109oXm8Cxl5ll8dz9I
+1795138576448757	teapot-gyf0rt	itc:AQ		item.assign	bn-2zu	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:KtRZeP4k1_plEX8tp63MXqX_0tuVbx8FDN0Ns_e48pM
+1795138954945719	teapot-gyf0rt	itc:AQ		item.move	bn-2zu	{"reason":"Merged c12ae54; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:f9boKiANXXs5Iw7-GrfYginQzkqT5Tc--DSW9q03kpI
+1795139227619609	teapot-gyf0rt	itc:AQ		item.move	bn-1uw	{"reason":"Merged fe5b8bd; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:g2N4CjsW0yk5nUcvecj2enOaEF6tWLkwxnlO5wiU09Y
+1795139409812903	teapot-gyf0rt	itc:AQ		item.move	bn-2r0	{"reason":"Merged 265380c; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:3d4OYnPPVH2aWWbjuDKBfIQ8MjKS7PreHBh7KDH9824
+1795139559808577	teapot-gyf0rt	itc:AQ		item.move	bn-1gh	{"reason":"Merged 840670c; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:O3VYitU141f_y3fCkZtdJ6A6X0SyjKsoyrFsG-Yy5ac
+1795139595120294	teapot-gyf0rt	itc:AQ		item.move	bn-55p	{"state":"doing"}	blake3:UDrGEC-kjj2SoDbwmFw-eXjs6ZeC1dIO3gKXayroPHA
+1795139595126475	teapot-gyf0rt	itc:AQ		item.assign	bn-55p	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:ekZCbDaoL-d6DJ7vHc40dAkvfZY7pk_CMPLBxIYPOh0
+1795139595363411	teapot-gyf0rt	itc:AQ		item.move	bn-2sw	{"state":"doing"}	blake3:0GtGS0Fxmm0KEbXoUwe2u3vsNT7RjS_IEHFxd1f0QoY
+1795139595378253	teapot-gyf0rt	itc:AQ		item.assign	bn-2sw	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:FsdnI1GSwm5Tr1LzCXTcNHMkeQGKU_Rg2PvEqmBZQT8
+1795139601660586	teapot-gyf0rt	itc:AQ		item.comment	bn-2g9	{"body":"From bn-32s (lead): the proxy loop must record through capture::FlowCapture::new(ctx.capture_sender(), counters, &ctx.bus), not a bare FlowRecorder, or nothing is published on the event bus."}	blake3:eWy1cUqR3Qe-4snVr8DymsOvj3jP7ifFN0ClA_IAWSc
+1795139601678361	teapot-gyf0rt	itc:AQ		item.comment	bn-6vy	{"body":"From bn-32s/bn-2r0 (lead): nobody publishes CaptureChanged on the event bus yet (watch CaptureHandle::state() and publish); health pending.index_backlog should read IndexStatus::backlog_flows; the indexer must be started at engine start (Indexer::start with the writer Sender as IndexSink) if no other bone has wired it."}	blake3:GOPGmI3xXIY2wZuR0bH2PbNqX0sUTluCuExlsv9UWog
