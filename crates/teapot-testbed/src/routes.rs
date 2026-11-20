@@ -43,6 +43,7 @@
 //! | `/interop/altsvc` | A page with `Alt-Svc: h3` on the given UDP port that fetches `/hello` three times and reports each protocol | `port` |
 //! | `/interop/webrtc` | A page that gathers WebRTC candidates with the given STUN server | `stun` (host:port), `wait_ms` (5000) |
 //! | `/interop/poll` | A page that fetches `/hello` again and again and never finishes | `interval_ms` (250) |
+//! | `/interop/idle` | A page that does nothing and holds its load event for the given time: a browser left idle | `ms` (60000, at most 300000) |
 //! | `/interop/hold` | Answers after a delay; the interop pages hold their load event with it | `ms` (15000, at most 30000) |
 
 use std::fmt::Write as _;
@@ -335,6 +336,12 @@ pub const ROUTES: &[Route] = &[
         Kind::Interop,
         "a page that fetches /hello again and again and never finishes",
         "interval_ms=250",
+    ),
+    route(
+        "/interop/idle",
+        Kind::Interop,
+        "a page that does nothing and holds its load event for the given time: a browser left idle",
+        "ms=60000 (max 300000)",
     ),
     route(
         "/interop/hold",

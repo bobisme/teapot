@@ -106,9 +106,10 @@ use teapot_store::queue::Sender;
 
 use super::client_watch::{Watch, Watched, watched};
 use super::local_reply;
-use super::loop_guard::LoopGuard;
+use super::loop_guard::{LoopGuard, OwnListeners};
 use super::streaming::{self, BodyCapture};
 use super::timeouts::{remaining, secs};
+use crate::browser::own_traffic;
 use crate::ca::resolver::Minter;
 use crate::capture::flow::FlowCapture;
 use crate::clock::SharedClock;
@@ -255,9 +256,23 @@ impl RelayParts {
         dialer: &Arc<D>,
         settings: &ConnSettings,
     ) -> Connector<R, D> {
+        let listeners = OwnListeners::new(self.listeners.clone());
+        self.connector_guarding(listeners, clock, resolver, dialer, settings)
+    }
+
+    /// [`RelayParts::connector`] guarding the shared set `listeners`
+    /// instead of a fixed copy of [`RelayParts::listeners`].
+    fn connector_guarding<R: Resolve, D: Dial>(
+        self,
+        listeners: OwnListeners,
+        clock: &SharedClock,
+        resolver: &Arc<R>,
+        dialer: &Arc<D>,
+        settings: &ConnSettings,
+    ) -> Connector<R, D> {
         let admit: Arc<dyn Admit> = Arc::new(LoopGuard::new(
             Arc::clone(&self.gate) as Arc<dyn Admit>,
-            self.listeners,
+            listeners,
         ));
         let overall = settings.upstream_timeout;
         Connector::new(ConnectorParts {
@@ -281,8 +296,16 @@ impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
     #[must_use]
     pub fn with_relay(self, parts: RelayParts) -> Self {
         let gate = Arc::clone(&parts.gate);
-        let listeners = parts.listeners.clone();
-        let connector = parts.connector(&self.clock, &self.resolver, &self.dialer, &self.settings);
+        // bn-2bfz: one set for the guard and the context, so a listener
+        // that joins later is guarded by both.
+        let listeners = OwnListeners::new(parts.listeners.clone());
+        let connector = parts.connector_guarding(
+            listeners.clone(),
+            &self.clock,
+            &self.resolver,
+            &self.dialer,
+            &self.settings,
+        );
         Self {
             gate,
             connector: Arc::new(connector),
@@ -838,6 +861,22 @@ where
                 "no connection was asked for".to_owned(),
             )));
         };
+        // bn-2bfz: on a `teapot browser` session's listener, the browser's
+        // own service calls are answered here (`browser::own_traffic`):
+        // nothing is resolved or dialled, unless the pass lists the host.
+        let own_call = ctx.own_traffic.as_ref().and_then(|own| {
+            let target = fl.ex.working_request()?.line.as_ref()?.target.as_bytes();
+            let entry = own_traffic::request_entry(&dial.destination.host, target)?;
+            Some((own, entry, own_traffic::name_of(&dial.destination.host)?))
+        });
+        if let Some((own, entry, name)) = own_call
+            && let Some(message) = own_traffic::refuse(self.cx, ctx, own, entry, &name).await
+        {
+            fl.cause = Cause::Refused;
+            let refusal = PipelineRefusal::new(own_traffic::BROWSER_OWN_TRAFFIC, message)
+                .with_tag(own_traffic::BROWSER_OWN_TAG);
+            return Got::Input(Input::ConnectFailed(ConnectFailure::Refused(refusal)));
+        }
         // The gate's request-level check on the final request: every wire
         // name goes to the address check through the permit (bn-3e1).
         let permit = {

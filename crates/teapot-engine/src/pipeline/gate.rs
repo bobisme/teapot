@@ -85,6 +85,8 @@ pub struct Refusal {
     pub code: String,
     /// What happened and how to fix it, in one or two sentences.
     pub message: String,
+    /// Tags the refused flow gets (bn-2bfz: `browser-own`); usually none.
+    pub tags: Vec<String>,
 }
 
 impl Refusal {
@@ -94,7 +96,15 @@ impl Refusal {
         Self {
             code: code.to_owned(),
             message: message.into(),
+            tags: Vec::new(),
         }
+    }
+
+    /// The refusal with `tag` on its flow.
+    #[must_use]
+    pub fn with_tag(mut self, tag: &str) -> Self {
+        self.tags.push(tag.to_owned());
+        self
     }
 }
 

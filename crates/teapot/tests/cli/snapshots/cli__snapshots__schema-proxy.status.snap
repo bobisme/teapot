@@ -261,7 +261,7 @@ expression: pretty(schema)
           },
           "health": {
             "default": null,
-            "description": "The engine's health snapshot (listener counters, flows, capture,\nstore writer, index backlog, pass, policy lock, process), when one\nruns."
+            "description": "The engine's health snapshot (listener counters, flows, capture,\nstore writer, index backlog, pass, policy lock, browser listeners,\nprocess), when one runs."
           },
           "project": {
             "description": "The project directory.",

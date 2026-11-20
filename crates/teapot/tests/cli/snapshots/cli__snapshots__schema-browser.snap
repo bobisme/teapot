@@ -200,7 +200,7 @@ expression: pretty(schema)
             "type": "string"
           },
           "proxy": {
-            "description": "The proxy it uses, `http://address:port`.",
+            "description": "The proxy it uses, `http://address:port`: the session's own loopback\nlistener, open while it runs.",
             "type": "string"
           },
           "spki_pin": {
@@ -317,6 +317,13 @@ expression: pretty(schema)
             "description": "The profile directory is gone.",
             "type": "boolean"
           },
+          "refused_own_traffic": {
+            "default": 0,
+            "description": "Requests the browser made on its own (time checks, account checks,\nupdates) that its listener refused and recorded, tagged\n`browser-own` (`[browser] refuse-own-traffic`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "sandbox": {
             "$ref": "#/$defs/SandboxReport",
             "description": "Renderer sandbox, read from `/proc` while it ran."
@@ -372,7 +379,7 @@ expression: pretty(schema)
             "type": "string"
           },
           "proxy": {
-            "description": "The proxy it uses, `http://address:port`.",
+            "description": "The proxy it uses, `http://address:port`: the session's own loopback\nlistener, open while it runs.",
             "type": "string"
           },
           "spki_pin": {

@@ -723,6 +723,31 @@ impl Gate {
         }
     }
 
+    /// True when the start or the current pass lists the host: a
+    /// destination names `name` (its `names` or its `hostname`), or contains
+    /// one of `ips` (any protocol or port). Unbound and failed gates list
+    /// nothing. For `teapot browser`'s own-traffic table (bn-2bfz): a host
+    /// the pass lists is a target and never refused as the browser's own.
+    /// Counted nowhere.
+    #[must_use]
+    pub fn lists_host(&self, name: Option<&CanonicalName>, ips: &[IpAddr]) -> bool {
+        let State::Bound(bound) = &*self.lock() else {
+            return false;
+        };
+        [&bound.start.pass, &bound.current.pass]
+            .into_iter()
+            .flat_map(|p| p.destinations.iter())
+            .any(|d| {
+                let named = name.is_some_and(|n| {
+                    d.names.iter().any(|h| h.as_str() == n.as_str())
+                        || d.hostname
+                            .as_deref()
+                            .is_some_and(|h| h.eq_ignore_ascii_case(n.as_str()))
+                });
+                named || ips.iter().any(|ip| d.network.contains(ip.to_canonical()))
+            })
+    }
+
     /// True when a pooled connection filed under `key` would still be
     /// admitted for its own target: used to drop pooled connections after a
     /// narrowing edit or a stop (`super::watch`).

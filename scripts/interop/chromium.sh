@@ -15,6 +15,14 @@
 #   - for the playpen run, TEAPOT_PLAYPEN naming a playpen whose `doctor`
 #     passes (nft, pasta, Landlock).
 #
+# The private-network run also measures the browser's own background
+# requests (bn-2bfz): a minute idle and every page above, with each request to
+# a host the test did not navigate to listed in the log ("the browser's own
+# requests") and checked to be refused on the session's listener, tagged
+# browser-own, never dialled. Its results are the measurement behind
+# crates/teapot-engine/src/browser/own_traffic.rs. To measure another
+# Chromium, point PLAYWRIGHT_BROWSERS_PATH at a directory holding only it.
+#
 # Usage: scripts/interop/chromium.sh [PLAYPEN]
 # Writes the log, which names the Chromium build used, to
 # target/interop/chromium-<UTC time>.log.

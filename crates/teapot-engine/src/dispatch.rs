@@ -166,9 +166,15 @@ pub struct ConnContext<R, D: Dial> {
     /// proxy loop (bn-25s, `relay::streaming`).
     pub streaming: crate::relay::streaming::StreamSettings,
     /// teapot's own listeners (`relay::loop_guard`), set by
-    /// [`ConnContext::with_relay`]: a `CONNECT` to one is refused before
-    /// `200` (bn-1jg), as the connector refuses a dial to one.
-    pub listeners: Vec<std::net::SocketAddr>,
+    /// [`ConnContext::with_relay`] and shared with the connector's guard: a
+    /// `CONNECT` to one is refused before `200` (bn-1jg), as the connector
+    /// refuses a dial to one. Listeners opened later (the browser's, bn-2bfz)
+    /// join the same set.
+    pub listeners: crate::relay::loop_guard::OwnListeners,
+    /// Set only on a `teapot browser` session's own listener (bn-2bfz,
+    /// `browser::own_traffic`): the table of the browser's own service calls
+    /// that are refused there. `None` on the main listener.
+    pub own_traffic: Option<Arc<crate::browser::own_traffic::OwnTraffic>>,
 }
 
 impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
@@ -202,7 +208,38 @@ impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
             interception: Arc::default(),
             websocket: crate::websocket::WsLimits::default(),
             streaming: crate::relay::streaming::StreamSettings::default(),
-            listeners: Vec::new(),
+            listeners: crate::relay::loop_guard::OwnListeners::default(),
+            own_traffic: None,
+        }
+    }
+
+    /// A context for another listener of the same engine: the same clock,
+    /// resolver, dialer, minter, capture, counters, bus, gate, connector
+    /// (and pool), interception and own-listener set, with `own_traffic`
+    /// (bn-2bfz: a browser session's listener).
+    #[must_use]
+    pub fn sibling(
+        &self,
+        own_traffic: Option<Arc<crate::browser::own_traffic::OwnTraffic>>,
+    ) -> Self {
+        Self {
+            clock: self.clock.clone(),
+            resolver: Arc::clone(&self.resolver),
+            dialer: Arc::clone(&self.dialer),
+            minter: Arc::clone(&self.minter),
+            capture: self.capture.clone(),
+            counters: Arc::clone(&self.counters),
+            bus: self.bus.clone(),
+            settings: self.settings,
+            gate: Arc::clone(&self.gate),
+            connector: Arc::clone(&self.connector),
+            relay: self.relay,
+            capture_counters: Arc::clone(&self.capture_counters),
+            interception: Arc::clone(&self.interception),
+            websocket: self.websocket,
+            streaming: self.streaming.clone(),
+            listeners: self.listeners.clone(),
+            own_traffic,
         }
     }
 

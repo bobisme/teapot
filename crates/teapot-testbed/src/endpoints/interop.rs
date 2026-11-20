@@ -271,6 +271,37 @@ fn poll(query: &str) -> Page {
     Page::html(html)
 }
 
+/// The longest idle page, and the default.
+pub const MAX_IDLE: Duration = Duration::from_secs(300);
+
+/// How long an idle page lasts by default.
+pub const DEFAULT_IDLE_MS: u64 = 60_000;
+
+/// `/interop/idle?ms=N`: a page that does nothing for `N` ms (at most
+/// [`MAX_IDLE`]) and then reports `idle:ok:N`. Its load event is held all that
+/// time by a chain of overlapping holds (each at most [`MAX_HOLD`]; the next
+/// one starts before the last ends, so the load event never fires between
+/// them): the page a headless browser keeps open while it is left alone
+/// (bn-2bfz measures the browser's own background requests with it).
+fn idle(query: &str) -> Page {
+    let Some(ms) = number(query, "ms", DEFAULT_IDLE_MS) else {
+        return Page::bad("ms is a number");
+    };
+    let ms = ms.min(u64::try_from(MAX_IDLE.as_millis()).unwrap_or(u64::MAX));
+    let hold = u64::try_from(MAX_HOLD.as_millis()).unwrap_or(u64::MAX);
+    let step = hold * 2 / 3;
+    let html = format!(
+        "<!doctype html><meta charset=utf-8><title>pending</title><body><script>\
+         const end={ms},began=Date.now();\
+         function add(){{const t=Date.now()-began;const f=document.createElement('iframe');\
+         f.style.display='none';f.src='{HOLD_PATH}?ms='+Math.max(0,Math.min({hold},end-t));\
+         document.body.appendChild(f);if(t+{hold}<end)setTimeout(add,{step});}}\
+         add();setTimeout(()=>{{document.title='idle:ok:'+end;}},Math.max(0,end-1000));\
+         </script>"
+    );
+    Page::html(html)
+}
+
 /// `/interop/hold?ms=N`: answers after `N` ms (at most [`MAX_HOLD`]).
 fn hold(query: &str) -> Page {
     let Some(ms) = number(query, "ms", DEFAULT_HOLD_MS) else {
@@ -301,6 +332,7 @@ pub fn render(path: &str, query: &str) -> Option<Page> {
         "/interop/altsvc" => altsvc(query),
         "/interop/webrtc" => webrtc(query),
         "/interop/poll" => poll(query),
+        "/interop/idle" => idle(query),
         HOLD_PATH => hold(query),
         _ => return None,
     })
@@ -356,6 +388,14 @@ mod tests {
         let hold = render(HOLD_PATH, "ms=999999").expect("hold");
         assert_eq!(hold.delay, MAX_HOLD);
         assert_eq!(render("/interop/nothing", ""), None);
+        let idle = text(&render("/interop/idle", "ms=90000").expect("idle"));
+        assert!(
+            idle.contains(HOLD_PATH) && idle.contains("const end=90000"),
+            "{idle}"
+        );
+        let capped = text(&render("/interop/idle", "ms=999999999").expect("idle"));
+        assert!(capped.contains("const end=300000"), "{capped}");
+        assert_eq!(render("/interop/idle", "ms=x").map(|p| p.status), Some(400));
     }
 
     #[test]

@@ -98,10 +98,16 @@ mod tests {
         let mut browser = Browser {
             path: Some("/opt/chrome/chrome".to_owned()),
             args: vec!["--lang=de".to_owned()],
+            ..Browser::default()
         };
         assert!(!is_approved(tmp.path(), "p1", &browser));
         approve(tmp.path(), "p1", &browser).expect("approve");
         assert!(is_approved(tmp.path(), "p1", &browser));
+        // bn-2bfz: refuse-own-traffic runs nothing; switching it keeps the
+        // approval.
+        browser.refuse_own_traffic = false;
+        assert!(is_approved(tmp.path(), "p1", &browser));
+        browser.refuse_own_traffic = true;
         assert!(!is_approved(tmp.path(), "p2", &browser), "per project");
         let file = path(tmp.path(), "p1");
         assert_eq!(

@@ -280,8 +280,8 @@ pub struct ProxyStatus {
     #[serde(default)]
     pub engine: Option<EngineInfo>,
     /// The engine's health snapshot (listener counters, flows, capture,
-    /// store writer, index backlog, pass, policy lock, process), when one
-    /// runs.
+    /// store writer, index backlog, pass, policy lock, browser listeners,
+    /// process), when one runs.
     #[serde(default)]
     pub health: Option<Value>,
 }
@@ -303,8 +303,9 @@ impl Command for ProxyStatusCommand {
          whether it is enforced and its policy locked) and its health: connections, flows \
          by outcome, upstream and TLS counters, capture state and the store writer's queue, \
          the disk budget, the full-text index backlog, the pass state, the policy lock, \
-         the `ignore-hosts` pass-through report (hosts switched, findings) and the \
-         process. With no engine running it says so and succeeds.",
+         the `ignore-hosts` pass-through report (hosts switched, findings), the \
+         `teapot browser` sessions' own listeners with the browser's own requests they \
+         refused, and the process. With no engine running it says so and succeeds.",
     )
     .examples(&[
         Example::new("Show the engine", "teapot proxy status"),

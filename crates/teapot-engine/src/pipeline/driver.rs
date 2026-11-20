@@ -776,6 +776,10 @@ impl Exchange {
     }
 
     fn refused(&mut self, refusal: &Refusal) {
+        for tag in &refusal.tags {
+            self.tag(tag);
+        }
+        self.flush_tags();
         let reply = local_reply::refused(&refusal.code, &refusal.message);
         self.reply_and_finish(&reply, FlowState::Error, Some(refusal.to_string()));
     }

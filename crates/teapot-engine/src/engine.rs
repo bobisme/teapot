@@ -49,7 +49,8 @@
 //! `ServerConfig::drain_timeout`; bn-e4pn) and remove its file, stop the
 //! runtime, release the lock.
 //!
-//! Owner: bn-1kw. Wiring calls added by bn-32s, bn-1du, bn-2rt, bn-3p1, bn-wzw.
+//! Owner: bn-1kw. Wiring calls added by bn-32s, bn-1du, bn-2rt, bn-3p1, bn-wzw,
+//! bn-2bfz (the browser sessions' listeners).
 
 use std::future::poll_fn;
 use std::io;
@@ -381,6 +382,8 @@ pub struct EngineCtx {
     /// The lock, the capture supervisor and the indexer (bn-6vy: `proxy
     /// capture resume`, the index backlog). Weak: only `run` keeps them.
     pub control: std::sync::Weak<crate::commands::proxy::EngineControl>,
+    /// The `teapot browser` sessions' own listeners (bn-2bfz).
+    pub browser: Arc<crate::browser::listener::BrowserListeners>,
 }
 
 /// The runtime handle the task counts of `proxy status` come from.
@@ -448,6 +451,7 @@ impl EngineCtx {
         health.pending.playpen_last_drops = self.playpen_last_drops;
         health.pending.pass = Some(pass_line(&self.gate));
         health.passthrough = Some(self.interception.passthrough().status());
+        health.browser = Some(self.browser.status());
         health.pending.index_backlog = self
             .control
             .upgrade()
@@ -794,6 +798,7 @@ pub fn run(
         control_socket: server.path().to_owned(),
         enforced: enforced.is_some(),
         control: Arc::downgrade(&control),
+        browser: Arc::default(),
     });
     let registry = Arc::new(crate::commands::engine_registry(&engine_ctx)?);
     // bn-2g9: the connector admits through the loop guard and the gate.
@@ -872,6 +877,13 @@ pub fn run(
         // notes/m1-region-overhead.md: a region per connection costs 54 %.
         regions: RegionMode::Shared,
     };
+    // bn-2bfz: `teapot browser` sessions open listeners like this one.
+    engine_ctx.browser.install(
+        Arc::clone(&conn_ctx),
+        bound.addr,
+        proxy.backlog,
+        serve_config,
+    );
     let control_stop = EngineShutdown::new();
     let gate_stop = EngineShutdown::new();
     let capture_stop = EngineShutdown::new();

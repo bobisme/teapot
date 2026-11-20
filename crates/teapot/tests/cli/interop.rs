@@ -617,15 +617,20 @@ fn under_enforcement_a_headed_browser_is_refused_and_a_headless_one_gets_every_f
         "--proxy-bypass-list=<-loopback>",
         "--disable-background-networking",
         "--disable-component-update",
-        "--disable-features=DnsOverHttps,OptimizationHints,MediaRouter,Translate,WebRtcHideLocalIpsWithMdns",
+        "--disable-features=DnsOverHttps,OptimizationHints,MediaRouter,Translate,WebRtcHideLocalIpsWithMdns,PreconnectToSearch,NetworkTimeServiceQuerying",
     ] {
         assert!(argv.lines().any(|l| l == flag), "{flag} not in {argv}");
     }
-    let proxy = format!(
+    // bn-2bfz: the session's own loopback listener, not the main one.
+    let main = format!(
         "--proxy-server=http://{}",
         engine["listener"].as_str().expect("listener")
     );
-    assert!(argv.lines().any(|l| l == proxy), "{proxy} not in {argv}");
+    assert!(
+        argv.lines()
+            .any(|l| l.starts_with("--proxy-server=http://127.0.0.1:") && l != main),
+        "no session listener in {argv}"
+    );
     assert!(
         !argv.lines().any(|l| l == "--no-sandbox"),
         "sandbox off: {argv}"

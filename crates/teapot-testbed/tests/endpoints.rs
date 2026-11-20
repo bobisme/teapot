@@ -440,6 +440,7 @@ fn catalogue() -> Vec<Case> {
             interop_bytes("/interop/webrtc", "stun=192.0.2.7:3478"),
         ),
         exact("/interop/poll", get("/interop/poll"), interop_bytes("/interop/poll", "")),
+        exact("/interop/idle", get("/interop/idle?ms=5"), interop_bytes("/interop/idle", "ms=5")),
         exact("/interop/hold", get("/interop/hold?ms=5"), interop_bytes("/interop/hold", "ms=5")),
         // Keep-alive: two requests on one connection, then a malformed head.
         exact(

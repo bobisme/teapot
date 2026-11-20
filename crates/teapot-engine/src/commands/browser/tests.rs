@@ -353,6 +353,7 @@ fn a_failed_page_load_is_an_error_naming_it() {
         sandbox: crate::browser::sandbox::report(vec![Renderer { pid: 2, seccomp: 2 }]),
         profile_removed: true,
         engine_started: false,
+        refused_own_traffic: 0,
     };
     let err = finish(Ok(closed.clone()), Vec::new()).expect_err("page error");
     assert_eq!(err.reason(), "page-load-failed");

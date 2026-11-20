@@ -76,7 +76,8 @@ pub struct BrowserLaunched {
     pub found_by: String,
     /// The throwaway profile directory (mode 0700), removed on exit.
     pub profile: String,
-    /// The proxy it uses, `http://address:port`.
+    /// The proxy it uses, `http://address:port`: the session's own loopback
+    /// listener, open while it runs.
     pub proxy: String,
     /// The base64 SHA-256 of the CA's public key, the only certificate pin
     /// the browser accepts besides its normal roots.
@@ -147,6 +148,11 @@ pub struct BrowserClosed {
     /// This command started the engine (and stopped it again).
     #[serde(default)]
     pub engine_started: bool,
+    /// Requests the browser made on its own (time checks, account checks,
+    /// updates) that its listener refused and recorded, tagged
+    /// `browser-own` (`[browser] refuse-own-traffic`).
+    #[serde(default)]
+    pub refused_own_traffic: u64,
 }
 
 /// `teapot browser`: launch a pre-configured browser.
@@ -164,10 +170,14 @@ impl Command for Browser {
     .about(
         "Starts the first stock Chromium, Chrome, Brave or Edge found (on PATH, then \
          Playwright's under ~/.cache/ms-playwright), or browser.path, with a throwaway \
-         profile under the cache directory, every request through the engine's proxy \
-         (loopback included), and the project's CA trusted by key pin for that profile only: \
+         profile under the cache directory, every request through a proxy listener of its \
+         own on loopback (loopback targets included; open while the browser runs, shown by \
+         proxy status), and the project's CA trusted by key pin for that profile only: \
          no system certificate install. Background traffic and WebRTC leaks are switched \
-         off. The browser's own sandbox always stays on; if it cannot start, nothing is \
+         off; what the browser still sends on its own (time checks, account checks, \
+         updates) is refused by its listener, recorded with the tag browser-own, and never \
+         sent, unless the pass lists the host (browser.refuse-own-traffic, on by default). \
+         The browser's own sandbox always stays on; if it cannot start, nothing is \
          launched. The engine starts the browser, so under enforcement it runs inside the \
          sandbox. Returns when the browser exits; the profile is then removed. With no \
          engine running, one is started for the browser and stopped afterwards. \
