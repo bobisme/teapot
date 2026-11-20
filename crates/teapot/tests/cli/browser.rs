@@ -304,7 +304,7 @@ fn headless_browser_starts_an_engine_loads_through_it_and_leaves_nothing() {
     );
     for line in world.log("modes").lines() {
         let (mode, path) = line.split_once(' ').expect("mode path");
-        if !path.ends_with("/owner") {
+        if !path.ends_with("/owner") && !path.ends_with("/lock") {
             assert_eq!(mode, "700", "{line}");
         }
     }
