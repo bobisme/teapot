@@ -146,9 +146,32 @@ struct Entry<S, M> {
 }
 
 struct State<S, M> {
+    /// Iterated in hash order, which varies between runs (`RandomState`,
+    /// and `TlsParams::config` comes from a process-wide counter), so every
+    /// path that closes several connections closes them in `seq` order
+    /// instead: the close order reaches the wire (bn-1fe's seed loop).
     by_key: HashMap<PoolKey, VecDeque<Entry<S, M>>>,
     total: usize,
     seq: u64,
+}
+
+impl<S, M> Drop for State<S, M> {
+    fn drop(&mut self) {
+        close_in_order(
+            self.by_key
+                .drain()
+                .flat_map(|(_, entries)| entries)
+                .collect(),
+        );
+    }
+}
+
+/// Closes `entries` oldest first (by `seq`), not in hash order.
+fn close_in_order<S, M>(mut entries: Vec<Entry<S, M>>) {
+    entries.sort_by_key(|e| e.seq);
+    for entry in entries {
+        drop(entry);
+    }
 }
 
 /// Idle upstream connections (see the module docs). `S` is the stream, `M`
@@ -217,7 +240,7 @@ impl<S, M> Pool<S, M> {
             state.total -= removed;
         }
         let n = dropped.len();
-        drop(dropped);
+        close_in_order(dropped);
         n
     }
 

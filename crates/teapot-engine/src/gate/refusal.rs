@@ -229,7 +229,12 @@ pub const fn hallpass_fix(code: hallpass::RefusalCode) -> Option<&'static str> {
 const fn teapot_fix(code: RefusalCode) -> Option<&'static str> {
     match code {
         RefusalCode::Pass(c) => hallpass_fix(c),
-        RefusalCode::NameUnreadable | RefusalCode::RequestUnreadable => None,
+        RefusalCode::NameUnreadable => Some(
+            "send each host name plainly: letters, digits, `-` and `_` in dot-separated labels, at most one trailing dot, a numeric port; teapot does not guess what an unreadable name means",
+        ),
+        RefusalCode::RequestUnreadable => {
+            Some("send one well-formed request line: `METHOD TARGET HTTP/1.1`")
+        }
         RefusalCode::NamesConflict(_) => {
             Some("send one host name: every Host header, the target and the server name must agree")
         }
