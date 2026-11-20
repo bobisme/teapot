@@ -55,6 +55,8 @@ pub const STDERR_TAIL: usize = 16 * 1024;
 
 /// How often the thread looks at the browser.
 const POLL: Duration = Duration::from_millis(50);
+/// How long an exited browser's stderr is waited for.
+const STDERR_DRAIN: Duration = Duration::from_secs(2);
 
 /// How long a headed browser's renderers are looked for.
 const SANDBOX_LOOK: Duration = Duration::from_secs(30);
@@ -233,6 +235,8 @@ struct Running {
     child: Child,
     cdp: Cdp,
     stderr: Arc<Mutex<Vec<u8>>>,
+    /// Set by the reader thread when the browser's stderr reached its end.
+    stderr_done: Arc<AtomicBool>,
     clock: SharedClock,
     status: Option<ExitStatus>,
 }
@@ -276,8 +280,10 @@ fn spawn(spec: &SessionSpec) -> Result<Running, LaunchError> {
     // the browser's exit closes the pipes.
     drop(command);
     let stderr = Arc::new(Mutex::new(Vec::new()));
+    let stderr_done = Arc::new(AtomicBool::new(false));
     if let Some(mut out) = child.stderr.take() {
         let tail = Arc::clone(&stderr);
+        let done = Arc::clone(&stderr_done);
         let _ = std::thread::Builder::new()
             .name("teapot-browser-stderr".to_owned())
             .spawn(move || {
@@ -288,12 +294,16 @@ fn spawn(spec: &SessionSpec) -> Result<Running, LaunchError> {
                     }
                     keep_tail(&tail, &buf[..n]);
                 }
+                done.store(true, Ordering::Release);
             });
+    } else {
+        stderr_done.store(true, Ordering::Release);
     }
     Ok(Running {
         child,
         cdp: Cdp::new(pipes.commands, pipes.messages, spec.clock.clone()),
         stderr,
+        stderr_done,
         clock: spec.clock.clone(),
         status: None,
     })
@@ -318,7 +328,16 @@ impl Running {
         self.child.id()
     }
 
+    /// What the browser wrote last. Once the browser has exited, this waits
+    /// (bounded: something it started may still hold the pipe) for the
+    /// reader to reach the end, so that its last words are not missed.
     fn stderr_text(&self) -> String {
+        if self.status.is_some() {
+            let until = self.clock.monotonic() + STDERR_DRAIN;
+            while !self.stderr_done.load(Ordering::Acquire) && self.clock.monotonic() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
         let tail = self.stderr.lock().unwrap_or_else(PoisonError::into_inner);
         String::from_utf8_lossy(&tail).trim().to_owned()
     }
