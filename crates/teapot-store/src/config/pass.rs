@@ -5,6 +5,7 @@
 //! path = "engagement.pass.toml"   # relative to the project directory
 //! relay = "allow"                 # or "block"
 //! required = false
+//! enforce = true                  # run the engine under playpen when it can
 //! ```
 //!
 //! - `path`: the attached hallpass pass (`teapot pass attach` writes it).
@@ -17,6 +18,10 @@
 //!   uses `block` whatever this says.
 //! - `required`: with no pass attached every traffic-sending path refuses
 //!   (plan 1.5 point 3). Default `false`: no pass is `unbound`.
+//! - `enforce`: `false` opts out of running the engine under playpen, as
+//!   `--no-enforce` does for one run (plan 1.5 point 4); unset or `true`
+//!   leaves the default (on when a pass is attached on Linux and `playpen
+//!   doctor` passes). `--enforce` overrides `false`. Added by bn-wzw.
 //!
 //! The engine reads this at start-up; the gate (`teapot_engine::gate`)
 //! applies it.
@@ -63,6 +68,9 @@ pub struct Pass {
     pub relay: Option<Relay>,
     /// Refuse traffic when no pass is attached; unset means `false`.
     pub required: Option<bool>,
+    /// `false` turns off running under playpen (bn-wzw); unset is the
+    /// default.
+    pub enforce: Option<bool>,
 }
 
 impl Section for Pass {
@@ -108,12 +116,14 @@ mod tests {
 
     #[test]
     fn every_key_is_read() {
-        let text = "[pass]\npath = \"p.pass.toml\"\nrelay = \"block\"\nrequired = true\n";
+        let text =
+            "[pass]\npath = \"p.pass.toml\"\nrelay = \"block\"\nrequired = true\nenforce = false\n";
         let config = Config::parse_with(Path::new("c.toml"), text, SECTIONS).expect("parse");
         let pass = config.section::<Pass>().expect("section");
         assert_eq!(pass.path.as_deref(), Some(Path::new("p.pass.toml")));
         assert_eq!(pass.relay(), Relay::Block);
         assert!(pass.required());
+        assert_eq!(pass.enforce, Some(false));
     }
 
     #[test]

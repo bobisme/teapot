@@ -1,2 +1,812 @@
 //! `--enforce` integration in an unprivileged lab namespace (bn-wzw); skipped
 //! where `unshare` or playpen is missing.
+//!
+//! Each test runs one enforced engine for real, as spike 5 did
+//! (`spikes/s5/lab.sh`, `lab-inner.sh`), and reaches nothing outside the
+//! machine:
+//!
+//! ```text
+//! host (this test)
+//!  └ unshare -Urn --kill-child sh lab.sh       a private network namespace:
+//!     │                                        dummy d0 10.99.0.1/24 (default
+//!     │                                        route), dummy d1 10.99.1.1/32
+//!     ├ origin role (10.99.1.1:8080)           the destination, on the second
+//!     │                                        interface: pasta copies every
+//!     │                                        address of d0 into the sandbox
+//!     └ unshare -U --map-user=UID launcher role   uid UID again (playpen
+//!        │                                        refuses root)
+//!        └ playpen run --pass ... --expose ... -- engine role
+//!                                              teapot's engine inside the sandbox
+//! ```
+//!
+//! The roles are this test binary run again with [`ROLE_ENV`] set and an
+//! `--exact` filter for an `#[ignore]`d entry point, which does nothing
+//! unless the variable names it. The launcher role uses
+//! `teapot_engine::enforce::launcher` exactly as `proxy start` (bn-6vy) will;
+//! the engine role runs `teapot_engine::engine::run` with
+//! `Enforced::inside`. Until bn-6vy lands there is no `teapot proxy start` to
+//! run instead.
+//!
+//! The pass lists two destinations, `origin` (10.99.1.1:8080) and `stray`
+//! (10.99.1.2:8080); playpen is started with `--only origin`, so the stray
+//! test's connect is one teapot's gate would allow and the sandbox refuses:
+//! the case `egress-blocked` exists for.
+//!
+//! Skips (printed, not failed) when: not Linux, no `XDG_RUNTIME_DIR`, no
+//! `unshare` or `ip`, unprivileged user namespaces refused, playpen not found
+//! (`TEAPOT_PLAYPEN` or `PATH`), too old, or `playpen doctor` failing. Hosted
+//! CI runners normally skip.
+//!
+//! Every wait has a hang guard of at least 30 s; no test asserts a wall-clock
+//! duration. Each test ends by checking that no process it started is left.
+
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::io::{Read as _, Write as _};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use teapot_api::registry::{ClientKind, CollectItems, Confirmation, Exit, Failure as _};
+use teapot_api::socket::dir::{ProjectKey, SocketPaths};
+use teapot_api::socket::discovery::{Discovered, DiscoveryConfig, LockHolder, discover};
+use teapot_core::dirs::Env;
+use teapot_engine::enforce::launcher::{
+    self, Choice, Decision, Launch, LaunchSpec, Playpen, SystemProbe,
+};
+use teapot_engine::enforce::report;
+use teapot_engine::enforce::shutdown::{ENFORCED_ENV, Enforced, window_end_exit};
+use teapot_engine::engine::{self, EngineOptions};
+use teapot_engine::upstream::egress::{EGRESS_BLOCKED, Egress, classify_io};
+use teapot_store::config::hosts::Hosts;
+use teapot_store::lock::EngineLock;
+use teapot_store::project::ProjectDir;
+use teapot_store::verify::{VerifyOptions, verify};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
+/// Set to `lab` in every process a lab run starts.
+const ROLE_ENV: &str = "TEAPOT_ENFORCE_TEST_ROLE";
+/// The scratch directory of one lab run.
+const DIR_ENV: &str = "TEAPOT_ENFORCE_TEST_DIR";
+/// What the engine role does once started.
+const SCENARIO_ENV: &str = "TEAPOT_ENFORCE_TEST_SCENARIO";
+
+const ORIGIN: &str = "10.99.1.1:8080";
+const STRAY: &str = "10.99.1.2:8080";
+
+/// Hang guard for one lab run (start, scenario, stop): far above the few
+/// seconds it takes, so a slow machine never trips it.
+const RUN_GUARD: Duration = Duration::from_secs(90);
+/// Hang guard for one file to appear.
+const STEP_GUARD: Duration = Duration::from_secs(45);
+
+// ---------------------------------------------------------------- the roles
+
+/// The scratch directory when this process is a role of a lab run. The
+/// `--exact` filter picks the role; [`ROLE_ENV`] (inherited through playpen,
+/// which keeps the environment) only says "a lab run started this".
+fn role() -> Option<PathBuf> {
+    (std::env::var_os(ROLE_ENV)? == "lab")
+        .then(|| std::env::var_os(DIR_ENV).map(PathBuf::from))
+        .flatten()
+}
+
+/// Writes `text` to `dir/name` through a temporary file, so a reader never
+/// sees half of it.
+fn publish(dir: &Path, name: &str, text: &str) {
+    let tmp = dir.join(format!(".{name}.tmp"));
+    std::fs::write(&tmp, text).expect("write");
+    std::fs::rename(&tmp, dir.join(name)).expect("rename");
+}
+
+/// The destination: a one-line HTTP server on 10.99.1.1:8080 in the lab
+/// namespace. Runs until the lab script kills it.
+#[test]
+#[ignore = "a role of the enforce lab tests, run by them"]
+fn role_origin() {
+    let Some(dir) = role() else { return };
+    let listener = TcpListener::bind(ORIGIN).expect("bind the origin");
+    publish(&dir, "origin.ready", "");
+    for conn in listener.incoming() {
+        let Ok(mut conn) = conn else { continue };
+        let mut head = Vec::new();
+        let mut buf = [0_u8; 1024];
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < 16 * 1024 {
+            match conn.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => head.extend_from_slice(&buf[..n]),
+            }
+        }
+        let _ = conn
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\norigin");
+    }
+}
+
+/// The launcher, in the lab namespace as the caller's uid: prepares and runs
+/// the enforced engine through `enforce::launcher`, then writes what came of
+/// it to `result.json`.
+#[test]
+#[ignore = "a role of the enforce lab tests, run by them"]
+fn role_launcher() {
+    let Some(dir) = role() else { return };
+    publish(&dir, "launcher.pid", &std::process::id().to_string());
+    let env = process_env();
+    let probe = SystemProbe::new(env.clone());
+    let result = match launcher::decide(
+        Choice {
+            flag: Some(true),
+            config: None,
+        },
+        true,
+        &env,
+        &probe,
+    ) {
+        Ok(Decision::Enforce(playpen)) => launch(&dir, &env, &playpen),
+        Ok(other) => json!({"error": format!("not enforced: {other:?}")}),
+        Err(e) => json!({"error": e.to_string(), "reason": e.reason()}),
+    };
+    publish(&dir, "result.json", &result.to_string());
+}
+
+fn launch(dir: &Path, env: &Env, playpen: &Playpen) -> Value {
+    let project = ProjectDir::new(dir.join("project"));
+    let pass = dir.join("lab.pass.toml");
+    let hosts = Hosts::try_from_pins([("origin.lab.test", vec!["10.99.1.1".parse().expect("ip")])])
+        .expect("hosts");
+    let exe = std::env::current_exe().expect("exe");
+    let command = role_command(&exe, "role_engine", dir);
+    let only = ["origin".to_owned()];
+    let spec = LaunchSpec {
+        project: &project,
+        pass: &pass,
+        only: &only,
+        hosts: &hosts,
+        display: false,
+        command: &command,
+        env,
+    };
+    let launch = match Launch::prepare(playpen, &spec) {
+        Ok(l) => l,
+        Err(e) => return json!({"error": e.to_string(), "reason": e.reason()}),
+    };
+    let socket_dir = launch.socket_dir().to_owned();
+    match launch.run() {
+        Ok(f) => json!({
+            "exit": f.exit.code(),
+            "reason": f.reason,
+            "stop_reason": f.stop_reason,
+            "lines": f.lines,
+            "drops": f.report.drops(),
+            "stopped_by_pass": f.report.stopped_by_pass,
+            "stopped_by_until": f.report.stopped_by_until,
+            "exit_code": f.report.exit_code,
+            "signal": f.report.signal,
+            "socket_dir": socket_dir,
+        }),
+        Err(e) => json!({
+            "error": e.to_string(),
+            "reason": e.reason(),
+            "exit": e.class().exit().code(),
+            "socket_dir": socket_dir,
+        }),
+    }
+}
+
+/// The engine, inside playpen.
+#[test]
+#[ignore = "a role of the enforce lab tests, run by them"]
+fn role_engine() {
+    let Some(dir) = role() else { return };
+    let scenario = std::env::var(SCENARIO_ENV).unwrap_or_default();
+    let env = process_env();
+    let pass = dir.join("lab.pass.toml");
+    let enforced = Enforced::inside(&env, Some(&pass))
+        .expect("enforced")
+        .expect("marker set");
+    let mut options = EngineOptions::new(ProjectDir::new(dir.join("project")), env);
+    options.log = None;
+    options.enforced = Some(enforced);
+    options.policy.pass = Some(pass);
+    options.policy.enforce = true;
+    let probe_dir = dir.clone();
+    let stopped = engine::run(options, move |started| {
+        publish(
+            &probe_dir,
+            "engine.ready",
+            &json!({
+                "socket": started.control_socket,
+                "listener": started.listener,
+                "pid": std::process::id(),
+            })
+            .to_string(),
+        );
+        let listener = started.listener;
+        let dir = probe_dir.clone();
+        std::thread::spawn(move || probe(&dir, &scenario, listener));
+    });
+    let (text, exit) = match stopped {
+        Ok(s) => (
+            json!({"self_stop": s.self_stop, "capture_error": s.capture_error}),
+            window_end_exit(s.self_stop.as_ref()).unwrap_or(Exit::Success),
+        ),
+        Err(e) => (json!({"error": e.to_string()}), Exit::System),
+    };
+    publish(&dir, "engine.stopped", &text.to_string());
+    // As `proxy start` will: 4 after the window-end self-stop.
+    std::process::exit(i32::from(exit.code()));
+}
+
+/// What the engine role does from inside once its engine runs.
+fn probe(dir: &Path, scenario: &str, listener: SocketAddr) {
+    match scenario {
+        // A request through teapot's own listener to the listed origin.
+        "clean" => {
+            let answer = (|| -> std::io::Result<String> {
+                let mut conn = TcpStream::connect(listener)?;
+                conn.set_read_timeout(Some(STEP_GUARD))?;
+                write!(
+                    conn,
+                    "GET http://{ORIGIN}/ HTTP/1.1\r\nHost: {ORIGIN}\r\nConnection: close\r\n\r\n"
+                )?;
+                let mut out = String::new();
+                conn.read_to_string(&mut out)?;
+                Ok(out)
+            })()
+            .unwrap_or_else(|e| format!("error: {e}"));
+            publish(dir, "probe.txt", &answer);
+        }
+        // A connect the pass allows and the sandbox (`--only origin`) does
+        // not, classified by teapot's own rule.
+        "stray" => {
+            let addr: SocketAddr = STRAY.parse().expect("addr");
+            let text = match TcpStream::connect_timeout(&addr, STEP_GUARD) {
+                Ok(_) => "connected".to_owned(),
+                Err(e) => match classify_io(&e, true) {
+                    Egress::Blocked => format!("{EGRESS_BLOCKED}: {e}"),
+                    other => format!("{other:?}: {e}"),
+                },
+            };
+            publish(dir, "probe.txt", &text);
+        }
+        // The engine dies without its shutdown.
+        "crash" => std::process::abort(),
+        _ => {}
+    }
+}
+
+/// This process's environment as the engine's [`Env`].
+fn process_env() -> Env {
+    std::env::vars_os().fold(Env::new(), |env, (k, v)| env.with(k, v))
+}
+
+/// The command line that runs `entry` of this binary in `dir`'s run. The
+/// trailing `dir` is a second test filter that matches nothing; it puts the
+/// scratch path in the command line so the leak check finds the process.
+fn role_command(exe: &Path, entry: &str, dir: &Path) -> Vec<OsString> {
+    vec![
+        exe.into(),
+        "--exact".into(),
+        format!("enforce::{entry}").into(),
+        "--ignored".into(),
+        "--nocapture".into(),
+        "--test-threads=1".into(),
+        dir.into(),
+    ]
+}
+
+// ------------------------------------------------------------- the harness
+
+/// Why the lab cannot run here, or `None` when it can.
+fn unavailable() -> Option<&'static str> {
+    static WHY: OnceLock<Option<String>> = OnceLock::new();
+    WHY.get_or_init(|| {
+        if !cfg!(target_os = "linux") {
+            return Some("not Linux".to_owned());
+        }
+        if std::env::var_os("XDG_RUNTIME_DIR").is_none_or(|d| !Path::new(&d).is_dir()) {
+            return Some("XDG_RUNTIME_DIR is not set to a directory".to_owned());
+        }
+        for tool in ["unshare", "ip", "sh"] {
+            if launcher::find_program(tool.as_ref(), std::env::var_os("PATH").as_deref()).is_none()
+            {
+                return Some(format!("{tool} is not in PATH"));
+            }
+        }
+        let userns = Command::new("unshare")
+            .args(["-Urn", "true"])
+            .stderr(Stdio::null())
+            .status();
+        if !userns.is_ok_and(|s| s.success()) {
+            return Some(
+                "unprivileged user and network namespaces are refused (unshare -Urn)".to_owned(),
+            );
+        }
+        let env = process_env();
+        let enforce = Choice {
+            flag: Some(true),
+            config: None,
+        };
+        match launcher::decide(enforce, true, &env, &SystemProbe::new(env.clone())) {
+            Ok(Decision::Enforce(p)) => {
+                eprintln!(
+                    "enforce lab: playpen {} at {}",
+                    p.version,
+                    p.program.display()
+                );
+                None
+            }
+            Ok(other) => Some(format!("{other:?}")),
+            Err(e) => Some(format!("{e} (fix: {})", e.fix().unwrap_or_default())),
+        }
+    })
+    .as_deref()
+}
+
+macro_rules! lab_or_skip {
+    () => {
+        if let Some(why) = unavailable() {
+            eprintln!("SKIP {}: {why}", module_path!());
+            return;
+        }
+    };
+}
+
+/// One lab run's scratch directory and processes.
+struct Lab {
+    dir: PathBuf,
+    child: Child,
+}
+
+fn stamp(at: OffsetDateTime) -> String {
+    at.replace_nanosecond(0)
+        .expect("ns")
+        .format(&Rfc3339)
+        .expect("format")
+}
+
+fn write_pass(dir: &Path, valid_until: OffsetDateTime, revoked: bool) {
+    let now = OffsetDateTime::now_utc();
+    let mut text = format!(
+        "format = 1\nid = \"teapot-enforce-lab\"\nname = \"teapot enforce lab\"\n\n[approval]\n\
+         owner = \"teapot tests (lab namespace only)\"\nreference = \"bn-wzw\"\n\
+         operator = \"teapot tests\"\nvalid_from = {}\nvalid_until = {}\nrevoked = {revoked}\n",
+        stamp(now - time::Duration::hours(1)),
+        stamp(valid_until),
+    );
+    if revoked {
+        text.push_str("revoked_reason = \"bn-wzw revocation test\"\n");
+    }
+    text.push_str(
+        "\n[[destination]]\nlabel = \"origin\"\naddress = \"10.99.1.1\"\nprotocol = \"tcp\"\nports = 8080\n\
+         \n[[destination]]\nlabel = \"stray\"\naddress = \"10.99.1.2\"\nprotocol = \"tcp\"\nports = 8080\n",
+    );
+    let path = dir.join("lab.pass.toml");
+    // Edited in place, as an owner would: same inode, mode kept.
+    std::fs::write(&path, text).expect("write pass");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+}
+
+fn id_of(flag: &str) -> String {
+    let out = Command::new("id").arg(flag).output().expect("id");
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+impl Lab {
+    /// Starts one lab run of `scenario` with a pass valid until
+    /// `valid_until`.
+    fn start(name: &str, scenario: &str, valid_until: OffsetDateTime) -> Self {
+        let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join("enforce-lab");
+        std::fs::create_dir_all(&base).expect("mkdir");
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("{name}-"))
+            .tempdir_in(&base)
+            .expect("tempdir")
+            .keep();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        write_pass(&dir, valid_until, false);
+        let exe = std::env::current_exe().expect("exe");
+        let quote = |args: Vec<OsString>| {
+            args.iter()
+                .map(|a| format!("'{}'", a.to_string_lossy().replace('\'', "'\\''")))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let origin = quote(role_command(&exe, "role_origin", &dir));
+        let launcher = quote(role_command(&exe, "role_launcher", &dir));
+        let (uid, gid) = (id_of("-u"), id_of("-g"));
+        let script = format!(
+            "set -eu\n\
+             ip link set lo up\n\
+             ip link add d0 type dummy\nip addr add 10.99.0.1/24 dev d0\nip link set d0 up\n\
+             ip link add d1 type dummy\nip addr add 10.99.1.1/32 dev d1\nip link set d1 up\n\
+             ip route add default via 10.99.0.254 dev d0 onlink\n\
+             {origin} > '{d}/origin.log' 2>&1 &\n\
+             opid=$!\n\
+             trap 'kill $opid 2>/dev/null; wait $opid 2>/dev/null || true' EXIT\n\
+             i=0; while [ ! -e '{d}/origin.ready' ] && [ $i -lt 450 ]; do sleep 0.1; i=$((i+1)); done\n\
+             unshare -U --map-user={uid} --map-group={gid} {launcher}\n",
+            d = dir.display(),
+        );
+        std::fs::write(dir.join("lab.sh"), script).expect("script");
+        let child = Command::new("unshare")
+            .current_dir(&dir)
+            .args(["-Urn", "--kill-child", "sh"])
+            .arg(dir.join("lab.sh"))
+            .env(ROLE_ENV, "lab")
+            .env(DIR_ENV, &dir)
+            .env(SCENARIO_ENV, scenario)
+            .env_remove(ENFORCED_ENV)
+            .env("XDG_DATA_HOME", dir.join("data"))
+            .env("XDG_STATE_HOME", dir.join("state"))
+            .env("XDG_CONFIG_HOME", dir.join("config"))
+            .stdin(Stdio::null())
+            .stdout(std::fs::File::create(dir.join("lab.out")).expect("log"))
+            .stderr(std::fs::File::create(dir.join("lab.err")).expect("log"))
+            .spawn()
+            .expect("unshare");
+        Self { dir, child }
+    }
+
+    fn project(&self) -> ProjectDir {
+        ProjectDir::new(self.dir.join("project"))
+    }
+
+    /// Waits for `name` to appear; panics with the logs after the guard.
+    fn wait_for(&mut self, name: &str) -> String {
+        let deadline = Instant::now() + STEP_GUARD;
+        loop {
+            if let Ok(text) = std::fs::read_to_string(self.dir.join(name)) {
+                return text;
+            }
+            if Instant::now() > deadline || self.child.try_wait().ok().flatten().is_some() {
+                // One last look: the run may have just written it.
+                if let Ok(text) = std::fs::read_to_string(self.dir.join(name)) {
+                    return text;
+                }
+                self.fail(&format!("{name} did not appear"));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn launcher_pid(&mut self) -> String {
+        self.wait_for("launcher.pid")
+    }
+
+    fn sigterm_launcher(&mut self) {
+        let pid = self.launcher_pid();
+        let status = Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .expect("kill");
+        assert!(status.success(), "kill -TERM {pid}");
+    }
+
+    /// Waits for the whole run to end, returns the launcher's result, and
+    /// checks that nothing of it is left: no process, no socket directory,
+    /// no held lock, and a project that passes verify.
+    fn finish(mut self) -> Value {
+        let deadline = Instant::now() + RUN_GUARD;
+        while self.child.try_wait().ok().flatten().is_none() {
+            if Instant::now() > deadline {
+                self.fail("the lab run did not end");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let text = std::fs::read_to_string(self.dir.join("result.json"))
+            .unwrap_or_else(|_| self.fail("the launcher wrote no result"));
+        let result: Value = serde_json::from_str(&text).expect("result JSON");
+        eprintln!("{}: {result:#}", self.dir.display());
+        self.assert_nothing_left(&result);
+        result
+    }
+
+    fn assert_nothing_left(&mut self, result: &Value) {
+        // Processes: everything this run started has the scratch path in its
+        // command line. playpen's teardown is quick; the guard is generous.
+        let deadline = Instant::now() + STEP_GUARD;
+        loop {
+            let left = processes_mentioning(&self.dir);
+            if left.is_empty() {
+                break;
+            }
+            if Instant::now() > deadline {
+                self.fail(&format!("processes left: {left:?}"));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if let Some(dir) = result["socket_dir"].as_str() {
+            assert!(
+                !Path::new(dir).exists(),
+                "socket directory {dir} left behind"
+            );
+        }
+        let project = self.project();
+        assert_eq!(
+            EngineLock::holder(&project.lock_path()).expect("lock"),
+            None,
+            "the engine lock is still held"
+        );
+        if project.exists() {
+            let report = verify(&project, &VerifyOptions::default(), &mut |_| {}).expect("verify");
+            assert!(report.is_clean(), "verify: {report:?}");
+        }
+    }
+
+    fn fail(&mut self, what: &str) -> ! {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        kill_processes_mentioning(&self.dir);
+        let mut logs = String::new();
+        for name in [
+            "lab.out",
+            "lab.err",
+            "origin.log",
+            "result.json",
+            "engine.stopped",
+        ] {
+            let text = std::fs::read_to_string(self.dir.join(name)).unwrap_or_default();
+            let _ = writeln!(logs, "--- {name}\n{text}");
+        }
+        panic!("{what} ({})\n{logs}", self.dir.display());
+    }
+}
+
+/// Live processes whose command line mentions `dir`.
+fn processes_mentioning(dir: &Path) -> Vec<(u32, String)> {
+    let needle = dir.to_string_lossy().into_owned();
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == std::process::id() {
+            continue;
+        }
+        let Ok(raw) = std::fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let cmdline = String::from_utf8_lossy(&raw).replace('\0', " ");
+        // A zombie has an empty command line; it is gone once reaped.
+        if cmdline.contains(&needle) {
+            found.push((pid, cmdline));
+        }
+    }
+    found
+}
+
+fn kill_processes_mentioning(dir: &Path) {
+    for (pid, _) in processes_mentioning(dir) {
+        let _ = Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status();
+    }
+}
+
+fn hour() -> OffsetDateTime {
+    OffsetDateTime::now_utc() + time::Duration::hours(1)
+}
+
+fn lines(result: &Value) -> String {
+    result["lines"].as_array().map_or_else(String::new, |l| {
+        l.iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
+}
+
+// ----------------------------------------------------------------- the tests
+
+/// A clean run: zero drops; a client outside attaches through the exposed
+/// socket; the directory is 0700 and holds only the 0600 socket; SIGTERM to
+/// the launcher reaches the engine through playpen and leaves a project that
+/// passes verify.
+#[test]
+fn clean_run_outside_client_socket_modes_and_sigterm() {
+    lab_or_skip!();
+    let mut lab = Lab::start("clean", "clean", hour());
+    let ready: Value = serde_json::from_str(&lab.wait_for("engine.ready")).expect("ready");
+    let socket = PathBuf::from(ready["socket"].as_str().expect("socket"));
+    let dir = socket.parent().expect("dir").to_owned();
+    let mode = |p: &Path| {
+        std::fs::symlink_metadata(p)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o7777
+    };
+    assert_eq!(mode(&dir), 0o700, "socket directory mode");
+    assert_eq!(mode(&socket), 0o600, "socket mode");
+    assert!(
+        std::fs::symlink_metadata(&socket)
+            .expect("meta")
+            .file_type()
+            .is_socket()
+    );
+    let entries: Vec<String> = std::fs::read_dir(&dir)
+        .expect("ls")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        entries,
+        ["control.sock"],
+        "the exposed directory holds only the socket"
+    );
+
+    // The outside client: discovery by project ID, as the CLI does.
+    let project = lab.project();
+    let holder = EngineLock::holder(&project.lock_path())
+        .expect("lock")
+        .unwrap_or_else(|| lab.fail("no engine holds the lock"));
+    let name = dir
+        .file_name()
+        .expect("name")
+        .to_string_lossy()
+        .into_owned();
+    let key = ProjectKey::parse(&name).expect("key");
+    let runtime = dir.parent().expect("runtime").to_owned();
+    let paths = SocketPaths::new(&runtime, &key).expect("paths");
+    let lock = project.lock_path();
+    let probe = || {
+        EngineLock::holder(&lock).map(|h| {
+            h.map(|h| LockHolder {
+                pid: h.pid,
+                instance: h.instance,
+            })
+        })
+    };
+    let found = discover(
+        &paths,
+        &key,
+        ClientKind::Cli,
+        probe,
+        &DiscoveryConfig::default(),
+    )
+    .unwrap_or_else(|e| lab.fail(&format!("discovery: {e}")));
+    let Discovered::Running(mut conn) = found else {
+        lab.fail("discovery says no engine runs");
+    };
+    assert_eq!(conn.welcome().instance, holder.instance);
+    let envelope = conn
+        .call(
+            "ca.show",
+            &json!({}),
+            Confirmation::None,
+            &mut CollectItems::default(),
+        )
+        .unwrap_or_else(|e| lab.fail(&format!("ca.show over the socket: {e}")));
+    assert_eq!(envelope.exit, Exit::Success);
+    drop(conn);
+
+    // Traffic through the engine to the listed origin.
+    let answer = lab.wait_for("probe.txt");
+    assert!(
+        answer.starts_with("HTTP/1.1 200") && answer.ends_with("origin"),
+        "{answer}"
+    );
+
+    lab.sigterm_launcher();
+    let result = lab.finish();
+    assert_eq!(result["exit"], 0, "{result}");
+    assert_eq!(result["drops"], 0, "a clean run drops nothing: {result}");
+    assert_eq!(
+        result["exit_code"], 0,
+        "the engine exited by itself, before any SIGKILL"
+    );
+    assert!(lines(&result).contains("no packets"), "{result}");
+}
+
+/// A connect teapot's gate allows (the pass lists 10.99.1.2) and the sandbox
+/// refuses (`--only origin`): teapot classifies it `egress-blocked`, and the
+/// drop list names it.
+#[test]
+fn stray_connect_is_egress_blocked_and_in_the_drop_list() {
+    lab_or_skip!();
+    let mut lab = Lab::start("stray", "stray", hour());
+    let project = lab.project();
+    let probe = lab.wait_for("probe.txt");
+    assert!(probe.starts_with(EGRESS_BLOCKED), "{probe}");
+    assert!(
+        probe.contains("os error 113"),
+        "EHOSTUNREACH expected: {probe}"
+    );
+    lab.sigterm_launcher();
+    let result = lab.finish();
+    assert_eq!(result["exit"], 0, "{result}");
+    assert!(result["drops"].as_u64().is_some_and(|d| d > 0), "{result}");
+    assert!(
+        lines(&result).contains("10.99.1.2 tcp port 8080"),
+        "{result}"
+    );
+    // Kept for `pass show` and the next engine's health snapshot.
+    assert!(report::last_drops(&project).is_some_and(|d| d > 0));
+}
+
+/// The owner revokes the pass while the engine runs: playpen's SIGTERM
+/// stops the engine cleanly (no SIGKILL), the reason is printed, teapot
+/// exits 4, and the project passes verify.
+#[test]
+fn revocation_stops_the_engine_with_the_reason() {
+    lab_or_skip!();
+    let mut lab = Lab::start("revoke", "wait", hour());
+    lab.wait_for("engine.ready");
+    write_pass(&lab.dir, hour(), true);
+    let result = lab.finish();
+    assert_eq!(result["exit"], 4, "{result}");
+    assert_eq!(result["stopped_by_pass"], true, "{result}");
+    assert_eq!(result["reason"], "pass-stopped-run", "{result}");
+    let reason = result["stop_reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("revoked"), "{result}");
+    assert!(
+        lines(&result).contains("stopped by the owner's pass"),
+        "{result}"
+    );
+    assert_eq!(
+        result["exit_code"], 0,
+        "the SIGTERM path finished before SIGKILL: {result}"
+    );
+}
+
+/// The window ends while the engine runs: teapot stops itself 2 s early,
+/// before playpen's SIGTERM, says why, exits 4 with `pass-window-ended`, and
+/// the project passes verify.
+#[test]
+fn window_end_teapot_stops_itself_first() {
+    lab_or_skip!();
+    // Enough for start-up on a slow machine; the self-stop is at -2 s.
+    let until = OffsetDateTime::now_utc() + time::Duration::seconds(12);
+    let mut lab = Lab::start("window", "wait", until);
+    let dir = lab.dir.clone();
+    lab.wait_for("engine.ready");
+    let result = lab.finish();
+    let stopped: Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.join("engine.stopped")).expect("engine.stopped"),
+    )
+    .expect("JSON");
+    let reason = stopped["self_stop"].as_str().unwrap_or_default();
+    assert!(reason.contains("stops itself 2 s early"), "{stopped}");
+    let err = std::fs::read_to_string(dir.join("lab.err")).unwrap_or_default();
+    assert!(
+        err.contains(&format!("teapot: {reason}")),
+        "the reason is printed: {err}"
+    );
+    assert_eq!(
+        result["stopped_by_until"], false,
+        "playpen's timer never fired: {result}"
+    );
+    assert_eq!(
+        result["exit_code"], 4,
+        "the engine's exit after its self-stop: {result}"
+    );
+    assert_eq!(result["exit"], 4, "{result}");
+    assert_eq!(result["reason"], "pass-window-ended", "{result}");
+    assert!(
+        lines(&result).contains("stopped by the owner's pass"),
+        "{result}"
+    );
+}
+
+/// The engine crashes: playpen reports the signal, teapot exits 2 and
+/// removes the socket the dead engine left, and the project passes verify.
+#[test]
+fn a_crashed_engine_leaves_no_socket_and_no_lock() {
+    lab_or_skip!();
+    let lab = Lab::start("crash", "crash", hour());
+    let result = lab.finish();
+    assert_eq!(result["exit"], 2, "{result}");
+    assert_eq!(result["signal"], 6, "{result}");
+    assert!(lines(&result).contains("killed by signal 6"), "{result}");
+}
