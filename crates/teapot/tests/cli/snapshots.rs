@@ -1,3 +1,7 @@
+// base blob: 1676f348d9c806ce5358207b8694d2b125a24fc1
+// side epoch blob: bc0a112cb72aa6fbc05ca71cc03aff27245e7fab
+// side bn-1w9 blob: 6808b0b5db4a5b341b934be9b0bffb7f38870b6c
+
 // base blob: 8f10e654ac2efc52f03c958e940c47a17633f1eb
 // side epoch blob: 1676f348d9c806ce5358207b8694d2b125a24fc1
 // side bn-pfv blob: 2d4eb7345056b3a544060eb0486f567d4af3973f
@@ -195,11 +199,11 @@ fn schema_names_the_nearest_command_and_lists_a_noun() {
         .iter()
         .map(|c| c["name"].as_str().expect("name"))
         .collect();
-    // M2 adds flows verbs; the M1 four stay first, in this order.
-    assert!(
-        names.starts_with(&["flows.list", "flows.show", "flows.tail", "flows.export"]),
-        "{names:?}"
-    );
+    // Every `flows` command, whichever bone added it: M2 adds more nouns' verbs.
+    assert!(names.iter().all(|n| n.starts_with("flows.")), "{names:?}");
+    for name in ["flows.list", "flows.show", "flows.tail", "flows.export"] {
+        assert!(names.contains(&name), "{name} is not listed: {names:?}");
+    }
     // Dotted names work too.
     assert_eq!(code(&teapot(&["schema", "flows.list"])), 0);
 }
@@ -560,6 +564,7 @@ fn real_output_validates_against_the_published_schema() {
     // bn-21q: flows replay.
     // bn-2tc: requests send.
     // bn-1w9: flows diff.
+    seen.case(&lab, &["flows", "diff", "1", "2"], &[0]);
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
     // bn-2us: rules add|list|remove|toggle.
     // bn-3g0: decode, encode.
@@ -681,6 +686,7 @@ const EXAMPLE_EXITS: &[(&str, i32)] = &[
     // bn-21q: flows replay.
     // bn-2tc: requests send.
     // bn-1w9: flows diff.
+    ("teapot flows diff 412 431", 1),
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
     // bn-2us: rules add|list|remove|toggle.
     // bn-3g0: decode, encode.
@@ -889,6 +895,7 @@ const SHOWS_CAPTURED: &[&str] = &[
     // bn-21q: flows replay.
     // bn-2tc: requests send.
     // bn-1w9: flows diff.
+    "flows.diff",
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
     // bn-2us: rules add|list|remove|toggle.
     // bn-3g0: decode, encode.

@@ -326,6 +326,14 @@ expression: pretty(&listing)
       "summary": "Lift a pass stop once the pass file is valid again"
     },
     {
+      "command": "flows diff",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "flows.diff",
+      "streaming": false,
+      "summary": "Compare two flows"
+    },
+    {
       "command": "decode",
       "destructive": 1,
       "effect": "read-only",

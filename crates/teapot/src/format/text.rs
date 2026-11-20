@@ -288,6 +288,24 @@ fn record(out: &mut String, map: &Map<String, Value>, style: &Style) {
         .into_iter()
         .filter(|k| map.contains_key(k))
         .collect();
+    // A record that shows one multi-line string (a command whose only column
+    // is its text, such as `flows diff`) prints that text alone, escaped in
+    // block mode, with no key line and no indent.
+    if let [only] = keys.as_slice()
+        && let Some(Value::String(s)) = map.get(only.as_str())
+        && s.contains('\n')
+    {
+        let body = if style.raw {
+            Cow::Borrowed(s.as_str())
+        } else {
+            escape_str(s, Mode::Block)
+        };
+        out.push_str(&body);
+        if !body.ends_with('\n') {
+            out.push('\n');
+        }
+        return;
+    }
     let width = keys.iter().map(|k| k.chars().count()).max().unwrap_or(0);
     for key in &keys {
         let raw = map.get(key.as_str()).unwrap_or(&Value::Null);

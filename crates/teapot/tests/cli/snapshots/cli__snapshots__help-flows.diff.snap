@@ -1,0 +1,50 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Compare two flows
+
+Usage: teapot flows diff [OPTIONS] <A> <B>
+
+Arguments:
+  <A>  The first flow: an ID, `@last` or `@-n`.
+  <B>  The second flow: an ID, `@last` or `@-n`.
+
+Options:
+      --context <CONTEXT>  Unchanged lines shown around each changed run of a text body, 0 to
+                           100. [default: 3]
+      --part <PART>        What the text shows: `all` (default), `request`, `response`,
+                           `headers` (both messages' start lines and headers) or `body`
+                           (both bodies). `--json` always carries the whole diff. [default: all] [possible values: all, request, response, headers, body]
+  -h, --help               Print help
+
+Global options: --project, --format/--json, --fields, --raw, --quiet and --no-color apply; the engine flags (--pass, --enforce, --lock-policy), --yes and --dry-run do not (see `teapot --help`).
+
+Compares two flows' requests and responses: status, start lines, headers (by name, case-insensitive), trailers and bodies. Bodies are compared decoded: JSON by path (key order and whitespace do not matter), text by line, anything else by length and hash. A body that was cut, interrupted or not stored is never called equal: the summary says which side and why. `--json` is the whole structured diff; text is the changes only, `-` for flow A and `+` for flow B. Text lines of a body diff come with `--context` unchanged lines around them. A body pair too different to line up is shown as one replaced block, and a long report ends with a line that says changes were left out. Captured data is escaped in text output unless the global --raw is given. Read-only; works with no engine running.
+
+Examples:
+  # A flow and its replay
+  teapot flows diff 412 431
+
+  # The two newest flows' responses
+  teapot flows diff @-2 @last --part response
+
+  # Headers only
+  teapot flows diff @-2 @last --part headers
+
+  # More lines around a text change
+  teapot flows diff @-2 @last --part body --context 10
+
+Agent workflow:
+  # Find the two flows
+  teapot flows list host:api.example.com --limit 2
+
+  # Compare it with the original
+  teapot flows diff 412 431 --json
+  {"diff":{"a":412,"b":431,"summary":{"status":"same","body_similarity":0.97,"identical":false,...},"request":{...},"response":{...},"text":"..."},"advice":[...]}
+
+  # Read one side in full
+  teapot flows show 431
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

@@ -1,0 +1,159 @@
+---
+source: crates/teapot/tests/cli/flows_diff.rs
+expression: value
+---
+{
+  "advice": [
+    {
+      "level": "info",
+      "message": "@-2 is flow 1",
+      "type": "resolved"
+    },
+    {
+      "level": "info",
+      "message": "@last is flow 2",
+      "type": "resolved"
+    },
+    {
+      "command": "teapot flows show 2",
+      "level": "info",
+      "message": "teapot flows show 2",
+      "type": "next"
+    }
+  ],
+  "diff": {
+    "a": 1,
+    "b": 2,
+    "request": {
+      "body": {
+        "a": {
+          "captured_len": 0,
+          "completeness": null,
+          "decode_note": null,
+          "decoded_len": null,
+          "hash": null,
+          "kind": null,
+          "present": false
+        },
+        "b": {
+          "captured_len": 0,
+          "completeness": null,
+          "decode_note": null,
+          "decoded_len": null,
+          "hash": null,
+          "kind": null,
+          "present": false
+        },
+        "detail": {
+          "type": "none"
+        },
+        "equality": "equal",
+        "incomplete": [],
+        "mode": "identical",
+        "similarity": 1.0,
+        "similarity_basis": "identical",
+        "steps": 0
+      },
+      "headers": {
+        "added": [],
+        "changed": [],
+        "order_changed": null,
+        "removed": []
+      },
+      "start_line": [],
+      "trailers": {
+        "added": [],
+        "changed": [],
+        "order_changed": null,
+        "removed": []
+      }
+    },
+    "response": {
+      "diff": {
+        "body": {
+          "a": {
+            "captured_len": 51,
+            "completeness": "complete",
+            "decode_note": null,
+            "decoded_len": 51,
+            "hash": null,
+            "kind": "json",
+            "present": true
+          },
+          "b": {
+            "captured_len": 52,
+            "completeness": "complete",
+            "decode_note": null,
+            "decoded_len": 52,
+            "hash": null,
+            "kind": "json",
+            "present": true
+          },
+          "detail": {
+            "changes": [
+              {
+                "after": "-1",
+                "before": "2",
+                "kind": "changed",
+                "path": "$.items[0].qty"
+              }
+            ],
+            "total_changes": 1,
+            "truncated": false,
+            "type": "json"
+          },
+          "equality": "different",
+          "incomplete": [],
+          "mode": "json",
+          "similarity": 0.8889,
+          "similarity_basis": "tokens",
+          "steps": 25
+        },
+        "headers": {
+          "added": [],
+          "changed": [],
+          "order_changed": null,
+          "removed": []
+        },
+        "start_line": [
+          {
+            "after": "500",
+            "before": "200",
+            "field": "status"
+          }
+        ],
+        "trailers": {
+          "added": [],
+          "changed": [],
+          "order_changed": null,
+          "removed": []
+        }
+      },
+      "presence": "both"
+    },
+    "summary": {
+      "body": "different",
+      "body_similarity": 0.8889,
+      "identical": false,
+      "incomplete": [],
+      "request_length": {
+        "a": null,
+        "b": null
+      },
+      "response_length": {
+        "a": 51,
+        "b": 52
+      },
+      "status": "changed",
+      "status_code": {
+        "a": 200,
+        "b": 500
+      },
+      "time_ms": {
+        "a": 83,
+        "b": 83
+      }
+    },
+    "text": "flows  1 2\nstatus  200 -> 500\nbody  different, similarity 0.89\nresponse-length  51 -> 52\ntime  83ms\nidentical  no\n== request ==\nsame\n== response ==\n~ status  200 -> 500\nbody (json)  1 changes\n~ $.items[0].qty  2 -> -1\n"
+  }
+}

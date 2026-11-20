@@ -1,0 +1,17 @@
+---
+source: crates/teapot/tests/cli/flows_diff.rs
+expression: text
+---
+flows  1 2
+status  200 -> 500
+body  different, similarity 0.89
+response-length  51 -> 52
+time  83ms
+identical  no
+== request ==
+same
+== response ==
+~ status  200 -> 500
+body (json)  1 changes
+~ $.items[0].qty  2 -> -1
+Next: teapot flows show 2

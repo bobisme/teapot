@@ -127,7 +127,7 @@ const ROW_FIELDS: &[&str] = &[
 
 // ---- Errors -------------------------------------------------------------------
 
-fn query_error(error: QueryError) -> CommandError {
+pub(super) fn query_error(error: QueryError) -> CommandError {
     match error {
         QueryError::BadCursor(_) => CommandError::usage("invalid-cursor", error.to_string())
             .with_fix("teapot flows list --json"),
@@ -146,7 +146,7 @@ fn query_error(error: QueryError) -> CommandError {
     }
 }
 
-fn selector_error(error: &SelectorError, verb: &str) -> CommandError {
+pub(super) fn selector_error(error: &SelectorError, verb: &str) -> CommandError {
     match error {
         SelectorError::Invalid(_) => CommandError::usage("invalid-selector", error.to_string())
             .with_fix(format!("teapot flows {verb} @last")),
@@ -160,13 +160,13 @@ fn selector_error(error: &SelectorError, verb: &str) -> CommandError {
     }
 }
 
-fn open_reader(ctx: &impl ProjectCtx) -> Result<FlowReader, CommandError> {
+pub(super) fn open_reader(ctx: &impl ProjectCtx) -> Result<FlowReader, CommandError> {
     let dir = existing(ctx)?;
     FlowReader::open(&dir).map_err(query_error)
 }
 
 /// Single-quotes `word` for a POSIX shell, unless it needs no quotes.
-fn shell_word(word: &str) -> String {
+pub(super) fn shell_word(word: &str) -> String {
     let plain = !word.is_empty()
         && word.bytes().all(|b| {
             b.is_ascii_alphanumeric()
