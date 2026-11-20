@@ -252,6 +252,30 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
         "originated traffic: scope and the pass decide, a unit is spent; it changes no pass, scope or policy",
     ),
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
+    (
+        "intercept.rules.add",
+        "pauses matching flows for a person or agent to decide; changes no pass, scope or what the proxy may reach",
+    ),
+    (
+        "intercept.rules.remove",
+        "stops pausing matching flows; changes no pass, scope or what the proxy may reach",
+    ),
+    (
+        "intercept.on",
+        "lets the intercept rules pause flows again; changes no pass, scope or what the proxy may reach",
+    ),
+    (
+        "intercept.off",
+        "stops all pausing; changes no pass, scope or what the proxy may reach",
+    ),
+    (
+        "intercept.queue.resume",
+        "lets a paused flow go on; an edited request is judged by the scope and the pass like any originated request",
+    ),
+    (
+        "intercept.queue.drop",
+        "drops a paused flow; it only narrows what is sent",
+    ),
     // bn-2us: rules add|list|remove|toggle|revoke (approve is in LOCKED).
     (
         "rules.add",

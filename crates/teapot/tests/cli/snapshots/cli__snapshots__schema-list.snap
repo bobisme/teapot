@@ -382,6 +382,86 @@ expression: pretty(&listing)
       "summary": "Compare two flows"
     },
     {
+      "command": "intercept rules add",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "intercept.rules.add",
+      "streaming": false,
+      "summary": "Pause flows that match a filter"
+    },
+    {
+      "command": "intercept rules list",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "intercept.rules.list",
+      "streaming": false,
+      "summary": "List the intercept rules"
+    },
+    {
+      "command": "intercept rules remove",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "intercept.rules.remove",
+      "streaming": false,
+      "summary": "Delete an intercept rule"
+    },
+    {
+      "command": "intercept on",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "intercept.on",
+      "streaming": false,
+      "summary": "Turn intercepting on"
+    },
+    {
+      "command": "intercept off",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "intercept.off",
+      "streaming": false,
+      "summary": "Turn intercepting off"
+    },
+    {
+      "command": "intercept status",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "intercept.status",
+      "streaming": false,
+      "summary": "Is intercepting on"
+    },
+    {
+      "command": "intercept queue list",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "intercept.queue.list",
+      "streaming": false,
+      "summary": "List the paused flows"
+    },
+    {
+      "command": "intercept queue show",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "intercept.queue.show",
+      "streaming": false,
+      "summary": "Read one paused flow"
+    },
+    {
+      "command": "intercept queue resume",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "intercept.queue.resume",
+      "streaming": false,
+      "summary": "Let a paused flow go on, edited or not"
+    },
+    {
+      "command": "intercept queue drop",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "intercept.queue.drop",
+      "streaming": false,
+      "summary": "Drop a paused flow"
+    },
+    {
       "command": "rules add",
       "destructive": 3,
       "effect": "mutating",

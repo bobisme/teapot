@@ -1,0 +1,271 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "InterceptRulesRemoveArgs": {
+        "description": "Arguments of `teapot intercept rules remove`.",
+        "properties": {
+          "rule": {
+            "description": "The rule: its number in `intercept rules list`, its name, or its\nfilter exactly as listed.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "rule"
+        ],
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/InterceptRulesRemoveArgs"
+  },
+  "command": "intercept rules remove",
+  "destructive": 1,
+  "effect": "mutating",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "description": "The command that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "intercept.rules.remove",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "InterceptDirection": {
+        "description": "Which message an intercept rule pauses (`config.toml` `direction`).",
+        "oneOf": [
+          {
+            "const": "request",
+            "description": "The request, before it is sent.",
+            "type": "string"
+          },
+          {
+            "const": "response",
+            "description": "The response, before the client gets it.",
+            "type": "string"
+          },
+          {
+            "const": "both",
+            "description": "Both.",
+            "type": "string"
+          }
+        ]
+      },
+      "InterceptRuleChange": {
+        "description": "One rule an `add` or `remove` looked at.",
+        "properties": {
+          "change": {
+            "description": "`added`, `already-present` (the same filter and direction is a rule\nalready; nothing was written) or `removed`.",
+            "type": "string"
+          },
+          "direction": {
+            "$ref": "#/$defs/InterceptDirection",
+            "description": "Which message it pauses."
+          },
+          "enabled": {
+            "description": "False for a rule switched off in `config.toml`.",
+            "type": "boolean"
+          },
+          "filter": {
+            "description": "Which flows it pauses; `in:scope` when none was given.",
+            "type": "string"
+          },
+          "n": {
+            "description": "Its place in `config.toml` (1 is the first); `rules remove` takes it.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "description": "Its name; a flow it pauses carries the tag `intercept:<name>`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "change",
+          "n",
+          "name",
+          "filter",
+          "direction",
+          "enabled"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "removed": {
+        "items": {
+          "$ref": "#/$defs/InterceptRuleChange"
+        },
+        "type": "array"
+      }
+    },
+    "required": [
+      "removed",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Delete an intercept rule"
+}

@@ -1,0 +1,12 @@
+---
+source: crates/teapot/tests/cli/intercept.rs
+expression: "w.text(&[\"intercept\", \"off\"], 0)"
+---
+active_rules  0
+change        disabled
+enabled       false
+on_timeout    forward
+paused        -
+rules         3
+timeout_secs  -
+Next: teapot intercept status

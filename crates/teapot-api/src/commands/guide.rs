@@ -121,6 +121,25 @@ pub const TOPICS: &[Topic] = &[
             step("Stop it", "teapot proxy stop"),
             // M2 (notes/m2-layout.md): one step per new command, under your slot; bn-1c0 regroups them.
             // bn-2bn: intercept.
+            step(
+                "Pause the requests to look at",
+                "teapot intercept rules add 'host:app.example.test method:POST'",
+            ),
+            step("Read the intercept rules", "teapot intercept rules list"),
+            step("Stop pausing on one", "teapot intercept rules remove 1"),
+            step("Is intercepting on", "teapot intercept status"),
+            step("Turn every intercept rule off", "teapot intercept off"),
+            step("And on again", "teapot intercept on"),
+            step(
+                "Wait for a paused flow",
+                "teapot intercept queue list --wait --json",
+            ),
+            step("Read it whole", "teapot intercept queue show 1 --json"),
+            step(
+                "Let it go, edited",
+                "teapot intercept queue resume 1 --set json:qty=-1",
+            ),
+            step("Or drop it", "teapot intercept queue drop 1"),
             // bn-2us: rules.
             step(
                 "Change traffic as it passes: add a header to one host's requests",

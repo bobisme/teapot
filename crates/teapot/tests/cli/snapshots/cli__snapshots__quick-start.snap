@@ -16,66 +16,76 @@ with the command that fixes them. Text ends with a `Next:` line.
 Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.
 
 Commands:
-  teapot browser               Launch a browser that uses the proxy and trusts the CA
-  teapot ca export             Export the CA certificate (and, level 3, its key)
-  teapot ca install            Print the steps that make browsers and the system trust the CA
-  teapot ca regenerate         Replace the CA with a new one (distrusts the old root)
-  teapot ca show               Show the CA: subject, fingerprints, validity and files
-  teapot clients attach        Register as an attached TUI for as long as this request runs
-  teapot clients list          List the attached TUIs and what each has selected
-  teapot clients select        Publish an attached client's selection, for @sel
-  teapot config get            Show one setting
-  teapot config list           List the settings in config.toml
-  teapot config path           Show where config.toml is
-  teapot config reload         Check config.toml after an edit
-  teapot config set            Set one setting in config.toml
-  teapot config unset          Remove one setting from config.toml
-  teapot decode                Decode text, detecting the encoding unless told
-  teapot doctor                Check the installation and say what is wrong
-  teapot encode                Encode text as base64, URL, hex or HTML
-  teapot flows delete          Delete flows and the bodies only they hold
-  teapot flows diff            Compare two flows
-  teapot flows export          Export flows as HAR, curl, HTTPie or raw
-  teapot flows import          Import a HAR file as flows
-  teapot flows list            List captured flows
-  teapot flows note            Set or clear a flow's note
-  teapot flows replay          Send a captured request again
-  teapot flows show            Show one flow
-  teapot flows tag             Add or remove tags on flows
-  teapot flows tail            Stream flows as they finish
-  teapot flows values          List the distinct tags, sessions or hosts
-  teapot guide                 Walk through a task, command by command
-  teapot hosts add             Pin a name to addresses
-  teapot hosts list            List pinned names
-  teapot hosts remove          Remove a pinned name
-  teapot hosts suggest         Suggest pins from the attached pass
-  teapot pass attach           Attach a hallpass pass to this project
-  teapot pass check            Ask whether the pass would allow a destination
-  teapot pass detach           Detach the pass from this project
-  teapot pass show             Show the attached pass and how teapot applies it
-  teapot projects backup       Copy the project, consistently, to a new directory
-  teapot projects init         Create a project in a directory
-  teapot projects list         List the projects on this machine
-  teapot projects remove       Delete the project's .teapot/ directory
-  teapot projects show         Show the project in use and its size
-  teapot projects verify       Check every reference and hash in the project
-  teapot proxy capture resume  Capture to the store again after capture failed
-  teapot proxy start           Run the engine headless; returns the running one if there is one
-  teapot proxy status          Show the running engine and its health counters
-  teapot proxy stop            Stop the running engine gracefully and wait until it is gone
-  teapot requests send         Send a new request
-  teapot resume                Lift a pass stop once the pass file is valid again
-  teapot rules add             Add a match-and-replace rule
-  teapot rules approve         Approve a map-local rule's file
-  teapot rules list            List the rules
-  teapot rules remove          Delete a rule
-  teapot rules revoke          Withdraw a map-local rule's approval
-  teapot rules toggle          Switch a rule off or on
-  teapot run                   Run a command with the proxy and CA variables set
-  teapot schema                Print the JSON schema of a command's arguments and result
-  teapot scope add             Put a host, origin or pattern in scope
-  teapot scope clear           Empty the scope
-  teapot scope list            List the scope
-  teapot scope remove          Take an entry out of scope
-  teapot stop                  Halt every job and all traffic teapot originates, now
-  teapot version               Show the version and build details for bug reports
+  teapot browser                 Launch a browser that uses the proxy and trusts the CA
+  teapot ca export               Export the CA certificate (and, level 3, its key)
+  teapot ca install              Print the steps that make browsers and the system trust the CA
+  teapot ca regenerate           Replace the CA with a new one (distrusts the old root)
+  teapot ca show                 Show the CA: subject, fingerprints, validity and files
+  teapot clients attach          Register as an attached TUI for as long as this request runs
+  teapot clients list            List the attached TUIs and what each has selected
+  teapot clients select          Publish an attached client's selection, for @sel
+  teapot config get              Show one setting
+  teapot config list             List the settings in config.toml
+  teapot config path             Show where config.toml is
+  teapot config reload           Check config.toml after an edit
+  teapot config set              Set one setting in config.toml
+  teapot config unset            Remove one setting from config.toml
+  teapot decode                  Decode text, detecting the encoding unless told
+  teapot doctor                  Check the installation and say what is wrong
+  teapot encode                  Encode text as base64, URL, hex or HTML
+  teapot flows delete            Delete flows and the bodies only they hold
+  teapot flows diff              Compare two flows
+  teapot flows export            Export flows as HAR, curl, HTTPie or raw
+  teapot flows import            Import a HAR file as flows
+  teapot flows list              List captured flows
+  teapot flows note              Set or clear a flow's note
+  teapot flows replay            Send a captured request again
+  teapot flows show              Show one flow
+  teapot flows tag               Add or remove tags on flows
+  teapot flows tail              Stream flows as they finish
+  teapot flows values            List the distinct tags, sessions or hosts
+  teapot guide                   Walk through a task, command by command
+  teapot hosts add               Pin a name to addresses
+  teapot hosts list              List pinned names
+  teapot hosts remove            Remove a pinned name
+  teapot hosts suggest           Suggest pins from the attached pass
+  teapot intercept off           Turn intercepting off
+  teapot intercept on            Turn intercepting on
+  teapot intercept queue drop    Drop a paused flow
+  teapot intercept queue list    List the paused flows
+  teapot intercept queue resume  Let a paused flow go on, edited or not
+  teapot intercept queue show    Read one paused flow
+  teapot intercept rules add     Pause flows that match a filter
+  teapot intercept rules list    List the intercept rules
+  teapot intercept rules remove  Delete an intercept rule
+  teapot intercept status        Is intercepting on
+  teapot pass attach             Attach a hallpass pass to this project
+  teapot pass check              Ask whether the pass would allow a destination
+  teapot pass detach             Detach the pass from this project
+  teapot pass show               Show the attached pass and how teapot applies it
+  teapot projects backup         Copy the project, consistently, to a new directory
+  teapot projects init           Create a project in a directory
+  teapot projects list           List the projects on this machine
+  teapot projects remove         Delete the project's .teapot/ directory
+  teapot projects show           Show the project in use and its size
+  teapot projects verify         Check every reference and hash in the project
+  teapot proxy capture resume    Capture to the store again after capture failed
+  teapot proxy start             Run the engine headless; returns the running one if there is one
+  teapot proxy status            Show the running engine and its health counters
+  teapot proxy stop              Stop the running engine gracefully and wait until it is gone
+  teapot requests send           Send a new request
+  teapot resume                  Lift a pass stop once the pass file is valid again
+  teapot rules add               Add a match-and-replace rule
+  teapot rules approve           Approve a map-local rule's file
+  teapot rules list              List the rules
+  teapot rules remove            Delete a rule
+  teapot rules revoke            Withdraw a map-local rule's approval
+  teapot rules toggle            Switch a rule off or on
+  teapot run                     Run a command with the proxy and CA variables set
+  teapot schema                  Print the JSON schema of a command's arguments and result
+  teapot scope add               Put a host, origin or pattern in scope
+  teapot scope clear             Empty the scope
+  teapot scope list              List the scope
+  teapot scope remove            Take an entry out of scope
+  teapot stop                    Halt every job and all traffic teapot originates, now
+  teapot version                 Show the version and build details for bug reports

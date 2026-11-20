@@ -1,0 +1,46 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Drop a paused flow
+
+Usage: teapot intercept queue drop [OPTIONS] <ID>
+
+Arguments:
+  <ID>  The paused flow's number in `intercept queue list` (`id`).
+
+Options:
+  -h, --help  Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Drops paused flow ID. A dropped request is never sent: its client gets a local 502 (`intercept-dropped`). A dropped response is never written: the client's connection closes. The flow is tagged `intercept-dropped`. Destructive level 1: it changes no stored data and the client may send again. A number that is not paused exits 1. Needs a running engine. Recorded in the audit log.
+
+Examples:
+  # Drop it
+  teapot intercept queue drop 1
+
+Agent workflow:
+  # See what is paused
+  teapot intercept queue list --json
+
+  # Drop one
+  teapot intercept queue drop 1 --json
+  {"dropped":{"id":1,"flow":412,"direction":"request","decision":"dropped",...},"advice":[...]}
+
+Changes state; needs a running engine.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

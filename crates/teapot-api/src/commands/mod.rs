@@ -106,6 +106,16 @@ pub const ALL: &[Describe] = &[
     // bn-1w9: flows diff.
     CommandInfo::of::<flows_diff::FlowsDiff>,
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
+    CommandInfo::of::<intercept::InterceptRulesAdd>,
+    CommandInfo::of::<intercept::InterceptRulesList>,
+    CommandInfo::of::<intercept::InterceptRulesRemove>,
+    CommandInfo::of::<intercept::InterceptOn>,
+    CommandInfo::of::<intercept::InterceptOff>,
+    CommandInfo::of::<intercept::InterceptStatusCommand>,
+    CommandInfo::of::<intercept::QueueList>,
+    CommandInfo::of::<intercept::QueueShow>,
+    CommandInfo::of::<intercept::QueueResume>,
+    CommandInfo::of::<intercept::QueueDrop>,
     // bn-2us: rules add|list|remove|toggle|approve|revoke.
     CommandInfo::of::<rules::RulesAdd>,
     CommandInfo::of::<rules::RulesList>,

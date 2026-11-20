@@ -129,6 +129,14 @@ pub const OFFLINE: &[Register<Offline>] = &[
     // bn-1w9: flows diff.
     Registry::register::<teapot_api::commands::flows_diff::FlowsDiff>,
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
+    Registry::register::<teapot_api::commands::intercept::InterceptRulesAdd>,
+    Registry::register::<teapot_api::commands::intercept::InterceptRulesList>,
+    Registry::register::<teapot_api::commands::intercept::InterceptRulesRemove>,
+    Registry::register::<teapot_api::commands::intercept::InterceptOn>,
+    Registry::register::<teapot_api::commands::intercept::InterceptOff>,
+    Registry::register::<teapot_api::commands::intercept::InterceptStatusCommand>,
+    Registry::register::<teapot_api::commands::intercept::QueueList>,
+    Registry::register::<teapot_api::commands::intercept::QueueShow>,
     // bn-2us: rules add|list|remove|toggle|approve|revoke.
     Registry::register::<teapot_api::commands::rules::RulesAdd>,
     Registry::register::<teapot_api::commands::rules::RulesList>,
@@ -218,6 +226,16 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     // bn-1w9: flows diff.
     Registry::register::<teapot_api::commands::flows_diff::FlowsDiff>,
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
+    Registry::register::<teapot_api::commands::intercept::InterceptRulesAdd>,
+    Registry::register::<teapot_api::commands::intercept::InterceptRulesList>,
+    Registry::register::<teapot_api::commands::intercept::InterceptRulesRemove>,
+    Registry::register::<teapot_api::commands::intercept::InterceptOn>,
+    Registry::register::<teapot_api::commands::intercept::InterceptOff>,
+    Registry::register::<teapot_api::commands::intercept::InterceptStatusCommand>,
+    Registry::register::<teapot_api::commands::intercept::QueueList>,
+    Registry::register::<teapot_api::commands::intercept::QueueShow>,
+    Registry::register::<teapot_api::commands::intercept::QueueResume>,
+    Registry::register::<teapot_api::commands::intercept::QueueDrop>,
     // bn-2us: rules add|list|remove|toggle|approve|revoke.
     Registry::register::<teapot_api::commands::rules::RulesAdd>,
     Registry::register::<teapot_api::commands::rules::RulesList>,

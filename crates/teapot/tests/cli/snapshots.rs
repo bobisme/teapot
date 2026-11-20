@@ -1,11 +1,3 @@
-// base blob: 1676f348d9c806ce5358207b8694d2b125a24fc1
-// side epoch blob: bc0a112cb72aa6fbc05ca71cc03aff27245e7fab
-// side bn-1w9 blob: 6808b0b5db4a5b341b934be9b0bffb7f38870b6c
-
-// base blob: 8f10e654ac2efc52f03c958e940c47a17633f1eb
-// side epoch blob: 1676f348d9c806ce5358207b8694d2b125a24fc1
-// side bn-pfv blob: 2d4eb7345056b3a544060eb0486f567d4af3973f
-
 //! insta snapshots of text and JSON output, every `--help` and every schema
 //! (bn-2nv), and the checks that keep the agent-facing surface honest.
 //!
@@ -404,6 +396,18 @@ const STRUCTURAL_ONLY: &[(&str, &str)] = &[
     ),
     // bn-1w9: flows diff.
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
+    (
+        "intercept.queue.show",
+        "succeeds only for a flow paused in a running engine; cli-tests/intercept.rs drives it and reads its JSON",
+    ),
+    (
+        "intercept.queue.resume",
+        "succeeds only for a flow paused in a running engine; cli-tests/intercept.rs drives it and reads its JSON",
+    ),
+    (
+        "intercept.queue.drop",
+        "succeeds only for a flow paused in a running engine; cli-tests/intercept.rs drives it and reads its JSON",
+    ),
     // bn-2us: rules add|list|remove|toggle.
     (
         "rules.approve",
@@ -610,6 +614,19 @@ fn real_output_validates_against_the_published_schema() {
     // bn-24ts: flows values.
     seen.case(&lab, &["flows", "values", "tag"], &[0]);
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
+    seen.case(&lab, &["intercept", "rules", "add", "method:POST"], &[0]);
+    seen.case(&lab, &["intercept", "rules", "add", "method:POST"], &[0]);
+    seen.case(&lab, &["intercept", "rules", "list"], &[0]);
+    seen.case(&lab, &["intercept", "off"], &[0]);
+    seen.case(&lab, &["intercept", "on"], &[0]);
+    seen.case(&lab, &["intercept", "status"], &[0]);
+    seen.case(&lab, &["intercept", "queue", "list"], &[0]);
+    seen.case(&lab, &["intercept", "queue", "list", "--wait"], &[2]);
+    seen.case(&lab, &["intercept", "queue", "show", "1"], &[2]);
+    seen.case(&lab, &["intercept", "queue", "resume", "1"], &[2]);
+    seen.case(&lab, &["intercept", "queue", "drop", "1"], &[2]);
+    seen.case(&lab, &["intercept", "rules", "remove", "1"], &[0]);
+    seen.case(&lab, &["intercept", "rules", "remove", "1"], &[1]);
     // bn-2us: rules add|list|remove|toggle.
     seen.case(
         &lab,
@@ -749,6 +766,18 @@ const NOT_RUN: &[(&str, &str)] = &[
     ("requests.send", "needs a running engine"),
     // bn-1w9: flows diff.
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
+    (
+        "intercept.queue.show",
+        "needs a flow paused in a running engine (cli-tests/intercept.rs)",
+    ),
+    (
+        "intercept.queue.resume",
+        "needs a flow paused in a running engine (cli-tests/intercept.rs)",
+    ),
+    (
+        "intercept.queue.drop",
+        "needs a flow paused in a running engine (cli-tests/intercept.rs)",
+    ),
     // bn-2us: rules add|list|remove|toggle.
     // bn-3g0: decode, encode.
     // bn-2p7: flows import.
@@ -799,6 +828,11 @@ const EXAMPLE_EXITS: &[(&str, i32)] = &[
     // bn-1w9: flows diff.
     ("teapot flows diff 412 431", 1),
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
+    // A scratch project has no intercept rule to remove, and no engine to wait in.
+    ("teapot intercept rules remove 1", 1),
+    ("teapot intercept rules remove intercept-1", 1),
+    ("teapot intercept rules remove 'method:POST'", 1),
+    ("teapot intercept queue list --wait --timeout 120 --json", 2),
     // bn-2us: rules add|list|remove|toggle.
     // Nothing is a rule in a scratch project, so there is nothing to remove or toggle.
     ("teapot rules remove 2", 1),
@@ -1029,6 +1063,10 @@ const SHOWS_CAPTURED: &[&str] = &[
     // bn-24ts: flows values.
     "flows.values",
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
+    "intercept.queue.list",
+    "intercept.queue.show",
+    "intercept.queue.resume",
+    "intercept.queue.drop",
     // bn-2us: rules add|list|remove|toggle.
     // bn-3g0: decode, encode.
     // bn-2p7: flows import.
@@ -1116,6 +1154,18 @@ const NO_CAPTURED: &[(&str, &str)] = &[
     // bn-2tc: requests send.
     // bn-1w9: flows diff.
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
+    (
+        "intercept.rules.add",
+        "the filter and name the caller typed",
+    ),
+    ("intercept.rules.list", "filters and names the caller wrote"),
+    (
+        "intercept.rules.remove",
+        "the filter and name the caller wrote",
+    ),
+    ("intercept.on", "the switch, its settings and counts"),
+    ("intercept.off", "the switch, its settings and counts"),
+    ("intercept.status", "the switch, its settings and counts"),
     // bn-2us: rules add|list|remove|toggle.
     (
         "rules.add",

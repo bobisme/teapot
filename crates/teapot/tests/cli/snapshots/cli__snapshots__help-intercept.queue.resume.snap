@@ -1,0 +1,76 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Let a paused flow go on, edited or not
+
+Usage: teapot intercept queue resume [OPTIONS] <ID>
+
+Arguments:
+  <ID>  The paused flow's number in `intercept queue list` (`id`).
+
+Options:
+      --body <TEXT|@FILE|->        A new body: text, `@FILE` (an absolute path) or `-` (standard input).
+      --header <'NAME: VALUE'>     A header, `'Name: value'`; replaces every header of that name,
+                                   `'Name:'` removes it. Repeatable.
+      --request <FILE|->           The whole edited request, start line, headers and body: a file or
+                                   `-` for standard input (the CLI reads it; over the control socket
+                                   this is the request text). `Content-Length` is corrected; `--set`,
+                                   `--header` and `--body` apply after it.
+      --set <LOCATION:PATH=VALUE>  An edit of the paused request, `LOCATION:PATH=VALUE`
+                                   (`json:items[0].qty=-1`). Repeatable; the locations are listed in the
+                                   description below.
+  -h, --help                       Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Lets paused flow ID go on. With no edit it goes on unchanged and stays a relayed request. With --set, --header, --body or --request the request is edited first: an edited request is teapot's own, so the scope and the pass judge it, and an edit that changes the destination (a new `Host`) spends one unit of the pass's `requests` ceiling while a content edit spends none. An edit aimed out of scope is refused with exit 4 before anything is sent, the error names the `teapot scope add` that fixes it, and the flow stays paused. --dry-run checks the edit and prints the request that would be sent, and leaves the flow paused. A paused response can be resumed unchanged only; an edit of it exits 1. A number that is not paused exits 1. Needs a running engine. Recorded in the audit log.
+
+--set LOCATION:PATH=VALUE edits the request (repeatable). Locations: json:items[0].qty=-1 (a value in a JSON body; the path must exist), json+:path=value (adds the last key), json-:path (removes it), form:name=value, query:name=value, cookie:name=value (added when absent), form-:name, query-:name, cookie-:name (remove one), path:=/v2/items, method:=PUT, header:Name=value. --header 'Name: value' replaces every header of that name; 'Name:' removes it. --body TEXT, @FILE or - replaces the body. Edits apply in this order: --request, --body, each --set, each --header.
+
+Examples:
+  # Let it go unchanged
+  teapot intercept queue resume 1
+
+  # Change one JSON value
+  teapot intercept queue resume 1 --set json:items[0].qty=-1
+
+  # Replace a header and the body
+  teapot intercept queue resume 1 --header 'X-Role: admin' --body '{}'
+
+  # Send an edited copy of the whole request
+  teapot intercept queue resume 1 --request edited.http
+
+  # Check an edit without sending
+  teapot intercept queue resume 1 --header 'Host: other.example.com' --dry-run
+
+Agent workflow:
+  # Wait for a paused flow
+  teapot intercept queue list --wait --json
+
+  # Check the edit first
+  teapot intercept queue resume 1 --set json:qty=-1 --dry-run --json
+  {"resumed":{"id":1,"flow":412,"direction":"request","decision":"would-send-edited","destination":"https://app.example.com:443","request":"POST /api/cart HTTP/1.1\r\n..."},"advice":[...]}
+
+  # Send it
+  teapot intercept queue resume 1 --set json:qty=-1 --json
+
+  # Read what came back
+  teapot flows show 412
+
+Changes state; needs a running engine.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

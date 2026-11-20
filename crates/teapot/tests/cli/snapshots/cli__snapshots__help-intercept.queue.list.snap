@@ -1,0 +1,53 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+List the paused flows
+
+Usage: teapot intercept queue list [OPTIONS]
+
+Options:
+      --timeout <SECS>  With `--wait`: give up after this many seconds (default 60, at most
+                        3600) and list nothing.
+      --wait            When nothing is paused, wait until a flow pauses (or `--timeout` runs
+                        out), then list. Needs a running engine.
+  -h, --help            Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Lists the flows the intercept rules paused, oldest first, with how long each has waited. `--wait` blocks until at least one flow is paused, then lists them: an agent's way to wait for traffic. A wait that runs out (`--timeout`) lists nothing, exits 0 and says so in the advice. With no engine running nothing can be paused: the list is empty, and `--wait` exits 2. Method, target and status are bytes a peer sent; text output escapes them. Read-only.
+
+Examples:
+  # What is paused
+  teapot intercept queue list
+
+  # Wait up to two minutes for a flow to pause
+  teapot intercept queue list --wait --timeout 120 --json
+
+Agent workflow:
+  # Wait for a paused flow
+  teapot intercept queue list --wait --json
+  {"queue":[{"id":1,"flow":412,"direction":"request","rule":"intercept-1","held_at":"2026-11-20T10:00:00Z","waited_secs":0,"method":"POST","destination":"https://app.example.com:443","target":"/api/cart","status":null}],"advice":[...]}
+
+  # Read it whole
+  teapot intercept queue show 1 --json
+
+  # Let it go with an edit
+  teapot intercept queue resume 1 --set json:qty=-1
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

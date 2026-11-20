@@ -1,0 +1,6 @@
+---
+source: crates/teapot/tests/cli/intercept.rs
+expression: "w.text(&[\"intercept\", \"queue\", \"list\"], 0)"
+---
+Note: no engine runs for this project, so nothing is paused
+Next: teapot proxy start
