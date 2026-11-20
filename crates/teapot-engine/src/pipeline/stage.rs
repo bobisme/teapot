@@ -246,12 +246,23 @@ pub struct RequestEdit<'a> {
     pub(crate) request: &'a mut Request,
     pub(crate) body: Option<&'a mut Option<Vec<u8>>>,
     pub(crate) destination: &'a mut Destination,
+    /// Where the request was going when it arrived, before any stage.
+    pub(crate) original: &'a Destination,
     pub(crate) tags: &'a mut Vec<String>,
     pub(crate) stream: Option<&'a mut bool>,
     pub(crate) facts: &'a ConnectionFacts,
 }
 
 impl RequestEdit<'_> {
+    /// True when a stage (this one or an earlier one) has sent the request
+    /// somewhere other than where it arrived going: what the pipeline records
+    /// as `EditScope::Destination`. A scope check of the edited request
+    /// judges it as it will be sent (`gate::pipeline::judged_facts`, bn-etr1).
+    #[must_use]
+    pub fn destination_moved(&self) -> bool {
+        *self.destination != *self.original
+    }
+
     /// The client connection's facts (`CONNECT` authority, client TLS):
     /// what a scope check of the request reads besides the request (bn-g4f).
     #[must_use]

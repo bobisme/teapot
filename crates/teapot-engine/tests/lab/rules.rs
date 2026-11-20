@@ -7,6 +7,11 @@
 //! layer, so every case also goes through the section's checks. Assertions
 //! about bytes read the virtual peers; about spending, the ledger itself; about
 //! recording, the flows as the store returns them (`FlowReader::get`).
+//!
+//! Every address also has an HTTPS peer on 443 (the origins' lab CA, which
+//! the connector trusts) and the client trusts teapot's minter, so a case can
+//! run inside an intercepted `CONNECT` tunnel ([`send_in_tls`]) and read the
+//! TLS server name each peer was sent.
 
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
@@ -20,6 +25,7 @@ use asupersync::Cx;
 use asupersync::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use asupersync::signal::ShutdownController;
 use asupersync::time::sleep;
+use asupersync::tls::TlsConnector;
 use hallpass::StateDir;
 use teapot_core::flow::{Flow, FlowId, Provenance};
 use teapot_core::scope::{Scope, ScopeEntry};
@@ -39,9 +45,11 @@ use teapot_engine::rules::map_local::{Disk, LocalFiles};
 use teapot_engine::rules::stage::{RULE_REFUSED_TAG, RulesStage};
 use teapot_engine::rules::{Disabled, DisabledWhy, LoadContext, RuleSet, Rules};
 use teapot_engine::stop::StopController;
+use teapot_engine::tls::client_config::{TrustSettings, UpstreamTls};
 use teapot_lab::clock::LabClock;
 use teapot_lab::driver::{Lab, name_task};
 use teapot_lab::peer::{HttpPeer, Peer};
+use teapot_lab::pki::{LabPki, Variant};
 use teapot_lab::resolver::{ScriptedResolver, Step};
 use teapot_lab::vnet::{NetStream, VirtualNet};
 use teapot_store::backup::GcGate;
@@ -91,19 +99,40 @@ fn scope(entries: &[&str]) -> Scope {
 
 // ---- the world ------------------------------------------------------------------
 
-/// A peer on every address a case could reach, so a wrong dial shows.
-fn world() -> (VirtualNet, ScriptedResolver) {
+/// TLS: teapot's CA (the minter, trusted by the test client) and the
+/// origins' CA (trusted by the connector), made at the lab clock's base date.
+struct Pki {
+    teapot: LabPki,
+    origin: LabPki,
+}
+
+impl Pki {
+    fn new(seed: u64) -> Self {
+        let clock = LabClock::default().shared();
+        Self {
+            teapot: LabPki::new(seed, clock.clone()).expect("teapot pki"),
+            origin: LabPki::new(seed + 1, clock).expect("origin pki"),
+        }
+    }
+}
+
+/// A peer on every address a case could reach (plain on 80, HTTPS with the
+/// host's own certificate on 443), so a wrong dial shows.
+fn world(pki: &Pki) -> (VirtualNet, ScriptedResolver) {
     let net = VirtualNet::new();
-    net.peer(sock(APP_IP, 80), Peer::http(HttpPeer::new().respond(OK)));
-    net.peer(
-        sock(STAGING_IP, 80),
-        Peer::http(HttpPeer::new().respond(STAGED)),
-    );
-    net.peer(
-        sock(OFFPASS_IP, 80),
-        Peer::http(HttpPeer::new().respond(OK)),
-    );
-    net.peer(sock(THIRD_IP, 80), Peer::http(HttpPeer::new().respond(OK)));
+    for (ip, name, answer) in [
+        (APP_IP, APP, OK),
+        (STAGING_IP, STAGING, STAGED),
+        (OFFPASS_IP, OFFPASS, OK),
+        (THIRD_IP, THIRD, OK),
+    ] {
+        net.peer(sock(ip, 80), Peer::http(HttpPeer::new().respond(answer)));
+        let acceptor = pki.origin.acceptor(name, Variant::Valid).expect("acceptor");
+        net.peer(
+            sock(ip, 443),
+            Peer::http(HttpPeer::new().respond(answer).tls(acceptor)),
+        );
+    }
     let ip = |s: &str| s.parse::<IpAddr>().expect("ip");
     let resolver = ScriptedResolver::new()
         .script(APP, [Step::answer([ip(APP_IP)])])
@@ -113,9 +142,10 @@ fn world() -> (VirtualNet, ScriptedResolver) {
     (net, resolver)
 }
 
-/// A pass listing the app and staging (no names, so scope is the name rule
-/// there), with a `requests` ceiling of 5: blocks of one unit (a tenth of
-/// what is left, at least one), so the ledger counts requests exactly.
+/// A pass listing the app and staging, each with its one name (so the
+/// address check asks about every wire name a request carries), with a
+/// `requests` ceiling of 5: blocks of one unit (a tenth of what is left, at
+/// least one), so the ledger counts requests exactly.
 fn pass_text() -> String {
     format!(
         r#"format = 1
@@ -134,13 +164,15 @@ revoked = false
 label = "app"
 address = "{APP_IP}"
 protocol = "tcp"
-ports = 80
+ports = [80, 443]
+names = ["{APP}"]
 
 [[destination]]
 label = "staging"
 address = "{STAGING_IP}"
 protocol = "tcp"
-ports = 80
+ports = [80, 443]
+names = ["{STAGING}"]
 
 [ceilings]
 requests = 5
@@ -282,11 +314,17 @@ impl Setup {
 struct Ctl {
     net: VirtualNet,
     rules: Rules,
+    /// Trusts teapot's minter, for HTTPS through an intercepted tunnel.
+    tls: rustls::ClientConfig,
 }
 
 impl Ctl {
     fn client(&self) -> NetStream {
         self.net.client(addr(PROXY)).expect("client")
+    }
+
+    fn connector(&self) -> TlsConnector {
+        TlsConnector::new(self.tls.clone())
     }
 }
 
@@ -323,7 +361,8 @@ where
     F: FnOnce(Cx, Ctl) -> Fut + Send + 'static,
     Fut: Future<Output = T> + Send + 'static,
 {
-    let (net, resolver) = world();
+    let pki = Pki::new(seed);
+    let (net, resolver) = world(&pki);
     let store = Store::start();
     let capture = Some(store.handle());
     let dir = tempfile::tempdir().expect("tempdir");
@@ -396,7 +435,10 @@ where
     let ctl = Ctl {
         net: net.clone(),
         rules,
+        tls: pki.teapot.client_config().expect("client config"),
     };
+    let minter = Arc::new(MinterSlot::new(pki.teapot.minter()));
+    let origin_root = pki.origin.root().cert_der().to_vec();
 
     let lab_net = net.clone();
     let lab_gate = Arc::clone(&gate);
@@ -411,7 +453,7 @@ where
             let main = net.listen(addr(PROXY));
             let mut ctx = ConnContext {
                 capture,
-                minter: Arc::new(MinterSlot::default()),
+                minter,
                 relay: RelayTimeouts {
                     upstream_response: Duration::from_secs(11),
                     upstream_idle: Duration::from_secs(13),
@@ -429,7 +471,16 @@ where
                     },
                 )
             }
-            .with_relay(RelayParts::new(Arc::clone(&lab_gate), vec![addr(PROXY)]));
+            .with_relay(RelayParts {
+                tls: Some(
+                    UpstreamTls::new(
+                        LabClock::default().shared(),
+                        &TrustSettings::only(vec![origin_root]),
+                    )
+                    .expect("upstream tls"),
+                ),
+                ..RelayParts::new(Arc::clone(&lab_gate), vec![addr(PROXY)])
+            });
             ctx.streaming.stages = installed_stages;
             if let Some(limit) = buffer_limit {
                 ctx.streaming.limits.buffer_limit = limit;
@@ -501,11 +552,14 @@ struct Reply {
 }
 
 impl Reply {
+    /// The refusal code: the `code:` line of a local reply, else the
+    /// `refused (CODE)` of the gate's request-level refusal.
     fn code(&self) -> Option<String> {
-        self.body
-            .lines()
-            .find_map(|l| l.strip_prefix("code: "))
-            .map(str::to_owned)
+        if let Some(code) = self.body.lines().find_map(|l| l.strip_prefix("code: ")) {
+            return Some(code.to_owned());
+        }
+        let (_, rest) = self.body.split_once("refused (")?;
+        rest.split_once(')').map(|(code, _)| code.to_owned())
     }
 }
 
@@ -565,6 +619,42 @@ fn post(host: &str, body: &str) -> Vec<u8> {
 async fn send(mut c: NetStream, bytes: &[u8]) -> Option<Reply> {
     c.write_all(bytes).await.expect("write");
     read_reply(&mut c).await
+}
+
+/// `CONNECT authority`, TLS with server name `sni` through teapot's leaf,
+/// then `request` on the TLS stream: the `CONNECT` status and the reply.
+async fn send_in_tls(
+    ctl: &Ctl,
+    authority: &str,
+    sni: &str,
+    request: &[u8],
+) -> (u16, Option<Reply>) {
+    let mut c = ctl.client();
+    let connect = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
+    c.write_all(connect.as_bytes()).await.expect("write");
+    let mut got = Vec::new();
+    let mut byte = [0_u8; 1];
+    while !got.ends_with(b"\r\n\r\n") {
+        match c.read(&mut byte).await {
+            Ok(1) => got.push(byte[0]),
+            _ => return (0, None),
+        }
+    }
+    let status = String::from_utf8_lossy(&got)
+        .split(' ')
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    if status != 200 {
+        return (status, None);
+    }
+    let mut tls = ctl
+        .connector()
+        .connect(sni, c)
+        .await
+        .expect("handshake with teapot's leaf");
+    tls.write_all(request).await.expect("write inside tls");
+    (status, read_reply(&mut tls).await)
 }
 
 #[track_caller]
@@ -885,6 +975,210 @@ to = "http://127.0.0.1:8080"
         1,
         "one flow: the proxy never reached itself"
     );
+}
+
+// ---- inside an intercepted tunnel (bn-etr1) ----------------------------------------
+//
+// Lead decision: the `CONNECT` authority and the client's TLS server name are
+// facts of the client-side connection. A request a stage moved is judged as
+// it will be sent; every other request keeps the rule that the tunnel's
+// names must agree with the request's.
+
+/// The flow a rule edited (the tunnel's own `CONNECT` flow carries no rule tag).
+fn edited<'a>(flows: &'a [Flow], rule: &str) -> &'a Flow {
+    flows
+        .iter()
+        .find(|f| has_tag(f, &format!("rule:{rule}")))
+        .unwrap_or_else(|| panic!("no flow for rule {rule}: {flows:?}"))
+}
+
+#[test]
+fn a_moved_request_inside_a_tunnel_reaches_the_new_host_with_its_server_name() {
+    // `map-remote`, and a `set-header` that changes `Host` (which moves the
+    // destination with it, notes/m2-rules.md).
+    let map_remote = r#"
+[[rules]]
+name = "move"
+kind = "map-remote"
+filter = "host:app.example.test"
+to = "https://staging.example.test"
+"#;
+    let rehost = r#"
+[[rules]]
+name = "move"
+kind = "set-header"
+filter = "host:app.example.test"
+header = "Host"
+value = "staging.example.test"
+"#;
+    for (seed, rules) in [(20, map_remote), (21, rehost)] {
+        let (ran, net) = run(
+            seed,
+            &Setup::bound(scope(&[APP, STAGING]), RelayPolicy::Block, rules),
+            |_cx, ctl| async move {
+                send_in_tls(&ctl, "app.example.test:443", APP, &get("/x", APP)).await
+            },
+        );
+        let (established, reply) = ran.out;
+        assert_eq!(established, 200, "seed {seed}");
+        assert_eq!(reply.expect("reply").body, "staged", "seed {seed}");
+        // The old host is never contacted; the new one gets its own name as
+        // the TLS server name and in `Host`.
+        assert_eq!(dials(&net), [sock(STAGING_IP, 443)], "seed {seed}");
+        net.assert_untouched(sock(APP_IP, 443));
+        let conns = net.handle(sock(STAGING_IP, 443)).connections();
+        assert_eq!(conns.len(), 1, "seed {seed}");
+        assert_eq!(conns[0].sni.as_deref(), Some(STAGING), "seed {seed}");
+        assert_eq!(conns[0].requests[0].host.as_deref(), Some(STAGING));
+        // A new request: one unit, in the ledger itself.
+        assert_eq!((ran.ledger, ran.handed), (1, 1), "seed {seed}");
+        let flow = edited(&ran.flows, "move");
+        assert_eq!(flow.provenance, Provenance::Originated);
+        assert!(has_tag(flow, EDITED_DESTINATION_TAG), "{flow:?}");
+        let to = flow.destination.as_ref().expect("destination");
+        assert_eq!(
+            (to.scheme.to_string(), to.host.as_str(), to.port),
+            ("https".to_owned(), STAGING, 443)
+        );
+        // The client side is recorded as it was: the tunnel was to the app.
+        assert_eq!(
+            flow.connection
+                .connect_authority
+                .as_ref()
+                .map(|a| a.as_bytes().to_vec()),
+            Some(b"app.example.test:443".to_vec())
+        );
+        assert_eq!(
+            flow.connection
+                .client_tls
+                .as_ref()
+                .and_then(|t| t.sni.as_deref()),
+            Some(APP)
+        );
+    }
+}
+
+#[test]
+fn a_moved_request_inside_a_tunnel_out_of_scope_or_off_pass_reaches_no_peer() {
+    // Out of scope: the stage refuses, naming the rule and the new host.
+    let rules = r#"
+[[rules]]
+name = "away"
+kind = "map-remote"
+filter = "host:app.example.test"
+to = "https://third.example.net"
+"#;
+    let (ran, net) = run(
+        22,
+        &Setup::bound(scope(&[APP]), RelayPolicy::Allow, rules),
+        |_cx, ctl| async move { send_in_tls(&ctl, "app.example.test:443", APP, &get("/", APP)).await },
+    );
+    let (established, reply) = ran.out;
+    assert_eq!(established, 200);
+    assert_refused(
+        reply.as_ref(),
+        "out-of-scope",
+        &["rule `away`", "teapot scope add third.example.net"],
+    );
+    net.assert_no_peer_reached();
+    assert_eq!(ran.handed, 0);
+
+    // In scope but not on the pass: the pass's address check refuses, even
+    // with `relay = "allow"` (an edited request is not relayed traffic).
+    let rules = r#"
+[[rules]]
+name = "off"
+kind = "map-remote"
+filter = "host:app.example.test"
+to = "https://offpass.example.test"
+"#;
+    let (ran, net) = run(
+        23,
+        &Setup::bound(scope(&[APP, OFFPASS]), RelayPolicy::Allow, rules),
+        |_cx, ctl| async move { send_in_tls(&ctl, "app.example.test:443", APP, &get("/", APP)).await },
+    );
+    let (established, reply) = ran.out;
+    assert_eq!(established, 200);
+    let reply = reply.expect("reply");
+    assert_eq!(reply.status, 403, "{reply:?}");
+    assert_eq!(reply.code().as_deref(), Some("address-not-listed"));
+    net.assert_no_peer_reached();
+    assert_eq!(edited(&ran.flows, "off").provenance, Provenance::Originated);
+}
+
+#[test]
+fn an_unedited_request_inside_a_tunnel_whose_host_disagrees_is_still_refused() {
+    // A rule set that does not touch this request: it is relayed, and the
+    // tunnel's names are names of the request.
+    let rules = r#"
+[[rules]]
+name = "elsewhere"
+kind = "map-remote"
+filter = "path:/never"
+to = "https://staging.example.test"
+"#;
+    for (seed, sni) in [(24, APP), (25, STAGING)] {
+        let (ran, net) = run(
+            seed,
+            &Setup::bound(scope(&[APP, STAGING]), RelayPolicy::Allow, rules),
+            move |_cx, ctl| async move {
+                send_in_tls(&ctl, "app.example.test:443", sni, &get("/", STAGING)).await
+            },
+        );
+        let (established, reply) = ran.out;
+        assert_eq!(established, 200, "seed {seed}");
+        assert_refused(reply.as_ref(), "host-disagrees", &[]);
+        net.assert_no_peer_reached();
+        assert!(
+            ran.flows
+                .iter()
+                .all(|f| f.provenance == Provenance::Relayed),
+            "{:?}",
+            ran.flows
+        );
+    }
+}
+
+#[test]
+fn a_content_only_edit_inside_a_tunnel_keeps_the_strict_rule() {
+    let rules = r#"
+[[rules]]
+name = "tag"
+kind = "set-header"
+header = "X-Tag"
+value = "1"
+"#;
+    // A `Host` that agrees with the tunnel: sent, to the tunnel's host.
+    let (ran, net) = run(
+        26,
+        &Setup::bound(scope(&[APP, STAGING]), RelayPolicy::Block, rules),
+        |_cx, ctl| async move { send_in_tls(&ctl, "app.example.test:443", APP, &get("/", APP)).await },
+    );
+    assert_eq!(ran.out.1.expect("reply").body, "ok");
+    let conns = net.handle(sock(APP_IP, 443)).connections();
+    assert_eq!(conns.len(), 1);
+    assert_eq!(conns[0].sni.as_deref(), Some(APP));
+    assert_eq!(
+        (ran.ledger, ran.handed),
+        (0, 0),
+        "a content edit spends nothing"
+    );
+    assert!(has_tag(edited(&ran.flows, "tag"), EDITED_CONTENT_TAG));
+
+    // A `Host` that disagrees with the tunnel: edited in content only, so
+    // the tunnel's names still count, and the request is refused.
+    let (ran, net) = run(
+        27,
+        &Setup::bound(scope(&[APP, STAGING]), RelayPolicy::Block, rules),
+        |_cx, ctl| async move {
+            send_in_tls(&ctl, "app.example.test:443", APP, &get("/", STAGING)).await
+        },
+    );
+    assert_refused(ran.out.1.as_ref(), "host-disagrees", &[]);
+    net.assert_no_peer_reached();
+    let flow = edited(&ran.flows, "tag");
+    assert!(has_tag(flow, EDITED_CONTENT_TAG) && !has_tag(flow, EDITED_DESTINATION_TAG));
+    assert_eq!((ran.ledger, ran.handed), (0, 0));
 }
 
 // ---- map-local --------------------------------------------------------------------

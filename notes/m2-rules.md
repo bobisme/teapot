@@ -14,8 +14,20 @@ If the owner prefers the other reading (a `Host` change is content only and the 
 
 As decided: the stage checks the edited request as originated traffic and answers with a local `403` naming the rule, the host and `teapot scope add <host>` (tag `rule-refused`). The check is on what would be sent, so a `map-remote` from an out-of-scope host to an in-scope one is allowed (the out-of-scope host is never contacted). Not yet tried against real browsing; record here if it gets in the way.
 
+## A moved request inside an intercepted tunnel (bn-etr1)
+
+Lead decision, 2026-11-20: the `CONNECT` authority and the client's TLS server name are facts of the client-side connection. They name what the client asked for, not what teapot sends.
+
+The rule, as the code applies it (`gate::pipeline::judged_facts`):
+
+- A request whose destination a stage moved (the pipeline recorded `EditScope::Destination`: the destination differs from the one the request arrived with; `map-remote`, a `Host`-changing header rule, an intercept edit of the host) is judged as it will be sent. The gate (`Gate::permit_for`: name conflicts, the pass, scope) and the rules stage's scope check read its request line, its `Host` headers and the new destination, and leave the tunnel's `CONNECT` authority and client server name out. The connector sends the new destination's name as the upstream TLS server name and verifies the certificate against it (`upstream::connector`, `Target::server_name`); that name is the destination, which scope and the pass check.
+- Every other request (unedited, or edited in content only) is judged as before: the tunnel's names are names of the request, and a `Host` that disagrees with them is refused (`host-disagrees`).
+
+Why it gives an unedited request nothing: the client-side names are dropped only on `EditScope::Destination`, which the pipeline records only from a stage's change of the destination (`body_phase::request_edit`), never from anything the client sends. The client facts recorded on the flow are unchanged. Dropped names never reach the wire: teapot ends the client's tunnel and TLS and opens its own connection, named for the new destination.
+
+Tested in `lab-tests/rules.rs`, the four `..._inside_a_tunnel_...` cases.
+
 ## Known limits
 
-- Inside an intercepted `CONNECT` tunnel, `map-remote` (or a `Host` change) is refused: the gate's name checks read the tunnel's `CONNECT` authority and the client's TLS server name as names of the request (`names::extract_names`), and those still name the old host. Relaxing that for edited requests is a gate change (bn-1xl / bn-3e1), not made here.
 - `replace` on a body with a `Content-Encoding` other than `identity` is skipped (tag `rule-skipped:<name>`): the rule would edit compressed bytes.
 - An edited relayed request is admitted as originated work (`WorkKind::Rule`) and its ticket is checked before every upstream write; waits on the peer are not yet cut by a stop (`Ticket::cut`), so a stop takes effect at the next write or when the exchange ends.

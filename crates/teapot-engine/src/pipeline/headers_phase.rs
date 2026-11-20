@@ -316,11 +316,13 @@ pub(crate) fn run_request_headers(
     facts: &ConnectionFacts,
 ) -> (StageOutcome, bool) {
     let mut stream = false;
+    let original = destination.clone();
     for stage in stages.request_order() {
         let mut edit = RequestEdit {
             request,
             body: None,
             destination,
+            original: &original,
             tags,
             stream: Some(&mut stream),
             facts,
