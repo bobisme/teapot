@@ -13,6 +13,9 @@
 //! - `Interrupted` is cancellation: the tunnel stops, never retries.
 //! - With no byte moving either way for the idle timeout (the `Cx` timer,
 //!   virtual in the lab) the tunnel ends.
+//! - When the gate revokes the tunnel's lease (the window ended, a pass
+//!   stop, a narrowing that removed it: `gate::lease`, bn-2iq) the tunnel
+//!   ends before another byte moves; the caller drops both streams.
 //!
 //! Owner: bn-3cn. Used by bn-1v0.
 
@@ -26,6 +29,7 @@ use asupersync::Cx;
 use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
 use teapot_core::flow::TunnelSummary;
 
+use crate::gate::{Lease, RevokeReason};
 use crate::stream::is_cancelled;
 
 /// Bytes moved per read.
@@ -44,6 +48,8 @@ pub enum TunnelEnd {
     IdleTimeout,
     /// The task was cancelled.
     Cancelled,
+    /// The pass gate revoked the tunnel's lease (bn-2iq).
+    Revoked(RevokeReason),
 }
 
 /// What a tunnel relayed and how it ended.
@@ -160,9 +166,15 @@ impl Pump {
     }
 }
 
-/// Relays between `client` and `server` until both directions end (module
-/// docs).
-pub async fn relay<C, U>(cx: &Cx, client: &mut C, server: &mut U, idle: Duration) -> TunnelReport
+/// Relays between `client` and `server` until both directions end or
+/// `lease` is revoked (module docs).
+pub async fn relay<C, U>(
+    cx: &Cx,
+    client: &mut C,
+    server: &mut U,
+    idle: Duration,
+    lease: &Lease,
+) -> TunnelReport
 where
     C: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
@@ -170,7 +182,12 @@ where
     let mut up = Pump::new();
     let mut down = Pump::new();
     let mut timer = pin!(asupersync::time::sleep(cx.now(), idle));
+    let mut revoked = pin!(lease.revoked(cx));
     let end = poll_fn(|task| {
+        // First, so that nothing moves once the lease is revoked.
+        if let Poll::Ready(r) = revoked.as_mut().poll(task) {
+            return Poll::Ready(TunnelEnd::Revoked(r.reason));
+        }
         let mut progressed = false;
         let up_state = up.poll(task, client, server, &mut progressed);
         if let Poll::Ready(Err((side, e))) = up_state {

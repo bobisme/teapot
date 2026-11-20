@@ -404,6 +404,8 @@ pub(super) struct Inner {
     pub(super) off_pass: AtomicU64,
     pub(super) questions: AtomicU64,
     pub(super) counters: OnceLock<Arc<Counters>>,
+    /// Long-lived connections the gate can end (bn-2iq, `super::lease`).
+    pub(super) leases: super::lease::LeaseTable,
 }
 
 /// The hallpass gate. Clone it freely; clones share state.
@@ -431,6 +433,7 @@ impl Gate {
                 off_pass: AtomicU64::new(0),
                 questions: AtomicU64::new(0),
                 counters: OnceLock::new(),
+                leases: super::lease::LeaseTable::default(),
             }),
         }
     }

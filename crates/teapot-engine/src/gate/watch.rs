@@ -21,7 +21,9 @@
 //!   anything, [`super::status::GateStatus::newer_pass_waiting`] says what
 //!   would change at the next start. [`Recheck::Applied`] carries the diff;
 //!   the caller then drops pooled connections the gate no longer admits with
-//!   [`Gate::flush_disallowed`] (also after a stop).
+//!   [`Gate::flush_disallowed`] (also after a stop). Live tunnels and
+//!   relays the change no longer allows are ended by the recheck itself
+//!   ([`Gate::sweep`], `super::lease`, bn-2iq).
 //!
 //! A stop latches until the pass is valid again (rechecks while stopped
 //! apply nothing) and the operator runs
@@ -83,10 +85,16 @@ impl Gate {
         };
         let loaded = hallpass::load(&path);
         let now = self.now();
-        match &mut *self.lock() {
+        let recheck = match &mut *self.lock() {
             State::Bound(bound) => bound.judge(loaded, now),
             _ => Recheck::Unchanged,
+        };
+        if recheck != Recheck::Unchanged {
+            // bn-2iq: long-lived connections the change no longer allows end
+            // now (`super::lease`).
+            self.sweep();
         }
+        recheck
     }
 
     /// `teapot resume`: lifts a latched pass stop once the pass on disk is

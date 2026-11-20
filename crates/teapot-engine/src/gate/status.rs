@@ -95,6 +95,9 @@ pub struct GateStatus {
     pub off_pass: u64,
     /// hallpass questions asked (one per distinct name per address).
     pub questions: u64,
+    /// Long-lived connections the gate closed, by reason tag
+    /// (`pass-window-ended`, `pass-stopped`, `pass-narrowed`; bn-2iq).
+    pub closed: BTreeMap<String, u64>,
 }
 
 impl Gate {
@@ -143,6 +146,7 @@ impl Gate {
             refusals,
             off_pass: self.inner.off_pass.load(Ordering::Relaxed),
             questions: self.inner.questions.load(Ordering::Relaxed),
+            closed: self.inner.leases.closed(),
         };
         match &*self.lock() {
             State::Unbound => {}

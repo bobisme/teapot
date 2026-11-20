@@ -180,6 +180,8 @@ pub const fn end_tag(end: TunnelEnd) -> &'static str {
         TunnelEnd::ClientFailed(_) => "tunnel-client-failed",
         TunnelEnd::ServerFailed(_) => "tunnel-server-failed",
         TunnelEnd::Cancelled => "tunnel-cancelled",
+        // bn-2iq: the gate's reason (`pass-window-ended`, ...).
+        TunnelEnd::Revoked(reason) => reason.tag(),
     }
 }
 

@@ -91,7 +91,7 @@ use crate::capture::flow::FlowCapture;
 use crate::clock::SharedClock;
 use crate::connect::{self, ConnectEnv, ConnectRequest, InnerConn, InnerHttp};
 use crate::dispatch::{ConnContext, ConnSettings, Ended, Failure, TimeoutKind};
-use crate::gate::{Gate, Permit};
+use crate::gate::{Gate, Lease, Permit, Revoked};
 use crate::obs::counters::{FlowOutcome, OpenGuard};
 use crate::obs::mask;
 use crate::pipeline::capture::CaptureEvent;
@@ -456,6 +456,9 @@ struct Leg<St> {
     broken: bool,
     /// Any response byte arrived.
     got_bytes: bool,
+    /// bn-2iq: ends the exchange (and a `101` relay) when the pass no longer
+    /// allows this connection (`gate::lease`).
+    lease: Lease,
     _open: OpenGuard,
 }
 
@@ -830,6 +833,9 @@ where
                 if !conn.record.reused {
                     ctx.counters.dial_started();
                 }
+                let lease = ctx
+                    .gate
+                    .lease(conn.addr(), Some(permit), host_name(&target.host));
                 let upstream = Upstream {
                     server_addr: conn.addr(),
                     server_tls: conn.record.tls.as_ref().and_then(TlsRecord::server_tls),
@@ -844,6 +850,7 @@ where
                     eof: false,
                     broken: false,
                     got_bytes: false,
+                    lease,
                     _open: ctx.counters.upstream_opened(),
                 });
                 fl.resp_since = self.cx.now();
@@ -972,15 +979,18 @@ where
                 wake_on_data: both,
                 ended: self.client_ended,
             };
-            let read = read_some(&mut leg.conn.stream, &mut chunk);
+            let read = leg
+                .lease
+                .cut(self.cx, read_some(&mut leg.conn.stream, &mut chunk));
             match watched(self.cx, watch, Some(limit), read).await {
-                Watched::Done(Ok(0)) => leg.eof = true,
-                Watched::Done(Ok(n)) => {
+                Watched::Done(Err(revoked)) => return self.revoked(fl, &revoked).await,
+                Watched::Done(Ok(Ok(0))) => leg.eof = true,
+                Watched::Done(Ok(Ok(n))) => {
                     leg.got_bytes = true;
                     leg.pending.extend_from_slice(&chunk[..n]);
                 }
-                Watched::Done(Err(e)) if is_cancelled(&e) => return Got::Cancelled,
-                Watched::Done(Err(_)) => {
+                Watched::Done(Ok(Err(e))) if is_cancelled(&e) => return Got::Cancelled,
+                Watched::Done(Ok(Err(_))) => {
                     leg.eof = true;
                     leg.broken = true;
                 }
@@ -1140,11 +1150,17 @@ where
             ended: self.client_ended,
         };
         let limit = self.ctx.relay.upstream_idle;
-        let write = write_all(&mut leg.conn.stream, bytes);
+        let write = leg
+            .lease
+            .cut(self.cx, write_all(&mut leg.conn.stream, bytes));
         match watched(self.cx, watch, Some(limit), write).await {
-            Watched::Done(Ok(())) | Watched::ClientData => Ok(None),
-            Watched::Done(Err(e)) if is_cancelled(&e) => Err(()),
-            Watched::Done(Err(_)) => {
+            Watched::Done(Err(revoked)) => match self.revoked(fl, &revoked).await {
+                Got::Input(input) => Ok(Some(input)),
+                _ => Err(()),
+            },
+            Watched::Done(Ok(Ok(()))) | Watched::ClientData => Ok(None),
+            Watched::Done(Ok(Err(e))) if is_cancelled(&e) => Err(()),
+            Watched::Done(Ok(Err(_))) => {
                 leg.eof = true;
                 leg.broken = true;
                 Ok(None)
@@ -1160,6 +1176,29 @@ where
                 Ok(Some(abort(&text, 504, "Gateway Timeout")))
             }
         }
+    }
+
+    /// bn-2iq: the gate revoked the upstream connection's lease. The flow is
+    /// tagged with the reason and the exchange aborted with the refusal (a
+    /// `403` when the client has received nothing yet); the connection
+    /// closes, dropping the upstream.
+    #[allow(
+        clippy::needless_pass_by_ref_mut,
+        reason = "`&self` held across the await would need the client stream to be `Sync`"
+    )]
+    async fn revoked(&mut self, fl: &mut Flight<D::Stream>, revoked: &Revoked) -> Got {
+        tracing::info!(connection = ?self.facts.id, reason = revoked.reason.tag(), "exchange ended by the pass gate");
+        if let Some(leg) = fl.leg.as_mut() {
+            leg.broken = true;
+            leg.eof = true;
+        }
+        let tag = CaptureEvent::Tag(revoked.reason.tag().to_owned());
+        Self::capture(self.cx, self.ctx.relay.capture_give_up, fl, tag).await;
+        fl.cause = Cause::Refused;
+        Got::Input(Input::Abort {
+            reason: revoked.message(),
+            reply: Some(local_reply::refusal(&revoked.refusal)),
+        })
     }
 
     /// Records one capture event, waiting at most the give-up time for room.
@@ -1299,6 +1338,7 @@ where
                 clock: self.ctx.clock.clone(),
                 give_up: self.ctx.relay.capture_give_up,
             },
+            &leg.lease,
         )
         .await;
         tracing::debug!(
@@ -1311,7 +1351,9 @@ where
             "upgraded connection ended"
         );
         match report.end {
-            WsEnd::Closed => Ended::Clean,
+            // bn-2iq: a revoked lease closes on purpose; the flow carries the
+            // reason tag.
+            WsEnd::Closed | WsEnd::Revoked(_) => Ended::Clean,
             WsEnd::ClientFailed(_) => Ended::ClientGone,
             WsEnd::ServerFailed(kind) => Ended::Failed(Failure::Upstream(format!(
                 "the upgraded connection to the server failed: {kind}"
@@ -1319,6 +1361,14 @@ where
             WsEnd::IdleTimeout => Ended::Timeout(TimeoutKind::Idle),
             WsEnd::Cancelled => Ended::Cancelled,
         }
+    }
+}
+
+/// The name a target was resolved from; `None` for an IP literal.
+const fn host_name(host: &WireHost) -> Option<&teapot_core::names::canonical::CanonicalName> {
+    match host {
+        WireHost::Name(name) => Some(name),
+        _ => None,
     }
 }
 
