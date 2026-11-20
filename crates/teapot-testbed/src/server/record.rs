@@ -44,6 +44,9 @@ pub struct ConnRecord {
     pub peer_closed: bool,
     /// The connection task has finished.
     pub ended: bool,
+    /// The ALPN protocol the TLS handshake settled on (`None` for plain
+    /// HTTP, a failed handshake, or no ALPN).
+    pub alpn: Option<String>,
 }
 
 /// Every connection the listeners sharing it accepted. Cloning shares the log.
@@ -78,6 +81,7 @@ impl Recorder {
             targets: Vec::new(),
             peer_closed: false,
             ended: false,
+            alpn: None,
         }));
         conns.push(Arc::clone(&record));
         drop(conns);
@@ -124,6 +128,10 @@ impl ConnHandle {
             r.targets.push(target);
         }
         drop(r);
+    }
+
+    pub(crate) fn alpn(&self, protocol: Option<&[u8]>) {
+        lock(&self.record).alpn = protocol.map(|p| String::from_utf8_lossy(p).into_owned());
     }
 
     pub(crate) fn end(&self) {

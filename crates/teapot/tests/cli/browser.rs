@@ -284,7 +284,8 @@ fn headless_browser_starts_an_engine_loads_through_it_and_leaves_nothing() {
         "--disable-features=DnsOverHttps,OptimizationHints,MediaRouter,Translate,WebRtcHideLocalIpsWithMdns".to_owned(),
         "--headless=new".to_owned(),
         "--disable-gpu".to_owned(),
-        "https://fake.test/".to_owned(),
+        // The page is loaded over CDP, not from the command line (bn-3mn).
+        "about:blank".to_owned(),
     ]
     .into();
     assert_eq!(argv[1..], expected[..]);

@@ -315,7 +315,15 @@ fn urls_and_headless_are_checked() {
         "no-display"
     );
     assert!(check_display(&env, true, true).is_ok());
-    assert!(check_display(&env.with("DISPLAY", ":0"), false, false).is_ok());
+    assert!(check_display(&env.clone().with("DISPLAY", ":0"), false, false).is_ok());
+    // Under enforcement the inherited DISPLAY names a socket the sandbox
+    // cannot reach (bn-3mn).
+    for display in [("DISPLAY", ":0"), ("WAYLAND_DISPLAY", "wayland-1")] {
+        let error = check_display(&env.clone().with(display.0, display.1), false, true)
+            .expect_err("headed under enforcement");
+        assert_eq!(error.reason(), "no-display");
+        assert!(error.to_string().contains("playpen"), "{error}");
+    }
 }
 
 #[test]

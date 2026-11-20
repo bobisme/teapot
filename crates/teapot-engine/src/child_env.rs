@@ -12,6 +12,7 @@
 //! | `CURL_CA_BUNDLE` | the CA PEM | the curl tool, whatever TLS library it is built with |
 //! | `REQUESTS_CA_BUNDLE` | the CA PEM | Python `requests` and pip, which use certifi and ignore `SSL_CERT_FILE` |
 //! | `NODE_EXTRA_CA_CERTS` | the CA PEM | Node, added to its bundled roots (Node ignores `SSL_CERT_FILE`) |
+//! | `NODE_USE_ENV_PROXY` | `1` | Node 24.5 and later: without it Node's own `fetch`, `http` and `https` ignore the proxy variables and connect directly (bn-3mn, checked with Node 24.21); older Node ignores it |
 //!
 //! `NO_PROXY` and `no_proxy` are removed, so a list the user keeps for other
 //! work does not send this command's traffic around the proxy; loopback
@@ -50,6 +51,13 @@ pub const CA_VARS: &[(&str, &str)] = &[
     ("NODE_EXTRA_CA_CERTS", "Node"),
 ];
 
+/// Variables with a fixed value, and who reads them.
+pub const FIXED_VARS: &[(&str, &str, &str)] = &[(
+    "NODE_USE_ENV_PROXY",
+    "1",
+    "Node 24.5+: its fetch, http and https use the proxy variables",
+)];
+
 /// Removed for the child: an exclusion list would bypass the proxy.
 pub const REMOVED: &[&str] = &["NO_PROXY", "no_proxy"];
 
@@ -63,6 +71,11 @@ pub fn set_for(listener: SocketAddr, ca_file: &Path) -> Vec<EnvVar> {
         .iter()
         .map(|(name, why)| (name, proxy.clone(), why))
         .chain(CA_VARS.iter().map(|(name, why)| (name, ca.clone(), why)))
+        .chain(
+            FIXED_VARS
+                .iter()
+                .map(|(name, value, why)| (name, (*value).to_owned(), why)),
+        )
         .map(|(name, value, why)| EnvVar {
             name: (*name).to_owned(),
             value,
@@ -102,6 +115,7 @@ mod tests {
                 ("CURL_CA_BUNDLE", "/data/teapot/ca/teapot-ca.pem"),
                 ("REQUESTS_CA_BUNDLE", "/data/teapot/ca/teapot-ca.pem"),
                 ("NODE_EXTRA_CA_CERTS", "/data/teapot/ca/teapot-ca.pem"),
+                ("NODE_USE_ENV_PROXY", "1"),
             ]
         );
         assert!(vars.iter().all(|v| !v.why.is_empty()));

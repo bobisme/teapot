@@ -33,6 +33,10 @@ pub struct Options {
     pub key_alg: KeyAlg,
     /// Runtime worker threads.
     pub workers: usize,
+    /// The TLS listeners offer `h2` before `http/1.1` (ALPN). The testbed
+    /// still speaks HTTP/1 only: this checks that a client does not pick
+    /// `h2` (see [`super::ConnRecord::alpn`]).
+    pub offer_h2: bool,
 }
 
 impl Default for Options {
@@ -44,6 +48,7 @@ impl Default for Options {
             tls_port: 0,
             key_alg: KeyAlg::default(),
             workers: 2,
+            offer_h2: false,
         }
     }
 }
@@ -128,7 +133,11 @@ impl Testbed {
             ca_der,
             ca_pem,
             ..
-        } = tls::mint(options.key_alg)?;
+        } = if options.offer_h2 {
+            tls::mint_offering(options.key_alg, &[tls::H2, tls::HTTP1])?
+        } else {
+            tls::mint(options.key_alg)?
+        };
         let recorder = Recorder::new();
         // Thread names are at most 15 bytes on Linux; "tb12345-" leaves room for
         // the runtime's worker suffix.
