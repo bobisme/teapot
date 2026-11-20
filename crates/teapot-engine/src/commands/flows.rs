@@ -89,7 +89,7 @@ use teapot_store::query::{
     BodyRead, Cursor, Decoding, FlowReader, ListOptions, MAX_BODY_READ, QueryError, ScanLimits,
     SortKey, Stop, Summary,
 };
-use teapot_store::queue::{CommitMark, CommitWatch, MarkState, Sender};
+use teapot_store::queue::{CommitMark, CommitWatch, Sender};
 use teapot_store::record::MessageKind;
 use teapot_store::selector::{self, Selector, SelectorError};
 use time::format_description::well_known::Rfc3339;
@@ -2065,7 +2065,7 @@ async fn tail_engine(
 ) -> Result<Reply<TailEnd>, CommandError> {
     tail_live(
         &ctx.bus,
-        ctx.capture.audit_sender(),
+        ctx.capture.commit_senders(),
         &ctx.project,
         Some(ctx.scope.current()),
         args,
@@ -2074,8 +2074,9 @@ async fn tail_engine(
     .await
 }
 
-/// `flows tail` against a live bus and the store `writer` fills (`None`
-/// while capture is off), answering `in:scope` from `scope`.
+/// `flows tail` against a live bus and the store `writers` fill (none when
+/// no writer exists; several while a failed or replaced writer still commits
+/// its last batch, bn-hg6e), answering `in:scope` from `scope`.
 ///
 /// It subscribes first, so every flow event published from then on reaches
 /// it. A flow that finished just before had its events published to nobody
@@ -2086,9 +2087,13 @@ async fn tail_engine(
 /// subscribed is committed ([`committed_so_far`], at most one batch window);
 /// flows queued after that point are published after the subscription. A
 /// flow seen both ways is sent once.
+///
+/// Without `--since` there is no replay, by design: the tail follows flows
+/// that finish after it subscribed, and a flow that finished a moment before
+/// is not sent (use `--since` to include it).
 async fn tail_live(
     bus: &EventBus,
-    writer: Option<Sender>,
+    writers: Vec<Sender>,
     project: &ProjectDir,
     scope: Option<Arc<Scope>>,
     args: FlowsTailArgs,
@@ -2096,10 +2101,10 @@ async fn tail_live(
 ) -> Result<Reply<TailEnd>, CommandError> {
     let (filter, since) = tail_args(&args)?;
     let mut subscription = bus.subscribe();
-    if since.is_some()
-        && let Some(writer) = writer
-    {
-        committed_so_far(&writer).await;
+    if since.is_some() {
+        for writer in &writers {
+            committed_so_far(writer).await;
+        }
     }
     let mut reader = FlowReader::open(project).map_err(query_error)?;
     // bn-3hf: `in:scope` answers from the scope the engine enforces. A scope
@@ -2111,9 +2116,11 @@ async fn tail_live(
 }
 
 /// Waits until every record `writer` has accepted so far is committed, or
-/// never will be (the writer failed or finished): the writer calls back
-/// after each commit, failure and finish, so this waits at most one batch
-/// window. Cancel-safe.
+/// never will be: the writer calls back after each commit, failure and
+/// finish, so this waits at most one batch window. A writer that failed
+/// (capture paused by the budget) still commits the batch it was writing, so
+/// the wait ends when the writer thread has ended, not at the failure
+/// (bn-hg6e). Cancel-safe.
 pub(crate) async fn committed_so_far(writer: &Sender) {
     let watch = Arc::new(MarkWatch {
         mark: writer.mark(),
@@ -2145,7 +2152,7 @@ struct MarkWatch {
 
 impl MarkWatch {
     fn settled(&self) -> bool {
-        !matches!(self.mark.state(), MarkState::Pending)
+        self.mark.settled()
     }
 }
 
@@ -2228,7 +2235,7 @@ macro_rules! flows_handlers {
 }
 
 /// What `flows list` and `flows show` wait for before they read (bn-3akz):
-/// in a running engine, every record its store writer has accepted so far,
+/// in a running engine, every record its store writers have accepted so far,
 /// so a flow whose client already has its answer is listed (at most one
 /// batch window). Offline there is nothing to wait for.
 trait Settle {
@@ -2243,10 +2250,12 @@ impl Settle for Offline {
 
 impl Settle for EngineCtx {
     fn settled(&self) -> impl Future<Output = ()> + Send {
-        let writer = self.capture.audit_sender();
+        // The same set `flows tail --since` waits for (bn-hg6e): every writer
+        // that may still commit, also one that failed or is being replaced.
+        let writers = self.capture.commit_senders();
         async move {
-            if let Some(writer) = writer {
-                committed_so_far(&writer).await;
+            for writer in &writers {
+                committed_so_far(writer).await;
             }
         }
     }

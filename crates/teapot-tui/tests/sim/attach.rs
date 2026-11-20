@@ -313,9 +313,9 @@ fn shown(sim: &mut Simulator<App>) -> Vec<u64> {
     sim.model().bridge().rows().iter().map(|r| r.id).collect()
 }
 
-/// Waits past the store reload the follower makes a second after each
-/// (re)connect (`RECONCILE_AFTER` in `app::attach`), so that what arrives
-/// next comes from `flows tail` alone. A wait, not a bound.
+/// Waits for the follower to have restarted `flows tail` with a changed
+/// filter and reconnected, so that what arrives next comes from the new tail
+/// alone. A wait, not a bound.
 fn past_the_late_reload() {
     thread::sleep(Duration::from_millis(1500));
 }
@@ -350,8 +350,8 @@ fn the_flow_stream_follows_the_applied_filter() {
     until("the view holds only the match", || {
         shown(&mut sim) == [before[0]]
     });
-    // Past the one late reload after the restart, rows come only from the
-    // tail; every view from here on must lack the later /drop.
+    // Once the restarted tail is up, rows come only from it; every view
+    // from here on must lack the later /drop.
     past_the_late_reload();
     engine.get(origin, "/drop");
     let mut views = vec![shown(&mut sim)];

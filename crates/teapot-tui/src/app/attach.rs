@@ -739,7 +739,7 @@ fn follow(
     let mut warned = false;
     while !stop.load(Ordering::Relaxed) && !feed.is_closed() {
         filter.restart.store(false, Ordering::Relaxed);
-        match follow_once(endpoint, feed, &snapshot, &filter.plug, stop, seen) {
+        match follow_once(endpoint, feed, &snapshot, &filter.plug, seen) {
             Ok(()) => warned = false,
             Err(e) => {
                 if !warned {
@@ -758,44 +758,19 @@ fn follow(
     }
 }
 
-/// How long after a (re)connect the store is reloaded once more. A flow
-/// that finished just before the tail subscribed, and that the store
-/// writer had not committed when the tail read the store, is in neither
-/// (the engine's `flows tail --since` misses it); a reload after the
-/// writer's batch window (50 ms by default) has it.
-const RECONCILE_AFTER: Duration = Duration::from_secs(1);
-
 fn follow_once(
     endpoint: &Endpoint,
     feed: &Feed,
     snapshot: &SocketSnapshot,
     plug: &Plug,
-    stop: &Arc<AtomicBool>,
     seen: &SharedSeen,
 ) -> Result<(), CommandError> {
     let (mut conn, handle) = endpoint.dial()?;
     plug.set(handle);
-    // What is stored now, then everything after it; then once more, late.
+    // What is stored now, then everything after it. The engine's tail waits
+    // for the writer's commits before it replays (bn-hg6e), so a flow that
+    // finished just before the connect is not lost and needs no second load.
     reconcile(feed, snapshot, seen)?;
-    {
-        let (feed, snapshot, stop, seen) = (
-            feed.clone(),
-            snapshot.clone(),
-            Arc::clone(stop),
-            Arc::clone(seen),
-        );
-        let _late = thread::Builder::new()
-            .name("teapot-tui-reconcile".to_owned())
-            .spawn(move || {
-                thread::sleep(RECONCILE_AFTER);
-                if !stop.load(Ordering::Relaxed)
-                    && !feed.is_closed()
-                    && let Err(e) = reconcile(&feed, &snapshot, &seen)
-                {
-                    tracing::warn!(error = %e, "the flow view was not reloaded");
-                }
-            });
-    }
     let args = FlowsTailArgs {
         filter: snapshot.terms(),
         since: Some(feed.resume_since().unwrap_or(0).to_string()),

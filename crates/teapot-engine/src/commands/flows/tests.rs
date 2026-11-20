@@ -910,7 +910,7 @@ fn tail_since_sends_a_flow_queued_before_it_subscribed_and_committed_after() {
     let mut sink = Collect(Vec::new());
     let reply = block_on(tail_live(
         &bus,
-        Some(p.writer.sender()),
+        vec![p.writer.sender()],
         &p.dir,
         None,
         args,
@@ -921,6 +921,80 @@ fn tail_since_sends_a_flow_queued_before_it_subscribed_and_committed_after() {
     guard.join().expect("guard");
     assert_eq!(sent_ids(&sink.0), [id.0]);
     assert_eq!(reply.value.ended, "max-reached");
+}
+
+/// bn-hg6e: 500 flows finish while a `flows tail --since 0` starts; the
+/// producer publishes as the engine does (the bus holds a flow event until
+/// the commit mark of its records, and drops it when nobody subscribes). Each
+/// round starts the tail at another point of the run. Every flow is sent,
+/// once.
+#[test]
+fn tail_since_racing_500_flows_loses_none_and_repeats_none() {
+    const FLOWS: u64 = 500;
+    for start_after in [0, 40, 250, 480] {
+        let p = Project::new();
+        let bus = EventBus::new(BusConfig::default(), Arc::new(Counters::default()));
+        let made = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let producer = {
+            let (bus, tx, made) = (bus.clone(), p.writer.sender(), Arc::clone(&made));
+            thread::spawn(move || {
+                bus.watch(&tx);
+                let mut ids = Vec::new();
+                for i in 0..FLOWS {
+                    let id = store(&tx, &plain(&format!("/race/{i}"), 200));
+                    bus.publish_flow(FlowRef::Stored(id), finished(id), Some(tx.mark()));
+                    ids.push(id.0);
+                    made.store(i + 1, std::sync::atomic::Ordering::Release);
+                    // Spread the run over many batch windows.
+                    thread::sleep(Duration::from_micros(300));
+                }
+                ids
+            })
+        };
+        // Hang guard (30 s, not a performance bound): a lost flow would leave
+        // the tail waiting on the bus; closing it ends the tail and the
+        // assertions below fail instead of hanging.
+        let (done, finished_tail) = std::sync::mpsc::channel::<()>();
+        let guard = {
+            let bus = bus.clone();
+            thread::spawn(move || {
+                let _ = finished_tail.recv_timeout(Duration::from_secs(30));
+                bus.close();
+            })
+        };
+        // Counted, since engine sources read no clock: a hang guard of about
+        // 30 s (30,000 sleeps of 1 ms).
+        for _ in 0..30_000 {
+            if made.load(std::sync::atomic::Ordering::Acquire) >= start_after {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        let args = FlowsTailArgs {
+            since: Some("0".to_owned()),
+            max: Some(FLOWS),
+            ..FlowsTailArgs::default()
+        };
+        let mut sink = Collect(Vec::new());
+        let reply = block_on(tail_live(
+            &bus,
+            vec![p.writer.sender()],
+            &p.dir,
+            None,
+            args,
+            &mut sink,
+        ))
+        .expect("tail");
+        let _ = done.send(());
+        guard.join().expect("guard");
+        let expected = producer.join().expect("producer");
+        let mut got = sent_ids(&sink.0);
+        let sent = got.len();
+        got.sort_unstable();
+        assert_eq!(sent, expected.len(), "start after {start_after}: count");
+        assert_eq!(got, expected, "start after {start_after}");
+        assert_eq!(reply.value.ended, "max-reached");
+    }
 }
 
 #[test]
