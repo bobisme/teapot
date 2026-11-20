@@ -1313,10 +1313,13 @@ fn pages_return_every_row_once_while_flows_are_being_captured() {
             }
             if order == Order::NewestFirst && sort == SortKey::Id {
                 // New flows have higher ids than the first page: none appear.
-                let first = base.iter().map(|(id, _)| *id).max().expect("flows");
+                // The newest matching flow that existed before paging began is
+                // the least the first row can be (the newest flow overall may
+                // not match the filter).
+                let first = base_matches.iter().copied().max();
                 let newest_seen = seen.first().copied().unwrap_or(FlowId(0));
                 assert!(seen.iter().all(|id| *id <= newest_seen));
-                assert!(newest_seen >= first || base_matches.is_empty());
+                assert!(first.is_none_or(|first| newest_seen >= first));
             }
         }
     }
