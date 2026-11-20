@@ -300,16 +300,32 @@ fn gzip(data: &[u8]) -> Vec<u8> {
 // Unit tests of the pieces.
 
 #[test]
-fn phrases_are_quoted_and_short_needles_refused() {
-    assert_eq!(fts_phrase("ab"), None);
-    assert_eq!(fts_phrase("é€"), None, "characters, not bytes");
-    assert_eq!(fts_phrase("abc").as_deref(), Some("\"abc\""));
+fn matches_are_trigram_ands_and_short_needles_refused() {
+    assert_eq!(fts_match("ab"), None);
+    assert_eq!(fts_match("é€"), None, "characters, not bytes");
+    assert_eq!(fts_match("abc").as_deref(), Some("\"abc\""));
+    assert_eq!(fts_match("abcd").as_deref(), Some("\"abc\" AND \"bcd\""));
+    // Repeated trigrams are asked for once.
+    assert_eq!(fts_match("aaaaa").as_deref(), Some("\"aaa\""));
     assert_eq!(
-        fts_phrase("Say \"Hi\"").as_deref(),
-        Some("\"say \"\"hi\"\"\"")
+        fts_match("Say \"Hi\"").as_deref(),
+        Some("\"say\" AND \"ay \" AND \"y \"\"\" AND \" \"\"h\" AND \"\"\"hi\" AND \"hi\"\"\"")
     );
     // Only ASCII letters are folded, as in the evaluator.
-    assert_eq!(fts_phrase("ÉCOLE").as_deref(), Some("\"École\""));
+    assert_eq!(
+        fts_match("ÉCOLE").as_deref(),
+        Some("\"Éco\" AND \"col\" AND \"ole\"")
+    );
+    assert_eq!(
+        fts_match_in("{url}", "abcd").as_deref(),
+        Some("{url} : (\"abc\" AND \"bcd\")")
+    );
+    assert!(fts_is_exact("abc") && fts_is_exact("é€x") && !fts_is_exact("abcd"));
+    // A long needle asks for a bounded sample, ends included.
+    let long = "abcdefghijklmnopqrstuvwxyz".repeat(20);
+    let m = fts_match(&long).expect("match");
+    assert_eq!(m.matches(" AND ").count(), 11);
+    assert!(m.starts_with("\"abc\"") && m.ends_with("\"zab\""), "{m}");
 }
 
 #[test]
@@ -1017,9 +1033,32 @@ fn index_results_equal_the_evaluator() {
                 assert!(needle.chars().count() < MIN_NEEDLE_CHARS, "{needle}");
                 continue;
             };
-            // Index hits, plus the flows the index does not cover when the
-            // evaluator matches them (what bn-55p does).
-            let mut got: Vec<FlowId> = from_index;
+            // The index never misses a flow that contains the needle, and for
+            // a needle of one trigram it finds exactly those among the
+            // covered flows (bn-3m0n: `detail = column` keeps no positions).
+            for id in &want {
+                assert!(
+                    from_index.contains(id) || not_covered.contains(id),
+                    "index missed {id:?} for {source}"
+                );
+            }
+            if fts_is_exact(needle) {
+                for (f, id) in flows.iter().zip(&ids) {
+                    assert!(
+                        !from_index.contains(id) || matcher.matches_default(f),
+                        "false hit {id:?} for exact needle {source}"
+                    );
+                }
+            }
+            // Index hits the evaluator confirms, plus the flows the index
+            // does not cover when the evaluator matches them (what bn-55p
+            // does).
+            let mut got: Vec<FlowId> = Vec::new();
+            for (f, id) in flows.iter().zip(&ids) {
+                if from_index.contains(id) && matcher.matches_default(f) {
+                    got.push(*id);
+                }
+            }
             for (f, id) in flows.iter().zip(&ids) {
                 if not_covered.contains(id) && matcher.matches_default(f) && !got.contains(id) {
                     got.push(*id);
@@ -1539,6 +1578,24 @@ fn index_cost_by_batch_and_merge() {
             Some((16, 64)),
         ),
         (
+            "200 flows / 256 KiB, automerge 12 crisis 24",
+            200,
+            256 * 1024,
+            Some((12, 24)),
+        ),
+        (
+            "200 flows / 256 KiB, automerge 0 crisis 16",
+            200,
+            256 * 1024,
+            Some((0, 16)),
+        ),
+        (
+            "500 flows / 1 MiB, automerge 8",
+            500,
+            1024 * 1024,
+            Some((8, 16)),
+        ),
+        (
             "200 flows / 256 KiB, automerge 2",
             200,
             256 * 1024,
@@ -1546,7 +1603,7 @@ fn index_cost_by_batch_and_merge() {
         ),
     ];
     for &(name, batch_flows, batch_text_bytes, merge) in variants {
-        if large && batch_flows != 200 {
+        if large && batch_flows != 200 && batch_flows != 500 {
             continue;
         }
         let (_tmp, dir, acquired) = bench_project();
@@ -1646,7 +1703,9 @@ fn the_index_keeps_to_its_share_of_a_saturated_writer_and_drains_when_idle() {
             s.queued_records == 0 && s.oldest_uncommitted.is_none()
         });
         let config = IndexerConfig {
-            // Flow counts, not text, close the batches here.
+            // Flow counts, not text, close the batches here: 300 flows are
+            // a backlog of large batches of 200 (the default is 500, bn-3m0n).
+            backlog_batch_flows: 200,
             batch_text_bytes: 4 * 1024 * 1024,
             backlog_batch_text_bytes: 4 * 1024 * 1024,
             ..fast()

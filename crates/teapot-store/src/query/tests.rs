@@ -255,6 +255,10 @@ const PATHS: &[&[u8]] = &[
     b"/\xef\xbf\xbdreal",
     b"/a*b",
     b"/[x]",
+    // bn-3m0n: the index keeps trigrams without positions, so `abcd` also
+    // finds the flow whose URL has `abc` and `bcd` apart.
+    b"/abcd",
+    b"/abc/x/bcd",
     b"",
 ];
 
@@ -266,6 +270,8 @@ const BODIES: &[&str] = &[
     "line one\nline two",
     "",
     "login token=abc123",
+    "abcd together",
+    "abc apart from bcd",
     "zz",
     "\u{FFFD} replacement",
 ];
@@ -901,6 +907,20 @@ const EXAMPLES: &[&str] = &[
     "not (login or not (status:200 and type:json))",
     "(host:example.com -path:/admin) or (is:replay and not body:hello)",
     "not (not (not header:authorization))",
+    // bn-3m0n: needles longer than one trigram are an AND of trigrams in the
+    // index, so the index finds more than the evaluator confirms.
+    "abcd",
+    "body:abcd",
+    "res.body:abcd",
+    "req.body:abcd",
+    "url:*abcd*",
+    "url:*abc/x/bcd",
+    "-abcd",
+    "not body:abcd",
+    "abc",
+    "body:bcd",
+    "abcd or login",
+    "abcd and status:200",
 ];
 
 #[test]
@@ -926,6 +946,14 @@ fn every_example_returns_the_evaluators_set() {
     for src in EXAMPLES {
         check(&world, &reader, src, true);
     }
+    // bn-3m0n is not vacuous: some flows contain `abcd`, and more have only
+    // its trigrams (`abc`, `bcd`), which the index also finds.
+    let abcd = world.want(&parse("abcd")).len();
+    assert!(abcd >= 2, "{abcd} flows contain abcd");
+    assert!(
+        world.want(&parse("abc bcd")).len() > abcd,
+        "no flow has the trigrams of abcd apart"
+    );
     // The binary rule is not vacuous here: it changes some answers.
     let changed: usize = [
         "body:binary-only-word",
