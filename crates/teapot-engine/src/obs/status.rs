@@ -75,6 +75,10 @@ pub struct HealthSnapshot {
     /// in hand and drawn; set by the engine, `None` in a bare snapshot and
     /// when the pass sets no `requests` ceiling.
     pub requests: Option<crate::allocator::RequestsStatus>,
+    /// The gate (bn-1i1): the state, the pass, the window and the stop
+    /// reason, for the TUI's pass line; set by the engine, `None` in a bare
+    /// snapshot.
+    pub gate: Option<crate::gate::status::GateStatus>,
 }
 
 /// Numbers whose source is not built yet; each is `null` until its bone
@@ -313,6 +317,7 @@ impl HealthSnapshot {
             stop: None,
             pass_watch: None,
             requests: None,
+            gate: None,
         }
     }
 }

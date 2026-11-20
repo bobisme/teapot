@@ -325,7 +325,7 @@ impl Model for App {
     fn view(&self, surface: &mut Surface<'_, '_>) {
         // bn-2kd: shell — header, tabs, view, footer, toasts.
         // bn-1i1: the pass line has a row once a pass is attached.
-        let areas = crate::shell::Areas::of(surface.area(), false);
+        let areas = crate::shell::Areas::of(surface.area(), self.shell.pass().has_row());
         let keys = self.keymap.footer(&[self.shell.context()]);
         self.shell.draw_frame(surface, &areas, &keys);
         // bn-3gx: the flow table and message pane draw in `areas.body`.

@@ -41,6 +41,7 @@ use teapot_api::commands::stop::Stopped;
 use teapot_api::registry::{CommandError, Envelope, reason};
 
 use self::header::Header;
+use self::pass_line::PassLine;
 use self::toasts::{Level, Toasts, escape};
 use crate::app::actions::{self, CommandDone};
 use crate::app::client::Call;
@@ -120,6 +121,7 @@ pub struct Shell {
     view: View,
     context: String,
     header: Header,
+    pass: PassLine,
     toasts: Toasts,
     status: Option<(Role, String)>,
     since_poll: Duration,
@@ -133,6 +135,7 @@ impl Default for Shell {
             view,
             context: view.context().to_owned(),
             header: Header::default(),
+            pass: PassLine::default(),
             toasts: Toasts::default(),
             status: None,
             // The first tick asks at once.
@@ -176,6 +179,12 @@ impl Shell {
     /// The header's data, to set intercept, session and findings.
     pub const fn header_mut(&mut self) -> &mut Header {
         &mut self.header
+    }
+
+    /// The pass line's data (bn-1i1).
+    #[must_use]
+    pub const fn pass(&self) -> &PassLine {
+        &self.pass
     }
 
     /// The toasts.
@@ -223,10 +232,15 @@ impl Shell {
         if done.action == STATUS_ACTION {
             self.polling = false;
             self.since_poll = Duration::ZERO;
-            match &done.result {
-                Ok(envelope) => self.header.apply_status(&envelope.value),
-                Err(_) => self.header.offline(),
+            if let Ok(envelope) = &done.result {
+                self.header.apply_status(&envelope.value);
+                // bn-1i1: the pass line reads the same status.
+                self.pass.apply_status(&envelope.value);
+            } else {
+                self.header.offline();
+                self.pass.clear();
             }
+            self.header.set_unbound(self.pass.unbound());
             return true;
         }
         match &done.result {
@@ -303,6 +317,7 @@ impl Shell {
     /// (toasts go on top) or after the tabs, as `App::view` does.
     pub fn draw_frame(&self, surface: &mut Surface<'_, '_>, areas: &Areas, keys: &[FooterKey]) {
         self.header.draw(surface, areas.header);
+        self.pass.draw(surface, areas.pass);
         let titles: Vec<&str> = View::ALL.iter().map(|v| v.title()).collect();
         let selected = View::ALL.iter().position(|v| *v == self.view).unwrap_or(0);
         chrome::tabs(surface, areas.tabs, &titles, selected, TAB);
