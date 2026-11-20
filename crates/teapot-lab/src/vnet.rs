@@ -34,11 +34,18 @@
 //! recorded where the peer sees it: the HTTP peer logs each request's `Host`
 //! and the TLS server name ([`RequestRecord`], [`ConnInfo::sni`]).
 //!
+//! Faults attach per address and per connection ([`VirtualNet::fault`],
+//! [`VirtualNet::fault_peer`], [`VirtualNet::fault_dialer`]), on either end
+//! ([`End`]): the accepting end (a peer or the engine's listener) or the
+//! opening end (the engine's dialled side, or a test client). Every end is a
+//! [`Faulty`] under its [`Counted`], so the counters hold the bytes that really
+//! crossed the faulty wire. See [`crate::fault`].
+//!
 //! Everything is deterministic under the lab driver: no wall clock, no real
 //! socket, no thread; maps are `BTreeMap`s; ids and local ports come from one
 //! counter.
 //!
-//! Owner: bn-2sl.
+//! Owner: bn-2sl. The fault hooks are bn-23b's.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -58,10 +65,14 @@ use asupersync::types::Time;
 use teapot_engine::upstream::dial::{Dial, DialError};
 
 use crate::counting::{Counted, EndCounters, EndStats, virtual_now};
+use crate::fault::{FaultHandle, FaultPlan, Faulty, Link};
 use crate::peer::{Peer, RequestRecord};
 
-/// The stream a lab dial or a lab accept gives: a virtual TCP end, counted.
-pub type NetStream = Counted<VirtualTcpStream>;
+/// The stream a lab dial or a lab accept gives: a faultable virtual TCP end, counted.
+///
+/// The fault plan is a pass-through unless the test attached one. The counters
+/// sit above the faults, so they hold what really crossed.
+pub type NetStream = Counted<Faulty<VirtualTcpStream>>;
 
 /// Connections that may wait in a peer's or listener's accept queue; one more
 /// is refused.
@@ -155,6 +166,45 @@ pub struct ConnInfo {
     pub sni: Option<String>,
 }
 
+/// Which end of a connection a fault plan applies to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    /// The opener's end: the engine's side of an engine dial, or a test
+    /// client's side.
+    Near,
+    /// The accepting end: a peer's, or the engine listener's.
+    Far,
+}
+
+impl End {
+    const fn side(self) -> usize {
+        match self {
+            Self::Near => 0,
+            Self::Far => 1,
+        }
+    }
+}
+
+/// Which connections to an address a fault rule covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnSel {
+    /// Every connection opened after the rule is added.
+    All,
+    /// The nth connection to the address, counting from 0 in the order they
+    /// were opened (engine dials and test clients both count).
+    Nth(usize),
+    /// The connection with this id.
+    Id(ConnId),
+}
+
+#[derive(Debug)]
+struct FaultRule {
+    addr: SocketAddr,
+    end: End,
+    sel: ConnSel,
+    plan: FaultPlan,
+}
+
 /// A connection to an address that does not accept one.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{addr} does not accept connections ({outcome:?})")]
@@ -194,8 +244,20 @@ struct Conn {
     accepted_at: Option<Time>,
     near: Arc<EndCounters>,
     far: Arc<EndCounters>,
+    /// What the two ends share: resets.
+    link: Arc<Link>,
+    /// The accepting end's plan, until the accept takes it.
+    far_plan: FaultPlan,
     requests: Vec<RequestRecord>,
     sni: Option<String>,
+}
+
+/// The accepting end of a connection, as `accept` needs it.
+pub(crate) struct FarEnd {
+    pub(crate) id: Option<ConnId>,
+    pub(crate) counters: Arc<EndCounters>,
+    pub(crate) plan: FaultPlan,
+    pub(crate) link: Arc<Link>,
 }
 
 impl Conn {
@@ -222,9 +284,12 @@ struct State {
     conns: Vec<Conn>,
     /// (dialled address, opener address) to connection, for accept.
     by_remote: BTreeMap<(SocketAddr, SocketAddr), ConnId>,
+    /// Fault rules, in the order they were added; the first match wins.
+    faults: Vec<FaultRule>,
 }
 
 /// What a connect attempt found at the address.
+#[allow(clippy::large_enum_variant)] // short-lived: matched at once, never stored
 enum Found {
     Connected(ConnId, NetStream),
     Blackhole,
@@ -232,6 +297,22 @@ enum Found {
 }
 
 impl State {
+    /// The plan of the first rule that covers this end of this connection.
+    fn plan_for(&self, addr: SocketAddr, end: End, nth: usize, id: ConnId) -> FaultPlan {
+        self.faults
+            .iter()
+            .find(|r| {
+                r.addr == addr
+                    && r.end == end
+                    && match r.sel {
+                        ConnSel::All => true,
+                        ConnSel::Nth(n) => n == nth,
+                        ConnSel::Id(i) => i == id,
+                    }
+            })
+            .map_or_else(FaultPlan::default, |r| r.plan.clone())
+    }
+
     fn register(&mut self, addr: SocketAddr, dest: Dest) {
         assert!(
             !self.dests.contains_key(&addr),
@@ -257,6 +338,12 @@ impl State {
         let id = ConnId(self.conns.len() as u64 + 1);
         let local = local_addr(initiator, addr, id);
         let (near_stream, far_stream) = VirtualTcpStream::pair(local, addr);
+        let nth = self.conns.iter().filter(|c| c.addr == addr).count();
+        let near_plan = self.plan_for(addr, End::Near, nth, id);
+        let far_plan = self.plan_for(addr, End::Far, nth, id);
+        let link = Link::new();
+        let near_stream =
+            Faulty::linked(near_stream, &near_plan, Arc::clone(&link), End::Near.side());
         let near = Arc::new(EndCounters::default());
         self.conns.push(Conn {
             id,
@@ -267,6 +354,8 @@ impl State {
             accepted_at: None,
             near: Arc::clone(&near),
             far: Arc::default(),
+            link,
+            far_plan,
             requests: Vec::new(),
             sni: None,
         });
@@ -281,24 +370,31 @@ impl State {
     }
 
     /// The far end of a connection just accepted at `addr` from `remote`.
-    fn accepted(
-        &mut self,
-        addr: SocketAddr,
-        remote: SocketAddr,
-    ) -> (Option<ConnId>, Arc<EndCounters>) {
+    fn accepted(&mut self, addr: SocketAddr, remote: SocketAddr) -> FarEnd {
         if let Some(dest) = self.dests.get_mut(&addr) {
             dest.queued = dest.queued.saturating_sub(1);
         }
+        let unknown = || FarEnd {
+            id: None,
+            counters: Arc::default(),
+            plan: FaultPlan::default(),
+            link: Link::new(),
+        };
         let Some(id) = self.by_remote.get(&(addr, remote)).copied() else {
-            return (None, Arc::default());
+            return unknown();
         };
         let now = virtual_now();
         match self.conn_mut(id) {
             Some(conn) => {
                 conn.accepted_at = now.or(Some(conn.opened_at));
-                (Some(id), Arc::clone(&conn.far))
+                FarEnd {
+                    id: Some(id),
+                    counters: Arc::clone(&conn.far),
+                    plan: std::mem::take(&mut conn.far_plan),
+                    link: Arc::clone(&conn.link),
+                }
             }
-            None => (None, Arc::default()),
+            None => unknown(),
         }
     }
 
@@ -469,6 +565,41 @@ impl VirtualNet {
         }
     }
 
+    /// Attaches `plan` to one end of the connections to `addr` that `sel`
+    /// covers. A rule applies to connections opened after it is added (a
+    /// connection already open keeps what it had); the first matching rule
+    /// wins.
+    pub fn fault(&self, addr: SocketAddr, end: End, sel: ConnSel, plan: FaultPlan) {
+        self.lock().faults.push(FaultRule {
+            addr,
+            end,
+            sel,
+            plan,
+        });
+    }
+
+    /// [`Self::fault`] on the accepting end of every connection to `addr`:
+    /// what a peer's (an origin's) end does.
+    pub fn fault_peer(&self, addr: SocketAddr, plan: FaultPlan) {
+        self.fault(addr, End::Far, ConnSel::All, plan);
+    }
+
+    /// [`Self::fault`] on the opening end of every connection to `addr`: the
+    /// engine's dialled side of its dials to an origin, or a test client's
+    /// side of connections to the engine listener.
+    pub fn fault_dialer(&self, addr: SocketAddr, plan: FaultPlan) {
+        self.fault(addr, End::Near, ConnSel::All, plan);
+    }
+
+    /// A control handle for one end of an open connection, to reset it at a
+    /// moment of the test's choosing. `None` for an unknown id.
+    #[must_use]
+    pub fn fault_handle(&self, id: ConnId, end: End) -> Option<FaultHandle> {
+        self.lock()
+            .conn_mut(id)
+            .map(|c| FaultHandle::new(Arc::clone(&c.link), end.side()))
+    }
+
     /// The handle for whatever is at `addr` (also for an address with
     /// nothing registered, whose handle shows its refused attempts).
     #[must_use]
@@ -592,11 +723,7 @@ impl VirtualNet {
         }
     }
 
-    pub(crate) fn accepted(
-        &self,
-        addr: SocketAddr,
-        remote: SocketAddr,
-    ) -> (Option<ConnId>, Arc<EndCounters>) {
+    pub(crate) fn accepted(&self, addr: SocketAddr, remote: SocketAddr) -> FarEnd {
         self.lock().accepted(addr, remote)
     }
 
@@ -809,8 +936,9 @@ impl NetListener {
         task: &mut Context<'_>,
     ) -> Poll<io::Result<(NetStream, SocketAddr, Option<ConnId>)>> {
         self.inner.poll_accept(task).map_ok(|(stream, remote)| {
-            let (id, far) = self.net.accepted(self.addr, remote);
-            (Counted::new(stream, far), remote, id)
+            let far = self.net.accepted(self.addr, remote);
+            let stream = Faulty::linked(stream, &far.plan, far.link, End::Far.side());
+            (Counted::new(stream, far.counters), remote, far.id)
         })
     }
 }

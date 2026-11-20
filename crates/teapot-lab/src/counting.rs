@@ -10,8 +10,8 @@
 //! Times come from the current task's timer driver (virtual in the lab). An end
 //! dropped outside any task records that it was dropped, with no time.
 //!
-//! bn-23b's fault wrapper goes between [`Counted`] and the raw stream, so the
-//! counts are what crossed the faulty wire.
+//! The fault wrapper ([`crate::fault::Faulty`]) sits between [`Counted`] and the
+//! raw stream, so the counts are what crossed the faulty wire.
 //!
 //! Owner: bn-2sl.
 
