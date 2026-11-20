@@ -59,7 +59,7 @@ pub const ALL: &[Describe] = &[
     // bn-1a5: browser, run.
 
     // bn-2sw: doctor.
-
+    CommandInfo::of::<doctor::Doctor>,
     // bn-2nv: guide, schema.
 ];
 

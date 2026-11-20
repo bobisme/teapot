@@ -18,6 +18,7 @@
 pub mod browser;
 pub mod ca;
 pub mod config;
+pub mod doctor;
 pub mod flows;
 pub mod hosts;
 pub mod pass;
@@ -86,6 +87,8 @@ pub const OFFLINE: &[Register<Offline>] = &[
     Registry::register::<teapot_api::commands::projects::ProjectsRemove>,
     Registry::register::<teapot_api::commands::projects::ProjectsBackup>,
     Registry::register::<teapot_api::commands::projects::ProjectsVerify>,
+    // bn-2sw: doctor.
+    Registry::register::<teapot_api::commands::doctor::Doctor>,
 ];
 
 /// The handlers of a running engine, with [`EngineCtx`] as context. Add one
@@ -111,6 +114,8 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     Registry::register::<teapot_api::commands::projects::ProjectsRemove>,
     Registry::register::<teapot_api::commands::projects::ProjectsBackup>,
     Registry::register::<teapot_api::commands::projects::ProjectsVerify>,
+    // bn-2sw: doctor.
+    Registry::register::<teapot_api::commands::doctor::Doctor>,
 ];
 
 /// The registry a running engine serves on its control socket. Its audit rows

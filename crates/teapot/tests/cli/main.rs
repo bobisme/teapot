@@ -2,6 +2,7 @@
 //! module per bone.
 
 mod ca;
+mod doctor;
 mod enforce;
 mod exit_codes;
 mod front_end;
