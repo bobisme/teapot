@@ -68,6 +68,9 @@ pub struct HealthSnapshot {
     /// originated work in flight and the last stops with their reasons;
     /// set by the engine, `None` in a bare snapshot.
     pub stop: Option<crate::stop::StopStatus>,
+    /// The pass watch (bn-5kc): checks made and the last edit judged; set
+    /// by the engine, `None` in a bare snapshot or with no pass.
+    pub pass_watch: Option<crate::gate::watch::WatchStatus>,
 }
 
 /// Numbers whose source is not built yet; each is `null` until its bone
@@ -304,6 +307,7 @@ impl HealthSnapshot {
             passthrough: None,
             browser: None,
             stop: None,
+            pass_watch: None,
         }
     }
 }

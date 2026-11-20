@@ -277,6 +277,8 @@ pub(super) struct Bound {
     pub(super) seen: Digest,
     pub(super) waiting: Option<Waiting>,
     pub(super) stop: Option<Stop>,
+    /// What the pass watch has done so far (bn-5kc).
+    pub(super) watch: Box<super::watch::WatchLog>,
 }
 
 impl Bound {
@@ -456,6 +458,7 @@ impl Gate {
                 seen,
                 waiting: None,
                 stop: None,
+                watch: Box::default(),
             }),
             settings,
             clock,

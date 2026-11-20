@@ -45,8 +45,8 @@ use std::time::Duration;
 
 use asupersync::Cx;
 use asupersync::time::sleep;
-use hallpass::LoadedPass;
 use hallpass::time::{Duration as PassDuration, OffsetDateTime};
+use hallpass::{LoadedPass, stamp};
 
 use super::decide::{Bound, Gate, State, Waiting, window_stop};
 use super::diff::{PassDiff, compare};
@@ -57,6 +57,67 @@ use crate::upstream::pool::Pool;
 /// How often the pass is re-read: one second, against playpen's two (plan
 /// 9.5).
 pub const RECHECK_PERIOD: Duration = Duration::from_secs(1);
+
+/// What the watch has done, as `proxy status --json` shows it (bn-5kc).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct WatchStatus {
+    /// The re-read period in milliseconds.
+    pub period_ms: u64,
+    /// Times the pass file was read and judged.
+    pub checks: u64,
+    /// When the last read happened (RFC 3339, the engine's clock).
+    pub last_check_at: Option<String>,
+    /// The last edit judged, reported once per digest.
+    pub last_edit: Option<EditReport>,
+}
+
+/// One edit of the pass file, judged once.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct EditReport {
+    /// When the watch saw it.
+    pub at: String,
+    /// The new digest, when the file could be read.
+    pub digest: Option<String>,
+    /// `comment-only` (nothing that matters changed), `applied` (narrowing
+    /// in force, widening waiting for restart) or `stopped`.
+    pub outcome: &'static str,
+    /// What changed (the diff), or why it stopped.
+    pub changes: Vec<String>,
+}
+
+/// The watch's counters, kept in the gate's bound state.
+#[derive(Debug, Clone, Default)]
+pub(super) struct WatchLog {
+    checks: u64,
+    last_check_at: Option<String>,
+    last_edit: Option<EditReport>,
+}
+
+impl WatchLog {
+    pub(super) fn status(&self) -> WatchStatus {
+        WatchStatus {
+            period_ms: u64::try_from(RECHECK_PERIOD.as_millis()).unwrap_or(u64::MAX),
+            checks: self.checks,
+            last_check_at: self.last_check_at.clone(),
+            last_edit: self.last_edit.clone(),
+        }
+    }
+
+    fn edit(
+        &mut self,
+        now: OffsetDateTime,
+        digest: Option<String>,
+        outcome: &'static str,
+        changes: Vec<String>,
+    ) {
+        self.last_edit = Some(EditReport {
+            at: stamp(now),
+            digest,
+            outcome,
+            changes,
+        });
+    }
+}
 
 /// What one recheck did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,9 +197,12 @@ impl Bound {
         now: OffsetDateTime,
     ) -> Recheck {
         let mut outcome = Recheck::Unchanged;
+        self.watch.checks += 1;
+        self.watch.last_check_at = Some(stamp(now));
         match loaded {
             Err(error) => {
                 if let Some(stop) = self.latch(load_refusal(&error), true, now) {
+                    self.report_stop(now, None, &stop);
                     return Recheck::Stopped(stop);
                 }
             }
@@ -148,21 +212,39 @@ impl Bound {
             }
             Ok(newer) if newer.digest != self.seen => {
                 self.seen = newer.digest;
+                let digest = newer.digest.to_string();
                 let start = &self.start.pass;
                 if newer.pass.id != start.id || newer.pass.approval.owner != start.approval.owner {
                     let refusal = replaced(start, &newer.pass);
                     if let Some(stop) = self.latch(refusal, true, now) {
+                        self.report_stop(now, Some(digest), &stop);
                         return Recheck::Stopped(stop);
                     }
                 } else if let Some((refusal, resumable)) = window_stop(&newer.pass, now) {
                     if let Some(stop) = self.latch(refusal, resumable, now) {
+                        self.report_stop(now, Some(digest), &stop);
                         return Recheck::Stopped(stop);
                     }
                 } else {
                     let diff = compare(start, &newer.pass);
-                    let digest = newer.digest.to_string();
-                    if !diff.narrows.is_empty() {
-                        tracing::info!(%digest, "pass narrowed: {}", diff.narrows.join("; "));
+                    if diff.is_empty() {
+                        tracing::info!(%digest, "pass edited; nothing that matters changed");
+                        self.watch
+                            .edit(now, Some(digest.clone()), "comment-only", Vec::new());
+                    } else {
+                        if !diff.narrows.is_empty() {
+                            tracing::info!(%digest, "pass narrowed: {}", diff.narrows.join("; "));
+                        }
+                        if !diff.widens.is_empty() {
+                            tracing::info!(
+                                %digest,
+                                "pass widened; ignored until restart: {}",
+                                diff.widens.join("; ")
+                            );
+                        }
+                        let changes = diff.narrows.iter().chain(&diff.widens).cloned().collect();
+                        self.watch
+                            .edit(now, Some(digest.clone()), "applied", changes);
                     }
                     self.apply(newer, &diff);
                     outcome = Recheck::Applied { digest, diff };
@@ -171,9 +253,20 @@ impl Bound {
             Ok(_) => {}
         }
         if let Some(stop) = self.observe_window(now) {
+            self.report_stop(now, None, &stop);
             return Recheck::Stopped(stop);
         }
         outcome
+    }
+
+    fn report_stop(
+        &mut self,
+        now: OffsetDateTime,
+        digest: Option<String>,
+        stop: &super::decide::Stop,
+    ) {
+        self.watch
+            .edit(now, digest, "stopped", vec![stop.refusal.line()]);
     }
 
     /// Makes `newer` the current pass; a widening diff is reported as waiting.

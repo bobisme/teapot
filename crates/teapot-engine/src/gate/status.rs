@@ -103,6 +103,10 @@ pub struct GateStatus {
     /// `pass-changed`, `pass-unreadable`, `pass-invalid`; bn-1ih,
     /// `crate::stop::StopReason`), or `None` when nothing is latched.
     pub stop_reason: Option<&'static str>,
+    // bn-5kc:
+    /// The pass watch: how often it read the file and the last edit it
+    /// judged. `None` with no pass bound.
+    pub watch: Option<super::watch::WatchStatus>,
 }
 
 impl Gate {
@@ -153,6 +157,8 @@ impl Gate {
             questions: self.inner.questions.load(Ordering::Relaxed),
             closed: self.inner.leases.closed(),
             stop_reason: None,
+            // bn-5kc:
+            watch: None,
         };
         match &*self.lock() {
             State::Unbound => {}
@@ -185,6 +191,8 @@ impl Gate {
                 });
                 status.stop.clone_from(&bound.stop);
                 status.newer_pass_waiting.clone_from(&bound.waiting);
+                // bn-5kc:
+                status.watch = Some(bound.watch.status());
             }
         }
         status.stop_reason = status
