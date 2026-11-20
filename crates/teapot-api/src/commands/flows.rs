@@ -304,6 +304,15 @@ pub struct FlowsShowArgs {
     /// Include binary bodies, as base64 (default: described, not included).
     #[serde(default)]
     pub binary: bool,
+    /// Skip this many bytes of each body (of the decoded body, unless
+    /// --stored) before the first one included: read a long body a window
+    /// of --max-body bytes at a time. With an offset no body is whole.
+    #[serde(default)]
+    pub offset: u64,
+    /// Include every body as base64, text or binary, for a byte view (the
+    /// TUI's hex view and long bodies). Implies --binary.
+    #[serde(default)]
+    pub base64: bool,
 }
 
 /// What `flows show` knows about one body, whether or not it is included.
@@ -370,6 +379,9 @@ pub struct FlowDetail {
     pub error: Option<String>,
     /// Tags.
     pub tags: Vec<String>,
+    /// The flow's note (`flows note`), when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// WebSocket messages captured, for a WebSocket flow.
     pub websocket_messages: Option<u64>,
     /// The request line and headers as received, one per line.
@@ -410,6 +422,10 @@ pub struct FlowDetail {
     /// the client's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_sent_body: Option<String>,
+    /// The request body as written upstream, as base64, when it differs from
+    /// the client's and is binary with `--binary` (or with `--base64`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_sent_body_base64: Option<String>,
     /// About the request body as written upstream, when it differs from the
     /// client's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -422,6 +438,11 @@ pub struct FlowDetail {
     /// from the server's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_sent_body: Option<String>,
+    /// The response body as written to the client, as base64, when it
+    /// differs from the server's and is binary with `--binary` (or with
+    /// `--base64`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_sent_body_base64: Option<String>,
     /// About the response body as written to the client, when it differs
     /// from the server's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -442,6 +463,7 @@ pub const SHOW_COLUMNS: &[&str] = &[
     "time_ms",
     "error",
     "tags",
+    "note",
     "request_head",
     "request_body",
     "request_body_base64",
@@ -475,6 +497,10 @@ impl Command for FlowsShow {
             Example::new("Headers only", "teapot flows show @-2 --part headers"),
             Example::new("More of a long body", "teapot flows show 412 --max-body 1048576"),
             Example::new("A binary body, as base64", "teapot flows show 412 --binary --json"),
+            Example::new(
+                "The second MiB of a long body",
+                "teapot flows show 412 --part response --offset 1048576 --max-body 1048576",
+            ),
         ])
         .workflow(&[
             Example::new("Find it", "teapot flows list status:5xx"),

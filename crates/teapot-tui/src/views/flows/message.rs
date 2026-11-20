@@ -17,7 +17,7 @@
 //! - **Tabs.** Request and Response show the head in received order and
 //!   casing ([`tokenize::http_head`]) and the body by sniffed type
 //!   ([`body::render`]); Timing the start, duration, state, origin and
-//!   provenance; Notes the tags. `Tab`/`BackTab` (Shift+Tab) or a click on a tab
+//!   provenance; Notes the tags and the note. `Tab`/`BackTab` (Shift+Tab) or a click on a tab
 //!   switches.
 //! - **Both forms.** When what went upstream (or back to the client) differs
 //!   from what was received, a line under the tabs says which form is shown
@@ -625,6 +625,12 @@ fn facts(d: &FlowDetail, tab: Tab) -> Vec<(Pieces, Option<FoldPoint>)> {
                 d.tags.join(", ")
             };
             out.push(field("tags", tags));
+            // bn-1ti: the flow's note, one row per line of it.
+            if let Some(note) = &d.note {
+                for (i, line) in note.lines().take(200).enumerate() {
+                    out.push(field(if i == 0 { "note" } else { "" }, line.to_owned()));
+                }
+            }
             if let Some(n) = d.websocket_messages {
                 out.push(field("websocket", format!("{n} messages")));
             }
@@ -803,18 +809,28 @@ pub fn prev_tab(app: &mut App) -> Cmd<Msg> {
 
 /// `J`: scroll the message a line down.
 pub fn scroll_down(app: &mut App) -> Cmd<Msg> {
+    // bn-1ti: the whole body or hex view scrolls instead, when it shows.
+    if let Some(cmd) = super::large_body::scroll(app, 1) {
+        return cmd;
+    }
     app.flows.message.scroll_by(1);
     Cmd::None
 }
 
 /// `K`: scroll the message a line up.
 pub fn scroll_up(app: &mut App) -> Cmd<Msg> {
+    if let Some(cmd) = super::large_body::scroll(app, -1) {
+        return cmd;
+    }
     app.flows.message.scroll_by(-1);
     Cmd::None
 }
 
 /// `Ctrl+d`: scroll the message half a page down.
 pub fn half_page_down(app: &mut App) -> Cmd<Msg> {
+    if let Some(cmd) = super::large_body::scroll(app, super::large_body::half_page(app)) {
+        return cmd;
+    }
     let pane = &mut app.flows.message;
     pane.scroll_by(pane.half_page());
     Cmd::None
@@ -822,6 +838,9 @@ pub fn half_page_down(app: &mut App) -> Cmd<Msg> {
 
 /// `Ctrl+u`: scroll the message half a page up.
 pub fn half_page_up(app: &mut App) -> Cmd<Msg> {
+    if let Some(cmd) = super::large_body::scroll(app, -super::large_body::half_page(app)) {
+        return cmd;
+    }
     let pane = &mut app.flows.message;
     pane.scroll_by(-pane.half_page());
     Cmd::None

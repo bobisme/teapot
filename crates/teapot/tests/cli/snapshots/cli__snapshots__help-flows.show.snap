@@ -10,9 +10,14 @@ Arguments:
   <FLOW>  The flow: an ID, `@last` or `@-n`.
 
 Options:
+      --base64               Include every body as base64, text or binary, for a byte view (the
+                             TUI's hex view and long bodies). Implies --binary.
       --binary               Include binary bodies, as base64 (default: described, not included).
       --max-body <MAX_BODY>  Most bytes of each body, up to 1048576; a longer body is cut and the
                              reply gives the command for more. [default: 32768]
+      --offset <OFFSET>      Skip this many bytes of each body (of the decoded body, unless
+                             --stored) before the first one included: read a long body a window
+                             of --max-body bytes at a time. With an offset no body is whole. [default: 0]
       --part <PART>          `all` (default), `request`, `response`, `headers` or `body`. [default: all] [possible values: all, request, response, headers, body]
       --stored               Bodies as stored, without undoing their `Content-Encoding`
                              (default: decoded). Terminal escaping is a separate matter: the
@@ -38,6 +43,9 @@ Examples:
 
   # A binary body, as base64
   teapot flows show 412 --binary --json
+
+  # The second MiB of a long body
+  teapot flows show 412 --part response --offset 1048576 --max-body 1048576
 
 Agent workflow:
   # Find it

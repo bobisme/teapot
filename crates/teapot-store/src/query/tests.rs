@@ -1450,6 +1450,79 @@ fn bodies_are_decoded_on_request_and_bounded() {
     drop(writer);
 }
 
+// bn-1ti: a long body read a window at a time, plain and coded.
+#[test]
+fn a_body_is_read_a_window_at_a_time_from_an_offset() {
+    let (_tmp, dir, acquired) = project();
+    let writer = start_writer(&dir, &acquired);
+    let tx = writer.sender();
+    let mut rng = Rng(11);
+    let text: Vec<u8> = (0..5000_u32).map(|i| b'a' + (i % 26) as u8).collect();
+    let mut plain = random_flow(&mut rng);
+    let mut coded = random_flow(&mut rng);
+    for (flow, coding) in [(&mut plain, None), (&mut coded, Some("gzip"))] {
+        let mut headers = Headers::default();
+        if let Some(c) = coding {
+            headers.push("Content-Encoding", c);
+        }
+        let bytes = if coding.is_some() {
+            gzip(&text)
+        } else {
+            text.clone()
+        };
+        flow.response = Some(Response {
+            line: None,
+            headers,
+            body: Some(Body::complete_bytes(bytes)),
+            trailers: None,
+            raw_head: WireBytes::default(),
+            anomalies: Vec::new(),
+            timing: Timing::starting(T0),
+        });
+    }
+    let plain_id = store(&tx, &plain);
+    let coded_id = store(&tx, &coded);
+    committed(&writer);
+    let reader = FlowReader::open(&dir).expect("reader");
+    for id in [plain_id, coded_id] {
+        let read = |offset: u64, max_bytes: usize| {
+            reader
+                .read_body_at(
+                    id,
+                    MessageKind::Response,
+                    BodyRead {
+                        decode: true,
+                        max_bytes,
+                    },
+                    offset,
+                )
+                .expect("read")
+                .expect("body")
+        };
+        let mut joined = Vec::new();
+        let mut offset = 0;
+        loop {
+            let window = read(offset, 1024);
+            assert!(window.bytes.len() <= 1024);
+            joined.extend_from_slice(&window.bytes);
+            offset += window.bytes.len() as u64;
+            if !window.cut {
+                break;
+            }
+        }
+        assert_eq!(joined, text, "the windows make up the body");
+        let middle = read(4000, 10);
+        assert_eq!(middle.bytes, &text[4000..4010]);
+        assert!(middle.cut);
+        let last = read(4990, 100);
+        assert_eq!(last.bytes, &text[4990..]);
+        assert!(!last.cut, "nothing follows the last window");
+        let past = read(9000, 100);
+        assert!(past.bytes.is_empty() && !past.cut);
+    }
+    drop(writer);
+}
+
 // ---------------------------------------------------------------------------
 // Bounded work.
 
