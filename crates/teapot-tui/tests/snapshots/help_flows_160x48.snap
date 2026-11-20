@@ -26,6 +26,8 @@
                                       │ u        Show the other form: as received, or as sent upstream / to the client   │
                                       │ z        Fold or unfold the first JSON object or array on screen                 │
                                       │ Z        Fold every JSON object and array, or unfold them all                    │
+                                      │ d        Compare the marked flows, or the selected flow with its parent          │
+                                      │ D        Compare the selected flow with the flow it was replayed from            │
                                       │ S        Add the selected flow's origin to scope (asks first)                    │
                                       │ s        Show the scope (d removes an entry)                                     │
                                       │                                                                                  │
@@ -41,8 +43,6 @@
                                       │ Terminals                                                                        │
                                       │ Under tmux, screen, zellij and the WezTerm mux synchronized output is            │
                                       │ off, so some tearing is expected.                                                │
-                                      │                                                                                  │
                                       │ Esc closes                                                                       │
                                       └──────────────────────────────────────────────────────────────────────────────────┘
-
  q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  : command  Ctrl+p palette  ? help  L log  e edit  i intercept  ↑↓ move  Space mark  o sort
