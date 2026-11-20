@@ -24,6 +24,8 @@ pub struct Installed {
     /// Match-and-replace rules (`crate::rules`).
     pub rules: RulesStage,
     // bn-1he: the intercept stage.
+    /// Pause, edit, resume and drop (`crate::intercept`).
+    pub intercept: crate::intercept::stage::InterceptStage,
 }
 
 /// The listener's stages, in slot order (`Stages::new` sorts them).
@@ -36,5 +38,9 @@ pub fn stages(installed: &Installed) -> Stages {
             Arc::new(installed.rules.clone()) as Arc<dyn Stage>,
         ),
         // bn-1he: the intercept stage.
+        (
+            StageSlot::Intercept,
+            Arc::new(installed.intercept.clone()) as Arc<dyn Stage>,
+        ),
     ])
 }

@@ -29,9 +29,15 @@
 //! application, rules, Lua, intercept, then the gate. Response: rules, Lua,
 //! intercept, session learning.
 //!
-//! Stages are synchronous. The intercept stage (M2) waits for a person and so
-//! needs a "hold" outcome that the driver turns into a wait; that is an M2
-//! addition (a new [`StageOutcome`] variant, which is `#[non_exhaustive]`).
+//! Stages are synchronous. The intercept stage waits for a person, so it
+//! answers [`StageOutcome::Hold`] in a body phase (bn-1he): the driver keeps
+//! the working message, yields `driver::Action::Hold` and waits for
+//! `driver::Input::Decision`, then runs the stages after the one that held.
+//!
+//! A body streamed although some stage wanted it whole skips the body
+//! stages; each stage is told ([`Stage::request_streamed`],
+//! [`Stage::response_streamed`]) and may name a tag for the flow (bn-1he:
+//! the intercept stage says it skipped the flow).
 //!
 //! Owner: bn-3ad.
 
@@ -91,6 +97,9 @@ pub enum StageOutcome {
     /// Stop the exchange: no answer, both connections closed. The text is the
     /// flow's error.
     Abort(String),
+    /// Hold the message until a decision comes (the intercept queue,
+    /// bn-1he). Only in a body phase; in a headers phase it is `Continue`.
+    Hold(crate::intercept::queue::Hold),
 }
 
 /// A hook point in the pipeline. Every method has a no-op default.
@@ -132,6 +141,20 @@ pub trait Stage: Send + Sync {
     fn response_body(&self, edit: &mut ResponseEdit<'_>) -> StageOutcome {
         let _ = edit;
         StageOutcome::Continue
+    }
+
+    /// The request body is streamed although some stage wanted it whole, so
+    /// the body stages will not run (bn-1he). A tag for the flow, if any.
+    fn request_streamed(&self, edit: &RequestEdit<'_>) -> Option<String> {
+        let _ = edit;
+        None
+    }
+
+    /// The response body is streamed although some stage wanted it whole.
+    /// As [`Stage::request_streamed`].
+    fn response_streamed(&self, edit: &ResponseEdit<'_>) -> Option<String> {
+        let _ = edit;
+        None
     }
 }
 

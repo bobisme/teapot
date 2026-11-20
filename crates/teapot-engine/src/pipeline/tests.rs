@@ -248,6 +248,11 @@ fn drive_cut(exchange: &mut Exchange, request: &[u8], response: &[u8], step: usi
         let input = match exchange.wants() {
             Want::Nothing => break,
             Want::Request => client.next().map_or(Input::ClientGone, Input::Request),
+            // bn-1he: no stage here holds.
+            Want::Decision => Input::Decision(Box::new(crate::intercept::queue::Decided {
+                decision: crate::intercept::queue::Decision::Forward,
+                timed_out: false,
+            })),
             Want::Connection => Input::Connected(Upstream {
                 server_addr: server(),
                 server_tls: None,

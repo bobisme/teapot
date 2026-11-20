@@ -16,6 +16,8 @@
 //! | `RequestOrResponse` | whichever comes first: a streamed request body is being forwarded, and the server may answer early (an interim `100`, or a final response that cuts the upload short) |
 //! | `Nothing` | the exchange finished: the last action was [`Action::Finish`] |
 //!
+//! | `Decision` | the intercept queue's decision ([`Input::Decision`]) on the message held by the last [`Action::Hold`] (bn-1he); the client is watched meanwhile, and [`Input::ClientGone`] ends the flow `interrupted` |
+//!
 //! [`Input::ClientGone`] and [`Input::Abort`] may be delivered at any time
 //! (the loop watches the client for the whole upstream wait, plan 5.4). An
 //! input that does not fit the current phase is a bug in the caller; the
@@ -47,6 +49,13 @@
 //! - **Refusal** by the gate (or by the connector's address check): `403`
 //!   naming the reason, flow `error`, the upstream never dialled.
 //! - **Abort** by a stage: nothing written, both connections closed.
+//! - **Hold** by a stage in a body phase (the intercept queue, bn-1he): the
+//!   flow is recorded `intercepted`, [`Action::Hold`] hands the loop the
+//!   message, and the exchange waits for [`Input::Decision`]. Forwarded or
+//!   edited, it goes on from the stage after the one that held (an edited
+//!   request is compared with the request as received like any stage's
+//!   edit, so it turns originated and the gate checks it); dropped, a held
+//!   request gets a local `502` and a held response closes both connections.
 //! - **Malformed request** (ambiguous framing, a head over a limit, a body
 //!   whose chunked framing broke, a head the serializer will not write):
 //!   `400` (`431` for a head over a limit), flow `malformed`, nothing
@@ -74,7 +83,10 @@ use teapot_core::flow::{
 use teapot_store::record::{BodyContent, FlowStart, MessageKind};
 use time::OffsetDateTime;
 
-use super::body_phase::{BodyBuffer, request_edit, run_request_body, run_response_body};
+use super::body_phase::{
+    BodyBuffer, request_edit, request_streamed_tags, response_streamed_tags, run_request_body,
+    run_response_body,
+};
 use super::capture::{BodyRecord, CaptureEvent, FlowChange, FlowFinal};
 use super::gate::{GateQuery, GateVerdict, OFF_PASS_TAG, Refusal, RequestGate};
 use super::headers_phase::{
@@ -84,6 +96,7 @@ use super::headers_phase::{
 use super::provenance::{EditScope, FlowProvenance};
 use super::stage::{LocalReply, StageOutcome, Stages};
 use crate::clock::SharedClock;
+use crate::intercept::queue::{Decided, Decision, Direction, Hold, Snapshot};
 use crate::relay::local_reply;
 
 /// Tag on a flow whose body was streamed although a stage wanted it whole:
@@ -136,6 +149,8 @@ pub enum Input {
     UpstreamClosed,
     /// The client went away.
     ClientGone,
+    /// The intercept queue decided about the held message (bn-1he).
+    Decision(Box<Decided>),
     /// Stop now (timeout, shutdown). The reply, if any, is written only when
     /// the client has received nothing yet.
     Abort {
@@ -188,8 +203,20 @@ pub enum Action {
     },
     /// Write these bytes to the client.
     WriteClient(Vec<u8>),
+    /// Put the message in the intercept queue and wait for its decision
+    /// ([`Want::Decision`], bn-1he).
+    Hold(Box<HoldRequest>),
     /// The exchange is over.
     Finish(Finish),
+}
+
+/// A message a stage held (bn-1he): the queue to wait in and the message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HoldRequest {
+    /// What the stage asked for.
+    pub hold: Hold,
+    /// The message as it stands.
+    pub snapshot: Snapshot,
 }
 
 /// A connection the gate allowed.
@@ -236,6 +263,8 @@ pub enum Want {
     Response,
     /// Either, whichever comes first.
     RequestOrResponse,
+    /// The intercept queue's decision on the held message (bn-1he).
+    Decision,
     /// Nothing: finished.
     Nothing,
 }
@@ -260,7 +289,18 @@ enum Phase {
     RespFraming,
     RespBuffer(BodyBuffer),
     RespStream(BodyWriter),
+    /// Held by a stage (bn-1he), waiting for [`Input::Decision`].
+    Held(HeldAt),
     Done,
+}
+
+/// Where an exchange was held, and what it needs to go on.
+#[derive(Debug)]
+enum HeldAt {
+    /// In the request body phase; the stages from `next` run on resume.
+    Request { next: usize },
+    /// In the response body phase, with the working body.
+    Response { next: usize, body: Option<Vec<u8>> },
 }
 
 /// Byte counts of one streamed body.
@@ -310,6 +350,8 @@ pub struct Exchange {
     client_written: bool,
     /// An interim `1xx` was forwarded; its framing and end come next.
     in_interim: bool,
+    /// bn-1he: the intercept queue resumed the request with an edit.
+    intercept_edited: bool,
 }
 
 impl Exchange {
@@ -349,6 +391,7 @@ impl Exchange {
             connected: false,
             client_written: false,
             in_interim: false,
+            intercept_edited: false,
         }
     }
 
@@ -362,8 +405,16 @@ impl Exchange {
             Phase::RespHead | Phase::RespFraming | Phase::RespBuffer(_) | Phase::RespStream(_) => {
                 Want::Response
             }
+            Phase::Held(_) => Want::Decision,
             Phase::Done => Want::Nothing,
         }
+    }
+
+    /// True when the intercept queue resumed the request with an edit
+    /// (bn-1he: the proxy loop admits it as `WorkKind::InterceptResume`).
+    #[must_use]
+    pub const fn intercept_edited(&self) -> bool {
+        self.intercept_edited
     }
 
     /// The request as it will be sent, once its head phase ran (bn-2g9: the
@@ -397,7 +448,9 @@ impl Exchange {
         let phase = std::mem::replace(&mut self.phase, Phase::Done);
         match (phase, input) {
             (Phase::Done, _) => {}
+            (Phase::Held(_), Input::ClientGone) => self.client_gone_held(),
             (_, Input::ClientGone) => self.client_gone(),
+            (Phase::Held(at), Input::Decision(decided)) => self.decided(at, *decided),
             (phase, Input::Abort { reason, reply }) => self.abort(&phase, reason, reply),
             (Phase::ReqHead, Input::Request(event)) => self.request_head(event),
             (Phase::ReqFraming, Input::Request(Event::Framing(framing))) => {
@@ -613,6 +666,7 @@ impl Exchange {
             BodyPlan::Stream(reason) => {
                 if wants && reason != StreamReason::NoConsumer {
                     self.tag(BODY_STAGES_SKIPPED_TAG);
+                    self.tag_request_streamed();
                 }
                 self.gate_and_dial(OnConnect::Stream { prefix: Vec::new() });
             }
@@ -651,6 +705,7 @@ impl Exchange {
                     prefix.extend_from_slice(&data);
                     if self.parts.stages.wants_request_body() {
                         self.tag(BODY_STAGES_SKIPPED_TAG);
+                        self.tag_request_streamed();
                     }
                     self.gate_and_dial(OnConnect::Stream { prefix });
                 }
@@ -689,27 +744,205 @@ impl Exchange {
             self.received_body = Some(bytes.clone());
             self.working_body = Some(bytes);
         }
+        self.request_stages_from(0);
+    }
+
+    /// The request body stages from `from` on (after a hold, the stage
+    /// after the one that held), then the gate.
+    fn request_stages_from(&mut self, from: usize) {
         if let (Some(working), Some(destination), Some(original)) = (
             self.working.as_mut(),
             self.destination.as_mut(),
             self.original_destination.as_ref(),
         ) {
-            let outcome = run_request_body(
+            let (outcome, at) = run_request_body(
                 &self.parts.stages,
+                from,
                 working,
                 &mut self.working_body,
-                destination,
-                original,
+                (destination, original),
                 &mut self.tags,
                 &self.parts.facts,
             );
             self.note_request_edits();
             self.flush_tags();
+            if let StageOutcome::Hold(hold) = outcome {
+                return self.hold_request(hold, at + 1);
+            }
             if !self.stage_outcome_on_request(outcome) {
                 return;
             }
         }
         self.gate_and_dial(OnConnect::SendBuffered);
+    }
+
+    // ----- held (the intercept queue, bn-1he) --------------------------------
+
+    fn set_live_state(&mut self, state: FlowState) {
+        self.capture(CaptureEvent::Update(Box::new(FlowChange {
+            state: Some(state),
+            ..FlowChange::default()
+        })));
+    }
+
+    fn hold_request(&mut self, hold: Hold, next: usize) {
+        let (Some(request), Some(destination)) = (self.working.clone(), self.destination.clone())
+        else {
+            return self.fail_closed("a request was held without a request");
+        };
+        self.set_live_state(FlowState::Intercepted);
+        let snapshot = Snapshot {
+            direction: Direction::Request,
+            request,
+            request_body: self.working_body.clone(),
+            destination,
+            facts: self.parts.facts.clone(),
+            response: None,
+            response_body: None,
+        };
+        self.out
+            .push(Action::Hold(Box::new(HoldRequest { hold, snapshot })));
+        self.phase = Phase::Held(HeldAt::Request { next });
+    }
+
+    fn hold_response(&mut self, hold: Hold, next: usize, body: Option<Vec<u8>>) {
+        let request = self
+            .sent_request
+            .clone()
+            .or_else(|| self.working.clone())
+            .unwrap_or_else(|| empty_request(self.parts.started_at));
+        let Some(destination) = self.destination.clone() else {
+            return self.fail_closed("a response was held without a destination");
+        };
+        self.set_live_state(FlowState::Intercepted);
+        let snapshot = Snapshot {
+            direction: Direction::Response,
+            request,
+            request_body: self.working_body.clone(),
+            destination,
+            facts: self.parts.facts.clone(),
+            response: self.working_response.clone(),
+            response_body: body.clone(),
+        };
+        self.out
+            .push(Action::Hold(Box::new(HoldRequest { hold, snapshot })));
+        self.phase = Phase::Held(HeldAt::Response { next, body });
+    }
+
+    /// The queue decided: go on, edited or not, or drop.
+    fn decided(&mut self, at: HeldAt, decided: Decided) {
+        use crate::intercept as tags;
+        self.set_live_state(FlowState::Live);
+        if decided.timed_out {
+            self.tag(tags::TIMED_OUT_TAG);
+        }
+        match (at, decided.decision) {
+            (HeldAt::Request { next }, Decision::Forward) => self.request_stages_from(next),
+            (HeldAt::Request { next }, Decision::Request(change)) => {
+                self.tag(tags::EDITED_TAG);
+                self.intercept_edited = true;
+                self.apply_request_change(*change);
+                self.request_stages_from(next);
+            }
+            (HeldAt::Response { next, body }, Decision::Forward) => {
+                self.response_stages_from(next, body);
+            }
+            (HeldAt::Response { next, .. }, Decision::Response(change)) => {
+                self.tag(tags::EDITED_TAG);
+                let change = *change;
+                let mut response = change.response;
+                response.body = None;
+                self.working_response = Some(response);
+                self.response_stages_from(next, change.body);
+            }
+            (HeldAt::Request { .. }, Decision::Drop) => {
+                self.tag(tags::DROPPED_TAG);
+                self.flush_tags();
+                let reply = tags::dropped_reply();
+                self.reply_and_finish(
+                    &reply,
+                    FlowState::Error,
+                    Some(tags::DROPPED_TEXT.to_owned()),
+                );
+            }
+            (HeldAt::Response { .. }, Decision::Drop) => {
+                self.tag(tags::DROPPED_TAG);
+                self.finish(FlowState::Error, Some(tags::DROPPED_TEXT.to_owned()));
+            }
+            (HeldAt::Request { .. }, Decision::Response(_))
+            | (HeldAt::Response { .. }, Decision::Request(_)) => {
+                self.fail_closed("the intercept decision was for the other message");
+            }
+        }
+    }
+
+    /// Puts an edited request in place of the working one. A changed `Host`
+    /// moves the destination, unless the change names one.
+    fn apply_request_change(&mut self, change: crate::intercept::queue::RequestChange) {
+        let (Some(working), Some(destination)) = (self.working.as_mut(), self.destination.as_mut())
+        else {
+            return;
+        };
+        let host_before = working.headers.get(b"host").map(<[u8]>::to_vec);
+        let request = change.request;
+        working.line = request.line;
+        working.headers = request.headers;
+        working.trailers = request.trailers;
+        self.working_body = change.body;
+        if let Some(to) = change.destination {
+            *destination = to;
+        } else if let Some(host) = working.headers.get(b"host")
+            && host_before.as_deref() != Some(host)
+            && let Some(to) = crate::rules::map_remote::host_destination(host, destination.scheme)
+        {
+            *destination = to;
+        }
+    }
+
+    fn client_gone_held(&mut self) {
+        self.tag(crate::intercept::CLIENT_GONE_TAG);
+        self.finish(
+            FlowState::Interrupted,
+            Some("the client went away while the flow was held in the intercept queue".to_owned()),
+        );
+    }
+
+    /// bn-1he: the stages' own tags for a request body they will not see.
+    fn tag_request_streamed(&mut self) {
+        if let (Some(working), Some(destination), Some(original)) = (
+            self.working.as_mut(),
+            self.destination.as_mut(),
+            self.original_destination.as_ref(),
+        ) {
+            let tags = request_streamed_tags(
+                &self.parts.stages,
+                working,
+                (destination, original),
+                &self.parts.facts,
+            );
+            for tag in tags {
+                self.tag(&tag);
+            }
+        }
+    }
+
+    /// As [`Self::tag_request_streamed`], for the response.
+    fn tag_response_streamed(&mut self) {
+        let request = self
+            .sent_request
+            .clone()
+            .unwrap_or_else(|| empty_request(self.parts.started_at));
+        if let Some(working) = self.working_response.as_mut() {
+            let tags = response_streamed_tags(
+                &self.parts.stages,
+                &request,
+                working,
+                (&self.parts.facts, self.destination.as_ref()),
+            );
+            for tag in tags {
+                self.tag(&tag);
+            }
+        }
     }
 
     fn record_request_body(
@@ -1155,6 +1388,7 @@ impl Exchange {
             BodyPlan::Stream(reason) => {
                 if wants && reason != StreamReason::NoConsumer {
                     self.tag(BODY_STAGES_SKIPPED_TAG);
+                    self.tag_response_streamed();
                     self.flush_tags();
                 }
                 self.start_response_stream(&[]);
@@ -1306,6 +1540,7 @@ impl Exchange {
                     prefix.extend_from_slice(&data);
                     if self.parts.stages.wants_response_body() {
                         self.tag(BODY_STAGES_SKIPPED_TAG);
+                        self.tag_response_streamed();
                         self.flush_tags();
                     }
                     self.start_response_stream(&prefix);
@@ -1356,7 +1591,17 @@ impl Exchange {
             let now = self.now();
             self.capture(CaptureEvent::MessageDone(MessageKind::Response, now));
         }
-        let mut body = has_body.then_some(bytes);
+        let body = has_body.then_some(bytes);
+        let Some(working) = self.working_response.as_mut() else {
+            return self.fail_closed("a response body without a response");
+        };
+        working.trailers.clone_from(&trailers);
+        self.response_stages_from(0, body);
+    }
+
+    /// The response body stages from `from` on (after a hold, the stage
+    /// after the one that held), then the write to the client.
+    fn response_stages_from(&mut self, from: usize, mut body: Option<Vec<u8>>) {
         let request = self
             .sent_request
             .clone()
@@ -1364,9 +1609,9 @@ impl Exchange {
         let Some(mut working) = self.working_response.take() else {
             return self.fail_closed("a response body without a response");
         };
-        working.trailers.clone_from(&trailers);
-        let outcome = run_response_body(
+        let (outcome, at) = run_response_body(
             &self.parts.stages,
+            from,
             &request,
             &mut working,
             &mut body,
@@ -1375,6 +1620,9 @@ impl Exchange {
         );
         self.flush_tags();
         self.working_response = Some(working.clone());
+        if let StageOutcome::Hold(hold) = outcome {
+            return self.hold_response(hold, at + 1, body);
+        }
         if !self.stage_outcome_on_response(outcome) {
             return;
         }
@@ -1939,6 +2187,7 @@ const fn input_name(input: &Input) -> &'static str {
         Input::Response(_) => "a response event",
         Input::UpstreamClosed => "an upstream close",
         Input::ClientGone => "a client close",
+        Input::Decision(_) => "an intercept decision",
         Input::Abort { .. } => "an abort",
     }
 }
@@ -1954,6 +2203,7 @@ const fn phase_name(phase: &Phase) -> &'static str {
         Phase::RespFraming => "the response framing phase",
         Phase::RespBuffer(_) => "the response body phase",
         Phase::RespStream(_) => "the response stream",
+        Phase::Held(_) => "the intercept wait",
         Phase::Done => "a finished exchange",
     }
 }

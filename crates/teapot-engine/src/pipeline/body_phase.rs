@@ -103,18 +103,20 @@ pub fn response_edited(
         || received_body != working_body
 }
 
-/// Runs the request body hooks in order on the working request and body.
-/// Returns the first outcome that is not `Continue`, or `Continue`.
+/// Runs the request body hooks in order on the working request and body,
+/// from the stage at `from` (0 for all; after a hold, the one after the stage
+/// that held). Returns the first outcome that is not `Continue` and the
+/// position of the stage that gave it, or `Continue`.
 pub(crate) fn run_request_body(
     stages: &Stages,
+    from: usize,
     request: &mut Request,
     body: &mut Option<Vec<u8>>,
-    destination: &mut Destination,
-    original: &Destination,
+    (destination, original): (&mut Destination, &Destination),
     tags: &mut Vec<String>,
     facts: &ConnectionFacts,
-) -> StageOutcome {
-    for stage in stages.request_order() {
+) -> (StageOutcome, usize) {
+    for (at, stage) in stages.request_order().enumerate().skip(from) {
         let mut edit = RequestEdit {
             request,
             body: Some(body),
@@ -126,22 +128,23 @@ pub(crate) fn run_request_body(
         };
         let outcome = stage.request_body(&mut edit);
         if outcome != StageOutcome::Continue {
-            return outcome;
+            return (outcome, at);
         }
     }
-    StageOutcome::Continue
+    (StageOutcome::Continue, 0)
 }
 
 /// Runs the response body hooks in order. As [`run_request_body`].
 pub(crate) fn run_response_body(
     stages: &Stages,
+    from: usize,
     request: &Request,
     response: &mut Response,
     body: &mut Option<Vec<u8>>,
     tags: &mut Vec<String>,
     (facts, destination): (&ConnectionFacts, Option<&Destination>),
-) -> StageOutcome {
-    for stage in stages.response_order() {
+) -> (StageOutcome, usize) {
+    for (at, stage) in stages.response_order().enumerate().skip(from) {
         let mut edit = ResponseEdit {
             request,
             response,
@@ -153,10 +156,59 @@ pub(crate) fn run_response_body(
         };
         let outcome = stage.response_body(&mut edit);
         if outcome != StageOutcome::Continue {
-            return outcome;
+            return (outcome, at);
         }
     }
-    StageOutcome::Continue
+    (StageOutcome::Continue, 0)
+}
+
+/// The tags the stages give a request whose body is streamed although some
+/// stage wanted it whole (`Stage::request_streamed`, bn-1he).
+pub(crate) fn request_streamed_tags(
+    stages: &Stages,
+    request: &mut Request,
+    (destination, original): (&mut Destination, &Destination),
+    facts: &ConnectionFacts,
+) -> Vec<String> {
+    let mut tags = Vec::new();
+    let mut scratch = Vec::new();
+    for stage in stages.request_order() {
+        let edit = RequestEdit {
+            request,
+            body: None,
+            destination,
+            original,
+            tags: &mut scratch,
+            stream: None,
+            facts,
+        };
+        tags.extend(stage.request_streamed(&edit));
+    }
+    tags
+}
+
+/// As [`request_streamed_tags`], for a response.
+pub(crate) fn response_streamed_tags(
+    stages: &Stages,
+    request: &Request,
+    response: &mut Response,
+    (facts, destination): (&ConnectionFacts, Option<&Destination>),
+) -> Vec<String> {
+    let mut tags = Vec::new();
+    let mut scratch = Vec::new();
+    for stage in stages.response_order() {
+        let edit = ResponseEdit {
+            request,
+            response,
+            body: None,
+            tags: &mut scratch,
+            stream: None,
+            facts,
+            destination,
+        };
+        tags.extend(stage.response_streamed(&edit));
+    }
+    tags
 }
 
 #[cfg(test)]
