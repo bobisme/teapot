@@ -2869,7 +2869,9 @@ dependencies = [
  "rcgen",
  "rustls",
  "rustls-pki-types",
+ "sha2 0.11.1",
  "teapot-lab",
+ "thiserror",
  "time",
 ]
 

@@ -6,5 +6,6 @@ pub mod bomb;
 pub mod chunked;
 pub mod malformed;
 pub mod plain;
+pub mod slow;
 pub mod sse;
 pub mod websocket;
