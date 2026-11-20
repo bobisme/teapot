@@ -313,6 +313,7 @@ pub(crate) fn run_request_headers(
     request: &mut Request,
     destination: &mut Destination,
     tags: &mut Vec<String>,
+    facts: &ConnectionFacts,
 ) -> (StageOutcome, bool) {
     let mut stream = false;
     for stage in stages.request_order() {
@@ -322,6 +323,7 @@ pub(crate) fn run_request_headers(
             destination,
             tags,
             stream: Some(&mut stream),
+            facts,
         };
         let outcome = stage.request_headers(&mut edit);
         if outcome != StageOutcome::Continue {
@@ -337,6 +339,7 @@ pub(crate) fn run_response_headers(
     request: &Request,
     response: &mut Response,
     tags: &mut Vec<String>,
+    (facts, destination): (&ConnectionFacts, Option<&Destination>),
 ) -> (StageOutcome, bool) {
     let mut stream = false;
     for stage in stages.response_order() {
@@ -346,6 +349,8 @@ pub(crate) fn run_response_headers(
             body: None,
             tags,
             stream: Some(&mut stream),
+            facts,
+            destination,
         };
         let outcome = stage.response_headers(&mut edit);
         if outcome != StageOutcome::Continue {

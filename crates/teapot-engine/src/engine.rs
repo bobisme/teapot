@@ -405,6 +405,10 @@ pub struct EngineCtx {
     // bn-2gv: the replay client (`crate::replay`).
     // bn-1he: the intercept queue (`crate::intercept`).
     // bn-g4f: the rules and the installed stages (`crate::rules`, `pipeline::installed`).
+    /// The rule set in force (bn-g4f), shared with the rules stage of every
+    /// listener. `teapot rules` (bn-2us) saves `config.toml`, compiles the
+    /// new set and calls [`crate::rules::Rules::replace`] here.
+    pub rules: crate::rules::Rules,
     // bn-1f9: the approval store (`crate::approval`).
     /// Approvals kept outside the project (plan 13); map-local rules read it.
     pub approvals: Arc<crate::approval::ApprovalStore>,
@@ -828,6 +832,19 @@ pub fn run(
     // bn-2gv: the replay client (`crate::replay`).
     // bn-1he: the intercept queue (`crate::intercept`).
     // bn-g4f: the rules and the installed stages (`crate::rules`, `pipeline::installed`).
+    // `[[rules]]` was checked when the file was read; map-local approvals
+    // are looked up now (an unapproved rule is reported and never reads).
+    let rules = crate::rules::Rules::load(
+        &config.section::<teapot_store::config::rules::Rules>()?,
+        &crate::rules::LoadContext {
+            project_id: &project_id.to_string(),
+            project_root: project.root(),
+            approvals: &crate::approval::ApprovalStore::new(dirs::state_dir(&env)?),
+        },
+    );
+    let installed = crate::pipeline::installed::Installed {
+        rules: crate::rules::stage::RulesStage::new(rules.clone(), gate.scope().clone()),
+    };
     // bn-1f9: the approval store (`crate::approval`).
     let approvals = Arc::new(crate::approval::ApprovalStore::new(dirs::state_dir(&env)?));
     // bn-1nb: attached clients and `@sel`.
@@ -870,6 +887,7 @@ pub fn run(
         // bn-2gv: the replay client (`crate::replay`).
         // bn-1he: the intercept queue (`crate::intercept`).
         // bn-g4f: the rules and the installed stages (`crate::rules`, `pipeline::installed`).
+        rules,
         // bn-1f9: the approval store (`crate::approval`).
         approvals,
         // bn-1nb: attached clients and `@sel`.
@@ -905,10 +923,15 @@ pub fn run(
             counters,
             bus: bus.clone(),
             relay: RelayTimeouts::from_settings(&proxy),
-            streaming: StreamSettings::from_proxy(&proxy),
             interception,
             // M2 (notes/m2-layout.md): the installed stages (`pipeline::installed`).
             // bn-g4f: stages, also carrying bn-1he's intercept stage.
+            streaming: StreamSettings {
+                stages: crate::pipeline::installed::stages(&installed),
+                ..StreamSettings::from_proxy(&proxy)
+            },
+            allocator: engine_ctx.allocator.clone(),
+            stop: Some(engine_ctx.stop.clone()),
             ..ConnContext::new(
                 clock.clone(),
                 resolver,

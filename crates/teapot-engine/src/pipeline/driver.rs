@@ -588,6 +588,7 @@ impl Exchange {
             &mut working,
             &mut working_destination,
             &mut self.tags,
+            &self.parts.facts,
         );
         self.original_destination = Some(destination);
         self.working = Some(working);
@@ -697,6 +698,7 @@ impl Exchange {
                 &mut self.working_body,
                 destination,
                 &mut self.tags,
+                &self.parts.facts,
             );
             self.note_request_edits();
             self.flush_tags();
@@ -1123,8 +1125,13 @@ impl Exchange {
             .clone()
             .unwrap_or_else(|| empty_request(self.parts.started_at));
         let mut working = received;
-        let (outcome, stream_asked) =
-            run_response_headers(&self.parts.stages, &request, &mut working, &mut self.tags);
+        let (outcome, stream_asked) = run_response_headers(
+            &self.parts.stages,
+            &request,
+            &mut working,
+            &mut self.tags,
+            (&self.parts.facts, self.destination.as_ref()),
+        );
         self.flush_tags();
         self.working_response = Some(working);
         self.response_framing = Some(framing.clone());
@@ -1361,6 +1368,7 @@ impl Exchange {
             &mut working,
             &mut body,
             &mut self.tags,
+            (&self.parts.facts, self.destination.as_ref()),
         );
         self.flush_tags();
         self.working_response = Some(working.clone());

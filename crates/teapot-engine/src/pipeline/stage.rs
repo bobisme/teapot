@@ -38,7 +38,9 @@
 use std::fmt;
 use std::sync::Arc;
 
-use teapot_core::flow::{Destination, Headers, Request, RequestLine, Response, StatusLine};
+use teapot_core::flow::{
+    ConnectionFacts, Destination, Headers, Request, RequestLine, Response, StatusLine,
+};
 
 /// Where a stage sits in the pipeline (plan 6.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -246,9 +248,17 @@ pub struct RequestEdit<'a> {
     pub(crate) destination: &'a mut Destination,
     pub(crate) tags: &'a mut Vec<String>,
     pub(crate) stream: Option<&'a mut bool>,
+    pub(crate) facts: &'a ConnectionFacts,
 }
 
 impl RequestEdit<'_> {
+    /// The client connection's facts (`CONNECT` authority, client TLS):
+    /// what a scope check of the request reads besides the request (bn-g4f).
+    #[must_use]
+    pub const fn facts(&self) -> &ConnectionFacts {
+        self.facts
+    }
+
     /// The request as it stands (its `body` field is not filled: see
     /// [`RequestEdit::body`]).
     #[must_use]
@@ -315,9 +325,24 @@ pub struct ResponseEdit<'a> {
     pub(crate) body: Option<&'a mut Option<Vec<u8>>>,
     pub(crate) tags: &'a mut Vec<String>,
     pub(crate) stream: Option<&'a mut bool>,
+    pub(crate) facts: &'a ConnectionFacts,
+    pub(crate) destination: Option<&'a Destination>,
 }
 
 impl ResponseEdit<'_> {
+    /// The client connection's facts (bn-g4f).
+    #[must_use]
+    pub const fn facts(&self) -> &ConnectionFacts {
+        self.facts
+    }
+
+    /// Where the request was sent, when it was (bn-g4f: a rule's filter
+    /// and the implicit `in:scope` read it).
+    #[must_use]
+    pub const fn destination(&self) -> Option<&Destination> {
+        self.destination
+    }
+
     /// The request as it was sent upstream.
     #[must_use]
     pub const fn request(&self) -> &Request {

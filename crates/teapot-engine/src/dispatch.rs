@@ -175,6 +175,13 @@ pub struct ConnContext<R, D: Dial> {
     /// `browser::own_traffic`): the table of the browser's own service calls
     /// that are refused there. `None` on the main listener.
     pub own_traffic: Option<Arc<crate::browser::own_traffic::OwnTraffic>>,
+    /// bn-g4f: the request allocator: a relayed request a stage sent to a
+    /// new destination draws one unit here (`relay::http1`). Off (meters
+    /// nothing) by default.
+    pub allocator: crate::allocator::Allocator,
+    /// bn-g4f: the stop path: a relayed request a stage edited is admitted
+    /// here as originated work. `None` admits everything (tests).
+    pub stop: Option<crate::stop::StopController>,
 }
 
 impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
@@ -210,6 +217,8 @@ impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
             streaming: crate::relay::streaming::StreamSettings::default(),
             listeners: crate::relay::loop_guard::OwnListeners::default(),
             own_traffic: None,
+            allocator: crate::allocator::Allocator::off(),
+            stop: None,
         }
     }
 
@@ -240,6 +249,8 @@ impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
             streaming: self.streaming.clone(),
             listeners: self.listeners.clone(),
             own_traffic,
+            allocator: self.allocator.clone(),
+            stop: self.stop.clone(),
         }
     }
 

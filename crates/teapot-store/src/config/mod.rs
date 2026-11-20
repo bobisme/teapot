@@ -157,6 +157,7 @@ pub static SECTIONS: &[SectionEntry] = &[
     // bn-1dh: scope::Scope.
     entry::<scope::Scope>(), // bn-1dh
     // bn-g4f: rules::Rules.
+    entry::<rules::Rules>(), // bn-g4f
     // bn-1he: intercept::Intercept.
     entry::<proxy::Proxy>(),        // bn-1kw
     entry::<hosts::Hosts>(),        // bn-3as

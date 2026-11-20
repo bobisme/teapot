@@ -568,6 +568,9 @@ struct Flight<St> {
     /// request event is read while this holds bytes). Written once the
     /// answer was looked at, dropped when it was a final response.
     unsent: Vec<u8>,
+    /// bn-g4f: an edited relayed request is originated work (`crate::stop`):
+    /// its ticket, checked before every upstream write.
+    ticket: Option<crate::stop::Ticket>,
     /// A final response arrived while the request body was still being
     /// streamed: the client connection closes with a lingering close.
     upload_cut: bool,
@@ -679,6 +682,7 @@ where
             client_failed: false,
             cause: Cause::None,
             unsent: Vec::new(),
+            ticket: None,
             upload_cut: false,
             sent: sent::SentBody::default(),
         };
@@ -906,6 +910,10 @@ where
                 }
             }
         };
+        // bn-g4f: an edited relayed request is teapot's act (plan 6.5).
+        if let Some(refused) = Self::originate(self.cx, ctx, fl).await {
+            return refused;
+        }
         let Some(target) = target_of(&dial.destination) else {
             fl.cause = Cause::Upstream("unsupported destination host".to_owned());
             return Got::Input(Input::ConnectFailed(ConnectFailure::Failed(
@@ -917,6 +925,67 @@ where
         fl.target = Some(target);
         fl.permit = Some(permit);
         got
+    }
+
+    /// bn-g4f: a relayed request a stage edited (a rule, the intercept
+    /// editor) is originated work (plan 6.5, decided 2026-11-19). It is
+    /// admitted under the stop path (`crate::stop`, refused while a pass
+    /// stop is latched), and when its destination changed
+    /// (`FlowProvenance::spends_unit`) it draws one unit from the allocator
+    /// before anything is dialled; a content edit draws none. The scope and
+    /// pass checks were made by the gate just before. `Some` is the refusal
+    /// to deliver.
+    async fn originate(
+        cx: &Cx,
+        ctx: &ConnContext<R, D>,
+        fl: &mut Flight<D::Stream>,
+    ) -> Option<Got> {
+        let provenance = fl.ex.provenance();
+        if provenance.entered() != Provenance::Relayed || provenance.is_relayed() {
+            return None;
+        }
+        let spends = provenance.spends_unit();
+        let refuse = |fl: &mut Flight<D::Stream>, code: &str, message: String| {
+            fl.cause = Cause::Refused;
+            Some(Got::Input(Input::ConnectFailed(ConnectFailure::Refused(
+                PipelineRefusal::new(code, message),
+            ))))
+        };
+        if fl.ticket.is_none()
+            && let Some(stop) = &ctx.stop
+        {
+            let work = crate::stop::Work::new(
+                crate::stop::WorkKind::Rule,
+                "a relayed request a stage edited",
+            );
+            match stop.admit(work) {
+                Ok(ticket) => fl.ticket = Some(ticket),
+                Err(refused) => {
+                    let message = format!("{refused}; fix: {}", refused.fix_text());
+                    return refuse(fl, refused.reason.as_str(), message);
+                }
+            }
+        }
+        if !spends {
+            return None;
+        }
+        let draw = crate::allocator::Draw::origin(crate::allocator::Origin::Relayed {
+            destination_changed: true,
+        });
+        let used = match ctx.allocator.reserve(cx, draw).await {
+            Ok(mut units) => units.use_one(),
+            Err(e) => Err(e),
+        };
+        match used {
+            Ok(()) => None,
+            Err(e) => {
+                use teapot_api::registry::Failure as _;
+                let message = e
+                    .fix()
+                    .map_or_else(|| e.to_string(), |fix| format!("{e}; fix: {fix}"));
+                refuse(fl, e.reason(), message)
+            }
+        }
     }
 
     /// Opens (or takes from the pool, with `pooled`) a connection for the
@@ -1253,6 +1322,22 @@ where
                 }
                 Action::Dial(dial) => fl.dial = Some(*dial),
                 Action::WriteUpstream { bytes, body } => {
+                    // bn-g4f: originated bytes only while no stop reached them.
+                    if let Some(ticket) = &fl.ticket {
+                        if let Err(stopped) = ticket.check() {
+                            if follow.is_none() {
+                                follow = Some(Input::Abort {
+                                    reason: stopped.error(),
+                                    reply: Some(local_reply::refused(
+                                        stopped.reason.as_str(),
+                                        &stopped.error(),
+                                    )),
+                                });
+                            }
+                            continue;
+                        }
+                        ticket.sent(bytes.len() as u64);
+                    }
                     fl.sent.queued(bytes.len(), &body);
                     fl.written_total += bytes.len() as u64;
                     if fl.written.len() + bytes.len() <= RETRY_KEEP {
