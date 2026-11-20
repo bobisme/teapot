@@ -196,10 +196,10 @@ fn headless_loads_over_the_pipe_and_removes_the_profile() {
             .any(|l| l.starts_with("DISPLAY=") || l.starts_with("WAYLAND_DISPLAY="))
     );
     let modes = fx.log("modes");
-    assert_eq!(modes.lines().count(), 7, "{modes}");
+    assert_eq!(modes.lines().count(), 8, "{modes}");
     for line in modes.lines() {
         let (mode, path) = line.split_once(' ').expect("mode path");
-        if !path.ends_with("/owner") {
+        if !path.ends_with("/owner") && !path.ends_with("/lock") {
             assert_eq!(mode, "700", "{line}");
         }
     }

@@ -7,6 +7,7 @@
 //! <cache>/browser-profiles/            the cache directory is teapot's own
 //!   p-<pid>-<random>/                  one per launch
 //!     owner                            "<pid> <start time> <pid namespace>"
+//!     lock                             flock held by the owner while it lives
 //!     profile/                         --user-data-dir
 //!     home/  config/  cache/  data/    HOME, XDG_CONFIG_HOME, XDG_CACHE_HOME,
 //!                                      XDG_DATA_HOME of the browser
@@ -21,15 +22,20 @@
 //! than the runtime directory because the latter is memory-backed and a
 //! profile is tens to hundreds of megabytes (plan 16.2, change 5).
 //!
-//! A profile whose owner (engine process, matched by start time and PID
-//! namespace, so a reused PID or another namespace is not mistaken for it)
-//! is gone is swept before every launch.
+//! A profile whose owner is gone is swept before every launch. Liveness is
+//! the `lock` file: the owner holds an exclusive `flock` on it for as long as
+//! it lives and the kernel drops the lock when it dies, SIGKILL included.
+//! A lock belongs to the open file, not to a PID, so it works across PID
+//! namespaces (an enforced engine runs in a new one on every playpen run) as
+//! long as both sides see the same cache directory. A profile with no lock
+//! file (made before the lock existed) falls back to the owner file: matched
+//! by start time and PID namespace, and kept when the namespace differs.
 //!
 //! Owner: bn-1a5.
 
-use std::fs::{self, DirBuilder};
+use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io;
-use std::os::unix::fs::DirBuilderExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
 /// The directory of profiles under the cache directory.
@@ -37,6 +43,9 @@ pub const PROFILES_DIR: &str = "browser-profiles";
 
 /// The owner file in each profile.
 pub const OWNER_FILE: &str = "owner";
+
+/// The lock file in each profile.
+pub const LOCK_FILE: &str = "lock";
 
 /// Mode of every directory teapot makes here.
 pub const DIR_MODE: u32 = 0o700;
@@ -110,6 +119,9 @@ impl Owner {
 pub struct Profile {
     root: PathBuf,
     removed: bool,
+    /// Holds the owner's `flock`; closed (and so released) after the
+    /// directory is removed, or by the kernel when the process dies.
+    lock: File,
 }
 
 fn private_dir(path: &Path) -> io::Result<()> {
@@ -151,10 +163,28 @@ impl Profile {
         let root = parent.join(format!("p-{}-{id}", owner.pid));
         // Not recursive: a name that exists already is an error, never reuse.
         private_dir(&root)?;
+        // Lock first, so the directory is never seen unlocked and owned.
+        let lock = match OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(root.join(LOCK_FILE))
+        {
+            Ok(file) => file,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&root);
+                return Err(e);
+            }
+        };
         let profile = Self {
             root,
             removed: false,
+            lock,
         };
+        profile.lock.try_lock().map_err(|e| match e {
+            TryLockError::Error(e) => e,
+            TryLockError::WouldBlock => io::Error::other("a new profile lock is already held"),
+        })?;
         for sub in ["profile", "home", "config", "cache", "data"] {
             private_dir(&profile.root.join(sub))?;
         }
@@ -206,9 +236,11 @@ impl Drop for Profile {
     }
 }
 
-/// Removes every profile under `cache` whose owner is gone. Returns the
-/// directories removed. A profile of a live process, or of a process in
-/// another PID namespace (it cannot be judged from here), is kept.
+/// Removes every profile under `cache` whose owner is gone.
+///
+/// Returns the directories removed. A profile whose lock is held is kept, whatever PID
+/// namespace its owner is in. Only `p-*` directories (not symlinks) are
+/// touched, and `remove_dir_all` does not follow symlinks.
 #[must_use]
 pub fn sweep(cache: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(profiles_dir(cache)) else {
@@ -226,10 +258,25 @@ pub fn sweep(cache: &Path) -> Vec<PathBuf> {
         if !is_profile {
             continue;
         }
+        // The lock, when there is one, decides. Held by a live owner: keep.
+        // Taken here: the owner is dead and we keep the lock while removing.
+        let lock_path = path.join(LOCK_FILE);
+        let lock = if fs::symlink_metadata(&lock_path).is_ok_and(|m| m.is_file()) {
+            match OpenOptions::new().write(true).open(&lock_path) {
+                Ok(file) => match file.try_lock() {
+                    Ok(()) => Some(file),
+                    Err(_) => continue,
+                },
+                Err(_) => continue,
+            }
+        } else {
+            None
+        };
         let recorded = fs::read_to_string(path.join(OWNER_FILE))
             .ok()
             .and_then(|t| Owner::parse(&t));
         let stale = match recorded {
+            _ if lock.is_some() => true,
             // Half-made (no owner file yet) or damaged: nobody can use it.
             None => true,
             Some(owner) if owner.pid_ns != here => false,
@@ -238,6 +285,7 @@ pub fn sweep(cache: &Path) -> Vec<PathBuf> {
         if stale && fs::remove_dir_all(&path).is_ok() {
             removed.push(path);
         }
+        drop(lock);
     }
     removed
 }
@@ -308,6 +356,50 @@ mod tests {
         assert!(elsewhere.exists());
         assert!(other.exists());
         assert!(live.remove());
+    }
+
+    /// An owner in another PID namespace is judged by its lock alone: a live
+    /// holder keeps the profile, and once it is killed (`SIGKILL`) the sweep removes
+    /// it. The holder is `sh` holding a `flock(1)` lock, a stand-in for the
+    /// enforced engine (a real playpen run is not started here).
+    #[test]
+    fn sweep_by_lock_survives_a_foreign_namespace_and_sigkill() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let cache = tmp.path().to_owned();
+        let dir = profiles_dir(&cache).join("p-9-foreign");
+        private_dirs(&dir).expect("dir");
+        fs::write(dir.join(OWNER_FILE), "1 1 pid:[1]\n").expect("owner");
+        fs::write(dir.join(LOCK_FILE), "").expect("lock");
+        // The shell locks fd 9 with flock(1) then becomes `sleep`, so the
+        // one process killed below is the only holder of the lock.
+        let mut holder = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(r#"exec 9>>"$1"; flock --exclusive 9; exec sleep 600"#)
+            .arg("sh")
+            .arg(dir.join(LOCK_FILE))
+            .spawn()
+            .expect("sh, flock(1) and sleep are needed");
+        // Wait (bounded by steps, a 30 s hang guard) until the holder has it.
+        let mut steps = 0;
+        loop {
+            let probe = OpenOptions::new()
+                .write(true)
+                .open(dir.join(LOCK_FILE))
+                .expect("open");
+            if probe.try_lock().is_err() {
+                break;
+            }
+            drop(probe);
+            steps += 1;
+            assert!(steps < 3000, "the holder never took the lock");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(sweep(&cache), Vec::<PathBuf>::new());
+        assert!(dir.exists());
+        holder.kill().expect("SIGKILL");
+        let _ = holder.wait();
+        assert_eq!(sweep(&cache), std::slice::from_ref(&dir));
+        assert!(!dir.exists());
     }
 
     #[test]
