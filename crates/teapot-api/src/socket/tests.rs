@@ -34,7 +34,7 @@ use super::protocol::{
     ClientFrame, Hello, MAX_CLIENT_FRAME, MAX_SERVER_FRAME, RequestFrame, ServerFrame, decode,
     encode, reason,
 };
-use super::server::{ControlServer, ServerConfig, ServerError};
+use super::server::{ControlServer, ServeReport, ServerConfig, ServerError};
 use crate::registry::{
     ClientKind, CollectItems, Command, CommandError, CommandSpec, Confirmation, Destructive,
     Example, Exit, Handler, ItemSink, Items, NoArgs, Registry, Reply, StreamClosed, StreamHandler,
@@ -48,6 +48,8 @@ use crate::registry::{
 struct Ctx {
     cancelled: AtomicBool,
     started: AtomicBool,
+    /// Ends a `test.tail --wait`, as the closed event bus ends `flows tail`.
+    release: Stop,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
@@ -83,6 +85,9 @@ struct TailArgs {
     /// Wait forever after the items.
     #[serde(default)]
     hang: bool,
+    /// Wait for the test's release after the items, then reply.
+    #[serde(default)]
+    wait: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -132,6 +137,10 @@ impl StreamHandler<Ctx> for Tail {
             let _guard = OnDrop(&ctx.cancelled);
             ctx.started.store(true, Ordering::SeqCst);
             std::future::pending::<()>().await;
+        }
+        if args.wait {
+            ctx.started.store(true, Ordering::SeqCst);
+            ctx.release.wait().await;
         }
         Ok(Reply::new(sent))
     }
@@ -208,7 +217,7 @@ impl Stop {
 struct Engine {
     ctx: Arc<Ctx>,
     stop: Arc<Stop>,
-    thread: Option<JoinHandle<Result<(), ServerError>>>,
+    thread: Option<JoinHandle<Result<ServeReport, ServerError>>>,
     instance: String,
 }
 
@@ -255,7 +264,7 @@ impl Engine {
         }
     }
 
-    fn shut_down(mut self) -> Result<(), ServerError> {
+    fn shut_down(mut self) -> Result<ServeReport, ServerError> {
         self.stop.fire();
         self.thread
             .take()
@@ -1176,4 +1185,122 @@ fn peer_credentials_name_this_user() {
     assert_eq!(cred.uid, super::dir::own_uid());
     assert_eq!(cred.pid, i32::try_from(std::process::id()).ok());
     super::dir::check_peer(cred.uid, super::dir::own_uid()).expect("same user");
+}
+
+// ---- Shutdown drain (bn-e4pn) -------------------------------------------
+
+/// A hang guard, not a performance bound.
+const GUARD: Duration = Duration::from_secs(60);
+
+impl Engine {
+    /// Asks the server to stop and returns at once; the server's report
+    /// arrives on the receiver.
+    fn stop_in_background(mut self) -> std::sync::mpsc::Receiver<Result<ServeReport, ServerError>> {
+        self.stop.fire();
+        let thread = self.thread.take().expect("thread");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(thread.join().expect("server thread"));
+        });
+        rx
+    }
+}
+
+/// Connects until the engine answers the hello with `engine-stopping`: the
+/// server is draining. A hang guard of [`GUARD`].
+fn wait_until_draining(path: &Path) {
+    let deadline = Instant::now() + GUARD;
+    loop {
+        let mut raw = Raw::open(path);
+        match raw.hello() {
+            ServerFrame::Welcome(_) => {}
+            other => {
+                assert_eq!(error_reason(Some(other)), reason::ENGINE_STOPPING);
+                return;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the server never started to drain"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_stream_in_flight_at_stop_gets_its_final_reply() {
+    let f = fixture(PROJECT);
+    let engine = Engine::start(&f.paths, PROJECT, "inst-1", ServerConfig::default());
+    let ctx = Arc::clone(&engine.ctx);
+    let mut idle = connect(&f.paths, &engine.holder(), PROJECT);
+    let mut streaming = connect(&f.paths, &engine.holder(), PROJECT);
+    let client = std::thread::spawn(move || {
+        let mut items = CollectItems::default();
+        let result = streaming.call(
+            "test.tail",
+            &json!({"count": 2, "wait": true}),
+            Confirmation::None,
+            &mut items,
+        );
+        (result, items.0.len())
+    });
+    wait_for(&ctx.started, "the stream to start");
+
+    // Stop first; the handler ends only once the server is draining, so the
+    // order the engine had (connections closed before the reply) cannot
+    // pass this test by luck.
+    let report = engine.stop_in_background();
+    wait_until_draining(f.paths.socket());
+    ctx.release.fire();
+
+    let (result, items) = client.join().expect("client thread");
+    let envelope = result.expect("the final reply, not a lost connection");
+    assert_eq!((envelope.value, items), (json!(2), 2));
+    // A connection that was waiting for a request is told why it closed.
+    let err = idle
+        .call(
+            "test.echo",
+            &json!({"text": "late"}),
+            Confirmation::None,
+            &mut CollectItems::default(),
+        )
+        .expect_err("the engine is stopping");
+    assert_eq!(err.reason(), reason::ENGINE_STOPPING);
+
+    let report = report.recv_timeout(GUARD).expect("the server stopped");
+    assert_eq!(report.expect("clean stop").cut_off, 0);
+    assert!(!f.paths.socket().exists(), "the socket is removed");
+}
+
+#[test]
+fn an_unresponsive_client_does_not_hold_the_stop_past_the_drain_deadline() {
+    let f = fixture(PROJECT);
+    let config = ServerConfig {
+        // Only the drain deadline can end the stuck write.
+        write_timeout: Duration::from_hours(24),
+        drain_timeout: Duration::from_millis(200),
+        shutdown_grace: Duration::from_millis(200),
+        ..ServerConfig::default()
+    };
+    let engine = Engine::start(&f.paths, PROJECT, "inst-1", config);
+    let ctx = Arc::clone(&engine.ctx);
+    let mut raw = Raw::open(f.paths.socket());
+    raw.hello();
+    // About 4 MB of items, far more than the socket buffer holds, and a
+    // client that never reads them.
+    raw.request(
+        1,
+        "test.tail",
+        json!({"count": 64, "pad": 65536, "wait": true}),
+        Confirmation::None,
+    );
+    wait_for(&ctx.started, "the stream to start");
+    let report = engine.stop_in_background();
+    ctx.release.fire();
+    let report = report
+        .recv_timeout(GUARD)
+        .expect("the drain deadline ended the stop");
+    assert_eq!(report.expect("stop").cut_off, 1);
+    assert!(!f.paths.socket().exists(), "the socket is removed");
+    drop(raw);
 }

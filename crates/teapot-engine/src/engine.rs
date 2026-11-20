@@ -44,7 +44,9 @@
 //! bn-6vy) or by a test. The reverse order: stop accepting proxy
 //! connections, cancel their regions and give them the grace period, drain
 //! the store writer (`CaptureSupervisor::shutdown`: final commit, WAL
-//! truncated), stop the control socket and remove its file, stop the
+//! truncated), close the event bus so streaming commands end, drain the
+//! control socket (requests in flight write their reply, bounded by
+//! `ServerConfig::drain_timeout`; bn-e4pn) and remove its file, stop the
 //! runtime, release the lock.
 //!
 //! Owner: bn-1kw. Wiring calls added by bn-32s, bn-1du, bn-2rt, bn-3p1, bn-wzw.
@@ -987,10 +989,20 @@ pub fn run(
         if let Ok(mut handle) = gate_watch {
             let _ = handle.join(&cx).await;
         }
+        // bn-e4pn: the server drains: requests in flight (a tail ending on
+        // the closed bus) write their reply before any connection closes.
         control_stop.request();
         let control_error = match control {
             Ok(mut handle) => match handle.join(&cx).await {
-                Ok(Ok(())) => None,
+                Ok(Ok(report)) => {
+                    if report.cut_off > 0 {
+                        tracing::warn!(
+                            cut_off = report.cut_off,
+                            "control connections still open at the drain deadline were closed"
+                        );
+                    }
+                    None
+                }
                 Ok(Err(e)) => Some(e.to_string()),
                 Err(e) => Some(e.to_string()),
             },

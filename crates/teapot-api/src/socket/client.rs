@@ -275,7 +275,9 @@ impl Connection {
             confirmation,
         });
         let frame = encode(&request, MAX_CLIENT_FRAME)?;
-        self.stream.write_all(&frame)?;
+        if let Err(e) = self.stream.write_all(&frame) {
+            return Err(self.closed_by_engine(e));
+        }
         let mut dropped = 0u64;
         loop {
             match self.read()? {
@@ -311,6 +313,23 @@ impl Connection {
                     )));
                 }
             }
+        }
+    }
+
+    /// A write failed because the engine closed the connection. If the engine
+    /// said why first (an `engine-stopping` frame sent to a connection that
+    /// was waiting for a request, bn-e4pn), that reason is the error, not a
+    /// lost connection. The read cannot block: the peer has closed.
+    fn closed_by_engine(&mut self, error: io::Error) -> ClientError {
+        if !matches!(
+            error.kind(),
+            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+        ) {
+            return error.into();
+        }
+        match self.read() {
+            Ok(ServerFrame::Error { exit, body, .. }) => refusal(exit, body),
+            _ => error.into(),
         }
     }
 
