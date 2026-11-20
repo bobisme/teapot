@@ -1,5 +1,372 @@
-//! Section `proxy`: listen address, worker count, connection cap, header and idle
-//! timeouts.
+//! Section `proxy`: listen address and port, worker count, listen backlog,
+//! connection cap, header and idle timeouts, shutdown grace.
+//!
+//! ```toml
+//! [proxy]
+//! address = "127.0.0.1"      # loopback unless set; anything else is warned about
+//! port = 8080                # unset: 8080, or the next free port up to 8099
+//! workers = 4                # asupersync worker threads, set explicitly
+//! backlog = 1024             # listen(2) backlog
+//! max-connections = 512      # client connections served at once
+//! header-timeout-secs = 30   # from the first byte of a request to its last head byte
+//! idle-timeout-secs = 60     # keep-alive wait for the next request
+//! shutdown-grace-secs = 5    # time connections get to stop at shutdown
+//! ```
+//!
+//! Every key is optional and absent keys take the defaults below, so the
+//! defaults can improve without rewriting anyone's file. [`Proxy::settings`]
+//! applies them and checks ranges; the engine calls it at start-up and refuses
+//! to start on an error.
 //!
 //! Owner: bn-1kw. bn-2g9 adds upstream timeouts; bn-25s the buffer limit and the
 //! stream idle timeout.
+
+use std::net::{IpAddr, Ipv4Addr};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use super::Section;
+
+/// The default listen address: loopback (plan 13).
+pub const DEFAULT_ADDRESS: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+/// The port tried first when none is configured.
+pub const DEFAULT_PORT: u16 = 8080;
+/// How many ports from [`DEFAULT_PORT`] are tried when none is configured
+/// (8080 to 8099).
+pub const DEFAULT_PORT_TRIES: u16 = 20;
+/// Default worker threads. asupersync's own default is a fixed 4 whatever the
+/// machine; teapot sets it explicitly (spike 1: 4 workers gave 131,611 req/s).
+pub const DEFAULT_WORKERS: usize = 4;
+/// Most worker threads accepted.
+pub const MAX_WORKERS: usize = 256;
+/// Default listen backlog. The std default of 128 overflowed at 500
+/// concurrent connections in spike 1 (p99 about 1 s); plan 5.4 asks for 1,024
+/// or more.
+pub const DEFAULT_BACKLOG: u32 = 1024;
+/// Default cap on client connections served at once.
+pub const DEFAULT_MAX_CONNECTIONS: usize = 512;
+/// Most connections the cap may be set to.
+pub const MAX_CONNECTIONS: usize = 1_000_000;
+/// Default time from the first byte of a request head to its end.
+pub const DEFAULT_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default time a kept-alive connection may wait for its next request.
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Default time connections get to finish when the engine stops.
+pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+/// Longest timeout accepted for any of the timeouts here (one day).
+pub const MAX_TIMEOUT_SECS: u64 = 24 * 60 * 60;
+
+/// Section `proxy` as written in `config.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Proxy {
+    /// Listen address. Unset means [`DEFAULT_ADDRESS`]. A non-loopback
+    /// address is only ever used because it was written here, and the engine
+    /// says so loudly at start-up.
+    pub address: Option<IpAddr>,
+    /// Listen port. Unset means [`DEFAULT_PORT`] or the next free one; a set
+    /// port that is taken stops start-up. `0` lets the system choose.
+    pub port: Option<u16>,
+    /// Runtime worker threads.
+    pub workers: Option<usize>,
+    /// Listen backlog.
+    pub backlog: Option<u32>,
+    /// Client connections served at once; more are answered 503 and closed.
+    pub max_connections: Option<usize>,
+    /// Seconds from the first byte of a request head to its end.
+    pub header_timeout_secs: Option<u64>,
+    /// Seconds a kept-alive connection may wait for its next request.
+    pub idle_timeout_secs: Option<u64>,
+    /// Seconds connections get to finish when the engine stops.
+    pub shutdown_grace_secs: Option<u64>,
+}
+
+impl Section for Proxy {
+    const NAME: &'static str = "proxy";
+}
+
+/// Which port to listen on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortChoice {
+    /// The configured port, and no other: a taken port stops start-up.
+    Exact(u16),
+    /// Nothing configured: [`DEFAULT_PORT`], else the next free port among
+    /// [`DEFAULT_PORT_TRIES`]; the start-up summary says which was taken.
+    Default,
+}
+
+/// Section `proxy` with defaults applied and ranges checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxySettings {
+    /// Listen address.
+    pub address: IpAddr,
+    /// Listen port.
+    pub port: PortChoice,
+    /// Runtime worker threads, 1 to [`MAX_WORKERS`].
+    pub workers: usize,
+    /// Listen backlog, at least 1.
+    pub backlog: u32,
+    /// Connection cap, 1 to [`MAX_CONNECTIONS`].
+    pub max_connections: usize,
+    /// Request head timeout.
+    pub header_timeout: Duration,
+    /// Keep-alive idle timeout.
+    pub idle_timeout: Duration,
+    /// Shutdown grace period.
+    pub shutdown_grace: Duration,
+}
+
+impl Default for ProxySettings {
+    fn default() -> Self {
+        Self {
+            address: DEFAULT_ADDRESS,
+            port: PortChoice::Default,
+            workers: DEFAULT_WORKERS,
+            backlog: DEFAULT_BACKLOG,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            header_timeout: DEFAULT_HEADER_TIMEOUT,
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
+            shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
+        }
+    }
+}
+
+impl ProxySettings {
+    /// True when the listen address is loopback (`127.0.0.0/8` or `::1`).
+    #[must_use]
+    pub const fn is_loopback(&self) -> bool {
+        self.address.is_loopback()
+    }
+}
+
+/// A `proxy` value outside its range. The message names the key and the
+/// range, so the fix is in the error.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("[proxy] {key} = {value} is out of range; use {range}")]
+pub struct ProxyConfigError {
+    /// The key, as written in `config.toml`.
+    pub key: &'static str,
+    /// The value found.
+    pub value: String,
+    /// The accepted range, in words.
+    pub range: &'static str,
+}
+
+impl Proxy {
+    /// The settings with defaults applied.
+    ///
+    /// # Errors
+    ///
+    /// [`ProxyConfigError`] for a value out of range: zero or more than
+    /// [`MAX_WORKERS`] workers, a zero backlog, a zero connection cap or one
+    /// over [`MAX_CONNECTIONS`], or a timeout of zero or over a day.
+    pub fn settings(&self) -> Result<ProxySettings, ProxyConfigError> {
+        let defaults = ProxySettings::default();
+        let workers = self.workers.unwrap_or(defaults.workers);
+        if !(1..=MAX_WORKERS).contains(&workers) {
+            return Err(out_of_range("workers", workers, "1 to 256"));
+        }
+        let backlog = self.backlog.unwrap_or(defaults.backlog);
+        if backlog == 0 {
+            return Err(out_of_range(
+                "backlog",
+                backlog,
+                "1 or more (1024 is the default)",
+            ));
+        }
+        let max_connections = self.max_connections.unwrap_or(defaults.max_connections);
+        if !(1..=MAX_CONNECTIONS).contains(&max_connections) {
+            return Err(out_of_range(
+                "max-connections",
+                max_connections,
+                "1 to 1000000",
+            ));
+        }
+        Ok(ProxySettings {
+            address: self.address.unwrap_or(defaults.address),
+            port: self.port.map_or(PortChoice::Default, PortChoice::Exact),
+            workers,
+            backlog,
+            max_connections,
+            header_timeout: timeout(
+                "header-timeout-secs",
+                self.header_timeout_secs,
+                defaults.header_timeout,
+            )?,
+            idle_timeout: timeout(
+                "idle-timeout-secs",
+                self.idle_timeout_secs,
+                defaults.idle_timeout,
+            )?,
+            shutdown_grace: timeout(
+                "shutdown-grace-secs",
+                self.shutdown_grace_secs,
+                defaults.shutdown_grace,
+            )?,
+        })
+    }
+}
+
+fn out_of_range(
+    key: &'static str,
+    value: impl std::fmt::Display,
+    range: &'static str,
+) -> ProxyConfigError {
+    ProxyConfigError {
+        key,
+        value: value.to_string(),
+        range,
+    }
+}
+
+fn timeout(
+    key: &'static str,
+    secs: Option<u64>,
+    default: Duration,
+) -> Result<Duration, ProxyConfigError> {
+    match secs {
+        None => Ok(default),
+        Some(secs) if (1..=MAX_TIMEOUT_SECS).contains(&secs) => Ok(Duration::from_secs(secs)),
+        Some(secs) => Err(out_of_range(key, secs, "1 to 86400 seconds")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::config::{Config, ConfigError, SECTIONS};
+
+    #[test]
+    fn absent_section_gives_loopback_defaults() {
+        let config = Config::parse_with(Path::new("c.toml"), "", SECTIONS).expect("parse");
+        let settings = config
+            .section::<Proxy>()
+            .expect("section")
+            .settings()
+            .expect("settings");
+        assert_eq!(settings, ProxySettings::default());
+        assert!(settings.is_loopback());
+        assert_eq!(settings.port, PortChoice::Default);
+        assert_eq!(settings.workers, 4);
+        assert!(settings.backlog >= 1024);
+    }
+
+    #[test]
+    fn every_key_is_read() {
+        let text = "\
+[proxy]
+address = \"::1\"
+port = 18080
+workers = 2
+backlog = 4096
+max-connections = 64
+header-timeout-secs = 5
+idle-timeout-secs = 7
+shutdown-grace-secs = 1
+";
+        let config = Config::parse_with(Path::new("c.toml"), text, SECTIONS).expect("parse");
+        let settings = config
+            .section::<Proxy>()
+            .expect("section")
+            .settings()
+            .expect("settings");
+        assert_eq!(
+            settings,
+            ProxySettings {
+                address: "::1".parse().expect("addr"),
+                port: PortChoice::Exact(18080),
+                workers: 2,
+                backlog: 4096,
+                max_connections: 64,
+                header_timeout: Duration::from_secs(5),
+                idle_timeout: Duration::from_secs(7),
+                shutdown_grace: Duration::from_secs(1),
+            }
+        );
+    }
+
+    #[test]
+    fn non_loopback_is_only_what_was_written() {
+        let config = Config::parse_with(
+            Path::new("c.toml"),
+            "[proxy]\naddress = \"192.0.2.7\"\n",
+            SECTIONS,
+        )
+        .expect("parse");
+        let settings = config
+            .section::<Proxy>()
+            .expect("section")
+            .settings()
+            .expect("settings");
+        assert!(!settings.is_loopback());
+    }
+
+    #[test]
+    fn unknown_keys_and_bad_values_are_refused() {
+        let err = Config::parse_with(Path::new("c.toml"), "[proxy]\nlisten = 1\n", SECTIONS)
+            .expect_err("unknown key");
+        assert!(
+            matches!(&err, ConfigError::Section { name, .. } if name == "proxy"),
+            "{err}"
+        );
+        let err = Config::parse_with(
+            Path::new("c.toml"),
+            "[proxy]\naddress = \"localhost\"\n",
+            SECTIONS,
+        )
+        .expect_err("a name is not an address");
+        assert!(matches!(err, ConfigError::Section { .. }), "{err}");
+
+        for (proxy, key) in [
+            (
+                Proxy {
+                    workers: Some(0),
+                    ..Proxy::default()
+                },
+                "workers",
+            ),
+            (
+                Proxy {
+                    workers: Some(MAX_WORKERS + 1),
+                    ..Proxy::default()
+                },
+                "workers",
+            ),
+            (
+                Proxy {
+                    backlog: Some(0),
+                    ..Proxy::default()
+                },
+                "backlog",
+            ),
+            (
+                Proxy {
+                    max_connections: Some(0),
+                    ..Proxy::default()
+                },
+                "max-connections",
+            ),
+            (
+                Proxy {
+                    idle_timeout_secs: Some(0),
+                    ..Proxy::default()
+                },
+                "idle-timeout-secs",
+            ),
+            (
+                Proxy {
+                    header_timeout_secs: Some(MAX_TIMEOUT_SECS + 1),
+                    ..Proxy::default()
+                },
+                "header-timeout-secs",
+            ),
+        ] {
+            let err = proxy.settings().expect_err(key);
+            assert_eq!(err.key, key);
+            assert!(err.to_string().contains(key), "{err}");
+        }
+    }
+}

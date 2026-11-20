@@ -1,2 +1,610 @@
 //! Connection cap, timeouts, cancellation on `Interrupted`, client leaving while
 //! upstream stalls (bn-1kw).
+//!
+//! Every scenario runs `listener::serve` with the production `Dispatcher` on a
+//! `VirtualTcpListener`, with virtual time. Upstreams are `VirtualTcpListener`s
+//! too, reached through [`LabDial`] (bn-2sl's vnet replaces it).
+
+use std::collections::HashMap;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use asupersync::Cx;
+use asupersync::io::{AsyncReadExt, AsyncWriteExt};
+use asupersync::net::tcp::{
+    TcpListenerApi, VirtualConnectionInjector, VirtualTcpListener, VirtualTcpStream,
+};
+use asupersync::runtime::TaskHandle;
+use asupersync::signal::ShutdownController;
+use asupersync::time::sleep;
+use std::net::ToSocketAddrs;
+use teapot_engine::dispatch::{ConnContext, ConnSettings, Dispatcher};
+use teapot_engine::engine::NoResolver;
+use teapot_engine::listener::{
+    self, ListenerStats, RegionMode, ServeConfig, ServeError, ServeReport, StatsSnapshot, Stopped,
+};
+use teapot_engine::upstream::dial::{Dial, DialError};
+use teapot_lab::clock::LabClock;
+use teapot_lab::driver::{Lab, name_task};
+use teapot_lab::seed_loop::SeedLoop;
+
+const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(7);
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(11);
+const GRACE: Duration = Duration::from_secs(3);
+const REQUEST: &[u8] = b"GET /x HTTP/1.1\r\nhost: example.test\r\n\r\n";
+
+fn addr(s: &str) -> SocketAddr {
+    s.parse().expect("addr")
+}
+
+fn ip(s: &str) -> std::net::IpAddr {
+    s.parse().expect("ip")
+}
+
+fn proxy_addr() -> SocketAddr {
+    addr("127.0.0.1:8080")
+}
+
+fn upstream_addr() -> SocketAddr {
+    addr("192.0.2.9:80")
+}
+
+/// Dials lab upstreams: each address is a `VirtualTcpListener` the test serves.
+#[derive(Default)]
+struct LabDial {
+    upstreams: HashMap<SocketAddr, VirtualConnectionInjector>,
+    dialed: AtomicUsize,
+}
+
+impl LabDial {
+    fn connect(&self, addr: SocketAddr) -> Result<VirtualTcpStream, DialError> {
+        let Some(injector) = self.upstreams.get(&addr) else {
+            return Err(DialError::Refused { addr });
+        };
+        let n = self.dialed.fetch_add(1, Ordering::SeqCst);
+        let local = SocketAddr::new(ip("10.0.0.1"), 40_000 + u16::try_from(n).expect("few"));
+        let (near, far) = VirtualTcpStream::pair(local, addr);
+        injector.inject(far, local);
+        Ok(near)
+    }
+}
+
+impl Dial for LabDial {
+    type Stream = VirtualTcpStream;
+
+    fn dial<'a>(
+        &'a self,
+        _cx: &'a Cx,
+        addr: SocketAddr,
+        _timeout: Duration,
+    ) -> impl std::future::Future<Output = Result<VirtualTcpStream, DialError>> + Send + 'a {
+        std::future::ready(self.connect(addr))
+    }
+}
+
+/// A listener that fails its first `fails` accepts with `EMFILE`.
+struct Flaky {
+    inner: VirtualTcpListener,
+    fails: AtomicUsize,
+}
+
+impl TcpListenerApi for Flaky {
+    type Stream = VirtualTcpStream;
+
+    fn bind<A: ToSocketAddrs + Send + 'static>(
+        _addr: A,
+    ) -> impl std::future::Future<Output = io::Result<Self>> + Send {
+        std::future::ready(Err(io::Error::other("not used")))
+    }
+
+    async fn accept(&self) -> io::Result<(VirtualTcpStream, SocketAddr)> {
+        std::future::poll_fn(|task| self.poll_accept(task)).await
+    }
+
+    fn poll_accept(
+        &self,
+        task: &mut Context<'_>,
+    ) -> Poll<io::Result<(VirtualTcpStream, SocketAddr)>> {
+        if self
+            .fails
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Poll::Ready(Err(io::Error::from_raw_os_error(24)));
+        }
+        self.inner.poll_accept(task)
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn set_ttl(&self, _ttl: u32) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A running `serve` and the handles to drive it.
+struct Rig {
+    injector: VirtualConnectionInjector,
+    stats: Arc<ListenerStats>,
+    shutdown: Arc<ShutdownController>,
+    serve: TaskHandle<Result<ServeReport, ServeError>>,
+    next_client: u16,
+}
+
+struct RigConfig {
+    max_connections: usize,
+    upstream: Option<VirtualTcpListener>,
+    fails: usize,
+    regions: RegionMode,
+}
+
+impl Default for RigConfig {
+    fn default() -> Self {
+        Self {
+            max_connections: 16,
+            upstream: None,
+            fails: 0,
+            // The engine's mode.
+            regions: RegionMode::Shared,
+        }
+    }
+}
+
+impl Rig {
+    fn start(cx: &Cx, config: RigConfig) -> (Self, Option<VirtualTcpListener>) {
+        let listener = VirtualTcpListener::new(proxy_addr());
+        let injector = listener.injector();
+        let mut dial = LabDial::default();
+        if let Some(upstream) = &config.upstream {
+            dial.upstreams.insert(upstream_addr(), upstream.injector());
+        }
+        let ctx = Arc::new(ConnContext {
+            clock: LabClock::default().shared(),
+            resolver: Arc::new(NoResolver),
+            dialer: Arc::new(dial),
+            minter: None,
+            settings: ConnSettings {
+                upstream_timeout: UPSTREAM_TIMEOUT,
+                ..ConnSettings::new(HEADER_TIMEOUT, IDLE_TIMEOUT)
+            },
+        });
+        let serve_config = ServeConfig {
+            max_connections: config.max_connections,
+            shutdown_grace: GRACE,
+            regions: config.regions,
+        };
+        let stats = Arc::new(ListenerStats::default());
+        let shutdown = Arc::new(ShutdownController::new());
+        let mut rx = shutdown.subscribe();
+        let task_stats = Arc::clone(&stats);
+        let fails = config.fails;
+        let serve = cx
+            .spawn(move |scx| async move {
+                name_task(&scx, "serve");
+                let stop = async move { rx.wait().await };
+                if fails == 0 {
+                    listener::serve(
+                        &scx,
+                        listener,
+                        Arc::new(Dispatcher),
+                        ctx,
+                        serve_config,
+                        task_stats,
+                        stop,
+                    )
+                    .await
+                } else {
+                    let flaky = Flaky {
+                        inner: listener,
+                        fails: AtomicUsize::new(fails),
+                    };
+                    listener::serve(
+                        &scx,
+                        flaky,
+                        Arc::new(Dispatcher),
+                        ctx,
+                        serve_config,
+                        task_stats,
+                        stop,
+                    )
+                    .await
+                }
+            })
+            .expect("spawn serve");
+        (
+            Self {
+                injector,
+                stats,
+                shutdown,
+                serve,
+                next_client: 0,
+            },
+            config.upstream,
+        )
+    }
+
+    /// A new client connection.
+    fn connect(&mut self) -> VirtualTcpStream {
+        self.next_client += 1;
+        let client = SocketAddr::new(ip("127.0.0.1"), 50_000 + self.next_client);
+        let (near, far) = VirtualTcpStream::pair(client, proxy_addr());
+        self.injector.inject(far, client);
+        near
+    }
+
+    /// Shuts down and returns the report and the final counters.
+    async fn stop(mut self, cx: &Cx) -> (ServeReport, StatsSnapshot) {
+        self.shutdown.shutdown();
+        let report = self
+            .serve
+            .join(cx)
+            .await
+            .expect("serve task")
+            .expect("serve");
+        (report, self.stats.snapshot())
+    }
+}
+
+/// Reads until EOF or until `until` is in what was read.
+async fn read_until(stream: &mut VirtualTcpStream, until: &[u8]) -> Vec<u8> {
+    let mut got = Vec::new();
+    let mut buf = [0_u8; 1024];
+    loop {
+        if !until.is_empty() && got.windows(until.len()).any(|w| w == until) {
+            return got;
+        }
+        match stream.read(&mut buf).await {
+            Ok(0) | Err(_) => return got,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+        }
+    }
+}
+
+/// Reads one stand-in reply (it always ends with this line).
+async fn read_reply(stream: &mut VirtualTcpStream) -> String {
+    let got = read_until(stream, b"does not relay requests yet\n").await;
+    String::from_utf8(got).expect("utf8")
+}
+
+fn secs(cx: &Cx) -> f64 {
+    Duration::from_nanos(cx.now().as_nanos()).as_secs_f64()
+}
+
+fn connections_are_accepted_and_dispatched_deterministically_in(regions: RegionMode) {
+    let lab = Lab::new("dispatch accept").workers(4);
+    let summary = SeedLoop::new(0..12).check(|seed| {
+        lab.run(seed, move |cx| async move {
+            let (mut rig, _) = Rig::start(
+                &cx,
+                RigConfig {
+                    regions,
+                    ..RigConfig::default()
+                },
+            );
+            let mut clients = Vec::new();
+            for i in 0..3_usize {
+                let mut stream = rig.connect();
+                clients.push(
+                    cx.spawn(move |ccx| async move {
+                        name_task(&ccx, format!("client {i}"));
+                        let mut replies = Vec::new();
+                        for _ in 0..2 {
+                            stream.write_all(REQUEST).await.expect("write");
+                            let reply = read_reply(&mut stream).await;
+                            replies.push(reply.lines().next().unwrap_or_default().to_owned());
+                        }
+                        ((i, replies, ccx.now().as_nanos()), stream)
+                    })
+                    .expect("spawn client"),
+                );
+            }
+            let mut trace = Vec::new();
+            let mut open = Vec::new();
+            for mut client in clients {
+                let (line, stream) = client.join(&cx).await.expect("client");
+                trace.push(line);
+                open.push(stream);
+            }
+            // All three are kept alive; shutdown cancels them.
+            let (report, stats) = rig.stop(&cx).await;
+            assert_eq!(report.stopped, Stopped::Shutdown);
+            assert!(report.quiescent, "{report:?}");
+            assert_eq!(stats.accepted, 3);
+            assert_eq!(stats.active, 0);
+            assert_eq!(stats.ended_cancelled, 3, "{stats:?}");
+            for (_, replies, _) in &trace {
+                assert_eq!(replies, &["HTTP/1.1 501 Not Implemented"; 2]);
+            }
+            drop(open);
+            trace
+        })
+    });
+    assert!(summary.distinct_schedules >= 2, "{summary:?}");
+}
+
+#[test]
+fn connections_are_accepted_and_dispatched_deterministically() {
+    connections_are_accepted_and_dispatched_deterministically_in(RegionMode::Shared);
+}
+
+#[test]
+fn connections_are_accepted_and_dispatched_deterministically_per_connection_regions() {
+    connections_are_accepted_and_dispatched_deterministically_in(RegionMode::PerConnection);
+}
+
+#[test]
+fn connections_over_the_cap_get_503() {
+    Lab::new("dispatch cap").workers(2).run(1, |cx| async move {
+        let (mut rig, _) = Rig::start(
+            &cx,
+            RigConfig {
+                max_connections: 2,
+                ..RigConfig::default()
+            },
+        );
+        let mut held = [rig.connect(), rig.connect()];
+        for stream in &mut held {
+            stream.write_all(REQUEST).await.expect("write");
+            assert!(read_reply(stream).await.starts_with("HTTP/1.1 501"));
+        }
+        let mut third = rig.connect();
+        let refused = String::from_utf8(read_until(&mut third, b"").await).expect("utf8");
+        assert!(
+            refused.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "{refused}"
+        );
+        assert!(refused.contains("connection: close"), "{refused}");
+        // A place frees when a connection ends; the next one is served.
+        drop(held);
+        sleep(cx.now(), Duration::from_millis(10)).await;
+        let mut fourth = rig.connect();
+        fourth.write_all(REQUEST).await.expect("write");
+        assert!(read_reply(&mut fourth).await.starts_with("HTTP/1.1 501"));
+        drop(fourth);
+        sleep(cx.now(), Duration::from_millis(10)).await;
+        let (report, stats) = rig.stop(&cx).await;
+        assert!(report.quiescent);
+        assert_eq!(stats.accepted, 4);
+        assert_eq!(stats.over_cap, 1);
+        assert_eq!(stats.ended_clean, 3, "{stats:?}");
+    });
+}
+
+#[test]
+fn header_and_idle_timeouts_fire_at_their_virtual_times() {
+    Lab::new("dispatch timeouts")
+        .workers(2)
+        .run(2, |cx| async move {
+            let (mut rig, _) = Rig::start(&cx, RigConfig::default());
+
+            // Silent from the start: closed at the header timeout, no answer.
+            let mut silent = rig.connect();
+            let t0 = secs(&cx);
+            assert_eq!(read_until(&mut silent, b"").await, b"");
+            let waited = secs(&cx) - t0;
+            assert!(
+                (5.0..5.1).contains(&waited),
+                "silent closed after {waited} s"
+            );
+
+            // A head that never ends: 408 at the header timeout.
+            let mut slow = rig.connect();
+            let t0 = secs(&cx);
+            slow.write_all(b"GET / HTTP/1.1\r\nhost: a")
+                .await
+                .expect("write");
+            let reply = String::from_utf8(read_until(&mut slow, b"").await).expect("utf8");
+            let waited = secs(&cx) - t0;
+            assert!(reply.starts_with("HTTP/1.1 408"), "{reply}");
+            assert!((5.0..5.1).contains(&waited), "408 after {waited} s");
+
+            // A kept-alive connection that sends nothing more: closed at the idle
+            // timeout, counted from the reply.
+            let mut idle = rig.connect();
+            idle.write_all(REQUEST).await.expect("write");
+            assert!(read_reply(&mut idle).await.starts_with("HTTP/1.1 501"));
+            let t0 = secs(&cx);
+            assert_eq!(read_until(&mut idle, b"").await, b"");
+            let waited = secs(&cx) - t0;
+            assert!((7.0..7.1).contains(&waited), "idle closed after {waited} s");
+
+            let (report, stats) = rig.stop(&cx).await;
+            assert!(report.quiescent);
+            assert_eq!(stats.ended_timeout, 3, "{stats:?}");
+        });
+}
+
+fn shutdown_cancels_connections_which_end_on_interrupted_without_retrying_in(regions: RegionMode) {
+    let lab = Lab::new("dispatch shutdown").workers(4);
+    SeedLoop::new(0..8).check(|seed| {
+        lab.run(seed, move |cx| async move {
+            let (mut rig, upstream) = Rig::start(
+                &cx,
+                RigConfig {
+                    regions,
+                    upstream: Some(VirtualTcpListener::new(upstream_addr())),
+                    ..RigConfig::default()
+                },
+            );
+            let upstream = upstream.expect("upstream");
+            // Two idle keep-alive connections, one waiting on a silent upstream.
+            let mut idle = [rig.connect(), rig.connect()];
+            for stream in &mut idle {
+                stream.write_all(REQUEST).await.expect("write");
+                read_reply(stream).await;
+            }
+            let mut waiting = rig.connect();
+            waiting
+                .write_all(b"GET http://192.0.2.9/ HTTP/1.1\r\nhost: 192.0.2.9\r\n\r\n")
+                .await
+                .expect("write");
+            let (mut up, _) = upstream.accept().await.expect("upstream accept");
+            let head = read_until(&mut up, b"\r\n\r\n").await;
+            assert!(head.starts_with(b"GET http://192.0.2.9/"));
+
+            let asked = cx.now();
+            let (report, stats) = rig.stop(&cx).await;
+            let took = Duration::from_nanos(cx.now().as_nanos() - asked.as_nanos());
+            assert_eq!(report.stopped, Stopped::Shutdown);
+            assert!(report.quiescent, "{report:?}");
+            assert_eq!(report.stragglers, 0);
+            // Ended at once: no retry, no wait for a timeout or the grace.
+            assert!(took < Duration::from_millis(10), "shutdown took {took:?}");
+            assert_eq!(stats.ended_cancelled, 3, "{stats:?}");
+            // The upstream connection was dropped with the cancelled task.
+            assert_eq!(read_until(&mut up, b"").await, b"");
+            drop((idle, waiting));
+            (stats, took)
+        })
+    });
+}
+
+#[test]
+fn shutdown_cancels_connections_which_end_on_interrupted_without_retrying() {
+    shutdown_cancels_connections_which_end_on_interrupted_without_retrying_in(RegionMode::Shared);
+}
+
+#[test]
+fn shutdown_cancels_connections_which_end_on_interrupted_without_retrying_per_connection_regions() {
+    shutdown_cancels_connections_which_end_on_interrupted_without_retrying_in(
+        RegionMode::PerConnection,
+    );
+}
+
+fn a_client_leaving_mid_body_ends_its_task_and_closes_the_upstream_in(regions: RegionMode) {
+    // Spike 4's `stall_mid_body_needs_cancellation`, turned around: the upstream
+    // stalls in the middle of the body, the client leaves, and the connection
+    // task ends by itself, with no cancel from outside and long before the
+    // upstream timeout.
+    let lab = Lab::new("dispatch client leaves").workers(4);
+    // One task at a time is runnable here, so every seed gives one schedule.
+    SeedLoop::new(0..8).min_distinct_schedules(1).check(|seed| {
+        lab.run(seed, move |cx| async move {
+            let (mut rig, upstream) = Rig::start(
+                &cx,
+                RigConfig {
+                    regions,
+                    upstream: Some(VirtualTcpListener::new(upstream_addr())),
+                    ..RigConfig::default()
+                },
+            );
+            let upstream = upstream.expect("upstream");
+            let mut client = rig.connect();
+            client
+                .write_all(b"GET http://192.0.2.9:80/big HTTP/1.1\r\nhost: 192.0.2.9\r\n\r\n")
+                .await
+                .expect("write");
+            let (mut up, _) = upstream.accept().await.expect("upstream accept");
+            read_until(&mut up, b"\r\n\r\n").await;
+            up.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100000\r\n\r\npart of the bo")
+                .await
+                .expect("upstream write");
+            let got = read_until(&mut client, b"part of the bo").await;
+            assert!(got.starts_with(b"HTTP/1.1 200 OK"));
+            let left = cx.now();
+            drop(client);
+
+            // The upstream sees its connection close: the task dropped it.
+            assert_eq!(read_until(&mut up, b"").await, b"");
+            let after = Duration::from_nanos(cx.now().as_nanos() - left.as_nanos());
+            assert!(
+                after < UPSTREAM_TIMEOUT / 10,
+                "upstream closed after {after:?}"
+            );
+            sleep(cx.now(), Duration::from_millis(1)).await;
+            let stats = rig.stats.snapshot();
+            assert_eq!(stats.ended_client_gone, 1, "{stats:?}");
+            assert_eq!(stats.ended_cancelled, 0, "{stats:?}");
+            assert_eq!(stats.active, 0);
+            let (report, _) = rig.stop(&cx).await;
+            assert!(report.quiescent);
+            (stats, after)
+        })
+    });
+}
+
+#[test]
+fn a_client_leaving_mid_body_ends_its_task_and_closes_the_upstream() {
+    a_client_leaving_mid_body_ends_its_task_and_closes_the_upstream_in(RegionMode::Shared);
+}
+
+#[test]
+fn a_client_leaving_mid_body_ends_its_task_and_closes_the_upstream_per_connection_regions() {
+    a_client_leaving_mid_body_ends_its_task_and_closes_the_upstream_in(RegionMode::PerConnection);
+}
+
+#[test]
+fn a_client_leaving_during_the_dial_wait_cancels_the_upstream_exchange() {
+    Lab::new("dispatch client leaves before the response")
+        .workers(2)
+        .run(3, |cx| async move {
+            let (mut rig, upstream) = Rig::start(
+                &cx,
+                RigConfig {
+                    upstream: Some(VirtualTcpListener::new(upstream_addr())),
+                    ..RigConfig::default()
+                },
+            );
+            let upstream = upstream.expect("upstream");
+            let mut client = rig.connect();
+            client
+                .write_all(b"GET http://192.0.2.9/ HTTP/1.1\r\nhost: 192.0.2.9\r\n\r\n")
+                .await
+                .expect("write");
+            let (mut up, _) = upstream.accept().await.expect("upstream accept");
+            read_until(&mut up, b"\r\n\r\n").await;
+            // The upstream never answers; the client gives up.
+            drop(client);
+            assert_eq!(read_until(&mut up, b"").await, b"");
+            assert!(secs(&cx) < 1.0, "closed at {} s", secs(&cx));
+            let (_, stats) = rig.stop(&cx).await;
+            assert_eq!(stats.ended_client_gone, 1, "{stats:?}");
+        });
+}
+
+#[test]
+fn accept_errors_back_off_on_the_timer_and_the_loop_survives() {
+    Lab::new("dispatch emfile").run(4, |cx| async move {
+        let (mut rig, _) = Rig::start(
+            &cx,
+            RigConfig {
+                fails: 3,
+                ..RigConfig::default()
+            },
+        );
+        let mut stream = rig.connect();
+        stream.write_all(REQUEST).await.expect("write");
+        assert!(read_reply(&mut stream).await.starts_with("HTTP/1.1 501"));
+        // 10 + 20 + 40 ms of back-off before the accept that worked. A loop
+        // that spun would hit the lab's step limit instead.
+        let at = secs(&cx);
+        assert!((0.070..0.080).contains(&at), "served at {at} s");
+        drop(stream);
+        let (report, stats) = rig.stop(&cx).await;
+        assert!(report.quiescent);
+        assert_eq!(stats.accept_errors, 3);
+        assert_eq!(stats.accepted, 1);
+    });
+}
+
+#[test]
+fn tls_without_connect_is_closed() {
+    Lab::new("dispatch tls").run(5, |cx| async move {
+        let (mut rig, _) = Rig::start(&cx, RigConfig::default());
+        let mut stream = rig.connect();
+        stream
+            .write_all(&[0x16, 0x03, 0x01, 0x00, 0x05])
+            .await
+            .expect("write");
+        assert_eq!(read_until(&mut stream, b"").await, b"");
+        let (_, stats) = rig.stop(&cx).await;
+        assert_eq!(stats.ended_error, 1);
+    });
+}
