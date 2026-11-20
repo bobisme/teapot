@@ -79,6 +79,7 @@ pub struct Header {
     problems: Vec<Problem>,
     latched: Option<Latched>,
     stopped: Option<usize>,
+    unbound: bool,
 }
 
 fn u(value: &Value, path: &str) -> Option<u64> {
@@ -199,6 +200,11 @@ impl Header {
         self.findings = findings;
     }
 
+    /// Whether no pass is attached: the header then says `unbound` (bn-1i1).
+    pub const fn set_unbound(&mut self, unbound: bool) {
+        self.unbound = unbound;
+    }
+
     /// Records that the stop key cancelled `cancelled` items.
     pub const fn stopped_now(&mut self, cancelled: usize) {
         self.stopped = Some(cancelled);
@@ -280,6 +286,9 @@ impl Header {
         spans.push(Span::role(format!(" session {session} "), Role::Muted));
         if let Some(n) = self.findings {
             spans.push(Span::role(format!(" {n} findings "), Role::Text));
+        }
+        if self.unbound {
+            spans.push(Span::role(" unbound ", Role::Muted));
         }
         spans
     }

@@ -478,7 +478,9 @@ impl EngineCtx {
         health.passthrough = Some(self.interception.passthrough().status());
         health.browser = Some(self.browser.status());
         health.stop = Some(self.stop.status());
-        health.pass_watch = self.gate.status().watch;
+        let gate = self.gate.status();
+        health.pass_watch.clone_from(&gate.watch);
+        health.gate = Some(gate);
         health.requests = self.allocator.status();
         health.pending.index_backlog = self
             .control

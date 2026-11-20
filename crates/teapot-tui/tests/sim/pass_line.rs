@@ -1,3 +1,218 @@
-//! Pass line snapshots.
+//! Pass line snapshots: unbound; normal; last ten minutes; last tenth of the
+//! ceiling; stopped by revocation; the reason leaving after `teapot resume`;
+//! the line following a status change.
 //!
-//! Owner: bn-1i1. Stub from bn-1apv (notes/m2-layout.md); nothing is implemented yet.
+//! Owner: bn-1i1.
+
+use std::borrow::Cow;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use teapot_api::registry::{Envelope, Exit};
+use teapot_tui::app::App;
+use teapot_tui::render_backend::{Event, Role, Simulator};
+
+use super::support::{FakeClient, app_with, assert_snapshot, small};
+
+/// The engine's clock in every status below.
+const NOW: &str = "2026-11-20T10:00:00Z";
+
+/// A `proxy status` result: `gate` is the gate's report, `requests` the
+/// allocator's.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "test helper: call sites build the JSON inline"
+)]
+fn status(gate: Value, requests: Value, latched: Value) -> Envelope {
+    Envelope {
+        key: Cow::Borrowed("proxy"),
+        value: json!({
+            "running": true,
+            "project": "/work/shop",
+            "engine": {"project": "/work/shop", "listener": "127.0.0.1:8080"},
+            "health": {
+                "at": NOW,
+                "capture": {"state": "capturing", "warning": null,
+                    "writer": {"state": "running", "queued_records": 0,
+                        "queue_records_limit": 1000, "queued_bytes": 0,
+                        "queue_bytes_limit": 1_000_000, "oldest_uncommitted_ms": null}},
+                "pending": {"index_backlog": null, "playpen_last_drops": null},
+                "stop": {"latched": latched, "audit_dropped": 0, "in_flight": 0},
+                "gate": gate,
+                "requests": requests
+            }
+        }),
+        advice: Vec::new(),
+        exit: Exit::Success,
+    }
+}
+
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "test helper: call sites build the JSON inline"
+)]
+fn bound(until: &str, stop_reason: Value) -> Value {
+    json!({
+        "state": if stop_reason.is_null() { "bound" } else { "stopped" },
+        "pass": {"id": "example-2026-11"},
+        "window": {"valid_until": until},
+        "stop_reason": stop_reason
+    })
+}
+
+fn requests(left: u64) -> Value {
+    json!({"counter": "requests", "total": 500, "left": left})
+}
+
+const LATER: &str = "2026-11-20T17:00:00Z";
+
+fn tick(sim: &mut Simulator<App>) {
+    sim.event(&Event::Tick);
+}
+
+/// The app after its first status, which is `reply`.
+fn with(client: &FakeClient, reply: Envelope) -> Simulator<App> {
+    client.reply(Ok(reply));
+    let mut sim = app_with(client);
+    tick(&mut sim);
+    sim
+}
+
+/// The next poll answers `reply`.
+fn next(client: &FakeClient, sim: &mut Simulator<App>, reply: Envelope) {
+    client.reply(Ok(reply));
+    sim.model_mut().age_shell(Duration::from_secs(3));
+    tick(sim);
+}
+
+fn pass_row(sim: &mut Simulator<App>) -> String {
+    small(sim).row(1)
+}
+
+fn fg_of_row(sim: &mut Simulator<App>) -> Option<teapot_tui::render_backend::Color> {
+    let screen = small(sim);
+    let (x, y) = screen.find("pass example").expect("the pass line");
+    screen.style_at(x, y).expect("cell").fg
+}
+
+#[test]
+fn unbound_says_so_in_the_header_and_has_no_row() {
+    let client = FakeClient::new();
+    let mut sim = with(
+        &client,
+        status(json!({"state": "unbound"}), Value::Null, Value::Null),
+    );
+    let screen = small(&mut sim);
+    assert!(screen.row(0).contains("unbound"), "{}", screen.text());
+    assert!(!screen.row(1).contains("pass"), "{}", screen.text());
+    assert_snapshot("pass_line_unbound", &screen);
+}
+
+#[test]
+fn a_pass_shows_time_and_requests_left() {
+    let client = FakeClient::new();
+    let mut sim = with(
+        &client,
+        status(bound(LATER, Value::Null), requests(412), Value::Null),
+    );
+    let screen = small(&mut sim);
+    assert!(!screen.row(0).contains("unbound"));
+    assert_eq!(
+        screen.row(1).trim_end(),
+        " pass example-2026-11  7 h left  412 of 500 requests left"
+    );
+    assert_snapshot("pass_line_normal", &screen);
+    assert_ne!(fg_of_row(&mut sim), Role::Warning.style().fg);
+}
+
+#[test]
+fn the_last_ten_minutes_turn_the_line_to_the_warning_colour() {
+    let client = FakeClient::new();
+    let mut sim = with(
+        &client,
+        status(
+            bound("2026-11-20T10:10:00Z", Value::Null),
+            requests(412),
+            Value::Null,
+        ),
+    );
+    let screen = small(&mut sim);
+    assert!(screen.row(1).contains("10 min left"));
+    assert_snapshot("pass_line_last_ten_minutes", &screen);
+    assert_eq!(fg_of_row(&mut sim), Role::Warning.style().fg);
+}
+
+#[test]
+fn the_last_tenth_of_the_ceiling_turns_the_line_to_the_warning_colour() {
+    let client = FakeClient::new();
+    let mut sim = with(
+        &client,
+        status(bound(LATER, Value::Null), requests(50), Value::Null),
+    );
+    let screen = small(&mut sim);
+    assert!(screen.row(1).contains("50 of 500 requests left"));
+    assert_snapshot("pass_line_last_tenth", &screen);
+    assert_eq!(fg_of_row(&mut sim), Role::Warning.style().fg);
+}
+
+#[test]
+fn a_revoked_pass_shows_the_stop_reason_until_resume_lifts_it() {
+    let latched = json!({"reason": "pass-revoked", "fix": "teapot resume"});
+    let client = FakeClient::new();
+    let mut sim = with(
+        &client,
+        status(bound(LATER, json!("pass-revoked")), requests(412), latched),
+    );
+    let screen = small(&mut sim);
+    assert!(
+        screen
+            .row(1)
+            .contains("STOPPED pass-revoked - run: teapot resume"),
+        "{}",
+        screen.text()
+    );
+    assert_snapshot("pass_line_stopped_revoked", &screen);
+
+    // `teapot resume` lifted the stop: the next status has no latch.
+    next(
+        &client,
+        &mut sim,
+        status(bound(LATER, Value::Null), requests(412), Value::Null),
+    );
+    let screen = small(&mut sim);
+    assert!(!screen.contains("STOPPED"), "{}", screen.text());
+    assert_snapshot("pass_line_resumed", &screen);
+}
+
+#[test]
+fn the_line_follows_the_status_the_engine_reports() {
+    let client = FakeClient::new();
+    let mut sim = with(
+        &client,
+        status(bound(LATER, Value::Null), requests(412), Value::Null),
+    );
+    assert!(pass_row(&mut sim).contains("412 of 500"));
+    next(
+        &client,
+        &mut sim,
+        status(bound(LATER, Value::Null), requests(405), Value::Null),
+    );
+    assert!(pass_row(&mut sim).contains("405 of 500"));
+    // The pass is detached: the row goes and the header says unbound.
+    next(
+        &client,
+        &mut sim,
+        status(json!({"state": "unbound"}), Value::Null, Value::Null),
+    );
+    let screen = small(&mut sim);
+    assert!(screen.row(0).contains("unbound") && !screen.row(1).contains("pass"));
+}
+
+#[test]
+fn text_from_the_pass_file_cannot_draw_escapes() {
+    let client = FakeClient::new();
+    let mut gate = bound(LATER, Value::Null);
+    gate["pass"]["id"] = json!("x\u{1b}[2Jy");
+    let mut sim = with(&client, status(gate, Value::Null, Value::Null));
+    assert!(!small(&mut sim).text().contains('\u{1b}'));
+}
