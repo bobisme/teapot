@@ -1,0 +1,24 @@
+ teapot  proxy ?  intercept -  session -
+ Flows
+             # Host       Path               St│ Request   Response   Timing   N
+                                               │No flow selected
+                ╭────────────────── Commands ──────────────────╮
+                │>zebra quokka                                 │
+                │> [key] Zebra quokka: mark the flow  Z        │
+                │  [key] Zebra quokka: sort the flows  z       │
+                │  [key] Zebra quokka: an action with no key   │
+                ╰──────────────────────────────────────────────╯
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+
+
+ Ctrl+p palette  q quit  z sort  Z mark

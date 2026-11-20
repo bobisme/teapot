@@ -1,0 +1,24 @@
+ teapot  proxy ?  intercept -  session -
+ ┌Log─────────────────────────────────────────────────────────────────────────┐
+ │ info  teapot_engine::engine listening on 127.0.0.1:8080                    │N
+ │ debug teapot_engine::relay pooled connection reused host=api.example.com   │
+ │ warn  teapot_store::writer commit took 210 ms queue_depth=812              │
+ │ error teapot_engine::upstream connect failed host=down.example.com error=r │
+ │ info  teapot_engine::relay request cookie=[redacted]                       │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │                                                                            │
+ │ 5 lines   Up/Down scroll  End follows  w warnings only  Esc closes         │
+ └────────────────────────────────────────────────────────────────────────────┘
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move

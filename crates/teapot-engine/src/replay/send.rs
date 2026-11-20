@@ -32,6 +32,9 @@
 //!
 //! Owner: bn-2gv.
 
+use std::future::{Future as _, poll_fn};
+use std::pin::{Pin, pin};
+use std::task::Poll;
 use std::time::Duration;
 
 use asupersync::Cx;
@@ -73,19 +76,33 @@ pub(super) struct Next {
 }
 
 /// One flow's recorder: the store and the bus, never waiting longer than
-/// the give-up time per record.
-struct Rec {
+/// the give-up time per record, nor past a stop.
+struct Rec<'t> {
     capture: FlowCapture<Sender>,
     give_up: Duration,
+    ticket: &'t Ticket,
     tags: Vec<String>,
 }
 
-impl Rec {
+impl Rec<'_> {
+    /// Records `event`. A full queue (a stalled writer) is waited on until
+    /// the give-up time or a stop, whichever comes first (bn-191: a stop
+    /// during a writer stall left the replay waiting for its 30 s give-up,
+    /// though it had sent nothing). The record is always tried first, so a
+    /// queue with room takes it even after a stop: the interrupted end of a
+    /// stopped flow is still captured.
     async fn put(&mut self, cx: &Cx, event: CaptureEvent) {
-        let _ = self
-            .capture
-            .record(event, sleep(cx.now(), self.give_up))
-            .await;
+        let mut timer = pin!(sleep(cx.now(), self.give_up));
+        let mut stopped = self.ticket.interrupted(cx);
+        let give_up = poll_fn(move |task| {
+            if Pin::new(&mut stopped).poll(task).is_ready() || timer.as_mut().poll(task).is_ready()
+            {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        });
+        let _ = self.capture.record(event, give_up).await;
     }
 
     async fn tag(&mut self, cx: &Cx, tag: &str) {
@@ -234,6 +251,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 &self.bus,
             ),
             give_up: self.settings.capture_give_up,
+            ticket,
             tags: Vec::new(),
         };
         rec.put(

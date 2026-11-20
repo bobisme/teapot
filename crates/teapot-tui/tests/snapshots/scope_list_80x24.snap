@@ -1,0 +1,24 @@
+ teapot  proxy ?  intercept -  session -
+ Flows
+             # Host       Path               St│ Request   Response   Timing   N
+                                               │No flow selected
+                                               │
+                                               │
+                                               │
+                                               │
+  ┌Scope─────────────────────────────────────────────────────────────────────┐
+  │ https://app.example.com                                                  │
+  │ api.example.com  with subdomains                                         │
+  │                                                                          │
+  │                                                                          │
+  │ Up/Down choose   d removes   Esc closes                                  │
+  └──────────────────────────────────────────────────────────────────────────┘
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+
+ scope.list: done
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move

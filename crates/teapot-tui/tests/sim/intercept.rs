@@ -1089,6 +1089,10 @@ fn an_edit_to_an_out_of_scope_host_is_refused_and_the_flow_stays_paused_for_anot
 /// Sends Dirty until `f` holds (the bridge's own subscription sends it in
 /// the real program; the simulator is driven by hand). No tick is sent, so
 /// the queue's fallback read cannot be what makes `f` hold.
+///
+/// One more Dirty follows once `f` holds: `f` may read the bridge's store,
+/// which the follower can fill after the last Dirty was handled, and the
+/// table shows the store only from the next one (bn-191: seen under load).
 fn until_dirty(
     sim: &mut Simulator<App>,
     what: &str,
@@ -1098,6 +1102,7 @@ fn until_dirty(
     loop {
         sim.event(&Event::Dirty);
         if f(sim) {
+            sim.event(&Event::Dirty);
             return;
         }
         assert!(

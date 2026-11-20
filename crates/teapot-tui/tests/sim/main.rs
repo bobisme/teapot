@@ -7,6 +7,7 @@ mod attach;
 mod backend;
 mod bridge;
 mod command;
+mod coverage;
 mod diff;
 mod filter;
 mod flow_table;
