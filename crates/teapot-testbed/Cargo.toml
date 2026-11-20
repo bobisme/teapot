@@ -16,6 +16,8 @@ httparse.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
 time.workspace = true
 
 [dev-dependencies]
