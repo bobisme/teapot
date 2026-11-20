@@ -1,0 +1,550 @@
+//! The engine on real loopback sockets (bn-1kw): start-up refusals that leave
+//! nothing behind, the engine lock, signals in a child process, the listen
+//! backlog under 500 new connections, and the region-overhead measurement.
+//!
+//! Every listener binds 127.0.0.1. Every engine runs with a temporary project
+//! and a temporary `XDG_RUNTIME_DIR`.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use teapot_core::dirs::Env;
+use teapot_engine::engine::{self, EngineError, EngineOptions, Started, Stopped};
+use teapot_store::lock::EngineLock;
+use teapot_store::project::ProjectDir;
+
+const CHILD_VAR: &str = "TEAPOT_ENGINE_TEST_CHILD";
+const LINGER_VAR: &str = "TEAPOT_ENGINE_TEST_LINGER";
+const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nhost: example.test\r\n\r\n";
+const REPLY_END: &[u8] = b"does not relay requests yet\n";
+
+struct Scratch {
+    _dir: tempfile::TempDir,
+    project: PathBuf,
+    runtime: PathBuf,
+}
+
+impl Scratch {
+    fn new(config: &str) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let project = dir.path().join("p");
+        let runtime = dir.path().join("run");
+        std::fs::create_dir_all(project.join(".teapot")).expect("project dir");
+        std::fs::create_dir_all(&runtime).expect("runtime dir");
+        std::fs::write(project.join(".teapot/config.toml"), config).expect("config");
+        Self {
+            _dir: dir,
+            project,
+            runtime,
+        }
+    }
+
+    fn options(&self) -> EngineOptions {
+        let mut options = EngineOptions::new(
+            ProjectDir::new(&self.project),
+            Env::new().with("XDG_RUNTIME_DIR", &self.runtime),
+        );
+        options.handle_signals = false;
+        options
+    }
+
+    fn lock_path(&self) -> PathBuf {
+        ProjectDir::new(&self.project).lock_path()
+    }
+
+    fn lock_is_free(&self) -> bool {
+        EngineLock::holder(&self.lock_path())
+            .expect("holder")
+            .is_none()
+    }
+
+    /// Every file under the runtime directory (sockets included).
+    fn runtime_files(&self) -> Vec<PathBuf> {
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else {
+                    out.push(path);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.runtime, &mut out);
+        out
+    }
+}
+
+/// An engine running in a thread of this process.
+struct Running {
+    started: Started,
+    thread: JoinHandle<Result<Stopped, EngineError>>,
+}
+
+impl Running {
+    fn start(options: EngineOptions) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            engine::run(options, |started| {
+                tx.send(started.clone()).expect("send started");
+            })
+        });
+        let started = rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the engine started");
+        Self { started, thread }
+    }
+
+    fn stop(self) -> Stopped {
+        self.started.shutdown.request();
+        self.thread
+            .join()
+            .expect("engine thread")
+            .expect("engine stopped cleanly")
+    }
+}
+
+fn exchange(stream: &mut TcpStream) -> Vec<u8> {
+    stream.write_all(REQUEST).expect("write");
+    let mut got = Vec::new();
+    let mut buf = [0_u8; 1024];
+    while !got.windows(REPLY_END.len()).any(|w| w == REPLY_END) {
+        let n = stream.read(&mut buf).expect("read");
+        assert_ne!(n, 0, "closed early: {}", String::from_utf8_lossy(&got));
+        got.extend_from_slice(&buf[..n]);
+    }
+    got
+}
+
+#[test]
+fn a_running_engine_serves_reports_workers_and_cleans_up() {
+    let scratch = Scratch::new("[proxy]\nport = 0\nworkers = 3\n");
+    let running = Running::start(scratch.options());
+    let started = running.started.clone();
+    assert!(started.listener.ip().is_loopback());
+    assert_eq!(started.runtime.workers, 3);
+    assert_eq!(started.runtime.reactor.backend, "epoll");
+    let summary = started.summary().join("\n");
+    assert!(summary.contains("3 worker threads"), "{summary}");
+    assert!(!summary.contains("WARNING"), "{summary}");
+    assert!(started.control_socket.exists());
+    assert!(!scratch.lock_is_free());
+
+    let mut client = TcpStream::connect(started.listener).expect("connect");
+    let reply = exchange(&mut client);
+    assert!(reply.starts_with(b"HTTP/1.1 501"));
+    drop(client);
+
+    let stopped = running.stop();
+    assert!(stopped.proxy.quiescent, "{stopped:?}");
+    assert_eq!(stopped.control_error, None);
+    assert!(!started.control_socket.exists(), "socket left behind");
+    assert!(scratch.lock_is_free(), "lock left held");
+}
+
+#[test]
+fn a_taken_port_refuses_start_up_and_leaves_nothing_behind() {
+    let taken = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = taken.local_addr().expect("addr").port();
+    let scratch = Scratch::new(&format!("[proxy]\nport = {port}\n"));
+    let err = engine::run(scratch.options(), |_| panic!("must not start")).expect_err("refused");
+    assert!(matches!(err, EngineError::Listen(_)), "{err}");
+    assert!(err.to_string().contains("in use"), "{err}");
+    assert!(scratch.lock_is_free(), "lock left held");
+    assert_eq!(
+        scratch.runtime_files(),
+        Vec::<PathBuf>::new(),
+        "socket left behind"
+    );
+}
+
+#[test]
+fn a_second_engine_for_the_project_is_refused_by_the_lock() {
+    let scratch = Scratch::new("[proxy]\nport = 0\n");
+    let running = Running::start(scratch.options());
+    let socket = running.started.control_socket.clone();
+    let err = engine::run(scratch.options(), |_| panic!("must not start")).expect_err("refused");
+    assert!(matches!(err, EngineError::Project(_)), "{err}");
+    // The first engine is untouched by the attempt.
+    assert!(socket.exists());
+    let mut client = TcpStream::connect(running.started.listener).expect("connect");
+    assert!(exchange(&mut client).starts_with(b"HTTP/1.1 501"));
+    drop(client);
+    running.stop();
+    assert!(scratch.lock_is_free());
+}
+
+#[test]
+fn a_non_loopback_address_is_warned_about() {
+    // Only the summary is checked: the engine is not started on a non-loopback
+    // address (tests bind loopback only).
+    let scratch = Scratch::new("[proxy]\nport = 0\n");
+    let running = Running::start(scratch.options());
+    let mut started = running.started.clone();
+    running.stop();
+    started.exposure = teapot_engine::listener::Exposure::NonLoopback;
+    started.listener = "192.0.2.1:8080".parse().expect("addr");
+    let summary = started.summary().join("\n");
+    assert!(
+        summary.contains("WARNING: the proxy listens on 192.0.2.1:8080"),
+        "{summary}"
+    );
+}
+
+fn listen_overflows() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/net/netstat").ok()?;
+    let mut lines = text.lines().filter(|l| l.starts_with("TcpExt:"));
+    let names = lines.next()?;
+    let values = lines.next()?;
+    let at = names
+        .split_whitespace()
+        .position(|n| n == "ListenOverflows")?;
+    values.split_whitespace().nth(at)?.parse().ok()
+}
+
+#[test]
+fn five_hundred_new_connections_cause_no_listen_overflow() {
+    let scratch = Scratch::new("[proxy]\nport = 0\nworkers = 2\n");
+    let running = Running::start(scratch.options());
+    let addr = running.started.listener;
+    let before = listen_overflows().expect("TcpExtListenOverflows");
+    // Open all 500 at once from 50 threads before any is used, so they all
+    // wait in the backlog together.
+    let barrier = Arc::new(std::sync::Barrier::new(50));
+    #[allow(clippy::needless_collect)] // every thread must start before any is joined
+    let threads: Vec<_> = (0..50)
+        .map(|_| {
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                (0..10)
+                    .map(|_| TcpStream::connect(addr).expect("connect"))
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    let mut streams: Vec<TcpStream> = threads
+        .into_iter()
+        .flat_map(|t| t.join().expect("connect thread"))
+        .collect();
+    assert_eq!(streams.len(), 500);
+    for stream in &mut streams {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("timeout");
+        assert!(exchange(stream).starts_with(b"HTTP/1.1 501"));
+    }
+    let after = listen_overflows().expect("TcpExtListenOverflows");
+    drop(streams);
+    let stopped = running.stop();
+    assert_eq!(
+        after,
+        before,
+        "TcpExtListenOverflows rose by {}",
+        after - before
+    );
+    assert!(stopped.proxy.quiescent);
+}
+
+// --- Signals, in a child process ------------------------------------------
+
+/// The child: runs an engine with signals handled and prints its listener.
+#[test]
+#[ignore = "run by the signal tests in a child process"]
+fn signal_child() {
+    let Some(dir) = std::env::var_os(CHILD_VAR) else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let mut options = EngineOptions::new(
+        ProjectDir::new(dir.join("p")),
+        Env::new().with("XDG_RUNTIME_DIR", dir.join("run")),
+    );
+    options.linger_before_teardown = std::env::var(LINGER_VAR)
+        .ok()
+        .map(|s| Duration::from_secs(s.parse().expect("linger")));
+    let stopped = engine::run(options, |started| {
+        println!(
+            "READY {} {}",
+            started.listener,
+            started.control_socket.display()
+        );
+        std::io::stdout().flush().expect("flush");
+    })
+    .expect("engine");
+    println!("STOPPED quiescent={}", stopped.proxy.quiescent);
+}
+
+struct ChildEngine {
+    child: Child,
+    listener: SocketAddr,
+    socket: PathBuf,
+    lines: mpsc::Receiver<String>,
+}
+
+impl ChildEngine {
+    fn start(scratch: &Scratch, linger: Option<u64>) -> Self {
+        let dir = scratch.project.parent().expect("parent").to_owned();
+        let mut command = Command::new(std::env::current_exe().expect("exe"));
+        command
+            .args([
+                "--exact",
+                "signal_child",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_VAR, &dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if let Some(linger) = linger {
+            command.env(LINGER_VAR, linger.to_string());
+        }
+        let mut child = command.spawn().expect("spawn child");
+        let stdout = child.stdout.take().expect("stdout");
+        let (tx, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stdout)
+                .lines()
+                .map_while(Result::ok)
+            {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let ready = loop {
+            let Ok(line) = lines.recv_timeout(Duration::from_secs(30)) else {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the child engine did not start");
+            };
+            // libtest prints `test signal_child ... ` before it on the line.
+            if let Some((_, rest)) = line.split_once("READY ") {
+                break rest.to_owned();
+            }
+        };
+        let (listener, socket) = ready.split_once(' ').expect("ready line");
+        Self {
+            child,
+            listener: listener.parse().expect("listener"),
+            socket: PathBuf::from(socket),
+            lines,
+        }
+    }
+
+    fn signal(&self, signal: rustix::process::Signal) {
+        let pid = rustix::process::Pid::from_raw(i32::try_from(self.child.id()).expect("pid"))
+            .expect("pid");
+        rustix::process::kill_process(pid, signal).expect("kill");
+    }
+
+    fn wait(&mut self, within: Duration) -> std::process::ExitStatus {
+        let deadline = Instant::now() + within;
+        loop {
+            if let Some(status) = self.child.try_wait().expect("try_wait") {
+                return status;
+            }
+            if Instant::now() > deadline {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                panic!("the child engine did not exit within {within:?}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for ChildEngine {
+    fn drop(&mut self) {
+        // Never leave a child engine running, whatever failed.
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+#[test]
+fn sigterm_shuts_the_engine_down_gracefully() {
+    let scratch = Scratch::new("[proxy]\nport = 0\n");
+    let mut child = ChildEngine::start(&scratch, None);
+    let mut client = TcpStream::connect(child.listener).expect("connect");
+    assert!(exchange(&mut client).starts_with(b"HTTP/1.1 501"));
+    assert!(child.socket.exists());
+    child.signal(rustix::process::Signal::TERM);
+    let status = child.wait(Duration::from_secs(20));
+    assert!(status.success(), "{status:?}");
+    let last: Vec<String> = child.lines.try_iter().collect();
+    assert!(
+        last.iter().any(|l| l.contains("STOPPED quiescent=true")),
+        "{last:?}"
+    );
+    // The kept-alive client was closed by the shutdown.
+    let mut buf = [0_u8; 16];
+    assert_eq!(client.read(&mut buf).unwrap_or(0), 0);
+    assert!(!child.socket.exists(), "socket left behind");
+    assert!(scratch.lock_is_free(), "lock left held");
+}
+
+#[test]
+fn a_second_signal_exits_at_once() {
+    let scratch = Scratch::new("[proxy]\nport = 0\n");
+    // The engine lingers 60 s after the first signal; only the second ends it.
+    let mut child = ChildEngine::start(&scratch, Some(60));
+    child.signal(rustix::process::Signal::INT);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        child.child.try_wait().expect("try_wait").is_none(),
+        "exited on the first signal"
+    );
+    let sent = Instant::now();
+    child.signal(rustix::process::Signal::INT);
+    let status = child.wait(Duration::from_secs(10));
+    assert_eq!(
+        status.code(),
+        Some(engine::FORCED_EXIT_STATUS),
+        "{status:?}"
+    );
+    assert!(sent.elapsed() < Duration::from_secs(5));
+    // The process is gone, so the kernel released the lock.
+    assert!(scratch.lock_is_free());
+}
+
+// --- Region overhead (notes/m1-region-overhead.md) --------------------------
+
+/// Requests per second from `oha` against `addr` for `secs` seconds.
+fn oha(addr: SocketAddr, secs: u64, keepalive: bool) -> f64 {
+    let oha = std::env::var("OHA").unwrap_or_else(|_| "oha".to_owned());
+    let mut command = Command::new(oha);
+    command.args([
+        "-z",
+        &format!("{secs}s"),
+        "-c",
+        "50",
+        "--no-tui",
+        "--output-format",
+        "json",
+    ]);
+    if !keepalive {
+        command.arg("--disable-keepalive");
+    }
+    let out = command
+        .arg(format!("http://{addr}/"))
+        .output()
+        .expect("run oha");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("oha json");
+    json["summary"]["requestsPerSec"]
+        .as_f64()
+        .expect("requestsPerSec")
+}
+
+/// Serves the stand-in on loopback in `mode` while `f` runs.
+fn with_listener(mode: teapot_engine::listener::RegionMode, f: impl FnOnce(SocketAddr)) {
+    use teapot_engine::dispatch::{ConnContext, ConnSettings, Dispatcher};
+    use teapot_engine::listener::{self, ListenSpec, ListenerStats, ServeConfig};
+    use teapot_engine::runtime::{self, RuntimeSettings};
+    use teapot_store::config::proxy::PortChoice;
+
+    let bound = listener::bind(ListenSpec {
+        address: "127.0.0.1".parse().expect("addr"),
+        port: PortChoice::Exact(0),
+        backlog: 1024,
+    })
+    .expect("bind");
+    let addr = bound.addr;
+    let stop = Arc::new(asupersync::signal::ShutdownController::new());
+    let mut rx = stop.subscribe();
+    let server = std::thread::spawn(move || {
+        let rt = runtime::build(RuntimeSettings::new(4)).expect("runtime");
+        rt.runtime.block_on(async move {
+            let cx = asupersync::Cx::current().expect("cx");
+            let ctx = Arc::new(ConnContext {
+                clock: teapot_engine::clock::SystemClock::shared(),
+                resolver: Arc::new(engine::NoResolver),
+                dialer: Arc::new(teapot_engine::upstream::dial::TcpDialer),
+                minter: None,
+                settings: ConnSettings::new(Duration::from_secs(30), Duration::from_secs(60)),
+            });
+            let config = ServeConfig {
+                max_connections: 512,
+                shutdown_grace: Duration::from_secs(5),
+                regions: mode,
+            };
+            listener::serve(
+                &cx,
+                bound.listener,
+                Arc::new(Dispatcher),
+                ctx,
+                config,
+                Arc::new(ListenerStats::default()),
+                async move { rx.wait().await },
+            )
+            .await
+            .expect("serve")
+        })
+    });
+    f(addr);
+    stop.shutdown();
+    server.join().expect("server thread");
+}
+
+/// The measurement behind `notes/m1-region-overhead.md`: one region per
+/// connection against one shared region, on spike 1's load shape (50
+/// connections, keep-alive and a new connection per request), interleaved
+/// rounds. Needs `oha` on `PATH` or in `OHA`. Prints a table.
+#[test]
+#[ignore = "a measurement; run with --ignored --nocapture in release mode"]
+fn region_overhead() {
+    use teapot_engine::listener::RegionMode;
+    let secs = std::env::var("REGION_BENCH_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8);
+    let rounds = 3;
+    for keepalive in [true, false] {
+        let mut per = Vec::new();
+        let mut shared = Vec::new();
+        for round in 0..rounds {
+            // Alternate which mode goes first, so drift does not favour one.
+            let order = if round % 2 == 0 {
+                [RegionMode::PerConnection, RegionMode::Shared]
+            } else {
+                [RegionMode::Shared, RegionMode::PerConnection]
+            };
+            for mode in order {
+                with_listener(mode, |addr| {
+                    let rps = oha(addr, secs, keepalive);
+                    match mode {
+                        RegionMode::PerConnection => per.push(rps),
+                        RegionMode::Shared => shared.push(rps),
+                    }
+                });
+            }
+        }
+        let mean =
+            |v: &[f64]| v.iter().sum::<f64>() / f64::from(u32::try_from(v.len()).expect("few"));
+        let (p, s) = (mean(&per), mean(&shared));
+        println!(
+            "keepalive={keepalive}: per-connection {per:.0?} mean {p:.0} req/s; \
+             shared {shared:.0?} mean {s:.0} req/s; cost {:.2} %",
+            (s - p) / s * 100.0
+        );
+    }
+}

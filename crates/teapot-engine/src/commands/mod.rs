@@ -8,7 +8,7 @@
 //!
 //! - The engine's own, for every command, with the engine as context. bn-1kw
 //!   (`engine.rs`) builds it at start-up; its list goes here beside
-//!   [`OFFLINE`] once the engine context type exists.
+//!   [`OFFLINE`]: [`ENGINE`], with `crate::engine::EngineCtx` as context.
 //! - [`offline_registry`], for the commands that run offline
 //!   (`CommandSpec::runs_offline`: read-only ones, and mutating ones declared
 //!   `.offline()`), with [`Offline`] as context.
@@ -28,6 +28,8 @@ pub mod run;
 use std::path::PathBuf;
 
 use teapot_api::registry::{Registry, RegistryError};
+
+use crate::engine::EngineCtx;
 
 /// The context of handlers the CLI runs in its own process when no engine runs.
 ///
@@ -73,6 +75,26 @@ pub const OFFLINE: &[Register<Offline>] = &[
 
     // bn-lxs: config list|get|path, projects list|show|verify.
 ];
+
+/// The handlers of a running engine, with [`EngineCtx`] as context. Add one
+/// line per command, in your bone's block. The handler implements
+/// `Handler<EngineCtx>`.
+pub const ENGINE: &[Register<EngineCtx>] = &[
+    // bn-6vy: proxy status, proxy stop, version.
+];
+
+/// The registry a running engine serves on its control socket.
+///
+/// # Errors
+///
+/// As [`offline_registry`].
+pub fn engine_registry() -> Result<Registry<EngineCtx>, RegistryError> {
+    let mut registry = Registry::new();
+    for register in ENGINE {
+        register(&mut registry)?;
+    }
+    Ok(registry)
+}
 
 /// The registry the CLI runs read-only commands in when no engine runs.
 ///

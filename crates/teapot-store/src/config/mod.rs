@@ -129,7 +129,7 @@ fn check_value<S: Section>(value: &toml::Value) -> Result<(), String> {
 /// bone that owns the section's file, each on its own line so merges do not
 /// touch the same hunk.
 pub static SECTIONS: &[SectionEntry] = &[
-    // entry::<proxy::Proxy>(),        bn-1kw
+    entry::<proxy::Proxy>(), // bn-1kw
     // entry::<hosts::Hosts>(),        bn-3as
     // entry::<pass::Pass>(),          bn-3e1
     // entry::<ignore::IgnoreHosts>(), bn-1v0
