@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 use teapot_store::backup::{self, GcGate};
-use teapot_store::budget::{CaptureSupervisor, GcOutcome, SupervisorParts, SystemProbes};
+use teapot_store::budget::{CaptureSupervisor, GcError, GcOutcome, SupervisorParts, SystemProbes};
 use teapot_store::config::budget::BudgetConfig;
 use teapot_store::lock::EngineLock;
 use teapot_store::open;
@@ -48,6 +48,20 @@ fn supervisor(dir: &ProjectDir, gate: &GcGate, lock: &EngineLock) -> CaptureSupe
         lock,
     )
     .expect("supervisor")
+}
+
+/// One collection, asked for again while the monitor's own is waiting.
+fn collect(supervisor: &CaptureSupervisor) -> GcOutcome {
+    let deadline = Instant::now() + CHILD_GUARD;
+    loop {
+        match supervisor.collect_garbage_now() {
+            Err(GcError::Busy) => {
+                assert!(Instant::now() < deadline, "a collection stayed waiting");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            other => return other.expect("collection"),
+        }
+    }
 }
 
 /// Flows committed before the backup begins.
@@ -109,7 +123,7 @@ fn a_backup_during_capture_and_deletion_restores_whole() {
                     .expect("delete");
                 assert!(deleted > 0);
                 supervisor.note_deletions();
-                paused = Some(supervisor.collect_garbage_now().expect("collection"));
+                paused = Some(collect(&supervisor));
             }
         })
         .expect("backup")
@@ -127,7 +141,7 @@ fn a_backup_during_capture_and_deletion_restores_whole() {
         "capture stopped during the backup"
     );
     // After the backup, the collection runs and the source still verifies.
-    match supervisor.collect_garbage_now().expect("collection") {
+    match collect(&supervisor) {
         GcOutcome::Collected(report) => assert!(report.rows_deleted > 0, "{report:?}"),
         other => panic!("not collected: {other:?}"),
     }
