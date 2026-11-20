@@ -260,15 +260,14 @@ fn every_cli_line_names_a_registered_command() {
             if matches!(words.get(1), Some(&"guide")) {
                 continue; // `guide` is the front end's, not a registry command
             }
-            // The command is the first two words (`flows list`).
-            let found = [2, 3].into_iter().any(|end| {
+            // The command is the first two or three words (`flows list`,
+            // `intercept queue list`).
+            let found = [2, 3, 4].into_iter().any(|end| {
                 let name = words[1..words.len().min(end)].join(".");
                 registered.contains(name.as_str())
                     || PENDING_COMMANDS.iter().any(|(n, _)| *n == name)
             });
-            // The intercept and editor lines wait for their bones' commands.
-            let waiting = matches!(*context, "intercept" | "editor");
-            assert!(found || waiting, "{context}: {line}");
+            assert!(found, "{context}: {line}");
         }
     }
 }

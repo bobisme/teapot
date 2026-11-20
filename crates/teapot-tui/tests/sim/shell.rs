@@ -263,14 +263,23 @@ fn a_keymap_file_that_was_not_used_is_a_toast_at_start() {
 fn a_status_poll_is_not_the_users_command() {
     let client = FakeClient::new();
     let mut sim = with_status(&client, status("capturing"));
-    assert_eq!(client.calls(), [Call::new("proxy.status", json!({}))]);
+    // The first tick also reads the intercept queue (bn-317); only the
+    // status polls are counted here.
+    let polls = |client: &FakeClient| {
+        client
+            .calls()
+            .into_iter()
+            .filter(|c| c.command == "proxy.status")
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(polls(&client), [Call::new("proxy.status", json!({}))]);
     assert!(sim.model_mut().take_command().is_none());
     // Not again until the interval has passed.
     tick(&mut sim);
-    assert_eq!(client.calls().len(), 1);
+    assert_eq!(polls(&client).len(), 1);
     sim.model_mut().age_shell(Duration::from_secs(3));
     tick(&mut sim);
-    assert_eq!(client.calls().len(), 2);
+    assert_eq!(polls(&client).len(), 2);
 }
 
 // ---- health -------------------------------------------------------------------------------

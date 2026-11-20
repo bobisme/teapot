@@ -71,7 +71,7 @@ fn the_palette_lists_every_registry_command_and_the_built_actions() {
         "{ui:?}"
     );
     assert!(!ui.contains(&"palette.open"), "not itself");
-    assert!(!ui.contains(&"intercept.open"), "not a pending action");
+    assert!(ui.contains(&"intercept.open"), "built by bn-317");
 }
 
 #[test]

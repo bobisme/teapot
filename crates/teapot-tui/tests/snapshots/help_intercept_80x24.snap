@@ -1,0 +1,24 @@
+ teapot  proxy offline  intercept on, 1 held  session -
+ ┌Help────────────────────────────────────────────────────────────────────────┐
+ │ Intercept queue                                                            │N
+ │ Enter   Edit the paused request or response, then forward it               │t
+ │ f       Forward the paused flow unchanged (it stays relayed)               │
+ │ d       Drop the paused flow (in the rules list: remove a rule)            │
+ │ F       Forward every paused flow unchanged (asks first)                   │
+ │ i       Turn intercepting on or off                                        │
+ │ a       Add a rule from the filter or the selected flow (asks first)       │
+ │ Tab     Move between the paused flows and the rules                        │
+ │ ?       Show the intercept queue's keys                                    │
+ │                                                                            │
+ │ Also works here                                                            │
+ │ Ctrl+x  Stop every job and send teapot started                             │
+ │                                                                            │
+ │ The same from a shell or an agent                                          │
+ │ teapot intercept queue list   held messages; queue resume and drop act on  │
+ │ teapot intercept queue resume <id>   forward a paused flow unchanged       │
+ │ teapot intercept queue drop <id>   drop a paused flow                      │
+ │ teapot intercept on           turn intercepting on (off turns it off)      │
+ │ teapot intercept rules add <filter>   pause what the filter matches        │
+ │ ▼ more below  j/k PgUp/PgDn scroll  Esc closes                             │
+ └────────────────────────────────────────────────────────────────────────────┘
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move

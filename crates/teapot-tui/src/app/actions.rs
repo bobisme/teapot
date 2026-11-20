@@ -313,10 +313,96 @@ pub const ACTIONS: &[ActionDef] = &[
     .hint("send")
     .help("Send the request the scope dialog added a host for"),
     // bn-317: intercept editor and queue.
-    ActionDef::pending("intercept.open", "bn-317")
+    ActionDef::ui("intercept.open", crate::overlays::intercept::open)
         .keys(&[(GLOBAL, "i")])
         .hint("intercept")
-        .help("Open the intercept queue"),
+        .help("Open the intercept queue: paused flows, the rules and the switch"),
+    ActionDef::ui("intercept.edit", crate::overlays::intercept::edit)
+        .keys(&[(INTERCEPT, "Enter")])
+        .hint("edit")
+        .help("Edit the paused request or response, then forward it"),
+    ActionDef::ui("intercept.forward", crate::overlays::intercept::forward)
+        .keys(&[(INTERCEPT, "f")])
+        .hint("forward")
+        .help("Forward the paused flow unchanged (it stays relayed)"),
+    ActionDef::ui("intercept.drop", crate::overlays::intercept::drop_held)
+        .keys(&[(INTERCEPT, "d")])
+        .hint("drop")
+        .help("Drop the paused flow (in the rules list: remove a rule)"),
+    ActionDef::ui(
+        "intercept.forward-all",
+        crate::overlays::intercept::forward_all,
+    )
+    .keys(&[(INTERCEPT, "F")])
+    .hint("all")
+    .help("Forward every paused flow unchanged (asks first)"),
+    ActionDef::ui("intercept.toggle", crate::overlays::intercept::toggle)
+        .keys(&[(INTERCEPT, "i")])
+        .hint("on/off")
+        .help("Turn intercepting on or off"),
+    ActionDef::ui("intercept.add-rule", crate::overlays::intercept::add_rule)
+        .keys(&[(INTERCEPT, "a")])
+        .hint("rule+")
+        .help("Add a rule from the filter or the selected flow (asks first)"),
+    ActionDef::ui("intercept.pane", crate::overlays::intercept::switch_pane)
+        .keys(&[(INTERCEPT, "Tab")])
+        .hint("rules")
+        .help("Move between the paused flows and the rules"),
+    ActionDef::ui("intercept.help", crate::overlays::intercept::open_help)
+        .keys(&[(INTERCEPT, "?")])
+        .hint("help")
+        .help("Show the intercept queue's keys"),
+    ActionDef::ui("intercept.send", crate::overlays::intercept::send)
+        .keys(&[(crate::overlays::intercept::EDIT, "Ctrl+s")])
+        .hint("forward")
+        .help("Forward the paused message, edited or not"),
+    ActionDef::ui("intercept.original", crate::overlays::intercept::reset)
+        .keys(&[(crate::overlays::intercept::EDIT, "Ctrl+r")])
+        .hint("original")
+        .help("Put back the paused message as it was"),
+    ActionDef::ui(
+        "intercept.edit-help",
+        crate::overlays::intercept::open_edit_help,
+    )
+    .keys(&[(crate::overlays::intercept::EDIT, "F1")])
+    .hint("help")
+    .help("Show the intercept editor's keys"),
+    ActionDef::ui(
+        crate::overlays::intercept::POLL,
+        crate::overlays::intercept::poll,
+    )
+    .hint("reread")
+    .help("Read the intercept switch, queue and rules again"),
+    ActionDef::ui(
+        crate::overlays::intercept::REFRESH,
+        crate::overlays::intercept::refresh,
+    )
+    .hint("reload")
+    .help("Take in what the intercept worker read or did"),
+    ActionDef::ui(
+        crate::overlays::intercept::SEND_CONFIRMED,
+        crate::overlays::intercept::send_confirmed,
+    )
+    .hint("forward")
+    .help("Forward the edit the scope dialog added a host for"),
+    ActionDef::ui(
+        crate::overlays::intercept::FORWARD_ALL_CONFIRMED,
+        crate::overlays::intercept::forward_all_confirmed,
+    )
+    .hint("all")
+    .help("Forward every paused flow the dialog asked about"),
+    ActionDef::ui(
+        crate::overlays::intercept::RULE_CONFIRMED,
+        crate::overlays::intercept::rule_confirmed,
+    )
+    .hint("rule+")
+    .help("Add the intercept rule the dialog asked about"),
+    ActionDef::ui(
+        crate::overlays::intercept::RULE_REMOVE_CONFIRMED,
+        crate::overlays::intercept::rule_remove_confirmed,
+    )
+    .hint("rule-")
+    .help("Remove the intercept rule the dialog asked about"),
     // bn-2kd: app shell.
 
     // bn-3gx: flow table.
