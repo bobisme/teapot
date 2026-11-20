@@ -887,3 +887,23 @@
 1795142006605863	teapot-gyf0rt	itc:AQ		item.move	bn-2g9	{"reason":"Merged 44337a3; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:--lyoy3KRr-hWjC2dtOHk9rgNNNY3c3MzUhC_Fc6DSg
 1795142082221026	teapot-gyf0rt	itc:AQ		item.move	bn-55p	{"reason":"Merged 3370c4b; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:mEGpKO8TLR6mqQ4U5O8jW7QMb0FsWx2YwlW7PcjpRNA
 1795142082260953	teapot-gyf0rt	itc:AQ		item.create	bn-1jv	{"description":"From bn-55p. (1) MessageHead has no body_done, so a response without a body (204, 304, HEAD) never gets duration_ns in the store; time: is then false from the store but can be true in memory. Record the end of a bodyless response so duration_ns = response end - request start for every completed flow. (2) The query differential test generates no Live or Intercepted flows (the harness maps intercepted to Error); add them so the SQL path is checked against the evaluator for flows still in progress. (3) Some(vec![]) WebSocket list cannot be stored: decide and test.\n\n# Acceptance criteria\n- [ ] A 204 and a HEAD response get duration_ns; time: agrees between store query and evaluator for them (differential test generates bodyless responses)\n- [ ] The differential test includes Live and Intercepted flows and passes\n- [ ] Empty WebSocket list round-trips or is refused with a typed error, with a test","kind":"bug","labels":["m1","store"],"parent":"bn-1bq","size":"s","title":"Query and evaluator disagree: bodyless responses have no duration; live flows untested"}	blake3:DoX3Dnf7k6OzLrKf72bgPfSuS4AE3I4vRD9pUFN7bc4
+1795142093012658	teapot-gyf0rt	itc:AQ		item.move	bn-6vy	{"state":"doing"}	blake3:tIKEDfhGw5xmSFULCMDk7vG9OwuBADe78FtJU02RLlU
+1795142093020797	teapot-gyf0rt	itc:AQ		item.assign	bn-6vy	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:GH_huBbaOlEHt7SbMhU17dhzW1ovyzmlicS5gk_Bkp4
+1795142093293084	teapot-gyf0rt	itc:AQ		item.move	bn-148	{"state":"doing"}	blake3:LTaLiQaSOaXQ7b1NEPoffRY_PYH6-l3DbDtDhpQP_VY
+1795142093297691	teapot-gyf0rt	itc:AQ		item.assign	bn-148	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:M7ETuGg3rfDBTOAGWbhoswET5WRGxb7vDP76gZw6guQ
+1795142093581022	teapot-gyf0rt	itc:AQ		item.move	bn-ra2	{"state":"doing"}	blake3:VyLakUT0G4mBXta5nznZmDlomOxI_6Yw6KEX5jFy1NA
+1795142093589323	teapot-gyf0rt	itc:AQ		item.assign	bn-ra2	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:a3Zx8ohA8oDpvSOZvdMrlFjZsXlgcULq60qY0Aejlgs
+1795142093879191	teapot-gyf0rt	itc:AQ		item.move	bn-2js	{"state":"doing"}	blake3:Y_wUg2shsvCd-kOwLzh2e_8qQK3qmQmGjpcFFc906Qs
+1795142093883202	teapot-gyf0rt	itc:AQ		item.assign	bn-2js	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:3s-7yTVA8Sg_UiZQ3oUF2viPtj7s1O-uryLoDd_gCvk
+1795142094170493	teapot-gyf0rt	itc:AQ		item.move	bn-1fe	{"state":"doing"}	blake3:84EGSgPdLqDFsdP0ijVf7n3WfMbBvMQ6jhtN4xf1cjw
+1795142094175356	teapot-gyf0rt	itc:AQ		item.assign	bn-1fe	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:Nk1HqD29v48UobjCHCpr5ijTaYCwCJgfek-r5RRryhc
+1795142094467136	teapot-gyf0rt	itc:AQ		item.move	bn-qap	{"state":"doing"}	blake3:Y81WAIoQ_9XuLyo4au1TXhnBjH2WopJwmd-p1aNXGY4
+1795142094471939	teapot-gyf0rt	itc:AQ		item.assign	bn-qap	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:tb7F0DDHJNymcwZhcUvMCc8Rw78VA5sV_w9g-K-NBKY
+1795142094786434	teapot-gyf0rt	itc:AQ		item.move	bn-1jv	{"state":"doing"}	blake3:HSjul3Hfqnu_XxDEd-xpUyrhHDQ0MMbyKk_ymBw_FK0
+1795142094791469	teapot-gyf0rt	itc:AQ		item.assign	bn-1jv	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:K2epmnf7UGDpOeRSmZH6RCo_uN8fQiLC417A4QQoFuY
+1795143866942265	teapot-gyf0rt	itc:AQ		item.move	bn-ra2	{"reason":"Merged fef0ce5; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:r-rpRiCiuFB1bXmc8b0Id9YOMi6Z4y8t9LaSy8ylbag
+1795143947356473	teapot-gyf0rt	itc:AQ		item.move	bn-1jv	{"reason":"Merged 17152ba; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:7E9ULpjYNitB26ofYHSD6_UQVjGxl5AhFQoFr7F-dnY
+1795144078269368	teapot-gyf0rt	itc:AQ		item.move	bn-1v0	{"reason":"Merged a4276c5; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:5rG_k7S-CdbXu9tiuTBI6JMN7NvxxoNIZs54NnTC3Bw
+1795144275608534	teapot-gyf0rt	itc:AQ		item.move	bn-148	{"reason":"Merged 285c905; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:UXOWpOVmV8PTp3XJTBRxkFDp3boBGKuxSVX9Aa3E7hc
+1795144608186045	teapot-gyf0rt	itc:AQ		item.move	bn-2sh	{"reason":"Merged bb6d84d; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:Ab9UeVW0nroNABXUK__clfH9TOGjK9OKPXwU3W54fCA
+1795144915710690	teapot-gyf0rt	itc:AQ		item.move	bn-qap	{"reason":"Merged 5c47f7d; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:OD6-AS0hOLC29m2fPb8SdamJ_gTHb0kJO0vPpVT2ny8
