@@ -88,6 +88,7 @@ fn a_backup_during_capture_and_deletion_restores_whole() {
                 }
                 reporter.sent(&tx, idx, plan.shape(idx));
             }
+            reporter.settle();
             reporter
         })
     };
