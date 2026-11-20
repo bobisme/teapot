@@ -30,6 +30,8 @@ teapot-api.workspace = true
 teapot-core.workspace = true
 teapot-store.workspace = true
 thiserror.workspace = true
+# bn-lxs: key-level edits of config.toml (same version as teapot-store).
+toml_edit = "0.25.19"
 time.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

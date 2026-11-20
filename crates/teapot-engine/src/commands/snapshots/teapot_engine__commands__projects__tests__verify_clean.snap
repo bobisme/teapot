@@ -1,0 +1,17 @@
+---
+source: crates/teapot-engine/src/commands/projects.rs
+expression: "shape(&dir, &clean)"
+---
+{
+  "advice": [],
+  "verify": {
+    "blob_rows": 0,
+    "bytes_rehashed": 0,
+    "clean": true,
+    "counts": {},
+    "file_rows": 0,
+    "files_on_disk": 0,
+    "problems": [],
+    "temp_files": 0
+  }
+}

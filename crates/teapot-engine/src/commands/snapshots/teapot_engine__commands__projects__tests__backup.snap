@@ -1,0 +1,23 @@
+---
+source: crates/teapot-engine/src/commands/projects.rs
+expression: "shape(&dir,\n&made).replace(&backup_dir.to_string_lossy().into_owned(), \"<backup>\")"
+---
+{
+  "advice": [
+    {
+      "command": "teapot projects verify --project <backup>",
+      "level": "info",
+      "message": "teapot projects verify --project <backup>",
+      "type": "next"
+    }
+  ],
+  "backup": {
+    "blob_bytes": 0,
+    "blob_files": 0,
+    "db_bytes": "<n>",
+    "dest": "<backup>",
+    "inline_blobs": 0,
+    "other_files": 1,
+    "skipped": 0
+  }
+}

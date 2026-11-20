@@ -1,0 +1,21 @@
+---
+source: crates/teapot-engine/src/commands/config.rs
+expression: "shape(&dir, &changed)"
+---
+{
+  "advice": [
+    {
+      "command": "teapot config get budget.max-store-mib",
+      "level": "info",
+      "message": "teapot config get budget.max-store-mib",
+      "type": "next"
+    }
+  ],
+  "setting": {
+    "key": "budget.max-store-mib",
+    "path": "<dir>/.teapot/config.toml",
+    "previous": null,
+    "saved": true,
+    "value": 8
+  }
+}

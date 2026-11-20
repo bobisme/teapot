@@ -241,7 +241,7 @@ fn offline_flags_and_levels_are_declared() {
 
 #[test]
 fn the_offline_registry_has_the_ca_commands() {
-    let registry = crate::commands::offline_registry().expect("registry");
+    let registry = crate::commands::offline_registry(None).expect("registry");
     for name in ["ca.show", "ca.export", "ca.install", "ca.regenerate"] {
         assert!(registry.get(name).is_some(), "{name} is registered offline");
     }

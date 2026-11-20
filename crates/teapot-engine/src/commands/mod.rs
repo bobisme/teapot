@@ -26,17 +26,19 @@ pub mod proxy;
 pub mod run;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use teapot_api::registry::{Registry, RegistryError};
+use teapot_api::registry::{AuditLog, Registry, RegistryError};
+
+use teapot_store::budget::CaptureHandle;
 
 use crate::engine::EngineCtx;
 
 /// The context of handlers the CLI runs in its own process when no engine runs.
 ///
 /// Read-only commands run against the project opened read-only, and
-/// `.offline()` mutating commands against the project files. bn-lxs: an
-/// offline mutating command must still be audited; add the audit middleware
-/// to [`offline_registry`] with the first one.
+/// `.offline()` mutating commands against the project files. Offline mutating
+/// commands are audited by the middleware [`offline_registry`] adds.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Offline {
@@ -73,7 +75,19 @@ pub const OFFLINE: &[Register<Offline>] = &[
     Registry::register::<teapot_api::commands::ca::CaRegenerate>,
     // bn-30v: flows list, flows show, flows export.
 
-    // bn-lxs: config list|get|path, projects list|show|verify.
+    // bn-lxs: config list|get|set|unset|path|reload, projects init|list|show|remove|backup|verify.
+    Registry::register::<teapot_api::commands::config::ConfigList>,
+    Registry::register::<teapot_api::commands::config::ConfigGet>,
+    Registry::register::<teapot_api::commands::config::ConfigSet>,
+    Registry::register::<teapot_api::commands::config::ConfigUnset>,
+    Registry::register::<teapot_api::commands::config::ConfigPath>,
+    Registry::register::<teapot_api::commands::config::ConfigReload>,
+    Registry::register::<teapot_api::commands::projects::ProjectsInit>,
+    Registry::register::<teapot_api::commands::projects::ProjectsList>,
+    Registry::register::<teapot_api::commands::projects::ProjectsShow>,
+    Registry::register::<teapot_api::commands::projects::ProjectsRemove>,
+    Registry::register::<teapot_api::commands::projects::ProjectsBackup>,
+    Registry::register::<teapot_api::commands::projects::ProjectsVerify>,
 ];
 
 /// The handlers of a running engine, with [`EngineCtx`] as context. Add one
@@ -86,32 +100,54 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     Registry::register::<teapot_api::commands::ca::CaShow>,
     Registry::register::<teapot_api::commands::ca::CaExport>,
     Registry::register::<teapot_api::commands::ca::CaInstall>,
-    Registry::register::<teapot_api::commands::ca::CaRegenerate>,
+    Registry::register::<teapot_api::commands::ca::CaRegenerate>, // bn-lxs: config list|get|set|unset|path|reload, projects init|list|show|remove|backup|verify.
+    Registry::register::<teapot_api::commands::config::ConfigList>,
+    Registry::register::<teapot_api::commands::config::ConfigGet>,
+    Registry::register::<teapot_api::commands::config::ConfigSet>,
+    Registry::register::<teapot_api::commands::config::ConfigUnset>,
+    Registry::register::<teapot_api::commands::config::ConfigPath>,
+    Registry::register::<teapot_api::commands::config::ConfigReload>,
+    Registry::register::<teapot_api::commands::projects::ProjectsInit>,
+    Registry::register::<teapot_api::commands::projects::ProjectsList>,
+    Registry::register::<teapot_api::commands::projects::ProjectsShow>,
+    Registry::register::<teapot_api::commands::projects::ProjectsRemove>,
+    Registry::register::<teapot_api::commands::projects::ProjectsBackup>,
+    Registry::register::<teapot_api::commands::projects::ProjectsVerify>,
 ];
 
-/// The registry a running engine serves on its control socket.
+/// The registry a running engine serves on its control socket. `capture` is
+/// where its audit rows go.
 ///
 /// # Errors
 ///
 /// As [`offline_registry`].
-pub fn engine_registry() -> Result<Registry<EngineCtx>, RegistryError> {
+pub fn engine_registry(capture: CaptureHandle) -> Result<Registry<EngineCtx>, RegistryError> {
     let mut registry = Registry::new();
     for register in ENGINE {
         register(&mut registry)?;
     }
+    // Every state-changing command is recorded in the `events` table, through
+    // the store writer (plan 13).
+    registry.add_middleware(AuditLog::new(Arc::new(projects::EngineAudit::new(capture))));
     Ok(registry)
 }
 
-/// The registry the CLI runs read-only commands in when no engine runs.
+/// The registry the CLI runs offline commands in when no engine runs. `project`
+/// is the `--project` directory, for the audit sink.
 ///
 /// # Errors
 ///
 /// [`RegistryError`] if a declaration breaks a rule or a name is registered
 /// twice (a bug).
-pub fn offline_registry() -> Result<Registry<Offline>, RegistryError> {
+pub fn offline_registry(project: Option<PathBuf>) -> Result<Registry<Offline>, RegistryError> {
     let mut registry = Registry::new();
     for register in OFFLINE {
         register(&mut registry)?;
     }
+    // Every mutating command that runs offline is audited into the project's
+    // `events` table, whichever bone declared it (plan 13).
+    registry.add_middleware(AuditLog::new(Arc::new(projects::ProjectAudit::new(
+        project,
+    ))));
     Ok(registry)
 }

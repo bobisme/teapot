@@ -1,0 +1,12 @@
+---
+source: crates/teapot-engine/src/commands/config.rs
+expression: "shape(&dir, &got)"
+---
+{
+  "advice": [],
+  "setting": {
+    "key": "budget.max-store-mib",
+    "set": true,
+    "value": 8
+  }
+}
