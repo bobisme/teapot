@@ -84,6 +84,10 @@ pub struct Proxy {
 
 impl Section for Proxy {
     const NAME: &'static str = "proxy";
+
+    fn check_range(&self) -> Result<(), String> {
+        self.settings().map(drop).map_err(|e| e.to_string())
+    }
 }
 
 /// Which port to listen on.

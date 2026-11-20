@@ -181,6 +181,23 @@ fn a_taken_port_refuses_start_up_and_leaves_nothing_behind() {
 }
 
 #[test]
+fn an_out_of_range_setting_refuses_start_up_with_the_range() {
+    let scratch = Scratch::new("[budget]\nwarn-percent = 5\n");
+    let err = engine::run(scratch.options(), |_| panic!("must not start")).expect_err("refused");
+    assert!(matches!(err, EngineError::Config(_)), "{err}");
+    let message = err.to_string();
+    assert!(
+        message.contains("budget.warn-percent must be between 50 and 99"),
+        "{message}"
+    );
+    // `config reload` loads the file the same way and so says the same.
+    let reload = teapot_store::config::Config::load(&scratch.project.join(".teapot/config.toml"))
+        .expect_err("invalid");
+    assert_eq!(reload.to_string(), message);
+    assert!(scratch.lock_is_free(), "lock left held");
+}
+
+#[test]
 fn a_second_engine_for_the_project_is_refused_by_the_lock() {
     let scratch = Scratch::new("[proxy]\nport = 0\n");
     let running = Running::start(scratch.options());

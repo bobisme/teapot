@@ -86,7 +86,7 @@ fn config_set_then_get_and_unset() {
     let out = run(
         &dir,
         tmp.path(),
-        &["config", "set", "budget.max-store-mib", "12"],
+        &["config", "set", "budget.max-store-mib", "512"],
     );
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     assert_eq!(json(&out)["setting"]["saved"], true);
@@ -96,11 +96,11 @@ fn config_set_then_get_and_unset() {
     let got = json(&out);
     assert_eq!(
         (&got["setting"]["value"], &got["setting"]["set"]),
-        (&Value::from(12), &Value::Bool(true))
+        (&Value::from(512), &Value::Bool(true))
     );
 
     let text = std::fs::read_to_string(dir.join(".teapot/config.toml")).expect("config");
-    assert!(text.contains("max-store-mib = 12"), "{text}");
+    assert!(text.contains("max-store-mib = 512"), "{text}");
 
     let out = run(
         &dir,

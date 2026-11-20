@@ -168,6 +168,11 @@ pub struct Hosts {
 
 impl Section for Hosts {
     const NAME: &'static str = "hosts";
+
+    fn check_range(&self) -> Result<(), String> {
+        // Pins are validated while deserializing; nothing is left to check.
+        Ok(())
+    }
 }
 
 impl Hosts {

@@ -14,7 +14,7 @@ expression: "shape(&dir, &listed)"
   "settings": [
     {
       "key": "budget.max-store-mib",
-      "value": 8
+      "value": 512
     },
     {
       "key": "log.level",

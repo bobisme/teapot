@@ -67,6 +67,12 @@ pub struct Pass {
 
 impl Section for Pass {
     const NAME: &'static str = "pass";
+
+    fn check_range(&self) -> Result<(), String> {
+        // `path` is relative to the project directory, so it is checked at
+        // engine start.
+        Ok(())
+    }
 }
 
 impl Pass {
