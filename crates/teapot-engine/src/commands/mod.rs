@@ -25,6 +25,7 @@ pub mod flows_annotate;
 pub mod flows_diff;
 pub mod flows_import;
 pub mod flows_replay;
+pub mod flows_values;
 pub mod hosts;
 pub mod intercept;
 pub mod pass;
@@ -138,6 +139,8 @@ pub const OFFLINE: &[Register<Offline>] = &[
     Registry::register::<teapot_api::commands::flows_annotate::FlowsTag>,
     Registry::register::<teapot_api::commands::flows_annotate::FlowsNote>,
     Registry::register::<teapot_api::commands::flows_annotate::FlowsDelete>,
+    // bn-24ts: flows values.
+    Registry::register::<teapot_api::commands::flows_values::FlowsValues>,
     // bn-1nb: clients (provisional).
 ];
 
@@ -214,6 +217,8 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     Registry::register::<teapot_api::commands::flows_annotate::FlowsTag>,
     Registry::register::<teapot_api::commands::flows_annotate::FlowsNote>,
     Registry::register::<teapot_api::commands::flows_annotate::FlowsDelete>,
+    // bn-24ts: flows values.
+    Registry::register::<teapot_api::commands::flows_values::FlowsValues>,
     // bn-1nb: clients (provisional).
 ];
 

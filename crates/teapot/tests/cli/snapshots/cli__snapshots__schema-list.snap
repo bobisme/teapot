@@ -412,6 +412,14 @@ expression: pretty(&listing)
       "name": "flows.delete",
       "streaming": false,
       "summary": "Delete flows and the bodies only they hold"
+    },
+    {
+      "command": "flows values",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "flows.values",
+      "streaming": false,
+      "summary": "List the distinct tags, sessions or hosts"
     }
   ]
 }

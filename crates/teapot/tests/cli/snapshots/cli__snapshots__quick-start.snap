@@ -39,6 +39,7 @@ Commands:
   teapot flows show            Show one flow
   teapot flows tag             Add or remove tags on flows
   teapot flows tail            Stream flows as they finish
+  teapot flows values          List the distinct tags, sessions or hosts
   teapot guide                 Walk through a task, command by command
   teapot hosts add             Pin a name to addresses
   teapot hosts list            List pinned names

@@ -18,6 +18,7 @@
 //! Owner: bn-12r.
 
 pub mod command_line;
+pub mod command_values;
 pub mod completion;
 pub mod diff;
 pub mod filter_bar;

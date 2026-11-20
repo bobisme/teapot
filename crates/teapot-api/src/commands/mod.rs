@@ -18,6 +18,7 @@ pub mod flows_annotate;
 pub mod flows_diff;
 pub mod flows_import;
 pub mod flows_replay;
+pub mod flows_values;
 pub mod guide;
 pub mod hosts;
 pub mod intercept;
@@ -113,6 +114,8 @@ pub const ALL: &[Describe] = &[
     CommandInfo::of::<flows_annotate::FlowsTag>,
     CommandInfo::of::<flows_annotate::FlowsNote>,
     CommandInfo::of::<flows_annotate::FlowsDelete>,
+    // bn-24ts: flows values.
+    CommandInfo::of::<flows_values::FlowsValues>,
     // bn-1nb: clients (provisional).
 ];
 
