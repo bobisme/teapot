@@ -308,6 +308,22 @@ expression: pretty(&listing)
       "name": "schema",
       "streaming": false,
       "summary": "Print the JSON schema of a command's arguments and result"
+    },
+    {
+      "command": "decode",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "decode",
+      "streaming": false,
+      "summary": "Decode text, detecting the encoding unless told"
+    },
+    {
+      "command": "encode",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "encode",
+      "streaming": false,
+      "summary": "Encode text as base64, URL, hex or HTML"
     }
   ]
 }

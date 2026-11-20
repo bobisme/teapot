@@ -4,6 +4,8 @@ expression: stderr(&out)
 ---
 error: unrecognized subcommand 'echo'
 
+  tip: some similar subcommands exist: 'decode', 'encode'
+
 Usage: teapot [OPTIONS] <COMMAND>
 
 For more information, try '--help'.

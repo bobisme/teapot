@@ -27,7 +27,9 @@ Commands:
   teapot config reload         Check config.toml after an edit
   teapot config set            Set one setting in config.toml
   teapot config unset          Remove one setting from config.toml
+  teapot decode                Decode text, detecting the encoding unless told
   teapot doctor                Check the installation and say what is wrong
+  teapot encode                Encode text as base64, URL, hex or HTML
   teapot flows export          Export flows as HAR, curl, HTTPie or raw
   teapot flows list            List captured flows
   teapot flows show            Show one flow

@@ -1,0 +1,5 @@
+---
+source: crates/teapot/tests/cli/decode.rs
+expression: stdout(&out)
+---
+1  base64  95  json  {"user":"alice","admin":false}

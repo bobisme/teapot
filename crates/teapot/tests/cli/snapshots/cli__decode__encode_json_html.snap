@@ -1,0 +1,13 @@
+---
+source: crates/teapot/tests/cli/decode.rs
+expression: "serde_json::to_string_pretty(&v).expect(\"json\")"
+---
+{
+  "advice": [],
+  "encoded": {
+    "bytes_in": 3,
+    "bytes_out": 9,
+    "format": "html",
+    "output": "&lt;b&gt;"
+  }
+}

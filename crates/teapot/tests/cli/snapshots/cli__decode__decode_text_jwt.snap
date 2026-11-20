@@ -1,0 +1,5 @@
+---
+source: crates/teapot/tests/cli/decode.rs
+expression: stdout(&out)
+---
+1  jwt  100  json  {"header":{"alg":"HS256","typ":"JWT"},"payload":{"exp":1700000000,"sub":"42"}}

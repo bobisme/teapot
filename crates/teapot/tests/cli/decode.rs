@@ -1,3 +1,173 @@
 //! CLI tests of `teapot decode` and `teapot encode`.
 //!
-//! Owner: bn-3g0. Stub from bn-1apv (notes/m2-layout.md); nothing is implemented yet.
+//! Owner: bn-3g0.
+//!
+//! Both read no project, so every test runs the real binary in a scratch
+//! directory with no engine. Text and JSON output of each command are
+//! snapshotted; `-` and `@file` are checked end to end.
+
+use std::io::Write as _;
+use std::process::{Command, Stdio};
+
+use serde_json::Value;
+
+use crate::exit_codes::{code, stderr, stdout, teapot};
+
+fn json(args: &[&str]) -> Value {
+    let mut args = args.to_vec();
+    args.push("--json");
+    let out = teapot(&args);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    serde_json::from_str(stdout(&out).trim()).expect("one JSON object")
+}
+
+/// Runs `teapot <args>` with `input` on standard input, in `dir`.
+fn with_stdin(dir: &std::path::Path, args: &[&str], input: &[u8]) -> std::process::Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_teapot"))
+        .args(args)
+        .current_dir(dir)
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn teapot");
+    child
+        .stdin
+        .take()
+        .expect("piped")
+        .write_all(input)
+        .expect("write");
+    child.wait_with_output().expect("wait")
+}
+
+const TOKEN: &str =
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI0MiIsImV4cCI6MTcwMDAwMDAwMH0.c2lnbmF0dXJl";
+
+#[test]
+fn text_output_of_a_detection() {
+    let out = teapot(&["decode", "eyJ1c2VyIjoiYWxpY2UiLCJhZG1pbiI6ZmFsc2V9"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    insta::assert_snapshot!("decode_text_json_in_base64", stdout(&out));
+}
+
+#[test]
+fn json_output_of_a_detection() {
+    let v = json(&["decode", "eyJ1c2VyIjoiYWxpY2UiLCJhZG1pbiI6ZmFsc2V9"]);
+    insta::assert_snapshot!(
+        "decode_json_json_in_base64",
+        serde_json::to_string_pretty(&v).expect("json")
+    );
+    assert_eq!(v["decoded"][0]["kind"], "json");
+}
+
+#[test]
+fn a_jwt_is_detected_and_shown_unverified() {
+    let v = json(&["decode", TOKEN]);
+    let first = &v["decoded"][0];
+    assert_eq!(first["chain"][0], "jwt");
+    assert_eq!(first["jwt"]["alg"], "HS256");
+    assert_eq!(first["jwt"]["expires_at"], "2023-11-14T22:13:20Z");
+    assert_eq!(first["jwt"]["verified"], false);
+    insta::assert_snapshot!(
+        "decode_json_jwt",
+        serde_json::to_string_pretty(&v).expect("json")
+    );
+    let out = teapot(&["decode", TOKEN, "--as", "jwt"]);
+    assert_eq!(code(&out), 0);
+    insta::assert_snapshot!("decode_text_jwt", stdout(&out));
+}
+
+#[test]
+fn nested_layers_are_peeled_and_a_bomb_stops_at_three() {
+    let v = json(&["decode", "ZXlKaElqb3hmUT09"]);
+    assert_eq!(v["decoded"][0]["chain"].as_array().expect("list").len(), 2);
+    // Eight layers around one word: three are peeled, and the output says so.
+    let mut text = "hello world".to_owned();
+    for _ in 0..8 {
+        text = base64_of(&text);
+    }
+    let v = json(&["decode", &text]);
+    let first = &v["decoded"][0];
+    assert_eq!(first["chain"].as_array().expect("list").len(), 3);
+    assert_eq!(first["stopped"], "depth-limit");
+    assert_eq!(v["advice"][0]["type"], "limit-reached");
+}
+
+fn base64_of(text: &str) -> String {
+    let out = teapot(&["encode", text, "--as", "base64", "--json"]);
+    let v: Value = serde_json::from_str(stdout(&out).trim()).expect("json");
+    v["encoded"]["output"].as_str().expect("string").to_owned()
+}
+
+#[test]
+fn encode_prints_the_result_alone_and_json_describes_it() {
+    let out = teapot(&["encode", "a b&c", "--as", "url"]);
+    assert_eq!((code(&out), stdout(&out).as_str()), (0, "a%20b%26c"));
+    let v = json(&["encode", "<b>", "--as", "html"]);
+    insta::assert_snapshot!(
+        "encode_json_html",
+        serde_json::to_string_pretty(&v).expect("json")
+    );
+    for (format, want) in [("base64", "aGk/"), ("base64url", "aGk_"), ("hex", "68693f")] {
+        assert_eq!(
+            json(&["encode", "hi?", "--as", format])["encoded"]["output"],
+            want
+        );
+    }
+}
+
+#[test]
+fn a_jwt_is_never_encoded() {
+    let out = teapot(&["encode", "{}", "--as", "jwt", "--json"]);
+    assert_eq!(code(&out), 1);
+    assert!(stderr(&out).contains("not-supported"), "{}", stderr(&out));
+}
+
+#[test]
+fn undecodable_text_is_a_usage_error_and_plain_text_decodes_to_nothing() {
+    let out = teapot(&["decode", "zz", "--as", "hex", "--json"]);
+    assert_eq!(code(&out), 1);
+    assert!(stderr(&out).contains("undecodable"));
+    let v = json(&["decode", "hello world"]);
+    assert_eq!(v["decoded"].as_array().expect("list").len(), 0);
+    assert_eq!(v["advice"][0]["type"], "nothing-detected");
+}
+
+#[test]
+fn standard_input_and_files_are_read() {
+    let dir = std::env::temp_dir().join(format!("teapot-decode-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    std::fs::write(dir.join("v.txt"), "a%20b\n").expect("file");
+
+    let out = with_stdin(&dir, &["decode", "-", "--json"], b"SGVsbG8=\n");
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let v: Value = serde_json::from_str(stdout(&out).trim()).expect("json");
+    assert_eq!(v["decoded"][0]["output"], "Hello");
+
+    let out = with_stdin(&dir, &["decode", "@v.txt", "--json"], b"");
+    let v: Value = serde_json::from_str(stdout(&out).trim()).expect("json");
+    assert_eq!(v["decoded"][0]["output"], "a b");
+
+    let out = with_stdin(&dir, &["encode", "@@at", "--as", "hex"], b"");
+    assert_eq!(stdout(&out), "406174");
+
+    let out = with_stdin(&dir, &["decode", "@missing.txt"], b"");
+    assert_eq!(code(&out), 1);
+    assert!(stderr(&out).contains("input-unreadable"));
+
+    let out = with_stdin(&dir, &["decode", "-"], &[0xff, 0xfe]);
+    assert_eq!(code(&out), 1);
+    assert!(stderr(&out).contains("input-not-utf8"));
+    std::fs::remove_dir_all(&dir).expect("cleanup");
+}
+
+#[test]
+fn decoded_control_bytes_are_escaped_unless_raw() {
+    // base64 of "\x1b[31mred".
+    let out = teapot(&["decode", "G1szMW1yZWQ=", "--as", "base64"]);
+    assert_eq!(code(&out), 0);
+    assert!(!stdout(&out).contains('\u{1b}'), "{:?}", stdout(&out));
+    let out = teapot(&["decode", "G1szMW1yZWQ=", "--as", "base64", "--raw"]);
+    assert!(stdout(&out).contains('\u{1b}'));
+}

@@ -98,6 +98,8 @@ pub const ALL: &[Describe] = &[
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
     // bn-2us: rules add|list|remove|toggle.
     // bn-3g0: decode, encode.
+    CommandInfo::of::<decode::Decode>,
+    CommandInfo::of::<decode::Encode>,
     // bn-2p7: flows import.
     // bn-pfv: flows tag|note|delete.
     // bn-1nb: clients (provisional).

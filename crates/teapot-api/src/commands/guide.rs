@@ -164,6 +164,14 @@ pub const TOPICS: &[Topic] = &[
             // bn-2p7: flows import.
             // bn-pfv: flows tag|note|delete.
             // bn-3g0: decode, encode.
+            step(
+                "Find out what an encoded value is",
+                "teapot decode eyJ1c2VyIjoiYWxpY2UifQ==",
+            ),
+            step(
+                "Encode a changed value again",
+                "teapot encode '{\"user\":\"bob\"}' --as base64",
+            ),
         ],
     },
     Topic {

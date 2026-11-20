@@ -1,0 +1,30 @@
+---
+source: crates/teapot/tests/cli/decode.rs
+expression: "serde_json::to_string_pretty(&v).expect(\"json\")"
+---
+{
+  "advice": [],
+  "decoded": [
+    {
+      "bytes": 78,
+      "chain": [
+        "jwt"
+      ],
+      "confidence": 99,
+      "format": "jwt",
+      "id": 1,
+      "jwt": {
+        "alg": "HS256",
+        "exp": 1700000000,
+        "expires_at": "2023-11-14T22:13:20Z",
+        "issued_at": null,
+        "not_before": null,
+        "signature_bytes": 9,
+        "typ": "JWT",
+        "verified": false
+      },
+      "kind": "json",
+      "output": "{\"header\":{\"alg\":\"HS256\",\"typ\":\"JWT\"},\"payload\":{\"exp\":1700000000,\"sub\":\"42\"}}"
+    }
+  ]
+}
