@@ -7,5 +7,6 @@
 mod backup_restore;
 mod crash;
 mod disk_full;
+mod live_body;
 mod support;
 mod writer_stall;

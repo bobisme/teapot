@@ -98,6 +98,8 @@ pub enum IncompleteReason {
     Truncated,
     /// The body ended early.
     Interrupted,
+    /// The body is still arriving: only what was stored so far (bn-2xer).
+    Partial,
     /// Decoding stopped at a limit.
     DecodeTruncated,
     /// The coded bytes are corrupt, or ask for too much memory.
@@ -190,6 +192,7 @@ fn raw_reason(body: Option<&Body>) -> Option<IncompleteReason> {
         Completeness::Complete => None,
         Completeness::Truncated => Some(IncompleteReason::Truncated),
         Completeness::Interrupted => Some(IncompleteReason::Interrupted),
+        Completeness::Partial => Some(IncompleteReason::Partial),
     }
 }
 
@@ -474,7 +477,9 @@ fn raw_whole(out: &BodyDiff, side: Side) -> bool {
         i.side == side
             && matches!(
                 i.reason,
-                IncompleteReason::Truncated | IncompleteReason::Interrupted
+                IncompleteReason::Truncated
+                    | IncompleteReason::Interrupted
+                    | IncompleteReason::Partial
             )
     })
 }

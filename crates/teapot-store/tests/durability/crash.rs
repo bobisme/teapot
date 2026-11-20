@@ -220,6 +220,7 @@ fn crash_once(
 #[test]
 fn a_sigkill_at_any_moment_of_capture_loses_nothing_committed() {
     let mut recovered_live = 0;
+    let mut bodies_kept = 0;
     let mut removed_files = 0;
     let mut indexed = 0;
     for seed in 0..16_u64 {
@@ -232,12 +233,17 @@ fn a_sigkill_at_any_moment_of_capture_loses_nothing_committed() {
         let recovered = assert_recovers(&dir, Plan { seed }, &reported);
         assert!(recovered.flows >= reported.len() as u64);
         recovered_live += recovered.report.flows_interrupted;
+        bodies_kept += recovered.report.bodies_kept;
         indexed += recovered.watermark;
         removed_files +=
             recovered.report.temp_files_removed + recovered.report.orphan_files_removed;
     }
     // Not vacuous: the kills left live flows and half-written files behind.
     assert!(recovered_live > 0, "no kill ever left a live flow");
+    assert!(
+        bodies_kept > 0,
+        "no kill ever left a body in pieces (bn-2xer)"
+    );
     assert!(
         removed_files > 0,
         "no kill ever left a temporary or orphan file"

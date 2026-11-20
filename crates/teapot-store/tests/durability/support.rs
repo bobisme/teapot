@@ -51,12 +51,14 @@ pub const BLOBS: BlobConfig = BlobConfig {
 };
 
 /// A short batch window, so a child commits often and a kill lands in every
-/// phase of the writer's loop.
+/// phase of the writer's loop; streamed bodies kept as pieces from their
+/// first commit (bn-2xer), so a kill leaves bodies in pieces too.
 pub fn writer_config() -> WriterConfig {
     WriterConfig {
         batch_window: Duration::from_millis(3),
         checkpoint_interval: Duration::from_millis(15),
         stall_limit: Duration::from_secs(30),
+        live_body_after: Duration::ZERO,
         ..WriterConfig::default()
     }
 }
@@ -618,6 +620,17 @@ pub fn assert_recovers(dir: &ProjectDir, plan: Plan, reported: &BTreeSet<u64>) -
             "SELECT count(*) FROM flows WHERE state IN ('live', 'intercepted')"
         ),
         0
+    );
+    // bn-2xer: every body left in pieces is stored, and every flow recovery
+    // ended says why.
+    assert_eq!(count(&conn, "SELECT count(*) FROM body_pieces"), 0);
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT count(*) FROM flows WHERE state = 'interrupted' AND error IS NULL"
+        ),
+        0,
+        "an interrupted flow without an error text"
     );
     let whole = check_bodies(dir, &conn, plan);
     for idx in reported {

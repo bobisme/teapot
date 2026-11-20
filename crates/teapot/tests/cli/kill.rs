@@ -19,6 +19,9 @@
 //!   every flow seen committed before the signal is there with the bytes the
 //!   upstream sent.
 //! - **A SIGKILL at a random moment of traffic**, three times.
+//! - **A SIGKILL mid-stream** (bn-2xer): the streamed response is readable
+//!   with `flows show` while it arrives, and after the kill and recovery its
+//!   committed prefix is kept, `interrupted`, with an error text.
 //! - **A full disk** under a running engine (`RLIMIT_FSIZE`, see
 //!   `crates/teapot-store/tests/durability/disk_full.rs`): capture fails and
 //!   shows `capture-failed`, requests are still answered, each new flow is
@@ -709,6 +712,155 @@ fn a_sigkill_during_traffic_loses_nothing_committed() {
     recover(&scratch);
     assert_verifies(&scratch, "after three kills");
     assert_still_whole(&dir, &all);
+}
+
+// ------------------------------------------------- a stream at the kill
+
+/// The id of the `/drip` flow, once a reader sees it.
+fn drip_flow(dir: &ProjectDir) -> i64 {
+    let deadline = Instant::now() + GUARD;
+    loop {
+        if let Ok(conn) = teapot_store::open::open_read(dir)
+            && let Ok(id) = conn.query_row("SELECT id FROM flows WHERE path = '/drip'", [], |r| {
+                r.get::<_, i64>(0)
+            })
+        {
+            return id;
+        }
+        assert!(Instant::now() < deadline, "no /drip flow");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// `teapot flows show <id> --part response --json`, the `flow` object.
+fn show_response(scratch: &Scratch, id: i64) -> Value {
+    let out = scratch.teapot(&[
+        "flows",
+        "show",
+        &id.to_string(),
+        "--part",
+        "response",
+        "--max-body",
+        "1048576",
+    ]);
+    assert_eq!(code(&out), 0, "flows show {id}: {}", stdout(&out));
+    let value: Value = serde_json::from_str(stdout(&out).trim()).expect("json");
+    value["flow"].clone()
+}
+
+/// Acceptance (bn-2xer), at the CLI: a streamed response (`/drip`, a 1 KiB
+/// chunk every 20 ms) can be read with `flows show` while it arrives, marked
+/// `partial`; after a SIGKILL mid-stream, the next start keeps what was
+/// committed, marked `interrupted`, with the length seen so far, and the
+/// flow says why it ended.
+#[test]
+fn a_streamed_body_is_readable_live_and_survives_a_sigkill() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let scratch = Scratch::new(tmp.path(), "[proxy]\nport = 0\n[writer]\nbatch-ms = 5\n");
+    let dir = scratch.project();
+    let (mut child, proxy) = start_engine(&scratch);
+    let up = upstream();
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let Ok(mut stream) = TcpStream::connect(proxy) else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+            let _ = stream.write_all(&get(up, "/drip"));
+            let mut buf = [0_u8; 8192];
+            while !stop.load(Ordering::SeqCst) {
+                if matches!(stream.read(&mut buf), Ok(0)) {
+                    return;
+                }
+            }
+        })
+    };
+    let id = drip_flow(&dir);
+
+    // Live: readable up to the last commit, and marked partial.
+    let deadline = Instant::now() + GUARD;
+    let live = loop {
+        let flow = show_response(&scratch, id);
+        let info = &flow["response_body_info"];
+        if info["capture"] == "partial" && info["captured"].as_u64().is_some_and(|n| n >= 8192) {
+            break flow;
+        }
+        assert!(Instant::now() < deadline, "never readable live: {flow:#}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(live["state"], "live", "{live:#}");
+    let seen = live["response_body_info"]["captured"]
+        .as_u64()
+        .expect("captured");
+    let text = live["response_body"].as_str().expect("the body as text");
+    assert!(
+        text.len() as u64 == seen && text.bytes().all(|b| b == b'd'),
+        "the live body is what the upstream sent: {} bytes",
+        text.len()
+    );
+    // Its form as sent to the client is the same stream, pieces committed
+    // on their own: never shown as a change teapot made.
+    assert!(
+        live["response_sent_body_info"].is_null(),
+        "a live body read as changed: {live:#}"
+    );
+    // A window of it (`--offset`, bn-1ti's paging) reads live too.
+    let out = scratch.teapot(&[
+        "flows",
+        "show",
+        &id.to_string(),
+        "--part",
+        "response",
+        "--offset",
+        "4096",
+        "--max-body",
+        "1024",
+    ]);
+    assert_eq!(code(&out), 0, "flows show --offset: {}", stdout(&out));
+    let window: Value = serde_json::from_str(stdout(&out).trim()).expect("json");
+    let info = &window["flow"]["response_body_info"];
+    assert_eq!(
+        (info["capture"].as_str(), info["shown"].as_u64()),
+        (Some("partial"), Some(1024)),
+        "{window:#}"
+    );
+    assert!(
+        info["rest"]
+            .as_str()
+            .is_some_and(|r| r.contains("--offset 5120")),
+        "{window:#}"
+    );
+
+    child.kill().expect("SIGKILL");
+    assert_eq!(wait_exit(&mut child).signal(), Some(9));
+    stop.store(true, Ordering::SeqCst);
+    let _ = reader.join();
+    assert!(scratch.lock_is_free());
+    // The next start's recovery.
+    recover(&scratch);
+    assert_verifies(&scratch, "after the kill mid-stream");
+
+    let after = show_response(&scratch, id);
+    assert_eq!(after["state"], "interrupted", "{after:#}");
+    assert_eq!(
+        after["error"], "the engine stopped before the flow ended",
+        "{after:#}"
+    );
+    let info = &after["response_body_info"];
+    assert_eq!(info["capture"], "interrupted", "{after:#}");
+    let kept = info["captured"].as_u64().expect("captured");
+    assert!(kept >= seen, "{kept} bytes kept, {seen} were readable live");
+    assert!(
+        info["observed"].as_u64().is_some_and(|n| n >= kept),
+        "{after:#}"
+    );
+    let text = after["response_body"].as_str().expect("the body as text");
+    assert!(
+        text.len() as u64 == kept && text.bytes().all(|b| b == b'd'),
+        "the kept body is what the upstream sent"
+    );
 }
 
 // ------------------------------------------------------------ a full disk

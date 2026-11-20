@@ -5,7 +5,8 @@
 //!
 //! | Left behind | Cause | Action |
 //! |---|---|---|
-//! | Flows `live` or `intercepted` | The engine stopped mid-flow | Marked `interrupted` |
+//! | Flows `live` or `intercepted` | The engine stopped mid-flow | Marked `interrupted`, with the error [`ENGINE_STOPPED`] unless they had one |
+//! | Pieces of a body that never ended (`body_pieces`, bn-2xer) | The engine stopped mid-body | Stored as one blob, marked `interrupted`, with the length seen so far; the pieces deleted |
 //! | `blobs/tmp-<32 hex>` | Stopped before a rename | Removed |
 //! | A blob file with no row | Stopped between rename and commit, or after a garbage collection's commit | Removed |
 //! | A blob file whose row is inline | The same bytes were stored inline (an older inline limit) | Removed: the row holds the bytes |
@@ -32,10 +33,10 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OptionalExtension as _};
+use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior};
 use teapot_core::flow::{BodyHash, FlowState};
 
-use crate::blob::{self, BlobConfig, BlobError, BlobStore, FANOUT_DIGITS};
+use crate::blob::{self, BlobConfig, BlobError, BlobStore, BodyEnd, FANOUT_DIGITS};
 use crate::lock::EngineLock;
 use crate::open::{self, OpenError};
 use crate::project::ProjectDir;
@@ -44,11 +45,17 @@ use crate::project::ProjectDir;
 /// and [`RecoveryReport::wrong_size_sample`].
 pub const SAMPLE_MAX: usize = 32;
 
+/// The error text of a flow that recovery marks interrupted.
+pub const ENGINE_STOPPED: &str = "the engine stopped before the flow ended";
+
 /// What [`recover`] found and did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RecoveryReport {
     /// Flows that were `live` or `intercepted`, now `interrupted`.
     pub flows_interrupted: u64,
+    /// Bodies that never ended, stored from their committed pieces as
+    /// `interrupted` (bn-2xer).
+    pub bodies_kept: u64,
     /// Temporary files removed.
     pub temp_files_removed: u64,
     /// Blob files with no file-backed row, removed.
@@ -71,6 +78,7 @@ impl RecoveryReport {
     #[must_use]
     pub const fn is_clean(&self) -> bool {
         self.flows_interrupted == 0
+            && self.bodies_kept == 0
             && self.temp_files_removed == 0
             && self.orphan_files_removed == 0
             && self.missing_files == 0
@@ -115,10 +123,11 @@ fn io_err(path: &Path) -> impl FnOnce(io::Error) -> RecoveryError + '_ {
 /// Opening errors, SQLite errors, or I/O errors reading `blobs/` or removing a
 /// file. Recovery is idempotent: running it again after a failure is safe.
 pub fn recover(project: &ProjectDir, lock: &EngineLock) -> Result<RecoveryReport, RecoveryError> {
-    let conn = open::open_write(project, lock)?;
+    let mut conn = open::open_write(project, lock)?;
     let store = BlobStore::open(project, BlobConfig::default())?;
     let mut report = RecoveryReport {
         flows_interrupted: interrupt_live_flows(&conn)?,
+        bodies_kept: keep_live_bodies(project, &mut conn)?,
         ..RecoveryReport::default()
     };
     // No blobs/ means no files to sweep (BlobStore::open has refused anything
@@ -133,17 +142,93 @@ pub fn recover(project: &ProjectDir, lock: &EngineLock) -> Result<RecoveryReport
     Ok(report)
 }
 
-/// Marks flows that were not final when the engine stopped as interrupted.
+/// Marks flows that were not final when the engine stopped as interrupted,
+/// saying why ([`ENGINE_STOPPED`]) unless they already had an error.
 fn interrupt_live_flows(conn: &Connection) -> Result<u64, rusqlite::Error> {
     let changed = conn.execute(
-        "UPDATE flows SET state = ?1 WHERE state IN (?2, ?3)",
+        "UPDATE flows SET state = ?1, error = coalesce(error, ?4) WHERE state IN (?2, ?3)",
         (
             FlowState::Interrupted.as_str(),
             FlowState::Live.as_str(),
             FlowState::Intercepted.as_str(),
+            ENGINE_STOPPED,
         ),
     )?;
     Ok(changed as u64)
+}
+
+/// Stores every body that has pieces and no blob (the writer's "Live
+/// bodies", bn-2xer) as one blob of its pieces in order, `interrupted`, with
+/// the observed length the writer last recorded (at least the bytes kept),
+/// and deletes its pieces: one transaction per body, so a crash in here
+/// leaves each body either done or still in pieces (and at most an orphan
+/// file, which the sweep removes), and running again finishes the rest.
+///
+/// The pieces are already within the capture limit the writer used, so the
+/// blob writer here keeps all of them.
+fn keep_live_bodies(project: &ProjectDir, conn: &mut Connection) -> Result<u64, RecoveryError> {
+    let mut store = BlobStore::open(
+        project,
+        BlobConfig {
+            capture_limit: u64::MAX,
+            ..BlobConfig::default()
+        },
+    )?;
+    let messages: Vec<(i64, i64, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT m.id, m.flow_id, m.kind FROM messages AS m \
+             WHERE m.body_hash IS NULL \
+             AND EXISTS (SELECT 1 FROM body_pieces AS p WHERE p.message_id = m.id) \
+             ORDER BY m.id",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    let created_at =
+        i64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos()).unwrap_or(i64::MAX);
+    let mut kept = 0;
+    for (message, flow, kind) in messages {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut writer = store.writer();
+        {
+            let mut stmt =
+                tx.prepare("SELECT bytes FROM body_pieces WHERE message_id = ?1 ORDER BY seq")?;
+            let mut rows = stmt.query([message])?;
+            while let Some(row) = rows.next()? {
+                let piece: Vec<u8> = row.get(0)?;
+                writer.write(&piece)?;
+            }
+        }
+        let pending = writer.finish(BodyEnd::Interrupted)?;
+        let captured = *pending.captured();
+        store.make_durable(vec![pending])?.insert(&tx, created_at)?;
+        let len = i64::try_from(captured.captured_len).unwrap_or(i64::MAX);
+        tx.execute(
+            "UPDATE messages SET body_hash = ?2, body_captured = ?3, \
+             body_observed = max(coalesce(body_observed, 0), ?3), \
+             body_completeness = 'interrupted', body_delivery = 'streamed', \
+             body_stream_from = 0 WHERE id = ?1",
+            (message, &captured.hash.0[..], len),
+        )?;
+        let size_column = match kind.as_str() {
+            "request" => Some("req_size"),
+            "response" => Some("res_size"),
+            _ => None,
+        };
+        if let Some(column) = size_column {
+            tx.execute(
+                &format!(
+                    "UPDATE flows SET {column} = (SELECT body_observed FROM messages \
+                     WHERE id = ?2) WHERE id = ?1"
+                ),
+                (flow, message),
+            )?;
+        }
+        tx.execute("DELETE FROM body_pieces WHERE message_id = ?1", [message])?;
+        tx.commit()?;
+        kept += 1;
+    }
+    Ok(kept)
 }
 
 /// Removes temporary files and orphans, counts wrong sizes and ignored

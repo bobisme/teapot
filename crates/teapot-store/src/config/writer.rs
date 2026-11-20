@@ -85,6 +85,12 @@ pub struct WriterConfig {
     /// locked by another connection) before it fails with
     /// `WriteError::Stalled`.
     pub stall_limit: Duration,
+    /// How long a streamed body stays open before the writer starts keeping
+    /// its captured part in the database at each commit, so it can be read
+    /// while it arrives and survives a crash (bn-2xer; `crate::writer`, "Live
+    /// bodies"). Default 1 s: a body that ends sooner, which is most of them,
+    /// is written once, as its blob. Not a `config.toml` key; tests set it.
+    pub live_body_after: Duration,
 }
 
 impl Default for WriterConfig {
@@ -97,6 +103,7 @@ impl Default for WriterConfig {
             checkpoint_interval: Duration::from_secs(1),
             wal_checkpoint_bytes: 16 * 1024 * 1024,
             stall_limit: Duration::from_secs(30),
+            live_body_after: Duration::from_secs(1),
         }
     }
 }
@@ -121,6 +128,7 @@ impl Writer {
                 .wal_checkpoint_kib
                 .map_or(d.wal_checkpoint_bytes, |kib| kib.saturating_mul(1024)),
             stall_limit: self.stall_secs.map_or(d.stall_limit, Duration::from_secs),
+            live_body_after: d.live_body_after,
         };
         config.validate()?;
         Ok(config)

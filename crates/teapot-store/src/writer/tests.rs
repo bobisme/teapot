@@ -1424,3 +1424,244 @@ fn the_budget_guard_counts_wal_bytes() {
     );
     writer.shutdown().expect("shutdown");
 }
+
+// --- Live bodies (bn-2xer) ---------------------------------------------------
+
+/// A writer that keeps every streamed body as pieces from its first commit.
+fn live_config() -> WriterConfig {
+    WriterConfig {
+        live_body_after: Duration::ZERO,
+        ..config()
+    }
+}
+
+fn chunk(flow: FlowId, kind: MessageKind, bytes: &[u8]) -> Record {
+    Record::BodyChunk(BodyChunk {
+        flow,
+        kind,
+        bytes: bytes.to_vec(),
+    })
+}
+
+/// Waits until everything sent on `tx` so far is committed.
+fn committed(tx: &Sender) {
+    let mark = tx.mark();
+    wait_until("a commit", || {
+        mark.state() == crate::queue::MarkState::Committed
+    });
+}
+
+fn live_read(dir: &ProjectDir, id: FlowId) -> Option<crate::query::BodyBytes> {
+    crate::query::FlowReader::open(dir)
+        .expect("reader")
+        .read_body(
+            id,
+            MessageKind::Response,
+            crate::query::BodyRead {
+                decode: false,
+                max_bytes: 1024 * 1024,
+            },
+        )
+        .expect("read")
+}
+
+/// Acceptance (bn-2xer): a streamed body can be read while it arrives, up
+/// to the last commit, and is marked partial; `flows show`'s model says the
+/// same; when it ends, it is stored whole and its pieces are gone.
+#[test]
+fn a_live_streamed_body_is_readable_up_to_the_last_commit() {
+    let (_tmp, dir, acquired) = project();
+    let writer =
+        Writer::start(&dir, &acquired.lock, live_config(), BlobConfig::default()).expect("start");
+    let tx = writer.sender();
+    let id = tx.start_flow_blocking(start()).expect("start");
+    tx.send_blocking(request_head(id)).expect("head");
+    tx.send_blocking(response_head(id, 200)).expect("head");
+    tx.send_blocking(chunk(id, MessageKind::Response, b"data: one\n\n"))
+        .expect("chunk");
+    committed(&tx);
+    let got = live_read(&dir, id).expect("a live body");
+    assert_eq!(got.bytes, b"data: one\n\n");
+    assert_eq!(got.completeness, Completeness::Partial);
+    assert_eq!(got.stored_len, 11);
+
+    tx.send_blocking(chunk(id, MessageKind::Response, b"data: two\n\n"))
+        .expect("chunk");
+    committed(&tx);
+    let got = live_read(&dir, id).expect("a live body");
+    assert_eq!(got.bytes, b"data: one\n\ndata: two\n\n");
+    // A window of a live body (bn-1ti's paging) skips its first bytes and
+    // says whether more follow.
+    let window = |offset| {
+        crate::query::FlowReader::open(&dir)
+            .expect("reader")
+            .read_body_at(
+                id,
+                MessageKind::Response,
+                crate::query::BodyRead {
+                    decode: false,
+                    max_bytes: 4,
+                },
+                offset,
+            )
+            .expect("read")
+            .expect("a live body")
+    };
+    let got = window(11);
+    assert_eq!((got.bytes.as_slice(), got.cut), (&b"data"[..], true));
+    assert_eq!(got.completeness, Completeness::Partial);
+    let got = window(20);
+    assert_eq!((got.bytes.as_slice(), got.cut), (&b"\n\n"[..], false));
+    let got = window(40);
+    assert_eq!((got.bytes.len(), got.cut), (0, false));
+    let flow = crate::query::FlowReader::open(&dir)
+        .expect("reader")
+        .get(id)
+        .expect("get")
+        .expect("flow");
+    assert_eq!(flow.state, FlowState::Live);
+    let body = flow.response.expect("response").body.expect("body");
+    assert_eq!(body.completeness, Completeness::Partial);
+    assert_eq!((body.captured_len, body.observed_len), (22, Some(22)));
+    let reader = open_read(&dir).expect("reader");
+    assert_eq!(count(&reader, "SELECT res_size FROM flows"), 22);
+    assert!(count(&reader, "SELECT count(*) FROM body_pieces") >= 2);
+
+    tx.send_blocking(Record::Body(Box::new(BodyEnd {
+        flow: id,
+        kind: MessageKind::Response,
+        content: BodyContent::Chunks,
+        observed_len: Some(22),
+        completeness: Completeness::Complete,
+        delivery: Delivery::Streamed { from: 0 },
+        done_at: Some(at(30)),
+        trailers: None,
+    })))
+    .expect("end");
+    tx.send_blocking(end(id, FlowState::Complete)).expect("end");
+    committed(&tx);
+    let got = live_read(&dir, id).expect("the stored body");
+    assert_eq!(got.bytes, b"data: one\n\ndata: two\n\n");
+    assert_eq!(got.completeness, Completeness::Complete);
+    assert_eq!(count(&reader, "SELECT count(*) FROM body_pieces"), 0);
+    writer.shutdown().expect("shutdown");
+}
+
+/// Acceptance (bn-2xer): a streamed body that got no byte before its flow
+/// ended is an interrupted empty body, not "no body"; while open, it has an
+/// empty first piece, so a crash would keep it too.
+#[test]
+fn a_zero_byte_interrupted_body_is_a_body() {
+    let (_tmp, dir, acquired) = project();
+    let writer =
+        Writer::start(&dir, &acquired.lock, live_config(), BlobConfig::default()).expect("start");
+    let tx = writer.sender();
+    let id = tx.start_flow_blocking(start()).expect("start");
+    tx.send_blocking(request_head(id)).expect("head");
+    tx.send_blocking(response_head(id, 200)).expect("head");
+    // What the engine sends when a streamed body begins.
+    tx.send_blocking(chunk(id, MessageKind::Response, b""))
+        .expect("chunk");
+    committed(&tx);
+    let reader = open_read(&dir).expect("reader");
+    assert_eq!(
+        count(
+            &reader,
+            "SELECT count(*) FROM body_pieces WHERE length(bytes) = 0"
+        ),
+        1
+    );
+    let got = live_read(&dir, id).expect("a live body, empty");
+    assert_eq!(
+        (got.bytes.len(), got.completeness),
+        (0, Completeness::Partial)
+    );
+
+    tx.send_blocking(end(id, FlowState::Interrupted))
+        .expect("end");
+    writer.shutdown().expect("shutdown");
+    let row: (Option<String>, Option<i64>, i64) = reader
+        .query_row(
+            "SELECT body_completeness, body_captured, \
+             (SELECT count(*) FROM body_pieces) FROM messages WHERE kind = 'response'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .expect("row");
+    assert_eq!(row, (Some("interrupted".to_owned()), Some(0), 0));
+}
+
+/// A body that ends before [`WriterConfig::live_body_after`] is written
+/// once, as its blob: no piece is kept for it.
+#[test]
+fn a_body_shorter_than_the_delay_keeps_no_piece() {
+    let (_tmp, dir, acquired) = project();
+    let config = WriterConfig {
+        live_body_after: Duration::from_secs(3600),
+        ..config()
+    };
+    let writer = Writer::start(&dir, &acquired.lock, config, BlobConfig::default()).expect("start");
+    let tx = writer.sender();
+    let id = tx.start_flow_blocking(start()).expect("start");
+    tx.send_blocking(request_head(id)).expect("head");
+    tx.send_blocking(response_head(id, 200)).expect("head");
+    tx.send_blocking(chunk(id, MessageKind::Response, b"quick"))
+        .expect("chunk");
+    committed(&tx);
+    let reader = open_read(&dir).expect("reader");
+    assert_eq!(count(&reader, "SELECT count(*) FROM body_pieces"), 0);
+    assert!(live_read(&dir, id).is_none(), "not readable before its end");
+    writer.shutdown().expect("shutdown");
+}
+
+/// A body far behind (more than [`LIVE_BYTES_PER_COMMIT`] captured since its
+/// last piece) catches up over several commits: no piece is larger than the
+/// per-commit bound, and the pieces add up to the body. File-backed, so the
+/// bytes are read back from the body's temporary file.
+#[test]
+fn a_large_live_body_is_kept_in_bounded_pieces() {
+    let (_tmp, dir, acquired) = project();
+    let writer =
+        Writer::start(&dir, &acquired.lock, live_config(), BlobConfig::default()).expect("start");
+    let tx = writer.sender();
+    let id = tx.start_flow_blocking(start()).expect("start");
+    tx.send_blocking(request_head(id)).expect("head");
+    tx.send_blocking(response_head(id, 200)).expect("head");
+    let mut sent = Vec::new();
+    for i in 0..96_u8 {
+        let piece = vec![i; 64 * 1024];
+        sent.extend_from_slice(&piece);
+        tx.send_blocking(chunk(id, MessageKind::Response, &piece))
+            .expect("chunk");
+    }
+    let reader = open_read(&dir).expect("reader");
+    // Each commit keeps at most the bound; nudge until all is kept.
+    let mut nudges = 0;
+    loop {
+        committed(&tx);
+        let kept = count(
+            &reader,
+            "SELECT coalesce(sum(length(bytes)), 0) FROM body_pieces",
+        );
+        if kept == i64::try_from(sent.len()).expect("small") {
+            break;
+        }
+        nudges += 1;
+        assert!(nudges < 100, "the pieces never caught up: {kept}");
+        tx.send_blocking(Record::Annotate(Annotation {
+            flow: id,
+            change: AnnotationChange::Note(Some(format!("nudge {nudges}"))),
+        }))
+        .expect("nudge");
+    }
+    let largest = count(&reader, "SELECT max(length(bytes)) FROM body_pieces");
+    assert!(
+        largest <= i64::try_from(LIVE_BYTES_PER_COMMIT).expect("small"),
+        "{largest}"
+    );
+    assert!(count(&reader, "SELECT count(*) FROM body_pieces") >= 2);
+    let got = live_read(&dir, id).expect("live");
+    assert_eq!(got.stored_len, sent.len() as u64);
+    assert!(got.bytes == sent[..1024 * 1024], "the first MiB, in order");
+    writer.shutdown().expect("shutdown");
+}

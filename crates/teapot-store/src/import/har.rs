@@ -732,11 +732,14 @@ struct Claim {
 /// Reads a comment as teapot's HAR export writes it
 /// (`crate::export::har`: "the captured body is truncated (N bytes kept)",
 /// "the body was not loaded", "body omitted", "the body was cut at the read
-/// limit") or a browser might.
+/// limit"; of a body still arriving, "the captured body is partial (N bytes
+/// kept)", bn-2xer) or a browser might.
 fn said_of(comment: Option<&str>) -> Option<Completeness> {
     let comment = comment?.to_ascii_lowercase();
     if comment.contains("interrupted") {
         Some(Completeness::Interrupted)
+    } else if comment.contains("partial") {
+        Some(Completeness::Partial)
     } else if ["truncated", "not loaded", "omitted", "was cut"]
         .iter()
         .any(|w| comment.contains(w))
@@ -899,10 +902,17 @@ fn finish(claim: Claim) -> Option<Body> {
     let completeness = if claim.cut || short.is_some() {
         Completeness::Truncated
     } else {
-        claim.said.unwrap_or(Completeness::Complete)
+        // `partial` is a reader's view of a live body and is never stored:
+        // a file that claims it gets the stored form, interrupted.
+        match claim.said.unwrap_or(Completeness::Complete) {
+            Completeness::Partial => Completeness::Interrupted,
+            said => said,
+        }
     };
     let observed_len = match completeness {
-        Completeness::Complete | Completeness::Interrupted => Some(captured),
+        Completeness::Complete | Completeness::Interrupted | Completeness::Partial => {
+            Some(captured)
+        }
         Completeness::Truncated => short,
     };
     let mut body = Body::complete_bytes(bytes);

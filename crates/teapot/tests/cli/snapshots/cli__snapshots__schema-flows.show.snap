@@ -256,7 +256,7 @@ expression: pretty(schema)
             "type": "boolean"
           },
           "capture": {
-            "description": "`complete`, `truncated` (the capture cap cut it), `interrupted` (it\nended early) or `none` (no body was captured: see `omitted`).",
+            "description": "`complete`, `truncated` (the capture cap cut it), `interrupted` (it\nended early), `partial` (still arriving: what was stored so far) or\n`none` (no body was captured: see `omitted`).",
             "type": "string"
           },
           "captured": {

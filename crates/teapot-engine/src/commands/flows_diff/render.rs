@@ -95,6 +95,7 @@ const fn why(reason: IncompleteReason) -> &'static str {
     match reason {
         IncompleteReason::Truncated => "truncated by the capture limit",
         IncompleteReason::Interrupted => "interrupted",
+        IncompleteReason::Partial => "still arriving",
         IncompleteReason::DecodeTruncated => "decoding stopped at a limit",
         IncompleteReason::DecodeMalformed => "content coding is corrupt",
         IncompleteReason::Unavailable => "not in the store",

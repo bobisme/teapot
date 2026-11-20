@@ -1155,9 +1155,9 @@ impl Exchange {
                     Box::new(sent.clone()),
                 ));
                 self.sent_request = Some(sent);
-                if !prefix.is_empty() {
-                    self.stream_request_chunk(&prefix);
-                }
+                // Even when empty: the first piece opens the body in the
+                // store (bn-2xer).
+                self.stream_request_chunk(&prefix);
                 self.phase = Phase::ReqStream(writer);
             }
         }
@@ -1230,7 +1230,7 @@ impl Exchange {
             self.parts.limits.capture_cap,
             data,
         );
-        if take > 0 {
+        if take > 0 || data.is_empty() {
             for kind in [MessageKind::Request, MessageKind::RequestSent] {
                 self.capture(CaptureEvent::Chunk(kind, data[..take].to_vec()));
             }
@@ -1555,9 +1555,10 @@ impl Exchange {
             MessageKind::ResponseSent,
             Box::new(sent),
         ));
-        if !prefix.is_empty() {
-            self.stream_response_chunk(prefix);
-        }
+        // Even when empty: the first piece opens the body in the store, so a
+        // body that gets no byte before the flow ends (or the engine stops)
+        // is recorded as an interrupted empty body, not as none (bn-2xer).
+        self.stream_response_chunk(prefix);
         self.phase = Phase::RespStream(writer);
     }
 
@@ -1769,7 +1770,7 @@ impl Exchange {
             self.parts.limits.capture_cap,
             data,
         );
-        if take > 0 {
+        if take > 0 || data.is_empty() {
             for kind in [MessageKind::Response, MessageKind::ResponseSent] {
                 self.capture(CaptureEvent::Chunk(kind, data[..take].to_vec()));
             }

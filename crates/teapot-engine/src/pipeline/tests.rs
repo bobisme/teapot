@@ -1161,6 +1161,9 @@ fn records_for_a_normal_exchange_carry_the_flow_id_in_order() {
             "request_sent",
             "response",
             "response_sent",
+            // bn-2xer: the empty first piece that opens each streamed body.
+            "chunk",
+            "chunk",
             "chunk",
             "chunk",
             "body",

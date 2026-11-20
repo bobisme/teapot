@@ -21,6 +21,32 @@
 //! logged; the rest of the batch commits. That is a bug in the sender, not
 //! lost capture, and it is never silent.
 //!
+//! # Live bodies (bn-2xer)
+//!
+//! A streamed body becomes a blob only when it ends: its hash is not known
+//! before. So that a body still arriving can be read, and is not lost when
+//! the engine is killed, the writer also keeps it in `body_pieces`
+//! (`sql/v3_live_bodies.sql`). Once a body has been open for
+//! [`WriterConfig::live_body_after`] (1 s), each batch ends by appending, per
+//! open body, the bytes captured since its last piece, at most
+//! [`LIVE_BYTES_PER_COMMIT`] (4 MiB) over all bodies, and setting
+//! `messages.body_observed` (and the flow's size column) to the length so
+//! far. The pieces commit with the records that carried the bytes: a reader
+//! sees the body up to the last commit, and a kill leaves exactly that
+//! prefix, which start-up recovery stores as an `interrupted` body
+//! (`crate::recovery`). When the body ends, its pieces are deleted in the
+//! same savepoint that stores its blob. The first piece may be empty: it
+//! says the body began, so a body that got no byte is still a body.
+//!
+//! What it costs: nothing for a body that ends within the delay (most do).
+//! A longer one has each captured byte written twice, once as a piece and
+//! once in its blob, plus one row insert and two updates per body per
+//! commit; at most the capture limit per body, and at most 4 MiB per commit,
+//! so a batch's own work stays bounded (a body that is behind catches up
+//! over the next commits). The pieces are deleted when the body ends; their
+//! pages are reused. Reading back what was captured costs a copy of the new
+//! bytes (from memory, or from the body's temporary file).
+//!
 //! # Checkpoints
 //!
 //! The write connection runs with `wal_autocheckpoint = 0`, so a `COMMIT`
@@ -147,11 +173,12 @@
 
 mod apply;
 pub mod blob_store;
+mod live;
 pub mod sink;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -161,7 +188,7 @@ use std::time::{Duration, Instant};
 use rusqlite::{Connection, ErrorCode};
 
 pub use self::blob_store::StoreBlobs;
-pub use self::sink::{BlobSink, BodyKey, SinkError, StoredBlob};
+pub use self::sink::{BlobSink, BodyKey, OpenBody, SinkError, StoredBlob};
 use crate::backup::GcGate;
 use crate::blob::{BlobConfig, BlobStore};
 use crate::budget::{BudgetGuard, BudgetLimit, GcError, GcOutcome, GcReply};
@@ -186,6 +213,11 @@ const MAX_BACKOFF: Duration = Duration::from_millis(50);
 /// after this long; below that it does not wait at all. Records wait at most
 /// this long on top of the batch window for it.
 pub const CHECKPOINT_WAIT: Duration = Duration::from_millis(100);
+
+/// The most bytes of live bodies the writer keeps as pieces in one commit
+/// (see "Live bodies" in the module docs). A body further behind catches up
+/// over the next commits.
+pub const LIVE_BYTES_PER_COMMIT: usize = 4 * 1024 * 1024;
 
 /// The busy handler's sleep while the restart checkpoint waits.
 const CHECKPOINT_POLL: Duration = Duration::from_millis(1);
@@ -482,7 +514,7 @@ impl Writer {
             sink,
             shared: Arc::clone(&shared),
             config,
-            pending: BTreeSet::new(),
+            pending: BTreeMap::new(),
             uncommitted: 0,
             uncommitted_bytes: 0,
             guard: supervision.guard,
@@ -760,8 +792,9 @@ struct Run<S> {
     sink: S,
     shared: Arc<Shared>,
     config: WriterConfig,
-    /// Streamed bodies with chunks in the sink and no end yet.
-    pending: BTreeSet<BodyKey>,
+    /// Streamed bodies with chunks in the sink and no end yet, and what of
+    /// each is kept as pieces (`live`).
+    pending: BTreeMap<BodyKey, live::Streaming>,
     /// Records applied in the open transaction.
     uncommitted: u64,
     /// Their queue cost in bytes, for the budget guard.
@@ -918,7 +951,7 @@ impl<S: BlobSink> Run<S> {
     fn finish(&mut self) -> Result<ShutdownReport, WriteError> {
         if !self.pending.is_empty() {
             self.transaction(|run| {
-                let keys: Vec<BodyKey> = run.pending.iter().copied().collect();
+                let keys: Vec<BodyKey> = run.pending.keys().copied().collect();
                 for key in keys {
                     run.savepoint(|run| run.close_interrupted(key, None))?;
                 }
@@ -966,6 +999,7 @@ impl<S: BlobSink> Run<S> {
                     Wait::Timeout | Wait::Stopped | Wait::Control => break,
                 }
             }
+            run.keep_live_bodies()?;
             Ok(applied)
         })
         .map(drop)

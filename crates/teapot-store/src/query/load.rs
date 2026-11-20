@@ -97,6 +97,11 @@ struct MessageRow {
     body_completeness: Option<String>,
     body_delivery: Option<String>,
     body_stream_from: Option<i64>,
+    /// `messages.id`.
+    id: i64,
+    /// A body still arriving (bn-2xer): its committed pieces, read when
+    /// there is no `body_hash`.
+    live: Option<Vec<u8>>,
 }
 
 impl MessageRow {
@@ -121,6 +126,8 @@ impl MessageRow {
             body_completeness: r.get(16)?,
             body_delivery: r.get(17)?,
             body_stream_from: r.get(18)?,
+            id: r.get(19)?,
+            live: None,
         })
     }
 
@@ -153,7 +160,20 @@ impl MessageRow {
 
     fn body(&self, id: FlowId) -> Result<Option<Body>, QueryError> {
         let Some(hash) = &self.body_hash else {
-            return Ok(None);
+            // A body still arriving: what was committed of it, in memory.
+            return Ok(self.live.as_ref().map(|bytes| {
+                let captured = bytes.len() as u64;
+                Body {
+                    content: BodyRef::Bytes(WireBytes(bytes.clone())),
+                    captured_len: captured,
+                    observed_len: Some(
+                        self.body_observed
+                            .map_or(captured, |o| unsigned(o).max(captured)),
+                    ),
+                    completeness: Completeness::Partial,
+                    delivery: Delivery::Streamed { from: 0 },
+                }
+            }));
         };
         let completeness = completeness(id, self.body_completeness.as_deref().unwrap_or(""))?;
         let delivery = delivery(
@@ -368,13 +388,13 @@ pub(super) fn flow(
         Depth::Filter => {
             "SELECT kind, method, target, version, status, reason, headers, NULL, NULL, NULL, \
              started_at, headers_done_at, body_done_at, body_hash, body_captured, body_observed, \
-             body_completeness, body_delivery, body_stream_from FROM messages \
+             body_completeness, body_delivery, body_stream_from, id FROM messages \
              WHERE flow_id = ?1 AND kind IN ('request', 'response')"
         }
         Depth::Full => {
             "SELECT kind, method, target, version, status, reason, headers, trailers, raw_head, \
              anomalies, started_at, headers_done_at, body_done_at, body_hash, body_captured, \
-             body_observed, body_completeness, body_delivery, body_stream_from FROM messages \
+             body_observed, body_completeness, body_delivery, body_stream_from, id FROM messages \
              WHERE flow_id = ?1"
         }
     };
@@ -386,7 +406,10 @@ pub(super) fn flow(
         let mut stmt = conn.prepare_cached(messages_sql)?;
         let mut rows = stmt.query([rowid])?;
         while let Some(r) = rows.next()? {
-            let m = MessageRow::read(r)?;
+            let mut m = MessageRow::read(r)?;
+            if m.body_hash.is_none() {
+                m.live = live_pieces(conn, id, m.id, usize::MAX)?.map(|(bytes, _)| bytes);
+            }
             match m.kind.as_str() {
                 "request" => request = Some(m.request(id)?),
                 "request_sent" => request_sent = Some(m.request(id)?),
@@ -438,6 +461,56 @@ pub(super) fn flow(
             session,
         },
     }))
+}
+
+/// The largest live body read back whole ([`live_pieces`]): the default
+/// capture limit, which bounds what the writer keeps of one body. A hostile
+/// database must not make a read allocate without a bound.
+pub(super) const LIVE_READ_MAX: u64 = crate::blob::DEFAULT_CAPTURE_LIMIT;
+
+/// The committed pieces of message `message`'s body still arriving
+/// (bn-2xer; `sql/v3_live_bodies.sql`), at most `max` bytes of them, and
+/// their whole length. `None` when it has none.
+///
+/// # Errors
+///
+/// [`QueryError::Unreadable`] when the pieces add up to more than
+/// [`LIVE_READ_MAX`]; SQLite errors.
+pub(super) fn live_pieces(
+    conn: &Connection,
+    id: FlowId,
+    message: i64,
+    max: usize,
+) -> Result<Option<(Vec<u8>, u64)>, QueryError> {
+    let (pieces, total): (i64, i64) = conn
+        .prepare_cached(
+            "SELECT count(*), coalesce(sum(length(bytes)), 0) FROM body_pieces \
+             WHERE message_id = ?1",
+        )?
+        .query_row([message], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    if pieces == 0 {
+        return Ok(None);
+    }
+    let total = unsigned(total);
+    if total > LIVE_READ_MAX {
+        return Err(bad(
+            id,
+            format!("a live body of {total} bytes is larger than teapot keeps"),
+        ));
+    }
+    let want = usize::try_from(total).unwrap_or(usize::MAX).min(max);
+    let mut bytes = Vec::with_capacity(want);
+    let mut stmt =
+        conn.prepare_cached("SELECT bytes FROM body_pieces WHERE message_id = ?1 ORDER BY seq")?;
+    let mut rows = stmt.query([message])?;
+    while bytes.len() < want
+        && let Some(row) = rows.next()?
+    {
+        let piece: Vec<u8> = row.get(0)?;
+        let take = piece.len().min(want - bytes.len());
+        bytes.extend_from_slice(&piece[..take]);
+    }
+    Ok(Some((bytes, total)))
 }
 
 fn ws_messages(conn: &Connection, id: FlowId, rowid: i64) -> Result<Vec<WsMessage>, QueryError> {

@@ -49,6 +49,17 @@ pub struct StoredBlob {
     pub truncated: bool,
 }
 
+/// What a sink holds of a body still arriving ([`BlobSink::open_body`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenBody {
+    /// Captured bytes from the offset asked for.
+    pub bytes: Vec<u8>,
+    /// Bytes kept so far.
+    pub captured_len: u64,
+    /// Bytes given to the sink so far, kept or not.
+    pub observed_len: u64,
+}
+
 /// A blob sink failed.
 #[derive(Debug, thiserror::Error)]
 pub enum SinkError {
@@ -106,6 +117,26 @@ pub trait BlobSink: Send + 'static {
     ///
     /// [`SinkError`]; the batch is then not committed and the writer fails.
     fn commit_rows(&mut self, conn: &Connection, created_at: i64) -> Result<(), SinkError>;
+
+    /// A copy of the open body `key`'s captured bytes from offset `from`, at
+    /// most `max` of them, with its lengths so far; `None` when `key` is not
+    /// open. The writer keeps a live body's bytes with it at each commit
+    /// (bn-2xer; `crate::writer`, "Live bodies"). The default, for a sink
+    /// that cannot read back, is `None`: its live bodies are then only
+    /// stored when they end.
+    ///
+    /// # Errors
+    ///
+    /// [`SinkError`].
+    fn open_body(
+        &mut self,
+        key: BodyKey,
+        from: u64,
+        max: usize,
+    ) -> Result<Option<OpenBody>, SinkError> {
+        let _ = (key, from, max);
+        Ok(None)
+    }
 
     /// The blob store under this sink, for garbage collection between
     /// batches (bn-ndu). `None` (the default) for a sink with no store:

@@ -11,6 +11,8 @@
 //! text index at FTS5 `detail = column`, indexed again from the data). A
 //! change is a new entry at the end of [`MIGRATIONS`] and never an edit of an
 //! old one.
+//! Version 3 is `sql/v3_live_bodies.sql` (bn-2xer: pieces of bodies still
+//! arriving).
 //!
 //! Migrations run only under the engine lock (plan 5.1): see
 //! [`crate::project::ProjectDir::acquire`]. Every connection checks the result
@@ -46,6 +48,10 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 2,
         sql: &[include_str!("../sql/v2_fts_detail.sql")],
+    },
+    Migration {
+        version: 3,
+        sql: &[include_str!("../sql/v3_live_bodies.sql")],
     },
 ];
 
@@ -428,9 +434,13 @@ mod tests {
         };
         assert_eq!(phrase(&conn, "flow_text", "\"in.example\"").ok(), Some(1));
 
+        // To the latest (bn-2xer's version 3 follows; it only adds a table).
         assert_eq!(
             apply(&mut conn, MIGRATIONS).expect("v2"),
-            Migrated { from: 1, to: 2 }
+            Migrated {
+                from: 1,
+                to: LATEST
+            }
         );
         check(&conn).expect("schema is the migrations'");
 

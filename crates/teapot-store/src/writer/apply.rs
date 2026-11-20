@@ -53,7 +53,7 @@ impl From<RecordError> for Fault {
     }
 }
 
-fn int(value: u64) -> Result<i64, Fault> {
+pub(super) fn int(value: u64) -> Result<i64, Fault> {
     i64::try_from(value).map_err(|_| RecordError::OutOfRange.into())
 }
 
@@ -313,23 +313,29 @@ impl<S: BlobSink> Run<S> {
         Ok(())
     }
 
+    /// A piece of a streamed body. An empty one opens the body (bn-2xer:
+    /// the engine sends one when a streamed body begins, so a body that gets
+    /// no byte is still recorded as a body).
     fn chunk(&mut self, chunk: &BodyChunk) -> Result<(), Fault> {
         let key = (chunk.flow, chunk.kind);
         self.sink.append(key, &chunk.bytes)?;
-        self.pending.insert(key);
+        self.pending
+            .entry(key)
+            .or_insert_with(|| super::live::Streaming::new(std::time::Instant::now()));
         Ok(())
     }
 
     fn body(&mut self, end: BodyEnd) -> Result<(), Fault> {
         let key = (end.flow, end.kind);
         let interrupted = end.completeness == Completeness::Interrupted;
+        let mut live = None;
         let stored = match end.content {
             BodyContent::Chunks => {
-                self.pending.remove(&key);
+                live = self.pending.remove(&key);
                 self.sink.finish(key, interrupted)?
             }
             BodyContent::Bytes(bytes) => {
-                if self.pending.remove(&key) {
+                if self.pending.remove(&key).is_some() {
                     self.sink.discard(key);
                     return Err(RecordError::BadContent(
                         "whole body bytes for a body that also had chunks",
@@ -348,7 +354,8 @@ impl<S: BlobSink> Run<S> {
             end.delivery,
             end.done_at.map(to_nanos),
             end.trailers.as_ref(),
-        )
+        )?;
+        self.drop_pieces(live)
     }
 
     fn check_stored(&self, hash: BodyHash, len: u64) -> Result<super::StoredBlob, Fault> {
@@ -444,17 +451,20 @@ impl<S: BlobSink> Run<S> {
         key: BodyKey,
         ended_at: Option<i64>,
     ) -> Result<(), Fault> {
-        self.pending.remove(&key);
+        let live = self.pending.remove(&key);
         let stored = self.sink.finish(key, true)?;
-        match self.set_body(
-            key,
-            stored,
-            None,
-            Completeness::Interrupted,
-            Delivery::Streamed { from: 0 },
-            ended_at,
-            None,
-        ) {
+        match self
+            .set_body(
+                key,
+                stored,
+                None,
+                Completeness::Interrupted,
+                Delivery::Streamed { from: 0 },
+                ended_at,
+                None,
+            )
+            .and_then(|()| self.drop_pieces(live))
+        {
             Err(Fault::Reject(reason)) => {
                 self.reject(&reason);
                 Ok(())
@@ -471,7 +481,7 @@ impl<S: BlobSink> Run<S> {
         let open: Vec<BodyKey> = self
             .pending
             .range((end.flow, MessageKind::Request)..=(end.flow, MessageKind::ResponseSent))
-            .copied()
+            .map(|(key, _)| *key)
             .collect();
         for key in open {
             self.close_interrupted(key, Some(ended))?;

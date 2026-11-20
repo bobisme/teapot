@@ -15,7 +15,7 @@ use std::io;
 use rusqlite::Connection;
 use teapot_core::flow::{BodyHash, Completeness};
 
-use super::sink::{BlobSink, BodyKey, SinkError, StoredBlob};
+use super::sink::{BlobSink, BodyKey, OpenBody, SinkError, StoredBlob};
 use crate::blob::{BlobError, BlobStore, BlobWriter, BodyEnd, PendingBlob};
 
 /// [`BlobSink`] backed by [`BlobStore`]. Use this in the engine.
@@ -113,6 +113,22 @@ impl BlobSink for StoreBlobs {
         let staged = std::mem::take(&mut self.staged);
         let batch = self.store.make_durable(staged).map_err(sink_error)?;
         batch.insert(conn, created_at).map_err(sink_error)
+    }
+
+    fn open_body(
+        &mut self,
+        key: BodyKey,
+        from: u64,
+        max: usize,
+    ) -> Result<Option<OpenBody>, SinkError> {
+        let Some(writer) = self.open.get_mut(&key) else {
+            return Ok(None);
+        };
+        Ok(Some(OpenBody {
+            bytes: writer.read_captured(from, max).map_err(sink_error)?,
+            captured_len: writer.captured_len(),
+            observed_len: writer.observed_len(),
+        }))
     }
 
     fn blob_store(&mut self) -> Option<&mut BlobStore> {

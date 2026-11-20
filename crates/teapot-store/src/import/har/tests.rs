@@ -202,6 +202,24 @@ fn an_exported_incomplete_body_imports_incomplete() {
     assert_eq!(bytes_of(Some(got)), br#"{"id":"o-9"}"#);
 }
 
+/// bn-2xer: an export of a flow still arriving says its body is `partial`;
+/// imported, that prefix is stored interrupted, never complete.
+#[test]
+fn an_exported_live_body_imports_interrupted() {
+    let mut flow = fixture("post_json");
+    let body = flow
+        .response
+        .as_mut()
+        .and_then(|r| r.body.as_mut())
+        .expect("body");
+    body.completeness = Completeness::Partial;
+    let parsed =
+        parse_bytes(&export_har(&[&flow]), &ImportLimits::default(), FALLBACK).expect("import");
+    let got = response_body(&parsed.flows[0]);
+    assert_eq!(got.completeness, Completeness::Interrupted);
+    assert_eq!(bytes_of(Some(got)), br#"{"id":"o-9"}"#);
+}
+
 #[test]
 fn entries_without_content_are_marked_incomplete() {
     let mut e = entry("http://a.test/x");
