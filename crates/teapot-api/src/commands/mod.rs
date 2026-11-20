@@ -105,6 +105,9 @@ pub const ALL: &[Describe] = &[
     // bn-2p7: flows import.
     CommandInfo::of::<flows_import::FlowsImport>,
     // bn-pfv: flows tag|note|delete.
+    CommandInfo::of::<flows_annotate::FlowsTag>,
+    CommandInfo::of::<flows_annotate::FlowsNote>,
+    CommandInfo::of::<flows_annotate::FlowsDelete>,
     // bn-1nb: clients (provisional).
 ];
 

@@ -30,10 +30,13 @@ Commands:
   teapot decode                Decode text, detecting the encoding unless told
   teapot doctor                Check the installation and say what is wrong
   teapot encode                Encode text as base64, URL, hex or HTML
+  teapot flows delete          Delete flows and the bodies only they hold
   teapot flows export          Export flows as HAR, curl, HTTPie or raw
   teapot flows import          Import a HAR file as flows
   teapot flows list            List captured flows
+  teapot flows note            Set or clear a flow's note
   teapot flows show            Show one flow
+  teapot flows tag             Add or remove tags on flows
   teapot flows tail            Stream flows as they finish
   teapot guide                 Walk through a task, command by command
   teapot hosts add             Pin a name to addresses

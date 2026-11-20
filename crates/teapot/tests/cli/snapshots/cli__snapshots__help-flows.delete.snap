@@ -1,0 +1,59 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Delete flows and the bodies only they hold
+
+Usage: teapot flows delete [OPTIONS] <FLOW|FILTER>
+
+Arguments:
+  <FLOW|FILTER>  The flows: comma-separated IDs, `@last` or `@-n`; or a filter (one
+                 quoted argument).
+
+Options:
+  -h, --help  Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+
+Deletes the flows <target> names, with their messages, tags, notes and search-index rows, in one transaction; then removes the blobs no flow refers to any more, so the bodies leave the disk (a body another flow shares stays). This loses evidence: `projects backup` first. Destructive level 2: off a terminal it needs --yes, and without it exits 1 and deletes nothing. --dry-run lists what would go. Refused, with nothing deleted, when a named flow is still being captured or sits in the intercept queue. Recorded in the audit log. Works with or without a running engine; with one, the store writer does the deleting.
+
+Examples:
+  # See what would go
+  teapot flows delete 412 --dry-run
+
+  # Delete one flow
+  teapot flows delete 412 --yes
+
+  # Delete every flow from one host
+  teapot flows delete host:ads.example.com --yes
+
+Agent workflow:
+  # Keep a copy
+  teapot projects backup ~/backups/acme
+
+  # See what goes
+  teapot flows delete host:ads.example.com --dry-run --json
+  {"deleted":{"dry_run":true,"count":3,"flows":[7,9,12],"deleted":0,"collection":"not-run",...},"advice":[...]}
+
+  # Delete them
+  teapot flows delete host:ads.example.com --yes --json
+
+  # Check the project is whole
+  teapot projects verify
+
+Changes state; runs without an engine when none is running.
+Destructive (level 2): confirm with --yes when not at a terminal.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

@@ -1,0 +1,61 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Add or remove tags on flows
+
+Usage: teapot flows tag [OPTIONS] <FLOW|FILTER> <TAG>...
+
+Arguments:
+  <FLOW|FILTER>  The flows: comma-separated IDs, `@last` or `@-n`; or a filter (one
+                 quoted argument).
+  <TAG>...       The tags to add (to remove with `--remove`): letters, digits and
+                 `_ - . : / @ + =`, up to 64 bytes each.
+
+Options:
+      --remove  Remove the tags instead of adding them.
+  -h, --help    Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+
+Adds tags to the flows <target> names, or with --remove takes them off. Find tagged flows with the filter `tag:NAME` in `flows list`, `flows export` and the TUI. Every named flow must exist, or nothing changes. Adding a tag a flow has, or removing one it lacks, changes nothing and is not an error; the result counts what changed. Recorded in the audit log. Works with or without a running engine.
+
+Examples:
+  # Mark one flow
+  teapot flows tag 412 todo
+
+  # Mark every server error from one API
+  teapot flows tag 'host:api.example.com status:5xx' todo suspect
+
+  # Take a tag off
+  teapot flows tag 412 todo --remove
+
+  # Tag the newest flow
+  teapot flows tag @last reviewed
+
+Agent workflow:
+  # Tag the flows to come back to
+  teapot flows tag 412,398 todo --json
+  {"tagged":{"count":2,"flows":[412,398],"truncated":false,"tags":["todo"],"action":"add","added":2,"removed":0},"advice":[...]}
+
+  # Find them again
+  teapot flows list tag:todo
+
+  # Done with them
+  teapot flows tag tag:todo todo --remove
+
+Changes state; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

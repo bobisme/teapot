@@ -238,6 +238,18 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
         "stores flows read from a file as records of origin import; sends nothing and changes no pass, scope or policy",
     ),
     // bn-pfv: flows tag|note|delete.
+    (
+        "flows.tag",
+        "annotates flows; changes no pass, scope or what the proxy may reach",
+    ),
+    (
+        "flows.note",
+        "annotates a flow; changes no pass, scope or what the proxy may reach",
+    ),
+    (
+        "flows.delete",
+        "removes captured flows; changes no pass or scope, and the audit log keeps the record",
+    ),
     // bn-1nb: clients (provisional).
 ];
 
