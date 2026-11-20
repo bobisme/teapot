@@ -1287,3 +1287,10 @@
 1795198266898710	teapot-gyf0rt	itc:AQ		item.move	bn-2lre	{"state":"doing"}	blake3:QpChbHoSAXVaZUaEAvHGLMqe0x4vAujUUJHGH3iVN80
 1795198266906062	teapot-gyf0rt	itc:AQ		item.assign	bn-2lre	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:Z5TXZJ5qOL9APophV9QXIG9TP0VdYUOtpN0DQW5lUHw
 1795198457169001	teapot-gyf0rt	itc:AQ		item.move	bn-3g23	{"reason":"Merged 1f5d28b; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:Z6Z5YotVcCApN2nVLNySQtFBThWhCAy5JKyOquiAXZE
+1795198759628319	teapot-gyf0rt	itc:AQ		item.comment	bn-1he	{"body":"From bn-etr1 (merging): if the intercept stage runs its own scope check after an edit, use gate::pipeline::judged_facts(edit.facts(), edit.destination_moved()) as the rules stage does; the write-time gate is already right. Add a lab test: an intercept edit that moves the host inside an intercepted CONNECT tunnel is sent to the new host."}	blake3:NKpbonPNV7ag25H749Y0133kGWTgvTufcfP9ikTmC9U
+1795198965378701	teapot-gyf0rt	itc:AQ		item.move	bn-etr1	{"reason":"Merged 914b85d; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:bHSERt3MHgUEamEO8A_j0iW98YJKAYnaRs_L0tOy4qU
+1795198972109277	teapot-gyf0rt	itc:AQ		item.move	bn-3uzz	{"state":"doing"}	blake3:FJ0LRFRKhGSvXzurEVbnErLQkOFAXPsUkeBfvPaQ2pM
+1795198972130927	teapot-gyf0rt	itc:AQ		item.assign	bn-3uzz	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:1fn0VeOA59s9zfQc7xN9r1croIj1qS0aMu09pvBK054
+1795198972561917	teapot-gyf0rt	itc:AQ		item.move	bn-309o	{"state":"doing"}	blake3:8OxOBVFJCFfoBWvLXqC2CkZzRlGlyK9Jhxq_KHvDWHo
+1795198972580911	teapot-gyf0rt	itc:AQ		item.assign	bn-309o	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:-noH_FkgwQs3QTZPsHjAXsQIBn1oeB2HVj7nU2zS7z0
+1795199149729969	teapot-gyf0rt	itc:AQ		item.move	bn-fh0	{"reason":"Merged 4f7561a; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:HL4Qm9CY3OO6ECkTPWa_Poxqd_9JgcexhxOeM-AqFyI
