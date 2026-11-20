@@ -126,6 +126,7 @@ pub const OFFLINE: &[Register<Offline>] = &[
     Registry::register::<teapot_api::commands::decode::Decode>,
     Registry::register::<teapot_api::commands::decode::Encode>,
     // bn-2p7: flows import.
+    Registry::register::<teapot_api::commands::flows_import::FlowsImport>,
     // bn-pfv: flows tag|note|delete.
     // bn-1nb: clients (provisional).
 ];
@@ -191,6 +192,7 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     Registry::register::<teapot_api::commands::decode::Decode>,
     Registry::register::<teapot_api::commands::decode::Encode>,
     // bn-2p7: flows import.
+    Registry::register::<teapot_api::commands::flows_import::FlowsImport>,
     // bn-pfv: flows tag|note|delete.
     // bn-1nb: clients (provisional).
 ];

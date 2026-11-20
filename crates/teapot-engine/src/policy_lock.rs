@@ -229,6 +229,10 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
     // bn-2bn: intercept rules add|list|remove, intercept on|off, intercept queue list|resume|drop.
     // bn-2us: rules add|list|remove|toggle.
     // bn-2p7: flows import.
+    (
+        "flows.import",
+        "stores flows read from a file as records of origin import; sends nothing and changes no pass, scope or policy",
+    ),
     // bn-pfv: flows tag|note|delete.
     // bn-1nb: clients (provisional).
 ];

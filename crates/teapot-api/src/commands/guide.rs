@@ -162,6 +162,10 @@ pub const TOPICS: &[Topic] = &[
             // bn-2tc: requests send.
             // bn-1w9: flows diff.
             // bn-2p7: flows import.
+            step(
+                "Read a HAR from a browser or another tool as flows (nothing is sent)",
+                "teapot flows import ./capture.har --tag browser",
+            ),
             // bn-pfv: flows tag|note|delete.
             // bn-3g0: decode, encode.
             step(

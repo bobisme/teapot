@@ -25,8 +25,11 @@ Read what was captured
 7. The shape of what `flows list --json` prints
    teapot schema flows list --json
 
-8. Find out what an encoded value is
+8. Read a HAR from a browser or another tool as flows (nothing is sent)
+   teapot flows import ./capture.har --tag browser
+
+9. Find out what an encoded value is
    teapot decode eyJ1c2VyIjoiYWxpY2UifQ==
 
-9. Encode a changed value again
+10. Encode a changed value again
    teapot encode '{"user":"bob"}' --as base64

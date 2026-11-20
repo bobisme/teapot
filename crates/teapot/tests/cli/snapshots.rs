@@ -193,7 +193,13 @@ fn schema_names_the_nearest_command_and_lists_a_noun() {
         .collect();
     assert_eq!(
         names,
-        ["flows.list", "flows.show", "flows.tail", "flows.export"]
+        [
+            "flows.list",
+            "flows.show",
+            "flows.tail",
+            "flows.export",
+            "flows.import"
+        ]
     );
     // Dotted names work too.
     assert_eq!(code(&teapot(&["schema", "flows.list"])), 0);
@@ -270,6 +276,12 @@ protocol = "tcp"
 ports = "443"
 names = ["app.example.test"]
 "#;
+
+/// A small HAR for `flows import` (bn-2p7): one flow, one entry that cannot be.
+const CAPTURE_HAR: &str = r#"{"log":{"version":"1.2","creator":{"name":"snapshot\u001b[2J"},"entries":[
+{"startedDateTime":"2026-11-19T10:00:00Z","request":{"method":"GET","url":"https://app.example.test/a","httpVersion":"HTTP/1.1","headers":[{"name":"Host","value":"app.example.test"}],"bodySize":0},
+ "response":{"status":200,"statusText":"OK","httpVersion":"HTTP/1.1","headers":[],"bodySize":2,"content":{"size":2,"text":"ok"}}},
+{"request":{"method":"GET","url":"ftp://app.example.test/b","headers":[]},"response":{"status":200}}]}}"#;
 
 /// A scratch project holding flows, a private HOME and XDG directories, and a
 /// working directory with the files the examples name. The binary runs here.
@@ -553,6 +565,10 @@ fn real_output_validates_against_the_published_schema() {
     seen.case(&lab, &["decode", "eyJ1c2VyIjoiYWxpY2UifQ=="], &[0]);
     seen.case(&lab, &["encode", "a b", "--as", "url"], &[0]);
     // bn-2p7: flows import.
+    std::fs::write(lab.work().join("capture.har"), CAPTURE_HAR).expect("har");
+    seen.case(&lab, &["flows", "import", "capture.har"], &[0]);
+    seen.case(&lab, &["flows", "import", "capture.har", "--dry-run"], &[0]);
+    seen.case(&lab, &["flows", "import", "missing.har"], &[1]);
     // bn-pfv: flows tag|note|delete.
     // bn-1nb: clients (provisional).
 
@@ -662,6 +678,11 @@ const EXAMPLE_EXITS: &[(&str, i32)] = &[
     // bn-2us: rules add|list|remove|toggle.
     // bn-3g0: decode, encode.
     // bn-2p7: flows import.
+    ("teapot flows import ./capture.har --dry-run", 1), // no such file in a scratch lab
+    (
+        "teapot flows import ./capture.har --tag browser --tag login",
+        1,
+    ),
     // bn-pfv: flows tag|note|delete.
     // bn-1nb: clients (provisional).
 ];
@@ -923,6 +944,10 @@ const NO_CAPTURED: &[(&str, &str)] = &[
     ),
     ("encode", "encodes text the caller typed"),
     // bn-2p7: flows import.
+    (
+        "flows.import",
+        "counts, the path the caller typed, and fixed reasons; the HAR's creator name has control characters replaced (har.rs `clean`)",
+    ),
     // bn-pfv: flows tag|note|delete.
     // bn-1nb: clients (provisional).
 ];
