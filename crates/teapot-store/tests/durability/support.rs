@@ -347,6 +347,23 @@ impl Reporter {
         self.report();
     }
 
+    /// Waits until every watched flow is committed or lost: the marks of
+    /// the last sends settle only when their batch commits.
+    pub fn settle(&mut self) {
+        let deadline = std::time::Instant::now() + CHILD_GUARD;
+        loop {
+            self.report();
+            if self.pending.is_empty() {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "commit marks never settled"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
     /// Reports what is committed now.
     pub fn report(&mut self) {
         let mut out = std::io::stdout().lock();
