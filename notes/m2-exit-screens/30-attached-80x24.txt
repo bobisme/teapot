@@ -1,0 +1,23 @@
+ teapot p  proxy :18480  intercept on, 1 held  session -
+ pass m2-exit-session-a  26 h left  19 of 20 requests left
+ Flows
+             # Host       Path               St│ Request   Response   Timing   N
+ ●           1 127.0.0.1  /interop/page     200│#9 POST http://127.0.0.1:18481/v
+             2 accounts.g /ListAccounts     err│POST http://127.0.0.1:18481/v1/o
+ ●           3 127.0.0.1  /hello            200│rders HTTP/1.1
+ ●           4 127.0.0.1  /interop/hold        │Host: 127.0.0.1:18481
+ ●           5 127.0.0.1  /favicon.ico      404│User-Agent: curl/8.22.0
+ ●           6 127.0.0.1  /v1/orders        500│Accept: */*
+ ●         7↻6 127.0.0.1  /v1/orders        200│Proxy-Connection: Keep-Alive
+ ●           8 127.0.0.1  /v1/orders        err│Content-Type: application/json
+ ●‖          9 127.0.0.1  /v1/orders           │Content-Length: 33
+                                               │
+                                               │body: json · 33 bytes · applicat
+                                               │ion/json
+                                               │{
+                                               │  "items": [
+                                               │    {
+                                               │      "sku": "tea",
+                                            1 flow(s) paused: i opens the queue
+
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move

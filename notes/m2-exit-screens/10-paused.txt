@@ -1,0 +1,48 @@
+ teapot p  proxy :18480  intercept on, 1 held  session -
+ ┌Intercept───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+ │ Intercept on · 1 rule(s), 1 active · paused flows wait for a decision                                                                                      │
+ │ Added a rule: method:POST path:/v1/orders                                                                                                                  │
+ │                                                                                                                                                            │
+ │ Paused (1)                                                                                                                                                 │
+ │ > #1 POST http://127.0.0.1:18481/v1/orders  flow 6  waited 2s  rule intercept-1                                                                            │
+ │                                                                                                                                                            │
+ │ Rules (1)                                                                                                                                                  │
+ │   1 intercept-1  method:POST path:/v1/orders  request                                                                                                      │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │ Enter edit  f forward  d drop  F all  i on/off  a rule+  Tab rules  ? help  Esc close                                                                      │
+ └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  : command  Ctrl+p palette  ? help  L log  e edit  i intercept  ↑↓ move  Space mark  o sort

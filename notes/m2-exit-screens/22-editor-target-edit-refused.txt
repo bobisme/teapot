@@ -1,0 +1,48 @@
+ teapot p  proxy :18480  intercept off  session -
+ ┌Edit request #6 · http://127.0.0.1:18481/v1/orders──────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+ │ POST http://127.0.0.2:18483/v1/orders HTTP/1.1                                                                                                             │
+ │ Host: 127.0.0.2:18483                                                                                                                                      │
+ │ User-Agent: curl/8.22.0                                                                                                                                    │E
+ │ Accept: */*                                                                                                                                                │
+ │ Proxy-Connection: Keep-Alive                                                                                                                               │
+ │ Content-Type: application/json                                                                                                                             │
+ │ Content-Length: 33                                                                                                                                         │
+ │                                                                                                                                                            │
+ │ {"items":[{"sku":"tea","qty":2}]}                                                                                                                          │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │ ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── │
+ │ Not sent (out-of-scope, exit 4): teapot sends its own requests, and requests it changed, only to hosts in scope; 127.0.0.1 (destination) is in scope only  │
+ │ Fix: teapot scope add http://127.0.0.1:18481                                                                                                               │
+ │ Response of #7  send 1 of 1                                                                                                                                │
+ │ HTTP/1.1 200 OK                                                                                                                                            │
+ │ Content-Type: application/json                                                                                                                             │
+ │ Content-Length: 39                                                                                                                                         │
+ │                                                                                                                                                            │
+ │ body: json · 39 bytes · application/json                                                                                                                   │
+ │ {                                                                                                                                                          │
+ │   "items": 1,                                                                                                                                              │
+ │   "status": "ok",                                                                                                                                          │
+ │   "total_qty": 2                                                                                                                                           │
+ │ }                                                                                                                                                          │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │ Ctrl+s send (1 unit)  Ctrl+d diff  Ctrl+p older  Ctrl+n newer  Ctrl+r original  Ctrl+o focus  F1 help  Esc close                                           │
+ └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  : command  Ctrl+p palette  ? help  L log  e edit  i intercept  ↑↓ move  Space mark  o sort

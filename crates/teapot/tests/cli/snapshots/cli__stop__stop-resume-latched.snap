@@ -1,0 +1,33 @@
+---
+source: crates/teapot/tests/cli/stop.rs
+expression: "steady(w.root(), &latched)"
+---
+$ teapot stop
+exit 0
+--- stdout
+cancelled   []
+generation  <n>
+latched     {"at":"<time>","fix":"nothing: the owner withdrew the approval. Only a new approval from the owner allows more; then teapot resume","message":"refused (revoked): the owner revoked this pass; stop. Nothing more is permitted under it; fix: nothing: the owner withdrew the approval. Only a new approval from the owner allows more","reason":"pass-revoked","resumable":true}
+reason      operator
+running     true
+Warn: a pass stop is latched (pass-revoked): refused (revoked): the owner revoked this pass; stop. Nothing more is permitted under it; fix: nothing: the owner withdrew the approval. Only a new approval from the owner allows more  nothing: the owner withdrew the approval. Only a new approval from the owner allows more; then teapot resume
+--- stderr
+
+$ teapot stop --json
+exit 0
+--- stdout
+{"stop":{"cancelled":[],"generation":<n>,"latched":{"at":"<time>","fix":"nothing: the owner withdrew the approval. Only a new approval from the owner allows more; then teapot resume","message":"refused (revoked): the owner revoked this pass; stop. Nothing more is permitted under it; fix: nothing: the owner withdrew the approval. Only a new approval from the owner allows more","reason":"pass-revoked","resumable":true},"reason":"operator","running":true},"advice":[{"level":"warn","type":"pass-stop-latched","message":"a pass stop is latched (pass-revoked): refused (revoked): the owner revoked this pass; stop. Nothing more is permitted under it; fix: nothing: the owner withdrew the approval. Only a new approval from the owner allows more","command":"nothing: the owner withdrew the approval. Only a new approval from the owner allows more; then teapot resume"}]}
+--- stderr
+
+$ teapot resume
+exit 4
+--- stdout
+--- stderr
+Error: originated traffic is stopped (pass-revoked): refused (revoked): the owner revoked this pass; stop. Nothing more is permitted under it; fix: nothing: the owner withdrew the approval. Only a new approval from the owner allows more (pass-revoked)
+Fix: nothing: the owner withdrew the approval. Only a new approval from the owner allows more; then teapot resume
+
+$ teapot resume --json
+exit 4
+--- stdout
+--- stderr
+{"error":{"code":4,"fix":"nothing: the owner withdrew the approval. Only a new approval from the owner allows more; then teapot resume","message":"originated traffic is stopped (pass-revoked): refused (revoked): the owner revoked this pass; stop. Nothing more is permitted under it; fix: nothing: the owner withdrew the approval. Only a new approval from the owner allows more","reason":"pass-revoked"},"advice":[]}

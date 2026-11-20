@@ -450,9 +450,14 @@ fn run_inner(args: &TuiArgs, env: &Env, stderr: &mut dyn Write) -> Result<(), Co
         let paused = engine.started.engine.intercept.queue().len();
         let _ = writeln!(
             stderr,
-            "teapot: leaving the engine running in this process (pid {}, {paused} paused flows stay paused); \
+            "teapot: leaving the engine running in this process (pid {}, {}); \
              stop it with `teapot proxy stop` or Ctrl-C",
-            std::process::id()
+            std::process::id(),
+            paused_flows(
+                u64::try_from(paused).unwrap_or(u64::MAX),
+                "stays paused",
+                "stay paused"
+            )
         );
         return finish(shown, engine.wait());
     }
@@ -496,7 +501,12 @@ fn stop_everything(
         }
         let _ = writeln!(
             stderr,
-            "teapot: {released} paused flows were forwarded unchanged"
+            "teapot: {} unchanged",
+            paused_flows(
+                u64::try_from(released).unwrap_or(u64::MAX),
+                "was forwarded",
+                "were forwarded"
+            )
         );
     }
     engine.stop_audited(endpoint)
@@ -536,8 +546,19 @@ fn say_paused_stay(endpoint: &Endpoint, stderr: &mut dyn Write) {
     if paused > 0 {
         let _ = writeln!(
             stderr,
-            "teapot: {paused} flows stay paused in the engine (teapot intercept queue list)"
+            "teapot: {} in the engine (teapot intercept queue list)",
+            paused_flows(paused, "stays paused", "stay paused")
         );
+    }
+}
+
+/// `1 paused flow stays paused`, `2 paused flows stay paused`: the count and
+/// the verb that agrees with it.
+fn paused_flows(n: u64, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("1 paused flow {one}")
+    } else {
+        format!("{n} paused flows {many}")
     }
 }
 
@@ -558,6 +579,14 @@ mod tests {
 
     fn os(args: &[&str]) -> Vec<OsString> {
         args.iter().map(OsString::from).collect()
+    }
+
+    /// bn-1mg: the exit session saw "1 flows stay paused".
+    #[test]
+    fn paused_flow_counts_read_as_english() {
+        assert_eq!(paused_flows(1, "stays", "stay"), "1 paused flow stays");
+        assert_eq!(paused_flows(0, "stays", "stay"), "0 paused flows stay");
+        assert_eq!(paused_flows(3, "was", "were"), "3 paused flows were");
     }
 
     #[test]
@@ -812,7 +841,7 @@ mod tests {
         let mut said = Vec::new();
         stop_everything(here.engine.expect("engine"), &here.endpoint, &mut said).expect("stopped");
         assert!(
-            String::from_utf8_lossy(&said).contains("1 paused flows were forwarded"),
+            String::from_utf8_lossy(&said).contains("1 paused flow was forwarded"),
             "{}",
             String::from_utf8_lossy(&said)
         );
