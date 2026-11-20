@@ -48,21 +48,21 @@ use teapot_lab::vnet::VirtualNet;
 use time::macros::datetime;
 
 /// The named destination: only `app.example.test` and `api.example.test`.
-const APP: &str = "192.0.2.10";
+pub const APP: &str = "192.0.2.10";
 /// An unrestricted destination.
-const OPEN: &str = "192.0.2.20";
+pub const OPEN: &str = "192.0.2.20";
 /// In no destination.
-const STRANGER: &str = "198.51.100.9";
+pub const STRANGER: &str = "198.51.100.9";
 
 const OK: &[u8] = b"ok";
 
-fn sock(ip: &str, port: u16) -> SocketAddr {
+pub fn sock(ip: &str, port: u16) -> SocketAddr {
     SocketAddr::new(ip.parse().expect("ip"), port)
 }
 
 /// A pass valid from a day before the lab's base date (2030-01-01T00:00Z)
 /// until one hour after it.
-fn pass_text(id: &str, owner: &str, names: &[&str]) -> String {
+pub fn pass_text(id: &str, owner: &str, names: &[&str]) -> String {
     let names = names
         .iter()
         .map(|n| format!("\"{n}\""))
@@ -97,7 +97,7 @@ ports = "80"
     )
 }
 
-fn default_pass() -> String {
+pub fn default_pass() -> String {
     pass_text("lab-1", "Owner", &["app.example.test", "api.example.test"])
 }
 
@@ -130,13 +130,13 @@ fn resolver() -> ScriptedResolver {
         )
 }
 
-type LabConnector = Connector<PinnedFirst<ScriptedResolver>, VirtualNet>;
+pub type LabConnector = Connector<PinnedFirst<ScriptedResolver>, VirtualNet>;
 
-struct World {
+pub struct World {
     _dir: tempfile::TempDir,
-    path: PathBuf,
-    gate: Gate,
-    connector: LabConnector,
+    pub path: PathBuf,
+    pub gate: Gate,
+    pub connector: LabConnector,
     counters: Arc<Counters>,
 }
 
@@ -178,7 +178,7 @@ impl World {
     }
 
     /// Rewrites the pass in place (the mode stays 0600).
-    fn edit(&self, text: &str) {
+    pub fn edit(&self, text: &str) {
         fs::write(&self.path, text).expect("edit pass");
     }
 }
@@ -189,7 +189,7 @@ fn write_pass(path: &std::path::Path, text: &str) {
 }
 
 /// A request, the facts of the connection it came on, and its bytes.
-struct Req {
+pub struct Req {
     request: Request,
     facts: ConnectionFacts,
     raw: Vec<u8>,
@@ -224,11 +224,11 @@ fn request(method: &str, target: &str, hosts: &[&str]) -> Req {
     }
 }
 
-fn get(hosts: &[&str]) -> Req {
+pub fn get(hosts: &[&str]) -> Req {
     request("GET", "/", hosts)
 }
 
-fn target(host: &str, port: u16) -> Target {
+pub fn target(host: &str, port: u16) -> Target {
     Target::new(
         Scheme::Http,
         canonicalize_authority(host.as_bytes()).expect("host"),
@@ -237,7 +237,7 @@ fn target(host: &str, port: u16) -> Target {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Outcome {
+pub enum Outcome {
     /// The peer answered.
     Reached {
         addr: SocketAddr,
@@ -248,13 +248,13 @@ enum Outcome {
     Refused(String),
 }
 
-fn refused(code: &str) -> Outcome {
+pub fn refused(code: &str) -> Outcome {
     Outcome::Refused(code.to_owned())
 }
 
 /// The request-level check, then `connect_for`, then one exchange; the
 /// connection goes back to the pool.
-async fn send(cx: &Cx, w: &World, req: &Req, to: &Target, provenance: Provenance) -> Outcome {
+pub async fn send(cx: &Cx, w: &World, req: &Req, to: &Target, provenance: Provenance) -> Outcome {
     let extraction = extract_names(&req.request, &req.facts);
     let permit = match w.gate.check_request(&extraction, provenance) {
         Ok(permit) => permit,
@@ -295,12 +295,12 @@ async fn send(cx: &Cx, w: &World, req: &Req, to: &Target, provenance: Provenance
     }
 }
 
-const ORIGINATED: Provenance = Provenance::Originated;
+pub const ORIGINATED: Provenance = Provenance::Originated;
 const RELAYED: Provenance = Provenance::Relayed;
 
 /// Runs `body` with a fresh world on a net with peers at APP:80, APP:8080,
 /// OPEN:80 and STRANGER:80; returns its output, the net and the gate.
-fn lab<T, F, Fut>(
+pub fn lab<T, F, Fut>(
     name: &str,
     seed: u64,
     pass: Option<String>,
@@ -329,7 +329,7 @@ where
     run.output
 }
 
-fn bound<T, F, Fut>(name: &str, body: F) -> (T, VirtualNet, Gate)
+pub fn bound<T, F, Fut>(name: &str, body: F) -> (T, VirtualNet, Gate)
 where
     F: FnOnce(Cx, Arc<World>) -> Fut + Send + 'static,
     Fut: Future<Output = T> + Send + 'static,
@@ -340,7 +340,7 @@ where
 
 /// Asserts the refused request reached nothing at all.
 #[track_caller]
-fn assert_nothing_reached(net: &VirtualNet) {
+pub fn assert_nothing_reached(net: &VirtualNet) {
     net.assert_no_peer_reached();
 }
 

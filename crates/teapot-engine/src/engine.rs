@@ -468,6 +468,7 @@ impl EngineCtx {
         health.passthrough = Some(self.interception.passthrough().status());
         health.browser = Some(self.browser.status());
         health.stop = Some(self.stop.status());
+        health.pass_watch = self.gate.status().watch;
         health.pending.index_backlog = self
             .control
             .upgrade()
