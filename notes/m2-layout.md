@@ -238,3 +238,144 @@ Waves from the bones' declared dependencies among open M2 bones (M1 is merged):
 | 9 | bn-1mg |
 
 Sequential edits of one file (the second bone already depends on the first, or must wait): `store/filter_sql.rs` and `core/filter/eval.rs` (bn-1hb9 and bn-3m0n now, then bn-1dh); `engine/gate/status.rs` (bn-1ih, bn-5kc, bn-33l, bn-ppz: one field each); `engine/pipeline/installed.rs` (bn-g4f, bn-1he); `bin/tui.rs` (bn-1nb then bn-1cq); `tui/overlays/request_editor.rs` (bn-14o then bn-317); `tui/views/flows/mod.rs` (bn-3gx then bn-2un).
+
+## Writing a view against `render_backend`
+
+Added by bn-12r for every TUI bone. The facade is `teapot_tui::render_backend`; its module docs (`cargo doc -p teapot-tui --open`) have the full list of types, and the example below compiles there as a doctest (`render_backend/mod.rs`), so copy from that copy if this one drifts.
+
+### The rules
+
+1. **Import only from `crate::render_backend`.** No `ftui_*` path outside `src/render_backend/`, in code or comments, in `src/` or `tests/` (`tests/sim/backend.rs` fails the build otherwise; `tests/backend_pty.rs` is the one exception). Only `teapot-tui` may depend on ftui.
+2. **The loop.** A model implements `Model` (`init`, `update(msg) -> Cmd`, `view(&self, &mut Surface)`). Terminal and engine input arrive as `Msg::from(Event)`: `Key`, `Mouse`, `Resize`, `Paste`, `Focus`, `Tick`, `Dirty`. `Cmd` is `None`, `Quit`, `Msg`, `Batch`, `Tick(period)`, `Task(closure)`; there is no `Log` (rule 6).
+3. **`view` only draws.** It takes `&self`. State an ftui widget changes while drawing (list scroll clamping, tabs, JSON folding) goes in a `RenderCell<T>`: `get_mut()` in `update`, `with(|s| ..)` in `view`. A plain value recorded for the next `update` is a `Cell<T>`.
+4. **Drawing.** `Surface` methods clip to the screen and never panic: `print(x, y, text, style)`, `line(area, &Line)`, `text(area, &[Line], Wrap)`, `text_scrolled`, `fill(area, style)`, `panel(area, title, style) -> inner`, `set_cursor`. Build `Line`s from `Span`s; format strings before drawing. Pick looks by meaning (`Role::Warning.style()`), not colours. Lay out with `layout::rows` / `layout::columns` and `Constraint`; a list/detail split is a `Split` kept in the model. Hostile text is safe to draw: control characters never reach the terminal.
+5. **Mouse.** In `view`, `surface.record_hit(rect, "<owner>.<thing>", index)` for each clickable part. In `update`, `Mouse::hit` is the topmost region at the pointer in the last frame drawn (`hit.target`, `hit.index`, `hit.rect` for the offset inside). The runtime has no hit grid (spike 2); this is the hit grid. bn-2ws builds drag, wheel routing and the widget `HitTestResult` adapters on it in `hit.rs`.
+6. **One writer.** Never print. Use `tracing::{info, warn, ..}!`: lines go to the rotating log file and the in-app `LogBuffer` (`App::log()`, shown by bn-pcp's log view), never to the terminal. In-process, `log_sink::install(engine_subscriber, &buffer)` runs before `render_backend::run`, with the engine's log built with `LogOptions { stderr: false, .. }` (bn-1nb); attached, `log_sink::install_buffer_only`. A source check bans `println!`, `eprintln!`, `dbg!`, `io::stdout`/`stderr` and `Cmd::Log` in `src/`.
+7. **Overlays and confirm dialogs.** An overlay is a type in `overlays/<name>.rs` implementing `Modal<Msg>` (`name`, `handle(&Event) -> Handled<Msg>`, `view`). An action opens it with `App::open`. While it is on top it gets every key, mouse and paste event (the view below gets none); Escape closes it unless it uses Escape itself; ticks and Dirty still reach the app. A yes/no question needs no file: `app.confirm(Confirm::new("Delete flows", "Delete 3 flows?", Msg::..).labels("Delete", "Keep"))` (`y`/`n`, Enter on the focused button, which starts on no, Escape, or a click).
+8. **Latency facts (0.7.0).** Messages from subscriptions and `Cmd::Task` results do not wake the loop; they are handled at the next key, tick or 100 ms poll. Every tick redraws. Alt-screen only; tmux, screen, zellij and the WezTerm mux get no synchronized output, so some tearing there is expected.
+9. **Tests.** `Simulator::new(model)` runs a model with no terminal: `key`, `keys`, `type_text`, `event(&Event)` (including `Event::Dirty`), `click(x, y)`, `advance(duration)` for ticks, `screen(w, h) -> Screen` (`contains`, `find`, `row`, `style_at`, `text`). Take a screen before clicking. In `tests/sim/`, `support::{app, small, large, assert_snapshot}` give the app at 80x24 and 160x48 and text snapshots under `tests/snapshots/` (`BLESS=1` writes them).
+
+### A view, its events and its test
+
+```rust
+use teapot_tui::render_backend::{
+    Cmd, Constraint, Event, KeyCode, Line, Model, MouseButton, MouseKind, Rect, Role,
+    Simulator, Span, Surface, layout,
+};
+
+/// A list of hosts: Up/Down or a click selects one.
+struct Hosts {
+    hosts: Vec<String>,
+    selected: usize,
+}
+
+/// The hit target of a row; the index is the row's host.
+const ROW: &str = "hosts.row";
+
+impl Hosts {
+    /// Returns true if the event was for this view.
+    fn on_event(&mut self, event: &Event) -> bool {
+        match event {
+            Event::Key(k) if k.code == KeyCode::Down => {
+                self.selected = (self.selected + 1).min(self.hosts.len().saturating_sub(1));
+            }
+            Event::Key(k) if k.code == KeyCode::Up => {
+                self.selected = self.selected.saturating_sub(1);
+            }
+            Event::Mouse(m) if m.kind == MouseKind::Down(MouseButton::Left) => match m.hit {
+                Some(hit) if hit.target == ROW => self.selected = hit.index,
+                _ => return false,
+            },
+            _ => return false,
+        }
+        true
+    }
+
+    /// Draws the view in `area` (the shell gives each view its area).
+    fn draw(&self, surface: &mut Surface<'_, '_>, area: Rect) {
+        let [title, body] = layout::rows(area, &[Constraint::Fixed(1), Constraint::Fill])[..]
+        else {
+            return;
+        };
+        let count = format!("{} hosts", self.hosts.len()); // format first, then draw
+        surface.line(
+            title,
+            &Line::from_spans([Span::role("Hosts ", Role::Header), Span::role(count, Role::Muted)]),
+        );
+        for (i, host) in self.hosts.iter().enumerate() {
+            let Ok(y) = u16::try_from(i) else { break };
+            let row = body.row(y);
+            if row.is_empty() {
+                break; // past the bottom: a real list is virtualized (list.rs)
+            }
+            let role = if i == self.selected { Role::Selected } else { Role::Text };
+            surface.line(row, &Line::from_spans([Span::role(host.as_str(), role)]));
+            surface.record_hit(row, ROW, i);
+        }
+    }
+}
+
+// In teapot the view lives inside `app::App`; a test can wrap it alone.
+enum Msg {
+    Event(Event),
+}
+impl From<Event> for Msg {
+    fn from(e: Event) -> Self {
+        Self::Event(e)
+    }
+}
+impl Model for Hosts {
+    type Msg = Msg;
+    fn update(&mut self, Msg::Event(event): Msg) -> Cmd<Msg> {
+        self.on_event(&event);
+        Cmd::None
+    }
+    fn view(&self, surface: &mut Surface<'_, '_>) {
+        let area = surface.area();
+        self.draw(surface, area);
+    }
+}
+
+let hosts = ["example.com", "api.example.com", "cdn.example.net"];
+let mut sim = Simulator::new(Hosts { hosts: hosts.map(String::from).to_vec(), selected: 0 });
+sim.key(teapot_tui::render_backend::Key::new(KeyCode::Down));
+let screen = sim.screen(40, 6);
+assert!(screen.contains("Hosts 3 hosts"));
+let (x, y) = screen.find("api.example.com").unwrap();
+assert!(screen.style_at(x, y).unwrap().attrs.contains(teapot_tui::render_backend::Attrs::REVERSE));
+// Clicks are hit-tested against the frame just drawn.
+let (x, y) = screen.find("cdn.example.net").unwrap();
+sim.click(x, y);
+assert_eq!(sim.model().selected, 2);
+```
+
+In the app, a view is a field of `App`: the shell (bn-2kd) calls its `draw` with the area it owns, and `App::update`'s slots pass it the events it is focused for. Actions that open overlays go in `app/actions.rs`.
+
+### Wrapping a new ftui widget (adapter bones only)
+
+Each adapter is its own file in `render_backend/` (`list.rs`, `chrome.rs`, `input.rs`, `highlight.rs`, ...). Inside `render_backend` these are visible and nowhere else: `Surface::frame()` (the ftui `Frame`), `Rect::to_ftui()` / `Rect::from_ftui()`, `style::to_ftui(Style)`, `event::key_to_ftui(Key)` and `event::from_ftui`/`to_ftui`. The shape:
+
+```rust
+// render_backend/list.rs (sketch)
+pub struct FlowList {                       // a teapot type; no ftui type in its API
+    state: RenderCell<ftui_widgets::VirtualizedListState>,
+}
+impl FlowList {
+    pub fn select(&mut self, i: Option<usize>) { self.state.get_mut().select(i) } // update side
+    pub fn draw<T: Row>(&self, surface: &mut Surface<'_, '_>, area: Rect, rows: &[T]) {
+        self.state.with(|st| {
+            let list = ftui_widgets::VirtualizedList::new(/* adapted rows */).fixed_height(1);
+            ftui_widgets::StatefulWidget::render(&list, area.to_ftui(), surface.frame(), st);
+        });
+        // record per-row hits here so views get Mouse::hit for free
+    }
+}
+```
+
+Prefer a widget type with its own `draw` over adding methods to `Surface` (two adapter files adding the same method name would conflict). Re-export the types views use from `render_backend/mod.rs` only if your row owns that line; otherwise views import `render_backend::<file>::Type`.
+
+### Seams left open by bn-12r
+
+- **Subscriptions (bn-3tu).** `Model` has no `subscriptions` method yet: bn-3tu adds it (with a default of none) over the `Subscription` type in `subscription.rs`, and forwards it in the adapter in `program.rs` (both spots are marked `// bn-3tu:`). It delivers `Event::Dirty` as `Msg::from(Event::Dirty)`.
+- **`app/mod.rs` slots.** Keys (bn-1vd; a Ctrl-C quit fallback sits there until the keymap binds quit), mouse (bn-2ws), tick and the first tick period (bn-381), Dirty (bn-3tu), shell (bn-2kd; a one-line placeholder title until then), plus one field slot each in `App` and an `Action` slot in `Msg` (bn-1vd).
+- **Fake command client** in `tests/sim/support.rs`: bn-1vd, once the client trait exists.

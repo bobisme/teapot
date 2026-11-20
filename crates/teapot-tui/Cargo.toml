@@ -19,6 +19,18 @@ ftui-widgets.workspace = true
 ftui-runtime.workspace = true
 ftui-extras.workspace = true
 toml.workspace = true
+# bn-12r: the crates the TUI drives (pre-declared for bn-1vd, bn-3tu; notes/m2-layout.md).
+teapot-api.workspace = true
+teapot-core.workspace = true
+# bn-12r: typed errors, and the one-writer log sink (a tracing layer).
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [dev-dependencies]
 ftui-harness.workspace = true
+# bn-12r: the pty test routes the engine's real log subscriber through the
+# TUI's log sink (tests/sim/backend.rs).
+tempfile.workspace = true
+teapot-engine.workspace = true
+teapot-store.workspace = true

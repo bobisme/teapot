@@ -1,7 +1,21 @@
 //! Overlays (plan 10.1): pushed on the overlay stack by a UI action, drawn over
 //! the view, closed by Escape.
 //!
-//! Owner: bn-12r. Stub from bn-1apv (notes/m2-layout.md); nothing is implemented yet.
+//! An overlay is a type in its own file here that implements
+//! [`Modal<Msg>`](crate::render_backend::Modal) for the app's
+//! [`Msg`](crate::app::Msg):
+//!
+//! - `name` is its key context (`"filter"`, `"palette"`, `"help"`);
+//! - `handle` gets every key, mouse and paste event while it is on top and
+//!   returns [`Handled`]: `Consumed`, `Close`, or `Emit`/`CloseWith` a message
+//!   for `App::update`. Returning `Ignored` for Escape closes it;
+//! - `view` draws it over the screen and records its clickable parts with
+//!   `Surface::record_hit`.
+//!
+//! An action in `app/actions.rs` opens it with `App::open`. A yes/no question
+//! needs no file: `App::confirm(Confirm::new(title, question, msg_on_yes))`.
+//!
+//! Owner: bn-12r.
 
 pub mod command_line;
 pub mod completion;
@@ -14,3 +28,5 @@ pub mod palette;
 pub mod request_editor;
 pub mod result;
 pub mod scope;
+
+pub use crate::render_backend::{Confirm, Handled, Modal};
