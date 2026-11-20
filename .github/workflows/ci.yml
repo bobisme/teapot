@@ -7,6 +7,13 @@ on:
 permissions:
   contents: read
 
+# Hosted runners have about 14 GB free. Debug info and incremental state for
+# every test binary do not fit, and nobody attaches a debugger to a CI build.
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
 jobs:
   check:
     name: just check
