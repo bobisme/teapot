@@ -2,12 +2,13 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: help
 ---
-export, list, show, tail
+export, import, list, show, tail
 
 Usage: teapot flows [OPTIONS] <COMMAND>
 
 Commands:
   export  Export flows as HAR, curl, HTTPie or raw
+  import  Import a HAR file as flows
   list    List captured flows
   show    Show one flow
   tail    Stream flows as they finish

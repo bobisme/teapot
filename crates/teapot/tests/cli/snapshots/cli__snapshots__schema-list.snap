@@ -324,6 +324,14 @@ expression: pretty(&listing)
       "name": "encode",
       "streaming": false,
       "summary": "Encode text as base64, URL, hex or HTML"
+    },
+    {
+      "command": "flows import",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "flows.import",
+      "streaming": false,
+      "summary": "Import a HAR file as flows"
     }
   ]
 }
