@@ -1549,8 +1549,9 @@ where
         let read = leg.pending.is_empty();
         // bn-ude1: TLS takes plaintext before it reaches the socket.
         let buffered = matches!(leg.conn.stream, UpstreamStream::Tls(_));
+        let cx = self.cx;
         let write = leg.lease.cut(
-            self.cx,
+            cx,
             upload::write_or_read(
                 &mut leg.conn.stream,
                 bytes,
@@ -1560,9 +1561,30 @@ where
                 buffered,
             ),
         );
-        let got = watched(self.cx, watch, Some(limit), write).await;
+        // bn-3e5: an originated write that blocks (the server's window is
+        // full) is a wait on the peer, so a stop cuts it too.
+        let ticket = fl.ticket.clone();
+        let write = async move {
+            match &ticket {
+                Some(ticket) => ticket.cut(cx, write).await,
+                None => Ok(write.await),
+            }
+        };
+        let got = watched(cx, watch, Some(limit), write).await;
         fl.sent.wrote(progress.written, progress.flushed);
         let rest = bytes.get(progress.written..).unwrap_or_default();
+        let got = match got {
+            Watched::Done(Err(stopped)) => {
+                return match self.stopped(fl, &stopped).await {
+                    Got::Input(input) => Ok(Some(input)),
+                    _ => Err(()),
+                };
+            }
+            Watched::Done(Ok(done)) => Watched::Done(done),
+            Watched::ClientData => Watched::ClientData,
+            Watched::Gone(gone) => Watched::Gone(gone),
+            Watched::TimedOut => Watched::TimedOut,
+        };
         match got {
             Watched::Done(Err(revoked)) => match self.revoked(fl, &revoked).await {
                 Got::Input(input) => Ok(Some(input)),
