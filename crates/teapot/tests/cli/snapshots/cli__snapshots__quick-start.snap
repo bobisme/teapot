@@ -21,6 +21,9 @@ Commands:
   teapot ca install            Print the steps that make browsers and the system trust the CA
   teapot ca regenerate         Replace the CA with a new one (distrusts the old root)
   teapot ca show               Show the CA: subject, fingerprints, validity and files
+  teapot clients attach        Register as an attached TUI for as long as this request runs
+  teapot clients list          List the attached TUIs and what each has selected
+  teapot clients select        Publish an attached client's selection, for @sel
   teapot config get            Show one setting
   teapot config list           List the settings in config.toml
   teapot config path           Show where config.toml is

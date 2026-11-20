@@ -27,6 +27,7 @@ Global options:
       --dry-run             Show what would change and change nothing
       --raw                 Print captured data unescaped (terminal control sequences included)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
 Resolves the host as the connector does (pinned names first, then the system resolver), then asks the gate's own decision for each address with the port and the canonical name. Allowed when at least one address is allowed, as the connector would connect. When every address is refused it exits 4 with the address, hallpass's refusal code and message verbatim, and the fix. Upper case, a trailing dot and internationalized spellings are read as the gate reads them. Sends no traffic and spends nothing.
 

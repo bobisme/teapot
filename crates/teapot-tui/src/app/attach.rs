@@ -1,4 +1,816 @@
-//! In process or attached: the event stream and command client over the socket,
-//! and publishing this TUI's selection for `@sel`.
+//! In process or attached, the TUI reaches the engine only through its
+//! control socket (plan 10.4).
 //!
-//! Owner: bn-1nb. Stub from bn-1apv (notes/m2-layout.md); nothing is implemented yet.
+//! That is the interface every CLI command uses, so the two modes run the
+//! same code and the CLI can do everything the TUI can.
+//!
+//! The `teapot` binary (`bin/tui.rs`) finds the engine or starts one in its
+//! own process, then gives this module an [`Endpoint`]: the socket and the
+//! engine it must answer as. [`Attachment::start`] then opens:
+//!
+//! - **the registration**: one connection holding `clients attach` open. Its
+//!   first item is this TUI's client ID (`tui-1`); the engine forgets the
+//!   client when that request ends, so a TUI that quits or dies is gone
+//!   from `teapot clients list` at once.
+//! - **the flow stream**: a thread that reloads the view store with the
+//!   newest rows (`flows list`, the [`Snapshot`]) and follows `flows tail
+//!   --since` into the bridge's [`Feed`]. A gap frame from the socket (the
+//!   engine dropped items for this slow reader) reloads the store through
+//!   the snapshot ([`Feed::gap`]); a dropped connection reconnects, reloads
+//!   and follows again from [`Feed::resume_since`].
+//! - **the selection**: [`Selection`], a latest-wins slot a thread publishes
+//!   with `clients select`, so `@sel` names what this TUI has selected.
+//! - **commands**: [`AttachedClient`], a [`CommandClient`] that opens one
+//!   connection per call (an idle connection would be closed by the engine)
+//!   and binds every bare `@sel` to this TUI (`@sel:tui-1`), so a key that
+//!   acts on `@sel` acts on this TUI's selection even with several attached.
+//!
+//! Chosen for bn-1vd's question: both modes use the socket
+//! ([`AttachedClient`]), never `RegistryClient`, because engine handlers
+//! need the engine's reactor and `RegistryClient` polls them on a parking
+//! thread.
+//!
+//! The flow table (bn-3gx) calls [`App::publish_selection`] when its cursor
+//! moves.
+//!
+//! Owner: bn-1nb.
+
+use std::collections::{HashSet, VecDeque};
+use std::io;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use teapot_api::commands::clients::{self as clients_api, Attached};
+use teapot_api::commands::flows::{FlowRow, FlowsListed, FlowsTailArgs, TailGap};
+use teapot_api::registry::{
+    ClientKind, CommandError, Confirmation, Envelope, ItemSink, NoItems, StreamClosed,
+};
+use teapot_api::socket::client::{ClientConfig, ClientError, Connection};
+use teapot_api::socket::dir::ProjectKey;
+use teapot_api::socket::handshake::check_welcome;
+use teapot_api::socket::protocol::Hello;
+
+use super::App;
+use super::client::{Call, CommandClient};
+use crate::bridge::{Feed, Snapshot};
+
+/// How long to wait for the engine to give this TUI its client ID. A hang
+/// guard: the engine answers at once.
+pub const ATTACH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The most rows the store is reloaded with (`flows list` pages of
+/// [`teapot_api::commands::flows::MAX_LIST_LIMIT`]).
+pub const SNAPSHOT_ROWS: usize = 10_000;
+
+/// How long the flow stream waits before it reconnects.
+const RECONNECT: Duration = Duration::from_millis(250);
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The engine to attach to: its socket and who must answer there.
+#[derive(Debug, Clone)]
+pub struct Endpoint {
+    /// The control socket.
+    pub socket: PathBuf,
+    /// The project the engine must serve.
+    pub project: ProjectKey,
+    /// The engine instance (from the lock or the in-process start); a
+    /// different instance answering is refused (`wrong-engine`).
+    pub instance: String,
+}
+
+impl Endpoint {
+    /// A new handshaken connection as the TUI, and a second handle on its
+    /// stream, to shut it down from another thread.
+    ///
+    /// # Errors
+    ///
+    /// Exit 2 when the engine cannot be reached, is busy, or is not the one
+    /// this endpoint names.
+    pub fn dial(&self) -> Result<(Connection, UnixStream), CommandError> {
+        let stream = UnixStream::connect(&self.socket).map_err(|source| {
+            CommandError::from(ClientError::Connect {
+                path: self.socket.clone(),
+                source,
+            })
+        })?;
+        let handle = stream
+            .try_clone()
+            .map_err(|e| CommandError::from(ClientError::Io(e)))?;
+        let hello = Hello::new(ClientKind::Tui, Some(self.project.to_string()));
+        let conn = Connection::handshake(stream, &self.socket, &hello, &ClientConfig::default())
+            .map_err(CommandError::from)?;
+        check_welcome(conn.welcome(), &self.project, Some(&self.instance))
+            .map_err(|e| CommandError::from(ClientError::Handshake(e)))?;
+        Ok((conn, handle))
+    }
+
+    /// Runs one call on a new connection.
+    ///
+    /// # Errors
+    ///
+    /// The command's error, or the connection's (exit 2).
+    pub fn call(
+        &self,
+        command: &str,
+        args: &Value,
+        confirmation: Confirmation,
+        items: &mut dyn ItemSink,
+    ) -> Result<Envelope, CommandError> {
+        let (mut conn, _handle) = self.dial()?;
+        conn.call(command, args, confirmation, items)
+    }
+}
+
+/// The store's [`Snapshot`] over the socket: the newest rows by `flows list`.
+#[derive(Debug, Clone)]
+pub struct SocketSnapshot {
+    endpoint: Endpoint,
+    filter: Option<TailFilter>,
+}
+
+impl SocketSnapshot {
+    /// Reads every flow through `endpoint`.
+    #[must_use]
+    pub const fn new(endpoint: Endpoint) -> Self {
+        Self {
+            endpoint,
+            filter: None,
+        }
+    }
+
+    /// Reads the flows that match `filter`'s text at the time of each read.
+    #[must_use]
+    pub const fn filtered(endpoint: Endpoint, filter: TailFilter) -> Self {
+        Self {
+            endpoint,
+            filter: Some(filter),
+        }
+    }
+
+    fn terms(&self) -> Vec<String> {
+        self.filter
+            .as_ref()
+            .map_or_else(Vec::new, TailFilter::terms)
+    }
+}
+
+impl Snapshot for SocketSnapshot {
+    fn newest(&self, limit: usize) -> Result<Vec<FlowRow>, CommandError> {
+        let want = limit.min(SNAPSHOT_ROWS);
+        let page = teapot_api::commands::flows::MAX_LIST_LIMIT;
+        let mut rows: Vec<FlowRow> = Vec::new();
+        let mut after: Option<String> = None;
+        let filter = self.terms();
+        while rows.len() < want {
+            let envelope = self.endpoint.call(
+                "flows.list",
+                &json!({"limit": page, "order": "newest", "after": after, "filter": filter}),
+                Confirmation::None,
+                &mut NoItems,
+            )?;
+            let listed: FlowsListed = serde_json::from_value(envelope.value)
+                .map_err(|e| CommandError::system("malformed-reply", format!("flows list: {e}")))?;
+            let FlowsListed::Rows(mut got) = listed else {
+                break;
+            };
+            got.truncate(want - rows.len());
+            rows.append(&mut got);
+            after = envelope
+                .advice
+                .iter()
+                .find(|a| a.kind == "next-page")
+                .and_then(|a| a.message.strip_prefix("after "))
+                .map(str::to_owned);
+            if after.is_none() {
+                break;
+            }
+        }
+        rows.reverse();
+        Ok(rows)
+    }
+}
+
+/// The TUI's command client: one connection per call, `@sel` bound to this
+/// TUI. See the module docs.
+#[derive(Debug, Clone)]
+pub struct AttachedClient {
+    endpoint: Endpoint,
+    client: String,
+}
+
+impl AttachedClient {
+    /// Commands through `endpoint`, as client `client`.
+    #[must_use]
+    pub const fn new(endpoint: Endpoint, client: String) -> Self {
+        Self { endpoint, client }
+    }
+}
+
+impl CommandClient for AttachedClient {
+    fn invoke(
+        &mut self,
+        call: &Call,
+        items: &mut (dyn ItemSink + Send),
+    ) -> Result<Envelope, CommandError> {
+        let mut args = call.args.clone();
+        clients_api::bind_selection(&mut args, &self.client);
+        self.endpoint
+            .call(&call.command, &args, call.confirmation, items)
+    }
+}
+
+#[derive(Debug, Default)]
+struct SelSlot {
+    flow: Option<u64>,
+    /// Bumped by every change.
+    version: u64,
+    /// The version the engine has.
+    published: u64,
+    closed: bool,
+}
+
+#[derive(Debug, Default)]
+struct SelShared {
+    slot: Mutex<SelSlot>,
+    changed: Condvar,
+}
+
+/// This TUI's selection, as `@sel` sees it: set it whenever the selected
+/// flow changes; a thread publishes the latest value (`clients select`),
+/// never blocking the caller. Cheap to clone.
+#[derive(Debug, Clone, Default)]
+pub struct Selection {
+    shared: Arc<SelShared>,
+}
+
+impl Selection {
+    /// Sets the selected flow (`None`: nothing selected).
+    pub fn set(&self, flow: Option<u64>) {
+        let mut slot = lock(&self.shared.slot);
+        if slot.flow == flow && slot.version > 0 {
+            return;
+        }
+        slot.flow = flow;
+        slot.version += 1;
+        drop(slot);
+        self.shared.changed.notify_all();
+    }
+
+    /// The selected flow.
+    #[must_use]
+    pub fn get(&self) -> Option<u64> {
+        lock(&self.shared.slot).flow
+    }
+
+    /// Waits up to `timeout` for the engine to have the latest value; true
+    /// when it has.
+    #[must_use]
+    pub fn wait_published(&self, timeout: Duration) -> bool {
+        let (slot, _) = self
+            .shared
+            .changed
+            .wait_timeout_while(lock(&self.shared.slot), timeout, |s| {
+                s.published != s.version && !s.closed
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        slot.published == slot.version
+    }
+
+    fn close(&self) {
+        lock(&self.shared.slot).closed = true;
+        self.shared.changed.notify_all();
+    }
+
+    /// The publishing thread's loop.
+    fn publish_loop(&self, endpoint: &Endpoint, client: &str) {
+        loop {
+            let (flow, version) = {
+                let slot = self
+                    .shared
+                    .changed
+                    .wait_while(lock(&self.shared.slot), |s| {
+                        s.version == s.published && !s.closed
+                    })
+                    .unwrap_or_else(PoisonError::into_inner);
+                if slot.closed {
+                    return;
+                }
+                (slot.flow, slot.version)
+            };
+            let sent = endpoint.call(
+                clients_api::SELECT,
+                &json!({"id": client, "flow": flow}),
+                Confirmation::None,
+                &mut NoItems,
+            );
+            if let Err(e) = &sent {
+                tracing::warn!(error = %e, "the selection was not published");
+            }
+            let mut slot = lock(&self.shared.slot);
+            slot.published = slot.published.max(version);
+            drop(slot);
+            self.shared.changed.notify_all();
+        }
+    }
+}
+
+/// Shuts a connection's stream down from another thread, so the thread
+/// blocked reading it returns. Once pulled, a stream set later is shut down
+/// at once.
+#[derive(Debug, Default)]
+struct Plug(Mutex<(Option<UnixStream>, bool)>);
+
+impl Plug {
+    fn set(&self, stream: UnixStream) {
+        let mut plug = lock(&self.0);
+        if plug.1 {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        } else {
+            plug.0 = Some(stream);
+        }
+    }
+
+    fn pull(&self) {
+        let mut plug = lock(&self.0);
+        plug.1 = true;
+        if let Some(s) = plug.0.take() {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+impl Plug {
+    /// Shuts the current stream down without refusing the next one: the
+    /// thread reading it starts over.
+    fn kick(&self) {
+        let stream = lock(&self.0).0.take();
+        if let Some(s) = stream {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+/// The filter the flow stream follows (the filter bar's applied text).
+///
+/// Setting a new one restarts `flows tail` and reloads the store with that
+/// filter, so rows that arrive later match it too. Cheap to clone.
+#[derive(Debug, Clone)]
+pub struct TailFilter {
+    text: Arc<Mutex<Option<String>>>,
+    restart: Arc<AtomicBool>,
+    plug: Arc<Plug>,
+}
+
+impl TailFilter {
+    /// Follows `text` from now on (`None` or empty: every flow). The same
+    /// text again changes nothing.
+    pub fn set(&self, text: Option<String>) {
+        let text = text.filter(|t| !t.trim().is_empty());
+        {
+            let mut now = lock(&self.text);
+            if *now == text {
+                return;
+            }
+            *now = text;
+        }
+        self.restart.store(true, Ordering::Relaxed);
+        self.plug.kick();
+    }
+
+    /// The text followed now.
+    #[must_use]
+    pub fn get(&self) -> Option<String> {
+        lock(&self.text).clone()
+    }
+
+    /// The `filter` argument of `flows list` and `flows tail`.
+    fn terms(&self) -> Vec<String> {
+        self.get().into_iter().collect()
+    }
+}
+
+/// The first item of `clients attach` goes to the starter; later ones are
+/// not expected and are dropped.
+struct FirstItem(Option<mpsc::Sender<Value>>);
+
+impl ItemSink for FirstItem {
+    fn send(&mut self, item: Value) -> Result<(), StreamClosed> {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(item);
+        }
+        Ok(())
+    }
+}
+
+/// Flow IDs already in the view store, so a reload and the tail never put a
+/// flow there twice. Bounded: the oldest are forgotten first.
+#[derive(Debug, Default)]
+struct Seen {
+    ids: HashSet<u64>,
+    order: VecDeque<u64>,
+}
+
+/// The most IDs [`Seen`] keeps.
+const SEEN_MAX: usize = 2 * SNAPSHOT_ROWS;
+
+impl Seen {
+    fn reset(&mut self, rows: &[FlowRow]) {
+        self.ids.clear();
+        self.order.clear();
+        for row in rows {
+            self.insert(row.id);
+        }
+    }
+
+    /// True when `id` was not there.
+    fn insert(&mut self, id: u64) -> bool {
+        if !self.ids.insert(id) {
+            return false;
+        }
+        self.order.push_back(id);
+        if self.order.len() > SEEN_MAX
+            && let Some(old) = self.order.pop_front()
+        {
+            self.ids.remove(&old);
+        }
+        true
+    }
+}
+
+type SharedSeen = Arc<Mutex<Seen>>;
+
+/// The snapshot the feed reloads through on a gap: [`SocketSnapshot`],
+/// remembering what it loaded.
+struct TrackedSnapshot {
+    inner: SocketSnapshot,
+    seen: SharedSeen,
+}
+
+impl Snapshot for TrackedSnapshot {
+    fn newest(&self, limit: usize) -> Result<Vec<FlowRow>, CommandError> {
+        let rows = self.inner.newest(limit)?;
+        lock(&self.seen).reset(&rows);
+        Ok(rows)
+    }
+}
+
+/// Reloads the store from the engine, with no flow item committed in
+/// between (the tail's sink waits for the lock).
+fn reconcile(
+    feed: &Feed,
+    snapshot: &SocketSnapshot,
+    seen: &Mutex<Seen>,
+) -> Result<(), CommandError> {
+    let mut seen = lock(seen);
+    let rows = snapshot.newest(SNAPSHOT_ROWS)?;
+    seen.reset(&rows);
+    feed.replace(rows);
+    drop(seen);
+    Ok(())
+}
+
+/// The flow stream's sink: the feed, skipping flows already in the store.
+/// Flows finish, and so arrive, in any order of ID.
+struct Follow {
+    feed: Feed,
+    seen: SharedSeen,
+}
+
+impl ItemSink for Follow {
+    fn send(&mut self, item: Value) -> Result<(), StreamClosed> {
+        let flow = (item.get("item").and_then(Value::as_str) == Some("flow"))
+            .then(|| item.get("id").and_then(Value::as_u64))
+            .flatten();
+        let Some(id) = flow else {
+            // A gap item reloads through the snapshot, which takes the lock.
+            return self.feed.send(item);
+        };
+        let mut seen = lock(&self.seen);
+        if !seen.insert(id) {
+            drop(seen);
+            return if self.feed.is_closed() {
+                Err(StreamClosed)
+            } else {
+                Ok(())
+            };
+        }
+        let sent = self.feed.send(item);
+        drop(seen);
+        sent
+    }
+}
+
+/// One TUI attached to an engine. Dropping it detaches: the registration
+/// and the flow stream end and their threads are joined.
+#[derive(Debug)]
+pub struct Attachment {
+    endpoint: Endpoint,
+    client: String,
+    selection: Selection,
+    filter: TailFilter,
+    stop: Arc<AtomicBool>,
+    feed: Feed,
+    plugs: [Arc<Plug>; 2],
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Attachment {
+    /// Registers with the engine at `endpoint` and starts following its
+    /// flows into `feed` (its snapshot is set here).
+    ///
+    /// # Errors
+    ///
+    /// The engine cannot be reached, refused the registration, or did not
+    /// give a client ID within [`ATTACH_TIMEOUT`].
+    pub fn start(endpoint: Endpoint, feed: Feed) -> Result<Self, CommandError> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let plugs = [Arc::new(Plug::default()), Arc::new(Plug::default())];
+        let mut threads = Vec::new();
+
+        // The registration.
+        let (mut conn, handle) = endpoint.dial()?;
+        plugs[0].set(handle);
+        let (tx, rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel::<Result<Envelope, CommandError>>();
+        threads.push(spawn("teapot-tui-attach", move || {
+            let result = conn.call(
+                clients_api::ATTACH,
+                &json!({}),
+                Confirmation::None,
+                &mut FirstItem(Some(tx)),
+            );
+            let _ = done_tx.send(result);
+        })?);
+        let first = rx.recv_timeout(ATTACH_TIMEOUT).map_err(|_| {
+            plugs[0].pull();
+            match done_rx.try_recv() {
+                Ok(Err(e)) => e,
+                _ => CommandError::system(
+                    "attach-failed",
+                    "the engine did not give this TUI a client ID",
+                )
+                .with_fix("teapot proxy status"),
+            }
+        })?;
+        let client = serde_json::from_value::<Attached>(first)
+            .map_err(|e| CommandError::system("malformed-reply", format!("clients attach: {e}")))?
+            .client;
+
+        // The selection.
+        let selection = Selection::default();
+        {
+            let (selection, endpoint, client) =
+                (selection.clone(), endpoint.clone(), client.clone());
+            threads.push(spawn("teapot-tui-selection", move || {
+                selection.publish_loop(&endpoint, &client);
+            })?);
+        }
+
+        // The flows, under the applied filter.
+        let filter = TailFilter {
+            text: Arc::default(),
+            restart: Arc::default(),
+            plug: Arc::clone(&plugs[1]),
+        };
+        let seen = SharedSeen::default();
+        feed.set_snapshot(TrackedSnapshot {
+            inner: SocketSnapshot::filtered(endpoint.clone(), filter.clone()),
+            seen: Arc::clone(&seen),
+        });
+        {
+            let (endpoint, feed, stop, filter) = (
+                endpoint.clone(),
+                feed.clone(),
+                Arc::clone(&stop),
+                filter.clone(),
+            );
+            threads.push(spawn("teapot-tui-flows", move || {
+                follow(&endpoint, &feed, &stop, &filter, &seen);
+            })?);
+        }
+        tracing::info!(client = %client, socket = %endpoint.socket.display(), "attached");
+        Ok(Self {
+            endpoint,
+            client,
+            selection,
+            filter,
+            stop,
+            feed,
+            plugs,
+            threads,
+        })
+    }
+
+    /// This TUI's client ID (`tui-1`).
+    #[must_use]
+    pub fn client(&self) -> &str {
+        &self.client
+    }
+
+    /// The engine this TUI is attached to.
+    #[must_use]
+    pub const fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+
+    /// The selection handle `@sel` reads.
+    #[must_use]
+    pub fn selection(&self) -> Selection {
+        self.selection.clone()
+    }
+
+    /// The filter the flow stream follows; [`App::follow_filter`] keeps it
+    /// equal to the filter bar's applied filter.
+    #[must_use]
+    pub fn tail_filter(&self) -> TailFilter {
+        self.filter.clone()
+    }
+
+    /// The command client for keys, the palette and the `:` line.
+    #[must_use]
+    pub fn command_client(&self) -> AttachedClient {
+        AttachedClient::new(self.endpoint.clone(), self.client.clone())
+    }
+
+    /// Detaches now (as dropping does).
+    pub fn detach(self) {
+        drop(self);
+    }
+}
+
+impl Drop for Attachment {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.feed.close();
+        self.selection.close();
+        for plug in &self.plugs {
+            plug.pull();
+        }
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> Result<JoinHandle<()>, CommandError> {
+    thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(f)
+        .map_err(|e: io::Error| CommandError::system("thread-failed", e.to_string()))
+}
+
+/// The flow stream: reload, follow, and on any end reconnect, until
+/// stopped.
+fn follow(
+    endpoint: &Endpoint,
+    feed: &Feed,
+    stop: &Arc<AtomicBool>,
+    filter: &TailFilter,
+    seen: &SharedSeen,
+) {
+    let snapshot = SocketSnapshot::filtered(endpoint.clone(), filter.clone());
+    let mut warned = false;
+    while !stop.load(Ordering::Relaxed) && !feed.is_closed() {
+        filter.restart.store(false, Ordering::Relaxed);
+        match follow_once(endpoint, feed, &snapshot, &filter.plug, stop, seen) {
+            Ok(()) => warned = false,
+            Err(e) => {
+                if !warned {
+                    tracing::warn!(error = %e, "the flow stream from the engine ended; reconnecting");
+                    warned = true;
+                }
+            }
+        }
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        // A new filter starts over at once; anything else waits a little.
+        if !filter.restart.load(Ordering::Relaxed) {
+            thread::sleep(RECONNECT);
+        }
+    }
+}
+
+/// How long after a (re)connect the store is reloaded once more. A flow
+/// that finished just before the tail subscribed, and that the store
+/// writer had not committed when the tail read the store, is in neither
+/// (the engine's `flows tail --since` misses it); a reload after the
+/// writer's batch window (50 ms by default) has it.
+const RECONCILE_AFTER: Duration = Duration::from_secs(1);
+
+fn follow_once(
+    endpoint: &Endpoint,
+    feed: &Feed,
+    snapshot: &SocketSnapshot,
+    plug: &Plug,
+    stop: &Arc<AtomicBool>,
+    seen: &SharedSeen,
+) -> Result<(), CommandError> {
+    let (mut conn, handle) = endpoint.dial()?;
+    plug.set(handle);
+    // What is stored now, then everything after it; then once more, late.
+    reconcile(feed, snapshot, seen)?;
+    {
+        let (feed, snapshot, stop, seen) = (
+            feed.clone(),
+            snapshot.clone(),
+            Arc::clone(stop),
+            Arc::clone(seen),
+        );
+        let _late = thread::Builder::new()
+            .name("teapot-tui-reconcile".to_owned())
+            .spawn(move || {
+                thread::sleep(RECONCILE_AFTER);
+                if !stop.load(Ordering::Relaxed)
+                    && !feed.is_closed()
+                    && let Err(e) = reconcile(&feed, &snapshot, &seen)
+                {
+                    tracing::warn!(error = %e, "the flow view was not reloaded");
+                }
+            });
+    }
+    let args = FlowsTailArgs {
+        filter: snapshot.terms(),
+        since: Some(feed.resume_since().unwrap_or(0).to_string()),
+        recover: true,
+        ..FlowsTailArgs::default()
+    };
+    let args =
+        serde_json::to_value(&args).map_err(|e| CommandError::system("internal", e.to_string()))?;
+    let gap_feed = feed.clone();
+    let mut on_gap = move |dropped: u64| {
+        gap_feed.gap(&TailGap {
+            missed: dropped,
+            first: None,
+            last: None,
+            command: None,
+        });
+    };
+    let mut sink = Follow {
+        feed: feed.clone(),
+        seen: Arc::clone(seen),
+    };
+    let result = conn.invoke_observing(
+        "flows.tail",
+        &args,
+        Confirmation::None,
+        &mut sink,
+        &mut on_gap,
+    );
+    match result {
+        Ok(Ok(_)) | Err(ClientError::StreamClosed) => Ok(()),
+        Ok(Err(e)) => Err(e),
+        Err(e) => Err(e.into()),
+    }
+}
+
+impl App {
+    /// bn-1nb: `@sel` follows `selection` from now on.
+    #[must_use]
+    pub fn with_selection(mut self, selection: Selection) -> Self {
+        self.selection = Some(selection);
+        self
+    }
+
+    /// bn-1nb: the flow stream follows the filter bar's applied filter
+    /// through `filter` ([`Attachment::tail_filter`]).
+    #[must_use]
+    pub fn with_tail_filter(mut self, filter: TailFilter) -> Self {
+        filter.set(self.filter().applied().map(|a| a.text));
+        self.tail_filter = Some((filter, self.filter().generation()));
+        self
+    }
+
+    /// bn-1nb: when the filter bar applied a new filter (its generation
+    /// changed), the flow stream restarts `flows tail` with its text, or
+    /// with no filter when none is applied. `App::update` calls it after
+    /// every message; it never blocks.
+    pub fn follow_filter(&mut self) {
+        let generation = self.filter().generation();
+        let applied = self.filter().applied().map(|a| a.text);
+        if let Some((filter, followed)) = &mut self.tail_filter
+            && *followed != generation
+        {
+            *followed = generation;
+            filter.set(applied);
+        }
+    }
+
+    /// bn-1nb: the flow with the cursor is now `flow`: what `@sel` means
+    /// for this TUI. The flow table (bn-3gx) calls it when its cursor
+    /// moves; it never blocks.
+    pub fn publish_selection(&self, flow: Option<u64>) {
+        if let Some(selection) = &self.selection {
+            selection.set(flow);
+        }
+    }
+}

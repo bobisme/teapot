@@ -30,6 +30,7 @@ Global options:
       --dry-run             Show what would change and change nothing
       --raw                 Print captured data unescaped (terminal control sequences included)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
 Starts the engine for the project: the proxy listener, the store writer and the control socket other teapot commands reach it on. In the foreground it runs until SIGINT or SIGTERM (a second one exits at once) or `teapot proxy stop`; with --detach it runs in the background and the command returns once it answers. If an engine already runs for the project, the command returns that one and starts nothing; asking for different settings than it runs with is refused. With a pass attached it runs under playpen when playpen is installed and `playpen doctor` passes (--no-enforce opts out). The policy of an engine started with a pass or --lock-policy is locked until it stops.
 

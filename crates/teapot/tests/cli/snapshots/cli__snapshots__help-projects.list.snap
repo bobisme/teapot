@@ -23,6 +23,7 @@ Global options:
       --dry-run             Show what would change and change nothing
       --raw                 Print captured data unescaped (terminal control sequences included)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
 Lists the project for the current directory (or --project) and every project under the user data directory (the default scratch project lives there). Projects elsewhere are found by their directory, not listed.
 

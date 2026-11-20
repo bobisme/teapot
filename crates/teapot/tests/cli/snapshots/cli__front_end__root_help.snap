@@ -9,6 +9,7 @@ Usage: teapot [OPTIONS] <COMMAND>
 Commands:
   browser   Launch a browser that uses the proxy and trusts the CA
   ca        export, install, regenerate, show
+  clients   attach, list, select
   config    get, list, path, reload, set, unset
   decode    Decode text, detecting the encoding unless told
   doctor    Check the installation and say what is wrong
@@ -45,6 +46,7 @@ Global options:
       --dry-run             Show what would change and change nothing
       --raw                 Print captured data unescaped (terminal control sequences included)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
 Run `teapot <command> --help` for arguments, examples and an agent workflow.
 Output: pretty at a terminal, text otherwise; --json prints the JSON envelope

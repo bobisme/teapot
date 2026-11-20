@@ -26,6 +26,7 @@ Global options:
       --dry-run             Show what would change and change nothing
       --raw                 Print captured data unescaped (terminal control sequences included)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
 A key that is valid but not set reports `set: false` and a null value. A key that no section has is an error that names the nearest valid key.
 

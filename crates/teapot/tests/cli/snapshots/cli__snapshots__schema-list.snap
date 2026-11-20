@@ -420,6 +420,30 @@ expression: pretty(&listing)
       "name": "flows.values",
       "streaming": false,
       "summary": "List the distinct tags, sessions or hosts"
+    },
+    {
+      "command": "clients attach",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "clients.attach",
+      "streaming": true,
+      "summary": "Register as an attached TUI for as long as this request runs"
+    },
+    {
+      "command": "clients select",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "clients.select",
+      "streaming": false,
+      "summary": "Publish an attached client's selection, for @sel"
+    },
+    {
+      "command": "clients list",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "clients.list",
+      "streaming": false,
+      "summary": "List the attached TUIs and what each has selected"
     }
   ]
 }

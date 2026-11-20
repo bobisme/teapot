@@ -9,6 +9,12 @@
 //! the id it resolved to (plan 5.1); [`resolve`] does that against the
 //! database. `@sel` is the TUI's selection: only the engine, which knows the
 //! attached TUIs, can resolve it, so [`resolve`] refuses it.
+//!
+//! bn-1nb: `@sel:<client>` is the selection of one attached client
+//! (`tui-2`), what the CLI's `--client` and a TUI's own commands send. It
+//! parses as [`Selector::Selection`] too; the engine rewrites both forms to
+//! a flow id before a handler sees them
+//! (`teapot_engine::commands::clients`).
 
 use std::fmt;
 use std::str::FromStr;
@@ -82,6 +88,15 @@ impl FromStr for Selector {
         match text {
             "@last" => Ok(Self::Back(1)),
             "@sel" => Ok(Self::Selection),
+            // bn-1nb: `@sel:<client>`, the client as `clients list` names it.
+            _ if text.strip_prefix("@sel:").is_some_and(|c| {
+                !c.is_empty()
+                    && c.len() <= 32
+                    && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            }) =>
+            {
+                Ok(Self::Selection)
+            }
             _ => {
                 if let Some(n) = text.strip_prefix("@-") {
                     if !digits(n) {
@@ -161,6 +176,8 @@ mod tests {
             assert_eq!(sel.to_string(), text);
         }
         assert_eq!("@-1".parse::<Selector>(), Ok(Selector::Back(1)));
+        // bn-1nb: one client's selection.
+        assert_eq!("@sel:tui-2".parse::<Selector>(), Ok(Selector::Selection));
         for bad in [
             "",
             "0",
@@ -175,6 +192,8 @@ mod tests {
             " 1",
             "@",
             "99999999999999999999999",
+            "@sel:",
+            "@sel:a b",
         ] {
             assert!(bad.parse::<Selector>().is_err(), "{bad:?}");
         }

@@ -405,6 +405,14 @@ const STRUCTURAL_ONLY: &[(&str, &str)] = &[
     // bn-2p7: flows import.
     // bn-pfv: flows tag|note|delete.
     // bn-1nb: clients (provisional).
+    (
+        "clients.attach",
+        "succeeds only on a running engine and runs until the connection closes; tests/sel.rs and sim-tests/attach.rs drive it",
+    ),
+    (
+        "clients.select",
+        "succeeds only for a client attached to a running engine; tests/sel.rs drives it",
+    ),
 ];
 
 impl Validated {
@@ -595,6 +603,7 @@ fn real_output_validates_against_the_published_schema() {
     seen.case(&lab, &["flows", "delete", "1"], &[1]);
     seen.case(&lab, &["flows", "delete", "3", "--yes"], &[0]);
     // bn-1nb: clients (provisional).
+    seen.case(&lab, &["clients", "list"], &[0]);
 
     // Which commands were checked how.
     let infos = infos();
@@ -666,6 +675,14 @@ const NOT_RUN: &[(&str, &str)] = &[
     // bn-2p7: flows import.
     // bn-pfv: flows tag|note|delete.
     // bn-1nb: clients (provisional).
+    (
+        "clients.attach",
+        "holds a registration open on a running engine (tests/sel.rs, sim-tests/attach.rs)",
+    ),
+    (
+        "clients.select",
+        "needs a running engine and an attached TUI (tests/sel.rs)",
+    ),
 ];
 
 /// Examples that exit with something other than 0 in a scratch project, and
@@ -1022,6 +1039,15 @@ const NO_CAPTURED: &[(&str, &str)] = &[
     ("flows.note", "the note the caller typed, and the flow ID"),
     ("flows.delete", "flow IDs and counts"),
     // bn-1nb: clients (provisional).
+    ("clients.attach", "the client ID the engine gave out"),
+    (
+        "clients.select",
+        "the client ID and flow ID the caller typed",
+    ),
+    (
+        "clients.list",
+        "client IDs, flow IDs and times from the engine",
+    ),
 ];
 
 #[test]

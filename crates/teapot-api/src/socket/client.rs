@@ -232,10 +232,30 @@ impl Connection {
         confirmation: Confirmation,
         items: &mut dyn ItemSink,
     ) -> Result<Result<Envelope, CommandError>, ClientError> {
+        self.invoke_observing(command, args, confirmation, items, &mut |_| {})
+    }
+
+    /// bn-1nb: [`Connection::invoke`], also telling `on_gap` about each gap
+    /// frame as it arrives (how many items the engine dropped for this slow
+    /// client), not only in the final `stream-gap` warning. A stream that
+    /// runs until the connection drops (`flows tail`) has no final result,
+    /// so this is the only way its reader learns it missed items.
+    ///
+    /// # Errors
+    ///
+    /// As [`Connection::invoke`].
+    pub fn invoke_observing(
+        &mut self,
+        command: &str,
+        args: &Value,
+        confirmation: Confirmation,
+        items: &mut dyn ItemSink,
+        on_gap: &mut dyn FnMut(u64),
+    ) -> Result<Result<Envelope, CommandError>, ClientError> {
         if self.broken {
             return Err(ClientError::Closed);
         }
-        let result = self.invoke_inner(command, args, confirmation, items);
+        let result = self.invoke_inner(command, args, confirmation, items, on_gap);
         if result.is_err() {
             self.broken = true;
             let _ = self.stream.shutdown(std::net::Shutdown::Both);
@@ -265,6 +285,7 @@ impl Connection {
         args: &Value,
         confirmation: Confirmation,
         items: &mut dyn ItemSink,
+        on_gap: &mut dyn FnMut(u64),
     ) -> Result<Result<Envelope, CommandError>, ClientError> {
         let id = self.next_id;
         self.next_id += 1;
@@ -291,6 +312,7 @@ impl Connection {
                     dropped: n,
                 } if got == id => {
                     dropped = dropped.saturating_add(n);
+                    on_gap(n);
                 }
                 ServerFrame::Done {
                     id: got,

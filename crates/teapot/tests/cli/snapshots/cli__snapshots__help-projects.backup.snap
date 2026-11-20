@@ -26,6 +26,7 @@ Global options:
       --dry-run             Show what would change and change nothing
       --raw                 Print captured data unescaped (terminal control sequences included)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
 Takes a consistent database snapshot (copying project.db alone could miss committed data still in the WAL) and the blobs it refers to, while an engine may be running. The result is a project directory that opens like any other. The destination must be a new or empty directory outside the project; anything else is refused and nothing is created.
 

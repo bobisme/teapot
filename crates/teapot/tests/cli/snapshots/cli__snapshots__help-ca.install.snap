@@ -24,6 +24,7 @@ Global options:
       --dry-run             Show what would change and change nothing
       --raw                 Print captured data unescaped (terminal control sequences included)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
 Prints the exact commands that add the CA root to the trust stores of this platform: Linux NSS databases (Chromium, Chrome, Firefox) and the distribution bundle, or the macOS keychains. It runs nothing and changes nothing: trust stores are user and system configuration, so you run the commands you want. Steps that need administrator rights say so. teapot never runs `sudo`.
 

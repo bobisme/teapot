@@ -23,6 +23,7 @@ Global options:
       --dry-run             Show what would change and change nothing
       --raw                 Print captured data unescaped (terminal control sequences included)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
 Resolves each `names` entry and `hostname` of the attached pass and lists the names whose address the pass lists, each with the `hosts add` command that pins it. It never pins anything: you confirm each pin by running its command. The pass's text never decides what a name means; a name is offered only when the system resolver returns an address the pass lists. Read-only.
 

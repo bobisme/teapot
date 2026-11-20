@@ -23,6 +23,7 @@ Global options:
       --dry-run             Show what would change and change nothing
       --raw                 Print captured data unescaped (terminal control sequences included)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
 Cancels every replay, send, edited intercept resume, rule-originated request and job in flight before its next byte is written: a request already partly written is cut, its flow marked interrupted with the reason and never retried. It is one-shot: traffic the browser or another client sends through the proxy keeps flowing under pass.relay, and new commands are accepted at once without `teapot resume`. It only narrows, so it asks for no confirmation. Exit 0, also when nothing was running or no engine runs. The stop is in the audit log and in `teapot proxy status`.
 

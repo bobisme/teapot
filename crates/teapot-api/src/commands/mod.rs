@@ -117,6 +117,9 @@ pub const ALL: &[Describe] = &[
     // bn-24ts: flows values.
     CommandInfo::of::<flows_values::FlowsValues>,
     // bn-1nb: clients (provisional).
+    CommandInfo::of_streaming::<clients::ClientsAttach>,
+    CommandInfo::of::<clients::ClientsSelect>,
+    CommandInfo::of::<clients::ClientsList>,
 ];
 
 /// The descriptions of every public command.

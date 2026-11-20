@@ -27,6 +27,7 @@ Global options:
       --dry-run             Show what would change and change nothing
       --raw                 Print captured data unescaped (terminal control sequences included)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
 Deletes the flows <target> names, with their messages, tags, notes and search-index rows, in one transaction; then removes the blobs no flow refers to any more, so the bodies leave the disk (a body another flow shares stays). This loses evidence: `projects backup` first. Destructive level 2: off a terminal it needs --yes, and without it exits 1 and deletes nothing. --dry-run lists what would go. Refused, with nothing deleted, when a named flow is still being captured or sits in the intercept queue. Recorded in the audit log. Works with or without a running engine; with one, the store writer does the deleting.
 

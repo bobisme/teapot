@@ -50,7 +50,7 @@ pub use command::{
 };
 pub use envelope::{Advice, AdviceLevel, Envelope, EnvelopeError, GateFailed, Reply};
 pub use error::{CommandError, ErrorBody, ErrorClass, Exit, Failure, RegistryError, reason};
-pub use middleware::{Invocation, Middleware, Outcome};
+pub use middleware::{Invocation, Middleware, Outcome, Prepare, Prepared};
 pub use schema::{ArgKind, ArgSpec, CommandInfo, CommandSchema, ValueType, error_schema};
 
 /// Which front end a request came from.
@@ -159,6 +159,8 @@ struct Entry<C> {
 pub struct Registry<C> {
     commands: BTreeMap<&'static str, Entry<C>>,
     middleware: Vec<Box<dyn Middleware>>,
+    // bn-1nb: the argument hook (`@sel`).
+    prepare: Option<Box<dyn Prepare>>,
 }
 
 impl<C> Default for Registry<C> {
@@ -166,6 +168,7 @@ impl<C> Default for Registry<C> {
         Self {
             commands: BTreeMap::new(),
             middleware: Vec::new(),
+            prepare: None,
         }
     }
 }
@@ -175,6 +178,7 @@ impl<C> std::fmt::Debug for Registry<C> {
         f.debug_struct("Registry")
             .field("commands", &self.commands.keys().collect::<Vec<_>>())
             .field("middleware", &self.middleware.len())
+            .field("prepare", &self.prepare.is_some())
             .finish()
     }
 }
@@ -229,6 +233,12 @@ impl<C: Sync + 'static> Registry<C> {
         self.middleware.push(Box::new(middleware));
     }
 
+    /// bn-1nb: sets the hook that may rewrite arguments before every
+    /// invocation (see [`middleware`]).
+    pub fn set_prepare(&mut self, prepare: impl Prepare + 'static) {
+        self.prepare = Some(Box::new(prepare));
+    }
+
     /// One command's description.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&CommandInfo> {
@@ -250,6 +260,35 @@ impl<C: Sync + 'static> Registry<C> {
     /// not parse, or a missing `--yes`; exit 4 for a refusal by middleware or
     /// a missing human confirmation; whatever the handler returned otherwise.
     pub async fn invoke(
+        &self,
+        ctx: &C,
+        request: &Request,
+        items: &mut (dyn ItemSink + Send),
+    ) -> Result<Envelope, CommandError> {
+        // bn-1nb: `@sel` and the like, resolved once, before anything else.
+        let prepared = match &self.prepare {
+            Some(hook) => hook.prepare(request)?,
+            None => None,
+        };
+        let (rewritten, advice) = match prepared {
+            Some(p) => (
+                Some(Request {
+                    args: p.args,
+                    ..request.clone()
+                }),
+                p.advice,
+            ),
+            None => (None, Vec::new()),
+        };
+        let request = rewritten.as_ref().unwrap_or(request);
+        let mut result = self.invoke_prepared(ctx, request, items).await;
+        if let Ok(envelope) = &mut result {
+            envelope.advice.extend(advice);
+        }
+        result
+    }
+
+    async fn invoke_prepared(
         &self,
         ctx: &C,
         request: &Request,

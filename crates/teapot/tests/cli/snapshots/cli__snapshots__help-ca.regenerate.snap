@@ -23,6 +23,7 @@ Global options:
       --dry-run             Show what would change and change nothing
       --raw                 Print captured data unescaped (terminal control sequences included)
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
 Creates a new root key and certificate and replaces the old ones. EVERY browser profile, device and tool that trusted the old root stops trusting teapot's certificates until it trusts the new one (`teapot ca install`), and the old key is gone. Use it when the key may have leaked or the root has expired. A running engine switches to the new root at once; certificates it minted before no longer match it. Needs `--yes` when not interactive; `--dry-run` shows what would be replaced.
 
