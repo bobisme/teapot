@@ -25,7 +25,7 @@
 //! **Values are always bound parameters** (`?N`), never written into the
 //! statement: filter text is hostile input. The statement text is made only of
 //! the fixed fragments in this file. FTS5 query strings are built with
-//! [`crate::index::fts_phrase`] (quoted, quotes doubled) and bound too.
+//! [`crate::index::fts_match`] (its trigrams quoted and joined by `AND`, quotes doubled) and bound too.
 //!
 //! # What each term compiles to
 //!
@@ -48,7 +48,7 @@
 //! | `is:tls` | `https` sure; TLS facts in the connection JSON maybe | a hostile JSON shape is decided by the evaluator |
 //! | `has:response/body` | `messages` rows: exact | |
 //! | `tag:`, `session:` | `flow_tags` / `session` with `LIKE`: exact (whole value, ASCII case folded) | |
-//! | bare word, `body:` text | FTS5 (`flow_text`, `body_text`): exact on covered flows | not covered ([`crate::index::NOT_COVERED_SQL`]; for the URL and header half of a bare word only the backlog, [`crate::index::BACKLOG_SQL`]), needles of 1-2 characters or over 1,024 bytes, needles with a newline or U+FFFD: unknown |
+//! | bare word, `body:` text | FTS5 (`flow_text`, `body_text`): exact on covered flows for a 3-character needle; longer needles are a trigram superset (`detail = column` keeps no positions), so only "maybe" | not covered ([`crate::index::NOT_COVERED_SQL`]; for the URL and header half of a bare word only the backlog, [`crate::index::BACKLOG_SQL`]), needles of 1-2 characters or over 1,024 bytes, needles with a newline or U+FFFD: unknown |
 //! | `url:`, `header:`, `has:cookie` | FTS5 superset (lower-cased text); not covered is the backlog only, never a body | case-sensitive or name/value structure the index does not keep: always checked in memory |
 //! | any `~/regex/` | unknown (narrowed where cheap: a body regex needs a body) | SQLite has no regex |
 //! | `in:scope`, `is:noise`, `has:finding` | false, as the evaluator's context answers in M1 | M2/M3 add the columns (bn-55p seam) |
@@ -73,7 +73,7 @@ use teapot_core::filter::ast::{
 };
 use teapot_core::flow::{FlowState, Origin, Scheme};
 
-use crate::index::{BACKLOG_SQL, NOT_COVERED_SQL, fts_phrase};
+use crate::index::{BACKLOG_SQL, NOT_COVERED_SQL, fts_is_exact, fts_match, fts_match_in};
 
 /// The `host_rev` column value for a host: ASCII lower-cased, then reversed
 /// character by character. The writer stores it beside `host`; the compiler
@@ -506,7 +506,7 @@ impl Builder {
     /// URL or header hit is sure once the flow is indexed, whatever its
     /// bodies; a body hit once its bodies are covered.
     fn text(&mut self, needle: &str) -> Cond {
-        let Some(phrase) = fts_phrase(needle) else {
+        let Some(phrase) = fts_match(needle) else {
             return Cond::unknown();
         };
         let heads = self.set(&format!("flow_text\0{phrase}"), |b| {
@@ -517,7 +517,7 @@ impl Builder {
         let backlog = self.backlog();
         let nc = self.not_covered();
         let maybe = self.union(&[&heads, &bodies, &nc]);
-        let sure = if reliable(needle) {
+        let sure = if reliable(needle) && fts_is_exact(needle) {
             Sql::or([
                 Sql::and([in_set(&heads), in_set(&backlog).not()]),
                 Sql::and([in_set(&bodies), in_set(&nc).not()]),
@@ -564,7 +564,7 @@ impl Builder {
     fn body(&mut self, side: Side, test: &BodyTest) -> Cond {
         match test {
             BodyTest::Contains(needle) => {
-                let Some(phrase) = fts_phrase(needle) else {
+                let Some(phrase) = fts_match(needle) else {
                     return Cond::unknown();
                 };
                 let kind = match side {
@@ -577,7 +577,7 @@ impl Builder {
                 let maybe = self.union(&[&hits, &nc]);
                 Cond {
                     maybe: in_set(&maybe),
-                    sure: if reliable(needle) {
+                    sure: if reliable(needle) && fts_is_exact(needle) {
                         Sql::and([in_set(&hits), in_set(&nc).not()])
                     } else {
                         Sql::False
@@ -609,8 +609,7 @@ impl Builder {
         };
         let parts: Vec<String> = std::iter::once(term.name.as_str())
             .chain(term.value.as_deref())
-            .filter_map(fts_phrase)
-            .map(|phrase| format!("{columns} : {phrase}"))
+            .filter_map(|needle| fts_match_in(columns, needle))
             .collect();
         let query = (!parts.is_empty()).then(|| parts.join(" AND "));
         self.flow_text_superset(query)
@@ -764,11 +763,9 @@ impl Builder {
         let piece = pattern
             .text
             .split('*')
-            .filter(|s| fts_phrase(s).is_some())
+            .filter(|s| fts_match(s).is_some())
             .max_by_key(|s| s.len());
-        let query = piece
-            .and_then(fts_phrase)
-            .map(|phrase| format!("{{url}} : {phrase}"));
+        let query = piece.and_then(|piece| fts_match_in("{url}", piece));
         self.flow_text_superset(query)
     }
 
@@ -828,9 +825,11 @@ impl Builder {
                 "EXISTS (SELECT 1 FROM messages AS m WHERE m.flow_id = flows.id \
                  AND m.kind IN ('request', 'response') AND m.body_captured > 0)",
             )),
-            HasFlag::Cookie => self.flow_text_superset(Some(
-                "{req_headers} : \"cookie\" OR {res_headers} : \"set-cookie\"".to_owned(),
-            )),
+            HasFlag::Cookie => self.flow_text_superset(
+                fts_match_in("{req_headers}", "cookie")
+                    .zip(fts_match_in("{res_headers}", "set-cookie"))
+                    .map(|(req, res)| format!("{req} OR {res}")),
+            ),
         }
     }
 }
@@ -840,8 +839,9 @@ fn in_set(set: &str) -> Sql {
     Sql::expr(format!("flows.id IN {set}"))
 }
 
-/// True when an FTS phrase match for `needle` is exactly the evaluator's
-/// answer on a covered flow (`crate::index`, "What a query can rely on").
+/// True when an FTS match for `needle` can be exactly the evaluator's answer
+/// on a covered flow (`crate::index`, "What a query can rely on"); the caller
+/// also needs [`fts_is_exact`], since the index finds trigrams, not phrases.
 fn reliable(needle: &str) -> bool {
     !needle.contains('\n') && !needle.contains('\u{FFFD}')
 }

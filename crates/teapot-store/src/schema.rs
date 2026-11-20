@@ -7,8 +7,10 @@
 //! between. A database newer than this build refuses to open.
 //!
 //! Version 1 is `sql/v1_core.sql` (bn-2my) followed by `sql/v1_fts.sql` (bn-2r0);
-//! until M1 ships, M1 bones change version 1 in place. After that, a change is
-//! a new entry at the end of [`MIGRATIONS`] and never an edit of an old one.
+//! M1 shipped with it. Version 2 is `sql/v2_fts_detail.sql` (bn-3m0n: the
+//! text index at FTS5 `detail = column`, indexed again from the data). A
+//! change is a new entry at the end of [`MIGRATIONS`] and never an edit of an
+//! old one.
 //!
 //! Migrations run only under the engine lock (plan 5.1): see
 //! [`crate::project::ProjectDir::acquire`]. Every connection checks the result
@@ -33,13 +35,19 @@ pub struct Migration {
 }
 
 /// Every migration, in order. Entry `i` has version `i + 1`.
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    sql: &[
-        include_str!("../sql/v1_core.sql"),
-        include_str!("../sql/v1_fts.sql"),
-    ],
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        sql: &[
+            include_str!("../sql/v1_core.sql"),
+            include_str!("../sql/v1_fts.sql"),
+        ],
+    },
+    Migration {
+        version: 2,
+        sql: &[include_str!("../sql/v2_fts_detail.sql")],
+    },
+];
 
 /// The schema version this build writes and reads.
 #[expect(
@@ -389,6 +397,111 @@ mod tests {
         INSERT INTO flow_tags (flow_id, tag) VALUES (1, 'todo');
         INSERT INTO events (at, command, client, destructive, confirmation, exit_code) VALUES (5, 'proxy.start', 'cli', 1, 'none', 0);
     ";
+
+    /// bn-3m0n: a project at version 1 (phrase-capable text index, indexed
+    /// up to flow 2) migrates to version 2: the data stays, the text index is
+    /// empty and starts again from flow 0, the tables are `detail = column`,
+    /// and deleting a flow or a body still empties its index rows.
+    #[test]
+    fn version_two_rebuilds_the_text_index_and_keeps_the_data() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        conn.pragma_update(None, "foreign_keys", true).expect("fk");
+        apply(&mut conn, &MIGRATIONS[..1]).expect("v1");
+        conn.execute_batch(V1_FIXTURE).expect("fixture");
+        conn.execute_batch(
+            "INSERT INTO flow_text (rowid, url, req_headers, res_headers) VALUES (1, 'https://in.example/', 'host', '');
+             INSERT INTO body_index (id, hash, coding, state, text_len, chunks)
+                 VALUES (1, zeroblob(32), '', 'text', 2, 1);
+             INSERT INTO body_text (rowid, text) VALUES (1048576, 'hi');
+             INSERT INTO body_links (flow_id, kind, body_id) VALUES (1, 'request', 1);
+             UPDATE index_state SET watermark = 2;
+             INSERT INTO index_waiting (flow_id) VALUES (2);",
+        )
+        .expect("v1 index rows");
+        // Version 1 answers a phrase query.
+        let phrase = |conn: &Connection, table: &str, q: &str| {
+            conn.query_row(
+                &format!("SELECT count(*) FROM {table} WHERE {table} MATCH ?1"),
+                [q],
+                |r| r.get::<_, i64>(0),
+            )
+        };
+        assert_eq!(phrase(&conn, "flow_text", "\"in.example\"").ok(), Some(1));
+
+        assert_eq!(
+            apply(&mut conn, MIGRATIONS).expect("v2"),
+            Migrated { from: 1, to: 2 }
+        );
+        check(&conn).expect("schema is the migrations'");
+
+        let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).expect(sql) };
+        // The data stays.
+        assert_eq!(count("SELECT count(*) FROM flows"), 2);
+        assert_eq!(count("SELECT count(*) FROM messages"), 1);
+        assert_eq!(count("SELECT count(*) FROM flow_tags"), 1);
+        assert_eq!(count("SELECT count(*) FROM blobs"), 1);
+        // The index starts again.
+        assert_eq!(count("SELECT watermark FROM index_state"), 0);
+        for table in [
+            "index_waiting",
+            "body_index",
+            "body_links",
+            "flow_text",
+            "body_text",
+        ] {
+            assert_eq!(
+                count(&format!("SELECT count(*) FROM {table}")),
+                0,
+                "{table}"
+            );
+        }
+        // No positions: a phrase is refused, the AND of trigrams works.
+        let refused = phrase(&conn, "flow_text", "\"in.example\"").expect_err("phrase");
+        assert!(refused.to_string().contains("phrase queries"), "{refused}");
+        conn.execute_batch(
+            "INSERT INTO flow_text (rowid, url, req_headers, res_headers) VALUES (1, 'https://in.example/', 'host', '');
+             INSERT INTO body_index (id, hash, coding, state, text_len, chunks)
+                 VALUES (1, zeroblob(32), '', 'text', 2, 1);
+             INSERT INTO body_text (rowid, text) VALUES (1048576, 'hello');",
+        )
+        .expect("v2 index rows");
+        assert_eq!(
+            phrase(&conn, "flow_text", "\"in.\" AND \".ex\"").ok(),
+            Some(1)
+        );
+        assert_eq!(
+            phrase(&conn, "flow_text", "{url} : (\"in.\" AND \".ex\")").ok(),
+            Some(1)
+        );
+        assert_eq!(
+            phrase(&conn, "flow_text", "{req_headers} : \"in.\"").ok(),
+            Some(0)
+        );
+        assert_eq!(
+            phrase(&conn, "body_text", "\"hel\" AND \"llo\"").ok(),
+            Some(1)
+        );
+        // The merge setting is stored with the table.
+        for table in ["flow_text", "body_text"] {
+            assert_eq!(
+                count(&format!(
+                    "SELECT v FROM {table}_config WHERE k = 'automerge'"
+                )),
+                8,
+                "{table}"
+            );
+        }
+        // The forget triggers still work.
+        conn.execute_batch("DELETE FROM flows WHERE id = 1")
+            .expect("delete flow");
+        assert_eq!(count("SELECT count(*) FROM flow_text"), 0);
+        conn.execute_batch("DELETE FROM body_index WHERE id = 1")
+            .expect("delete body");
+        assert_eq!(
+            phrase(&conn, "body_text", "\"hel\" AND \"llo\"").ok(),
+            Some(0)
+        );
+    }
 
     #[test]
     fn migration_n_to_n_plus_one_keeps_data() {

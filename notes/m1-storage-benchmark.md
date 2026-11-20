@@ -611,3 +611,97 @@ I did not create these bones (worker rules); the lead should.
 - The cold figure depends on `fadvise` working on this filesystem (it does
   here: 128 MB read cold 12 times slower than warm). The disk's own cache is
   not dropped.
+
+## Cheaper text index (bn-3m0n)
+
+Follow-up to finding 2: the FTS5 rows cost the writer 277 us a flow at 100,000
+flows, so the backlog drained at 1,440 flows/s. Options measured, on the same
+machine as above (load average 3 to 7, other workers building; run to run the
+rates differ by about 15 %, so read differences under that as noise).
+
+**Method.** `index::tests::index_cost_by_batch_and_merge` (release, unique
+2 KiB flows, idle writer; `INDEX_COST_FLOWS=40000 INDEX_COST_LARGE=1` for the
+large index) and the store benchmark unpaused, with the knobs
+`STORE_BENCH_FLOWS=40000 STORE_BENCH_BODY_PERCENT=1 STORE_BENCH_MAX_MB=300`.
+The note's 100,000-flow runs need 700 MB and bn-3m0n may use 300 MB of disk,
+so the corpus is the same but bodies are 1 % of their size (headers and URLs
+are then the larger part of the index: 10.1 MB of `flow_text` against 6.9 MB
+of `body_text` at 10,000 flows) and the comparison is at 40,000 flows, with
+one run at 54,000 and one at 70,000 for the new settings. **No run at 100,000
+flows was made**; the drain rate there is an extrapolation (below).
+
+**Options.**
+
+| Option | Result | Verdict |
+|---|---|---|
+| `detail = none` | FTS5 refuses a phrase and column filters (`fts5: phrase queries are not supported (detail!=full)`); `header:` and `url:` need columns | no |
+| `detail = column` | no phrases either, but AND of terms and column filters work. A needle is looked up as the AND of its trigrams: a superset; exact only for a needle of 3 characters | **chosen** (below) |
+| fewer header bytes | headers and URL are the larger half of the index (bodies are deduplicated by hash, headers are not). Not indexing some header text makes the index miss flows for bare words and `header:`, so every text query would need a scan of all flows. Skipping lines is only safe with a second structure (distinct header lines indexed once, linked to flows, as bodies are): follow-up bone | not done |
+| merge settings | `automerge 8` takes 142 against 176 us a flow (writer, 40,000 flows, 200-flow batches); `automerge 16 crisismerge 64` the same (141); `automerge 12 crisismerge 24` 148; `automerge 0` 129 (but up to 15 segments a level for every query); `automerge 2` 188 | **automerge 8** |
+| batch size | 500 flows / 1 MiB: build 33 to 39 us a flow against 66 to 75 for 200 / 256 KiB, writer 130 against 142 (with automerge 8); longest batch 116 to 178 ms against 40 to 55 ms | **500 / 1 MiB for a backlog when the writer is not saturated**; under saturation batches stay at 50 / 64 KiB and the share is unchanged |
+| second writer connection | measured in M1 (`index` module docs): halves capture; not retried | no |
+
+**Cost test, 40,000 flows, writer us a flow / build us a flow / flows per second.**
+
+| Settings | Writer | Build | Flows/s |
+|---|---|---|---|
+| before: positions, automerge 4, 200 / 256 KiB (bn-1rq run) | 220 | 79 | 2,371 |
+| `detail = column`, automerge 4, 200 / 256 KiB | 176 | 75 | 3,749 |
+| `detail = column`, automerge 8, 200 / 256 KiB | 142 | 70 | 4,460 |
+| `detail = column`, automerge 8, 500 / 1 MiB (**chosen**) | 130 | 33 | 5,831 |
+
+**Store benchmark, unpaused, backlog drained after the last commit.**
+
+| | Flows | Backlog | Drain | Flows/s | Writer time on index | `project.db` |
+|---|---|---|---|---|---|---|
+| before (3 runs) | 40,000 | 34,194 / 34,890 / 33,262 | 10.9 / 10.6 / 9.9 s | 3,130 / 3,290 / 3,350 | 8.9 / 8.6 / 8.0 s (about 215 us a flow) | 201 to 204 MB |
+| positions kept, automerge 8, 500 / 1 MiB (control) | 40,000 | 36,680 | 7.96 s | 4,610 | 7.0 s | 199 MB |
+| **chosen** (2 runs) | 40,000 | 37,534 / 34,083 | 6.74 / 6.78 s | 5,570 / 5,030 | 6.0 / 6.0 s (150 us) | 148 MB |
+| **chosen** | 54,000 | 49,902 | 11.24 s | 4,440 | 9.7 s (179 us) | 199 MB |
+| **chosen** | 70,000 | 64,625 | 13.04 s | 4,960 | 11.4 s (162 us) | 261 MB |
+
+The 54,000 and 70,000 runs are above 4,000 flows/s and show no clear decline
+with index size between 40,000 and 70,000 flows (the spread is about 15 %), but
+the earlier runs found the cost per flow growing with the index, so **at
+100,000 flows about 4,000 to 4,500 flows/s is expected: the criterion (4,000)
+is probably met, with little margin, and was not measured at that size**. The control row shows what the merge and batch
+changes give alone (about 4,600 at 40,000 flows, so probably under 4,000 at
+100,000); `detail = column` is what makes the margin, and takes the database
+27 % smaller (204 to 148 MB; the text index was 60 % of the database).
+
+**What it costs: text queries.** With positions gone, a hit for a needle of
+more than 3 characters is only a candidate (all its trigrams are in the text,
+perhaps apart), so the query compiler no longer treats the index as sure for
+it and the evaluator checks each candidate. Results are the same
+(`query::tests::every_example_returns_the_evaluators_set`, the random-filter
+test and `index::tests` differential tests, with needles whose trigrams lie
+apart added). Time, 40,000 flows, warm (cold) `count`:
+
+| Filter (matches) | Before | After |
+|---|---|---|
+| `login` (6,702) | 11.6 ms (206 ms) | 62.5 ms (473 ms) |
+| `body:"invalid credentials"` (5,812) | 9.7 ms (204 ms) | 122 ms (595 ms) |
+| `body:"add to basket"` (2,099) | 7.5 ms (139 ms) | 39 ms (357 ms) |
+| `body:"zxqv-canary"` (9) | 4.3 ms | 8.5 ms |
+| `body:"no-such-needle-anywhere"` (0) | 3.9 ms | 4.3 ms |
+| `url:items/42`, `header:authorization` | unchanged (these were supersets already) | |
+
+Cost is about 10 us per candidate flow, so a count of a common word over
+100,000 flows is 100 to 300 ms warm. Rare needles and misses are as before.
+`list 100` of a text filter is unchanged (the page stops after 100 rows).
+The plan's T4 (50 ms warm for a text count) was already missed (65 to 336 ms);
+it is now missed by more for common words. If that matters, the way back is
+`detail = full` for `body_text` only with the other changes kept (the control
+row), or indexing header lines once (the follow-up above).
+
+**Migration.** Schema version 2 (`sql/v2_fts_detail.sql`) drops and recreates
+`flow_text` and `body_text` (a contentless table cannot change its detail
+level, and its text is not stored), clears `body_index`, `body_links` and
+`index_waiting` and sets the watermark to 0, so the indexer re-indexes the
+whole project after the upgrade. Until it has, queries evaluate the flows
+above the watermark in memory, so answers are right, only slower (for
+100,000 flows the re-index takes about 20 s at the drain rate above).
+`schema::tests::version_two_rebuilds_the_text_index_and_keeps_the_data`
+migrates a version 1 project with index rows and checks the data stays, the
+index starts again, the tables refuse phrases and answer trigram ANDs, the
+merge setting is stored and the forget triggers work.

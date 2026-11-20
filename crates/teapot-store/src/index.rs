@@ -72,7 +72,7 @@
 //!   [`IndexStatus::backlog_flows`] and `proxy status` `pending.index_backlog`.
 //!   Once capture stops or drops below saturation, the indexer takes what the
 //!   writer leaves free, in batches of [`IndexerConfig::backlog_batch_flows`]
-//!   (200 flows, text up to 256 KiB) while the backlog holds at least that
+//!   (500 flows, text up to 1 MiB) while the backlog holds at least that
 //!   many; under saturation batches stay small (50 flows, 64 KiB), so no index
 //!   batch holds capture records for long. Measured
 //!   (`index_cost_by_batch_and_merge` and the 100,000-flow benchmark,
@@ -83,6 +83,10 @@
 //!   100 us a flow. So the index cannot keep up with a saturating capture on
 //!   one writer, by design it does not try, and the drain rate after a burst
 //!   is in the note.
+//!   Schema version 2 (bn-3m0n) cut that cost: the tables keep no positions
+//!   (`detail = column`), merge when 8 segments are on a level, and a backlog
+//!   goes in batches of 500 flows; the writer's time per flow fell by a third
+//!   (`notes/m1-storage-benchmark.md`, "Cheaper text index").
 //!
 //! # Watermark
 //!
@@ -100,17 +104,21 @@
 //! The filter evaluator (`teapot_core::filter::eval`) is the definition. For a
 //! needle (a bare word, or `body:` text):
 //!
-//! - **3 to 1,024 bytes long, at least 3 characters**: [`fts_phrase`] gives the
-//!   FTS5 `MATCH` string.
-//!   A match is exactly the evaluator's "contains, without ASCII case" on the
-//!   indexed text: the text is ASCII lower-cased before insertion, the
-//!   tokenizer is `trigram case_sensitive 1`, and fields are separated by a
-//!   newline. Bare word = `flow_text` (all three columns) or `body_text`
+//! - **3 to 1,024 bytes long, at least 3 characters**: [`fts_match`] gives the
+//!   FTS5 `MATCH` string, the AND of the needle's trigrams (schema version 2,
+//!   `detail = column`: no positions, so no phrase). A needle of exactly 3
+//!   characters is one trigram and a match is exactly the evaluator's
+//!   "contains, without ASCII case" on the indexed text ([`fts_is_exact`]): the
+//!   text is ASCII lower-cased before insertion, the tokenizer is `trigram
+//!   case_sensitive 1`, and fields are separated by a newline. A longer needle
+//!   matches every text that has all its trigrams somewhere (a superset: the
+//!   candidates are checked in memory; the query compiler marks them "maybe").
+//!   Bare word = `flow_text` (all three columns) or `body_text`
 //!   through `body_links` (`body_links.body_id = body_text.rowid >> 20`);
 //!   `req.body:` / `res.body:` restrict `body_links.kind`. Body chunks overlap
 //!   by 1,023 bytes, so a needle up to [`MAX_NEEDLE_BYTES`] is never split.
 //! - **1 or 2 characters, or over 1,024 bytes**: the index cannot answer.
-//!   [`fts_phrase`] returns `None`; the query evaluates such a term in memory
+//!   [`fts_match`] returns `None`; the query evaluates such a term in memory
 //!   over the rows the other terms selected.
 //! - **Not covered by the index; evaluate in memory** ([`NOT_COVERED_SQL`]):
 //!   flows above the watermark or in `index_waiting` (the backlog,
@@ -239,14 +247,15 @@ pub struct IndexerConfig {
     /// make a long batch even under the text budget.
     pub batch_flows: usize,
     /// Flows per batch while the backlog holds at least this many flows and
-    /// the writer is not saturated by capture (bn-1rq). Default 200: a larger
-    /// batch costs the indexer thread less per flow (one read transaction for
-    /// more flows), so a backlog drains faster once capture leaves the writer
-    /// free.
+    /// the writer is not saturated by capture (bn-1rq). Default 500 (bn-3m0n;
+    /// was 200): a larger batch costs the indexer thread less per flow (one
+    /// read transaction for more flows) and the writer less (fewer, larger
+    /// FTS5 segments to merge), so a backlog drains faster once capture
+    /// leaves the writer free.
     pub backlog_batch_flows: usize,
     /// Text per batch with [`IndexerConfig::backlog_batch_flows`]. Default
-    /// 256 KiB, which bounds such a batch to about 30 to 50 ms of writer
-    /// time.
+    /// 1 MiB, which bounds such a batch to about 60 to 120 ms of writer time
+    /// (measured, `index_cost_by_batch_and_merge`).
     pub backlog_batch_text_bytes: usize,
     /// How often an idle indexer looks for new flows. Default 100 ms.
     pub poll_interval: Duration,
@@ -269,8 +278,8 @@ impl Default for IndexerConfig {
             max_body_text: DEFAULT_MAX_BODY_TEXT,
             batch_text_bytes: 64 * 1024,
             batch_flows: 50,
-            backlog_batch_flows: 200,
-            backlog_batch_text_bytes: 256 * 1024,
+            backlog_batch_flows: 500,
+            backlog_batch_text_bytes: 1024 * 1024,
             poll_interval: Duration::from_millis(100),
             active_share_percent: 25,
             saturated_share_percent: 10,
@@ -324,27 +333,74 @@ impl IndexerConfig {
     }
 }
 
+/// The most trigrams one needle's `MATCH` string asks for. A longer needle
+/// is looked up by an even sample of its trigrams: still a superset, and the
+/// query stays small (a 1,024-byte needle would be 1,022 terms).
+const MAX_MATCH_TRIGRAMS: usize = 12;
+
 /// The FTS5 `MATCH` string for a needle.
 ///
-/// The needle ASCII lower-cased as one quoted phrase, which on the trigram
-/// tables is a substring test. `None`
-/// when it has fewer than [`MIN_NEEDLE_CHARS`] characters or more than
-/// [`MAX_NEEDLE_BYTES`] bytes (the index cannot answer; evaluate in memory).
+/// The tables are `detail = column` (schema version 2), which keeps no
+/// positions, so FTS5 refuses a phrase. A substring test is then the AND of
+/// the needle's trigrams (ASCII lower-cased, each quoted): every flow or body
+/// chunk that contains the needle matches, and so may some that have its
+/// trigrams apart. The result is a superset, exact only when
+/// [`fts_is_exact`]. `None` when the needle has fewer than
+/// [`MIN_NEEDLE_CHARS`] characters or more than [`MAX_NEEDLE_BYTES`] bytes
+/// (the index cannot answer; evaluate in memory).
 #[must_use]
-pub fn fts_phrase(needle: &str) -> Option<String> {
+pub fn fts_match(needle: &str) -> Option<String> {
     if needle.chars().count() < MIN_NEEDLE_CHARS || needle.len() > MAX_NEEDLE_BYTES {
         return None;
     }
-    let mut out = String::with_capacity(needle.len() + 2);
-    out.push('"');
-    for c in needle.chars() {
-        if c == '"' {
-            out.push('"');
+    let chars: Vec<char> = needle.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let mut seen: Vec<&[char]> = Vec::new();
+    for gram in chars.windows(3) {
+        if !seen.contains(&gram) {
+            seen.push(gram);
         }
-        out.push(c.to_ascii_lowercase());
     }
-    out.push('"');
+    let n = seen.len();
+    let picked: Vec<&[char]> = if n <= MAX_MATCH_TRIGRAMS {
+        seen
+    } else {
+        // Even sample, ends included.
+        (0..MAX_MATCH_TRIGRAMS)
+            .map(|i| seen[i * (n - 1) / (MAX_MATCH_TRIGRAMS - 1)])
+            .collect()
+    };
+    let mut out = String::with_capacity(picked.len() * 7);
+    for (i, gram) in picked.iter().enumerate() {
+        if i > 0 {
+            out.push_str(" AND ");
+        }
+        out.push('"');
+        for &c in *gram {
+            if c == '"' {
+                out.push('"');
+            }
+            out.push(c);
+        }
+        out.push('"');
+    }
     Some(out)
+}
+
+/// [`fts_match`] limited to FTS5 columns, e.g. `{url}`: `{url} : ("a" AND
+/// "b")`.
+#[must_use]
+pub fn fts_match_in(columns: &str, needle: &str) -> Option<String> {
+    fts_match(needle).map(|m| format!("{columns} : ({m})"))
+}
+
+/// True when a `MATCH` of [`fts_match`] is exactly the substring test.
+///
+/// That holds for a needle of one trigram (3 characters). Longer needles
+/// match every text that has their trigrams anywhere, so a hit is a
+/// candidate the evaluator must confirm.
+#[must_use]
+pub fn fts_is_exact(needle: &str) -> bool {
+    needle.chars().count() == 3
 }
 
 /// Which message's body a body search looks at.
@@ -370,7 +426,10 @@ fn ids(conn: &Connection, sql: &str, phrase: &str) -> rusqlite::Result<Vec<FlowI
     Ok(out)
 }
 
-/// Flows whose indexed URL, header text or body text contains `needle`.
+/// Flows whose indexed URL, header text or body text has `needle`'s trigrams.
+///
+/// Every flow that contains it, and for a needle over 3 characters possibly
+/// more: see [`fts_is_exact`].
 ///
 /// A bare word; ascending. `None` for a needle the index cannot answer.
 /// Index only: add [`NOT_COVERED_SQL`]'s flows, checked in memory, for the
@@ -380,7 +439,7 @@ fn ids(conn: &Connection, sql: &str, phrase: &str) -> rusqlite::Result<Vec<FlowI
 ///
 /// SQLite errors.
 pub fn flows_with_text(conn: &Connection, needle: &str) -> rusqlite::Result<Option<Vec<FlowId>>> {
-    let Some(phrase) = fts_phrase(needle) else {
+    let Some(phrase) = fts_match(needle) else {
         return Ok(None);
     };
     ids(
@@ -393,7 +452,9 @@ pub fn flows_with_text(conn: &Connection, needle: &str) -> rusqlite::Result<Opti
     .map(Some)
 }
 
-/// Flows whose indexed body text on `side` contains `needle`, ascending.
+/// Flows whose indexed body text on `side` has `needle`'s trigrams.
+///
+/// Ascending; a superset of the flows that contain it, as [`flows_with_text`].
 /// `None` for a needle the index cannot answer. Index only, as
 /// [`flows_with_text`].
 ///
@@ -405,7 +466,7 @@ pub fn flows_with_body_text(
     needle: &str,
     side: BodySide,
 ) -> rusqlite::Result<Option<Vec<FlowId>>> {
-    let Some(phrase) = fts_phrase(needle) else {
+    let Some(phrase) = fts_match(needle) else {
         return Ok(None);
     };
     let sql = match side {
