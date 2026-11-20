@@ -8,13 +8,13 @@
                 │  [cmd] scope list  List the scope            │
                 │  [cmd] scope clear  Empty the scope          │
                 │  [cmd] scope remove  Take an entry out of sc…│
+                │  [key] Show the scope (d removes an entry)   │
+                │  [key] Carry out the scope change a dialog c…│
+                │  [key] Add the selected flow's origin to sco…│
                 │  [key] Scroll the message half a page up     │
                 │  [key] Scroll the message half a page down   │
                 │  [key] Show the other form: as received, or …│
                 ╰──────────────────────────────────────────────╯
-                                               │
-                                               │
-                                               │
                                                │
                                                │
                                                │

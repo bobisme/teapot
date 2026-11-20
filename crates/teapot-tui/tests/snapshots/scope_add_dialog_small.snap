@@ -1,0 +1,24 @@
+ teapot  proxy ?  intercept -  session -
+ Flows
+             # Host       Path               St│ Request   Response   Timing   N
+             1 app.exampl /                 200│#1 GET https://app.example.com/
+                                               │Not loaded: flow 1 does not exis
+  ┌Add to scope──────────────────────────────────────────────────────────────┐
+  │                                                                          │
+  │ Add the destination of flow 1 to scope?                                  │
+  │                                                                          │
+  │ > 1 Exact origin  https://app.example.com                                │
+  │     teapot scope add https://app.example.com                             │
+  │                                                                          │
+  │   2 With subdomains  app.example.com                                     │
+  │     teapot scope add app.example.com --subdomains                        │
+  │                                                                          │
+  │ Enter adds   1/2 or Up/Down choose   Esc adds nothing                    │
+  │                                                                          │
+  └──────────────────────────────────────────────────────────────────────────┘
+                                               │
+                                               │
+                                               │
+
+
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help
