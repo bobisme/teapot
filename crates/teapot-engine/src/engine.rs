@@ -96,7 +96,7 @@ use crate::capture::bus::{BusConfig, EngineEvent, EventBus};
 use crate::clock::{SharedClock, SystemClock};
 use crate::commands::ca::CaHost;
 use crate::dispatch::{ConnContext, ConnSettings, Dispatcher, MinterSlot};
-use crate::enforce::shutdown::{self, Enforced, InsideError};
+use crate::enforce::shutdown::{Enforced, InsideError};
 use crate::gate::{self, Gate, GateSettings};
 use crate::listener::{
     self, Exposure, ListenError, ListenSpec, ListenerStats, RegionMode, ServeConfig, ServeError,
@@ -392,6 +392,9 @@ pub struct EngineCtx {
     // bn-1xl: the scope snapshot (`gate::scope`).
     // bn-ppz: the request allocator (`crate::allocator`).
     // bn-33l: the window self-stop (`gate::window`).
+    /// The window checks (bn-33l): originated work is admitted here with
+    /// its `needed` time; the engine's self-stop before `valid_until`.
+    pub window: crate::gate::window::Window,
     // bn-2gv: the replay client (`crate::replay`).
     // bn-1he: the intercept queue (`crate::intercept`).
     // bn-g4f: the rules and the installed stages (`crate::rules`, `pipeline::installed`).
@@ -801,6 +804,13 @@ pub fn run(
     // bn-1xl: the scope snapshot (`gate::scope`).
     // bn-ppz: the request allocator (`crate::allocator`).
     // bn-33l: the window self-stop (`gate::window`).
+    let window = crate::gate::window::Window::new(
+        gate.clone(),
+        stop.clone(),
+        clock.clone(),
+        crate::gate::window::RequestTime::from_proxy(&proxy),
+    );
+    let self_stop_window = window.clone();
     // bn-2gv: the replay client (`crate::replay`).
     // bn-1he: the intercept queue (`crate::intercept`).
     // bn-g4f: the rules and the installed stages (`crate::rules`, `pipeline::installed`).
@@ -840,6 +850,7 @@ pub fn run(
         // bn-1xl: the scope snapshot (`gate::scope`).
         // bn-ppz: the request allocator (`crate::allocator`).
         // bn-33l: the window self-stop (`gate::window`).
+        window,
         // bn-2gv: the replay client (`crate::replay`).
         // bn-1he: the intercept queue (`crate::intercept`).
         // bn-g4f: the rules and the installed stages (`crate::rules`, `pipeline::installed`).
@@ -942,9 +953,9 @@ pub fn run(
         Arc::new(move || clock.now_utc())
     };
     let linger = linger_before_teardown;
-    // bn-wzw: stop before playpen's window-end SIGTERM.
-    let window_end = enforced.as_ref().and_then(|e| e.valid_until);
-    let self_stop_delay = window_end.map(|until| shutdown::self_stop_delay(clock.now_utc(), until));
+    // bn-wzw, bn-33l: stop originated traffic before the window ends; under
+    // playpen also stop the engine, before its window-end SIGTERM.
+    let self_stop_shutdown = enforced.is_some().then(|| shutdown.clone());
     let listen_addr = bound.addr;
     bus.publish_engine(EngineEvent::ListenerUp(listen_addr));
     let result = rt.runtime.block_on(async move {
@@ -960,14 +971,18 @@ pub fn run(
             cx.spawn(move |_wcx| watch_signals(int, term, shutdown, stop))
                 .ok()
         });
-        let self_stop = window_end.zip(self_stop_delay).and_then(|(until, delay)| {
-            let shutdown = shutdown.clone();
+        let self_stop = {
             let stop = watcher_stop.receiver();
             cx.spawn(move |scx| async move {
-                shutdown::stop_before_window_end(&scx, delay, until, shutdown, stop).await
+                let then = move |until| {
+                    self_stop_shutdown
+                        .as_ref()
+                        .and_then(|s| crate::gate::window::shut_down_before_playpen(s, until))
+                };
+                self_stop_window.self_stop(&scx, then, stop).await
             })
             .ok()
-        });
+        };
         let control = {
             let mut stop = control_stop.receiver();
             cx.spawn(move |ccx| async move {

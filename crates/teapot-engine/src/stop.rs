@@ -17,7 +17,9 @@
 //!   by a [`Ticket`] admitted under one generation;
 //! - **one-shot stops** that latch nothing: `operator` (`teapot stop`, the
 //!   TUI stop key), `window-ending` (bn-33l), and the job-scoped
-//!   `ceiling-reached` (bn-ppz);
+//!   `ceiling-reached` (bn-ppz). From the `window-ending` stop on,
+//!   admission and `teapot resume` are refused until the gate latches the
+//!   window's end (`crate::gate::window::ending`);
 //! - the stop **history** for `proxy status` and an **audit row** per stop
 //!   (`events`: command `stop`, client `engine`, `reason` the stop reason).
 //!
@@ -581,11 +583,16 @@ impl StopController {
     ///
     /// # Errors
     ///
-    /// [`StopRefused`] while a pass stop is latched.
+    /// [`StopRefused`] while a pass stop is latched, or from the window's
+    /// self-stop on (`window-ending`, bn-33l).
     pub fn admit(&self, work: Work) -> Result<Ticket, StopRefused> {
         self.sync();
         if let Some(stop) = self.inner.gate.latched_stop() {
             return Err(StopRefused::of(&stop));
+        }
+        // bn-33l: the window's self-stop holds from `valid_until - 2 s`.
+        if let Some(refused) = crate::gate::window::ending(&self.inner.gate, self.now()) {
+            return Err(refused);
         }
         let cell = {
             let mut reg = locked(&self.inner.registry);
@@ -724,7 +731,9 @@ impl StopController {
     pub fn resume(&self) -> Result<Resumed, StopRefused> {
         self.sync();
         let Some(stop) = self.inner.gate.latched_stop() else {
-            return Ok(Resumed::NothingStopped);
+            // bn-33l: the window's self-stop cannot be lifted.
+            return crate::gate::window::ending(&self.inner.gate, self.now())
+                .map_or(Ok(Resumed::NothingStopped), Err);
         };
         let before = latched_of(&stop);
         match self.inner.gate.resume() {
