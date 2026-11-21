@@ -363,6 +363,12 @@ pub const REFERENCE: &[ApiEntry] = &[
     // bn-6keo: t.command.
     // bn-125r: t.cmd.
     // bn-33ca: t.http.send.
+    ApiEntry {
+        name: "t.http.send",
+        availability: Availability::CheckOnly,
+        signature: "local response, id = t.http.send{method, url, headers, body, follow, timeout}",
+        summary: "Sends a request through teapot's replay client (origin `script`; scope, pass, window, stop; one request unit per request and per redirect hop) and waits for it inside a command: returns the response object and the new flow's id. A refusal or a send cut short raises {code, reason, message, fix}; in a hook it raises an error.",
+    },
     // bn-2ps4: t.flows.list, t.flows.get.
     // bn-1gbx: t.store, t.log, t.scope.
     // bn-4z0j: t.util.

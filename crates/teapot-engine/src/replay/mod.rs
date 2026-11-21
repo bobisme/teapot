@@ -79,7 +79,7 @@ use teapot_core::flow::{
 };
 use teapot_store::budget::CaptureHandle;
 
-pub use outcome::{Batch, Hop, OUTCOME_UNKNOWN_TAG, Outcome, Replayed, SendError};
+pub use outcome::{Answered, Batch, Hop, OUTCOME_UNKNOWN_TAG, Outcome, Replayed, SendError};
 pub use raw::HOST_NONCANONICAL_TAG;
 
 use crate::allocator::{Allocator, Draw, Units};
@@ -148,6 +148,14 @@ pub struct Send {
     pub label: String,
     /// Redirects to follow (0: none; at most [`MAX_FOLLOW`]).
     pub follow: u8,
+    /// Tags put on every flow the send records (`script:<name>` for
+    /// `t.http.send`, bn-33ca). Empty for the commands.
+    pub tags: Vec<String>,
+    /// Keep each hop's request and response in [`Hop::answer`], for a
+    /// caller that hands them on (`t.http.send` returns the response to
+    /// the script without reading the store, bn-33ca). Off for the
+    /// commands, which read the store.
+    pub keep_answer: bool,
 }
 
 impl Send {
@@ -165,6 +173,8 @@ impl Send {
             kind: WorkKind::Replay,
             label,
             follow: 0,
+            tags: Vec::new(),
+            keep_answer: false,
         }
     }
 }
@@ -266,6 +276,10 @@ pub(crate) struct Leg<'a> {
     pub(crate) prepared: &'a Prepared,
     pub(crate) destination: &'a Destination,
     pub(crate) provenance: &'a FlowProvenance,
+    /// [`Send::tags`].
+    pub(crate) tags: &'a [String],
+    /// [`Send::keep_answer`].
+    pub(crate) keep: bool,
 }
 
 /// A send ready to go: its bytes, and the request records.
@@ -510,6 +524,8 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             prepared,
             destination: &send.destination,
             provenance: &provenance,
+            tags: &send.tags,
+            keep: send.keep_answer,
         };
         let hop = self.leg(cx, send, &first, units, reserve).await?;
         let mut replayed = Replayed {
@@ -542,6 +558,8 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 prepared: &next.prepared,
                 destination: &next.destination,
                 provenance: &provenance,
+                tags: &send.tags,
+                keep: send.keep_answer,
             };
             let hop = self.leg(cx, send, &leg, &mut None, 1).await;
             match hop {

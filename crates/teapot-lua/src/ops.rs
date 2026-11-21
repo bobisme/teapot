@@ -164,10 +164,19 @@ pub struct HttpSend {
     pub headers: Vec<(Vec<u8>, Vec<u8>)>,
     /// The body; `None` for none.
     pub body: Option<Vec<u8>>,
-    /// Follow redirects (each hop spends a unit).
-    pub follow: bool,
+    /// Redirects to follow (0: none; each hop spends a unit). `follow =
+    /// true` in Lua is [`HttpSend::FOLLOW_DEFAULT`].
+    pub follow: u8,
     /// The send's own timeout, if the script gave one.
     pub timeout: Option<Duration>,
+    /// The script that sent it ([`crate::check::current_script`]): the
+    /// flow is tagged `script:<name>` (bn-33ca).
+    pub script: Option<String>,
+}
+
+impl HttpSend {
+    /// The redirects `follow = true` follows.
+    pub const FOLLOW_DEFAULT: u8 = 10;
 }
 
 /// What an operation gave back.
