@@ -233,6 +233,17 @@ impl App {
         self.shell.toast(level, text);
     }
 
+    /// Shows a toast about a file: the text, then the path last (the path is
+    /// the part shortened when the toast does not fit).
+    pub fn toast_with_path(
+        &mut self,
+        level: crate::shell::toasts::Level,
+        text: &str,
+        path: Option<&str>,
+    ) {
+        self.shell.toast_with_path(level, text, path);
+    }
+
     /// Sets the intercept state the header shows (bn-317).
     pub const fn set_intercept(&mut self, intercept: Option<crate::shell::header::Intercept>) {
         self.shell.header_mut().set_intercept(intercept);

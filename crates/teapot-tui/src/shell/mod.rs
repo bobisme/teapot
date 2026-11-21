@@ -58,10 +58,10 @@ pub const STATUS_EVERY: Duration = Duration::from_secs(2);
 pub const STATUS_ACTION: actions::ActionId = "shell.status";
 
 /// The widest a toast gets.
-pub const TOAST_WIDTH: u16 = 70;
+pub const TOAST_WIDTH: u16 = 100;
 
-/// The most toasts drawn at once.
-pub const TOAST_ROWS: u16 = 4;
+/// The most rows the toasts take together (a toast may take two or more).
+pub const TOAST_ROWS: u16 = 6;
 
 /// The hit target of a tab (the index is its place in [`View::ALL`]).
 pub const TAB: &str = "shell.tab";
@@ -198,6 +198,12 @@ impl Shell {
     /// Shows a toast.
     pub fn toast(&mut self, level: Level, text: &str) {
         self.toasts.push(level, text);
+    }
+
+    /// Shows a toast about a file: `text` first, whole, then `path`, which
+    /// is the part cut (in the middle) when the toast does not fit.
+    pub fn toast_with_path(&mut self, level: Level, text: &str, path: Option<&str>) {
+        self.toasts.push_with_path(level, text, path);
     }
 
     /// The status line's text.
@@ -340,11 +346,18 @@ impl Shell {
     pub fn draw_toasts(&self, surface: &mut Surface<'_, '_>, body: Rect) {
         let area = Rect::new(body.x, body.y, body.width, body.height.min(TOAST_ROWS));
         let area = Rect::new(area.x, body.bottom() - area.height, area.width, area.height);
-        let items: Vec<(Role, &str)> = self
+        // Two columns of padding; the lines are wrapped to what is left.
+        let inner = usize::from(TOAST_WIDTH.min(area.width)).saturating_sub(2);
+        let items: Vec<(Role, Vec<String>)> = self
             .toasts
             .items()
             .iter()
-            .map(|t| (t.level.role(), t.text.as_str()))
+            .map(|t| {
+                (
+                    t.level.role(),
+                    toasts::layout(&t.text, t.path.as_deref(), inner),
+                )
+            })
             .collect();
         chrome::toast_stack(surface, area, &items, TOAST_WIDTH);
     }

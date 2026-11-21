@@ -17,8 +17,8 @@
                                                │
                                                │
                                                │
-                                               │
-           scope.list: no engine is connected, so there is nothing to send the c
+ scope.list: no engine is connected, so there is nothing to send the command to
+ - run: teapot proxy start
 
  scope.list: no engine is connected, so there is nothing to send the command to
  q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move

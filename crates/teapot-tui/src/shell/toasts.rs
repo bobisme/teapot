@@ -59,8 +59,12 @@ impl Level {
 pub struct Toast {
     /// What it is about.
     pub level: Level,
-    /// The escaped text.
+    /// The escaped text: the whole reason, which is never cut to fit.
     pub text: String,
+    /// A file path the text is about, escaped. It is drawn last, and it is
+    /// the one part that is shortened (in the middle) when the toast does
+    /// not fit (bn-2m82).
+    pub path: Option<String>,
     /// Time left.
     pub remaining: Duration,
 }
@@ -90,15 +94,149 @@ pub fn escape(text: &str) -> String {
     out
 }
 
+/// A path shown inline only when at least this many columns are left.
+const MIN_INLINE_PATH: usize = 16;
+
+/// Display columns of `text`: wide characters take two, combining marks none.
+fn cols(text: &str) -> usize {
+    crate::render_backend::Span::raw(text).width()
+}
+
+fn char_cols(c: char) -> usize {
+    cols(c.encode_utf8(&mut [0; 4]))
+}
+
+/// `text` broken at spaces into lines of at most `width` columns; a word
+/// wider than a line is broken inside.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    let mut used = 0;
+    for word in text.split(' ').filter(|w| !w.is_empty()) {
+        let w = cols(word);
+        if used > 0 && used + 1 + w <= width {
+            cur.push(' ');
+            cur.push_str(word);
+            used += 1 + w;
+            continue;
+        }
+        if used > 0 {
+            lines.push(std::mem::take(&mut cur));
+            used = 0;
+        }
+        if w <= width {
+            cur.push_str(word);
+            used = w;
+            continue;
+        }
+        for c in word.chars() {
+            let cw = char_cols(c);
+            if used > 0 && used + cw > width {
+                lines.push(std::mem::take(&mut cur));
+                used = 0;
+            }
+            cur.push(c);
+            used += cw;
+        }
+    }
+    if !cur.is_empty() || lines.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
+/// `path` in at most `width` columns: when it is wider, the middle is
+/// replaced by `…` and the file name stays. A combining mark is never parted
+/// from its base character.
+#[must_use]
+pub fn shorten_middle(path: &str, width: usize) -> String {
+    if cols(path) <= width {
+        return path.to_owned();
+    }
+    if width <= 1 {
+        return "…".repeat(width);
+    }
+    let start = path.rfind('/').unwrap_or(0);
+    let mut tail = &path[start..];
+    // The whole name does not fit with an ellipsis: keep its end.
+    let budget = width - 1;
+    let mut keep = String::new();
+    if cols(tail) > budget {
+        let mut used = 0;
+        let mut from = tail.len();
+        for (i, c) in tail.char_indices().rev() {
+            let cw = char_cols(c);
+            if used + cw > budget {
+                break;
+            }
+            used += cw;
+            from = i;
+        }
+        tail = &tail[from..];
+        // A mark at the cut would be left without its base.
+        tail = tail.trim_start_matches(|c| char_cols(c) == 0);
+        return format!("…{tail}");
+    }
+    let room = budget - cols(tail);
+    let mut used = 0;
+    for c in path[..start].chars() {
+        let cw = char_cols(c);
+        if used + cw > room {
+            break;
+        }
+        used += cw;
+        keep.push(c);
+    }
+    format!("{keep}…{tail}")
+}
+
+/// The lines a toast takes in `inner` columns.
+///
+/// `text` is word-wrapped, whole, then `path` comes after it. The path goes to the end of the last line when it
+/// fits, else to a line of its own (a second line), else is shortened in the
+/// middle ([`shorten_middle`]); the text is never cut (bn-2m82).
+#[must_use]
+pub fn layout(text: &str, path: Option<&str>, inner: usize) -> Vec<String> {
+    let inner = inner.max(1);
+    let mut lines = wrap(text, inner);
+    let Some(path) = path.filter(|p| !p.is_empty()) else {
+        return lines;
+    };
+    let last = lines.last().map_or(0, |l| cols(l));
+    let room = inner.saturating_sub(last + 1);
+    let inline = if cols(path) <= room {
+        Some(path.to_owned())
+    } else if lines.len() > 1 && room >= MIN_INLINE_PATH {
+        Some(shorten_middle(path, room))
+    } else {
+        None
+    };
+    match (inline, lines.last_mut()) {
+        (Some(p), Some(l)) if !l.is_empty() => {
+            l.push(' ');
+            l.push_str(&p);
+        }
+        _ => lines.push(shorten_middle(path, inner)),
+    }
+    lines
+}
+
 impl Toasts {
     /// Shows `text`. The same text again restarts the toast instead of
     /// stacking a copy.
     pub fn push(&mut self, level: Level, text: &str) {
+        self.push_with_path(level, text, None);
+    }
+
+    /// Shows `text` and, after it, `path`: the reason comes first, and when
+    /// the toast does not fit the path alone is shortened.
+    pub fn push_with_path(&mut self, level: Level, text: &str, path: Option<&str>) {
         let text = escape(text);
+        let path = path.filter(|p| !p.is_empty()).map(escape);
         if let Some(same) = self
             .items
             .iter_mut()
-            .find(|t| t.level == level && t.text == text)
+            .find(|t| t.level == level && t.text == text && t.path == path)
         {
             same.remaining = level.lifetime();
             return;
@@ -109,6 +247,7 @@ impl Toasts {
         self.items.push(Toast {
             level,
             text,
+            path,
             remaining: level.lifetime(),
         });
     }
@@ -168,6 +307,49 @@ mod tests {
         }
         assert_eq!(toasts.items().len(), MAX);
         assert_eq!(toasts.items()[MAX - 1].text, "t9");
+    }
+
+    #[test]
+    fn a_short_toast_is_one_line_and_a_long_one_wraps_whole() {
+        assert_eq!(layout("a b", None, 20), ["a b"]);
+        assert_eq!(layout("a b", Some("/x/y.lua"), 20), ["a b /x/y.lua"]);
+        let text = "script orders was disabled: line 5: attempt to index a nil value";
+        let lines = layout(text, None, 30);
+        assert!(lines.iter().all(|l| cols(l) <= 30), "{lines:?}");
+        assert_eq!(lines.join(" "), text);
+    }
+
+    #[test]
+    fn the_path_goes_last_and_is_cut_in_the_middle_keeping_the_file_name() {
+        let path = "/home/u/.local/share/teapot/projects/long-name/scripts/orders.lua";
+        let lines = layout("script orders was disabled: boom", Some(path), 40);
+        assert_eq!(lines[0], "script orders was disabled: boom");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(cols(&lines[1]) <= 40, "{lines:?}");
+        assert!(lines[1].starts_with("/home/"), "{lines:?}");
+        assert!(lines[1].contains('…') && lines[1].ends_with("/orders.lua"));
+        // Room for it all: the whole path, no ellipsis.
+        let all = layout("boom", Some(path), 100);
+        assert_eq!(all, [format!("boom {path}")]);
+    }
+
+    #[test]
+    fn widths_are_display_columns_wide_and_combining_characters() {
+        // Each of these is two columns wide.
+        let wide = "界".repeat(10);
+        let lines = layout(&wide, None, 8);
+        assert!(lines.iter().all(|l| cols(l) <= 8), "{lines:?}");
+        assert_eq!(lines.concat(), wide);
+        // `e` + combining acute: one column, two chars.
+        let path = "/dir/é́é́é́é́é́é́é́é́/fi\u{301}le.lua";
+        let short = shorten_middle(path, 14);
+        assert!(cols(&short) <= 14, "{short}");
+        assert!(short.ends_with("le.lua") && short.contains('…'), "{short}");
+        assert!(!short.starts_with('\u{301}') && !short.contains("…\u{301}"));
+        // Far too narrow for anything: still within the width.
+        for w in 0..6 {
+            assert!(cols(&shorten_middle(path, w)) <= w, "{w}");
+        }
     }
 
     #[test]

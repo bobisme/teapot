@@ -308,7 +308,7 @@ pub(crate) fn on_tick(app: &App, dt: Duration) -> Cmd<Msg> {
 
 /// [`REFRESHED`]: takes in what the read brought.
 pub fn refreshed(app: &mut App) -> Cmd<Msg> {
-    let mut toasts: Vec<String> = Vec::new();
+    let mut toasts: Vec<(String, Option<String>)> = Vec::new();
     let again = {
         let mut s = app.scripts.lock();
         s.polling = false;
@@ -325,13 +325,13 @@ pub fn refreshed(app: &mut App) -> Cmd<Msg> {
         drop(s);
         !current
     };
-    for text in toasts {
-        app.toast(Level::Error, &text);
+    for (text, path) in toasts {
+        app.toast_with_path(Level::Error, &text, path.as_deref());
     }
     if again { refresh(app) } else { Cmd::None }
 }
 
-fn apply(s: &mut State, arrival: Arrival, toasts: &mut Vec<String>) {
+fn apply(s: &mut State, arrival: Arrival, toasts: &mut Vec<(String, Option<String>)>) {
     s.read = true;
     s.host = arrival.host;
     match arrival.rows {
@@ -343,7 +343,7 @@ fn apply(s: &mut State, arrival: Arrival, toasts: &mut Vec<String>) {
                     if let Some(before) = s.rows.iter().find(|b| b.name == row.name)
                         && was_disabled(before, row)
                     {
-                        toasts.push(disabled_text(row));
+                        toasts.push((disabled_text(row), row.file.clone()));
                     }
                 }
             }
@@ -402,11 +402,34 @@ fn was_disabled(before: &ScriptRow, row: &ScriptRow) -> bool {
             || (row.state == state::ERROR && !row.previous_running))
 }
 
+/// The row's error as a reason: the engine's error starts with the script's
+/// full path (`/home/u/s/a.lua:5: boom`); that path goes last in the toast
+/// (it is the toast's `path`), so here it reads `line 5: boom` (bn-2m82).
+fn error_reason(row: &ScriptRow) -> String {
+    let Some(error) = row.error.as_deref() else {
+        return "it failed".to_owned();
+    };
+    let rest = row
+        .file
+        .as_deref()
+        .and_then(|file| error.strip_prefix(file))
+        .and_then(|rest| rest.strip_prefix(':'));
+    let Some(rest) = rest else {
+        return error.to_owned();
+    };
+    match rest.split_once(": ") {
+        Some((line, why)) if !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit()) => {
+            format!("line {line}: {why}")
+        }
+        _ => rest.to_owned(),
+    }
+}
+
 fn disabled_text(row: &ScriptRow) -> String {
     let why = if row.state == state::UNTRUSTED {
         "its file changed since it was trusted".to_owned()
     } else {
-        row.error.clone().unwrap_or_else(|| "it failed".to_owned())
+        error_reason(row)
     };
     let mut text = format!("script {} was disabled: {why}", row.name);
     if row.state == state::UNTRUSTED {
