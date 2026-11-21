@@ -113,6 +113,9 @@ pub struct Pending {
     pub hook_latency_p95_us: Option<u64>,
     /// Active jobs (M4).
     pub active_jobs: Option<u64>,
+    /// Flows not in the site map yet (bn-2de1): above the follower's
+    /// watermark; `null` when the follower is not running.
+    pub sitemap_backlog: Option<u64>,
 }
 
 /// The process and its runtime.
