@@ -322,11 +322,13 @@ impl Backend for Launching {
     ) -> Result<Envelope, CommandError> {
         let env: teapot_core::dirs::Env = std::env::vars_os().collect();
         let (pass, enforce) = engine_run::start_flags(&call.args);
+        let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
         let mut engine = engine_run::EngineFor::reach(&engine_run::Reach {
             project: self.project.as_deref(),
             env: &env,
             pass,
             enforce,
+            argv: &argv,
         })?;
         let result = call_engine(&engine.dir, &mut engine.found, call, items);
         let started = engine.started;

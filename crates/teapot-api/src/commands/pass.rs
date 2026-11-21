@@ -219,17 +219,34 @@ pub struct DropList {
 pub struct EnforcementInfo {
     /// Whether the engine runs under playpen.
     pub on: bool,
-    /// A stable code: `on`, `no-pass`, `not-linux`, `playpen-unavailable`
-    /// (`playpen doctor` did not pass), or `not-enforced` (everything needed
-    /// is there, but this engine was started without it: `--no-enforce`).
+    /// A stable code: `on`, `no-pass`, `not-enforceable` (playpen cannot
+    /// enforce this pass: see `not_enforceable`), `not-linux`,
+    /// `playpen-unavailable` (`playpen doctor` did not pass), `not-enforced`
+    /// (everything needed is there, but this engine was started without it:
+    /// `--no-enforce`) or `default-on` (no engine runs; the next start is
+    /// enforced).
     pub code: String,
     /// The reason in words.
     pub why: String,
+    /// Whether playpen can enforce this pass at all. False when a destination
+    /// includes a loopback address, which playpen refuses: with enforcement
+    /// on, the engine does not start (`pass-not-enforceable`, exit 4) and
+    /// `--no-enforce` runs it on teapot's own gate. True with no pass.
+    #[serde(default = "enforceable_default")]
+    pub enforceable: bool,
+    /// Why not, one line per destination playpen refuses (its label and
+    /// address); empty when `enforceable`.
+    #[serde(default)]
+    pub not_enforceable: Vec<String>,
     /// Always false: playpen sees packets and never enforces a destination's
     /// `names`. Name rules are teapot's alone, enforced or not.
     pub playpen_enforces_names: bool,
     /// The last drop list playpen reported, or null when there is none.
     pub last_drop_list: Option<DropList>,
+}
+
+const fn enforceable_default() -> bool {
+    true
 }
 
 /// The policy lock, as `proxy status` reports it.
@@ -330,7 +347,11 @@ impl Command for PassShow {
         "Prints what `hallpass status` prints (owner, reference, window, destinations, \
          counters) and how teapot applies it: the relay policy, the policy lock, \
          whether playpen enforces the pass (and why not), the last playpen drop list, \
-         and who holds names to a rule. playpen does not enforce a destination's \
+         and who holds names to a rule. When playpen cannot enforce the pass at all \
+         (a destination includes a loopback address), that comes first: \
+         `enforcement.enforceable` is false with the reasons, and a start with \
+         enforcement on is refused (`pass-not-enforceable`, exit 4) until it is \
+         given `--no-enforce`. playpen does not enforce a destination's \
          `names`; name rules are teapot's alone. When the pass file was edited so \
          that it would widen what the engine allows, says a newer pass is waiting and \
          what would change at the next start. Each ceiling has `spent` (units \
@@ -401,6 +422,15 @@ pub struct PassVerdict {
     /// How a connection is treated: `allowed` by a pass destination, or
     /// `unbound` when no pass is attached.
     pub verdict: String,
+    /// Whether playpen can enforce the pass at all (as in `pass show`'s
+    /// `enforcement.enforceable`): false when a destination includes a
+    /// loopback address. True with no pass.
+    #[serde(default = "enforceable_default")]
+    pub enforceable: bool,
+    /// Why not, one line per destination playpen refuses; empty when
+    /// `enforceable`.
+    #[serde(default)]
+    pub not_enforceable: Vec<String>,
 }
 
 /// `teapot pass check <url|host:port>`.
@@ -422,7 +452,8 @@ impl Command for PassCheck {
          connector would connect. When every address is refused it exits 4 with the \
          address, hallpass's refusal code and message verbatim, and the fix. Upper \
          case, a trailing dot and internationalized spellings are read as the gate \
-         reads them. Sends no traffic and spends nothing.",
+         reads them. Says first when playpen cannot enforce the pass at all \
+         (`enforceable` false, with the reasons). Sends no traffic and spends nothing.",
     )
     .args(&[ArgHint::positional("target")
         .value_name("URL|HOST:PORT")

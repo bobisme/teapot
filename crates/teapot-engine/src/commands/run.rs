@@ -42,7 +42,7 @@ use teapot_store::project::ProjectDir;
 use super::proxy::{self, FoundEngine, StartRequest};
 use crate::browser::flags::proxy_url;
 use crate::child_env;
-use crate::enforce::launcher::check_run_from_outside;
+use crate::enforce::launcher::{self, check_run_from_outside};
 use crate::engine::EngineCtx;
 use crate::runtime::{self, RuntimeSettings};
 
@@ -151,6 +151,10 @@ pub struct Reach<'a> {
     pub pass: Option<String>,
     /// `--enforce` / `--no-enforce`.
     pub enforce: Option<bool>,
+    /// The command line of the command that needs the engine (its program
+    /// first): a start refused because playpen cannot enforce the pass names
+    /// this command with `--no-enforce` as the fix (bn-2803).
+    pub argv: &'a [OsString],
 }
 
 fn cwd() -> Result<std::path::PathBuf, CommandError> {
@@ -218,7 +222,15 @@ impl EngineFor {
             argv,
             env: reach.env.clone(),
         };
-        let envelope = proxy::start(&request, &mut |_| {})?;
+        let envelope = proxy::start(&request, &mut |_| {}).map_err(|e| {
+            // The fix proxy start gives names `proxy start`; this command
+            // with --no-enforce is the one to run again.
+            if e.reason() == launcher::PASS_NOT_ENFORCEABLE {
+                e.with_fix(launcher::no_enforce_command(reach.argv, dir.root()))
+            } else {
+                e
+            }
+        })?;
         let state = serde_json::from_value::<ProxyStarted>(envelope.value)
             .map_or(StartState::Running, |s| s.state);
         let found =

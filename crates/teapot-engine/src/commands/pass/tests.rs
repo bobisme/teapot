@@ -381,6 +381,69 @@ fn show_says_whether_enforcement_is_on_and_why_not() {
     assert!(report.advice.iter().any(|a| a.kind == "not-enforced"));
 }
 
+/// bn-2803: a pass with a loopback destination says first, in `pass show`
+/// and `pass check`, that playpen cannot enforce it, and why.
+#[test]
+fn show_and_check_say_first_that_a_loopback_pass_cannot_be_enforced() {
+    let (tmp, dir) = project();
+    let destinations = "\n[[destination]]\nlabel = \"testbed\"\naddress = \"127.0.0.1\"\nprotocol = \"tcp\"\nports = 8080\n\n[[destination]]\nlabel = \"web\"\naddress = \"192.0.2.20\"\nprotocol = \"tcp\"\nports = 80\n";
+    let text = pass_text(
+        "2020-01-01T00:00:00Z",
+        "2099-01-01T00:00:00Z",
+        destinations,
+        "",
+    );
+    let file = write_pass(tmp.path(), "lo.pass.toml", &text);
+    call(&dir, "pass.attach", json!({"file": file.to_string_lossy()})).expect("attach");
+
+    let report = show_report(&dir, &|| Doctor::Passed);
+    let e = &report.value.enforcement;
+    assert!(!e.enforceable);
+    assert_eq!(e.code, "not-enforceable");
+    assert_eq!(e.not_enforceable.len(), 1, "{:?}", e.not_enforceable);
+    assert!(
+        e.not_enforceable[0].contains("destination 'testbed' (127.0.0.1)"),
+        "{:?}",
+        e.not_enforceable
+    );
+    let first = report.advice.first().expect("advice");
+    assert_eq!(first.kind, "pass-not-enforceable");
+    assert!(first.message.contains("--no-enforce"), "{}", first.message);
+    assert!(!report.advice.iter().any(|a| a.kind == "not-enforced"));
+
+    let out = call(&dir, "pass.check", json!({"target": "192.0.2.20:80"})).expect("check");
+    assert_eq!(out.value["enforceable"], false);
+    assert!(
+        out.value["not_enforceable"][0]
+            .as_str()
+            .is_some_and(|r| r.contains("'testbed' (127.0.0.1)")),
+        "{}",
+        out.value
+    );
+    assert_eq!(out.advice[0].kind, "pass-not-enforceable");
+    // A refused target carries it too.
+    let err = call(&dir, "pass.check", json!({"target": "192.0.2.21:80"})).expect_err("refused");
+    assert_eq!(err.advice()[0].kind, "pass-not-enforceable");
+
+    // Without the loopback destination the pass can be enforced.
+    let only_web = pass_text(
+        "2020-01-01T00:00:00Z",
+        "2099-01-01T00:00:00Z",
+        "\n[[destination]]\nlabel = \"web\"\naddress = \"192.0.2.20\"\nprotocol = \"tcp\"\nports = 80\n",
+        "",
+    );
+    let file = write_pass(tmp.path(), "web.pass.toml", &only_web);
+    call(&dir, "pass.attach", json!({"file": file.to_string_lossy()})).expect("attach");
+    let report = show_report(&dir, &|| Doctor::Passed);
+    assert!(report.value.enforcement.enforceable);
+    assert_eq!(
+        report.value.enforcement.not_enforceable,
+        Vec::<String>::new()
+    );
+    let out = call(&dir, "pass.check", json!({"target": "192.0.2.20:80"})).expect("check");
+    assert_eq!(out.value["enforceable"], true);
+}
+
 #[test]
 fn enforcement_codes_cover_every_reason() {
     let passed = || Doctor::Passed;
@@ -398,14 +461,37 @@ fn enforcement_codes_cover_every_reason() {
         facts(true, true, true, true),
         &failing_doctor,
         drops.clone(),
+        Vec::new(),
     );
     assert_eq!((on.on, on.code.as_str()), (true, "on"));
+    assert!(on.enforceable);
     assert_eq!(on.last_drop_list, drops);
     let code = |has_pass, running, linux, doctor: &dyn Fn() -> Doctor| {
-        let e = enforcement(facts(false, has_pass, running, linux), doctor, None);
-        assert!(!e.on && !e.why.is_empty() && !e.playpen_enforces_names);
+        let e = enforcement(
+            facts(false, has_pass, running, linux),
+            doctor,
+            None,
+            Vec::new(),
+        );
+        assert!(!e.on && !e.why.is_empty() && !e.playpen_enforces_names && e.enforceable);
         e.code
     };
+    // bn-2803: a pass playpen refuses says so before anything else, and the
+    // doctor is not asked.
+    let boom = || -> Doctor { panic!("doctor must not be run") };
+    let lo = enforcement(
+        facts(false, true, false, true),
+        &boom,
+        None,
+        vec!["destination 'testbed' (127.0.0.1) includes loopback addresses".to_owned()],
+    );
+    assert_eq!(lo.code, "not-enforceable");
+    assert!(!lo.enforceable);
+    assert!(
+        lo.why.contains("'testbed' (127.0.0.1)") && lo.why.contains("--no-enforce"),
+        "{}",
+        lo.why
+    );
     assert_eq!(code(false, true, true, &passed), "no-pass");
     assert_eq!(code(true, true, false, &passed), "not-linux");
     assert_eq!(
@@ -415,7 +501,6 @@ fn enforcement_codes_cover_every_reason() {
     assert_eq!(code(true, true, true, &passed), "not-enforced");
     assert_eq!(code(true, false, true, &passed), "default-on");
     // The doctor is asked only when nothing else already says no.
-    let boom = || -> Doctor { panic!("doctor must not be run") };
     assert_eq!(code(false, false, true, &boom), "no-pass");
     assert_eq!(code(true, false, false, &boom), "not-linux");
 }
