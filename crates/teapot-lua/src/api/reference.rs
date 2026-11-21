@@ -75,6 +75,138 @@ pub const REFERENCE: &[ApiEntry] = &[
     // bn-2ps4: t.flows.list, t.flows.get.
     // bn-1gbx: t.store, t.log, t.scope.
     // bn-4z0j: t.util.
+    ApiEntry {
+        name: "t.util.base64.encode",
+        availability: Availability::Both,
+        signature: "t.util.base64.encode(s)",
+        summary: "encode the bytes of s as base64; raises past the 20 MB limit",
+    },
+    ApiEntry {
+        name: "t.util.base64.decode",
+        availability: Availability::Both,
+        signature: "t.util.base64.decode(s)",
+        summary: "decode base64 text to bytes; raises on malformed input or past the limits of teapot decode",
+    },
+    ApiEntry {
+        name: "t.util.base64url.encode",
+        availability: Availability::Both,
+        signature: "t.util.base64url.encode(s)",
+        summary: "encode the bytes of s as base64url; raises past the 20 MB limit",
+    },
+    ApiEntry {
+        name: "t.util.base64url.decode",
+        availability: Availability::Both,
+        signature: "t.util.base64url.decode(s)",
+        summary: "decode base64url text to bytes; raises on malformed input or past the limits of teapot decode",
+    },
+    ApiEntry {
+        name: "t.util.hex.encode",
+        availability: Availability::Both,
+        signature: "t.util.hex.encode(s)",
+        summary: "encode the bytes of s as hex; raises past the 20 MB limit",
+    },
+    ApiEntry {
+        name: "t.util.hex.decode",
+        availability: Availability::Both,
+        signature: "t.util.hex.decode(s)",
+        summary: "decode hex text to bytes; raises on malformed input or past the limits of teapot decode",
+    },
+    ApiEntry {
+        name: "t.util.url.encode",
+        availability: Availability::Both,
+        signature: "t.util.url.encode(s)",
+        summary: "encode the bytes of s as url; raises past the 20 MB limit",
+    },
+    ApiEntry {
+        name: "t.util.url.decode",
+        availability: Availability::Both,
+        signature: "t.util.url.decode(s)",
+        summary: "decode url text to bytes; raises on malformed input or past the limits of teapot decode",
+    },
+    ApiEntry {
+        name: "t.util.html.encode",
+        availability: Availability::Both,
+        signature: "t.util.html.encode(s)",
+        summary: "encode the bytes of s as html; raises past the 20 MB limit",
+    },
+    ApiEntry {
+        name: "t.util.html.decode",
+        availability: Availability::Both,
+        signature: "t.util.html.decode(s)",
+        summary: "decode html text to bytes; raises on malformed input or past the limits of teapot decode",
+    },
+    ApiEntry {
+        name: "t.util.sha1",
+        availability: Availability::Both,
+        signature: "t.util.sha1(data, raw)",
+        summary: "sha1 of data as lowercase hex, or raw bytes when raw is true",
+    },
+    ApiEntry {
+        name: "t.util.sha256",
+        availability: Availability::Both,
+        signature: "t.util.sha256(data, raw)",
+        summary: "sha256 of data as lowercase hex, or raw bytes when raw is true",
+    },
+    ApiEntry {
+        name: "t.util.md5",
+        availability: Availability::Both,
+        signature: "t.util.md5(data, raw)",
+        summary: "md5 of data as lowercase hex, or raw bytes when raw is true",
+    },
+    ApiEntry {
+        name: "t.util.hmac",
+        availability: Availability::Both,
+        signature: "t.util.hmac(alg, key, data, raw)",
+        summary: "HMAC of data; alg is \"sha1\", \"sha256\" or \"md5\"; hex, or raw bytes when raw is true",
+    },
+    ApiEntry {
+        name: "t.util.jwt.parse",
+        availability: Availability::Both,
+        signature: "t.util.jwt.parse(token)",
+        summary: "header, payload, alg, typ, exp and signature_len of a JWT; structure only, nothing is verified",
+    },
+    ApiEntry {
+        name: "t.util.re.find",
+        availability: Availability::Both,
+        signature: "t.util.re.find(pattern, s, init)",
+        summary: "start, stop (1-based, inclusive) of the first match, or nil; linear-time regex, size-limited",
+    },
+    ApiEntry {
+        name: "t.util.re.match",
+        availability: Availability::Both,
+        signature: "t.util.re.match(pattern, s, init)",
+        summary: "match table (m[0], groups, m.named, m.start, m.stop) or nil",
+    },
+    ApiEntry {
+        name: "t.util.re.gmatch",
+        availability: Availability::Both,
+        signature: "t.util.re.gmatch(pattern, s)",
+        summary: "iterator of match tables",
+    },
+    ApiEntry {
+        name: "t.util.re.gsub",
+        availability: Availability::Both,
+        signature: "t.util.re.gsub(pattern, s, repl, max)",
+        summary: "replace matches; repl is a $1-template string, a function or a table; returns string and count",
+    },
+    ApiEntry {
+        name: "t.util.json.encode",
+        availability: Availability::Both,
+        signature: "t.util.json.encode(value)",
+        summary: "compact JSON text of a Lua value; raises on cycles, functions and non-UTF-8 strings",
+    },
+    ApiEntry {
+        name: "t.util.json.decode",
+        availability: Availability::Both,
+        signature: "t.util.json.decode(text)",
+        summary: "Lua value of JSON text; null is t.util.json.null; raises on malformed input",
+    },
+    ApiEntry {
+        name: "t.util.json.null",
+        availability: Availability::Both,
+        signature: "t.util.json.null",
+        summary: "the value JSON null decodes to and encodes from",
+    },
 ];
 
 /// The entry named `name`.

@@ -78,6 +78,7 @@ pub fn module(lua: &Lua, role: Role) -> mlua::Result<Table> {
     // bn-2ps4: t.flows.list, t.flows.get (check: yields; hook: raises NOT_IN_HOOK).
     // bn-1gbx: t.store, t.log, t.scope.
     // bn-4z0j: t.util.
+    util::install(lua, &t)?;
     Ok(t)
 }
 

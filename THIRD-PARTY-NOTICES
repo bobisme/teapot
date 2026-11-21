@@ -17,7 +17,7 @@ OVERVIEW
 ================================================================================
 Section 1: MIT License (with OpenAI/Anthropic Rider), LicenseRef-MIT-OpenAI-Anthropic-Rider
 Section 2: all other licences:
-  MIT License (MIT): 245 crates
+  MIT License (MIT): 246 crates
   ISC License (ISC): 23 crates
   Unicode License v3 (Unicode-3.0): 20 crates
   BSD 3-Clause "New" or "Revised" License (BSD-3-Clause): 11 crates
@@ -3098,6 +3098,7 @@ DEALINGS IN THE SOFTWARE.
 MIT License (MIT)
 
 Used by:
+  md-5 0.11.0 (https://github.com/RustCrypto/hashes)
   sha1 0.11.0 (https://github.com/RustCrypto/hashes)
   sha2 0.11.1 (https://github.com/RustCrypto/hashes)
 
