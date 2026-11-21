@@ -19,6 +19,7 @@ Run the commands below in `crates/teapot-core`.
 | `roundtrip` | Parse, forward, parse again, and the smuggling invariant (module docs of `tests/codec_props/cross.rs`) | control byte, cut byte, then bytes |
 | `raw` | `exact_request` / `exact_response` return the original bytes or a typed `NotExact`, never other bytes | control byte, cut byte, then bytes |
 | `filter_parse` | The filter language parser (bn-ely) | text |
+| `html` | The HTML wrapper (bn-4914): caps hold (bytes, depth, nodes, output counts), links are `http`/`https` without fragment, form plans, `GET` URLs and selections never panic | control byte (bit 0: small limits; bit 1: `http:` page), then bytes |
 
 The control byte of `head`, `framing`, `roundtrip` and `raw` is documented in
 each target (bit 0: response; bit 1: small limits; bits 2-3: the method a

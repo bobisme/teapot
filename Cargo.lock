@@ -3118,6 +3118,7 @@ dependencies = [
  "base64",
  "brotli",
  "flate2",
+ "html5ever",
  "httparse",
  "idna",
  "insta",
