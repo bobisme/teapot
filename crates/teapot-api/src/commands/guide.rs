@@ -116,7 +116,10 @@ pub const TOPICS: &[Topic] = &[
             ),
             // M4 (notes/m4-layout.md): listener modes, one slot per bone.
             // bn-ouw4: proxy start --mode (and proxy.mode).
-
+            step(
+                "The listener mode is regular unless you choose one (`--mode`, or `teapot config set proxy.mode`); a mode change needs a restart, and `proxy status` shows the mode it runs in",
+                "teapot proxy start --detach --mode regular",
+            ),
             // bn-arg6: reverse mode.
 
             // bn-24i0: upstream mode through the pass gate.

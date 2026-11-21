@@ -14,6 +14,9 @@ Options:
                             host. The failure is still recorded on the flow.
       --listen <ADDR:PORT>  Listen on this address instead of `[proxy] address` and `port`, such
                             as `127.0.0.1:8080` (port 0 picks a free one).
+      --mode <MODE>         The listener mode instead of `[proxy] mode`: `regular`,
+                            `reverse:<http(s)://host[:port]>` or `upstream:<http://host[:port]>`.
+                            Changing it needs a restart.
   -h, --help                Print help
 
 Global options:
@@ -33,11 +36,14 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Starts the engine for the project: the proxy listener, the store writer and the control socket other teapot commands reach it on. In the foreground it runs until SIGINT or SIGTERM (a second one exits at once) or `teapot proxy stop`; with --detach it runs in the background and the command returns once it answers. If an engine already runs for the project, the command returns that one and starts nothing; asking for different settings than it runs with is refused. With a pass attached it runs under playpen when playpen is installed and `playpen doctor` passes (--no-enforce opts out). The policy of an engine started with a pass or --lock-policy is locked until it stops.
+Starts the engine for the project: the proxy listener, the store writer and the control socket other teapot commands reach it on. In the foreground it runs until SIGINT or SIGTERM (a second one exits at once) or `teapot proxy stop`; with --detach it runs in the background and the command returns once it answers. If an engine already runs for the project, the command returns that one and starts nothing; asking for different settings than it runs with is refused. --mode (or `[proxy] mode`, `teapot config set proxy.mode`) is the listener mode: `regular` (the default), `reverse:https://target` or `upstream:http://corp:3128`; a bad mode is refused with the forms that are valid (exit 1), and changing it needs a restart. With a pass attached it runs under playpen when playpen is installed and `playpen doctor` passes (--no-enforce opts out). The policy of an engine started with a pass or --lock-policy is locked until it stops.
 
 Examples:
   # Run in the foreground
   teapot proxy start
+
+  # Choose the listener mode (regular is the default)
+  teapot proxy start --mode regular
 
   # Run in the background on a chosen port
   teapot proxy start --detach --listen 127.0.0.1:8080

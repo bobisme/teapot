@@ -749,7 +749,12 @@ impl Check for ConfigFile {
                     config.section::<Proxy>().map(|p| p.settings()),
                     config.section::<Budget>().map(|b| b.resolve()),
                 ) {
-                    (Ok(Ok(_)), Ok(Ok(_))) => Outcome::ok(format!("{} is valid", shown(&path))),
+                    // bn-ouw4: the listener mode the next start will use.
+                    (Ok(Ok(proxy)), Ok(Ok(_))) => Outcome::ok(format!(
+                        "{} is valid (listener mode: {})",
+                        shown(&path),
+                        proxy.mode
+                    )),
                     (Err(e), _) => Outcome::fail(e.to_string(), config_fix(&path)),
                     (Ok(Err(e)), _) => Outcome::fail(e.to_string(), config_fix(&path)),
                     (_, Err(e)) => Outcome::fail(e.to_string(), config_fix(&path)),

@@ -62,6 +62,14 @@ pub struct EngineInfo {
     pub pass: Option<String>,
     /// The engine's build (its `teapot` version).
     pub build: String,
+    /// The listener mode it runs in: `regular`, `reverse:<url>` or
+    /// `upstream:<url>` (bn-ouw4).
+    #[serde(default = "default_mode")]
+    pub mode: String,
+}
+
+fn default_mode() -> String {
+    "regular".to_owned()
 }
 
 // ---- proxy start ----------------------------------------------------------
@@ -97,6 +105,11 @@ pub struct ProxyStartArgs {
     /// host. The failure is still recorded on the flow.
     #[serde(default)]
     pub insecure: bool,
+    /// The listener mode instead of `[proxy] mode`: `regular`,
+    /// `reverse:<http(s)://host[:port]>` or `upstream:<http://host[:port]>`.
+    /// Changing it needs a restart.
+    #[serde(default)]
+    pub mode: Option<String>,
 }
 
 /// How `proxy start` ended.
@@ -161,7 +174,11 @@ impl Command for ProxyStart {
          SIGINT or SIGTERM (a second one exits at once) or `teapot proxy stop`; with \
          --detach it runs in the background and the command returns once it answers. If an \
          engine already runs for the project, the command returns that one and starts \
-         nothing; asking for different settings than it runs with is refused. With a pass \
+         nothing; asking for different settings than it runs with is refused. \
+         --mode (or `[proxy] mode`, `teapot config set proxy.mode`) is the listener mode: \
+         `regular` (the default), `reverse:https://target` or `upstream:http://corp:3128`; \
+         a bad mode is refused with the forms that are valid (exit 1), and changing it \
+         needs a restart. With a pass \
          attached it runs under playpen when playpen is installed and `playpen doctor` \
          passes (--no-enforce opts out). The policy of an engine started with a pass or \
          --lock-policy is locked until it stops.",
@@ -169,10 +186,15 @@ impl Command for ProxyStart {
     .mutating()
     .args(&[
         ArgHint::flag("listen").value_name("ADDR:PORT"),
+        ArgHint::flag("mode").value_name("MODE"),
         ArgHint::flag("detach").short('d'),
     ])
     .examples(&[
         Example::new("Run in the foreground", "teapot proxy start"),
+        Example::new(
+            "Choose the listener mode (regular is the default)",
+            "teapot proxy start --mode regular",
+        ),
         Example::new(
             "Run in the background on a chosen port",
             "teapot proxy start --detach --listen 127.0.0.1:8080",
