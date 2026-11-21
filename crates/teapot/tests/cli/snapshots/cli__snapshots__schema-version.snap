@@ -214,6 +214,11 @@ expression: pretty(schema)
             "description": "The proxy listener, `address:port`.",
             "type": "string"
           },
+          "mode": {
+            "default": "regular",
+            "description": "The listener mode it runs in: `regular`, `reverse:<url>` or\n`upstream:<url>` (bn-ouw4).",
+            "type": "string"
+          },
           "pass": {
             "default": null,
             "description": "The pass file the engine was started with, if any.",

@@ -22,11 +22,14 @@ Capture traffic through the proxy
 6. Or run one command through it. A flow that a script hook or a rule edited is a request teapot changed, so it is sent only to a destination in scope (the refusal you meet first): `teapot scope suggest` lists what to add
    teapot run -- curl -s https://app.example.test/
 
-7. Is it healthy
+7. The listener mode is regular unless you choose one (`--mode`, or `teapot config set proxy.mode`); a mode change needs a restart, and `proxy status` shows the mode it runs in
+   teapot proxy start --detach --mode regular
+
+8. Is it healthy
    teapot proxy status --json
 
-8. After a disk or writer failure, restart capture
+9. After a disk or writer failure, restart capture
    teapot proxy capture resume
 
-9. Stop it
+10. Stop it
    teapot proxy stop

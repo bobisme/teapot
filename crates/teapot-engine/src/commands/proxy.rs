@@ -68,11 +68,12 @@ use teapot_api::socket::dir::{ProjectKey, SocketPaths};
 use teapot_api::socket::discovery::{Discovered, DiscoveryConfig, LockHolder, discover};
 use teapot_api::socket::protocol::BUILD_VERSION;
 use teapot_core::dirs::{self, Env};
+use teapot_core::mode::Mode;
 use teapot_store::budget::{CaptureState, CaptureSupervisor, ResumeError, ResumeReport};
 use teapot_store::config::Config;
 use teapot_store::config::hosts::Hosts;
 use teapot_store::config::pass::Pass as PassConfig;
-use teapot_store::config::proxy::{PortChoice, ProxySettings};
+use teapot_store::config::proxy::{PortChoice, Proxy, ProxySettings};
 use teapot_store::index::{
     IndexBatch, IndexReply, IndexSink, IndexStartError, IndexStatus, Indexer, IndexerConfig,
     SubmitError, WriterLoad,
@@ -306,6 +307,49 @@ pub const fn apply_listen(mut proxy: ProxySettings, listen: Option<SocketAddr>) 
     proxy
 }
 
+/// Applies `--mode` to the `[proxy]` settings: the flag, when given, over
+/// `[proxy] mode` (bn-ouw4).
+#[must_use]
+pub fn apply_mode(mut proxy: ProxySettings, mode: Option<Mode>) -> ProxySettings {
+    if let Some(mode) = mode {
+        proxy.mode = mode;
+    }
+    proxy
+}
+
+/// `--mode` as a mode: a usage error that lists the valid forms.
+fn parse_mode(text: &str) -> Result<Mode, CommandError> {
+    text.parse::<Mode>().map_err(|e| {
+        CommandError::usage("invalid-mode", format!("--mode: {e}"))
+            .with_fix("teapot proxy start --mode regular")
+    })
+}
+
+/// A valid mode that nothing serves yet, as a usage error with the fix.
+fn mode_not_built(error: &crate::modes::ModeNotBuilt) -> CommandError {
+    CommandError::usage("mode-not-built", error.to_string())
+        .with_fix("teapot proxy start --mode regular")
+}
+
+/// Refuses a mode nothing serves yet before anything starts (and before
+/// `--detach` forks), so the refusal is this command's own. The mode is
+/// `--mode`, else `[proxy] mode`; a config that does not load is left to the
+/// start itself to report.
+fn refuse_unserved_mode(dir: &ProjectDir, flag: Option<Mode>) -> Result<(), CommandError> {
+    // A config that does not load (a `[proxy]` value that is wrong included)
+    // stops the start whichever way it is reached, so say so here, as the
+    // usage error the foreground start gives, not as a background engine
+    // that exited.
+    let configured = match Config::load(&dir.config_path()) {
+        Ok(config) => match config.section::<Proxy>() {
+            Ok(proxy) => proxy.settings().map_err(config_error)?.mode,
+            Err(_) => Mode::Regular,
+        },
+        Err(e) => return Err(config_error(e)),
+    };
+    crate::modes::require_built(&flag.unwrap_or(configured)).map_err(|e| mode_not_built(&e))
+}
+
 // ---------------------------------------------------------------------------
 // Engine-side handlers.
 
@@ -330,6 +374,7 @@ pub fn engine_info(ctx: &EngineCtx) -> EngineInfo {
         enforced: ctx.enforced,
         pass: lock.pass_path,
         build: BUILD_VERSION.to_owned(),
+        mode: ctx.mode.to_string(),
     }
 }
 
@@ -346,6 +391,12 @@ fn conflicts(ctx: &EngineCtx, info: &EngineInfo, args: &ProxyStartArgs) -> Vec<S
                 "--listen {listen} (it listens on {})",
                 ctx.listener
             )),
+        }
+    }
+    if let Some(text) = &args.mode {
+        // A mode that does not parse cannot be the running one.
+        if text.parse::<Mode>().map_or(true, |want| want != ctx.mode) {
+            out.push(format!("--mode {text} (it runs in {} mode)", ctx.mode));
         }
     }
     if let Some(pass) = &args.pass {
@@ -804,10 +855,14 @@ pub fn start(
             })
         })
         .transpose()?;
+    // bn-ouw4: a bad `--mode` is a usage error, and a mode nothing serves
+    // yet is refused, before the project is touched or anything detaches.
+    let mode = args.mode.as_deref().map(parse_mode).transpose()?;
     let here = cwd()?;
     let dir = teapot_store::project::locate(project.as_deref(), &here, env)
         .map_err(start_project_error)?
         .dir;
+    refuse_unserved_mode(&dir, mode)?;
     let detached_child = env.get(DETACHED_ENV).is_some();
     if args.detach && !detached_child {
         refuse_unenforceable(&dir, &here, request)?;
@@ -967,6 +1022,7 @@ pub fn engine_error(error: EngineError) -> CommandError {
         | EngineError::WriterConfig(_)
         | EngineError::BudgetConfig(_)
         | EngineError::LogConfig(_) => config_error(message),
+        EngineError::Mode(e) => mode_not_built(&e),
         EngineError::Listen(_) => CommandError::system("listen-failed", message)
             .with_fix("teapot proxy start --listen 127.0.0.1:0"),
         EngineError::Enforce(_) => {
@@ -1017,6 +1073,7 @@ fn run_here(
     options.enforced = enforced;
     options.listen = listen;
     options.insecure = args.insecure;
+    options.mode = args.mode.as_deref().map(parse_mode).transpose()?;
     // A detached engine has no terminal: its log file is enough.
     options.log = Some(LogOptions {
         level: None,

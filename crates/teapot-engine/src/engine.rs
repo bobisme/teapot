@@ -160,6 +160,9 @@ pub struct EngineOptions {
     /// `proxy start --insecure` (bn-6vy): a failed upstream certificate
     /// verification is let through for every host (and recorded).
     pub insecure: bool,
+    /// `proxy start --mode` (bn-ouw4): this listener mode instead of
+    /// `[proxy] mode`.
+    pub mode: Option<teapot_core::mode::Mode>,
 }
 
 impl EngineOptions {
@@ -187,6 +190,7 @@ impl EngineOptions {
             enforced: None,
             listen: None,
             insecure: false,
+            mode: None,
         }
     }
 }
@@ -451,6 +455,9 @@ pub struct EngineCtx {
     // bn-1752: the macro recording mark (`crate::macros::record`).
 
     // bn-ouw4: the listener mode (`crate::modes`).
+    /// The listener mode the engine runs in, from `--mode` or `proxy.mode`.
+    /// Fixed for the engine's life: changing it needs a restart.
+    pub mode: teapot_core::mode::Mode,
 }
 
 /// The runtime handle the task counts of `proxy status` come from.
@@ -598,6 +605,9 @@ pub enum EngineError {
     /// A `[proxy]` value is out of range.
     #[error(transparent)]
     ProxyConfig(#[from] ProxyConfigError),
+    /// The listener mode is valid but not served yet (bn-ouw4).
+    #[error(transparent)]
+    Mode(#[from] crate::modes::ModeNotBuilt),
     /// The runtime could not be built, or its reactor is the fallback.
     #[error(transparent)]
     Runtime(#[from] RuntimeError),
@@ -729,6 +739,7 @@ pub fn run(
         enforced,
         listen,
         insecure,
+        mode,
     } = options;
     let clock = SystemClock::shared();
 
@@ -736,6 +747,10 @@ pub fn run(
     let config = Config::load(&project.config_path())?;
     let proxy = config.section::<Proxy>()?.settings()?;
     let proxy = crate::commands::proxy::apply_listen(proxy, listen);
+    // bn-ouw4: `--mode` over `[proxy] mode`; a mode nothing serves yet stops
+    // the start here, before anything is taken or bound.
+    let proxy = crate::commands::proxy::apply_mode(proxy, mode);
+    crate::modes::require_built(&proxy.mode)?;
     // bn-3as: `[hosts]` pins in front of the system resolver.
     let resolver = Arc::new(system_resolver::production(&config.section::<Hosts>()?));
     let writer = config.section::<Writer>()?.resolve()?;
@@ -1016,6 +1031,7 @@ pub fn run(
     // bn-175c: build the challenge matcher from the bundled table and `[challenge]`.
 
     // bn-ouw4: the listener mode from `--mode` or `proxy.mode` (`crate::modes`).
+    let listener_mode = proxy.mode.clone();
     let engine_ctx = Arc::new(EngineCtx {
         instance: instance.clone(),
         project_id,
@@ -1082,6 +1098,7 @@ pub fn run(
         // bn-1752: the macro recording mark.
 
         // bn-ouw4: the listener mode.
+        mode: listener_mode,
     });
     // The Lua threads run from here on: a failure now stops them (bn-2rim).
     let registry = match crate::commands::engine_registry(&engine_ctx) {

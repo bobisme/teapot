@@ -44,6 +44,14 @@ expression: pretty(schema)
             "description": "`--lock-policy` (global flag).",
             "type": "boolean"
           },
+          "mode": {
+            "default": null,
+            "description": "The listener mode instead of `[proxy] mode`: `regular`,\n`reverse:<http(s)://host[:port]>` or `upstream:<http://host[:port]>`.\nChanging it needs a restart.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "pass": {
             "default": null,
             "description": "`--pass FILE` (global flag).",
@@ -193,6 +201,11 @@ expression: pretty(schema)
             "description": "The proxy listener, `address:port`.",
             "type": "string"
           },
+          "mode": {
+            "default": "regular",
+            "description": "The listener mode it runs in: `regular`, `reverse:<url>` or\n`upstream:<url>` (bn-ouw4).",
+            "type": "string"
+          },
           "pass": {
             "default": null,
             "description": "The pass file the engine was started with, if any.",
@@ -315,6 +328,11 @@ expression: pretty(schema)
           },
           "listener": {
             "description": "The proxy listener, `address:port`.",
+            "type": "string"
+          },
+          "mode": {
+            "default": "regular",
+            "description": "The listener mode it runs in: `regular`, `reverse:<url>` or\n`upstream:<url>` (bn-ouw4).",
             "type": "string"
           },
           "pass": {

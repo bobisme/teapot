@@ -17,7 +17,12 @@
 //! buffer-limit-bytes = 8388608          # most body bytes held for the body stages
 //! stream-piece-bytes = 16384            # most bytes read and forwarded at once
 //! event-stream-idle-timeout-secs = 3600 # the same for text/event-stream; 0 = none
+//! mode = "regular"           # or "reverse:https://host", "upstream:http://host:3128"
 //! ```
+//!
+//! `mode` (bn-ouw4, plan 3.1) is the listener mode, parsed once by
+//! [`teapot_core::mode::Mode`]; `proxy start --mode` overrides it, and
+//! changing it needs a restart.
 //!
 //! The three body keys are bn-25s's (plan 6.5): a body past the buffer limit
 //! is streamed, and a streamed body moves in pieces of at most
@@ -40,6 +45,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use teapot_core::mode::{EXPECTED_FORMS, Mode};
 
 use super::Applies::AtStart;
 use super::{KeyInfo, Section};
@@ -139,6 +145,10 @@ pub struct Proxy {
     /// Seconds a `text/event-stream` response may be quiet; `0` for no limit
     /// (bn-25s).
     pub event_stream_idle_timeout_secs: Option<u64>,
+    /// The listener mode: `regular` (the default), `reverse:<url>` or
+    /// `upstream:<url>` (bn-ouw4). Kept as written; [`Proxy::settings`]
+    /// parses it.
+    pub mode: Option<String>,
 }
 
 impl Section for Proxy {
@@ -255,6 +265,13 @@ impl Section for Proxy {
             "Seconds a text/event-stream response may be quiet; 0 for no limit",
         )
         .range(0, MAX_TIMEOUT_SECS),
+        KeyInfo::new(
+            "proxy.mode",
+            "string",
+            Some("\"regular\""),
+            AtStart,
+            "Listener mode: regular, reverse:<http(s)://host[:port]> or upstream:<http://host[:port]>; teapot proxy start --mode overrides it",
+        ),
     ];
 
     fn check_range(&self) -> Result<(), String> {
@@ -303,6 +320,8 @@ pub struct ProxySettings {
     pub stream_piece: usize,
     /// Longest silence of an event stream; `None` for no limit.
     pub event_stream_idle_timeout: Option<Duration>,
+    /// The listener mode (bn-ouw4), [`Mode::Regular`] when unset.
+    pub mode: Mode,
 }
 
 impl Default for ProxySettings {
@@ -322,6 +341,7 @@ impl Default for ProxySettings {
             buffer_limit: DEFAULT_BUFFER_LIMIT,
             stream_piece: DEFAULT_STREAM_PIECE,
             event_stream_idle_timeout: Some(DEFAULT_EVENT_STREAM_IDLE_TIMEOUT),
+            mode: Mode::Regular,
         }
     }
 }
@@ -336,8 +356,7 @@ impl ProxySettings {
 
 /// A `proxy` value outside its range. The message names the key and the
 /// range, so the fix is in the error.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("[proxy] {key} = {value} is out of range; use {range}")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProxyConfigError {
     /// The key, as written in `config.toml`.
     pub key: &'static str,
@@ -345,7 +364,29 @@ pub struct ProxyConfigError {
     pub value: String,
     /// The accepted range, in words.
     pub range: &'static str,
+    /// Why the value was refused, when the range says too little (a
+    /// listener mode names the part of the URL that is wrong).
+    pub detail: Option<String>,
 }
+
+impl std::fmt::Display for ProxyConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.detail {
+            Some(detail) => write!(
+                f,
+                "[proxy] {} = {} is refused: {detail}",
+                self.key, self.value
+            ),
+            None => write!(
+                f,
+                "[proxy] {} = {} is out of range; use {}",
+                self.key, self.value, self.range
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ProxyConfigError {}
 
 impl Proxy {
     /// The settings with defaults applied.
@@ -404,6 +445,15 @@ impl Proxy {
                 DEFAULT_EVENT_STREAM_IDLE_TIMEOUT,
             )?),
         };
+        let mode = match self.mode.as_deref() {
+            None => defaults.mode,
+            Some(text) => text.parse::<Mode>().map_err(|e| ProxyConfigError {
+                key: "mode",
+                value: text.to_owned(),
+                range: EXPECTED_FORMS,
+                detail: Some(e.to_string()),
+            })?,
+        };
         Ok(ProxySettings {
             address: self.address.unwrap_or(defaults.address),
             port: self.port.map_or(PortChoice::Default, PortChoice::Exact),
@@ -443,6 +493,7 @@ impl Proxy {
             buffer_limit,
             stream_piece,
             event_stream_idle_timeout,
+            mode,
         })
     }
 }
@@ -456,6 +507,7 @@ fn out_of_range(
         key,
         value: value.to_string(),
         range,
+        detail: None,
     }
 }
 
@@ -511,6 +563,7 @@ upstream-idle-timeout-secs = 6
 buffer-limit-bytes = 65536
 stream-piece-bytes = 4096
 event-stream-idle-timeout-secs = 0
+mode = \"reverse:https://target.example.test\"
 ";
         let config = Config::parse_with(Path::new("c.toml"), text, SECTIONS).expect("parse");
         let settings = config
@@ -535,8 +588,42 @@ event-stream-idle-timeout-secs = 0
                 buffer_limit: 65536,
                 stream_piece: 4096,
                 event_stream_idle_timeout: None,
+                mode: "reverse:https://target.example.test".parse().expect("mode"),
             }
         );
+    }
+
+    #[test]
+    fn mode_defaults_to_regular_and_a_bad_one_is_refused_with_the_form() {
+        assert_eq!(Proxy::default().settings().expect("ok").mode, Mode::Regular);
+        let proxy = Proxy {
+            mode: Some("sideways".to_owned()),
+            ..Proxy::default()
+        };
+        let err = proxy.settings().expect_err("unknown word");
+        assert_eq!(err.key, "mode");
+        let text = err.to_string();
+        assert!(text.contains("[proxy] mode = sideways"), "{text}");
+        assert!(text.contains("regular, reverse:"), "{text}");
+        let proxy = Proxy {
+            mode: Some("upstream:https://corp:3128".to_owned()),
+            ..Proxy::default()
+        };
+        assert!(
+            proxy
+                .settings()
+                .expect_err("scheme")
+                .to_string()
+                .contains("http")
+        );
+        // The loader checks it too, so `config set proxy.mode` cannot save it.
+        let err = Config::parse_with(
+            Path::new("c.toml"),
+            "[proxy]\nmode = \"reverse:ftp://x\"\n",
+            SECTIONS,
+        )
+        .expect_err("bad mode");
+        assert!(matches!(err, ConfigError::Section { .. }), "{err}");
     }
 
     #[test]
