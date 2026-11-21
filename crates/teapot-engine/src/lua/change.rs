@@ -32,25 +32,71 @@
 //!
 //! | action | request hook | response hook |
 //! |---|---|---|
-//! | `flow:drop()` | the intercept drop's local `502`, nothing sent; tag [`DROPPED_TAG`], state `error` | both connections close, nothing written ([`StageOutcome::Abort`]) |
+//! | `flow:drop()` | a local `502` of the intercept drop's shape naming the script ([`dropped_reply`], lead decision on bn-39op), nothing sent; tag [`DROPPED_TAG`], state `error` | both connections close, nothing written ([`StageOutcome::Abort`]) |
 //! | `flow:respond{...}` | [`StageOutcome::Reply`]: nothing sent upstream | [`StageOutcome::Reply`]: replaces the server's answer |
 //! | `flow:intercept()` | [`Applied::intercept`]: the stage asks the intercept queue (bn-39op) | the same |
 //!
-//! Owner: bn-1plx.
+//! The driver's intercept resume puts its edited request in place with
+//! [`put_request`] too: one implementation (bn-39op).
+//!
+//! Owner: bn-1plx (bn-39op: the script drop's reply, [`ScriptRef`]).
 
 use teapot_core::flow::Destination;
 use teapot_core::flow::connection::HostEdit;
 use teapot_lua::handoff::{FlowAction, FlowChange, RequestOut, ResponseOut};
 
-use crate::intercept::dropped_reply;
 use crate::intercept::queue::{RequestChange, ResponseChange};
 use crate::pipeline::stage::{LocalReply, RequestEdit, ResponseEdit, StageOutcome};
+use crate::relay::local_reply::{self as reply, Problem};
 
-/// Tag on a flow a hook dropped.
+/// Tag on a flow a hook dropped; also the problem code of its `502`.
 pub const DROPPED_TAG: &str = "script-dropped";
 
-/// The error text of a flow a hook dropped.
+/// The error text of a flow a hook dropped when the script is not known.
 pub const DROPPED_TEXT: &str = "dropped by a script hook";
+
+/// The script (and the line of its `t.on` call) whose hook set a change's
+/// action: a drop names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptRef {
+    /// The script's name.
+    pub name: String,
+    /// The line of the hook's `t.on` call, when known.
+    pub line: Option<u32>,
+}
+
+/// The error text of a flow `by` dropped: `dropped by script <name>` (and
+/// the hook's line when known).
+#[must_use]
+pub fn dropped_text(by: Option<&ScriptRef>) -> String {
+    match by {
+        Some(ScriptRef {
+            name,
+            line: Some(line),
+        }) => format!("dropped by script {name} (hook at line {line})"),
+        Some(ScriptRef { name, line: None }) => format!("dropped by script {name}"),
+        None => DROPPED_TEXT.to_owned(),
+    }
+}
+
+/// The local `502` a request a script dropped gets.
+///
+/// The shape of an intercept drop (`crate::intercept::dropped_reply`), with
+/// its own code and words (lead decision on bn-39op: a script drop does not
+/// say "intercept queue").
+#[must_use]
+pub fn dropped_reply(by: Option<&ScriptRef>) -> LocalReply {
+    let message = format!("the request was {}; nothing was sent", dropped_text(by));
+    reply::reply(
+        502,
+        "Bad Gateway",
+        &Problem {
+            code: DROPPED_TAG,
+            message: &message,
+            fix: None,
+        },
+    )
+}
 
 /// What applying a change asks of the stage besides the edits already made
 /// through the handle.
@@ -151,8 +197,13 @@ pub fn put_response(edit: &mut ResponseEdit<'_>, change: ResponseChange) {
 }
 
 /// Applies a request hook's change: tags, the edited request, the action.
-/// An empty change touches nothing.
-pub fn apply_request(change: FlowChange, edit: &mut RequestEdit<'_>) -> Applied {
+/// An empty change touches nothing. `by` is the script that set the action,
+/// when known (a drop names it).
+pub fn apply_request(
+    change: FlowChange,
+    edit: &mut RequestEdit<'_>,
+    by: Option<&ScriptRef>,
+) -> Applied {
     for tag in &change.tags {
         edit.tag(tag);
     }
@@ -163,7 +214,7 @@ pub fn apply_request(change: FlowChange, edit: &mut RequestEdit<'_>) -> Applied 
         Some(FlowAction::Drop) => {
             edit.tag(DROPPED_TAG);
             (
-                StageOutcome::Refuse(dropped_reply(), DROPPED_TEXT.to_owned()),
+                StageOutcome::Refuse(dropped_reply(by), dropped_text(by)),
                 false,
             )
         }
@@ -187,7 +238,11 @@ pub fn apply_request(change: FlowChange, edit: &mut RequestEdit<'_>) -> Applied 
 /// Applies a response hook's change. As [`apply_request`]; a drop closes
 /// both connections without writing, as an intercept drop of a response
 /// does.
-pub fn apply_response(change: FlowChange, edit: &mut ResponseEdit<'_>) -> Applied {
+pub fn apply_response(
+    change: FlowChange,
+    edit: &mut ResponseEdit<'_>,
+    by: Option<&ScriptRef>,
+) -> Applied {
     for tag in &change.tags {
         edit.tag(tag);
     }
@@ -197,7 +252,7 @@ pub fn apply_response(change: FlowChange, edit: &mut ResponseEdit<'_>) -> Applie
     let (outcome, intercept) = match change.action {
         Some(FlowAction::Drop) => {
             edit.tag(DROPPED_TAG);
-            (StageOutcome::Abort(DROPPED_TEXT.to_owned()), false)
+            (StageOutcome::Abort(dropped_text(by)), false)
         }
         Some(FlowAction::Respond(out)) => (StageOutcome::Reply(local_reply(&out)), false),
         Some(FlowAction::Intercept) => (StageOutcome::Continue, true),

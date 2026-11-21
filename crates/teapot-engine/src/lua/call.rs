@@ -181,7 +181,7 @@ impl super::Lua {
     /// The hook state's caller (bn-2zkj): the pipeline stage (bn-39op) and
     /// the other hooks (bn-2nel) send their calls through it.
     #[must_use]
-    pub const fn hook(&self) -> &HookCaller {
+    pub fn hook(&self) -> &HookCaller {
         &self.hook
     }
 }

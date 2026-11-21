@@ -648,6 +648,8 @@ impl View {
             tags: self.tags.clone(),
             note: self.note.clone(),
             action: self.action.clone(),
+            // The dispatcher knows which hook ran (`api::on`, bn-39op).
+            action_by: None,
         }
     }
 }

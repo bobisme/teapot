@@ -13,7 +13,7 @@
 use teapot_core::flow::{ConnectionFacts, Destination, Request, Response};
 
 use super::provenance::EditScope;
-use super::stage::{RequestEdit, ResponseEdit, StageOutcome, Stages};
+use super::stage::{RequestEdit, ResponseEdit, SentBody, StageOutcome, Stages};
 
 /// A body held whole for the body stages, bounded by the buffer limit.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -142,11 +142,12 @@ pub(crate) fn run_response_body(
     response: &mut Response,
     body: &mut Option<Vec<u8>>,
     tags: &mut Vec<String>,
-    (facts, destination): (&ConnectionFacts, Option<&Destination>),
+    (facts, destination, request_body): (&ConnectionFacts, Option<&Destination>, SentBody<'_>),
 ) -> (StageOutcome, usize) {
     for (at, stage) in stages.response_order().enumerate().skip(from) {
         let mut edit = ResponseEdit {
             request,
+            request_body,
             response,
             body: Some(body),
             tags,
@@ -199,6 +200,7 @@ pub(crate) fn response_streamed_tags(
     for stage in stages.response_order() {
         let edit = ResponseEdit {
             request,
+            request_body: SentBody::NotHeld,
             response,
             body: None,
             tags: &mut scratch,

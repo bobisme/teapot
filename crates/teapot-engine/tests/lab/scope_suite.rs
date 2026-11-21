@@ -432,6 +432,8 @@ where
     let stages = installed::stages(&Installed {
         rules: RulesStage::new(rules, gate.scope().clone()),
         intercept: intercept.stage(),
+        // bn-39op: no Lua here.
+        lua: teapot_engine::lua::stage::LuaStage::off(),
     });
 
     let listeners = OwnListeners::new(vec![addr(PROXY)]);

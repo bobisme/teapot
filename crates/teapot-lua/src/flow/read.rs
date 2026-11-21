@@ -4,7 +4,7 @@
 //! [`FlowSnapshot`] (owned data) turned into userdata by [`flow_object`]:
 //!
 //! - `flow`: id, origin, state, parent, tags, note, session, `in_scope`,
-//!   error, timing, `request`, `response`.
+//!   `noise` (bn-39op), error, timing, `request`, `response`.
 //! - `flow.request`: method, target, version, URL parts (scheme, host, port,
 //!   path, query), `url`, ordered `headers` and `trailers`, the body,
 //!   `:text()`, `:json()`, `:form()`, `:query_pairs()`, timing.
@@ -468,6 +468,10 @@ impl UserData for FlowObject {
             Ok(this.snap().flow.annotations.session.clone())
         });
         fields.add_field_method_get("in_scope", |_, this| Ok(this.snap().in_scope));
+        // bn-39op: the noise class (bn-272e), as `noise:` reads it.
+        fields.add_field_method_get("noise", |_, this| {
+            Ok(this.snap().flow.annotations.noise.as_str())
+        });
         fields.add_field_method_get("error", |_, this| Ok(this.snap().flow.error.clone()));
         fields.add_field_method_get("timing", |lua, this| {
             let snap = this.snap();
@@ -916,6 +920,12 @@ mod tests {
         assert_eq!(tags, ["alpha", "zeta"]);
         let unset: (Option<String>, Option<String>) = run("return flow.session, flow.error");
         assert_eq!(unset, (None, None));
+        let noise: String = run("return flow.noise");
+        assert_eq!(noise, "none");
+        let mut browser_flow = snapshot("/");
+        browser_flow.flow.annotations.noise = teapot_core::noise::NoiseClass::Browser;
+        let noise: String = with_flow(browser_flow, "return flow.noise");
+        assert_eq!(noise, "browser");
         let (a, b, c): (String, String, Option<String>) = run(
             "return flow.timing.request.start, flow.timing.response.headers_done, flow.timing.response.body_done",
         );

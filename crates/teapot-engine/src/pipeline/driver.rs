@@ -17,6 +17,7 @@
 //! | `Nothing` | the exchange finished: the last action was [`Action::Finish`] |
 //!
 //! | `Decision` | the intercept queue's decision ([`Input::Decision`]) on the message held by the last [`Action::Hold`] (bn-1he); the client is watched meanwhile, and [`Input::ClientGone`] ends the flow `interrupted` |
+//! | `HookReply` | the reply ([`Input::HookReply`]) to the Lua hook call of the last [`Action::CallHook`] (bn-39op): `HookSend::call`, which waits at most the hook deadline |
 //!
 //! [`Input::ClientGone`] and [`Input::Abort`] may be delivered at any time
 //! (the loop watches the client for the whole upstream wait, plan 5.4). An
@@ -56,6 +57,12 @@
 //!   request is compared with the request as received like any stage's
 //!   edit, so it turns originated and the gate checks it); dropped, a held
 //!   request gets a local `502` and a held response closes both connections.
+//! - **Hook call** by the Lua stage in a body phase (bn-39op): not an exit,
+//!   a wait of at most the hook deadline. [`Action::CallHook`] hands the
+//!   loop the call, the exchange waits for [`Input::HookReply`], applies it
+//!   on the working message (an edit is compared with the message as
+//!   received like any stage's), and goes on from the stage after the Lua
+//!   stage. The reply may itself answer locally, refuse, abort or hold.
 //! - **Malformed request** (ambiguous framing, a head over a limit, a body
 //!   whose chunked framing broke, a head the serializer will not write):
 //!   `400` (`431` for a head over a limit), flow `malformed`, nothing
@@ -76,7 +83,6 @@ use teapot_core::codec::serialize::{
     BodyWriter, Forwarding, Message, NextHop, OutFraming, Persistence, WrittenHead, write_buffered,
     write_head,
 };
-use teapot_core::flow::connection::HostEdit;
 use teapot_core::flow::{
     Body, Completeness, ConnectionFacts, Delivery, Destination, FlowState, Headers, HttpVersion,
     Provenance, Request, RequestLine, Response, ServerTls, StatusLine, Timing, WireBytes,
@@ -98,7 +104,9 @@ use super::provenance::{EditScope, FlowProvenance};
 use super::stage::{LocalReply, StageOutcome, Stages};
 use crate::clock::SharedClock;
 use crate::intercept::queue::{Decided, Decision, Direction, Hold, Snapshot};
+use crate::lua::stage::{HookResume, HookSend, HookWait};
 use crate::relay::local_reply;
+use teapot_lua::handoff::HookReply;
 
 /// Tag on a flow whose body was streamed although a stage wanted it whole:
 /// the body stages did not run (plan 6.5).
@@ -152,6 +160,8 @@ pub enum Input {
     ClientGone,
     /// The intercept queue decided about the held message (bn-1he).
     Decision(Box<Decided>),
+    /// The reply to the last [`Action::CallHook`] (bn-39op).
+    HookReply(Box<HookReply>),
     /// Stop now (timeout, shutdown). The reply, if any, is written only when
     /// the client has received nothing yet.
     Abort {
@@ -207,6 +217,9 @@ pub enum Action {
     /// Put the message in the intercept queue and wait for its decision
     /// ([`Want::Decision`], bn-1he).
     Hold(Box<HoldRequest>),
+    /// Send this Lua hook call and wait for its reply ([`Want::HookReply`],
+    /// bn-39op): [`HookSend::call`], at most the hook deadline.
+    CallHook(Box<HookSend>),
     /// The exchange is over.
     Finish(Finish),
 }
@@ -266,6 +279,8 @@ pub enum Want {
     RequestOrResponse,
     /// The intercept queue's decision on the held message (bn-1he).
     Decision,
+    /// The reply to the Lua hook call asked for (bn-39op).
+    HookReply,
     /// Nothing: finished.
     Nothing,
 }
@@ -292,7 +307,23 @@ enum Phase {
     RespStream(BodyWriter),
     /// Held by a stage (bn-1he), waiting for [`Input::Decision`].
     Held(HeldAt),
+    /// Waiting for a Lua hook call's reply (bn-39op), [`Input::HookReply`].
+    Hooked(HookedAt),
     Done,
+}
+
+/// Where a hook call was made, and what applying its reply needs.
+#[derive(Debug)]
+enum HookedAt {
+    /// In the request body phase, by the stage at `at`.
+    Request { at: usize, resume: Box<HookResume> },
+    /// In the response body phase, by the stage at `at`, with the working
+    /// body.
+    Response {
+        at: usize,
+        body: Option<Vec<u8>>,
+        resume: Box<HookResume>,
+    },
 }
 
 /// Where an exchange was held, and what it needs to go on.
@@ -411,6 +442,7 @@ impl Exchange {
                 Want::Response
             }
             Phase::Held(_) => Want::Decision,
+            Phase::Hooked(_) => Want::HookReply,
             Phase::Done => Want::Nothing,
         }
     }
@@ -464,6 +496,7 @@ impl Exchange {
             (Phase::Held(_), Input::ClientGone) => self.client_gone_held(),
             (_, Input::ClientGone) => self.client_gone(),
             (Phase::Held(at), Input::Decision(decided)) => self.decided(at, *decided),
+            (Phase::Hooked(at), Input::HookReply(reply)) => self.hook_replied(at, *reply),
             (phase, Input::Abort { reason, reply }) => self.abort(&phase, reason, reply),
             (Phase::ReqHead, Input::Request(event)) => self.request_head(event),
             (Phase::ReqFraming, Input::Request(Event::Framing(framing))) => {
@@ -783,14 +816,122 @@ impl Exchange {
             );
             self.note_request_edits();
             self.flush_tags();
-            if let StageOutcome::Hold(hold) = outcome {
-                return self.hold_request(hold, at + 1);
-            }
-            if !self.stage_outcome_on_request(outcome) {
-                return;
+            match outcome {
+                StageOutcome::Hold(hold) => return self.hold_request(hold, at + 1),
+                StageOutcome::Call(wait) => return self.call_hook_request(*wait, at),
+                outcome => {
+                    if !self.stage_outcome_on_request(outcome) {
+                        return;
+                    }
+                }
             }
         }
         self.gate_and_dial(OnConnect::SendBuffered);
+    }
+
+    // ----- a Lua hook call (bn-39op) ----------------------------------------
+
+    fn call_hook_request(&mut self, wait: HookWait, at: usize) {
+        let (send, resume) = wait.split();
+        self.out.push(Action::CallHook(Box::new(send)));
+        self.phase = Phase::Hooked(HookedAt::Request {
+            at,
+            resume: Box::new(resume),
+        });
+    }
+
+    fn call_hook_response(&mut self, wait: HookWait, at: usize, body: Option<Vec<u8>>) {
+        let (send, resume) = wait.split();
+        self.out.push(Action::CallHook(Box::new(send)));
+        self.phase = Phase::Hooked(HookedAt::Response {
+            at,
+            body,
+            resume: Box::new(resume),
+        });
+    }
+
+    /// The hook call came back: apply it on the working message, as the
+    /// stage that made it, then go on from the stage after it.
+    fn hook_replied(&mut self, at: HookedAt, reply: HookReply) {
+        match at {
+            HookedAt::Request { at, resume } => {
+                let (Some(working), Some(destination), Some(original)) = (
+                    self.working.as_mut(),
+                    self.destination.as_mut(),
+                    self.original_destination.as_ref(),
+                ) else {
+                    return self.fail_closed("a hook reply for a request that is not there");
+                };
+                let mut edit = super::stage::RequestEdit {
+                    request: working,
+                    body: Some(&mut self.working_body),
+                    destination,
+                    original,
+                    tags: &mut self.tags,
+                    stream: None,
+                    facts: &self.parts.facts,
+                };
+                let resumed = resume.on_request(reply, &mut edit);
+                self.note_request_edits();
+                self.record_note(resumed.note);
+                self.flush_tags();
+                match resumed.outcome {
+                    StageOutcome::Hold(hold) => self.hold_request(hold, at + 1),
+                    outcome => {
+                        if self.stage_outcome_on_request(outcome) {
+                            self.request_stages_from(at + 1);
+                        }
+                    }
+                }
+            }
+            HookedAt::Response {
+                at,
+                mut body,
+                resume,
+            } => {
+                let request = self
+                    .sent_request
+                    .clone()
+                    .unwrap_or_else(|| empty_request(self.parts.started_at));
+                let Some(mut working) = self.working_response.take() else {
+                    return self.fail_closed("a hook reply for a response that is not there");
+                };
+                let request_body = request_body_sent(
+                    self.request_framing.as_ref(),
+                    self.received_body.as_ref(),
+                    self.working_body.as_deref(),
+                );
+                let mut edit = super::stage::ResponseEdit {
+                    request: &request,
+                    request_body,
+                    response: &mut working,
+                    body: Some(&mut body),
+                    tags: &mut self.tags,
+                    stream: None,
+                    facts: &self.parts.facts,
+                    destination: self.destination.as_ref(),
+                };
+                let resumed = resume.on_response(reply, &mut edit);
+                self.working_response = Some(working);
+                self.record_note(resumed.note);
+                self.flush_tags();
+                match resumed.outcome {
+                    StageOutcome::Hold(hold) => self.hold_response(hold, at + 1, body),
+                    outcome => {
+                        if self.stage_outcome_on_response(outcome) {
+                            self.response_stages_from(at + 1, body);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Records a note a stage set (`flow.note = ...`, bn-39op).
+    fn record_note(&mut self, note: Option<String>) {
+        if let Some(note) = note {
+            self.capture(CaptureEvent::Note(note));
+        }
     }
 
     // ----- held (the intercept queue, bn-1he) --------------------------------
@@ -905,28 +1046,29 @@ impl Exchange {
         }
     }
 
-    /// Puts an edited request in place of the working one. Unless the change
-    /// names a destination, an edited absolute-form target or a changed
-    /// `Host` moves it (`Destination::edited`, the reading replay shares).
+    /// Puts an edited request in place of the working one, as a Lua edit
+    /// is put (`crate::lua::change::put_request`, the one implementation):
+    /// unless the change names a destination, an edited absolute-form target
+    /// or a changed `Host` moves it (`Destination::edited`, the reading
+    /// replay shares).
     fn apply_request_change(&mut self, change: crate::intercept::queue::RequestChange) {
-        let (Some(working), Some(destination)) = (self.working.as_mut(), self.destination.as_mut())
-        else {
+        let (Some(working), Some(destination), Some(original)) = (
+            self.working.as_mut(),
+            self.destination.as_mut(),
+            self.original_destination.as_ref(),
+        ) else {
             return;
         };
-        let to = change.destination.unwrap_or_else(|| {
-            Destination::edited(
-                destination,
-                working,
-                &change.request,
-                HostEdit::MovesDestination,
-            )
-        });
-        let request = change.request;
-        working.line = request.line;
-        working.headers = request.headers;
-        working.trailers = request.trailers;
-        self.working_body = change.body;
-        *destination = to;
+        let mut edit = super::stage::RequestEdit {
+            request: working,
+            body: Some(&mut self.working_body),
+            destination,
+            original,
+            tags: &mut self.tags,
+            stream: None,
+            facts: &self.parts.facts,
+        };
+        crate::lua::change::put_request(&mut edit, change);
     }
 
     fn client_gone_held(&mut self) {
@@ -1644,6 +1786,11 @@ impl Exchange {
         let Some(mut working) = self.working_response.take() else {
             return self.fail_closed("a response body without a response");
         };
+        let request_body = request_body_sent(
+            self.request_framing.as_ref(),
+            self.received_body.as_ref(),
+            self.working_body.as_deref(),
+        );
         let (outcome, at) = run_response_body(
             &self.parts.stages,
             from,
@@ -1651,15 +1798,18 @@ impl Exchange {
             &mut working,
             &mut body,
             &mut self.tags,
-            (&self.parts.facts, self.destination.as_ref()),
+            (&self.parts.facts, self.destination.as_ref(), request_body),
         );
         self.flush_tags();
         self.working_response = Some(working.clone());
-        if let StageOutcome::Hold(hold) = outcome {
-            return self.hold_response(hold, at + 1, body);
-        }
-        if !self.stage_outcome_on_response(outcome) {
-            return;
+        match outcome {
+            StageOutcome::Hold(hold) => return self.hold_response(hold, at + 1, body),
+            StageOutcome::Call(wait) => return self.call_hook_response(*wait, at, body),
+            outcome => {
+                if !self.stage_outcome_on_response(outcome) {
+                    return;
+                }
+            }
         }
         let now = self.now();
         let mut out = Vec::new();
@@ -2216,6 +2366,21 @@ fn empty_request(at: OffsetDateTime) -> Request {
     }
 }
 
+/// The request body as sent, for a response stage: none, the buffered
+/// bytes (the working body is what was sent), or not held (streamed).
+const fn request_body_sent<'a>(
+    framing: Option<&Framing>,
+    received: Option<&Vec<u8>>,
+    working: Option<&'a [u8]>,
+) -> super::stage::SentBody<'a> {
+    use super::stage::SentBody;
+    match (framing, received, working) {
+        (Some(Framing::Empty) | None, _, _) | (_, Some(_), None) => SentBody::Absent,
+        (_, Some(_), Some(body)) => SentBody::Buffered(body),
+        (_, None, _) => SentBody::NotHeld,
+    }
+}
+
 const fn input_name(input: &Input) -> &'static str {
     match input {
         Input::Request(_) => "a request event",
@@ -2225,6 +2390,7 @@ const fn input_name(input: &Input) -> &'static str {
         Input::UpstreamClosed => "an upstream close",
         Input::ClientGone => "a client close",
         Input::Decision(_) => "an intercept decision",
+        Input::HookReply(_) => "a hook reply",
         Input::Abort { .. } => "an abort",
     }
 }
@@ -2241,6 +2407,7 @@ const fn phase_name(phase: &Phase) -> &'static str {
         Phase::RespBuffer(_) => "the response body phase",
         Phase::RespStream(_) => "the response stream",
         Phase::Held(_) => "the intercept wait",
+        Phase::Hooked(_) => "the hook wait",
         Phase::Done => "a finished exchange",
     }
 }

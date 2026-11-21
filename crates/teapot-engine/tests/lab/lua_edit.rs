@@ -3,22 +3,22 @@
 //! A hook that changes nothing leaves the wire bytes identical; respond and
 //! drop.
 //!
-//! The Lua pipeline stage is bn-39op's; until it lands these tests stand one
-//! in: a stage in `StageSlot::Lua` that hands the working message to a Lua
-//! chunk as a `FlowSnapshot` (`teapot_lua::flow::edit::run_once`, a fresh
-//! state per call on the calling thread) and applies the `FlowChange` with
-//! `teapot_engine::lua::change`, the code the real stage will call. The
-//! production driver (`pipeline::driver::Exchange`) runs the exchange,
-//! sans-I/O, on the lab runtime, so the bytes compared are the bytes the
-//! proxy loop would write.
+//! The Lua stage is the engine's own (`teapot_engine::lua::stage`, bn-39op):
+//! the scripts are loaded by the engine's loader into a real hook thread
+//! (`lua_stage::ScriptHost`), the stage answers `StageOutcome::Call`, and
+//! the harness sends each `Action::CallHook` and feeds the reply back, as
+//! the proxy loop does. The production driver (`pipeline::driver::Exchange`)
+//! runs the exchange sans-I/O on the real runtime (the hook thread is a real
+//! thread; `lua_host.rs` says why not the lab's), so the bytes compared are
+//! the bytes the proxy loop would write.
 //!
 //! "One edit model": a Lua edit and an intercept resume made of the same
 //! change give the same upstream bytes and the same gate judgement
-//! (provenance, edit scope, unit), and a Lua drop gives the client the same
-//! bytes as an intercept drop.
+//! (provenance, edit scope, unit), and a Lua drop gives the client a reply of
+//! the intercept drop's status and shape that names the script (lead
+//! decision on bn-39op).
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use teapot_core::codec::event::Event;
@@ -34,6 +34,7 @@ use teapot_engine::gate::scope::ScopeSnapshot;
 use teapot_engine::intercept::Intercept;
 use teapot_engine::intercept::queue::{Decided, Decision};
 use teapot_engine::lua::change::{self, DROPPED_TAG};
+use teapot_engine::lua::stage::{HookSend, INTERCEPT_OFF_TAG, INTERCEPTED_TAG};
 use teapot_engine::pipeline::capture::CaptureEvent;
 use teapot_engine::pipeline::driver::{
     Action, Exchange, ExchangeParts, HoldRequest, Input, Upstream, Want,
@@ -43,17 +44,16 @@ use teapot_engine::pipeline::headers_phase::BodyLimits;
 use teapot_engine::pipeline::provenance::{
     EDITED_CONTENT_TAG, EDITED_DESTINATION_TAG, EditScope, FlowProvenance, ListenerRole,
 };
-use teapot_engine::pipeline::stage::{
-    RequestEdit, ResponseEdit, Stage, StageOutcome, StageSlot, Stages,
-};
+use teapot_engine::pipeline::stage::{Stage, StageSlot, Stages};
 use teapot_lab::clock::LabClock;
-use teapot_lab::driver::Lab;
 use teapot_lua::flow::edit::{Access, run_once};
 use teapot_lua::handoff::{BodyState, FlowChange, FlowSnapshot};
 use teapot_store::config::intercept::{
     Direction as RuleDirection, Intercept as InterceptSection, InterceptRule,
 };
 use teapot_store::record::{BodyContent, MessageKind};
+
+use crate::lua_stage::{ScriptHost, on_runtime};
 
 const APP: &str = "app.example.test";
 
@@ -91,21 +91,21 @@ if f.response then
 end
 ";
 
-// ---- a stand-in for bn-39op's Lua stage ---------------------------------------
+// ---- the scripts --------------------------------------------------------------
 
-/// Runs `request` on every buffered request and `response` on every
-/// buffered response.
-struct LuaStage {
-    request: &'static str,
-    response: &'static str,
-    calls: Arc<AtomicUsize>,
+/// The hook script for a request and a response hook body; each body gets
+/// the flow as `...`, as `run_once` passes it. The request hook's `t.on` is
+/// on line 2.
+fn hook_script(request: &str, response: &str) -> String {
+    format!(
+        "local t = require('teapot')\nt.on('request', function(...)\n{request}\nend)\nt.on('response', function(...)\n{response}\nend)\n"
+    )
 }
 
 fn snapshot_of(
     request: &Request,
     request_body: Option<&[u8]>,
     destination: Option<&Destination>,
-    response: Option<(&Response, Option<&[u8]>)>,
 ) -> FlowSnapshot {
     let body = |b: Option<&[u8]>| {
         b.map_or(BodyState::None, |b| BodyState::Buffered {
@@ -126,7 +126,7 @@ fn snapshot_of(
             connection: ConnectionFacts::default(),
             request,
             request_sent: None,
-            response: response.map(|(r, _)| r.clone()),
+            response: None,
             response_sent: None,
             tunnel: None,
             websocket: None,
@@ -134,53 +134,15 @@ fn snapshot_of(
             annotations: Annotations::default(),
         },
         request_body: body(request_body),
-        response_body: response.map_or(BodyState::None, |(_, b)| body(b)),
+        response_body: BodyState::None,
         in_scope: true,
     }
 }
 
+/// A script's change, run once outside the engine: how the intercept
+/// editor's change is made from the same edit (`resume_with`).
 fn hook(script: &str, snapshot: FlowSnapshot, access: Access) -> FlowChange {
     run_once("lua-edit-test", script, snapshot, access).unwrap_or_else(|e| panic!("{e}"))
-}
-
-impl Stage for LuaStage {
-    fn name(&self) -> &'static str {
-        "lua-edit-test"
-    }
-
-    fn wants_request_body(&self) -> bool {
-        true
-    }
-
-    fn wants_response_body(&self) -> bool {
-        true
-    }
-
-    fn request_body(&self, edit: &mut RequestEdit<'_>) -> StageOutcome {
-        self.calls.fetch_add(1, Ordering::Relaxed);
-        let body = edit.body().flatten().map(<[u8]>::to_vec);
-        let snap = snapshot_of(
-            edit.request(),
-            body.as_deref(),
-            Some(edit.destination()),
-            None,
-        );
-        let change = hook(self.request, snap, Access::Request);
-        change::apply_request(change, edit).outcome
-    }
-
-    fn response_body(&self, edit: &mut ResponseEdit<'_>) -> StageOutcome {
-        self.calls.fetch_add(1, Ordering::Relaxed);
-        let body = edit.body().flatten().map(<[u8]>::to_vec);
-        let snap = snapshot_of(
-            edit.request(),
-            None,
-            edit.destination(),
-            Some((edit.response(), body.as_deref())),
-        );
-        let change = hook(self.response, snap, Access::Response);
-        change::apply_response(change, edit).outcome
-    }
 }
 
 /// Allows everything and records how it judged each request.
@@ -319,13 +281,16 @@ fn server() -> SocketAddr {
     "192.0.2.10:80".parse().expect("addr")
 }
 
-/// The stages: the Lua stand-in (request and response scripts), the
-/// intercept stage, or a stage that only buffers both bodies (so a run
-/// without Lua relays the same way as one with it).
+/// The stages: the Lua stage (request and response hooks), the intercept
+/// stage, or a stage that only buffers both bodies (so a run without Lua
+/// relays the same way as one with it).
 #[derive(Clone, Copy)]
 struct Setup {
     scripts: Option<(&'static str, &'static str)>,
     intercept: bool,
+    /// The Lua stage pauses `flow:intercept()` flows in an intercept queue
+    /// with no rules, its switch on (`true`) or off.
+    lua_intercept: Option<bool>,
 }
 
 impl Setup {
@@ -333,6 +298,7 @@ impl Setup {
         Self {
             scripts: None,
             intercept: false,
+            lua_intercept: None,
         }
     }
 
@@ -341,6 +307,7 @@ impl Setup {
         Self {
             scripts: Some((script, READ_ONLY)),
             intercept: false,
+            lua_intercept: None,
         }
     }
 
@@ -349,6 +316,7 @@ impl Setup {
         Self {
             scripts: Some((READ_ONLY, script)),
             intercept: false,
+            lua_intercept: None,
         }
     }
 
@@ -356,6 +324,7 @@ impl Setup {
         Self {
             scripts: None,
             intercept: true,
+            lua_intercept: None,
         }
     }
 }
@@ -377,6 +346,14 @@ impl Stage for Buffers {
     }
 }
 
+fn scope_snapshot() -> ScopeSnapshot {
+    let mut scope = Scope::default();
+    scope
+        .add(ScopeEntry::parse(APP).expect("entry"))
+        .expect("scope");
+    ScopeSnapshot::new(scope)
+}
+
 fn intercept_stage(clock: &LabClock) -> Arc<dyn Stage> {
     let mut section = InterceptSection::default();
     section.rules.push(InterceptRule::new(
@@ -384,58 +361,74 @@ fn intercept_stage(clock: &LabClock) -> Arc<dyn Stage> {
         Some("method:POST"),
         RuleDirection::Request,
     ));
-    let mut scope = Scope::default();
-    scope
-        .add(ScopeEntry::parse(APP).expect("entry"))
-        .expect("scope");
-    let intercept = Intercept::load(&section, ScopeSnapshot::new(scope), clock.shared(), None);
+    let intercept = Intercept::load(&section, scope_snapshot(), clock.shared(), None);
     Arc::new(intercept.stage())
 }
 
 /// Runs one exchange: the client sends `request`, the server answers
 /// `response`. A held request is decided by `decide`.
 fn exchange(
-    seed: u64,
     setup: Setup,
     request: &'static [u8],
     response: &'static [u8],
     decide: fn(&HoldRequest) -> Decision,
 ) -> Run {
-    let run = Lab::new("lua-edit").run(seed, move |cx| async move {
-        let clock = LabClock::default();
-        clock.observe(&cx);
-        let calls = Arc::new(AtomicUsize::new(0));
-        let mut stages: Vec<(StageSlot, Arc<dyn Stage>)> = Vec::new();
-        if let Some((request, response)) = setup.scripts {
-            stages.push((
-                StageSlot::Lua,
-                Arc::new(LuaStage {
-                    request,
-                    response,
-                    calls: Arc::clone(&calls),
-                }),
+    let script = setup.scripts.map(|(q, r)| hook_script(q, r));
+    let scripts: Vec<(&str, &str)> = script
+        .as_deref()
+        .map_or_else(Vec::new, |s| vec![("lua-edit-test", s)]);
+    exchange_scripts(setup, &scripts, (request, response), decide)
+}
+
+/// As [`exchange`], with the scripts given as whole files, in load order.
+fn exchange_scripts(
+    setup: Setup,
+    scripts: &[(&str, &str)],
+    (request, response): (&'static [u8], &'static [u8]),
+    decide: fn(&HoldRequest) -> Decision,
+) -> Run {
+    let host = (!scripts.is_empty()).then(|| ScriptHost::load(scripts));
+    let clock = LabClock::default();
+    let mut stages: Vec<(StageSlot, Arc<dyn Stage>)> = Vec::new();
+    if let Some(host) = &host {
+        let mut stage = host.lua.stage(scope_snapshot());
+        if let Some(enabled) = setup.lua_intercept {
+            let section = InterceptSection {
+                enabled,
+                ..InterceptSection::default()
+            };
+            stage = stage.with_intercept(Intercept::load(
+                &section,
+                scope_snapshot(),
+                clock.shared(),
+                None,
             ));
-        } else {
-            stages.push((StageSlot::Rules, Arc::new(Buffers)));
         }
-        if setup.intercept {
-            stages.push((StageSlot::Intercept, intercept_stage(&clock)));
-        }
-        let spy = Arc::new(Spy::default());
-        let mut ex = Exchange::new(ExchangeParts {
-            clock: clock.shared(),
-            facts: ConnectionFacts::default(),
-            provenance: FlowProvenance::from_listener(ListenerRole::Main),
-            stages: Stages::new(stages),
-            gate: Arc::clone(&spy) as Arc<dyn RequestGate>,
-            limits: BodyLimits::default(),
-            next_hop: NextHop::Origin,
-            started_at: clock.shared().now_utc(),
-        });
-        let mut client = Side::new(MessageReader::requests(Limits::default()), request);
-        let mut upstream: Option<Side> = None;
-        let mut paused: Option<HoldRequest> = None;
-        let mut actions = Vec::new();
+        stages.push((StageSlot::Lua, Arc::new(stage)));
+    } else {
+        stages.push((StageSlot::Rules, Arc::new(Buffers)));
+    }
+    if setup.intercept {
+        stages.push((StageSlot::Intercept, intercept_stage(&clock)));
+    }
+    let spy = Arc::new(Spy::default());
+    let mut ex = Exchange::new(ExchangeParts {
+        clock: clock.shared(),
+        facts: ConnectionFacts::default(),
+        provenance: FlowProvenance::from_listener(ListenerRole::Main),
+        stages: Stages::new(stages),
+        gate: Arc::clone(&spy) as Arc<dyn RequestGate>,
+        limits: BodyLimits::default(),
+        next_hop: NextHop::Origin,
+        started_at: clock.shared().now_utc(),
+    });
+    let mut client = Side::new(MessageReader::requests(Limits::default()), request);
+    let mut upstream: Option<Side> = None;
+    let mut paused: Option<HoldRequest> = None;
+    let mut calling: Option<HookSend> = None;
+    let mut actions = Vec::new();
+    let mut calls = 0;
+    on_runtime(async |cx| {
         for _ in 0..10_000 {
             let input = match ex.wants() {
                 Want::Nothing => break,
@@ -446,6 +439,10 @@ fn exchange(
                         decision: decide(&request),
                         timed_out: false,
                     }))
+                }
+                Want::HookReply => {
+                    let send = calling.take().expect("a hook call");
+                    Input::HookReply(Box::new(send.call(cx).await))
                 }
                 Want::Connection => Input::Connected(Upstream {
                     server_addr: server(),
@@ -466,19 +463,23 @@ fn exchange(
                         ));
                     }
                     Action::Hold(asked) => paused = Some((**asked).clone()),
+                    Action::CallHook(send) => {
+                        calls += 1;
+                        calling = Some((**send).clone());
+                    }
                     _ => {}
                 }
                 actions.push(action);
             }
         }
-        let judged = spy.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        Run {
-            actions,
-            judged,
-            calls: calls.load(Ordering::Relaxed),
-        }
     });
-    run.output
+    drop(host);
+    let judged = spy.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    Run {
+        actions,
+        judged,
+        calls,
+    }
 }
 
 const fn forward(_: &HoldRequest) -> Decision {
@@ -497,9 +498,9 @@ fn text(bytes: &[u8]) -> String {
 
 #[test]
 fn a_hook_that_changes_nothing_leaves_the_wire_bytes_identical() {
-    for seed in [1, 2, 3] {
-        let plain = exchange(seed, Setup::buffering(), REQUEST, RESPONSE, forward);
-        let hooked = exchange(seed, Setup::lua(READ_ONLY), REQUEST, RESPONSE, forward);
+    {
+        let plain = exchange(Setup::buffering(), REQUEST, RESPONSE, forward);
+        let hooked = exchange(Setup::lua(READ_ONLY), REQUEST, RESPONSE, forward);
         assert_eq!(
             hooked.calls, 2,
             "the hook ran on the request and the response"
@@ -554,12 +555,7 @@ fn resume_with_host_edit(hold: &HoldRequest) -> Decision {
 
 fn resume_with(hold: &HoldRequest, script: &str) -> Decision {
     let s = &hold.snapshot;
-    let snap = snapshot_of(
-        &s.request,
-        s.request_body.as_deref(),
-        Some(&s.destination),
-        None,
-    );
+    let snap = snapshot_of(&s.request, s.request_body.as_deref(), Some(&s.destination));
     let out = hook(script, snap, Access::Request)
         .request
         .expect("the script edits the request");
@@ -573,9 +569,8 @@ const HOST_EDIT: &str = "local f = ...; f.request.host = 'other.example.test'";
 
 #[test]
 fn a_header_edit_is_judged_as_an_intercept_edit_is() {
-    let lua = exchange(4, Setup::lua(HEADER_EDIT), REQUEST, RESPONSE, forward);
+    let lua = exchange(Setup::lua(HEADER_EDIT), REQUEST, RESPONSE, forward);
     let held = exchange(
-        4,
         Setup::intercept(),
         REQUEST,
         RESPONSE,
@@ -607,14 +602,8 @@ fn a_header_edit_is_judged_as_an_intercept_edit_is() {
 
 #[test]
 fn a_host_change_is_a_new_request_as_for_an_intercept_edit() {
-    let lua = exchange(5, Setup::lua(HOST_EDIT), REQUEST, RESPONSE, forward);
-    let held = exchange(
-        5,
-        Setup::intercept(),
-        REQUEST,
-        RESPONSE,
-        resume_with_host_edit,
-    );
+    let lua = exchange(Setup::lua(HOST_EDIT), REQUEST, RESPONSE, forward);
+    let held = exchange(Setup::intercept(), REQUEST, RESPONSE, resume_with_host_edit);
     assert_eq!(
         lua.judged,
         [(
@@ -638,7 +627,7 @@ fn a_body_edit_goes_out_with_its_content_length_corrected() {
         f.request:set_json({a = {1, 2, 3}})
         f.request.headers:set('Content-Length', '999')
     ";
-    let run = exchange(6, Setup::lua(SET_BODY), REQUEST, RESPONSE, forward);
+    let run = exchange(Setup::lua(SET_BODY), REQUEST, RESPONSE, forward);
     let sent = text(&run.upstream());
     assert!(sent.ends_with("\r\n\r\n{\"a\":[1,2,3]}"), "{sent}");
     assert!(sent.contains("Content-Length: 13\r\n"), "{sent}");
@@ -657,7 +646,7 @@ fn a_body_edit_goes_out_with_its_content_length_corrected() {
 #[test]
 fn respond_answers_locally_and_nothing_is_sent_upstream() {
     const RESPOND: &str = "local f = ...; f:respond{status = 418, headers = {{'X-From', 'lua'}, {'Content-Length', '1'}}, body = 'short and stout'}";
-    let run = exchange(7, Setup::lua(RESPOND), REQUEST, RESPONSE, forward);
+    let run = exchange(Setup::lua(RESPOND), REQUEST, RESPONSE, forward);
     assert_eq!(run.dials(), 0, "no connection");
     assert!(run.upstream().is_empty(), "nothing sent upstream");
     assert!(run.judged.is_empty(), "never reached the gate");
@@ -672,23 +661,51 @@ fn respond_answers_locally_and_nothing_is_sent_upstream() {
     assert_eq!(run.end().map(|e| e.0), Some(FlowState::Complete));
 }
 
+/// The head lines of `reply` but `Content-Length`, and its body.
+fn shape(reply: &[u8]) -> (Vec<String>, String) {
+    let text = text(reply);
+    let (head, body) = text.split_once("\r\n\r\n").expect("a head");
+    let head = head
+        .split("\r\n")
+        .filter(|l| !l.to_ascii_lowercase().starts_with("content-length:"))
+        .map(str::to_owned)
+        .collect();
+    (head, body.to_owned())
+}
+
 #[test]
-fn drop_gives_the_client_the_same_local_error_as_an_intercept_drop() {
+fn a_script_drop_has_the_intercept_drops_status_and_shape_and_names_the_script() {
     let lua = exchange(
-        8,
         Setup::lua("local f = ...; f:drop()"),
         REQUEST,
         RESPONSE,
         forward,
     );
-    let held = exchange(8, Setup::intercept(), REQUEST, RESPONSE, drop_it);
+    let held = exchange(Setup::intercept(), REQUEST, RESPONSE, drop_it);
     assert_ne!(
         held.client(),
         Vec::<u8>::new(),
         "the intercept drop answered"
     );
-    assert_eq!(lua.client(), held.client(), "the same bytes to the client");
-    assert!(text(&lua.client()).starts_with("HTTP/1.1 502 "));
+    let (lua_head, lua_body) = shape(&lua.client());
+    let (held_head, held_body) = shape(&held.client());
+    assert_eq!(lua_head, held_head, "the same status and headers");
+    assert!(lua_head[0].starts_with("HTTP/1.1 502 "), "{lua_head:?}");
+    assert!(
+        held_body.contains("intercept queue"),
+        "the intercept's words: {held_body}"
+    );
+    assert!(
+        !lua_body.contains("intercept"),
+        "not the queue's words: {lua_body}"
+    );
+    assert!(lua_body.contains("code: script-dropped\n"), "{lua_body}");
+    assert!(
+        lua_body.contains(
+            "message: the request was dropped by script lua-edit-test (hook at line 2); nothing was sent\n"
+        ),
+        "{lua_body}"
+    );
     for run in [&lua, &held] {
         assert_eq!(run.dials(), 0);
         assert_eq!(run.upstream(), Vec::<u8>::new(), "nothing sent upstream");
@@ -701,8 +718,147 @@ fn drop_gives_the_client_the_same_local_error_as_an_intercept_drop() {
     );
     assert_eq!(
         lua.end().and_then(|e| e.1).as_deref(),
-        Some(change::DROPPED_TEXT)
+        Some("dropped by script lua-edit-test (hook at line 2)")
     );
+}
+
+#[test]
+fn a_note_set_by_a_hook_is_recorded_on_the_flow() {
+    let run = exchange(
+        Setup::lua("local f = ...; f.note = 'seen by lua'"),
+        REQUEST,
+        RESPONSE,
+        forward,
+    );
+    let notes: Vec<&str> = run
+        .captures()
+        .filter_map(|c| match c {
+            CaptureEvent::Note(n) => Some(n.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notes, ["seen by lua"]);
+    assert_eq!(
+        run.judged,
+        [(Provenance::Relayed, EditScope::None, false, APP.to_owned())],
+        "a note is no edit of the request"
+    );
+}
+
+#[test]
+fn flow_intercept_holds_the_flow_in_the_intercept_queue_as_a_rule_would() {
+    const ASK: &str = "local f = ...; f.request.headers:set('X-Asked', '1'); f:intercept()";
+    let on = exchange(
+        Setup {
+            lua_intercept: Some(true),
+            ..Setup::lua(ASK)
+        },
+        REQUEST,
+        RESPONSE,
+        forward,
+    );
+    let held: Vec<&HoldRequest> = on
+        .actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Hold(h) => Some(&**h),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(held.len(), 1, "held once");
+    assert_eq!(held[0].hold.rule, "script:lua-edit-test");
+    assert_eq!(
+        held[0].snapshot.request.headers.get(b"x-asked"),
+        Some(&b"1"[..]),
+        "held with the hook's edit"
+    );
+    assert!(
+        on.tags()
+            .contains(&format!("{INTERCEPTED_TAG}:lua-edit-test")),
+        "{:?}",
+        on.tags()
+    );
+    assert!(
+        text(&on.upstream()).contains("X-Asked: 1\r\n"),
+        "forwarded after"
+    );
+    assert_eq!(on.end().map(|e| e.0), Some(FlowState::Complete));
+
+    // The intercept switch off: nothing is paused, and the flow says why.
+    let off = exchange(
+        Setup {
+            lua_intercept: Some(false),
+            ..Setup::lua(ASK)
+        },
+        REQUEST,
+        RESPONSE,
+        forward,
+    );
+    assert!(!off.actions.iter().any(|a| matches!(a, Action::Hold(_))));
+    assert!(off.tags().contains(&INTERCEPT_OFF_TAG.to_owned()));
+    assert!(text(&off.upstream()).contains("X-Asked: 1\r\n"));
+}
+
+#[test]
+fn two_hooks_on_one_event_see_each_others_edits_and_the_wire_carries_both() {
+    let first = "local t = require('teapot')\nt.on('request', function(flow)\n  flow.request.headers:set('X-One', '1')\nend)\n";
+    let second = "local t = require('teapot')\nt.on('request', function(flow)\n  flow.request.headers:set('X-Two', flow.request.headers:get('X-One') .. '+2')\nend)\n";
+    let run = exchange_scripts(
+        Setup::lua(READ_ONLY),
+        &[("a-first", first), ("b-second", second)],
+        (REQUEST, RESPONSE),
+        forward,
+    );
+    assert_eq!(run.calls, 1, "one hand-off for both hooks");
+    let sent = text(&run.upstream());
+    assert!(sent.contains("X-One: 1\r\n"), "{sent}");
+    assert!(sent.contains("X-Two: 1+2\r\n"), "{sent}");
+}
+
+#[test]
+fn a_failing_hook_keeps_the_edits_before_it_and_tags_the_flow() {
+    let first = "local t = require('teapot')\nt.on('request', function(flow)\n  flow.request.headers:set('X-One', '1')\nend)\n";
+    let second = "local t = require('teapot')\nt.on('request', function(flow)\n  flow.request.headers:set('X-Two', '2')\n  error('boom')\nend)\n";
+    let run = exchange_scripts(
+        Setup::lua(READ_ONLY),
+        &[("a-first", first), ("b-broken", second)],
+        (REQUEST, RESPONSE),
+        forward,
+    );
+    let sent = text(&run.upstream());
+    assert!(sent.contains("X-One: 1\r\n"), "{sent}");
+    assert!(
+        !sent.contains("X-Two"),
+        "the failing hook's own edit is not kept: {sent}"
+    );
+    assert!(
+        run.tags().contains(&"script-error:b-broken".to_owned()),
+        "{:?}",
+        run.tags()
+    );
+    assert_eq!(
+        run.end().map(|e| e.0),
+        Some(FlowState::Complete),
+        "it goes on"
+    );
+}
+
+#[test]
+fn the_intercept_resume_and_a_lua_edit_put_a_request_the_same_way() {
+    // One implementation (`change::put_request`): a Host edit with no
+    // explicit destination moves the request in both.
+    let lua = exchange(Setup::lua(HOST_EDIT), REQUEST, RESPONSE, forward);
+    let held = exchange(Setup::intercept(), REQUEST, RESPONSE, resume_with_host_edit);
+    assert_eq!(lua.dials(), 1);
+    assert_eq!(held.dials(), 1);
+    let dial_host = |run: &Run| {
+        run.actions.iter().find_map(|a| match a {
+            Action::Dial(d) => Some(d.destination.host.clone()),
+            _ => None,
+        })
+    };
+    assert_eq!(dial_host(&lua), dial_host(&held));
+    assert_eq!(dial_host(&lua).as_deref(), Some("other.example.test"));
 }
 
 #[test]
@@ -716,7 +872,6 @@ fn edits_to_a_response_never_change_what_is_stored_as_received() {
         end
     ";
     let run = exchange(
-        9,
         Setup::lua_response(EDIT_RESPONSE),
         REQUEST,
         RESPONSE,

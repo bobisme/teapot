@@ -167,7 +167,11 @@ fn transition(event: &CaptureEvent) -> Option<FlowTransition> {
             status: response.line.as_ref().map(|line| line.status),
         },
         // bn-qap: no bus transition per WebSocket message yet.
-        CaptureEvent::Chunk(..) | CaptureEvent::MessageDone(..) | CaptureEvent::WebSocket(_) => {
+        // bn-39op: a note set by a stage is no bus transition.
+        CaptureEvent::Chunk(..)
+        | CaptureEvent::MessageDone(..)
+        | CaptureEvent::WebSocket(_)
+        | CaptureEvent::Note(_) => {
             return None;
         }
         CaptureEvent::Body(body) => FlowTransition::BodyEnded {

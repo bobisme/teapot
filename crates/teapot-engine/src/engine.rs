@@ -944,22 +944,29 @@ pub fn run(
             approvals: &crate::approval::ApprovalStore::new(dirs::state_dir(&env)?),
         },
     );
-    let installed = crate::pipeline::installed::Installed {
-        rules: crate::rules::stage::RulesStage::new(rules.clone(), gate.scope().clone())
-            .with_noise(noise_source.clone()),
-        // bn-1he: the intercept stage.
-        intercept: intercept.stage().with_noise(noise_source),
-    };
-    // bn-1f9: the approval store (`crate::approval`).
-    let approvals = Arc::new(crate::approval::ApprovalStore::new(dirs::state_dir(&env)?));
-    // bn-1nb: attached clients and `@sel`.
-    // M3 start-up steps (notes/m3-layout.md): one call per bone under its slot.
-    // bn-3pqx: the Lua host; its steps are in `crate::lua::Lua::start`.
+    // bn-3pqx: the Lua host; its steps are in `crate::lua::Lua::start`. Started
+    // before the stages, since the Lua stage shares its hook thread (bn-39op).
     let lua = crate::lua::Lua::start(
         &config
             .section::<teapot_store::config::lua::Lua>()?
             .resolve()?,
     );
+    let installed = crate::pipeline::installed::Installed {
+        rules: crate::rules::stage::RulesStage::new(rules.clone(), gate.scope().clone())
+            .with_noise(noise_source.clone()),
+        // bn-1he: the intercept stage.
+        intercept: intercept.stage().with_noise(noise_source.clone()),
+        // bn-39op: the Lua stage (`crate::lua::stage`).
+        lua: lua
+            .stage(gate.scope().clone())
+            .with_intercept(intercept.clone())
+            .with_noise(noise_source),
+    };
+    // bn-1f9: the approval store (`crate::approval`).
+    let approvals = Arc::new(crate::approval::ApprovalStore::new(dirs::state_dir(&env)?));
+    // bn-1nb: attached clients and `@sel`.
+    // M3 start-up steps (notes/m3-layout.md): one call per bone under its slot.
+    // bn-3pqx: the Lua host (started above, before the stages: bn-39op).
     // bn-1wd5: the scope suggestion (`crate::scope_suggest`).
     // bn-272e: the noise classifier (`crate::noise`).
     let engine_ctx = Arc::new(EngineCtx {

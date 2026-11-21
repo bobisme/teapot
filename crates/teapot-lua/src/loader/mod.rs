@@ -514,7 +514,7 @@ impl fmt::Debug for SetDispatch {
 }
 
 impl Dispatch for SetDispatch {
-    fn run(&mut self, lua: &Lua, call: &HookCall) -> Result<FlowChange, Box<HookFailure>> {
+    fn run(&mut self, lua: &Lua, call: HookCall) -> Result<FlowChange, Box<HookFailure>> {
         let mut active = self.active.borrow_mut();
         let Some(active) = active.as_mut() else {
             if !call.hooks.is_empty() {
@@ -534,14 +534,11 @@ impl Dispatch for SetDispatch {
             return Ok(FlowChange::default());
         }
         let again = HookCall {
-            op: call.op,
             generation,
-            event: call.event,
             hooks,
-            flow: call.flow.clone(),
-            reply: Box::new(|_| {}),
+            ..call
         };
-        active.dispatch.run(lua, &again)
+        active.dispatch.run(lua, again)
     }
 }
 

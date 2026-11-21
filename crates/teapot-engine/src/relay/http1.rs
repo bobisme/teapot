@@ -594,6 +594,8 @@ struct Flight<St> {
         crate::intercept::queue::Waiter,
         crate::intercept::queue::Hold,
     )>,
+    /// bn-39op: the Lua hook call to send, waiting for its reply.
+    hook: Option<crate::lua::stage::HookSend>,
 }
 
 struct Http1<'a, S, R, D: Dial> {
@@ -703,6 +705,7 @@ where
             upload_cut: false,
             sent: sent::SentBody::default(),
             held: None,
+            hook: None,
         };
         loop {
             let got = match fl.ex.wants() {
@@ -718,6 +721,8 @@ where
                 Want::Response => Box::pin(self.cut_response(&mut fl, false)).await,
                 Want::RequestOrResponse => Box::pin(self.cut_response(&mut fl, true)).await,
                 Want::Decision => self.decision_input(&mut fl).await,
+                // bn-39op: at most the hook deadline; nothing blocks a worker.
+                Want::HookReply => Box::pin(Self::hook_input(self.cx, &mut fl)).await,
             };
             let input = match got {
                 Got::Input(input) => input,
@@ -1435,10 +1440,39 @@ where
                     let waiter = held.hold.queue().hold(flow, &held.hold.rule, held.snapshot);
                     fl.held = Some((waiter, held.hold));
                 }
+                Action::CallHook(mut send) => {
+                    // bn-39op: the hook sees the flow's store id once known.
+                    if let Some(id) = fl
+                        .recorder
+                        .flow()
+                        .and_then(crate::capture::bus::FlowRef::stored)
+                    {
+                        send.set_flow_id(id);
+                    }
+                    fl.hook = Some(*send);
+                }
                 Action::Finish(finish) => fl.finish = Some(finish),
             }
         }
         Ok(follow)
+    }
+
+    /// bn-39op: sends the Lua hook call the exchange asked for and waits for
+    /// its reply, at most the hook deadline (`crate::lua::call`): a full
+    /// queue, a timeout or a stopped thread come back as replies too, and
+    /// the flow goes on unedited.
+    async fn hook_input(cx: &Cx, fl: &mut Flight<D::Stream>) -> Got {
+        let Some(send) = fl.hook.take() else {
+            return Got::Input(Input::Abort {
+                reason: "the exchange waits for a hook reply it never asked for".to_owned(),
+                reply: None,
+            });
+        };
+        let reply = send.call(cx).await;
+        if cx.is_cancel_requested() {
+            return Got::Cancelled;
+        }
+        Got::Input(Input::HookReply(Box::new(reply)))
     }
 
     /// bn-1he: waits for the intercept queue's decision on the held message,

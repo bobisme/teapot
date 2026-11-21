@@ -90,7 +90,7 @@ impl Pair {
     }
 
     /// Runs `call` and returns what the hooks appended to `_G.trace`.
-    fn run(&mut self, call: &HookCall) -> String {
+    fn run(&mut self, call: HookCall) -> String {
         self.hook.globals().set("trace", "").expect("reset");
         self.dispatch.run(&self.hook, call).expect("hooks ran");
         self.hook.globals().get("trace").expect("trace")
@@ -153,7 +153,7 @@ fn one_script_in_each_place_runs_in_load_order_and_a_later_name_overrides() {
     );
     let call = pair.call();
     assert_eq!(
-        pair.run(&call),
+        pair.run(call),
         "bundled;user;project-common;project;",
         "bundled, then user, then project; only the project's `common` runs"
     );
@@ -180,7 +180,7 @@ fn each_script_has_its_own_globals() {
         "{outcomes:?}"
     );
     let call = pair.call();
-    assert_eq!(pair.run(&call), "ab");
+    assert_eq!(pair.run(call), "ab");
     let leaked: Value = pair.hook.globals().get("secret").expect("get");
     assert!(
         leaked.is_nil(),
@@ -209,7 +209,7 @@ fn a_syntax_error_leaves_the_others_running_and_names_the_line() {
     assert_eq!(error.line, Some(4), "{error}");
     assert!(!kept);
     let call = pair.call();
-    assert_eq!(pair.run(&call), "a;c;");
+    assert_eq!(pair.run(call), "a;c;");
 }
 
 #[test]
@@ -225,7 +225,7 @@ fn a_failed_reload_keeps_the_previous_revision_in_both_states() {
     assert_eq!(pair.running, ["a"]);
     let call = pair.call();
     assert_eq!(
-        pair.run(&call),
+        pair.run(call),
         "v1;",
         "the previous revision runs, not half of v2"
     );
@@ -247,7 +247,7 @@ fn a_script_that_fails_in_one_state_is_left_out_of_both() {
     assert!(!kept);
     assert_eq!(pair.running, ["y"]);
     let call = pair.call();
-    assert_eq!(pair.run(&call), "y;");
+    assert_eq!(pair.run(call), "y;");
 }
 
 #[test]
@@ -296,10 +296,10 @@ fn a_call_matched_in_a_replaced_set_runs_the_new_set_not_none_and_not_both() {
         file("a", Source::User, &tracer("new")),
         file("b", Source::User, &tracer("new-b")),
     ]);
-    assert_eq!(pair.run(&queued), "new;new-b;");
+    assert_eq!(pair.run(queued), "new;new-b;");
     let current = pair.call();
     assert_eq!(current.generation, Generation(2));
-    assert_eq!(pair.run(&current), "new;new-b;");
+    assert_eq!(pair.run(current), "new;new-b;");
 }
 
 #[test]
