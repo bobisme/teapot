@@ -16,6 +16,12 @@
 //! - Alt-screen only: inline mode has scrollback bugs upstream. ftui turns
 //!   off synchronized output (DEC 2026) inside tmux, screen, zellij and the
 //!   `WezTerm` mux, so expect some tearing there; it is cosmetic.
+//! - Type-ahead before the first frame is discarded, on purpose (lead
+//!   decision, bn-2nfo): ftui-tty enters raw mode with `tcsetattr(TCSAFLUSH)`.
+//!   Single keys act here (forward, drop, quit, confirm), and a key typed
+//!   before anyone has seen the screen, or meant for the shell, is typed
+//!   blind. Keys typed after raw-mode entry (also during the capability
+//!   probe) are kept. Tests wait for the first frame before they type.
 //!
 //! Before [`run`], route logging away from the terminal
 //! ([`super::log_sink::install`]).

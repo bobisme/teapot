@@ -279,9 +279,18 @@ fn tui_starts_and_stops(w: &World, project: &Path, loaded: &Path) -> bool {
         .spawn()
         .expect("script runs");
     let mut out = child.stdout.take().expect("stdout");
+    let screen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let sink = std::sync::Arc::clone(&screen);
     let reader = std::thread::spawn(move || {
-        let mut sink = Vec::new();
-        let _ = out.read_to_end(&mut sink);
+        let mut buf = [0_u8; 4096];
+        while let Ok(n) = out.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            sink.lock()
+                .expect("lock")
+                .push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
     });
     wait_for(loaded);
     let began = Instant::now();
@@ -296,18 +305,21 @@ fn tui_starts_and_stops(w: &World, project: &Path, loaded: &Path) -> bool {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-    // `q` quits the TUI, and its engine with it (nothing is paused). The
-    // engine can answer before the TUI reads its keys (a key typed before
-    // it is lost), so `q` is typed again every half second until it exits.
+    // Type-ahead before the first frame is discarded on purpose (ftui-tty
+    // TCSAFLUSH at raw-mode entry; lead decision bn-2nfo), so wait for the
+    // footer, then type `q` once: it quits the TUI and its engine.
+    let began = Instant::now();
+    while !screen.lock().expect("lock").contains("quit") {
+        assert!(
+            began.elapsed() < GUARD,
+            "the TUI never drew its first frame"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
     let mut stdin = child.stdin.take().expect("stdin");
     let began = Instant::now();
-    let mut typed = began;
     let _ = stdin.write_all(b"q").and_then(|()| stdin.flush());
     while child.try_wait().expect("wait").is_none() {
-        if typed.elapsed() > Duration::from_millis(500) {
-            let _ = stdin.write_all(b"q").and_then(|()| stdin.flush());
-            typed = Instant::now();
-        }
         if began.elapsed() > GUARD {
             let _ = w
                 .command_in(project, &["proxy", "stop", "--timeout", "10"])
