@@ -290,9 +290,16 @@ fn serve(mut stream: TcpStream) {
 /// Sends `request` on a new connection to the proxy and reads until it
 /// closes (or 10 s of silence).
 pub fn exchange(proxy: SocketAddr, request: &[u8]) -> Vec<u8> {
-    let Ok(mut stream) = TcpStream::connect(proxy) else {
-        return Vec::new();
-    };
+    try_exchange(proxy, request).unwrap_or_default()
+}
+
+/// [`exchange`], or `None` when nothing listens on the proxy's port.
+pub fn try_exchange(proxy: SocketAddr, request: &[u8]) -> Option<Vec<u8>> {
+    let mut stream = TcpStream::connect(proxy).ok()?;
+    Some(exchange_on(&mut stream, request))
+}
+
+fn exchange_on(stream: &mut TcpStream, request: &[u8]) -> Vec<u8> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     if stream.write_all(request).is_err() {
         return Vec::new();
@@ -314,8 +321,8 @@ pub fn get(up: SocketAddr, path: &str) -> Vec<u8> {
         .into_bytes()
 }
 
-/// Background traffic: `GET /f/<n>` in a loop until stopped, and one
-/// `/drip` connection kept open. Returns the stop flag and the count of
+/// Background traffic: `GET /f/<n>` in a loop until stopped or until the
+/// proxy's port refuses a connection, and one `/drip` connection kept open. Returns the stop flag and the count of
 /// answered requests.
 pub struct Traffic {
     stop: Arc<AtomicBool>,
@@ -342,7 +349,13 @@ impl Traffic {
                         std::thread::sleep(Duration::from_millis(5));
                         continue;
                     }
-                    let reply = exchange(proxy, &get(up, &format!("/f/{worker}-{n}")));
+                    // The first refused connection ends the loop for good:
+                    // the engine was killed, and its port is free for another
+                    // test's engine, which must never get this traffic.
+                    let Some(reply) = try_exchange(proxy, &get(up, &format!("/f/{worker}-{n}")))
+                    else {
+                        break;
+                    };
                     if reply.starts_with(b"HTTP/1.1 200") {
                         answered.fetch_add(1, Ordering::SeqCst);
                     }

@@ -651,6 +651,15 @@ impl fmt::Debug for HookResume {
     }
 }
 
+/// Tags the flow `script-error:<name>` for each script that raised an
+/// ordinary error in a call that went on (bn-9lfc), once each.
+fn tag_failed(change: &mut FlowChange, tag: &mut impl FnMut(&str), op: impl fmt::Display) {
+    for error in std::mem::take(&mut change.failed) {
+        tracing::warn!(%op, script = %error.script, %error, "a hook failed; the later scripts' hooks ran on");
+        tag(&script_tag(ERROR_TAG, &error.script));
+    }
+}
+
 /// What a reply asks of the driver.
 #[derive(Debug)]
 pub struct Resumed {
@@ -696,9 +705,14 @@ impl HookResume {
             }
         };
         match reply.outcome {
-            HookOutcome::Done(change) => change,
-            HookOutcome::Failed { error, partial } => {
+            HookOutcome::Done(mut change) => {
+                // bn-9lfc: scripts that raised while the later ones ran on.
+                tag_failed(&mut change, &mut tag, reply.op);
+                change
+            }
+            HookOutcome::Failed { error, mut partial } => {
                 tracing::warn!(op = %reply.op, script = %error.script, %error, "a hook failed; the flow goes on with the edits before it");
+                tag_failed(&mut partial, &mut tag, reply.op);
                 tag(&script_tag(ERROR_TAG, &error.script));
                 partial
             }

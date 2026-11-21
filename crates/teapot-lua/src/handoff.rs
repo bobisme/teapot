@@ -225,6 +225,12 @@ pub struct FlowChange {
     /// (`flow.message.payload = ...`), to send instead; `None` keeps it.
     /// The opcode stays the message's own.
     pub message: Option<Vec<u8>>,
+    /// bn-9lfc: the scripts whose hook raised an ordinary Lua error in this
+    /// call, in order, one error each. Their edits are not in this change;
+    /// the later scripts' hooks ran on and their edits are. Empty for a
+    /// call in which no hook failed. The engine tags the flow and charges
+    /// health for exactly these scripts.
+    pub failed: Vec<ScriptError>,
 }
 
 impl FlowChange {

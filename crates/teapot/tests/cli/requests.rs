@@ -272,7 +272,8 @@ fn an_empty_scope_refuses_with_the_command_that_fixes_it() {
         "no scope command in the JSON advice: {value:#}"
     );
     assert!(w.nothing_connected(), "a refused send reached the origin");
-    assert!(w.flows().is_empty(), "a refused send left a flow");
+    let left = w.flows();
+    assert!(left.is_empty(), "a refused send left a flow: {left:#?}");
 }
 
 #[test]
@@ -483,7 +484,8 @@ fn dry_run_sends_nothing_and_shows_the_request() {
     );
     assert!(request.ends_with(JSON_BODY), "{request}");
     assert!(w.nothing_connected(), "--dry-run connected");
-    assert!(w.flows().is_empty(), "--dry-run left a flow");
+    let left = w.flows();
+    assert!(left.is_empty(), "--dry-run left a flow: {left:#?}");
 
     // Even with nothing in scope: a dry run is not a send.
     let (exit, _) = w.json(&["scope", "clear"]);

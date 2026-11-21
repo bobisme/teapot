@@ -161,7 +161,12 @@ impl Running {
                 )
                 .await;
             match reply.outcome {
-                HookOutcome::Failed { error, .. } if error.script == "counter" => error.message,
+                // bn-9lfc: a plain error no longer ends the call: it is listed.
+                HookOutcome::Done(change)
+                    if change.failed.len() == 1 && change.failed[0].script == "counter" =>
+                {
+                    change.failed[0].message.clone()
+                }
                 other => panic!("not the hook's report: {other:?}"),
             }
         })

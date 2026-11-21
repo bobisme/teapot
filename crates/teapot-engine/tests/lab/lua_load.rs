@@ -122,7 +122,12 @@ async fn trace(cx: &Cx, lua: &Lua) -> String {
         )
         .await;
     match reply.outcome {
-        HookOutcome::Failed { error, .. } if error.script == "zz-report" => error.message,
+        // bn-9lfc: a plain error no longer ends the call: it is listed.
+        HookOutcome::Done(change)
+            if change.failed.len() == 1 && change.failed[0].script == "zz-report" =>
+        {
+            change.failed[0].message.clone()
+        }
         other => panic!("not the report's error: {other:?}"),
     }
 }

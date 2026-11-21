@@ -740,8 +740,46 @@ impl View {
             // The dispatcher knows which hook ran (`api::on`, bn-39op).
             action_by: None,
             message,
+            failed: Vec::new(),
         }
     }
+
+    /// The state to come back to ([`Self::restore`]): taken before a hook
+    /// whose failure must leave no trace (bn-9lfc). The working copy is
+    /// shared, not cloned, until the next edit makes its own.
+    #[must_use]
+    pub fn checkpoint(&self) -> Checkpoint {
+        Checkpoint {
+            current: Rc::clone(&self.current),
+            destination: self.destination.clone(),
+            log: self.log.len(),
+            tags: self.tags.clone(),
+            note: self.note.clone(),
+            action: self.action.clone(),
+        }
+    }
+
+    /// Puts the view back as it was at `checkpoint`: the edits since are
+    /// gone, as if the hook had not run.
+    pub fn restore(&mut self, checkpoint: Checkpoint) {
+        self.current = checkpoint.current;
+        self.destination = checkpoint.destination;
+        self.log.truncate(checkpoint.log);
+        self.tags = checkpoint.tags;
+        self.note = checkpoint.note;
+        self.action = checkpoint.action;
+    }
+}
+
+/// A view's state at one moment ([`View::checkpoint`]).
+#[derive(Debug)]
+pub struct Checkpoint {
+    current: Rc<FlowSnapshot>,
+    destination: Option<Destination>,
+    log: usize,
+    tags: Vec<String>,
+    note: Option<String>,
+    action: Option<FlowAction>,
 }
 
 fn request_changed(received: &FlowSnapshot, current: &FlowSnapshot) -> bool {
@@ -959,6 +997,28 @@ pub fn hook_flow_object_for(
 /// `flow` is not a flow object.
 pub fn change_of(flow: &AnyUserData) -> mlua::Result<FlowChange> {
     Ok(flow.borrow::<FlowObject>()?.view.borrow().change())
+}
+
+/// A checkpoint of `flow`'s edits (bn-9lfc), for [`restore`].
+///
+/// # Errors
+///
+/// `flow` is not a flow object.
+pub fn checkpoint_of(flow: &AnyUserData) -> mlua::Result<Checkpoint> {
+    Ok(flow.borrow::<FlowObject>()?.view.borrow().checkpoint())
+}
+
+/// Takes `flow` back to `checkpoint`: the edits made since are dropped.
+///
+/// # Errors
+///
+/// `flow` is not a flow object.
+pub fn restore(flow: &AnyUserData, checkpoint: Checkpoint) -> mlua::Result<()> {
+    flow.borrow::<FlowObject>()?
+        .view
+        .borrow_mut()
+        .restore(checkpoint);
+    Ok(())
 }
 
 /// The edits made to `flow` so far, in order.

@@ -70,7 +70,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use serde::Serialize;
-use teapot_lua::error::ErrorKind;
+use teapot_lua::error::{ErrorKind, ScriptError};
 use teapot_lua::handoff::{HookEvent, HookOutcome, HookRef};
 use teapot_lua::script::Generation;
 
@@ -606,6 +606,14 @@ impl Health {
             _ => None,
         };
         let call_level = matches!(outcome, HookOutcome::TimedOut | HookOutcome::Busy);
+        // bn-9lfc: scripts that raised an ordinary error in a call that went
+        // on to the later scripts: each is charged, the others count a
+        // success.
+        let soft: &[ScriptError] = match outcome {
+            HookOutcome::Done(change) => &change.failed,
+            HookOutcome::Failed { partial, .. } => &partial.failed,
+            _ => &[],
+        };
         let reached = failing.map_or(scripts.len(), |i| i + 1);
         for (at, name) in scripts.iter().take(reached).enumerate() {
             let Some((_, entry)) = inner.entries.iter_mut().find(|(n, _)| n == name) else {
@@ -623,7 +631,9 @@ impl Health {
             if call_level {
                 continue;
             }
-            if failing == Some(at) || (failing.is_none() && !is_ok(outcome)) {
+            if let Some(error) = soft.iter().find(|e| e.script == *name) {
+                entry.fail(event, Which::Error, failure_of_error(event, error));
+            } else if failing == Some(at) || (failing.is_none() && !is_ok(outcome)) {
                 entry.fail(event, which_of(outcome), failure_of(event, outcome));
             } else {
                 entry.consecutive = 0;
@@ -782,13 +792,18 @@ const fn which_of(outcome: &HookOutcome) -> Which {
     }
 }
 
+fn failure_of_error(event: HookEvent, error: &ScriptError) -> Failure {
+    Failure {
+        hook: event.as_str().to_owned(),
+        kind: error.kind.as_str().to_owned(),
+        line: error.line,
+        message: mask::escaped_up_to(error.message.as_bytes(), MAX_MESSAGE).to_string(),
+    }
+}
+
 fn failure_of(event: HookEvent, outcome: &HookOutcome) -> Failure {
     let (kind, line, message) = match outcome {
-        HookOutcome::Failed { error, .. } => (
-            error.kind.as_str(),
-            error.line,
-            mask::escaped_up_to(error.message.as_bytes(), MAX_MESSAGE).to_string(),
-        ),
+        HookOutcome::Failed { error, .. } => return failure_of_error(event, error),
         HookOutcome::TimedOut => (
             "timeout",
             None,
@@ -853,6 +868,31 @@ mod tests {
             &names(scripts),
             Some(Duration::from_micros(10)),
             (outcome, held),
+        );
+    }
+
+    #[test]
+    fn a_soft_failure_charges_only_the_script_that_raised() {
+        // bn-9lfc: the call ended `Done`; "a" raised, "b" and "c" ran.
+        let h = health(2);
+        let soft = |script: &str| {
+            HookOutcome::Done(FlowChange {
+                failed: vec![ScriptError::new(script, ErrorKind::Runtime, "x").at_line(2)],
+                ..FlowChange::default()
+            })
+        };
+        rec(&h, &["a", "b"], &soft("a"));
+        rec(&h, &["a", "b"], &soft("a"));
+        assert!(h.is_disabled("a"));
+        assert!(!h.is_disabled("b"));
+        let report = h.report();
+        let find = |n: &str| report.scripts.iter().find(|s| s.name == n).expect("script");
+        assert_eq!((find("a").total.calls, find("a").total.errors), (2, 2));
+        assert_eq!((find("b").total.calls, find("b").total.errors), (2, 0));
+        assert_eq!(find("b").consecutive_failures, 0);
+        assert_eq!(
+            find("a").last_failure.as_ref().map(|l| l.line),
+            Some(Some(2))
         );
     }
 
