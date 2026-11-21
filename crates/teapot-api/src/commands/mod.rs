@@ -153,6 +153,7 @@ pub const ALL: &[Describe] = &[
     // bn-26nu: scripts check.
     CommandInfo::of::<scripts_check::ScriptsCheck>,
     // bn-2wv9: scripts new.
+    CommandInfo::of::<scripts_new::ScriptsNew>,
     // bn-1s43: scripts trust|untrust.
     // (bn-2o5i: the first form of scripts trust|untrust|approvals.)
     CommandInfo::of::<scripts_trust::ScriptsTrust>,

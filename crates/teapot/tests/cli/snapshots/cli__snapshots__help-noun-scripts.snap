@@ -2,7 +2,7 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: help
 ---
-approvals, check, list, reload, run, trust, untrust
+approvals, check, list, new, reload, run, trust, untrust
 
 Usage: teapot scripts [OPTIONS] <COMMAND>
 
@@ -10,6 +10,7 @@ Commands:
   approvals  List the trusted digests of this project's scripts
   check      Find syntax and API mistakes in scripts without running them
   list       List the scripts, where they are from, and whether they run
+  new        Write a commented script template: a hook or a command
   reload     Find the scripts again and load the new revisions
   run        Run a Lua file once in the running engine and print what it returns
   trust      Trust project scripts at their current digest

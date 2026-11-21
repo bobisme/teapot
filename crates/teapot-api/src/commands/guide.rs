@@ -425,6 +425,10 @@ pub const TOPICS: &[Topic] = &[
                 "teapot projects show",
             ),
             // bn-2wv9: scripts new.
+            step(
+                "Start from a commented template (`hook` or `command`; add --in-project for a project script)",
+                "teapot scripts new hook my-hook",
+            ),
             // bn-26nu: scripts check.
             step(
                 "Check a script for syntax and API mistakes without running it (safe on an untrusted script)",

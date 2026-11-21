@@ -1,0 +1,14 @@
+---
+source: crates/teapot/tests/cli/scripts_new.rs
+expression: text
+---
+bytes        3092
+dry_run      false
+file         <tmp>/config/teapot/scripts/demo-command.lua
+kind         command
+name         demo-command
+needs_trust  false
+source       user
+Note: wrote <tmp>/config/teapot/scripts/demo-command.lua; edit it, then check it
+Next: teapot scripts check demo-command
+Next: teapot scripts reload

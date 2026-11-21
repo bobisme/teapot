@@ -1,0 +1,62 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Write a commented script template: a hook or a command
+
+Usage: teapot scripts new [OPTIONS] <hook|command> [NAME]
+
+Arguments:
+  <hook|command>  The template: `hook` or `command`.
+  [NAME]          The script's name, the file stem: 1 to 64 letters, digits, `-` and
+                  `_`. Defaults to `my-hook` or `my-command`.
+
+Options:
+      --in-project  Write to this project's `.teapot/scripts/` instead of the user's
+                    script directory. A project script runs only after `scripts trust`.
+  -h, --help        Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Writes a template script that passes `scripts check` and explains, in its comments, the two Lua states (hooks run in the path of live traffic and cannot wait; commands run as jobs and can; keep shared data in `t.store`). `hook` is a `t.on` script, `command` a `t.command` script. The file goes to the user's script directory (~/.config/teapot/scripts/), which needs no approval; with `--in-project` it goes to the project's .teapot/scripts/, where it runs only after `scripts trust <name>`, and the output says so. An existing file is never overwritten: pick another name or delete the file. The name is the file stem: 1 to 64 letters, digits, `-` and `_`. Check templates (passive and active) arrive with `t.check` in M5. The result lists the next commands: `scripts check`, `scripts reload`. Works with no engine running; --dry-run shows the path and writes nothing.
+
+Examples:
+  # A hook script for yourself
+  teapot scripts new hook add-debug-header
+
+  # A command script
+  teapot scripts new command orders
+
+  # A script that travels with the project
+  teapot scripts new hook audit --in-project
+
+  # See where it would go
+  teapot scripts new hook audit --dry-run
+
+Agent workflow:
+  # Write the template
+  teapot scripts new hook orders --json
+  {"script":{"name":"orders","kind":"hook","source":"user","file":"/home/me/.config/teapot/scripts/orders.lua","bytes":2290,"needs_trust":false,"dry_run":false},"advice":[{"level":"info","type":"next","message":"teapot scripts check orders"},...]}
+
+  # Edit it, then check it
+  teapot scripts check orders
+
+  # Load it into the running engine
+  teapot scripts reload
+
+Changes state; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

@@ -622,6 +622,14 @@ expression: pretty(&listing)
       "summary": "Find syntax and API mistakes in scripts without running them"
     },
     {
+      "command": "scripts new",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "scripts.new",
+      "streaming": false,
+      "summary": "Write a commented script template: a hook or a command"
+    },
+    {
       "command": "scripts trust",
       "destructive": 3,
       "effect": "mutating",
