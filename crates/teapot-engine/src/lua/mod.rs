@@ -401,8 +401,20 @@ impl Lua {
 /// of `scripts run`, `lua eval` and script commands never share one.
 #[must_use]
 pub fn next_job_id() -> JobId {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    JobId(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    JobId(NEXT_JOB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The one job counter: Lua jobs and the engine's jobs (`crate::jobs`) take
+/// their ids here, so job-scoped stops never collide (bn-2ci).
+static NEXT_JOB_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// bn-1woy: raises the job counter so the next id is above `stored` (the
+/// largest id in the `jobs` table), at engine start-up; never lowers it.
+pub fn raise_job_ids_above(stored: u64) {
+    NEXT_JOB_ID.fetch_max(
+        stored.saturating_add(1),
+        std::sync::atomic::Ordering::Relaxed,
+    );
 }
 
 /// Starts the check thread with `t` installed as `require("teapot")`.

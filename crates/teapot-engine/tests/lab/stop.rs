@@ -946,6 +946,10 @@ fn every_stop_reason_is_in_the_audit_log_and_in_status() {
     assert!(in_job.check().is_err());
     assert!(other.check().is_ok(), "a job-scoped stop leaves other work");
     assert_eq!(ceiling.generation, 0);
+    // bn-1woy: a job's time budget, job-scoped like the ceiling.
+    let budget = controller.stop_job(JobId(9), StopReason::JobBudget, "job 9 ran its time");
+    assert_eq!(budget.generation, 0);
+    assert!(other.check().is_ok(), "a job-scoped stop leaves other work");
     controller.stop(StopReason::WindowEnding, "the window ends in 60 s");
     controller.stop(StopReason::Operator, "teapot stop");
     assert!(other.check().is_err());

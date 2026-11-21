@@ -11,6 +11,663 @@
 //! (`teapot_engine::lua::next_job_id`, shared with Lua jobs so job-scoped
 //! stops never collide; lead, bn-2ci). The engine raises that counter above
 //! `max(jobs.id)` at start-up under the engine lock, so ids never repeat
-//! across runs. Rows left `running` by a crash are marked `interrupted` then.
+//! across runs. Rows left `running` by a crash are marked `interrupted` then
+//! ([`interrupt_running`], which returns that maximum too).
+//!
+//! The life of a row: [`insert`] (state `running`), [`record_counters`] as
+//! it runs, [`finish`] once with its end state. [`finish`] and
+//! [`record_counters`] change only a `running` row, so a late write of a job
+//! the engine already ended (`stopped` at engine stop, `interrupted` at
+//! start-up) changes nothing.
 //!
 //! Owner: bn-1woy (M4, notes/m4-layout.md).
+
+use std::time::Duration;
+
+use rusqlite::{Connection, OptionalExtension as _, Row, params};
+use serde::Serialize;
+use time::OffsetDateTime;
+
+/// The `end_reason` of a row [`interrupt_running`] ended.
+pub const ENGINE_CRASHED: &str = "engine-crashed";
+
+/// Rows [`list`] returns at most, whatever the caller asks.
+pub const LIST_MAX: usize = 10_000;
+
+/// A job's state: `running`, then exactly one end state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum JobState {
+    /// Started and not ended.
+    Running,
+    /// The job did all its work.
+    Completed,
+    /// `teapot stop`, `jobs stop` or the engine stopping ended it.
+    Stopped,
+    /// Its request budget or its time budget ran out.
+    Budget,
+    /// It reached `[jobs] max-refused` refusals.
+    RefusedLimit,
+    /// A pass stop ended it (revoked, expired, changed, the window ending,
+    /// the ceiling reached).
+    PassStop,
+    /// It failed.
+    Failed,
+    /// The engine died while it ran (found at the next start-up).
+    Interrupted,
+}
+
+impl JobState {
+    /// Every state.
+    pub const ALL: [Self; 8] = [
+        Self::Running,
+        Self::Completed,
+        Self::Stopped,
+        Self::Budget,
+        Self::RefusedLimit,
+        Self::PassStop,
+        Self::Failed,
+        Self::Interrupted,
+    ];
+
+    /// The stored spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Stopped => "stopped",
+            Self::Budget => "budget",
+            Self::RefusedLimit => "refused-limit",
+            Self::PassStop => "pass-stop",
+            Self::Failed => "failed",
+            Self::Interrupted => "interrupted",
+        }
+    }
+
+    /// The state spelled `s`, if any.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|state| state.as_str() == s)
+    }
+
+    /// True for every state but `running`.
+    #[must_use]
+    pub const fn is_end(self) -> bool {
+        !matches!(self, Self::Running)
+    }
+}
+
+impl std::fmt::Display for JobState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The pass in force when a job started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PassRef {
+    /// The pass ID.
+    pub id: String,
+    /// Its digest.
+    pub digest: String,
+}
+
+/// A job's counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct JobCounters {
+    /// Requests the job sent (its request budget counts these).
+    pub sent: u64,
+    /// Requests refused (scope, pass, a redirect off scope): no unit, no
+    /// request budget.
+    pub refused: u64,
+    /// Responses classed as blocked (a challenge, bn-175c).
+    pub blocked: u64,
+    /// Requests that failed (no connection, an unknown outcome).
+    pub errors: u64,
+    /// Pass units its requests used.
+    pub units: u64,
+    /// The browser's own requests refused on the job's listener (bn-241n).
+    pub own_traffic_refused: u64,
+}
+
+/// A new job row (state `running`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewJob {
+    /// The job's id (`JobId`), above every stored id.
+    pub id: u64,
+    /// `crawl`, `authz-compare`, `macro-run`, `macro-verify`, ...
+    pub kind: String,
+    /// The engine instance.
+    pub instance: String,
+    /// When it started.
+    pub started_at: OffsetDateTime,
+    /// The session it sends as, if any.
+    pub session: Option<String>,
+    /// The scope in force (a JSON array).
+    pub scope: serde_json::Value,
+    /// Its settings after defaults (a JSON object, no secret values).
+    pub settings: serde_json::Value,
+    /// The pass in force; `None`: unbound.
+    pub pass: Option<PassRef>,
+    /// The request budget.
+    pub max_requests: Option<u64>,
+    /// The time budget.
+    pub max_time: Option<Duration>,
+}
+
+/// How a job ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobEnd {
+    /// The end state (never `running`).
+    pub state: JobState,
+    /// When.
+    pub ended_at: OffsetDateTime,
+    /// A stable reason (`budget-requests`, `operator`, `pass-revoked`, ...).
+    pub reason: Option<String>,
+    /// The result (a JSON object).
+    pub result: serde_json::Value,
+    /// The final counters.
+    pub counters: JobCounters,
+}
+
+/// One stored job, as `jobs list` and the TUI read it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JobRow {
+    /// The id.
+    pub id: u64,
+    /// The kind.
+    pub kind: String,
+    /// The state, as stored (an unknown spelling from a newer teapot is
+    /// kept as text).
+    pub state: String,
+    /// The engine instance that ran it.
+    pub instance: String,
+    /// Nanoseconds since the Unix epoch.
+    pub started_at_ns: i64,
+    /// Nanoseconds since the Unix epoch, once ended.
+    pub ended_at_ns: Option<i64>,
+    /// The session, if any.
+    pub session: Option<String>,
+    /// The scope it ran under.
+    pub scope: serde_json::Value,
+    /// Its settings.
+    pub settings: serde_json::Value,
+    /// The pass in force; `None`: unbound.
+    pub pass: Option<PassRef>,
+    /// The request budget.
+    pub max_requests: Option<u64>,
+    /// The time budget in nanoseconds.
+    pub max_time_ns: Option<u64>,
+    /// The counters.
+    pub counters: JobCounters,
+    /// Why it ended.
+    pub end_reason: Option<String>,
+    /// The result.
+    pub result: Option<serde_json::Value>,
+}
+
+/// What [`list`] returns.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JobFilter {
+    /// Only this state.
+    pub state: Option<JobState>,
+    /// Only this kind.
+    pub kind: Option<String>,
+    /// Only ids below this (paging, newest first).
+    pub before: Option<u64>,
+    /// At most this many (capped at [`LIST_MAX`]; 0 is [`LIST_MAX`]).
+    pub limit: usize,
+}
+
+/// A job row could not be written or read.
+#[derive(Debug, thiserror::Error)]
+pub enum JobsError {
+    /// SQLite refused (a constraint, I/O).
+    #[error(transparent)]
+    Sql(#[from] rusqlite::Error),
+    /// A JSON column could not be written or read.
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    /// A value does not fit a row (`running` as an end state, an id of 0,
+    /// a number past `i64`).
+    #[error("{0}")]
+    Invalid(String),
+}
+
+fn nanos(at: OffsetDateTime) -> i64 {
+    i64::try_from(at.unix_timestamp_nanos()).unwrap_or(i64::MAX)
+}
+
+fn int(name: &str, n: u64) -> Result<i64, JobsError> {
+    i64::try_from(n).map_err(|_| JobsError::Invalid(format!("{name} {n} is too large")))
+}
+
+fn uint(n: i64) -> u64 {
+    u64::try_from(n).unwrap_or(0)
+}
+
+/// Records a new job, state `running`.
+///
+/// # Errors
+///
+/// [`JobsError`]: an id already stored or 0, a scope that is not an array,
+/// settings that are not an object, SQLite errors.
+pub fn insert(conn: &Connection, job: &NewJob) -> Result<(), JobsError> {
+    if job.id == 0 {
+        return Err(JobsError::Invalid("a job id is never 0".to_owned()));
+    }
+    if !job.scope.is_array() || !job.settings.is_object() {
+        return Err(JobsError::Invalid(
+            "a job's scope is a JSON array and its settings a JSON object".to_owned(),
+        ));
+    }
+    let max_time = job
+        .max_time
+        .map(|d| {
+            int(
+                "max_time_ns",
+                u64::try_from(d.as_nanos()).unwrap_or(u64::MAX),
+            )
+        })
+        .transpose()?;
+    conn.execute(
+        "INSERT INTO jobs (id, kind, state, instance, started_at, session, scope, settings, \
+         pass_id, pass_digest, max_requests, max_time_ns) \
+         VALUES (?1, ?2, 'running', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            int("id", job.id)?,
+            job.kind,
+            job.instance,
+            nanos(job.started_at),
+            job.session,
+            serde_json::to_string(&job.scope)?,
+            serde_json::to_string(&job.settings)?,
+            job.pass.as_ref().map(|p| &p.id),
+            job.pass.as_ref().map(|p| &p.digest),
+            job.max_requests
+                .map(|n| int("max_requests", n))
+                .transpose()?,
+            max_time,
+        ],
+    )?;
+    Ok(())
+}
+
+fn counter_params(c: &JobCounters) -> Result<[i64; 6], JobsError> {
+    Ok([
+        int("sent", c.sent)?,
+        int("refused", c.refused)?,
+        int("blocked", c.blocked)?,
+        int("errors", c.errors)?,
+        int("units", c.units)?,
+        int("own_traffic_refused", c.own_traffic_refused)?,
+    ])
+}
+
+/// Writes the counters of a `running` job. Returns false when the row is
+/// not `running` (or not there): nothing changed.
+///
+/// # Errors
+///
+/// [`JobsError`].
+pub fn record_counters(
+    conn: &Connection,
+    id: u64,
+    counters: &JobCounters,
+) -> Result<bool, JobsError> {
+    let [sent, refused, blocked, errors, units, own] = counter_params(counters)?;
+    let changed = conn.execute(
+        "UPDATE jobs SET sent = ?2, refused = ?3, blocked = ?4, errors = ?5, units = ?6, \
+         own_traffic_refused = ?7 WHERE id = ?1 AND state = 'running'",
+        params![int("id", id)?, sent, refused, blocked, errors, units, own],
+    )?;
+    Ok(changed > 0)
+}
+
+/// Ends a `running` job: its end state, time, reason, result and final
+/// counters. Returns false when the row is not `running` (or not there):
+/// nothing changed, so a job ends once.
+///
+/// # Errors
+///
+/// [`JobsError::Invalid`] for `running` as an end state or a result that is
+/// not an object; SQLite errors.
+pub fn finish(conn: &Connection, id: u64, end: &JobEnd) -> Result<bool, JobsError> {
+    if !end.state.is_end() {
+        return Err(JobsError::Invalid(
+            "`running` is not an end state".to_owned(),
+        ));
+    }
+    if !end.result.is_object() {
+        return Err(JobsError::Invalid(
+            "a job's result is a JSON object".to_owned(),
+        ));
+    }
+    let [sent, refused, blocked, errors, units, own] = counter_params(&end.counters)?;
+    let changed = conn.execute(
+        "UPDATE jobs SET state = ?2, ended_at = ?3, end_reason = ?4, result = ?5, \
+         sent = ?6, refused = ?7, blocked = ?8, errors = ?9, units = ?10, own_traffic_refused = ?11 \
+         WHERE id = ?1 AND state = 'running'",
+        params![
+            int("id", id)?,
+            end.state.as_str(),
+            nanos(end.ended_at),
+            end.reason,
+            serde_json::to_string(&end.result)?,
+            sent,
+            refused,
+            blocked,
+            errors,
+            units,
+            own,
+        ],
+    )?;
+    Ok(changed > 0)
+}
+
+/// What [`interrupt_running`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Interrupted {
+    /// Rows that were `running`, now `interrupted`.
+    pub rows: u64,
+    /// The largest stored job id (0 when there is none): the engine's job
+    /// counter starts above it.
+    pub max_id: u64,
+}
+
+/// Marks every `running` row `interrupted`, at engine start-up.
+///
+/// Under the engine lock, a `running` row was left by an engine that died:
+/// it becomes `interrupted` at `at` with reason [`ENGINE_CRASHED`]. Also
+/// returns the largest stored id. One transaction.
+///
+/// # Errors
+///
+/// SQLite errors; nothing changed then.
+pub fn interrupt_running(
+    conn: &mut Connection,
+    at: OffsetDateTime,
+) -> Result<Interrupted, JobsError> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let rows = tx.execute(
+        "UPDATE jobs SET state = 'interrupted', ended_at = ?1, end_reason = ?2 \
+         WHERE state = 'running'",
+        params![nanos(at), ENGINE_CRASHED],
+    )?;
+    let max: Option<i64> = tx.query_row("SELECT max(id) FROM jobs", [], |r| r.get(0))?;
+    tx.commit()?;
+    Ok(Interrupted {
+        rows: u64::try_from(rows).unwrap_or(u64::MAX),
+        max_id: max.map_or(0, uint),
+    })
+}
+
+/// The largest stored job id, 0 when there is none.
+///
+/// # Errors
+///
+/// SQLite errors.
+pub fn max_id(conn: &Connection) -> Result<u64, JobsError> {
+    let max: Option<i64> = conn.query_row("SELECT max(id) FROM jobs", [], |r| r.get(0))?;
+    Ok(max.map_or(0, uint))
+}
+
+const COLUMNS: &str = "id, kind, state, instance, started_at, ended_at, session, scope, settings, \
+     pass_id, pass_digest, max_requests, max_time_ns, sent, refused, blocked, errors, units, \
+     own_traffic_refused, end_reason, result";
+
+fn json(text: &str) -> serde_json::Value {
+    // A value the table's json_valid check let in always parses; anything
+    // else (a hand-edited database) reads as its text.
+    serde_json::from_str(text).unwrap_or_else(|_| serde_json::Value::String(text.to_owned()))
+}
+
+fn row_of(r: &Row<'_>) -> rusqlite::Result<JobRow> {
+    let pass_id: Option<String> = r.get(9)?;
+    let pass_digest: Option<String> = r.get(10)?;
+    Ok(JobRow {
+        id: uint(r.get(0)?),
+        kind: r.get(1)?,
+        state: r.get(2)?,
+        instance: r.get(3)?,
+        started_at_ns: r.get(4)?,
+        ended_at_ns: r.get(5)?,
+        session: r.get(6)?,
+        scope: json(&r.get::<_, String>(7)?),
+        settings: json(&r.get::<_, String>(8)?),
+        pass: pass_id
+            .zip(pass_digest)
+            .map(|(id, digest)| PassRef { id, digest }),
+        max_requests: r.get::<_, Option<i64>>(11)?.map(uint),
+        max_time_ns: r.get::<_, Option<i64>>(12)?.map(uint),
+        counters: JobCounters {
+            sent: uint(r.get(13)?),
+            refused: uint(r.get(14)?),
+            blocked: uint(r.get(15)?),
+            errors: uint(r.get(16)?),
+            units: uint(r.get(17)?),
+            own_traffic_refused: uint(r.get(18)?),
+        },
+        end_reason: r.get(19)?,
+        result: r.get::<_, Option<String>>(20)?.map(|t| json(&t)),
+    })
+}
+
+/// One job by id.
+///
+/// # Errors
+///
+/// SQLite errors.
+pub fn get(conn: &Connection, id: u64) -> Result<Option<JobRow>, JobsError> {
+    let Ok(id) = i64::try_from(id) else {
+        return Ok(None);
+    };
+    Ok(conn
+        .query_row(
+            &format!("SELECT {COLUMNS} FROM jobs WHERE id = ?1"),
+            [id],
+            row_of,
+        )
+        .optional()?)
+}
+
+/// Jobs matching `filter`, newest (largest id) first.
+///
+/// # Errors
+///
+/// SQLite errors.
+pub fn list(conn: &Connection, filter: &JobFilter) -> Result<Vec<JobRow>, JobsError> {
+    let limit = if filter.limit == 0 {
+        LIST_MAX
+    } else {
+        filter.limit.min(LIST_MAX)
+    };
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {COLUMNS} FROM jobs \
+         WHERE (?1 IS NULL OR state = ?1) AND (?2 IS NULL OR kind = ?2) AND (?3 IS NULL OR id < ?3) \
+         ORDER BY id DESC LIMIT ?4"
+    ))?;
+    let rows = stmt.query_map(
+        params![
+            filter.state.map(JobState::as_str),
+            filter.kind,
+            filter.before.and_then(|b| i64::try_from(b).ok()),
+            i64::try_from(limit).unwrap_or(i64::MAX),
+        ],
+        row_of,
+    )?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use time::macros::datetime;
+
+    fn conn() -> Connection {
+        let mut conn = Connection::open_in_memory().expect("open");
+        crate::schema::migrate(&mut conn).expect("migrate");
+        conn
+    }
+
+    fn new_job(id: u64, pass: bool) -> NewJob {
+        NewJob {
+            id,
+            kind: "crawl".to_owned(),
+            instance: "engine-1".to_owned(),
+            started_at: datetime!(2030-01-01 00:00:00 UTC),
+            session: Some("alice".to_owned()),
+            scope: json!([{"host": "app.example"}]),
+            settings: json!({"max_requests": 50}),
+            pass: pass.then(|| PassRef {
+                id: "pass-1".to_owned(),
+                digest: "sha256:ab".to_owned(),
+            }),
+            max_requests: Some(50),
+            max_time: Some(Duration::from_secs(60)),
+        }
+    }
+
+    #[test]
+    fn a_row_keeps_scope_settings_pass_budgets_and_counters() {
+        let conn = conn();
+        insert(&conn, &new_job(7, true)).expect("insert");
+        insert(&conn, &new_job(8, false)).expect("insert unbound");
+        let counters = JobCounters {
+            sent: 3,
+            refused: 2,
+            blocked: 1,
+            errors: 1,
+            units: 3,
+            own_traffic_refused: 4,
+        };
+        assert!(record_counters(&conn, 7, &counters).expect("counters"));
+        let row = get(&conn, 7).expect("get").expect("row");
+        assert_eq!(row.state, "running");
+        assert_eq!(row.scope, json!([{"host": "app.example"}]));
+        assert_eq!(row.settings, json!({"max_requests": 50}));
+        assert_eq!(
+            row.pass,
+            Some(PassRef {
+                id: "pass-1".to_owned(),
+                digest: "sha256:ab".to_owned()
+            })
+        );
+        assert_eq!(row.max_requests, Some(50));
+        assert_eq!(row.max_time_ns, Some(60_000_000_000));
+        assert_eq!(row.counters, counters);
+        assert_eq!(row.session.as_deref(), Some("alice"));
+        let unbound = get(&conn, 8).expect("get").expect("row");
+        assert_eq!(unbound.pass, None, "unbound: no pass id and no digest");
+    }
+
+    #[test]
+    fn a_job_ends_once() {
+        let conn = conn();
+        insert(&conn, &new_job(1, true)).expect("insert");
+        let end = JobEnd {
+            state: JobState::Budget,
+            ended_at: datetime!(2030-01-01 00:01:00 UTC),
+            reason: Some("budget-requests".to_owned()),
+            result: json!({"pages": 4}),
+            counters: JobCounters {
+                sent: 50,
+                ..JobCounters::default()
+            },
+        };
+        assert!(finish(&conn, 1, &end).expect("finish"));
+        let again = JobEnd {
+            state: JobState::Stopped,
+            ..end.clone()
+        };
+        assert!(!finish(&conn, 1, &again).expect("finish again"));
+        assert!(!record_counters(&conn, 1, &JobCounters::default()).expect("late counters"));
+        let row = get(&conn, 1).expect("get").expect("row");
+        assert_eq!(row.state, "budget");
+        assert_eq!(row.end_reason.as_deref(), Some("budget-requests"));
+        assert_eq!(row.result, Some(json!({"pages": 4})));
+        assert_eq!(row.counters.sent, 50);
+        assert!(
+            finish(
+                &conn,
+                1,
+                &JobEnd {
+                    state: JobState::Running,
+                    ..end
+                }
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn running_rows_become_interrupted_and_the_largest_id_is_returned() {
+        let mut conn = conn();
+        assert_eq!(max_id(&conn).expect("max"), 0);
+        insert(&conn, &new_job(3, true)).expect("insert");
+        insert(&conn, &new_job(41, true)).expect("insert");
+        finish(
+            &conn,
+            3,
+            &JobEnd {
+                state: JobState::Completed,
+                ended_at: datetime!(2030-01-01 00:01:00 UTC),
+                reason: None,
+                result: json!({}),
+                counters: JobCounters::default(),
+            },
+        )
+        .expect("finish");
+        let done =
+            interrupt_running(&mut conn, datetime!(2030-01-02 00:00:00 UTC)).expect("interrupt");
+        assert_eq!(
+            done,
+            Interrupted {
+                rows: 1,
+                max_id: 41
+            }
+        );
+        let row = get(&conn, 41).expect("get").expect("row");
+        assert_eq!(row.state, "interrupted");
+        assert_eq!(row.end_reason.as_deref(), Some(ENGINE_CRASHED));
+        assert!(row.ended_at_ns.is_some());
+        assert_eq!(get(&conn, 3).expect("get").expect("row").state, "completed");
+        // Listing, newest first, by state.
+        let all = list(&conn, &JobFilter::default()).expect("list");
+        assert_eq!(all.iter().map(|r| r.id).collect::<Vec<_>>(), [41, 3]);
+        let interrupted = list(
+            &conn,
+            &JobFilter {
+                state: Some(JobState::Interrupted),
+                ..JobFilter::default()
+            },
+        )
+        .expect("list");
+        assert_eq!(interrupted.len(), 1);
+    }
+
+    #[test]
+    fn bad_rows_are_refused() {
+        let conn = conn();
+        assert!(insert(&conn, &new_job(0, true)).is_err());
+        let mut bad = new_job(2, true);
+        bad.settings = json!([]);
+        assert!(insert(&conn, &bad).is_err());
+        insert(&conn, &new_job(2, true)).expect("insert");
+        assert!(
+            insert(&conn, &new_job(2, true)).is_err(),
+            "ids never repeat"
+        );
+    }
+
+    #[test]
+    fn every_state_round_trips() {
+        for state in JobState::ALL {
+            assert_eq!(JobState::parse(state.as_str()), Some(state));
+        }
+        assert_eq!(JobState::parse("nope"), None);
+    }
+}

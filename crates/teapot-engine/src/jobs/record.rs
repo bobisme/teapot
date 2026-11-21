@@ -5,4 +5,358 @@
 //! `running` become `interrupted` and the job counter is raised above the
 //! largest stored id.
 //!
+//! # Writes never wait
+//!
+//! A job writes from async tasks, so [`JobRecords::write`] only queues.
+//! The engine's [`WriterRecords`] has one thread (`teapot-jobs`) that
+//! applies the queued writes in order on the store writer's own connection
+//! (`CaptureHandle::run_on_writer`, between capture batches), so the one
+//! writer stays the only writer and a job's start, counters and end land
+//! in the order they were made. [`JobRecords::flush`] waits, bounded, for
+//! what is queued: engine teardown calls it after it ended every job.
+//! [`MemoryRecords`] keeps rows in memory with the same rules, for tests.
+//!
 //! Owner: bn-1woy (M4, notes/m4-layout.md).
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+// The store's re-export of SQLite's connection: this crate has no SQLite
+// dependency of its own.
+use teapot_store::annotate::Connection;
+use teapot_store::budget::{CaptureHandle, CaptureState};
+use teapot_store::jobs::{self as rows, JobCounters, JobEnd, NewJob};
+use teapot_store::project::ProjectDir;
+use time::OffsetDateTime;
+
+/// One write of a job row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordOp {
+    /// The new row (`running`).
+    Start(Box<NewJob>),
+    /// The counters of a running job.
+    Counters {
+        /// The job.
+        id: u64,
+        /// Its counters now.
+        counters: JobCounters,
+    },
+    /// The end: state, reason, result, final counters. Written once.
+    Finish {
+        /// The job.
+        id: u64,
+        /// How it ended.
+        end: Box<JobEnd>,
+    },
+}
+
+/// Where job rows go (module docs).
+pub trait JobRecords: Send + Sync + fmt::Debug {
+    /// Whether a job may start: its row can be written now.
+    ///
+    /// # Errors
+    ///
+    /// Why not (capture is not running), with the fix in the words.
+    fn ready(&self) -> Result<(), String>;
+
+    /// Queues one write. Never blocks.
+    fn write(&self, op: RecordOp);
+
+    /// Waits at most `within` until every write queued before the call is
+    /// applied (or failed). True when it was.
+    fn flush(&self, within: Duration) -> bool;
+
+    /// Writes that failed (logged as they happen).
+    fn failures(&self) -> u64;
+}
+
+enum Msg {
+    Op(RecordOp),
+    Flush(SyncSender<()>),
+}
+
+/// The engine's job rows: through the store writer (module docs).
+pub struct WriterRecords {
+    tx: Mutex<Sender<Msg>>,
+    capture: CaptureHandle,
+    failures: Arc<AtomicU64>,
+}
+
+impl fmt::Debug for WriterRecords {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WriterRecords")
+            .field("failures", &self.failures.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl WriterRecords {
+    /// Starts the `teapot-jobs` thread over `capture`. It ends when this is
+    /// dropped and its queue is empty.
+    ///
+    /// # Errors
+    ///
+    /// The thread could not be spawned.
+    pub fn start(capture: CaptureHandle) -> std::io::Result<Self> {
+        let (tx, rx) = mpsc::channel();
+        let failures = Arc::new(AtomicU64::new(0));
+        let thread_capture = capture.clone();
+        let thread_failures = Arc::clone(&failures);
+        std::thread::Builder::new()
+            .name("teapot-jobs".to_owned())
+            .spawn(move || apply_loop(&rx, &thread_capture, &thread_failures))?;
+        Ok(Self {
+            tx: Mutex::new(tx),
+            capture,
+            failures,
+        })
+    }
+
+    fn send(&self, msg: Msg) -> bool {
+        self.tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .send(msg)
+            .is_ok()
+    }
+}
+
+fn apply_loop(rx: &Receiver<Msg>, capture: &CaptureHandle, failures: &AtomicU64) {
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            Msg::Flush(done) => {
+                let _ = done.try_send(());
+            }
+            Msg::Op(op) => {
+                let what = match &op {
+                    RecordOp::Start(_) => "start",
+                    RecordOp::Counters { .. } => "counters",
+                    RecordOp::Finish { .. } => "end",
+                };
+                let applied = capture.run_on_writer(move |conn, _, _, _| apply(conn, &op));
+                let error = match applied {
+                    Ok(Ok(())) => None,
+                    Ok(Err(e)) => Some(e.to_string()),
+                    Err(e) => Some(e.to_string()),
+                };
+                if let Some(error) = error {
+                    failures.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(%error, what, "a job row was not written");
+                }
+            }
+        }
+    }
+}
+
+/// Applies `op` on a write connection.
+///
+/// # Errors
+///
+/// The store's error.
+pub fn apply(conn: &Connection, op: &RecordOp) -> Result<(), rows::JobsError> {
+    match op {
+        RecordOp::Start(job) => rows::insert(conn, job),
+        RecordOp::Counters { id, counters } => rows::record_counters(conn, *id, counters).map(drop),
+        RecordOp::Finish { id, end } => rows::finish(conn, *id, end).map(drop),
+    }
+}
+
+impl JobRecords for WriterRecords {
+    fn ready(&self) -> Result<(), String> {
+        match self.capture.state() {
+            CaptureState::Capturing => Ok(()),
+            _ => Err(
+                "capture is not running, so the job's row cannot be written; resume it with `teapot proxy capture resume`"
+                    .to_owned(),
+            ),
+        }
+    }
+
+    fn write(&self, op: RecordOp) {
+        if !self.send(Msg::Op(op)) {
+            self.failures.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!("the job row thread has ended; a job row was not written");
+        }
+    }
+
+    fn flush(&self, within: Duration) -> bool {
+        let (done, wait) = mpsc::sync_channel(1);
+        self.send(Msg::Flush(done)) && wait.recv_timeout(within).is_ok()
+    }
+
+    fn failures(&self) -> u64 {
+        self.failures.load(Ordering::Relaxed)
+    }
+}
+
+/// One row as [`MemoryRecords`] keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryRow {
+    /// The row as started.
+    pub job: NewJob,
+    /// The counters last written.
+    pub counters: JobCounters,
+    /// The end, once written.
+    pub end: Option<JobEnd>,
+}
+
+impl MemoryRow {
+    /// The state as stored (`running` until the end is written).
+    #[must_use]
+    pub fn state(&self) -> rows::JobState {
+        self.end
+            .as_ref()
+            .map_or(rows::JobState::Running, |e| e.state)
+    }
+}
+
+/// Job rows in memory, with the store's rules (an end is written once, and
+/// counters only while running): for lab tests and the next bones' tests.
+#[derive(Debug, Default)]
+pub struct MemoryRecords {
+    rows: Mutex<BTreeMap<u64, MemoryRow>>,
+    not_ready: Mutex<Option<String>>,
+    failures: AtomicU64,
+}
+
+impl MemoryRecords {
+    /// An empty store.
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn rows(&self) -> MutexGuard<'_, BTreeMap<u64, MemoryRow>> {
+        self.rows.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The row of job `id`.
+    #[must_use]
+    pub fn get(&self, id: u64) -> Option<MemoryRow> {
+        self.rows().get(&id).cloned()
+    }
+
+    /// Every row, by id.
+    #[must_use]
+    pub fn all(&self) -> Vec<MemoryRow> {
+        self.rows().values().cloned().collect()
+    }
+
+    /// Makes [`JobRecords::ready`] refuse with `why` (`None`: ready again).
+    pub fn set_not_ready(&self, why: Option<&str>) {
+        *self
+            .not_ready
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = why.map(str::to_owned);
+    }
+}
+
+impl JobRecords for MemoryRecords {
+    fn ready(&self) -> Result<(), String> {
+        self.not_ready
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .map_or(Ok(()), Err)
+    }
+
+    fn write(&self, op: RecordOp) {
+        let mut rows = self.rows();
+        let ok = match op {
+            RecordOp::Start(job) => {
+                let id = job.id;
+                rows.insert(
+                    id,
+                    MemoryRow {
+                        job: *job,
+                        counters: JobCounters::default(),
+                        end: None,
+                    },
+                )
+                .is_none()
+            }
+            RecordOp::Counters { id, counters } => match rows.get_mut(&id) {
+                Some(row) if row.end.is_none() => {
+                    row.counters = counters;
+                    true
+                }
+                _ => false,
+            },
+            RecordOp::Finish { id, end } => match rows.get_mut(&id) {
+                Some(row) if row.end.is_none() => {
+                    row.counters = end.counters;
+                    row.end = Some(*end);
+                    true
+                }
+                _ => false,
+            },
+        };
+        drop(rows);
+        if !ok {
+            self.failures.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn flush(&self, _within: Duration) -> bool {
+        true
+    }
+
+    fn failures(&self) -> u64 {
+        self.failures.load(Ordering::Relaxed)
+    }
+}
+
+/// What the start-up step did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AtStart {
+    /// Rows left `running` by an engine that died, now `interrupted`.
+    pub interrupted: u64,
+    /// The largest stored job id; new ids are above it.
+    pub max_id: u64,
+}
+
+/// The engine's start-up step for jobs.
+///
+/// Under the engine lock, before any job can
+/// start: rows left `running` become `interrupted` (on the store writer's
+/// connection), and the one job counter (`crate::lua::next_job_id`) is
+/// raised above the largest stored id. When the writer is not running
+/// (capture failed at start) the rows stay for the next start, and the
+/// largest id is read on a read-only connection.
+#[must_use]
+pub fn at_start(capture: &CaptureHandle, project: &ProjectDir, now: OffsetDateTime) -> AtStart {
+    let done = match capture.run_on_writer(move |conn, _, _, _| rows::interrupt_running(conn, now))
+    {
+        Ok(Ok(done)) => Some(AtStart {
+            interrupted: done.rows,
+            max_id: done.max_id,
+        }),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "jobs left running were not marked interrupted");
+            None
+        }
+        Err(error) => {
+            tracing::warn!(%error, "jobs left running were not marked interrupted: the store writer is not running");
+            None
+        }
+    };
+    let report = done.unwrap_or_else(|| AtStart {
+        interrupted: 0,
+        max_id: teapot_store::open::open_read(project)
+            .ok()
+            .and_then(|conn| rows::max_id(&conn).ok())
+            .unwrap_or(0),
+    });
+    if report.interrupted > 0 {
+        tracing::warn!(
+            jobs = report.interrupted,
+            "jobs the last engine left running are marked interrupted"
+        );
+    }
+    crate::lua::raise_job_ids_above(report.max_id);
+    report
+}
