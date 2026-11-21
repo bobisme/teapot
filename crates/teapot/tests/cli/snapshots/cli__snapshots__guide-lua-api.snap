@@ -514,3 +514,7 @@ t.util.json.decode  [both]
 t.util.json.null  [both]
   t.util.json.null
   the value JSON null decodes to and encodes from
+
+t.challenge.signature  [both]
+  t.challenge.signature{ id = "acme-wall", vendor = "acme", status = {403}, header = {name = "x-acme", value = "blocked*"}, body = "acme shield", prefix_bytes = 512 }
+  Declare a challenge signature at a script's top level (a call from a hook raises): data only, added to the bundled ones and the config's, never replacing one. A response matching it is tagged challenge and challenge:<vendor>. id and vendor are 1 to 32 bytes of a-z, 0-9 and -; at most 64 per script and 64 in the config, 250 user signatures in all (256 with the 6 bundled); an id already used by a bundled signature, the config or another script fails the load. status (a list of codes) is required with body; body is a regex over the first prefix_bytes (1 to 16384, default 2048) of the decoded body, ASCII case-insensitive, linear time, at most 1 KiB; header is {name, value} with a glob value. At least one of header and body. A bad one fails the load with the line and the reason. An untrusted project script is not loaded, so its signatures are not either; removing a script removes its signatures at the reload.

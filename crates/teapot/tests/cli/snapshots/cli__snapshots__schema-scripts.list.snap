@@ -328,6 +328,14 @@ expression: pretty(schema)
             "minimum": 0,
             "type": "integer"
           },
+          "signatures": {
+            "default": [],
+            "description": "The challenge signature ids it declared with `t.challenge.signature`\n(bn-1jao).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "source": {
             "description": "Where it was found: `bundled`, `user` (`~/.config/teapot/scripts/`)\nor `project` (`.teapot/scripts/`).",
             "type": "string"

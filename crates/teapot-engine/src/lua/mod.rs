@@ -115,6 +115,9 @@ pub struct Lua {
     // bn-1vwh: what `t.sessions` reads (bound in `attach`, beside `t.store`).
 
     // bn-1jao: the loaded scripts' challenge signatures, for the matcher.
+    /// What rebuilds the challenge matcher after each change of the script
+    /// set; bound once at start-up (`bind_challenges`, `loader.rs`).
+    challenge_signatures: crate::challenge::signatures::Slot,
 }
 
 impl Lua {
@@ -192,6 +195,8 @@ impl Lua {
             rematched,
             // bn-17me: bound to the audit writer in `attach`.
             refusals: Arc::default(),
+            // bn-1jao: bound after the registry (`bind_challenges`).
+            challenge_signatures: std::sync::OnceLock::new(),
         };
         // bn-240q: watch both states from now on.
         lua.watch_states();

@@ -19,6 +19,19 @@ pub struct Registrations {
     pub hooks: Vec<HookReg>,
     /// `t.command(...)` calls.
     pub commands: Vec<CommandReg>,
+    /// `t.challenge.signature(...)` calls (bn-1jao): data, compiled by the
+    /// engine into the challenge matcher while the script runs.
+    pub signatures: Vec<SignatureReg>,
+}
+
+/// One `t.challenge.signature{...}` (bn-1jao), already checked with
+/// `Signature::check_user`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignatureReg {
+    /// The signature.
+    pub signature: teapot_core::challenge::Signature,
+    /// The line of the call, for errors and `scripts list`.
+    pub line: Option<u32>,
 }
 
 /// One `t.on(event, {filter = ...}, fn)`.

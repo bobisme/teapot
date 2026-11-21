@@ -116,7 +116,7 @@ fn challenge_origin() -> Peer {
 
 // ----- the store --------------------------------------------------------------------
 
-struct Store {
+pub struct Store {
     _tmp: tempfile::TempDir,
     dir: ProjectDir,
     _acquired: Acquired,
@@ -124,7 +124,7 @@ struct Store {
 }
 
 impl Store {
-    fn start() -> Self {
+    pub fn start() -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = ProjectDir::new(tmp.path());
         let acquired = dir.acquire("challenge-test").expect("acquire");
@@ -162,7 +162,7 @@ impl Store {
     }
 
     /// Stops the writer (every record committed) and reads every flow whole.
-    fn flows(mut self) -> Vec<Flow> {
+    pub fn flows(mut self) -> Vec<Flow> {
         if let Some(supervisor) = self.supervisor.take() {
             supervisor.shutdown().expect("writer");
         }
@@ -186,7 +186,7 @@ impl Store {
     }
 }
 
-fn has_tag(flow: &Flow, tag: &str) -> bool {
+pub fn has_tag(flow: &Flow, tag: &str) -> bool {
     flow.annotations.tags.contains(tag)
 }
 
@@ -195,7 +195,7 @@ fn has_tag(flow: &Flow, tag: &str) -> bool {
 /// Runs the proxy with the classify stage over `challenges` and the Lua
 /// stage of `host`, the origin `origin` at the app's address, and `client`.
 /// What answers at the app's address.
-enum Origin {
+pub enum Origin {
     /// A scripted peer.
     Peer(Peer),
     /// The testbed's own `/app/` endpoints, served on the virtual network (bn-3qy7).
@@ -243,20 +243,43 @@ where
     Fut: Future<Output = T> + Send + 'static,
 {
     let store = Store::start();
+    let out = proxy_in(&store, seed, challenges, Some(host), limits, origin, client);
+    (out, store.flows())
+}
+
+/// [`proxy`] over a store the caller owns (several runs record into one
+/// store), and with the Lua stage only when `host` is given (bn-1jao: its
+/// tests load scripts into a host of their own and need only the classify
+/// stage).
+pub fn proxy_in<T, F, Fut>(
+    store: &Store,
+    seed: u64,
+    challenges: &Challenges,
+    host: Option<&ScriptHost>,
+    limits: BodyLimits,
+    origin: Origin,
+    client: F,
+) -> T
+where
+    T: Send + 'static,
+    F: FnOnce(Cx, VirtualNet) -> Fut + Send + 'static,
+    Fut: Future<Output = T> + Send + 'static,
+{
     let capture = Some(store.handle());
     let clock = LabClock::default().shared();
     let gate = Arc::new(Gate::unbound(GateSettings::default(), clock.clone()));
     gate.scope().replace(scope(&[APP]));
-    let stages = Stages::new(vec![
-        (
-            StageSlot::Classify,
-            Arc::new(ChallengeStage::new(challenges.clone())) as Arc<dyn Stage>,
-        ),
-        (
+    let mut slots = vec![(
+        StageSlot::Classify,
+        Arc::new(ChallengeStage::new(challenges.clone())) as Arc<dyn Stage>,
+    )];
+    if let Some(host) = host {
+        slots.push((
             StageSlot::Lua,
             Arc::new(host.blocking_stage(gate.scope().clone())) as Arc<dyn Stage>,
-        ),
-    ]);
+        ));
+    }
+    let stages = Stages::new(slots);
     let net = VirtualNet::new();
     let testbed = match origin {
         Origin::Peer(peer) => {
@@ -328,13 +351,12 @@ where
                 }
                 out
             });
-    let out = lab.output;
-    (out, store.flows())
+    lab.output
 }
 
 /// Sends one `GET` for the app through the proxy and reads the answer to
 /// its end (the request asks to close).
-async fn fetch(net: &VirtualNet) -> Vec<u8> {
+pub async fn fetch(net: &VirtualNet) -> Vec<u8> {
     fetch_path(net, "/shop").await
 }
 

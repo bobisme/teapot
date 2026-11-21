@@ -49,6 +49,7 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
       "p95_us": null,
       "previous_running": false,
       "refused_sends": 0,
+      "signatures": [],
       "source": "user",
       "state": "not-loaded",
       "timeouts": 0
@@ -75,6 +76,7 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
       "p95_us": null,
       "previous_running": false,
       "refused_sends": 0,
+      "signatures": [],
       "source": "user",
       "state": "not-loaded",
       "timeouts": 0
@@ -101,6 +103,7 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
       "p95_us": null,
       "previous_running": false,
       "refused_sends": 0,
+      "signatures": [],
       "source": "user",
       "state": "not-loaded",
       "timeouts": 0
@@ -127,6 +130,7 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
       "p95_us": null,
       "previous_running": false,
       "refused_sends": 0,
+      "signatures": [],
       "source": "project",
       "state": "untrusted",
       "timeouts": 0
@@ -153,6 +157,7 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
       "p95_us": null,
       "previous_running": false,
       "refused_sends": 0,
+      "signatures": [],
       "source": "project",
       "state": "untrusted",
       "timeouts": 0

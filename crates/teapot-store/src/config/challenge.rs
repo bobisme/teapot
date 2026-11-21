@@ -2,7 +2,7 @@
 //!
 //! Plan 9.4: `host-limit` (consecutive blocked responses
 //! after which a job stops work on a host, default 3; bn-175c) and
-//! `signatures` (extra or replacing signatures as data, the shape of
+//! `signatures` (extra signatures as data, [`SignatureEntry`], converted to
 //! `teapot_core::challenge::Signature`; bn-1jao).
 //!
 //! ```toml
@@ -13,6 +13,18 @@
 //! # The longest a response that may be a challenge is held back while its
 //! # first body bytes arrive, in milliseconds.
 //! prefix-wait-ms = 200
+//!
+//! # Extra signatures: added to the bundled ones, never replacing one. At
+//! # most 64 here (and 64 per script; 250 user signatures in all, 256 with
+//! # the 6 bundled). A signature with a body needs a status set. The words
+//! # are those of Lua's t.challenge.signature, with `-` for `_`.
+//! [[challenge.signatures]]
+//! id = "acme-wall"
+//! vendor = "acme"
+//! status = [403]
+//! body = "acme shield"
+//! prefix-bytes = 512
+//! header = { name = "x-acme", value = "blocked*" }  # optional
 //! ```
 //!
 //! `prefix-wait-ms` bounds the prefix phase of the classify stage
@@ -24,9 +36,13 @@
 //! Owner: bn-175c; bn-1jao adds `signatures`. Registered in
 //! `super::SECTIONS` under its slot. M4, notes/m4-layout.md.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use teapot_core::challenge::{
+    DEFAULT_PREFIX_BYTES, HeaderMatch, MAX_USER_PER_SOURCE, Signature, is_bundled_id,
+};
 
 use super::Applies::AtStart;
 use super::{KeyInfo, Section};
@@ -41,7 +57,68 @@ pub struct Challenge {
     /// The longest a possible challenge is held for its body prefix, in
     /// milliseconds.
     pub prefix_wait_ms: Option<u64>,
-    // bn-1jao: `signatures` (a list of `teapot_core::challenge::Signature`).
+    // bn-1jao: `signatures` (a list of [`SignatureEntry`]).
+    /// Extra signatures, added to the bundled ones (never replacing one:
+    /// an id of a bundled signature is refused). Each is checked on open
+    /// ([`Challenge::signature_problems`]).
+    pub signatures: Option<Vec<SignatureEntry>>,
+}
+
+/// One `[[challenge.signatures]]` table, with kebab-case keys.
+///
+/// The words are those of Lua's `t.challenge.signature` (`prefix-bytes`
+/// where Lua has `prefix_bytes`). Converts into the core [`Signature`]; the
+/// core type's own serde (used by the bundled data) is unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct SignatureEntry {
+    /// Unique id.
+    pub id: String,
+    /// Vendor slug (the tag is `challenge:<vendor>`).
+    pub vendor: String,
+    /// Status codes it applies to; required with `body`.
+    #[serde(default)]
+    pub status: Option<Vec<u16>>,
+    /// A header condition.
+    #[serde(default)]
+    pub header: Option<HeaderEntry>,
+    /// A regex over the start of the body.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// How many body bytes `body` may read (default 2048).
+    #[serde(default)]
+    pub prefix_bytes: Option<usize>,
+}
+
+/// The `header = { name, value }` of a [`SignatureEntry`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeaderEntry {
+    /// The header name.
+    pub name: String,
+    /// A glob over its value.
+    pub value: String,
+}
+
+impl SignatureEntry {
+    /// The core signature this entry describes.
+    #[must_use]
+    pub fn to_core(&self) -> Signature {
+        Signature {
+            id: self.id.clone(),
+            vendor: self.vendor.clone(),
+            status: self
+                .status
+                .as_ref()
+                .map(|codes| codes.iter().copied().collect::<BTreeSet<u16>>()),
+            header: self.header.as_ref().map(|h| HeaderMatch {
+                name: h.name.clone(),
+                value: h.value.clone(),
+            }),
+            body_prefix: self.body.clone(),
+            prefix_bytes: self.prefix_bytes.unwrap_or(DEFAULT_PREFIX_BYTES),
+        }
+    }
 }
 
 impl Section for Challenge {
@@ -63,10 +140,79 @@ impl Section for Challenge {
             "Milliseconds a response that may be a challenge is held while the first 16 KiB of its body arrive",
         )
         .range(PREFIX_WAIT_MS.0, PREFIX_WAIT_MS.1),
+        // bn-1jao: signatures.
+        KeyInfo::new(
+            "challenge.signatures",
+            "table-list",
+            Some("[]"),
+            AtStart,
+            "Extra challenge signatures, at most 64 here and 64 per script, 250 user signatures in all (256 with the 6 bundled), added to the bundled ones (never replacing one); written [[challenge.signatures]]",
+        ),
+        KeyInfo::new(
+            "challenge.signatures[].id",
+            "string",
+            None,
+            AtStart,
+            "Unique id, 1 to 32 bytes of a-z, 0-9 and -; required",
+        ),
+        KeyInfo::new(
+            "challenge.signatures[].vendor",
+            "string",
+            None,
+            AtStart,
+            "Vendor, same alphabet; the tag is challenge:<vendor>; required",
+        ),
+        KeyInfo::new(
+            "challenge.signatures[].status",
+            "string-list",
+            None,
+            AtStart,
+            "Status codes 100 to 599 it applies to, written as integers; required with body",
+        ),
+        KeyInfo::new(
+            "challenge.signatures[].header",
+            "table-list",
+            None,
+            AtStart,
+            "A header condition, written header = { name = \"x\", value = \"glob*\" } (one table, not a list)",
+        ),
+        KeyInfo::new(
+            "challenge.signatures[].header.name",
+            "string",
+            None,
+            AtStart,
+            "The header name, any case",
+        ),
+        KeyInfo::new(
+            "challenge.signatures[].header.value",
+            "string",
+            None,
+            AtStart,
+            "A glob over the value: * is any run of bytes, ? one byte",
+        ),
+        KeyInfo::new(
+            "challenge.signatures[].body",
+            "string",
+            None,
+            AtStart,
+            "A regex over the start of the body, ASCII case-insensitive, at most 1024 bytes; needs status",
+        ),
+        KeyInfo::new(
+            "challenge.signatures[].prefix-bytes",
+            "integer",
+            Some("2048"),
+            AtStart,
+            "How many body bytes body may read, 1 to 16384",
+        )
+        .range(1, 16_384),
     ];
 
     fn check_range(&self) -> Result<(), String> {
-        self.resolve().map(drop).map_err(|e| e.to_string())
+        self.resolve().map(drop).map_err(|e| e.to_string())?;
+        self.signature_problems()
+            .into_iter()
+            .next()
+            .map_or(Ok(()), Err)
     }
 }
 
@@ -104,6 +250,56 @@ const HOST_LIMIT: (u64, u64) = (1, 1_000);
 const PREFIX_WAIT_MS: (u64, u64) = (1, 5_000);
 
 impl Challenge {
+    /// Everything wrong with `signatures`, one line each, naming the key and
+    /// the index (`challenge.signatures[2]: ...`): more than 64, a signature
+    /// the user checks refuse, an id twice or the id of a bundled one.
+    #[must_use]
+    pub fn signature_problems(&self) -> Vec<String> {
+        let core = self.core_signatures();
+        Self::problems_of(&core)
+    }
+
+    /// The configured signatures as core signatures (none when absent).
+    #[must_use]
+    pub fn core_signatures(&self) -> Vec<Signature> {
+        self.signatures.as_ref().map_or_else(Vec::new, |list| {
+            list.iter().map(SignatureEntry::to_core).collect()
+        })
+    }
+
+    fn problems_of(list: &[Signature]) -> Vec<String> {
+        if list.is_empty() {
+            return Vec::new();
+        }
+        let mut problems = Vec::new();
+        if list.len() > MAX_USER_PER_SOURCE {
+            problems.push(format!(
+                "challenge.signatures has {} entries, at most {MAX_USER_PER_SOURCE} are allowed",
+                list.len()
+            ));
+            return problems;
+        }
+        let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+        for (i, s) in list.iter().enumerate() {
+            if let Err(e) = s.check_user() {
+                problems.push(format!("challenge.signatures[{i}]: {e}"));
+            }
+            if is_bundled_id(&s.id) {
+                problems.push(format!(
+                    "challenge.signatures[{i}]: id `{}` is the id of a bundled signature; a user signature never replaces one, choose another id",
+                    s.id.escape_default()
+                ));
+            }
+            if let Some(first) = seen.insert(&s.id, i) {
+                problems.push(format!(
+                    "challenge.signatures[{i}]: id `{}` is also used by challenge.signatures[{first}]",
+                    s.id.escape_default()
+                ));
+            }
+        }
+        problems
+    }
+
     /// The settings, with defaults for absent keys.
     ///
     /// # Errors
@@ -140,6 +336,7 @@ mod tests {
         let set = Challenge {
             host_limit: Some(5),
             prefix_wait_ms: Some(50),
+            signatures: None,
         };
         assert_eq!(
             set.resolve(),
@@ -168,5 +365,111 @@ mod tests {
             toml::from_str("host-limit = 4\nprefix-wait-ms = 100\n").expect("parse");
         assert_eq!(parsed.host_limit, Some(4));
         assert!(toml::from_str::<Challenge>("host-limt = 4\n").is_err());
+    }
+
+    fn parse(text: &str) -> Challenge {
+        toml::from_str(text).expect("parse")
+    }
+
+    #[test]
+    fn signatures_parse_and_are_checked_with_their_index() {
+        let ok = parse(
+            r#"
+[[signatures]]
+id = "acme-wall"
+vendor = "acme"
+status = [403]
+body = "acme shield"
+prefix-bytes = 512
+
+[[signatures]]
+id = "acme-header"
+vendor = "acme"
+header = { name = "x-acme", value = "blocked*" }
+"#,
+        );
+        assert_eq!(ok.signatures.as_ref().map(Vec::len), Some(2));
+        assert_eq!(ok.signature_problems(), Vec::<String>::new());
+        let core = ok.core_signatures();
+        assert_eq!(core[0].body_prefix.as_deref(), Some("acme shield"));
+        assert_eq!(core[0].prefix_bytes, 512);
+        assert_eq!(core[0].status, Some([403].into()));
+        assert_eq!(core[1].prefix_bytes, DEFAULT_PREFIX_BYTES);
+        assert_eq!(
+            core[1].header.as_ref().map(|h| h.name.as_str()),
+            Some("x-acme")
+        );
+        assert_eq!(ok.check_range(), Ok(()));
+
+        // A body signature without a status, a bundled id, a twin, a bad regex.
+        let bad = parse(
+            r#"
+[[signatures]]
+id = "a"
+vendor = "acme"
+body = "x"
+[[signatures]]
+id = "cloudflare-mitigated"
+vendor = "acme"
+header = { name = "x", value = "*" }
+[[signatures]]
+id = "b"
+vendor = "acme"
+status = [403]
+body = "("
+[[signatures]]
+id = "b"
+vendor = "acme"
+header = { name = "x", value = "*" }
+"#,
+        );
+        let problems = bad.signature_problems();
+        assert!(
+            problems[0].starts_with("challenge.signatures[0]: "),
+            "{problems:?}"
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("[1]") && p.contains("bundled"))
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("[2]") && p.contains("compile"))
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("[3]") && p.contains("[2]"))
+        );
+        assert!(bad.check_range().is_err());
+
+        let many = Challenge {
+            signatures: Some(
+                (0..65)
+                    .map(|i| SignatureEntry {
+                        id: format!("s{i}"),
+                        vendor: "v".into(),
+                        status: None,
+                        header: Some(HeaderEntry {
+                            name: "x".into(),
+                            value: "*".into(),
+                        }),
+                        body: None,
+                        prefix_bytes: Some(64),
+                    })
+                    .collect(),
+            ),
+            ..Challenge::default()
+        };
+        assert!(many.signature_problems()[0].contains("at most 64"));
+        // An unknown key inside a signature is refused, and the snake_case
+        // spellings of the core type and of Lua are not config keys.
+        for key in ["body_prefix", "prefix_bytes", "bodyy"] {
+            let text = format!("[[signatures]]\nid = \"a\"\nvendor = \"b\"\n{key} = 1\n");
+            let error = toml::from_str::<Challenge>(&text).expect_err(key);
+            assert!(error.to_string().contains(key), "{error}");
+        }
     }
 }

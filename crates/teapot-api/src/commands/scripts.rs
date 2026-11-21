@@ -56,6 +56,10 @@ pub struct ScriptRow {
     pub hooks: Vec<String>,
     /// The commands it registered (dotted names).
     pub commands: Vec<String>,
+    /// The challenge signature ids it declared with `t.challenge.signature`
+    /// (bn-1jao).
+    #[serde(default)]
+    pub signatures: Vec<String>,
     /// Why it is not running, or why its last load failed, as
     /// `file:line: message` (`name:line:` for a bundled script). It may
     /// quote data, so it is escaped like captured text.
