@@ -476,3 +476,160 @@ fn a_job_a_canceller_ended_before_it_began_never_runs() {
     assert_eq!(stats.ops_started, 0, "the job ran: {stats:?}");
     assert_eq!(host.stop(), Stopped::Joined);
 }
+
+// bn-240q: a stop reaches a spinning job at once; an abandoned state ends
+// its jobs from the host side; no finalizers, no debug library.
+
+/// A host whose jobs may call `mark()`, which counts in `marks`, and whose
+/// resumes have no instruction limit (only a halt ends a spinner).
+fn marking_host(runner: &Arc<Fake>, marks: &Arc<std::sync::atomic::AtomicU64>) -> CheckHost {
+    let runner: Arc<dyn OpRunner> = Arc::clone(runner) as Arc<dyn OpRunner>;
+    let marks = Arc::clone(marks);
+    let limits = Limits {
+        check_instructions: u64::MAX,
+        ..Limits::default()
+    };
+    CheckHost::start(
+        limits,
+        runner,
+        Box::new(move |lua| {
+            setup()(lua)?;
+            let mark = lua.create_function(move |_, ()| {
+                marks.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            })?;
+            lua.globals().set("mark", mark)
+        }),
+    )
+    .expect("start")
+}
+
+fn wait_marks(marks: &std::sync::atomic::AtomicU64, n: u64) {
+    let mut waited = Duration::ZERO;
+    while marks.load(Ordering::Relaxed) < n {
+        assert!(waited < HANG, "the job never ran");
+        std::thread::sleep(Duration::from_millis(1));
+        waited += Duration::from_millis(1);
+    }
+}
+
+#[test]
+fn a_stop_or_cancel_ends_a_spinning_job_within_one_hook_step() {
+    use std::sync::atomic::AtomicU64;
+    let fake = Arc::new(Fake::default());
+    let marks = Arc::new(AtomicU64::new(0));
+    let host = marking_host(&fake, &marks);
+    let canceller = host.canceller();
+    let (tx, rx) = mpsc::channel();
+    // It catches its errors, too.
+    let spin = "while true do pcall(function() while true do mark() end end) end";
+    for (id, end) in [(1, true), (2, false)] {
+        marks.store(0, Ordering::Relaxed);
+        host.submit(eval(id, spin, &tx)).expect("queued");
+        wait_marks(&marks, 1_000);
+        if end {
+            canceller.cancel_with(JobId(id), stop_error());
+        } else {
+            host.cancel(JobId(id));
+        }
+        // Read after the halt flag is set: what runs from here on is what
+        // the hook lets through.
+        let at_stop = marks.load(Ordering::Relaxed);
+        let (got, result) = rx.recv_timeout(HANG).expect("ended");
+        let after = marks.load(Ordering::Relaxed) - at_stop;
+        assert_eq!(got, JobId(id));
+        assert_eq!(
+            result,
+            Err(if end {
+                stop_error()
+            } else {
+                JobError::Cancelled
+            })
+        );
+        // A loop turn is several instructions; one hook step is 1,000.
+        assert!(
+            after <= u64::from(crate::limits::INSTRUCTION_STEP),
+            "{after} turns after the stop"
+        );
+    }
+    // The state goes on: a halt never reaches the next job.
+    host.submit(eval(
+        3,
+        "for i = 1, 100000 do mark() end return 'done'",
+        &tx,
+    ))
+    .expect("queued");
+    assert_eq!(
+        rx.recv_timeout(HANG).expect("ran"),
+        (JobId(3), Ok(serde_json::json!("done")))
+    );
+    assert_eq!(host.stop(), Stopped::Joined);
+}
+
+#[test]
+fn an_abandoned_host_ends_every_job_from_the_host_side_once() {
+    let fake = Arc::new(Fake::default());
+    let host = host(&fake);
+    let (tx, rx) = mpsc::channel();
+    host.submit(eval(1, "return sleep(60)", &tx))
+        .expect("queued");
+    fake.wait_started(1);
+    // Hold the thread as a stuck resume would, and wait until it holds.
+    let (hold_tx, hold_rx) = mpsc::channel::<()>();
+    let (held_tx, held_rx) = mpsc::channel::<()>();
+    host.run(Box::new(move |_, _| {
+        let _ = held_tx.send(());
+        let _ = hold_rx.recv_timeout(HANG);
+    }))
+    .unwrap_or_else(|_| panic!("queued"));
+    held_rx.recv_timeout(HANG).expect("the thread is held");
+    host.submit(eval(2, "return 2", &tx)).expect("queued");
+    host.submit(eval(3, "return 3", &tx)).expect("queued");
+    let ended = host.abandon(|job| JobError::Unavailable(format!("replaced while {job} waited")));
+    assert_eq!(ended, 3);
+    let mut got: Vec<(JobId, JobResult)> = (0..3)
+        .map(|_| rx.recv_timeout(HANG).expect("ended"))
+        .collect();
+    got.sort_by_key(|(id, _)| *id);
+    for (id, result) in got {
+        assert_eq!(
+            result,
+            Err(JobError::Unavailable(format!("replaced while {id} waited")))
+        );
+    }
+    fake.wait_cancelled(JobId(1));
+    // Refused from now on; the thread, let go, ends without answering twice.
+    let refused = host.submit(eval(4, "return 4", &tx));
+    assert!(
+        matches!(refused, Err(JobError::Unavailable(_))),
+        "{refused:?}"
+    );
+    let _ = rx.recv_timeout(HANG).expect("the refusal's done");
+    hold_tx.send(()).expect("release");
+    assert!(
+        rx.recv_timeout(Duration::from_millis(200)).is_err(),
+        "a job answered twice"
+    );
+    assert_eq!(host.stop(), Stopped::Already);
+}
+
+#[test]
+fn the_check_state_refuses_gc_and_has_no_debug_library() {
+    let fake = Arc::new(Fake::default());
+    let host = host(&fake);
+    let (tx, rx) = mpsc::channel();
+    host.submit(eval(
+        1,
+        "local ok, e = pcall(setmetatable, {}, { __gc = function() end }) return { ok = ok, refused = tostring(e):find('__gc field is refused', 1, true) ~= nil, debug = type(debug) }",
+        &tx,
+    ))
+    .expect("queued");
+    assert_eq!(
+        rx.recv_timeout(HANG).expect("ran"),
+        (
+            JobId(1),
+            Ok(serde_json::json!({ "ok": false, "refused": true, "debug": "nil" }))
+        )
+    );
+    host.stop();
+}

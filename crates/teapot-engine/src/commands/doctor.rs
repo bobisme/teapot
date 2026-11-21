@@ -297,6 +297,9 @@ pub struct EngineSelf {
     pub pid: u32,
     /// Its instance ID.
     pub instance: String,
+    /// bn-240q: what is wrong with its Lua host (a stuck state replaced,
+    /// abandoned threads, Lua off); `None` when nothing.
+    pub lua: Option<String>,
 }
 
 /// Everything a check may look at.
@@ -915,10 +918,18 @@ impl Check for EngineState {
 
     fn run(&self, cx: &DoctorCx) -> Outcome {
         if let Some(me) = &cx.engine {
-            return Outcome::ok(format!(
+            let answered = format!(
                 "this engine (pid {}, instance {}) answered the request",
                 me.pid, me.instance
-            ));
+            );
+            // bn-240q: a stuck Lua state was replaced, or Lua is off.
+            return match &me.lua {
+                None => Outcome::ok(answered),
+                Some(lua) => Outcome::warn(
+                    format!("{answered}; {}", one_line(lua)),
+                    "teapot scripts list shows the disabled scripts; fix them, then `teapot scripts reload`, or restart the engine (teapot proxy stop, then teapot proxy start) when Lua is off",
+                ),
+            };
         }
         let Some(dir) = cx.existing_project() else {
             return Outcome::ok("no project here yet, so no engine");
@@ -1231,6 +1242,8 @@ impl DoctorHost for EngineCtx {
             engine: Some(EngineSelf {
                 pid: std::process::id(),
                 instance: self.instance.clone(),
+                // bn-240q.
+                lua: self.lua.host_problem(),
             }),
             ca_store: Some(self.ca_store.clone()),
             system: Box::new(RealSystem),

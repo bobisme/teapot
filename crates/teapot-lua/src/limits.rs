@@ -59,24 +59,59 @@
 //!   every call, resume and top level, so the call fails anyway.
 //! - Native calls (`string.rep`, `table.concat`, `t.util`) are one
 //!   instruction each however long they run. The memory limit
-//!   (`Lua::set_memory_limit`) bounds what they can build, and so their
-//!   time.
+//!   (`Lua::set_memory_limit`) bounds what they can build, but not every
+//!   native call's time: Lua's pattern matcher (`string.find`, `match`,
+//!   `gmatch`, `gsub`) backtracks without a bound (`("a"):rep(1e5):find(
+//!   ".-.-.-.-b")` runs for hours in one call), and a plain `string.find`
+//!   is O(n·m). Such a call holds the state's thread: the engine's watchdog
+//!   covers it (below) by a fixed bound per call or resume, in both states
+//!   (hook: 2 × deadline + 1 s; check: `lua.check-stuck-after-ms`, 10 s). `t.util`'s regular expressions run in linear time,
+//!   its hashes and JSON in time linear in their input.
 //! - `__gc` finalizers run with hooks off (Lua 5.4 `GCTM`): neither the
-//!   budget nor stop ends one that loops. Not covered.
+//!   budget nor stop ends one that loops. Closed (bn-240q): the global
+//!   `setmetatable` of both states refuses a metatable that has a `__gc`
+//!   field ([`GC_REFUSED`]). Lua 5.4 marks an object for finalization only
+//!   when its metatable has `__gc` at `setmetatable` time
+//!   (`luaC_checkfinalizer`, a raw lookup), so a `__gc` added later is never
+//!   called; `debug.setmetatable` does not exist (`Lua::new` leaves the
+//!   debug library out, and C modules cannot load), and mlua's own
+//!   userdata metatables are hidden behind `__metatable`. This is complete.
 //! - `__close` of a to-be-closed variable in the function the hook fired
 //!   in runs with hooks off: mlua 0.12 raises a hook's error through
 //!   `callback_error_ext`, whose `lua_settop` on the hook's frame closes
 //!   those variables while still inside the hook (`allowhook` is 0). One
-//!   that loops outlasts the budget and the stop. Not covered (it needs a
-//!   change in mlua); `__close` in outer frames runs hooked, when `pcall`
-//!   unwinds.
+//!   that loops outlasts the budget and the stop. `setmetatable` refuses a
+//!   metatable with a `__close` field ([`CLOSE_REFUSED`]), but that is NOT
+//!   complete: Lua looks `__close` up when the variable is declared and
+//!   again when it is closed, so `mt.__close = f` after `setmetatable`
+//!   (then `local x <close> = obj`, or `obj` as the fourth value of a
+//!   generic `for`), or a `__close` put in the shared string metatable,
+//!   still installs one. No supported route makes the declaration safe
+//!   (the hole is in mlua's hook error path), so this case is covered by
+//!   the engine's watchdog only (`engine/lua/watchdog.rs`, bn-240q): a state
+//!   whose thread makes no progress past a bound is abandoned and replaced
+//!   without the script that was running. `__close` in outer frames runs
+//!   hooked, when `pcall` unwinds.
+//!
+//! # What the watchdog reads (bn-240q)
+//!
+//! [`Gauge`] is the outside view of one state's limiter: which call,
+//! resume or top level is running (a number unique in the process, 0 when
+//! idle), whether the limiter has tripped (budget spent, stopping, or the
+//! running job halted), and the name of the script running when the host
+//! knows it. The limiter writes it at [`Limiter::fresh`] and
+//! [`Limiter::settle`], once per call or resume: nothing per instruction.
+//! The halt flag ([`Gauge::halt_flag`]) is the per-job stop of the check
+//! state (bn-pba0): the hook reads it beside the stop flag, so a job
+//! spinning in pure Lua ends within one hook step of its cancel instead of
+//! at the end of its resume.
 //!
 //! Owner: bn-3pqx. bn-2zkj, bn-2zqg, bn-1qnr and bn-3tp9 read it; a new
 //! limit is a field here and a key in the config section. The limiter:
 //! bn-16am.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use mlua::debug::Debug;
@@ -215,14 +250,112 @@ pub struct Raise {
     pub top_level: fn(u64) -> String,
 }
 
+/// The text `setmetatable` raises for a metatable with a `__gc` field
+/// (bn-240q): a finalizer runs with the instruction hook off, so nothing
+/// could end one that loops.
+pub const GC_REFUSED: &str = "setmetatable: a metatable with a __gc field is refused: a finalizer runs with the instruction limit off, so teapot could not stop one that loops; release what you hold explicitly instead";
+
+/// The text `setmetatable` raises for a metatable with a `__close` field
+/// (bn-240q; see the module doc: the check is not complete, the watchdog
+/// covers the rest).
+pub const CLOSE_REFUSED: &str = "setmetatable: a metatable with a __close field is refused: a __close handler can run with the instruction limit off, so teapot could not stop one that loops; close what you hold explicitly instead";
+
+/// The ids [`Gauge`] gives the calls, resumes and top levels of every state
+/// of the process (0 is "idle").
+static NEXT_RUN: AtomicU64 = AtomicU64::new(1);
+
+/// What a watchdog reads of one state's limiter, from any thread (see "What
+/// the watchdog reads" in the module doc).
+///
+/// Cheap to clone: every field is shared.
+#[derive(Debug, Clone)]
+pub struct Gauge {
+    /// The id of the call, resume or top level running; 0 when idle.
+    running: Arc<AtomicU64>,
+    budget: Budget,
+    stopping: Arc<AtomicBool>,
+    /// The running job was halted (bn-pba0): the hook trips as on a stop.
+    halt: Arc<AtomicBool>,
+    /// The script running, when the host knows it (a job's, a top level's).
+    label: Arc<Mutex<Option<String>>>,
+}
+
+impl Gauge {
+    /// A gauge over `budget` and the state's `stopping` flag, idle, not
+    /// halted.
+    #[must_use]
+    pub fn new(budget: Budget, stopping: Arc<AtomicBool>) -> Self {
+        Self {
+            running: Arc::new(AtomicU64::new(0)),
+            budget,
+            stopping,
+            halt: Arc::new(AtomicBool::new(false)),
+            label: Arc::default(),
+        }
+    }
+
+    /// The id of the call, resume or top level running now; `None` when the
+    /// state is between two of them. Two runs never share an id.
+    #[must_use]
+    pub fn running(&self) -> Option<u64> {
+        match self.running.load(Ordering::Acquire) {
+            0 => None,
+            id => Some(id),
+        }
+    }
+
+    /// True when the limiter raises at every instruction now: the budget is
+    /// spent, the state is stopping, or the running job is halted.
+    #[must_use]
+    pub fn tripped(&self) -> bool {
+        self.stopping.load(Ordering::Relaxed)
+            || self.halt.load(Ordering::Relaxed)
+            || self.budget.exceeded()
+    }
+
+    /// The flag that halts the running job (the check state's per-job stop,
+    /// bn-pba0). The host sets it only while the job to halt runs, and
+    /// clears it after each resume.
+    #[must_use]
+    pub const fn halt_flag(&self) -> &Arc<AtomicBool> {
+        &self.halt
+    }
+
+    /// The script the host said is running (`None` when it did not say).
+    #[must_use]
+    pub fn label(&self) -> Option<String> {
+        self.label
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Names the script running from now on (`None`: none).
+    pub fn set_label(&self, script: Option<&str>) {
+        *self.label.lock().unwrap_or_else(PoisonError::into_inner) = script.map(str::to_owned);
+    }
+
+    /// A new run begins (the limiter's `fresh`; the check state also
+    /// around a job's compile, which no hook reaches).
+    pub fn begin(&self) {
+        let id = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
+        self.running.store(id, Ordering::Release);
+    }
+
+    /// The state is idle (between two calls, resumes or messages).
+    pub fn end(&self) {
+        self.running.store(0, Ordering::Release);
+    }
+}
+
 /// The instruction hook of one state: the budget, the stop flag, and the
 /// every-instruction mode after a hit (see the module doc).
 ///
 /// Lives on the state's thread with the state; clones share everything.
 #[derive(Debug, Clone)]
 pub struct Limiter {
-    budget: Budget,
-    stopping: Arc<AtomicBool>,
+    /// The budget, the stop and halt flags, and what the watchdog reads.
+    gauge: Gauge,
     /// True while some thread's hook may be in the every-instruction mode.
     tight: Arc<AtomicBool>,
     /// True when the last hit asked to yield (see [`Limiter::fire`]).
@@ -233,6 +366,18 @@ pub struct Limiter {
     yielded: Arc<AtomicBool>,
     raise: Raise,
 }
+
+/// The `setmetatable` that refuses `__gc` and `__close` (bn-240q).
+const SETMETATABLE: &str = r#"
+local setmetatable, rawget, type, error, gc, close = ...
+return function(t, mt)
+  if type(mt) == "table" then
+    if rawget(mt, "__gc") ~= nil then error(gc, 2) end
+    if rawget(mt, "__close") ~= nil then error(close, 2) end
+  end
+  return setmetatable(t, mt)
+end
+"#;
 
 /// The `xpcall` that skips the script's message handler once the limit is
 /// hit or the state is stopping (the handler would run with hooks off).
@@ -261,9 +406,20 @@ impl Limiter {
         stopping: Arc<AtomicBool>,
         raise: Raise,
     ) -> mlua::Result<Self> {
+        Self::install_gauged(lua, Gauge::new(budget, stopping), raise)
+    }
+
+    /// [`Limiter::install`] with a [`Gauge`] the host made (and keeps a
+    /// clone of, for a watchdog or a halt). Also replaces the global
+    /// `setmetatable` with one that refuses `__gc` and `__close`
+    /// ([`GC_REFUSED`], [`CLOSE_REFUSED`]; bn-240q).
+    ///
+    /// # Errors
+    ///
+    /// mlua's error if the hook or a wrapper cannot be set.
+    pub fn install_gauged(lua: &Lua, gauge: Gauge, raise: Raise) -> mlua::Result<Self> {
         let limiter = Self {
-            budget,
-            stopping,
+            gauge,
             tight: Arc::new(AtomicBool::new(false)),
             yield_asked: Arc::new(AtomicBool::new(false)),
             yielded: Arc::new(AtomicBool::new(false)),
@@ -280,39 +436,57 @@ impl Limiter {
             globals.get::<Function>("type")?,
         ))?;
         globals.set("xpcall", wrapped)?;
+        let guarded: Function = lua.load(SETMETATABLE).set_name("=setmetatable").call((
+            globals.get::<Function>("setmetatable")?,
+            globals.get::<Function>("rawget")?,
+            globals.get::<Function>("type")?,
+            globals.get::<Function>("error")?,
+            GC_REFUSED,
+            CLOSE_REFUSED,
+        ))?;
+        globals.set("setmetatable", guarded)?;
         Ok(limiter)
     }
 
     /// The budget this hook spends.
     #[must_use]
     pub const fn budget(&self) -> &Budget {
-        &self.budget
+        &self.gauge.budget
+    }
+
+    /// What a watchdog reads of this state (bn-240q).
+    #[must_use]
+    pub const fn gauge(&self) -> &Gauge {
+        &self.gauge
     }
 
     /// True once the state is stopping.
     #[must_use]
     pub fn stopping(&self) -> bool {
-        self.stopping.load(Ordering::Relaxed)
+        self.gauge.stopping.load(Ordering::Relaxed)
     }
 
     /// True when the hook raises at every instruction now: the budget is
-    /// spent or the state is stopping.
+    /// spent, the state is stopping, or the running job is halted.
     #[must_use]
     pub fn tripped(&self) -> bool {
-        self.stopping() || self.budget.exceeded()
+        self.gauge.tripped()
     }
 
     /// Before a call, resume or top level: the normal step back (if a hit
     /// left the every-instruction mode on) and a new budget.
     pub fn fresh(&self, lua: &Lua) {
         self.settle(lua);
-        self.budget.reset();
+        self.gauge.budget.reset();
+        self.gauge.begin();
     }
 
     /// After a call, resume or top level: the normal step back for the
-    /// state's main thread and for coroutines made from now on. A no-op
-    /// unless the limit was hit. Call it from the host, never from Lua.
+    /// state's main thread and for coroutines made from now on (a no-op
+    /// unless the limit was hit), and the gauge idle. Call it from the
+    /// host, never from Lua.
     pub fn settle(&self, lua: &Lua) {
+        self.gauge.end();
         self.yield_asked.store(false, Ordering::Relaxed);
         if self.tight.swap(false, Ordering::Relaxed)
             && let Err(e) = self.arm(lua, INSTRUCTION_STEP)
@@ -337,8 +511,9 @@ impl Limiter {
     /// call such as `table.sort`'s comparator) mlua ignores the yield, and
     /// the next instruction raises, which leaves the native call.
     fn fire(&self, lua: &Lua, debug: &Debug) -> mlua::Result<VmState> {
-        let stopping = self.stopping();
-        if !stopping && !self.budget.step(|| debug.current_line()) {
+        // bn-pba0: a halted job ends as a stopping state does.
+        let stopping = self.stopping() || self.gauge.halt.load(Ordering::Relaxed);
+        if !stopping && !self.gauge.budget.step(|| debug.current_line()) {
             // A coroutine suspended by a hit is resumed in the
             // every-instruction mode; this puts it back on the normal step
             // (one step counted for one instruction, once). After the first
@@ -359,7 +534,7 @@ impl Limiter {
         Err(if stopping {
             (self.raise.stop)()
         } else {
-            (self.raise.limit)(self.budget.limit())
+            (self.raise.limit)(self.gauge.budget.limit())
         })
     }
 
@@ -394,6 +569,9 @@ pub trait TopLevel {
     /// After the top level of `script` ran: its instruction-limit error,
     /// if it ran past the budget.
     fn overran(&self, lua: &Lua, script: &str) -> Option<ScriptError>;
+    /// Names the script whose top level runs next (`None` after it), for
+    /// the watchdog (bn-240q). Does nothing by default.
+    fn running(&self, _script: Option<&str>) {}
 }
 
 /// A bare closure: called before each top level, never reports an overrun
@@ -415,18 +593,23 @@ impl TopLevel for Limiter {
 
     fn overran(&self, lua: &Lua, script: &str) -> Option<ScriptError> {
         self.settle(lua);
-        if !self.budget.exceeded() {
+        let budget = self.budget();
+        if !budget.exceeded() {
             return None;
         }
         let error = ScriptError::new(
             script,
             ErrorKind::InstructionLimit,
-            (self.raise.top_level)(self.budget.limit()),
+            (self.raise.top_level)(budget.limit()),
         );
-        Some(match self.budget.line() {
+        Some(match budget.line() {
             Some(line) => error.at_line(line),
             None => error,
         })
+    }
+
+    fn running(&self, script: Option<&str>) {
+        self.gauge.set_label(script);
     }
 }
 
@@ -509,8 +692,9 @@ mod tests {
         "while true do pcall(coroutine.wrap(function() while true do end end)) end",
         "local co = coroutine.wrap(function() while true do pcall(function() while true do end end) end end) co()",
         // A `__close` that runs after the error and does work (one that
-        // loops is not covered: see the module doc).
-        "while true do pcall(function() local x <close> = setmetatable({}, { __close = function() for i = 1, 10 do end end }) while true do end end) end",
+        // loops is covered by the engine's watchdog only: see the module
+        // doc). Set after `setmetatable`, which refuses it in the table.
+        "while true do pcall(function() local mt = {} local o = setmetatable({}, mt) mt.__close = function() for i = 1, 10 do end end local x <close> = o while true do end end) end",
         "while true do pcall(string.gsub, ('x'):rep(100), '.', function() while true do end end) end",
         "while true do pcall(table.sort, { 3, 1, 2, 5, 4 }, function() while true do pcall(function() while true do end end) end end) end",
         "coroutine.wrap(function() local function g() pcall(g) g() end g() end)()",
@@ -665,5 +849,144 @@ mod tests {
         assert_eq!(e.message, "top level over 100000");
         limiter.begin(&lua);
         assert!(limiter.overran(&lua, "fine").is_none());
+    }
+
+    // ---- bn-240q ----------------------------------------------------------
+
+    fn refused(lua: &Lua, limiter: &Limiter, chunk: &str) -> String {
+        run(lua, limiter, chunk).expect_err(chunk).to_string()
+    }
+
+    #[test]
+    fn setmetatable_refuses_gc_and_a_finalizer_loop_cannot_be_installed() {
+        let (lua, limiter, _) = limited(u64::MAX);
+        for chunk in [
+            "local _ = setmetatable({}, { __gc = function() while true do end end })",
+            // Any value counts: Lua marks the object when the field is there.
+            "local _ = setmetatable({}, { __gc = false })",
+            "local mt = {} rawset(mt, '__gc', true) local _ = setmetatable({}, mt)",
+        ] {
+            let e = refused(&lua, &limiter, chunk);
+            assert!(e.contains(GC_REFUSED), "{chunk}: {e}");
+            assert!(e.contains("s:1:"), "the script's line: {e}");
+        }
+        // Added after `setmetatable`, a `__gc` is never called (Lua 5.4
+        // marks for finalization at `setmetatable` only): the loop below
+        // would hang the collection otherwise.
+        let r = run(
+            &lua,
+            &limiter,
+            "local mt = {} local o = setmetatable({}, mt)\n\
+             mt.__gc = function() while true do end end\n\
+             o = nil collectgarbage() collectgarbage() return 'collected'",
+        );
+        assert_eq!(
+            r.expect("no finalizer ran"),
+            mlua::Value::String(lua.create_string("collected").expect("s"))
+        );
+        // A plain metatable still works, and `setmetatable` returns its table.
+        let r = run(
+            &lua,
+            &limiter,
+            "local o = setmetatable({}, { __index = { x = 7 } }) return o.x",
+        );
+        assert_eq!(r.expect("works"), mlua::Value::Integer(7));
+        assert_eq!(
+            run(
+                &lua,
+                &limiter,
+                "local t = {} return setmetatable(t, nil) == t"
+            )
+            .expect("works"),
+            mlua::Value::Boolean(true)
+        );
+    }
+
+    #[test]
+    fn setmetatable_refuses_close_but_a_late_close_is_left_to_the_watchdog() {
+        let (lua, limiter, _) = limited(u64::MAX);
+        let e = refused(
+            &lua,
+            &limiter,
+            "local x <close> = setmetatable({}, { __close = function() end })",
+        );
+        assert!(e.contains(CLOSE_REFUSED), "{e}");
+        // The bypasses the module doc names: not refused (the engine's
+        // watchdog covers one that loops). This test pins that statement.
+        for chunk in [
+            "local mt = {} local o = setmetatable({}, mt) mt.__close = function() N = (N or 0) + 1 end do local x <close> = o end return N",
+            "local mt = {} local o = setmetatable({}, mt) mt.__close = function() N = (N or 0) + 1 end for _ in function() return nil end, nil, nil, o do end return N",
+        ] {
+            lua.globals().set("N", mlua::Value::Nil).expect("reset");
+            let r = run(&lua, &limiter, chunk);
+            assert_eq!(r.expect(chunk), mlua::Value::Integer(1), "{chunk}");
+        }
+    }
+
+    #[test]
+    fn the_debug_library_is_absent_so_the_hook_cannot_be_removed() {
+        let (lua, limiter, _) = limited(100_000);
+        limiter.fresh(&lua);
+        let v: (String, String, bool) = lua
+            .load("return type(debug), type(package.loaded.debug), (pcall(require, 'debug'))")
+            .eval()
+            .expect("ran");
+        limiter.settle(&lua);
+        assert_eq!(v, ("nil".to_owned(), "nil".to_owned(), false));
+    }
+
+    #[test]
+    fn a_halt_ends_a_spinning_call_within_one_step() {
+        let (lua, limiter, _) = limited(u64::MAX);
+        let halt = Arc::clone(limiter.gauge().halt_flag());
+        let trip = lua
+            .create_function(move |_, ()| {
+                halt.store(true, Ordering::Relaxed);
+                Ok(())
+            })
+            .expect("fn");
+        lua.globals().set("trip", trip).expect("set");
+        // Each loop turn is a few instructions: after the halt, at most one
+        // hook step (1,000 instructions) runs before the stop error.
+        let e = run(
+            &lua,
+            &limiter,
+            "N = 0 trip() while true do pcall(function() while true do N = N + 1 end end) end",
+        )
+        .expect_err("halted");
+        assert!(e.downcast_ref::<Stop>().is_some(), "{e}");
+        let n: u64 = lua.globals().get("N").expect("N");
+        assert!(n <= u64::from(INSTRUCTION_STEP), "{n} turns after the halt");
+        assert!(limiter.tripped());
+        limiter.gauge().halt_flag().store(false, Ordering::Relaxed);
+        let r = run(&lua, &limiter, "return 1");
+        assert_eq!(r.expect("next call"), mlua::Value::Integer(1));
+    }
+
+    #[test]
+    fn the_gauge_shows_each_run_and_idle_between() {
+        let (lua, limiter, _) = limited(u64::MAX);
+        let gauge = limiter.gauge().clone();
+        assert_eq!(gauge.running(), None);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (g, s) = (gauge.clone(), Arc::clone(&seen));
+        let look = lua
+            .create_function(move |_, ()| {
+                s.lock().expect("lock").push(g.running());
+                Ok(())
+            })
+            .expect("fn");
+        lua.globals().set("look", look).expect("set");
+        run(&lua, &limiter, "look()").expect("ran");
+        run(&lua, &limiter, "look()").expect("ran");
+        let seen = seen.lock().expect("lock").clone();
+        assert!(seen.iter().all(Option::is_some), "{seen:?}");
+        assert_ne!(seen[0], seen[1], "each run has its own id");
+        assert_eq!(gauge.running(), None, "idle after settle");
+        assert!(!gauge.tripped());
+        limiter.running(Some("orders"));
+        assert_eq!(gauge.label().as_deref(), Some("orders"));
+        limiter.running(None);
+        assert_eq!(gauge.label(), None);
     }
 }

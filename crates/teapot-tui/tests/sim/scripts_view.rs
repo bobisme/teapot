@@ -68,6 +68,8 @@ struct Scenario {
     dump_error: Option<String>,
     /// Runs of `orders.dump` that were carried out (not refused for a yes).
     ran: usize,
+    /// The `lua-host` advice `scripts list` carries (bn-240q).
+    host: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -103,7 +105,17 @@ impl CommandClient for Engine {
         let mut s = self.0.lock().expect("lock");
         s.calls.push(call.clone());
         match call.command.as_str() {
-            "scripts.list" => Ok(envelope("scripts", Value::Array(s.scripts.clone()))),
+            "scripts.list" => {
+                let mut list = envelope("scripts", Value::Array(s.scripts.clone()));
+                if let Some(why) = &s.host {
+                    list.advice.push(teapot_api::registry::Advice::new(
+                        teapot_api::registry::AdviceLevel::Warn,
+                        "lua-host",
+                        why.clone(),
+                    ));
+                }
+                Ok(list)
+            }
             "commands.list" => Ok(envelope("commands", Value::Array(s.commands.clone()))),
             "scripts.reload" => {
                 if let Some((scripts, commands)) = s.after_reload.take() {
@@ -402,4 +414,44 @@ fn a_disabled_script_shows_its_state_error_fix_and_raises_one_toast() {
         assert!(screen.contains(needle), "{needle}: {}", screen.text());
     }
     assert!(!screen.text().contains('\u{1b}'), "escaped");
+}
+
+/// bn-240q: a script the watchdog disabled reads like one health disabled,
+/// and the Lua host's problem shows on the view's top line, escaped.
+#[test]
+fn a_replaced_lua_state_shows_on_the_top_line_and_its_script_as_disabled() {
+    let mut stuck = disabled();
+    stuck["name"] = json!("sticky");
+    stuck["error_kind"] = json!("stuck");
+    stuck["error"] = json!("/home/u/.config/teapot/scripts/sticky.lua: it ran more than 1200 ms");
+    stuck["note"] = json!(
+        "disabled: held the hook thread past its limits; state replaced (1 of 3); its hooks are not called"
+    );
+    let (mut sim, engine) = rig(vec![running(), stuck], vec![]);
+    engine.0.lock().expect("lock").host = Some(
+        "the Lua hook state was replaced 1 time(s) of 3 after script `sticky\u{1b}[2J` got stuck"
+            .to_owned(),
+    );
+    sim.event(&Event::Tick);
+    sim.event(&Event::Tick);
+    sim.key(Key::char('2'));
+    sim.key(Key::char('j'));
+    let screen = sim.screen(LARGE.0, LARGE.1);
+    for needle in [
+        "Lua: the Lua hook state was replaced 1 time(s) of 3",
+        "sticky",
+        "disabled",
+        "state replaced (1 of 3)",
+        "teapot scripts reload",
+    ] {
+        assert!(screen.contains(needle), "{needle}: {}", screen.text());
+    }
+    assert!(!screen.text().contains('\u{1b}'), "escaped");
+    assert!(sim.model().scripts().host_problem().is_some());
+    // Gone from the top line once the engine no longer says so.
+    engine.0.lock().expect("lock").host = None;
+    sim.event(&Event::Tick);
+    sim.event(&Event::Tick);
+    let screen = sim.screen(LARGE.0, LARGE.1);
+    assert!(!screen.contains("Lua: the Lua hook"), "{}", screen.text());
 }

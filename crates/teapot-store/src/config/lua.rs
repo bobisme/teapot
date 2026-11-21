@@ -7,7 +7,14 @@
 //! memory-mb = 256                 # memory each Lua state may use
 //! check-instructions = 10000000   # instructions a job may run between yields
 //! disable-after-failures = 20     # consecutive failed hook calls that disable a script
+//! check-stuck-after-ms = 10000    # a check-state resume or compile running longer is stuck
 //! ```
+//!
+//! `check-stuck-after-ms` (bn-240q): a resume of a check-state job runs at
+//! most `check-instructions` Lua instructions plus the native calls it
+//! makes, so one that runs longer than this is stuck (a long native call
+//! or a `__close` handler no limit reaches): the job ends with an error
+//! naming the bound and the state is replaced. 1 s to 1 hour.
 //!
 //! The engine turns [`LuaConfig`] into `teapot_lua::Limits`; the defaults
 //! here are the same as there (the engine test
@@ -40,6 +47,9 @@ pub struct Lua {
     /// timeout or a full queue; a success resets the count) before it is
     /// disabled until `scripts reload` (plan 8, bn-30oe).
     pub disable_after_failures: Option<u64>,
+    /// How long one check-state resume (or a job's compile) may run before
+    /// the state counts as stuck and is replaced, in milliseconds (bn-240q).
+    pub check_stuck_after_ms: Option<u64>,
 }
 
 impl Section for Lua {
@@ -75,6 +85,8 @@ pub struct LuaConfig {
     pub check_instructions: u64,
     /// Consecutive failed hook calls that disable a script.
     pub disable_after: u32,
+    /// How long one check-state resume may run before it counts as stuck.
+    pub check_stuck_after: Duration,
 }
 
 impl Default for LuaConfig {
@@ -85,6 +97,7 @@ impl Default for LuaConfig {
             memory_bytes: 256 * 1024 * 1024,
             check_instructions: 10_000_000,
             disable_after: 20,
+            check_stuck_after: Duration::from_secs(10),
         }
     }
 }
@@ -93,6 +106,7 @@ const DEADLINE_MS: (u64, u64) = (50, 60_000);
 const INSTRUCTIONS: (u64, u64) = (10_000, 10_000_000_000);
 const MEMORY_MB: (u64, u64) = (16, 16 * 1024);
 const DISABLE_AFTER: (u64, u64) = (1, 1_000_000);
+const STUCK_AFTER_MS: (u64, u64) = (1_000, 3_600_000);
 
 impl Lua {
     /// The settings, with defaults for absent keys.
@@ -144,6 +158,12 @@ impl Lua {
                 DISABLE_AFTER,
             )?)
             .unwrap_or(u32::MAX),
+            check_stuck_after: Duration::from_millis(check(
+                "check-stuck-after-ms",
+                self.check_stuck_after_ms,
+                u64::try_from(d.check_stuck_after.as_millis()).unwrap_or(u64::MAX),
+                STUCK_AFTER_MS,
+            )?),
         })
     }
 }
@@ -178,6 +198,21 @@ mod tests {
         std::fs::write(&path, "[lua]\ndisable-after-failures = 0\n").expect("write");
         assert!(Config::load_with(&path, REGISTRY).is_err());
         std::fs::write(&path, "[lua]\nhook-deadline-ms = 250\n").expect("write");
+        // bn-240q: the check-state stuck bound, range-checked.
+        assert_eq!(resolved.check_stuck_after, Duration::from_secs(10));
+        std::fs::write(&path, "[lua]\ncheck-stuck-after-ms = 2500\n").expect("write");
+        let stuck = Config::load_with(&path, REGISTRY).expect("load");
+        let stuck = stuck.section::<Lua>().expect("section").resolve();
+        assert_eq!(
+            stuck.expect("ok").check_stuck_after,
+            Duration::from_millis(2500)
+        );
+        std::fs::write(&path, "[lua]\ncheck-stuck-after-ms = 10\n").expect("write");
+        let error = Config::load_with(&path, REGISTRY).expect_err("refused");
+        assert!(
+            error.to_string().contains("lua.check-stuck-after-ms"),
+            "{error}"
+        );
 
         // Below the floor: refused with the key and the range.
         std::fs::write(&path, "[lua]\nhook-deadline-ms = 5\n").expect("write");

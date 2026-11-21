@@ -41,6 +41,12 @@
 //! like a built-in, and the result opens in the result overlay. After a
 //! reload that removes a command it is gone from the next palette opened.
 //!
+//! # A Lua host problem (bn-240q)
+//!
+//! When the engine replaced a stuck Lua state, or turned Lua off after too
+//! many, `scripts list` carries a `lua-host` advice. The view shows it on its
+//! top line, in the warning colour, escaped, above the table.
+//!
 //! # A script that was disabled
 //!
 //! A script that was `running` at one read and is `untrusted` (or failed with
@@ -104,11 +110,17 @@ fn trust_command_of(name: &str) -> String {
     format!("teapot scripts trust {}", shell_quote(name))
 }
 
+/// The advice of `scripts list` that says what is wrong with the Lua host
+/// (bn-240q).
+pub const HOST_ADVICE: &str = "lua-host";
+
 /// What one read brought. `None` for what was not asked or failed.
 #[derive(Debug)]
 struct Arrival {
     epoch: u64,
     rows: Result<Vec<ScriptRow>, String>,
+    /// The `lua-host` advice of the read, if any.
+    host: Option<String>,
     /// `Some` when `commands list` was read.
     commands: Option<Result<Vec<ScriptCommand>, String>>,
 }
@@ -122,6 +134,8 @@ struct State {
     rows: Vec<ScriptRow>,
     /// Why the rows could not be read (no engine, a refusal).
     problem: Option<String>,
+    /// What is wrong with the Lua host (bn-240q), from the last read.
+    host: Option<String>,
     /// Whether a read has finished.
     read: bool,
     commands: Vec<ScriptCommand>,
@@ -154,6 +168,12 @@ impl ScriptsHandle {
     #[must_use]
     pub fn rows(&self) -> Vec<ScriptRow> {
         self.lock().rows.clone()
+    }
+
+    /// What is wrong with the Lua host, as the last read said (bn-240q).
+    #[must_use]
+    pub fn host_problem(&self) -> Option<String> {
+        self.lock().host.clone()
     }
 
     /// The script commands as last read.
@@ -219,7 +239,15 @@ pub fn refresh(app: &App) -> Cmd<Msg> {
     };
     let handle = app.scripts.clone();
     Cmd::task(move || {
-        let rows = read(&client, "scripts.list").and_then(rows_of);
+        let list = read_envelope(&client, "scripts.list");
+        let host = list.as_ref().ok().and_then(|envelope| {
+            envelope
+                .advice
+                .iter()
+                .find(|a| a.kind == HOST_ADVICE)
+                .map(|a| a.message.clone())
+        });
+        let rows = list.map(|envelope| envelope.value).and_then(rows_of);
         let generation = rows
             .as_ref()
             .ok()
@@ -235,6 +263,7 @@ pub fn refresh(app: &App) -> Cmd<Msg> {
         handle.lock().inbox = Some(Arrival {
             epoch,
             rows,
+            host,
             commands,
         });
         Msg::Action(REFRESHED)
@@ -245,9 +274,15 @@ fn read(
     client: &crate::app::client::SharedClient,
     command: &str,
 ) -> Result<serde_json::Value, String> {
+    read_envelope(client, command).map(|envelope| envelope.value)
+}
+
+fn read_envelope(
+    client: &crate::app::client::SharedClient,
+    command: &str,
+) -> Result<teapot_api::registry::Envelope, String> {
     client
         .call(&Call::new(command, json!({})))
-        .map(|envelope| envelope.value)
         .map_err(|e| e.message().to_owned())
 }
 
@@ -298,6 +333,7 @@ pub fn refreshed(app: &mut App) -> Cmd<Msg> {
 
 fn apply(s: &mut State, arrival: Arrival, toasts: &mut Vec<String>) {
     s.read = true;
+    s.host = arrival.host;
     match arrival.rows {
         Ok(mut rows) => {
             rows.truncate(MAX_ROWS);
@@ -587,13 +623,29 @@ fn role_of(state: &str) -> Role {
 impl App {
     /// Draws the Scripts view in `area`.
     pub fn draw_scripts(&self, surface: &mut Surface<'_, '_>, area: Rect) {
-        let (rows, problem, read, selected) = {
+        let (rows, problem, read, selected, host) = {
             let s = self.scripts.lock();
-            (s.rows.clone(), s.problem.clone(), s.read, s.selected)
+            (
+                s.rows.clone(),
+                s.problem.clone(),
+                s.read,
+                s.selected,
+                s.host.clone(),
+            )
         };
         if area.height < 3 || area.width < 20 {
             return;
         }
+        // bn-240q: the Lua host's problem on the top line.
+        let area = match &host {
+            Some(why) if area.height >= 4 => {
+                let line =
+                    Line::from_spans([Span::role(format!(" Lua: {}", escape(why)), Role::Warning)]);
+                surface.line(area.row(0), &line);
+                Rect::new(area.x, area.y + 1, area.width, area.height - 1)
+            }
+            _ => area,
+        };
         if rows.is_empty() {
             let text = match (&problem, read) {
                 (Some(why), _) => format!(" Scripts could not be read: {}", escape(why)),

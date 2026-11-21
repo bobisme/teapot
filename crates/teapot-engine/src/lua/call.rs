@@ -17,10 +17,17 @@
 //! The hook thread itself is a real thread, so tests of this file run on
 //! the real runtime (`tests/lab/lua_host.rs` says why).
 //!
-//! Owner: bn-2zkj.
+//! The thread behind the caller can change (bn-240q): the watchdog
+//! (`watchdog.rs`) abandons a stuck hook thread ([`HookCaller::abandon`]:
+//! calls are `Stopped` at once from then on, so no flow waits on it) and
+//! installs a fresh one ([`HookCaller::install`]). Each call reads the
+//! current thread under a mutex (one uncontended lock and an `Arc` clone
+//! per call, next to a round trip of 11 to 33 us).
+//!
+//! Owner: bn-2zkj; the replaceable thread: bn-240q.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use asupersync::Cx;
@@ -31,7 +38,7 @@ use teapot_lua::handoff::{
     FlowSnapshot, HookCall, HookEvent, HookOutcome, HookRef, HookReply, OpId,
 };
 use teapot_lua::hook::{HookHost, Refused, Setup, StartError, StopOutcome, Work};
-use teapot_lua::limits::MIN_HOOK_DEADLINE;
+use teapot_lua::limits::{Gauge, MIN_HOOK_DEADLINE};
 use teapot_lua::script::Generation;
 
 /// What a hook call asks for; [`HookCaller::call`] adds the id and the reply.
@@ -51,14 +58,23 @@ pub struct HookRequest {
 /// the op ids and the late-reply count. Shareable across async workers.
 #[derive(Debug)]
 pub struct HookCaller {
-    /// `None` when the thread could not start: every call is `Stopped`.
-    host: Option<HookHost>,
+    /// The thread; `None` when it could not start or was abandoned: every
+    /// call is `Stopped` then.
+    host: Mutex<Slot>,
     /// How long a call waits for its reply.
     deadline: Duration,
     /// The next call's id.
     next_op: AtomicU64,
     /// Replies that arrived after their wait ended, or for another op.
     late: Arc<AtomicU64>,
+}
+
+/// The hook thread in use, and whether [`HookCaller::stop`] has run (a
+/// thread installed after that is stopped at once).
+#[derive(Debug, Default)]
+struct Slot {
+    current: Option<Arc<HookHost>>,
+    closed: bool,
 }
 
 impl HookCaller {
@@ -84,11 +100,62 @@ impl HookCaller {
 
     fn with_host(limits: &Limits, host: Option<HookHost>) -> Self {
         Self {
-            host,
+            host: Mutex::new(Slot {
+                current: host.map(Arc::new),
+                closed: false,
+            }),
             deadline: limits.hook_deadline.max(MIN_HOOK_DEADLINE),
             next_op: AtomicU64::new(1),
             late: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// The hook thread in use now.
+    fn current(&self) -> Option<Arc<HookHost>> {
+        self.host
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .current
+            .clone()
+    }
+
+    /// What the watchdog reads of the thread in use (bn-240q); `None` when
+    /// there is none.
+    #[must_use]
+    pub fn gauge(&self) -> Option<Gauge> {
+        self.current().map(|h| h.gauge().clone())
+    }
+
+    /// Gives up the thread in use without waiting for it (bn-240q,
+    /// [`HookHost::abandon`]): from now on every call is `Stopped` at once
+    /// until [`HookCaller::install`]. True when there was a thread to give
+    /// up.
+    pub fn abandon(&self) -> bool {
+        let taken = self
+            .host
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .current
+            .take();
+        taken.is_some_and(|host| host.abandon())
+    }
+
+    /// Puts `host` in use (bn-240q: a fresh state after an abandon). After
+    /// [`HookCaller::stop`] the host is stopped instead and false returned,
+    /// so no thread outlives the engine.
+    pub fn install(&self, host: HookHost) -> bool {
+        let mut slot = self.host.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.closed {
+            drop(slot);
+            host.stop();
+            return false;
+        }
+        let old = slot.current.replace(Arc::new(host));
+        drop(slot);
+        if let Some(old) = old {
+            old.abandon();
+        }
+        true
     }
 
     /// The deadline in force.
@@ -113,7 +180,7 @@ impl HookCaller {
     pub async fn call(&self, cx: &Cx, request: HookRequest) -> HookReply {
         let op = OpId(self.next_op.fetch_add(1, Ordering::Relaxed));
         let reply = |outcome| HookReply { op, outcome };
-        let Some(host) = &self.host else {
+        let Some(host) = self.current() else {
             return reply(HookOutcome::Stopped);
         };
         let (tx, mut rx) = oneshot::channel::<HookReply>();
@@ -160,7 +227,7 @@ impl HookCaller {
     /// thread by the instruction limit like any other.
     pub fn notify(&self, request: HookRequest, done: Box<dyn FnOnce(HookOutcome) + Send>) {
         let op = OpId(self.next_op.fetch_add(1, Ordering::Relaxed));
-        let Some(host) = &self.host else {
+        let Some(host) = self.current() else {
             return done(HookOutcome::Stopped);
         };
         let done = std::sync::Arc::new(std::sync::Mutex::new(Some(done)));
@@ -203,7 +270,7 @@ impl HookCaller {
     /// As [`HookHost::try_run`], the work handed back; [`Refused::Stopped`]
     /// when there is no hook thread.
     pub fn try_run(&self, work: Work) -> Result<(), (Refused, Work)> {
-        match &self.host {
+        match self.current() {
             Some(host) => host.try_run(work),
             None => Err((Refused::Stopped, work)),
         }
@@ -213,9 +280,12 @@ impl HookCaller {
     /// [`teapot_lua::hook::STOP_BOUND`], a call in flight or not. Blocks the
     /// caller for at most that bound; called once, in teardown.
     pub fn stop(&self) -> StopOutcome {
-        self.host
-            .as_ref()
-            .map_or(StopOutcome::AlreadyStopped, HookHost::stop)
+        let host = {
+            let mut slot = self.host.lock().unwrap_or_else(PoisonError::into_inner);
+            slot.closed = true;
+            slot.current.take()
+        };
+        host.map_or(StopOutcome::AlreadyStopped, |h| h.stop())
     }
 }
 

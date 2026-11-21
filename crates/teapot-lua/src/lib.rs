@@ -13,6 +13,8 @@
 //!   [`handoff::HookOutcome::Busy`] at once, never a wait) and awaits the
 //!   reply with a deadline. Hooks may not wait: `t.http.send`, `t.cmd` and
 //!   `t.flows` raise [`error::NOT_IN_HOOK`].
+//! - [`watchdog`]: one thread that reports a state whose thread no longer
+//!   makes progress (bn-240q); the engine replaces it.
 //! - [`check`]: the check state. Commands (M3), checks and leads (M5) run
 //!   as jobs, one coroutine each, driven with `Thread::resume`. A call that
 //!   waits yields an [`ops::OpRequest`]; the engine runs it on asupersync
@@ -46,6 +48,7 @@ pub mod ops;
 pub mod registrations;
 pub mod script;
 pub mod templates;
+pub mod watchdog;
 
 pub use error::{ErrorKind, ScriptError};
 pub use limits::Limits;
