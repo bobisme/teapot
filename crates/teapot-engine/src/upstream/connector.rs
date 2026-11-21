@@ -39,6 +39,15 @@
 //! Between admission and the dial nothing is resolved: the address dialled is
 //! a value taken from the admitted list.
 //!
+//! In upstream mode (bn-24i0, [`Connector::with_proxy`], `super::proxy`)
+//! steps 1 to 3 are the same, plus: the proxy's own addresses (checked and
+//! pinned at start) are admitted again after the target's, as originated
+//! traffic, and the pool key carries the proxy address. Step 4 dials the
+//! proxy instead and asks it with `CONNECT <admitted address>` for one
+//! tunnel to the first admitted target address; the proxy's answer is final
+//! (no other address is tried after it). Step 5 runs TLS for the target's
+//! name inside the tunnel.
+//!
 //! The returned [`Connected`] carries the stream and the [`ConnectRecord`]:
 //! candidates and their source, each admission, every dial attempt with its
 //! timing, the address connected, whether it came from the pool, and the TLS
@@ -69,7 +78,8 @@ use teapot_core::names::canonical::{CanonicalName, WireHost};
 use super::dial::{Dial, DialError};
 use super::egress::{Egress, classify_dial, resolve_message};
 use super::gate_hook::{Admission, Admit, Candidate, CandidateSource};
-use super::pool::{Pool, PoolKey, PoolLimits, TlsParams};
+use super::pool::{Pool, PoolKey, PoolLimits, ProxyHop, TlsParams};
+use super::proxy::{UpstreamProxy, open_tunnel};
 use super::resolve::{Resolve, ResolveError};
 use crate::clock::SharedClock;
 use crate::gate::decide::Permit;
@@ -253,6 +263,24 @@ pub struct ConnectRecord {
     pub tls: Option<TlsRecord>,
     /// Time from the start to the end of the connect.
     pub elapsed: Duration,
+    /// bn-24i0: the upstream proxy hop, in upstream mode (`super::proxy`).
+    /// `attempts` then lists the dials of the proxy's addresses, and
+    /// `connected` is still the target address the gate allowed: the one
+    /// named in `CONNECT`.
+    pub via: Option<ProxyRecord>,
+}
+
+/// bn-24i0: the upstream proxy part of a connect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyRecord {
+    /// `http://host:port` (never credentials).
+    pub proxy: String,
+    /// Each of the proxy's addresses and the gate's answer.
+    pub candidates: Vec<CandidateRecord>,
+    /// The proxy address the tunnel went through.
+    pub used: Option<SocketAddr>,
+    /// The status the proxy answered `CONNECT` with, when it answered.
+    pub status: Option<u16>,
 }
 
 impl ConnectRecord {
@@ -268,6 +296,7 @@ impl ConnectRecord {
             reused: false,
             tls: None,
             elapsed: Duration::ZERO,
+            via: None,
         }
     }
 
@@ -337,6 +366,32 @@ pub enum ConnectErrorKind {
         /// The target.
         target: String,
         /// The handshake error.
+        reason: String,
+    },
+    /// bn-24i0: the gate refused every address of the upstream proxy (a
+    /// narrowing pass edit or a stop since start-up). Nothing was dialled.
+    #[error(
+        "upstream proxy {proxy}: every address was refused ({}); with a pass attached the proxy's own address must be permitted like any destination",
+        list_refusals(.refusals)
+    )]
+    ProxyRefused {
+        /// `http://host:port`.
+        proxy: String,
+        /// Each refused proxy address and the refusal code.
+        refusals: Vec<(SocketAddr, String)>,
+    },
+    /// bn-24i0: the upstream proxy could not be reached, or did not open the
+    /// tunnel (any answer but 2xx, a bad or oversized answer, no answer in
+    /// time). Never retried.
+    #[error("upstream proxy {proxy}, CONNECT {target}: {reason}")]
+    Proxy {
+        /// `http://host:port`.
+        proxy: String,
+        /// The checked target address asked for.
+        target: SocketAddr,
+        /// The proxy's status, when it answered.
+        status: Option<u16>,
+        /// Why, in words.
         reason: String,
     },
 }
@@ -488,6 +543,8 @@ pub struct Connector<R, D: Dial> {
     insecure: InsecurePolicy,
     pool: PoolOf<D>,
     settings: ConnectorSettings,
+    /// bn-24i0: the upstream proxy every connection goes through.
+    proxy: Option<UpstreamProxy>,
 }
 
 impl<R, D: Dial> fmt::Debug for Connector<R, D> {
@@ -495,6 +552,7 @@ impl<R, D: Dial> fmt::Debug for Connector<R, D> {
         f.debug_struct("Connector")
             .field("settings", &self.settings)
             .field("pool", &self.pool)
+            .field("proxy", &self.proxy.as_ref().map(UpstreamProxy::shown))
             .finish_non_exhaustive()
     }
 }
@@ -524,7 +582,22 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
             insecure: parts.insecure,
             pool: Pool::new(parts.clock, parts.settings.pool),
             settings: parts.settings,
+            proxy: None,
         }
+    }
+
+    /// bn-24i0: every connection goes through `proxy` (upstream mode,
+    /// `super::proxy`); `None` connects directly.
+    #[must_use]
+    pub fn with_proxy(mut self, proxy: Option<UpstreamProxy>) -> Self {
+        self.proxy = proxy;
+        self
+    }
+
+    /// The upstream proxy, in upstream mode.
+    #[must_use]
+    pub const fn proxy(&self) -> Option<&UpstreamProxy> {
+        self.proxy.as_ref()
     }
 
     /// The pool, for `flush`, `flush_where` and `drop_host`.
@@ -544,7 +617,10 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         cx: &Cx,
         target: &Target,
     ) -> Result<Connected<D::Stream>, ConnectError> {
-        self.run(cx, target, true, None).await
+        // Boxed (bn-24i0): with the proxy hop, the five steps outgrew
+        // `clippy::large_futures` in every caller; one allocation per
+        // connect, next to a dial.
+        Box::pin(self.run(cx, target, true, None)).await
     }
 
     /// As [`Connector::connect`] for a request the gate's request-level
@@ -560,7 +636,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         target: &Target,
         permit: &Permit,
     ) -> Result<Connected<D::Stream>, ConnectError> {
-        self.run(cx, target, true, Some(permit)).await
+        Box::pin(self.run(cx, target, true, Some(permit))).await
     }
 
     /// As [`Connector::connect_fresh`] with the request's `permit`.
@@ -574,7 +650,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         target: &Target,
         permit: &Permit,
     ) -> Result<Connected<D::Stream>, ConnectError> {
-        self.run(cx, target, false, Some(permit)).await
+        Box::pin(self.run(cx, target, false, Some(permit))).await
     }
 
     /// As [`Connector::connect`] but never from the pool: the retry of a
@@ -588,7 +664,7 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         cx: &Cx,
         target: &Target,
     ) -> Result<Connected<D::Stream>, ConnectError> {
-        self.run(cx, target, false, None).await
+        Box::pin(self.run(cx, target, false, None)).await
     }
 
     /// Gives a finished keep-alive connection back to the pool, under the key
@@ -702,37 +778,119 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         } else {
             None
         };
-        let key_for = |addr: SocketAddr, destination: &Option<String>| PoolKey {
-            scheme: target.scheme,
-            host: target.host.clone(),
-            port: target.port,
-            addr,
-            destination: destination.clone(),
-            tls: tls_params,
+        // 2b. bn-24i0: the upstream proxy's own addresses go to the gate
+        // too, as originated traffic (`super::proxy`), at every connect.
+        let via: Vec<Option<ProxyHop>> = match &self.proxy {
+            None => vec![None],
+            Some(proxy) => {
+                let mut hop = ProxyRecord {
+                    proxy: proxy.shown().to_owned(),
+                    candidates: Vec::new(),
+                    used: None,
+                    status: None,
+                };
+                let mut permitted = Vec::new();
+                for &addr in proxy.addrs() {
+                    let admission = self.admit.admit(&Candidate {
+                        addr,
+                        name: proxy.name(),
+                        source: proxy.source(),
+                        request: None,
+                    });
+                    if admission.is_allowed() {
+                        permitted.push(Some(ProxyHop {
+                            addr,
+                            name: proxy.name().cloned(),
+                        }));
+                    }
+                    hop.candidates.push(CandidateRecord {
+                        addr,
+                        source: proxy.source(),
+                        admission,
+                    });
+                }
+                let refusals: Vec<(SocketAddr, String)> = hop
+                    .candidates
+                    .iter()
+                    .filter_map(|c| match &c.admission {
+                        Admission::Refuse { code, .. } => Some((c.addr, code.clone())),
+                        Admission::Allow { .. } => None,
+                    })
+                    .collect();
+                record.via = Some(hop);
+                if permitted.is_empty() {
+                    let kind = ConnectErrorKind::ProxyRefused {
+                        proxy: proxy.shown().to_owned(),
+                        refusals,
+                    };
+                    return Err(fail(kind, record, elapsed()));
+                }
+                permitted
+            }
         };
 
-        // 3. Pool, under the keys of admitted addresses only.
+        let key_for =
+            |addr: SocketAddr, destination: &Option<String>, proxy: Option<ProxyHop>| PoolKey {
+                scheme: target.scheme,
+                host: target.host.clone(),
+                port: target.port,
+                addr,
+                destination: destination.clone(),
+                tls: tls_params,
+                proxy,
+            };
+
+        // 3. Pool, under the keys of admitted addresses only (and, through
+        // a proxy, of its admitted addresses only). `via` holds only the
+        // proxy addresses step 2b re-admitted on THIS connect (the
+        // `admission.is_allowed()` push above), so a pooled tunnel through a
+        // proxy address the pass no longer permits is never taken.
         if use_pool {
             for (addr, destination) in &allowed {
-                let key = key_for(*addr, destination);
-                if let Some(idle) = self.pool.take_live(&key) {
-                    record.connected = Some(*addr);
-                    record.destination.clone_from(destination);
-                    record.reused = true;
-                    record.tls = idle.meta;
-                    record.elapsed = elapsed();
-                    return Ok(Connected {
-                        stream: idle.stream,
-                        record,
-                        key,
-                    });
+                for hop in &via {
+                    let key = key_for(*addr, destination, hop.clone());
+                    if let Some(idle) = self.pool.take_live(&key) {
+                        record.connected = Some(*addr);
+                        record.destination.clone_from(destination);
+                        record.reused = true;
+                        record.tls = idle.meta;
+                        if let Some(rec) = record.via.as_mut() {
+                            rec.used = hop.as_ref().map(|h| h.addr);
+                        }
+                        record.elapsed = elapsed();
+                        return Ok(Connected {
+                            stream: idle.stream,
+                            record,
+                            key,
+                        });
+                    }
                 }
             }
         }
 
-        // 4. Dial the admitted addresses, in order.
+        // 4. Dial the admitted addresses, in order; through the proxy, one
+        // tunnel to the first admitted address (bn-24i0).
         let mut opened = None;
         let mut last_error = String::new();
+        if let Some(proxy) = &self.proxy {
+            let hops: Vec<SocketAddr> = via.iter().flatten().map(|h| h.addr).collect();
+            let (addr, destination) = allowed[0].clone();
+            // Boxed: the proxy hop must not grow every direct connect's
+            // future (`clippy::large_futures` in the callers).
+            match Box::pin(self.tunnel(cx, proxy, &hops, addr, start, &mut record)).await {
+                Ok((stream, used)) => {
+                    record.connected = Some(addr);
+                    record.destination.clone_from(&destination);
+                    let hop = ProxyHop {
+                        addr: used,
+                        name: proxy.name().cloned(),
+                    };
+                    let key = key_for(addr, &destination, Some(hop));
+                    return Box::pin(self.finish(cx, target, stream, record, key, start)).await;
+                }
+                Err(kind) => return Err(fail(kind, record, elapsed())),
+            }
+        }
         for (addr, destination) in &allowed {
             let remaining = overall.saturating_sub(elapsed());
             if remaining.is_zero() {
@@ -805,10 +963,25 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
         };
         record.connected = Some(addr);
         record.destination.clone_from(&destination);
-        let key = key_for(addr, &destination);
+        let key = key_for(addr, &destination, None);
+        self.finish(cx, target, transport, record, key, start).await
+    }
 
-        // 5. TLS.
-        let stream = match (tls_params, &self.tls) {
+    /// Step 5: TLS for `https` over `transport` (a direct connection or a
+    /// proxy tunnel), then the connection filed under `key`.
+    async fn finish(
+        &self,
+        cx: &Cx,
+        target: &Target,
+        transport: D::Stream,
+        mut record: ConnectRecord,
+        key: PoolKey,
+        start: Time,
+    ) -> Result<Connected<D::Stream>, ConnectError> {
+        let elapsed = || since(start, cx.now());
+        let overall = self.settings.overall_timeout;
+        let label = target.to_string();
+        let stream = match (key.tls, &self.tls) {
             (Some(params), Some(tls)) => {
                 match self
                     .handshake(
@@ -851,6 +1024,131 @@ impl<R: Resolve, D: Dial> Connector<R, D> {
             record,
             key,
         })
+    }
+
+    /// bn-24i0: dials the proxy's admitted addresses in order until one
+    /// accepts, then asks it for a tunnel to `target`, the checked address
+    /// (`super::proxy`). The proxy's answer, whatever it is, ends the
+    /// connect: no other proxy address and no other target address is tried
+    /// after it. Returns the tunnel and the proxy address it goes through.
+    #[allow(clippy::too_many_lines)] // one dial loop; each outcome is one arm
+    async fn tunnel(
+        &self,
+        cx: &Cx,
+        proxy: &UpstreamProxy,
+        hops: &[SocketAddr],
+        target: SocketAddr,
+        start: Time,
+        record: &mut ConnectRecord,
+    ) -> Result<(D::Stream, SocketAddr), ConnectErrorKind> {
+        let elapsed = || since(start, cx.now());
+        let overall = self.settings.overall_timeout;
+        let failed = |reason: String, status: Option<u16>| ConnectErrorKind::Proxy {
+            proxy: proxy.shown().to_owned(),
+            target,
+            status,
+            reason,
+        };
+        let mut last_error = String::new();
+        let mut out_of_time = false;
+        for &hop in hops {
+            let remaining = overall.saturating_sub(elapsed());
+            if remaining.is_zero() {
+                out_of_time = true;
+                break;
+            }
+            let limit = self.settings.attempt_timeout.min(remaining);
+            let at = elapsed();
+            let dial = pin!(self.dialer.dial(cx, hop, limit));
+            let result = asupersync::time::timeout(cx.now(), limit, dial).await;
+            let (outcome, stream) = match result {
+                Ok(Ok(stream)) => (AttemptOutcome::Connected, Some(stream)),
+                Ok(Err(DialError::Cancelled { .. })) => return Err(ConnectErrorKind::Cancelled),
+                Err(_) if cx.is_cancel_requested() => return Err(ConnectErrorKind::Cancelled),
+                Ok(Err(DialError::TimedOut { .. })) | Err(_) => {
+                    last_error = format!("no answer from {hop} within {} ms", limit.as_millis());
+                    (AttemptOutcome::TimedOut, None)
+                }
+                Ok(Err(e @ DialError::Refused { .. })) => {
+                    last_error = e.to_string();
+                    (AttemptOutcome::Refused, None)
+                }
+                Ok(Err(e)) => {
+                    last_error = e.to_string();
+                    let outcome = match classify_dial(&e, self.settings.enforced) {
+                        Egress::Blocked => AttemptOutcome::EgressBlocked,
+                        Egress::Unreachable | Egress::Other => {
+                            AttemptOutcome::Failed(e.to_string())
+                        }
+                    };
+                    (outcome, None)
+                }
+            };
+            record.attempts.push(Attempt {
+                addr: hop,
+                at,
+                took: elapsed().saturating_sub(at),
+                outcome,
+            });
+            let Some(mut stream) = stream else {
+                continue;
+            };
+            if let Some(rec) = record.via.as_mut() {
+                rec.used = Some(hop);
+            }
+            // The exchange gets what is left of this attempt's bound.
+            let left = limit.saturating_sub(elapsed().saturating_sub(at));
+            let answer = {
+                let exchange = pin!(open_tunnel(&mut stream, target, proxy.auth()));
+                asupersync::time::timeout(cx.now(), left, exchange).await
+            };
+            return match answer {
+                Ok(Ok(status)) => {
+                    if let Some(rec) = record.via.as_mut() {
+                        rec.status = Some(status);
+                    }
+                    Ok((stream, hop))
+                }
+                Ok(Err(_)) | Err(_) if cx.is_cancel_requested() => Err(ConnectErrorKind::Cancelled),
+                Ok(Err(e)) => {
+                    if let Some(rec) = record.via.as_mut() {
+                        rec.status = e.status();
+                    }
+                    Err(failed(e.to_string(), e.status()))
+                }
+                Err(_) => Err(failed(
+                    format!(
+                        "the upstream proxy did not answer CONNECT within {} ms",
+                        left.as_millis()
+                    ),
+                    None,
+                )),
+            };
+        }
+        let blocked: Vec<SocketAddr> = record
+            .attempts
+            .iter()
+            .filter(|a| a.outcome == AttemptOutcome::EgressBlocked)
+            .map(|a| a.addr)
+            .collect();
+        Err(
+            if !record.attempts.is_empty() && blocked.len() == record.attempts.len() {
+                ConnectErrorKind::EgressBlocked { addrs: blocked }
+            } else if out_of_time || record.attempts.is_empty() {
+                failed(
+                    format!(
+                        "cannot reach the upstream proxy within {} ms",
+                        overall.as_millis()
+                    ),
+                    None,
+                )
+            } else {
+                failed(
+                    format!("cannot reach the upstream proxy: {last_error}"),
+                    None,
+                )
+            },
+        )
     }
 
     async fn handshake(

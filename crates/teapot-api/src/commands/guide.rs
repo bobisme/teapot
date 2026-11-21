@@ -126,6 +126,10 @@ pub const TOPICS: &[Topic] = &[
                 "teapot proxy start --detach --mode reverse:https://app.example.test",
             ),
             // bn-24i0: upstream mode through the pass gate.
+            step(
+                "Behind a corporate proxy, send everything through it (credentials only from TEAPOT_UPSTREAM_PROXY_AUTH=user:password, never in the URL); with a pass attached the proxy's own address must be on it, and `pass show` says what playpen can still see",
+                "teapot proxy start --detach --mode upstream:http://corp-proxy.example.test:3128",
+            ),
             step("Is it healthy", "teapot proxy status --json"),
             step(
                 "After a disk or writer failure, restart capture",

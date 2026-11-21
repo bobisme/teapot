@@ -84,8 +84,12 @@ use crate::gate::load::{self, PASS_ENV, PassSource};
 use crate::gate::refusal::Refusal;
 use crate::gate::status::{GateState, GateStatus};
 use crate::policy_lock::{LockReason, LockStatus, PolicyLock, live_status, pass_in_force};
+use crate::upstream::proxy::{self as upstream_proxy, AUTH_ENV, ProxyStartError};
 use crate::upstream::resolve::PinTable;
 use crate::upstream::system_resolver::pin_table;
+use teapot_api::commands::pass::UpstreamProxyInfo;
+use teapot_core::mode::Mode;
+use teapot_store::config::proxy::Proxy as ProxyConfig;
 
 /// Most addresses one `check` asks about.
 const CHECK_MAX_ADDRS: usize = 64;
@@ -110,6 +114,18 @@ pub trait PassCtx: ProjectCtx {
     fn lock_status(&self) -> LockStatus;
 
     /// The running engine's `requests` accounts (bn-ppz, bn-3akz), or
+    /// bn-24i0: the listener mode: the running engine's, or, offline, the one
+    /// the next start reads from `config.toml` (regular when it cannot be
+    /// read: the start reports that itself).
+    fn listener_mode(&self) -> Mode {
+        Mode::Regular
+    }
+
+    /// bn-24i0: teapot's own listeners (none offline).
+    fn own_listeners(&self) -> Vec<SocketAddr> {
+        Vec::new()
+    }
+
     /// `None` offline or unmetered.
     fn requests_status(&self) -> Option<crate::allocator::RequestsStatus> {
         None
@@ -156,6 +172,15 @@ impl PassCtx for Offline {
             .and_then(|l| live_status(&l.dir))
             .unwrap_or_else(|| PolicyLock::unlocked().status(None))
     }
+
+    fn listener_mode(&self) -> Mode {
+        located(self)
+            .ok()
+            .and_then(|l| Config::load_with(&l.dir.config_path(), SECTIONS).ok())
+            .and_then(|c| c.section::<ProxyConfig>().ok())
+            .and_then(|p| p.settings().ok())
+            .map_or(Mode::Regular, |s| s.mode)
+    }
 }
 
 impl PassCtx for EngineCtx {
@@ -175,6 +200,14 @@ impl PassCtx for EngineCtx {
 
     fn lock_status(&self) -> LockStatus {
         self.policy.status(pass_in_force(&self.gate))
+    }
+
+    fn listener_mode(&self) -> Mode {
+        self.mode.clone()
+    }
+
+    fn own_listeners(&self) -> Vec<SocketAddr> {
+        vec![self.listener]
     }
 
     fn requests_status(&self) -> Option<crate::allocator::RequestsStatus> {
@@ -730,6 +763,87 @@ fn ceilings_of<C: PassCtx>(ctx: &C, dir: &ProjectDir, loaded: &LoadedPass) -> Ve
         .collect()
 }
 
+/// bn-24i0: the upstream proxy of `mode` as the engine's start-up check
+/// sees it (`upstream_proxy::check`, the same function), and the refusal
+/// that start would stop with. `None` when the mode is not upstream.
+fn upstream_info(
+    mode: &Mode,
+    gate: &Gate,
+    pins: &PinTable,
+    lookup: Lookup<'_>,
+    own: &[SocketAddr],
+) -> Option<(UpstreamProxyInfo, Option<ProxyStartError>)> {
+    let probe =
+        |addr: SocketAddr, name: Option<&CanonicalName>| gate.probe_address(addr, None, name);
+    let mut info = UpstreamProxyInfo {
+        proxy: mode
+            .to_string()
+            .strip_prefix("upstream:")
+            .unwrap_or_default()
+            .to_owned(),
+        resolved_by: "unresolved".to_owned(),
+        addresses: Vec::new(),
+        usable: false,
+        credentials: process_env().get(AUTH_ENV).is_some(),
+        checked: upstream_proxy::CHECKED.to_owned(),
+        not_checked: upstream_proxy::NOT_CHECKED.to_owned(),
+    };
+    match upstream_proxy::check(mode, pins, lookup, &probe, own) {
+        Ok(None) => None,
+        Ok(Some(found)) => {
+            let refusal = found.refusal();
+            info.proxy.clone_from(&found.shown);
+            found.resolved_by.clone_into(&mut info.resolved_by);
+            info.usable = refusal.is_none();
+            info.addresses = found
+                .addresses
+                .iter()
+                .map(|a| match &a.verdict {
+                    Ok(label) => AddressVerdict {
+                        address: a.addr.to_string(),
+                        allowed: true,
+                        destination: label.as_deref().map(safe),
+                        code: None,
+                        message: None,
+                    },
+                    Err(refusal) => AddressVerdict {
+                        address: a.addr.to_string(),
+                        allowed: false,
+                        destination: None,
+                        code: Some(refusal.code().to_owned()),
+                        message: Some(refusal_text(refusal)),
+                    },
+                })
+                .collect();
+            Some((info, refusal))
+        }
+        Err(e) => Some((info, Some(e))),
+    }
+}
+
+/// bn-24i0: the command error of a proxy the engine would not start with.
+fn upstream_error(e: &ProxyStartError) -> CommandError {
+    let message = e.to_string();
+    let error = if e.is_refusal() {
+        CommandError::refused(e.code(), message)
+    } else {
+        CommandError::system(e.code(), message)
+    };
+    error.with_fix(e.fix())
+}
+
+/// bn-24i0: the advice that says an upstream proxy is in use.
+fn upstream_advice(info: &UpstreamProxyInfo) -> Advice {
+    Advice::new(
+        AdviceLevel::Info,
+        "upstream-proxy",
+        format!(
+            "every upstream connection goes through the upstream proxy {}: playpen sees only the proxy, not where it forwards; teapot still checks every target by name and address and asks the proxy for the checked address",
+            info.proxy
+        ),
+    )
+}
+
 fn show<C: PassCtx>(
     ctx: &C,
     doctor: &dyn Fn() -> Doctor,
@@ -807,11 +921,47 @@ fn show<C: PassCtx>(
             locked_keys: lock.locked_keys.clone(),
             note: lock.note.clone(),
         },
+        upstream_proxy: None,
     };
-    let advice = show_advice(&status, &report);
+    let mut report = report;
+    let mut advice = show_advice(&status, &report);
+    show_upstream(ctx, &gate, &mut report, &mut advice)?;
     let mut reply = Reply::new(report);
     reply.advice = advice;
     Ok(reply.next("teapot pass check <url|host:port>"))
+}
+
+/// bn-24i0: the upstream proxy in `pass show`, as the engine start checks
+/// it: the report's `upstream_proxy`, and its advice (a refusal first).
+fn show_upstream<C: PassCtx>(
+    ctx: &C,
+    gate: &Gate,
+    report: &mut PassReport,
+    advice: &mut Vec<Advice>,
+) -> Result<(), CommandError> {
+    let hosts = super::hosts::pins(ctx)?;
+    let Some((info, refusal)) = upstream_info(
+        &ctx.listener_mode(),
+        gate,
+        &pin_table(&hosts),
+        &system_lookup,
+        &ctx.own_listeners(),
+    ) else {
+        return Ok(());
+    };
+    advice.push(upstream_advice(&info));
+    if let Some(refusal) = refusal {
+        advice.insert(
+            0,
+            Advice::new(
+                AdviceLevel::Error,
+                refusal.code(),
+                format!("{refusal}; fix: {}", refusal.fix()),
+            ),
+        );
+    }
+    report.upstream_proxy = Some(info);
+    Ok(())
 }
 
 /// What `pass show` tells the person beyond the report's fields.
@@ -1137,6 +1287,8 @@ pub(crate) fn check_with(
         addresses: verdicts,
         enforceable: not_enforceable.is_empty(),
         not_enforceable: not_enforceable.clone(),
+        // bn-24i0: set by `check` in upstream mode.
+        via_proxy: None,
     });
     reply = not_enforceable_advice(&not_enforceable)
         .into_iter()
@@ -1170,7 +1322,24 @@ pub(crate) fn check_with(
 fn check<C: PassCtx>(ctx: &C, args: &PassCheckArgs) -> Result<Reply<PassVerdict>, CommandError> {
     let (gate, _) = ctx.current_gate()?;
     let hosts = super::hosts::pins(ctx)?;
-    check_with(&gate, &pin_table(&hosts), &system_lookup, args)
+    let pins = pin_table(&hosts);
+    let mut reply = check_with(&gate, &pins, &system_lookup, args)?;
+    // bn-24i0: through an upstream proxy, its own address must be permitted
+    // too; the answer agrees with the engine's start-up check.
+    if let Some((info, refusal)) = upstream_info(
+        &ctx.listener_mode(),
+        &gate,
+        &pins,
+        &system_lookup,
+        &ctx.own_listeners(),
+    ) {
+        if let Some(refusal) = refusal {
+            return Err(upstream_error(&refusal));
+        }
+        reply = reply.advise(upstream_advice(&info));
+        reply.value.via_proxy = Some(info);
+    }
+    Ok(reply)
 }
 
 macro_rules! pass_handlers {

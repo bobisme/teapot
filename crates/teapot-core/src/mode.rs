@@ -137,6 +137,26 @@ impl Mode {
     }
 }
 
+/// `text` with any user name and password in a URL's authority replaced by
+/// `***` (bn-24i0): a refused mode string is echoed in messages, and a
+/// credential written into it must not be.
+#[must_use]
+pub fn redact_userinfo(text: &str) -> String {
+    let Some(scheme_end) = text.find("://") else {
+        return text.to_owned();
+    };
+    let start = scheme_end + 3;
+    // Up to a query or fragment, not to the first `/`: a password with an
+    // unescaped `/` in it must not survive. A mode takes no path, so a path
+    // with an `@` in it is redacted too, which costs nothing.
+    let authority_len = text[start..].find(['?', '#']).unwrap_or(text.len() - start);
+    let authority = &text[start..start + authority_len];
+    authority.rfind('@').map_or_else(
+        || text.to_owned(),
+        |at| format!("{}***{}", &text[..start], &text[start + at..]),
+    )
+}
+
 /// Parses and checks the URL after `reverse:` or `upstream:`.
 fn parse_url(
     mode: &'static str,
@@ -148,9 +168,11 @@ fn parse_url(
     if given.is_empty() {
         return Err(ModeError::MissingUrl { mode, form });
     }
+    // bn-24i0: messages echo the string with any credential redacted.
+    let shown = redact_userinfo(given);
     let url = Url::parse(given).map_err(|e| ModeError::BadUrl {
         mode,
-        given: given.to_owned(),
+        given: shown.clone(),
         why: e.to_string(),
         form,
     })?;
@@ -165,7 +187,7 @@ fn parse_url(
     if url.host_str().is_none_or(str::is_empty) || url.port_or_known_default().is_none() {
         return Err(ModeError::NoHost {
             mode,
-            given: given.to_owned(),
+            given: shown,
             form,
         });
     }
@@ -185,7 +207,7 @@ fn parse_url(
     extra.map_or(Ok(url), |extra| {
         Err(ModeError::Extra {
             mode,
-            given: given.to_owned(),
+            given: shown,
             extra,
             form,
         })
@@ -204,7 +226,7 @@ impl FromStr for Mode {
         match (word, rest) {
             ("regular", None) => Ok(Self::Regular),
             ("regular", Some(rest)) => Err(ModeError::UnexpectedUrl {
-                given: rest.to_owned(),
+                given: redact_userinfo(rest),
             }),
             ("reverse", rest) => Ok(Self::Reverse {
                 target: parse_url(
@@ -225,7 +247,7 @@ impl FromStr for Mode {
                 )?,
             }),
             _ => Err(ModeError::UnknownMode {
-                given: text.to_owned(),
+                given: redact_userinfo(text),
             }),
         }
     }
@@ -324,6 +346,29 @@ mod tests {
             let err = parse(text).expect_err(text);
             assert!(err.to_string().contains(must_say), "{text}: {err}");
         }
+    }
+
+    /// bn-24i0: a credential written into a mode string is never echoed.
+    #[test]
+    fn no_refusal_echoes_a_credential() {
+        for text in [
+            "upstream:http://alice:hunter2-marker@corp:3128",
+            "upstream:http://hunter2-marker@corp:3128/x",
+            "reverse:https://u:hunter2-marker@t/",
+            "upstreem:http://u:hunter2-marker@corp",
+            "regular:http://u:hunter2-marker@corp",
+            "upstream:http://u:hunter2-marker@corp:99999",
+        ] {
+            let message = parse(text).expect_err(text).to_string();
+            assert!(!message.contains("hunter2"), "{text}: {message}");
+        }
+        assert_eq!(
+            redact_userinfo("http://a:b@h:1/p?q=@x"),
+            "http://***@h:1/p?q=@x"
+        );
+        assert_eq!(redact_userinfo("http://u:pa/ss@h:1"), "http://***@h:1");
+        assert_eq!(redact_userinfo("http://h:1/x"), "http://h:1/x");
+        assert_eq!(redact_userinfo("no url"), "no url");
     }
 
     #[test]

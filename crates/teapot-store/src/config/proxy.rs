@@ -449,7 +449,8 @@ impl Proxy {
             None => defaults.mode,
             Some(text) => text.parse::<Mode>().map_err(|e| ProxyConfigError {
                 key: "mode",
-                value: text.to_owned(),
+                // bn-24i0: a credential written into the URL is not echoed.
+                value: teapot_core::mode::redact_userinfo(text),
                 range: EXPECTED_FORMS,
                 detail: Some(e.to_string()),
             })?,

@@ -635,6 +635,10 @@ pub enum EngineError {
     /// does not resolve, or it is teapot's own listener (bn-arg6).
     #[error(transparent)]
     Reverse(#[from] crate::modes::reverse::StartRefused),
+    /// Upstream mode cannot start: the proxy is not permitted, loops, does
+    /// not resolve, or its credentials are unusable (bn-24i0).
+    #[error(transparent)]
+    UpstreamProxy(#[from] crate::upstream::proxy::ProxyStartError),
     /// The runtime could not be built, or its reactor is the fallback.
     #[error(transparent)]
     Runtime(#[from] RuntimeError),
@@ -956,6 +960,17 @@ pub fn run(
     if let Some(route) = &reverse {
         crate::modes::reverse::refuse_own_listener(route, &reverse_addrs, bound.addr)?;
     }
+    // bn-24i0: upstream mode: the proxy is resolved, checked by the gate and
+    // against this listener, and pinned; a proxy the pass does not permit, or
+    // one that is this listener, stops the start with the fix
+    // (`crate::upstream::proxy`).
+    let upstream = crate::upstream::proxy::at_start(
+        &proxy.mode,
+        &env,
+        &config.section::<Hosts>()?,
+        &gate,
+        bound.addr,
+    )?;
 
     // 10. Signals.
     let signals = if handle_signals {
@@ -1024,6 +1039,8 @@ pub fn run(
         proxy: &proxy,
         enforced: enforced.is_some() || policy_enforce,
         insecure,
+        // bn-24i0: the same upstream proxy hop as the relay's.
+        upstream: upstream.as_ref(),
     });
     // bn-1he: the intercept queue (`crate::intercept`).
     // `[intercept]` was checked when the file was read.
@@ -1280,6 +1297,7 @@ pub fn run(
         shared: Some(own_listeners),
         // M4 (notes/m4-layout.md): relay parts, one slot per bone.
         // bn-24i0: the upstream proxy every upstream connection dials (`crate::upstream::proxy`).
+        upstream,
         ..RelayParts::new(Arc::clone(&conn_gate), vec![bound.addr])
     };
     let conn_ctx = Arc::new(

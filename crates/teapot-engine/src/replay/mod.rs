@@ -851,6 +851,9 @@ pub struct EngineStart<'a> {
     pub enforced: bool,
     /// `proxy start --insecure`.
     pub insecure: bool,
+    /// bn-24i0: the upstream proxy (upstream mode), the same hop as the
+    /// relay's, so every request teapot originates goes through it.
+    pub upstream: Option<&'a crate::upstream::proxy::UpstreamProxy>,
 }
 
 /// The engine's start-up step (`engine.rs`): the engine's replay client.
@@ -887,6 +890,7 @@ pub fn start(parts: &EngineStart<'_>) -> EngineReplay {
             crate::tls::verify::InsecurePolicy::strict()
         },
         shared: Some(parts.listeners.clone()),
+        upstream: parts.upstream.cloned(),
         ..RelayParts::new(Arc::new(parts.gate.clone()), Vec::new())
     }
     .connector(

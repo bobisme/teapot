@@ -19,8 +19,8 @@
 //! the method a narrowing pass edit (M2, bn-5kc) calls. [`Pool::flush`] and
 //! [`Pool::flush_where`] are for the gate when the pass changes.
 //!
-//! Upstream proxies (plan 6.3) are not in M1; when they come, the proxy goes
-//! into the key.
+//! Upstream proxies (plan 6.3, bn-24i0): the proxy address a tunnel goes
+//! through is part of the key ([`PoolKey::proxy`]).
 //!
 //! # Retrying on a fresh connection
 //!
@@ -79,6 +79,24 @@ pub struct PoolKey {
     pub destination: Option<String>,
     /// TLS parameters; `None` for plain HTTP.
     pub tls: Option<TlsParams>,
+    /// bn-24i0: the upstream proxy the tunnel goes through (upstream mode,
+    /// `super::proxy`); `None` for a direct connection. A tunnel serves only
+    /// the target it was opened for (`addr` above, the address named in
+    /// `CONNECT`), so two targets through one proxy are two keys.
+    pub proxy: Option<ProxyHop>,
+}
+
+/// bn-24i0: the proxy hop of a pooled tunnel.
+///
+/// The proxy address it goes through and the proxy's name, as the gate
+/// judged them, so a narrowing pass edit judges them again
+/// (`crate::gate::Gate::pool_key_allowed`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ProxyHop {
+    /// The proxy address the tunnel was opened through.
+    pub addr: SocketAddr,
+    /// The proxy's name, when it was given by name.
+    pub name: Option<CanonicalName>,
 }
 
 impl PoolKey {
@@ -92,6 +110,10 @@ impl PoolKey {
                 let ip = ip.to_canonical();
                 self.addr.ip() == ip
                     || matches!(&self.host, WireHost::Address(a) if a.to_canonical() == ip)
+                    || self
+                        .proxy
+                        .as_ref()
+                        .is_some_and(|p| p.addr.ip().to_canonical() == ip)
             }
         }
     }

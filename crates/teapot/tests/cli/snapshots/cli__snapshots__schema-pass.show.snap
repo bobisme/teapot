@@ -126,6 +126,45 @@ expression: pretty(schema)
   "name": "pass.show",
   "result": {
     "$defs": {
+      "AddressVerdict": {
+        "description": "What the gate says about one resolved address.",
+        "properties": {
+          "address": {
+            "description": "The address and port asked about.",
+            "type": "string"
+          },
+          "allowed": {
+            "description": "Whether the gate would let a connection to it through.",
+            "type": "boolean"
+          },
+          "code": {
+            "description": "The refusal code (hallpass's, verbatim), when it is refused.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "destination": {
+            "description": "The pass destination that allows it, when one does.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "The refusal in words, with the address, the rule and the fix.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "address",
+          "allowed"
+        ],
+        "type": "object"
+      },
       "Advice": {
         "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
         "properties": {
@@ -572,6 +611,17 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "upstream_proxy": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/UpstreamProxyInfo"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "bn-24i0: the upstream proxy, when the listener mode (the running\nengine's, else the next start's) is `upstream:`; absent otherwise."
+          },
           "valid_from": {
             "description": "Window start.",
             "type": [
@@ -605,6 +655,52 @@ expression: pretty(schema)
           "off_pass",
           "enforcement",
           "lock"
+        ],
+        "type": "object"
+      },
+      "UpstreamProxyInfo": {
+        "description": "bn-24i0: the upstream proxy as the gate sees it, and what is still\nchecked behind it.",
+        "properties": {
+          "addresses": {
+            "description": "Each of the proxy's addresses and the gate's answer: with a pass\nattached the proxy's own address must be permitted like any\ndestination.",
+            "items": {
+              "$ref": "#/$defs/AddressVerdict"
+            },
+            "type": "array"
+          },
+          "checked": {
+            "description": "What teapot still checks behind the proxy, in words.",
+            "type": "string"
+          },
+          "credentials": {
+            "description": "Whether `TEAPOT_UPSTREAM_PROXY_AUTH` is set in this process's\nenvironment (the value is never shown).",
+            "type": "boolean"
+          },
+          "not_checked": {
+            "description": "What playpen (and teapot) can no longer see, in words.",
+            "type": "string"
+          },
+          "proxy": {
+            "description": "`http://host:port` (never credentials).",
+            "type": "string"
+          },
+          "resolved_by": {
+            "description": "Where its addresses came from: `literal`, `pinned` or `system`.",
+            "type": "string"
+          },
+          "usable": {
+            "description": "Whether the engine can use it: some address is permitted and none is\nteapot's own listener. When false the engine does not start in this\nmode (exit 4).",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "proxy",
+          "resolved_by",
+          "addresses",
+          "usable",
+          "credentials",
+          "checked",
+          "not_checked"
         ],
         "type": "object"
       }

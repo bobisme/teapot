@@ -28,7 +28,7 @@
 //! | Command | Refused while locked |
 //! |---|---|
 //! | `pass attach`, `pass detach` | always |
-//! | `config set`, `config unset` | when the key is in a locked section ([`LOCKED_SECTIONS`]: `pass`): the whole table, or any setting the section has |
+//! | `config set`, `config unset` | when the key is in a locked section ([`LOCKED_SECTIONS`]: `pass`): the whole table, or any setting the section has; or a locked setting ([`LOCKED_KEYS`]: `proxy.mode`, bn-24i0) or the whole section that holds it |
 //! | `config reload` | when `config.toml` now holds other `pass.*` values than the engine started with |
 //! | `scripts trust` | every form but `--dry-run` (which records nothing), so `--follow` too |
 //! | `lua eval` | unless the engine was started with `--allow-eval` |
@@ -116,6 +116,14 @@ const MARKER_MAX: u64 = 64 * 1024;
 /// Sections of `config.toml` whose every setting is locked.
 pub const LOCKED_SECTIONS: &[&str] = &["pass"];
 
+/// Single settings of other sections that are locked, `section.setting`.
+///
+/// bn-24i0: `proxy.mode` decides where all traffic goes (upstream mode
+/// makes the proxy a destination the pass must permit), so changing it is a
+/// policy change. `config set|unset` of the whole section that holds one is
+/// refused too.
+pub const LOCKED_KEYS: &[&str] = &["proxy.mode"];
+
 /// What the lock is not, for `pass show` and `proxy status`.
 pub const NOT_CONTAINMENT: &str = "the lock stops the policy changing through teapot's own \
      commands; it is not containment: a process sharing your shell can edit files, restart \
@@ -172,8 +180,16 @@ impl Locked {
 pub const LOCKED: &[Locked] = &[
     Locked::new("pass.attach", Rule::Always, "pass attach"),
     Locked::new("pass.detach", Rule::Always, "pass detach"),
-    Locked::new("config.set", Rule::PolicyKey, "config set pass.*"),
-    Locked::new("config.unset", Rule::PolicyKey, "config unset pass.*"),
+    Locked::new(
+        "config.set",
+        Rule::PolicyKey,
+        "config set pass.* or proxy.mode",
+    ),
+    Locked::new(
+        "config.unset",
+        Rule::PolicyKey,
+        "config unset pass.* or proxy.mode",
+    ),
     Locked::new(
         "config.reload",
         Rule::PolicyKeysChanged,
@@ -203,6 +219,11 @@ pub const LOCKED: &[Locked] = &[
     // bn-ouw4: `config set proxy.mode` and `proxy start --mode`, if the bone
     // decides a mode change widens what the proxy reaches (upstream mode
     // still needs the proxy's address on the pass; say which in the report).
+    // bn-24i0 (lead default, decided): `config set|unset proxy.mode` is
+    // locked through `LOCKED_KEYS` (the `config.set`/`config.unset` lines
+    // above, `Rule::PolicyKey`). `proxy start --mode` needs no line: while a
+    // locked engine runs, a start with another mode is refused already, and
+    // a new start is the stop-and-start path.
 ];
 
 /// Mutating commands in the policy nouns that the lock deliberately lets
@@ -587,7 +608,11 @@ impl PolicyLock {
                 Vec::new()
             },
             locked_keys: if locked {
-                LOCKED_SECTIONS.iter().map(|s| format!("{s}.*")).collect()
+                LOCKED_SECTIONS
+                    .iter()
+                    .map(|s| format!("{s}.*"))
+                    .chain(LOCKED_KEYS.iter().map(|k| (*k).to_owned()))
+                    .collect()
             } else {
                 Vec::new()
             },
@@ -789,6 +814,13 @@ pub const fn offline_middleware(project: Option<PathBuf>) -> PolicyLockMiddlewar
 pub fn locked_key(key: &str) -> Option<String> {
     let parts: Vec<String> = key.split('.').map(fold).filter(|p| !p.is_empty()).collect();
     let (section, rest) = parts.split_first()?;
+    // bn-24i0: a single locked setting ([`LOCKED_KEYS`]), or its whole section.
+    if let Some(locked) = LOCKED_KEYS.iter().find(|k| {
+        k.split_once('.')
+            .is_some_and(|(s, setting)| s == section && rest.first().is_none_or(|r| r == setting))
+    }) {
+        return Some((*locked).to_owned());
+    }
     if !LOCKED_SECTIONS.contains(&section.as_str()) {
         return None;
     }

@@ -237,11 +237,13 @@ impl SendError {
     pub(super) fn connect(error: &ConnectError) -> Self {
         let message = hallpass::display_safe(&error.to_string()).into_owned();
         match &error.kind {
-            ConnectErrorKind::Refused { .. } => {
+            // bn-24i0: a refused upstream proxy address is a refusal too.
+            ConnectErrorKind::Refused { .. } | ConnectErrorKind::ProxyRefused { .. } => {
                 let code = error
                     .record
                     .candidates
                     .iter()
+                    .chain(error.record.via.iter().flat_map(|v| v.candidates.iter()))
                     .find_map(|c| match &c.admission {
                         Admission::Refuse { code, .. } => Some(static_code(code)),
                         Admission::Allow { .. } => None,
