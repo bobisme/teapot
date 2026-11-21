@@ -140,8 +140,10 @@ pub enum OpRequest {
     FlowsList {
         /// The filter text (M1 filter language).
         filter: String,
-        /// At most this many rows (default 1,000).
+        /// At most this many rows (default 1,000, at most 10,000).
         limit: u32,
+        /// Start after this cursor (a `next` an earlier list gave).
+        after: Option<String>,
     },
     /// `t.flows.get(id)` (bn-2ps4).
     FlowsGet {
@@ -194,8 +196,11 @@ pub enum OpValue {
     Flows {
         /// The rows.
         flows: Vec<FlowSnapshot>,
-        /// True when more matched than the limit.
+        /// True when more matched than the limit, or a scan limit stopped
+        /// the query early.
         cut: bool,
+        /// Where to continue when `cut` (the CLI's `--after`).
+        next: Option<String>,
     },
 }
 
