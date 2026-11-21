@@ -590,6 +590,30 @@ expression: pretty(&listing)
       "summary": "List the attached TUIs and what each has selected"
     },
     {
+      "command": "scripts list",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "scripts.list",
+      "streaming": false,
+      "summary": "List the scripts, where they are from, and whether they run"
+    },
+    {
+      "command": "scripts reload",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "scripts.reload",
+      "streaming": false,
+      "summary": "Find the scripts again and load the new revisions"
+    },
+    {
+      "command": "scripts run",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "scripts.run",
+      "streaming": false,
+      "summary": "Run a Lua file once in the running engine and print what it returns"
+    },
+    {
       "command": "scripts check",
       "destructive": 1,
       "effect": "read-only",

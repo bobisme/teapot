@@ -180,6 +180,14 @@ impl Lua {
     }
 }
 
+/// The next id for a job of the check state: unique in the process, so jobs
+/// of `scripts run`, `lua eval` and script commands never share one.
+#[must_use]
+pub fn next_job_id() -> JobId {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    JobId(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
 /// Starts the check thread with `t` installed as `require("teapot")`.
 fn start_check(limits: Limits, runner: Arc<dyn OpRunner>) -> Option<CheckHost> {
     match CheckHost::start(

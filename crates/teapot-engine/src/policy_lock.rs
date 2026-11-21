@@ -122,6 +122,10 @@ pub enum Rule {
     PolicyKey,
     /// When `config.toml` holds other locked values than at start.
     PolicyKeysChanged,
+    /// The command's handler decides: the middleware does not know what the
+    /// command's argument means for the engine (`scripts run`: a file
+    /// outside the engine's script directories, bn-3j1u).
+    InHandler,
 }
 
 /// One entry of [`LOCKED`].
@@ -171,6 +175,11 @@ pub const LOCKED: &[Locked] = &[
     // (`scripts.trust` and `lua.eval` are above since M1.)
     // bn-1s43: scripts trust --follow (refused while locked; a flag of scripts.trust).
     // bn-3j1u: scripts run of a file outside the script directories (refused while locked).
+    Locked::new(
+        "scripts.run",
+        Rule::InHandler,
+        "scripts run of a file outside the script directories",
+    ),
 ];
 
 /// Mutating commands in the policy nouns that the lock deliberately lets
@@ -317,7 +326,11 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
     ),
     // bn-1nb: clients (provisional).
     // M3 (notes/m3-layout.md): each bone adds its lines directly under its own slot.
-    // bn-3j1u: scripts reload|run.
+    // bn-3j1u: scripts reload (`scripts run` is in LOCKED).
+    (
+        "scripts.reload",
+        "loads the scripts the user and the project keep in their script directories; a project script runs only at an approved digest, and approving is locked",
+    ),
     // bn-2wv9: scripts new.
     // bn-1s43: scripts untrust (it only narrows).
     // bn-6keo: script commands (how a dynamic command is classified).
@@ -463,6 +476,23 @@ impl PolicyLock {
     #[must_use]
     pub fn is_locked(&self) -> bool {
         !self.inner.reasons.is_empty()
+    }
+
+    /// `scripts run` of a file outside the script directories (bn-3j1u): the
+    /// file would run unreviewed, so it is refused while the policy is
+    /// locked. The handler calls it; it knows which files are outside.
+    ///
+    /// # Errors
+    ///
+    /// [`PolicyLockError::OutsideScripts`] when the policy is locked.
+    pub fn refuse_outside_script(&self) -> Result<(), PolicyLockError> {
+        if self.is_locked() {
+            Err(PolicyLockError::OutsideScripts {
+                why: describe(&self.inner.reasons),
+            })
+        } else {
+            Ok(())
+        }
     }
 
     /// Why it is locked.
@@ -804,6 +834,16 @@ pub enum PolicyLockError {
         /// Why the policy is locked.
         why: String,
     },
+    /// `scripts run` of a file outside the script directories.
+    #[error(
+        "teapot scripts run of a file outside the script directories is refused while the \
+         policy is locked ({why}); put the file in .teapot/scripts/ and approve it with \
+         `scripts trust`, or stop the engine and start it again"
+    )]
+    OutsideScripts {
+        /// Why the policy is locked.
+        why: String,
+    },
     /// Whether a locked engine runs could not be told.
     #[error(
         "cannot tell whether a locked engine runs for this project ({0}), so this policy \
@@ -923,6 +963,7 @@ fn check(locked: &Locked, invocation: &Invocation<'_>, f: &InForce) -> Result<()
                 })
             })
         }
+        Rule::InHandler => Ok(()),
         Rule::PolicyKeysChanged => {
             let changed = changed_keys(&f.start, &f.project);
             if changed.is_empty() {

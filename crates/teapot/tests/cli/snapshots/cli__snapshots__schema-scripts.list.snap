@@ -1,0 +1,299 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "ScriptsListArgs": {
+        "description": "Arguments of `teapot scripts list`: none.",
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/ScriptsListArgs"
+  },
+  "command": "scripts list",
+  "destructive": 1,
+  "effect": "read-only",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "description": "The command that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "scripts.list",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ScriptRow": {
+        "description": "One script, as `scripts list` and `scripts reload` show it.",
+        "properties": {
+          "commands": {
+            "description": "The commands it registered (dotted names).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "error": {
+            "description": "Why it is not running, or why its last load failed, as\n`file:line: message` (`name:line:` for a bundled script). It may\nquote data, so it is escaped like captured text.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error_kind": {
+            "description": "The kind of the error (`syntax`, `runtime`, `load`, ...).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error_line": {
+            "description": "The line of the error in `error_file`, when Lua gave one.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "file": {
+            "description": "The file; null for a bundled script.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "generation": {
+            "description": "The generation of the loaded set that this row comes from; null when\nnothing is loaded (offline).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "hooks": {
+            "description": "The hooks it registered, such as `request` or `response (line 12)`\nwith the filter when it has one. Empty when nothing of it runs.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "name": {
+            "description": "The file stem; unique among the scripts that run.",
+            "type": "string"
+          },
+          "note": {
+            "description": "One line that explains the state when the state alone does not\n(`no engine is running`, `its digest is not approved`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "overridden_by": {
+            "description": "For `overridden`: the place of the script that runs instead.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "previous_running": {
+            "description": "After a failed reload: the previous revision of the script goes on\nrunning (its hooks and commands are the ones listed).",
+            "type": "boolean"
+          },
+          "source": {
+            "description": "Where it was found: `bundled`, `user` (`~/.config/teapot/scripts/`)\nor `project` (`.teapot/scripts/`).",
+            "type": "string"
+          },
+          "state": {
+            "description": "`running`, `error`, `untrusted`, `overridden` or `not-loaded`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "source",
+          "state",
+          "hooks",
+          "commands",
+          "previous_running"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "scripts": {
+        "items": {
+          "$ref": "#/$defs/ScriptRow"
+        },
+        "type": "array"
+      }
+    },
+    "required": [
+      "scripts",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "List the scripts, where they are from, and whether they run"
+}

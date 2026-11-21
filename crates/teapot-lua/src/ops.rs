@@ -70,10 +70,15 @@ pub enum JobKind {
     },
     /// `teapot scripts run FILE` (bn-3j1u).
     RunFile {
-        /// The file.
+        /// The file; its stem names the script (chunk name, `script:<name>`
+        /// tags).
         path: PathBuf,
-        /// Its arguments.
-        args: Vec<String>,
+        /// Its arguments, given to the chunk as `...`.
+        args: Box<[String]>,
+        /// The bytes the engine checked (a project file's digest was
+        /// approved at these bytes) and that run: the file is not read
+        /// again.
+        source: Box<[u8]>,
     },
 }
 

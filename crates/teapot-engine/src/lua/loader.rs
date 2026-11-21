@@ -178,6 +178,10 @@ pub enum LoadError {
     /// [`super::Lua::load_scripts`].
     #[error("the scripts were never loaded in this engine")]
     NeverLoaded,
+    /// The directory scan did not finish (no thread, or it took longer
+    /// than [`STEP_BOUND`]).
+    #[error("the script directories could not be read in time; try again")]
+    Discovery,
     /// A state did not take or finish the commit; the previous set runs.
     #[error("the Lua {state} state did not commit the new scripts: {why}")]
     Commit {
@@ -261,6 +265,31 @@ impl super::Lua {
             .unwrap_or_else(PoisonError::into_inner) = trust;
     }
 
+    /// Where the scripts are looked for, once the first load has been
+    /// asked for (`scripts run` tells a file inside them from one outside).
+    #[must_use]
+    pub fn script_dirs(&self) -> Option<ScriptDirs> {
+        self.scripts
+            .dirs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Whether the trust check approves `file` (a project script's digest
+    /// is approved; `scripts run` asks before it runs one).
+    #[must_use]
+    pub fn script_trusted(&self, file: &ScriptFile) -> bool {
+        let trust = Arc::clone(
+            &self
+                .scripts
+                .trust
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        trust(file)
+    }
+
     /// The first load (start-up): remembers `dirs` for later reloads, then
     /// loads as [`Self::reload_scripts`] does.
     ///
@@ -315,11 +344,16 @@ impl super::Lua {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
         );
-        let found = loader::discover(&Places {
+        // Reads the directories and every file in them: not on an async
+        // worker (bn-3j1u).
+        let places = Places {
             bundled: bundled::ALL,
             user: dirs.user,
             project: dirs.project,
-        });
+        };
+        let found = off_worker(cx, move || loader::discover(&places))
+            .await
+            .ok_or(LoadError::Discovery)?;
         let previous = self.scripts.current();
         let generation = previous.generation.next();
 
@@ -448,6 +482,28 @@ impl super::Lua {
                 None
             }
         }
+    }
+}
+
+/// Runs `work` on a thread of its own and awaits its answer.
+///
+/// For file system work that must not hold an async worker. Waits at most
+/// [`STEP_BOUND`]; `None` when no thread could be made or the work took longer (its thread
+/// finishes alone).
+pub async fn off_worker<T: Send + 'static>(
+    cx: &Cx,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, mut rx) = oneshot::channel::<T>();
+    std::thread::Builder::new()
+        .name("teapot-scripts-fs".to_owned())
+        .spawn(move || {
+            let _ = tx.send_blocking(work());
+        })
+        .ok()?;
+    match timeout(cx.now(), STEP_BOUND, rx.recv(cx)).await {
+        Ok(Ok(value)) => Some(value),
+        _ => None,
     }
 }
 

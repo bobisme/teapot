@@ -39,12 +39,14 @@ use budget::Budget;
 
 use std::collections::HashMap;
 use std::fmt;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use mlua::chunk::ChunkMode;
 use mlua::thread::ThreadStatus;
 use mlua::{AnyUserData, Function, Lua, LuaSerdeExt, MultiValue, Table, Thread, UserData, Value};
 
@@ -618,11 +620,37 @@ fn resolve(lua: &Lua, kind: &JobKind) -> Result<Function, Resolve> {
             .into_function()
             .map_err(Resolve::Lua),
         // bn-6keo: `JobKind::Command`, the function `t.command` registered.
-        // bn-3j1u: `JobKind::RunFile`, the file's chunk with its arguments.
+        JobKind::RunFile { path, args, source } => run_file(lua, path, args, source),
         other => Err(Resolve::Unavailable(format!(
             "this kind of job is not available yet: {other:?}"
         ))),
     }
+}
+
+/// Runs the file's chunk with `args` as its `...` (bn-3j1u). The chunk
+/// runs in the state's globals, so `require("teapot")` gives it `t`; its
+/// name is the file's stem, so errors read `name:line: message`.
+fn run_file(lua: &Lua, path: &Path, args: &[String], source: &[u8]) -> Result<Function, Resolve> {
+    /// A function that calls the chunk with the arguments in the
+    /// coroutine itself (a Rust callback could not yield).
+    const CALL: &str = "local f, args = ... return function() return f(table.unpack(args)) end";
+    let stem = path.file_stem().map_or_else(
+        || EVAL_NAME.to_owned(),
+        |s| s.to_string_lossy().into_owned(),
+    );
+    let chunk = lua
+        .load(source)
+        .set_name(format!("={stem}"))
+        .set_mode(ChunkMode::Text)
+        .into_function()
+        .map_err(Resolve::Lua)?;
+    let table = lua
+        .create_sequence_from(args.iter().map(String::as_str))
+        .map_err(Resolve::Lua)?;
+    lua.load(CALL)
+        .set_name("=run")
+        .call::<Function>((chunk, table))
+        .map_err(Resolve::Lua)
 }
 
 /// A [`ScriptError`] of `script` from a Lua error: the kind from the error,

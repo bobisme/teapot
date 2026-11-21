@@ -9,3 +9,12 @@ Extend teapot with Lua scripts
 
 2. Check a script for syntax and API mistakes without running it (safe on an untrusted script)
    teapot scripts check
+
+3. See what is loaded and what failed
+   teapot scripts list
+
+4. After an edit, load the new revision
+   teapot scripts reload
+
+5. Try a file once against the running engine
+   teapot scripts run ./probe.lua
