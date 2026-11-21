@@ -132,6 +132,13 @@ struct CsrfRow {
     value: String,
     source: String,
     seen_at: i64,
+    /// bn-1143: the source page (empty when unknown); absent in rows
+    /// written before it.
+    #[serde(default)]
+    url: String,
+    /// bn-1143: handed to a send and not given again since.
+    #[serde(default)]
+    spent: bool,
 }
 
 fn to_ns(at: OffsetDateTime) -> Result<i64> {
@@ -200,6 +207,8 @@ fn encode(session: &Session) -> Result<Encoded> {
                     value: token.value.expose_secret().to_owned(),
                     source: token.source.clone(),
                     seen_at: to_ns(token.seen_at)?,
+                    url: token.url.clone(),
+                    spent: token.spent,
                 },
             ))
         })
@@ -342,6 +351,8 @@ impl Raw {
                 value: Secret::new(row.value),
                 source: row.source,
                 seen_at: self.time("csrf", row.seen_at)?,
+                url: row.url,
+                spent: row.spent,
             };
             state
                 .set(&name, token)

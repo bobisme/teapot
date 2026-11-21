@@ -119,6 +119,15 @@ impl Stage for SessionStage {
             let target = registry::target_of(edit.request()).to_vec();
             let destination = destination.clone();
             sessions.learn(name, &target, edit.response(), &destination);
+            // bn-1143: CSRF tokens in the response head (no body here).
+            super::csrf::learn(
+                sessions,
+                name,
+                edit.request(),
+                edit.response(),
+                &[],
+                &destination,
+            );
         }
         StageOutcome::Continue
     }

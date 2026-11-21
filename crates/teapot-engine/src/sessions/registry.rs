@@ -21,7 +21,7 @@ use std::thread::JoinHandle;
 
 use teapot_core::cookie::{Cookie, CookieRequest, Jar};
 use teapot_core::flow::{Destination, Headers, Request, Response, Scheme};
-use teapot_core::session::{Secret, Session, SessionName, SessionRef};
+use teapot_core::session::{CsrfState, Secret, Session, SessionName, SessionRef};
 use teapot_store::budget::CaptureHandle;
 use time::OffsetDateTime;
 
@@ -117,6 +117,25 @@ pub trait Persist: Send + Sync {
         last_used: Option<OffsetDateTime>,
     ) -> Result<bool, String>;
 
+    /// bn-1143: [`Persist::learned`], and with `csrf` the session's CSRF
+    /// tokens written whole in the same transaction (tokens are only ever
+    /// changed by sends, so the whole set is the newest). The default
+    /// writes the cookies only.
+    ///
+    /// # Errors
+    ///
+    /// As [`Persist::save`].
+    fn learned_with_csrf(
+        &self,
+        name: &SessionName,
+        changes: &[JarChange],
+        csrf: Option<&CsrfState>,
+        last_used: Option<OffsetDateTime>,
+    ) -> Result<bool, String> {
+        let _ = csrf;
+        self.learned(name, changes, last_used)
+    }
+
     /// Removes `name`'s row (`teapot_store::sessions::remove`).
     ///
     /// # Errors
@@ -194,12 +213,26 @@ impl Persist for WriterPersist {
         changes: &[JarChange],
         last_used: Option<OffsetDateTime>,
     ) -> Result<bool, String> {
+        self.learned_with_csrf(name, changes, None, last_used)
+    }
+
+    fn learned_with_csrf(
+        &self,
+        name: &SessionName,
+        changes: &[JarChange],
+        csrf: Option<&CsrfState>,
+        last_used: Option<OffsetDateTime>,
+    ) -> Result<bool, String> {
         let name = name.clone();
         let changes = changes.to_vec();
+        let csrf = csrf.cloned();
         self.capture
             .run_on_writer(move |conn, _, _, _| {
                 teapot_store::sessions::update(conn, &name, |row| {
                     row.jar = merge_jar(&row.jar, &changes);
+                    if let Some(csrf) = csrf {
+                        row.csrf = csrf;
+                    }
                     if last_used > row.last_used_at {
                         row.last_used_at = last_used;
                     }
@@ -283,6 +316,8 @@ struct Entry {
     /// A whole-session write waits ([`Sessions::insert`] or
     /// [`Sessions::update`]); `Some(true)` adds the row.
     whole: Option<bool>,
+    /// bn-1143: the CSRF tokens changed since they were last written.
+    csrf: bool,
 }
 
 impl Entry {
@@ -294,6 +329,7 @@ impl Entry {
             touched: false,
             pending: BTreeMap::new(),
             whole: None,
+            csrf: false,
         }
     }
 
@@ -307,10 +343,16 @@ impl Entry {
 
     /// Puts back changes taken for a write that failed, under any made
     /// since (newer wins).
-    fn restore(&mut self, taken: BTreeMap<CookieKey, Option<Cookie>>, whole: Option<bool>) {
+    fn restore(
+        &mut self,
+        taken: BTreeMap<CookieKey, Option<Cookie>>,
+        whole: Option<bool>,
+        csrf: bool,
+    ) {
         for (key, cookie) in taken {
             self.pending.entry(key).or_insert(cookie);
         }
+        self.csrf |= csrf;
         if let Some(create) = whole {
             self.whole = Some(create || self.whole == Some(true));
         }
@@ -326,6 +368,8 @@ enum Write {
     Learned {
         name: SessionName,
         changes: Vec<JarChange>,
+        /// bn-1143: the CSRF tokens, when they changed.
+        csrf: Option<CsrfState>,
         last_used: Option<OffsetDateTime>,
     },
 }
@@ -345,6 +389,7 @@ struct Taken {
     version: u64,
     pending: BTreeMap<CookieKey, Option<Cookie>>,
     whole: Option<bool>,
+    csrf: bool,
 }
 
 #[derive(Default)]
@@ -396,6 +441,9 @@ struct Inner {
     /// The number of bound listeners, read without the lock by the stage
     /// for every relayed flow.
     bound: AtomicUsize,
+    /// bn-1143: one turn per session for the sends that carry a CSRF token
+    /// (`csrf.rs`, "One send at a time").
+    csrf_turns: Mutex<BTreeMap<SessionName, Arc<asupersync::sync::Mutex<()>>>>,
 }
 
 /// The engine's sessions (module docs). Clones share them.
@@ -441,6 +489,7 @@ impl Sessions {
                 wake: Condvar::new(),
                 flusher: Mutex::new(None),
                 bound: AtomicUsize::new(0),
+                csrf_turns: Mutex::new(BTreeMap::new()),
             }),
         }
     }
@@ -614,6 +663,10 @@ impl Sessions {
                 state.claim(&session);
                 if let Some(entry) = state.sessions.get_mut(name) {
                     session.jar = merge_jar(&session.jar, &entry.changes());
+                    // bn-1143: tokens learned and not written yet win too.
+                    if entry.csrf {
+                        session.csrf = entry.session.csrf.clone();
+                    }
                     if entry.session.last_used_at > session.last_used_at {
                         session.last_used_at = entry.session.last_used_at;
                     }
@@ -831,6 +884,50 @@ impl Sessions {
         report
     }
 
+    /// bn-1143: runs `edit` on `name` under the lock (pure and short; it
+    /// changes nothing but `csrf`) with the time now. When it says it
+    /// changed the tokens they are written behind the send path, as learned
+    /// cookies are. `None` when there is no such session.
+    pub(crate) fn csrf<T>(
+        &self,
+        name: &SessionName,
+        edit: impl FnOnce(&mut Session, OffsetDateTime) -> (T, bool),
+    ) -> Option<T> {
+        let now = self.now();
+        let mut state = self.lock();
+        let entry = state.sessions.get_mut(name)?;
+        let (out, changed) = edit(&mut entry.session, now);
+        if changed {
+            entry.csrf = true;
+            entry.session.updated_at = now;
+            entry.version += 1;
+            state.held = false;
+        }
+        drop(state);
+        if changed {
+            self.inner.wake.notify_all();
+        }
+        Some(out)
+    }
+
+    /// bn-1143: the turn of `name` that sends carrying a CSRF token take
+    /// one at a time. Turns of sessions no longer in memory and not held
+    /// are dropped here, so the map stays as small as the sessions.
+    pub(crate) fn csrf_turn(&self, name: &SessionName) -> Arc<asupersync::sync::Mutex<()>> {
+        let known: BTreeSet<SessionName> = self.lock().sessions.keys().cloned().collect();
+        let mut turns = self
+            .inner
+            .csrf_turns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        turns.retain(|n, turn| known.contains(n) || Arc::strong_count(turn) > 1);
+        Arc::clone(
+            turns
+                .entry(name.clone())
+                .or_insert_with(|| Arc::new(asupersync::sync::Mutex::new(()))),
+        )
+    }
+
     /// Writes every change made so far, on this thread.
     pub fn flush(&self) {
         self.write_pending(false);
@@ -888,6 +985,7 @@ impl Sessions {
                 e.touched = false;
                 let pending = std::mem::take(&mut e.pending);
                 let whole = e.whole.take();
+                let csrf = std::mem::take(&mut e.csrf);
                 let write = match whole {
                     Some(create) => Write::Whole {
                         session: Box::new(e.session.clone()),
@@ -896,6 +994,7 @@ impl Sessions {
                     None => Write::Learned {
                         name: e.session.name.clone(),
                         changes: changes_of(&pending),
+                        csrf: csrf.then(|| e.session.csrf.clone()),
                         last_used: e.session.last_used_at,
                     },
                 };
@@ -904,6 +1003,7 @@ impl Sessions {
                     version: e.version,
                     pending,
                     whole,
+                    csrf,
                 }
             })
             .collect()
@@ -952,8 +1052,9 @@ impl Sessions {
                 Write::Learned {
                     name,
                     changes,
+                    csrf,
                     last_used,
-                } => persist.learned(name, changes, *last_used),
+                } => persist.learned_with_csrf(name, changes, csrf.as_ref(), *last_used),
             };
             match result {
                 Ok(found) => {
@@ -982,7 +1083,7 @@ impl Sessions {
                         tracing::info!(session = %name, "sessions: the session's row is gone; it leaves memory");
                     }
                 }
-                None => entry.restore(item.pending, item.whole),
+                None => entry.restore(item.pending, item.whole, item.csrf),
             }
         }
         if !kept.is_empty() {
@@ -1010,7 +1111,7 @@ pub enum Refusal {
 }
 
 /// `http` or `https`.
-const fn scheme_word(scheme: Scheme) -> &'static str {
+pub(super) const fn scheme_word(scheme: Scheme) -> &'static str {
     match scheme {
         Scheme::Https => "https",
         _ => "http",
@@ -1018,7 +1119,7 @@ const fn scheme_word(scheme: Scheme) -> &'static str {
 }
 
 /// The destination's host as on the wire (an IPv6 address in brackets).
-fn origin_host(destination: &Destination) -> String {
+pub(super) fn origin_host(destination: &Destination) -> String {
     if destination.host.contains(':') {
         format!("[{}]", destination.host)
     } else {

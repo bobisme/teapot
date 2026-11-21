@@ -21,7 +21,7 @@ use teapot_testbed::endpoints::app::state;
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
-fn turn() -> MutexGuard<'static, ()> {
+pub fn turn() -> MutexGuard<'static, ()> {
     let g = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     state::reset();
     spa::set_offscope(None).expect("clear");

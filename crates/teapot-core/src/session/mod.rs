@@ -498,6 +498,13 @@ pub struct CsrfToken {
     pub source: String,
     /// When it was seen.
     pub seen_at: OffsetDateTime,
+    /// bn-1143: the page it was read from (no fragment, at most
+    /// `csrf::MAX_URL_LEN` bytes; empty when unknown or longer): what a
+    /// send fetches when it needs a fresh value.
+    pub url: String,
+    /// bn-1143: the value was handed to a send and no response gave it
+    /// again since (every value is treated as single-use, `csrf.rs`).
+    pub spent: bool,
 }
 
 /// CSRF tokens of a session: the latest value per token name (bn-1143
@@ -539,6 +546,9 @@ impl CsrfState {
         }
         if token.source.len() > MAX_TOKEN_NAME_LEN {
             return Err(bad("the source is longer than 256 bytes"));
+        }
+        if token.url.len() > csrf::MAX_URL_LEN {
+            return Err(bad("the source page URL is longer than 2 KiB"));
         }
         if token.value.len() > MAX_TOKEN_LEN {
             return Err(bad("the value is longer than 8 KiB"));
@@ -819,6 +829,8 @@ mod tests {
                     value: Secret::new(marker),
                     source: "form:csrf".to_owned(),
                     seen_at: datetime!(2026-01-01 0:00 UTC),
+                    url: String::new(),
+                    spent: false,
                 },
             )
             .expect("csrf");
