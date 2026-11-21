@@ -787,8 +787,24 @@ impl Gate {
     /// True when a pooled connection filed under `key` would still be
     /// admitted for its own target: used to drop pooled connections after a
     /// narrowing edit or a stop (`super::watch`).
+    ///
+    /// bn-24i0: a tunnel through an upstream proxy is allowed only while the
+    /// proxy's address is permitted too, whatever its target: judged by
+    /// [`Gate::probe_address`] as originated traffic with the proxy's name,
+    /// the same decision as the start check (`crate::upstream::proxy::check`)
+    /// and the connector's re-admission at every connect (`Admit`, which is
+    /// [`Gate::check_address`]: the same decision, counted).
     #[must_use]
     pub fn pool_key_allowed(&self, key: &PoolKey) -> bool {
+        if let Some(hop) = &key.proxy {
+            // Before `self.lock()` below: the probe takes the lock itself.
+            if self
+                .probe_address(hop.addr, None, hop.name.as_ref())
+                .is_err()
+            {
+                return false;
+            }
+        }
         let now = self.now();
         let state = self.lock();
         match &*state {
@@ -922,5 +938,87 @@ mod tests {
         assert_eq!(texts(&q), [Some("app.test"), None]);
         let q = questions(None, None).expect("q");
         assert_eq!(texts(&q), [None]);
+    }
+
+    /// A clock that always reads 2030-01-01 12:00 UTC.
+    #[derive(Debug)]
+    struct Noon;
+
+    impl crate::clock::Clock for Noon {
+        fn now_utc(&self) -> OffsetDateTime {
+            OffsetDateTime::from_unix_timestamp(1_893_499_200).expect("time")
+        }
+
+        fn monotonic(&self) -> std::time::Duration {
+            std::time::Duration::ZERO
+        }
+    }
+
+    /// A gate over a pass listing the app (192.0.2.10:80, by name) and, when
+    /// `with_proxy`, the proxy (192.0.2.80:3128, address only).
+    fn gate_listing(dir: &std::path::Path, with_proxy: bool) -> Gate {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut text = "format = 1\nid = \"pool-key\"\nname = \"pool key\"\n\n[approval]\n\
+             owner = \"Owner\"\nreference = \"unit\"\noperator = \"tester\"\n\
+             valid_from = \"2030-01-01T00:00:00Z\"\nvalid_until = \"2030-01-02T00:00:00Z\"\n\
+             revoked = false\n\n[[destination]]\nlabel = \"app\"\naddress = \"192.0.2.10\"\n\
+             protocol = \"tcp\"\nports = 80\nnames = [\"app.example.test\"]\n"
+            .to_owned();
+        if with_proxy {
+            text.push_str(
+                "\n[[destination]]\nlabel = \"corp-proxy\"\naddress = \"192.0.2.80\"\n\
+                 protocol = \"tcp\"\nports = 3128\n",
+            );
+        }
+        let path = dir.join(format!("p{with_proxy}.pass.toml"));
+        std::fs::write(&path, text).expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        Gate::bound(
+            hallpass::load(&path).expect("load"),
+            super::super::GateSettings::default(),
+            Arc::new(Noon),
+        )
+    }
+
+    /// bn-24i0: a pooled tunnel through an upstream proxy is kept only while
+    /// the proxy's own address is permitted, whatever its target.
+    #[test]
+    fn a_proxied_pool_key_needs_the_proxy_permitted_too() {
+        use crate::upstream::pool::ProxyHop;
+        use teapot_core::flow::connection::Scheme;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let key = |proxy: Option<(&str, Option<&str>)>| PoolKey {
+            scheme: Scheme::Http,
+            host: canonicalize_authority(b"app.example.test").expect("host"),
+            port: 80,
+            addr: "192.0.2.10:80".parse().expect("addr"),
+            destination: Some("app".to_owned()),
+            tls: None,
+            proxy: proxy.map(|(addr, n)| ProxyHop {
+                addr: addr.parse().expect("proxy addr"),
+                name: n.map(name),
+            }),
+        };
+        let listed = gate_listing(tmp.path(), true);
+        let unlisted = gate_listing(tmp.path(), false);
+        // A direct connection: the target alone decides.
+        assert!(listed.pool_key_allowed(&key(None)));
+        assert!(unlisted.pool_key_allowed(&key(None)));
+        // Through the proxy: its address must be on the pass too.
+        let through = key(Some(("192.0.2.80:3128", Some("corp-proxy.example.test"))));
+        assert!(listed.pool_key_allowed(&through));
+        assert!(!unlisted.pool_key_allowed(&through));
+        // The proxy's port is judged as well, and an address given alone.
+        assert!(!listed.pool_key_allowed(&key(Some(("192.0.2.80:8080", None)))));
+        assert!(listed.pool_key_allowed(&key(Some(("192.0.2.80:3128", None)))));
+        // The same decision as the start check and the per-connect one.
+        let proxy = "192.0.2.80:3128".parse().expect("addr");
+        let proxy_name = name("corp-proxy.example.test");
+        assert!(listed.probe_address(proxy, None, Some(&proxy_name)).is_ok());
+        assert!(
+            unlisted
+                .probe_address(proxy, None, Some(&proxy_name))
+                .is_err()
+        );
     }
 }

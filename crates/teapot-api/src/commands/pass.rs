@@ -329,6 +329,35 @@ pub struct PassReport {
     pub enforcement: EnforcementInfo,
     /// The policy lock.
     pub lock: LockReport,
+    /// bn-24i0: the upstream proxy, when the listener mode (the running
+    /// engine's, else the next start's) is `upstream:`; absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_proxy: Option<UpstreamProxyInfo>,
+}
+
+/// bn-24i0: the upstream proxy as the gate sees it, and what is still
+/// checked behind it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct UpstreamProxyInfo {
+    /// `http://host:port` (never credentials).
+    pub proxy: String,
+    /// Where its addresses came from: `literal`, `pinned` or `system`.
+    pub resolved_by: String,
+    /// Each of the proxy's addresses and the gate's answer: with a pass
+    /// attached the proxy's own address must be permitted like any
+    /// destination.
+    pub addresses: Vec<AddressVerdict>,
+    /// Whether the engine can use it: some address is permitted and none is
+    /// teapot's own listener. When false the engine does not start in this
+    /// mode (exit 4).
+    pub usable: bool,
+    /// Whether `TEAPOT_UPSTREAM_PROXY_AUTH` is set in this process's
+    /// environment (the value is never shown).
+    pub credentials: bool,
+    /// What teapot still checks behind the proxy, in words.
+    pub checked: String,
+    /// What playpen (and teapot) can no longer see, in words.
+    pub not_checked: String,
 }
 
 /// `teapot pass show`.
@@ -365,8 +394,12 @@ impl Command for PassShow {
          `left`, in a running engine `unused` is 0. An engine killed without a \
          clean stop (kill -9, a crash) notes nothing: the units it had in hand are \
          lost and show as spent (a block is at most a tenth of what is left, so \
-         under a ceiling of 20 units are drawn one at a time). Read-only; works \
-         with no engine running.",
+         under a ceiling of 20 units are drawn one at a time). In upstream mode \
+         (`--mode upstream:http://host:port`), `upstream_proxy` says that a proxy is in \
+         use, whether the pass permits the proxy's own address (it must, like any \
+         destination), and what playpen sees: only the proxy, not where it forwards; \
+         teapot still checks every target by name and address and asks the proxy for \
+         the checked address. Read-only; works with no engine running.",
     )
     .examples(&[
         Example::new("The pass and how it is applied", "teapot pass show"),
@@ -431,6 +464,11 @@ pub struct PassVerdict {
     /// `enforceable`.
     #[serde(default)]
     pub not_enforceable: Vec<String>,
+    /// bn-24i0: in upstream mode, the proxy the connection would go through
+    /// (asked for the first allowed address with `CONNECT`); absent
+    /// otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_proxy: Option<UpstreamProxyInfo>,
 }
 
 /// `teapot pass check <url|host:port>`.
@@ -453,7 +491,10 @@ impl Command for PassCheck {
          address, hallpass's refusal code and message verbatim, and the fix. Upper \
          case, a trailing dot and internationalized spellings are read as the gate \
          reads them. Says first when playpen cannot enforce the pass at all \
-         (`enforceable` false, with the reasons). Sends no traffic and spends nothing.",
+         (`enforceable` false, with the reasons). In upstream mode the proxy's own \
+         address is checked too (`via_proxy`): when the pass permits none of it, the \
+         answer is exit 4 (`upstream-proxy-not-permitted`), as the engine start would be. \
+         Sends no traffic and spends nothing.",
     )
     .args(&[ArgHint::positional("target")
         .value_name("URL|HOST:PORT")

@@ -240,6 +240,10 @@ pub struct RelayParts {
     /// guarded instead of a copy of [`RelayParts::listeners`], so a listener
     /// that joins later is guarded by every connector built from it.
     pub shared: Option<OwnListeners>,
+    /// bn-24i0: the upstream proxy every connection of the connector goes
+    /// through (upstream mode, `crate::upstream::proxy`); `None` dials
+    /// directly.
+    pub upstream: Option<crate::upstream::proxy::UpstreamProxy>,
 }
 
 impl RelayParts {
@@ -253,6 +257,7 @@ impl RelayParts {
             connector: ConnectorSettings::default(),
             insecure: InsecurePolicy::strict(),
             shared: None,
+            upstream: None,
         }
     }
 
@@ -306,6 +311,7 @@ impl RelayParts {
                 ..self.connector
             },
         })
+        .with_proxy(self.upstream)
     }
 }
 
@@ -1109,12 +1115,14 @@ where
             }
             Watched::Done(Err(e)) => match e.kind {
                 ConnectErrorKind::Cancelled => Got::Cancelled,
-                ConnectErrorKind::Refused { .. } => {
+                // bn-24i0: a refused upstream proxy address is a refusal too.
+                ConnectErrorKind::Refused { .. } | ConnectErrorKind::ProxyRefused { .. } => {
                     fl.cause = Cause::Refused;
                     let (code, message) = e
                         .record
                         .candidates
                         .iter()
+                        .chain(e.record.via.iter().flat_map(|v| v.candidates.iter()))
                         .find_map(|c| match &c.admission {
                             Admission::Refuse { code, message } => {
                                 Some((code.clone(), message.clone()))

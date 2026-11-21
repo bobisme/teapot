@@ -436,7 +436,8 @@ fn status_reports_what_is_refused_and_what_the_lock_is_not() {
         status.reasons,
         [LockReason::AttachedPass, LockReason::Enforce]
     );
-    assert_eq!(status.locked_keys, ["pass.*"]);
+    // bn-24i0: and the listener mode.
+    assert_eq!(status.locked_keys, ["pass.*", "proxy.mode"]);
     assert!(status.refused.contains(&"pass detach".to_owned()));
     assert!(!status.refused.contains(&"lua eval".to_owned()));
     assert_eq!(status.pass, Some(the_pass()));
@@ -464,6 +465,12 @@ fn every_spelling_of_a_locked_key_is_matched_and_a_typo_is_not() {
         (".pass.relay", "pass.relay"),
         ("pass.", "pass"),
         ("pass.relay.inner", "pass.relay"),
+        // bn-24i0: the listener mode, and the section that holds it.
+        ("proxy.mode", "proxy.mode"),
+        ("Proxy.MODE", "proxy.mode"),
+        ("\"proxy\".\"mode\"", "proxy.mode"),
+        ("proxy..mode", "proxy.mode"),
+        ("proxy", "proxy.mode"),
     ] {
         assert_eq!(locked_key(key).as_deref(), Some(setting), "{key:?}");
     }
@@ -472,6 +479,8 @@ fn every_spelling_of_a_locked_key_is_matched_and_a_typo_is_not() {
         "pass.requird",
         "passes.relay",
         "proxy.listen",
+        "proxy.port",
+        "proxy.modes",
         "hosts.pass",
         "log.level",
         "",
@@ -590,6 +599,32 @@ fn offline_while_a_locked_engine_runs_policy_keys_are_refused() {
         live_status(&p.project()).map(|s| s.reasons),
         Some(vec![LockReason::LockPolicyFlag])
     );
+}
+
+/// bn-24i0 (lead default): `proxy.mode` decides where all traffic goes, so a
+/// locked project cannot be pointed at a new upstream proxy through teapot's
+/// own commands; other `[proxy]` settings still change.
+#[test]
+fn a_locked_project_cannot_change_the_listener_mode() {
+    let p = Project::new();
+    p.set("proxy.mode", "regular").expect("before the engine");
+    let (_lock, _marker) = p.engine("engine-m", &locked_policy());
+    let before = p.config();
+    for (key, value) in [
+        ("proxy.mode", "upstream:http://corp.example.test:3128"),
+        ("Proxy.Mode", "reverse:https://app.example.test"),
+    ] {
+        let err = assert_locked(p.set(key, value), key);
+        assert!(err.message().contains("proxy.mode"), "{}", err.message());
+    }
+    for key in ["proxy.mode", "proxy"] {
+        assert_locked(
+            call(&p.dir, "config.unset", json!({"key": key})),
+            &format!("unset {key}"),
+        );
+    }
+    assert_eq!(p.config(), before, "nothing was written");
+    p.set("proxy.workers", "4").expect("other proxy keys");
 }
 
 #[test]

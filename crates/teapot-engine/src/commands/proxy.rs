@@ -1044,6 +1044,21 @@ pub fn engine_error(error: EngineError) -> CommandError {
         EngineError::Mode(e) => mode_not_built(&e),
         // bn-arg6: the reverse target is refused before anything binds.
         EngineError::Reverse(e) => CommandError::refused(e.code(), message).with_fix(e.fix()),
+        // bn-24i0: the pass or the loop guard refused the upstream proxy
+        // (exit 4), or it cannot be used as configured.
+        EngineError::UpstreamProxy(e) => {
+            let error = if e.is_refusal() {
+                CommandError::refused(e.code(), message)
+            } else if matches!(
+                e,
+                crate::upstream::proxy::ProxyStartError::Unresolved { .. }
+            ) {
+                CommandError::system(e.code(), message)
+            } else {
+                CommandError::usage(e.code(), message)
+            };
+            error.with_fix(e.fix())
+        }
         EngineError::Listen(_) => CommandError::system("listen-failed", message)
             .with_fix("teapot proxy start --listen 127.0.0.1:0"),
         EngineError::Enforce(_) => {
@@ -1323,6 +1338,14 @@ fn detach_stderr(env: &Env) -> Result<(PathBuf, File), CommandError> {
     Ok((path, file))
 }
 
+/// bn-24i0: the upstream-proxy start refusal a detached engine printed as
+/// its last JSON line, if that is what stopped it.
+fn upstream_refusal(tail: &str) -> Option<CommandError> {
+    let line = tail.lines().rev().find(|l| l.starts_with('{'))?;
+    let envelope = Envelope::from_value(serde_json::from_str(line).ok()?).ok()?;
+    CommandError::from_envelope(&envelope).filter(|e| e.reason().starts_with("upstream-proxy-"))
+}
+
 fn tail_of(path: &Path) -> String {
     let mut text = String::new();
     if let Ok(file) = File::open(path) {
@@ -1412,6 +1435,12 @@ fn wait_up(
             Ok(None) | Err(_) => {
                 let status = exited.map_or_else(String::new, |s| s.to_string());
                 let tail = tail_of(stderr_path);
+                // bn-24i0: an upstream proxy the start refused is the
+                // engine's own answer (exit 4 for a pass refusal), with its
+                // fix: passed through, so `--detach` and the foreground agree.
+                if let Some(refusal) = upstream_refusal(&tail) {
+                    return Err(refusal);
+                }
                 return Err(CommandError::system(
                     "engine-start-failed",
                     format!(

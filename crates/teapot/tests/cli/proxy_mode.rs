@@ -192,38 +192,13 @@ fn a_malformed_mode_url_names_the_form_expected() {
 }
 
 #[test]
-fn a_mode_nothing_serves_yet_is_refused_in_plain_words_before_anything_starts() {
+fn the_mode_flag_wins_over_the_file_mode() {
+    // bn-arg6 and bn-24i0: reverse and upstream modes are served now, so the
+    // not-built refusal has no case left on the command line (its text is
+    // tested in `modes::tests`; upstream refusals in cli-tests/upstream.rs).
     let world = World::new();
-    // bn-arg6: reverse mode is served (`reverse.rs`); upstream is not yet.
-    for args in [
-        &["proxy", "start", "--mode", "upstream:http://corp:3128"][..],
-        &[
-            "proxy",
-            "start",
-            "--detach",
-            "--mode",
-            "upstream:http://corp:3128",
-        ][..],
-    ] {
-        let (exit, value) = world.json(args);
-        assert_eq!(exit, 1, "{value:#}");
-        assert_eq!(value["error"]["reason"], "mode-not-built", "{value:#}");
-        let text = value["error"]["message"].as_str().expect("message");
-        assert!(text.contains("not available yet"), "{text}");
-        assert!(!text.contains("bn-"), "{text}");
-        // The fix may carry the `--project` the command was given.
-        let fix = value["error"]["fix"].as_str().expect("fix");
-        assert!(
-            fix.starts_with("teapot proxy start --mode regular"),
-            "{fix}"
-        );
-    }
-    // The same through `[proxy] mode`.
-    world.config("[proxy]\nmode = \"upstream:http://corp:3128\"\n");
-    let (exit, value) = world.json(&["proxy", "start", "--detach"]);
-    assert_eq!(exit, 1, "{value:#}");
-    assert_eq!(value["error"]["reason"], "mode-not-built", "{value:#}");
-    // And `--mode regular` over the file's mode serves.
+    world.config("[proxy]\nmode = \"upstream:http://127.0.0.1:9\"\n");
+    // `--mode regular` over the file's mode serves.
     let engine = world.start_detached(&["--mode", "regular"]);
     assert_eq!(engine["mode"], "regular");
     world.finish();

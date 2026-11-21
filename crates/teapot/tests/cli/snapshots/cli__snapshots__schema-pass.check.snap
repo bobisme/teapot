@@ -268,6 +268,17 @@ expression: pretty(schema)
           "verdict": {
             "description": "How a connection is treated: `allowed` by a pass destination, or\n`unbound` when no pass is attached.",
             "type": "string"
+          },
+          "via_proxy": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/UpstreamProxyInfo"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "bn-24i0: in upstream mode, the proxy the connection would go through\n(asked for the first allowed address with `CONNECT`); absent\notherwise."
           }
         },
         "required": [
@@ -277,6 +288,52 @@ expression: pretty(schema)
           "resolved_by",
           "addresses",
           "verdict"
+        ],
+        "type": "object"
+      },
+      "UpstreamProxyInfo": {
+        "description": "bn-24i0: the upstream proxy as the gate sees it, and what is still\nchecked behind it.",
+        "properties": {
+          "addresses": {
+            "description": "Each of the proxy's addresses and the gate's answer: with a pass\nattached the proxy's own address must be permitted like any\ndestination.",
+            "items": {
+              "$ref": "#/$defs/AddressVerdict"
+            },
+            "type": "array"
+          },
+          "checked": {
+            "description": "What teapot still checks behind the proxy, in words.",
+            "type": "string"
+          },
+          "credentials": {
+            "description": "Whether `TEAPOT_UPSTREAM_PROXY_AUTH` is set in this process's\nenvironment (the value is never shown).",
+            "type": "boolean"
+          },
+          "not_checked": {
+            "description": "What playpen (and teapot) can no longer see, in words.",
+            "type": "string"
+          },
+          "proxy": {
+            "description": "`http://host:port` (never credentials).",
+            "type": "string"
+          },
+          "resolved_by": {
+            "description": "Where its addresses came from: `literal`, `pinned` or `system`.",
+            "type": "string"
+          },
+          "usable": {
+            "description": "Whether the engine can use it: some address is permitted and none is\nteapot's own listener. When false the engine does not start in this\nmode (exit 4).",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "proxy",
+          "resolved_by",
+          "addresses",
+          "usable",
+          "credentials",
+          "checked",
+          "not_checked"
         ],
         "type": "object"
       }
