@@ -2,4 +2,4 @@
 source: crates/teapot/tests/cli/m3_surface.rs
 expression: lab.steady(&shown)
 ---
-{"findings":[],"advice":[{"level":"info","type":"static-check","message":"checked 1 script (1 hook, 0 commands written out in the source): 0 errors, 0 warnings. Nothing was run: names built at run time, helper functions and required modules are not seen, and the shared-state warning is a heuristic"}]}
+{"findings":[],"advice":[{"level":"info","type":"static-check","message":"checked 1 script (1 hook, 0 commands written out in the source): 0 errors, 0 warnings. Nothing was run: names built at run time, helper functions and required modules are not seen, and the shared-state warning is a heuristic"},{"level":"info","type":"static-only","message":"no findings, but the check is static: a hook can still fail at run time. Load the script (`teapot scripts reload`), send a request through it, then look at `teapot scripts list` (errors, last failure)"}]}

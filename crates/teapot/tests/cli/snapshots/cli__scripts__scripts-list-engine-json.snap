@@ -20,9 +20,9 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
       "type": "script-untrusted"
     },
     {
-      "command": "teapot scripts reload",
+      "command": "teapot scripts check broken",
       "level": "info",
-      "message": "teapot scripts reload",
+      "message": "teapot scripts check broken",
       "type": "next"
     }
   ],

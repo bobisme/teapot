@@ -579,3 +579,48 @@ fn a_script_that_always_errors_is_disabled_and_visible_until_reload() {
     assert_eq!(row(&v, "flaky")["state"], "running");
     assert_eq!(row(&v, "flaky")["calls"], 0);
 }
+
+/// bn-339l: a running script whose hook failed shows the failure in the note
+/// column (escaped: the message is the script's), its hooks as plain text,
+/// and the next step of an all-running set with no commands is none.
+#[test]
+fn a_running_script_with_a_failed_hook_shows_the_failure_and_plain_hooks() {
+    let w = World::new();
+    write(
+        &w.user_dir().join("flaky.lua"),
+        "local t = require('teapot')\nt.on('request', { filter = 'method:GET' }, function(flow)\n  error('\\27]0;pwned\\7\\27[2J boom')\nend)\n",
+    );
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let origin = testbed.http_addr();
+    w.start(&[]);
+    let (_, status) = w.json(&["proxy", "status"]);
+    let listener = status["proxy"]["engine"]["listener"]
+        .as_str()
+        .expect("listener")
+        .to_owned();
+    assert_eq!(relayed_get(&listener, origin, "/hello"), "HTTP/1.1 200 OK");
+    let (_, v) = w.json(&["scripts", "list"]);
+    assert_eq!(row(&v, "flaky")["state"], "running", "{v:#}");
+    let out = w.run(&["scripts", "list", "--format", "text"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let text = stdout(&out);
+    for (i, c) in text.char_indices() {
+        assert!(
+            !(c.is_control() && c != '\n'),
+            "control {c:?} at {i} in {text:?}"
+        );
+    }
+    assert!(
+        text.contains("request method:GET (line 2)") && !text.contains("[\"request"),
+        "hooks are plain text: {text}"
+    );
+    assert!(
+        text.contains("last failure: request hook, line 3: "),
+        "{text}"
+    );
+    assert!(text.contains("boom"), "{text}");
+    assert!(
+        !text.contains("Next:"),
+        "all running, no commands: no next step: {text}"
+    );
+}

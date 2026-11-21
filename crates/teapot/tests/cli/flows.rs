@@ -143,6 +143,16 @@ fn put(tx: &Sender, flow: &Flow) {
             &flow.request,
         ))),
     );
+    if let Some(sent) = flow.request_sent.as_ref() {
+        send(
+            tx,
+            Record::Head(Box::new(MessageHead::from_request(
+                id,
+                MessageKind::RequestSent,
+                sent,
+            ))),
+        );
+    }
     if let Some(res) = flow.response.as_ref() {
         send(
             tx,
@@ -174,6 +184,11 @@ fn put(tx: &Sender, flow: &Flow) {
 /// A project at `<tmp>/p` holding `flows`, committed, with the engine lock
 /// released again (as after `proxy stop`).
 pub fn project(flows: Vec<Spec>) -> (tempfile::TempDir, std::path::PathBuf) {
+    store_flows(&flows.into_iter().map(flow).collect::<Vec<_>>())
+}
+
+/// [`project`] for flows built by the caller (for instance with a sent form).
+pub fn store_flows(flows: &[Flow]) -> (tempfile::TempDir, std::path::PathBuf) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = tmp.path().join("p");
     let dir = ProjectDir::new(&root);
@@ -189,8 +204,8 @@ pub fn project(flows: Vec<Spec>) -> (tempfile::TempDir, std::path::PathBuf) {
     )
     .expect("writer");
     let tx = writer.sender();
-    for s in flows {
-        put(&tx, &flow(s));
+    for f in flows {
+        put(&tx, f);
     }
     drop(tx);
     // A hang guard, not a performance bound.
@@ -353,6 +368,46 @@ fn hostile_content_is_neutralised_in_text_output() {
     let text = stdout(&out);
     assert!(text.contains("x-evil: \\x1b]0;pwned\\x07"), "{text}");
     assert!(text.contains("[cut: 8192 of 100000 bytes shown]"), "{text}");
+}
+
+/// bn-339l: a request a rule or script changed shows its head as sent and a
+/// note; an unchanged one shows neither; JSON still carries the heads.
+#[test]
+fn show_prints_the_head_as_sent_and_a_note_when_teapot_changed_it() {
+    let mut changed = full_flow(spec("/changed"));
+    let mut sent = changed.request.clone();
+    sent.headers
+        .push(b"x-added".to_vec(), b"by-a-hook".to_vec());
+    changed.request_sent = Some(sent);
+    let mut same = full_flow(spec("/same"));
+    same.request_sent = Some(same.request.clone());
+    let (_tmp, root) = store_flows(&[changed, same]);
+
+    let out = run(&root, &["flows", "show", "1", "--part", "headers"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let text = stdout(&out);
+    let sent_at = text
+        .find("request_sent_head")
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(text[sent_at..].contains("x-added: by-a-hook"), "{text}");
+    assert!(!text[..sent_at].contains("x-added"), "{text}");
+    assert!(
+        text.contains("a rule or script changed the request"),
+        "{text}"
+    );
+
+    let out = run(&root, &["flows", "show", "2", "--part", "headers"]);
+    let text = stdout(&out);
+    assert!(!text.contains("request_sent_head"), "{text}");
+    assert!(!text.contains("changed the request"), "{text}");
+
+    let v = json(&run(&root, &["flows", "show", "1", "--json"]));
+    assert!(
+        v["flow"]["request_sent_head"]
+            .as_str()
+            .is_some_and(|h| h.contains("x-added")),
+        "{v}"
+    );
 }
 
 #[test]

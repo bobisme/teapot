@@ -411,6 +411,29 @@ on("reqeust", function(flow) end)
     assert!(findings(&v).is_empty(), "{v}");
 }
 
+/// bn-339l: no finding says the check is static and a hook can still fail.
+#[test]
+fn a_clean_check_says_a_hook_can_still_fail_at_run_time() {
+    let fx = Fixture::new();
+    fx.script(
+        "clean",
+        "local t = require(\"teapot\")\nt.on(\"request\", function(flow) flow:tag(\"x\") end)\n",
+    );
+    let v = fx.json(&["scripts", "check", "clean"], 0);
+    let advice = v["advice"].as_array().expect("advice");
+    let note = advice
+        .iter()
+        .find(|a| a["type"] == "static-only")
+        .unwrap_or_else(|| panic!("{v}"));
+    let message = note["message"].as_str().expect("message");
+    assert!(
+        message.contains("static")
+            && message.contains("at run time")
+            && message.contains("scripts list"),
+        "{message}"
+    );
+}
+
 #[test]
 fn the_reference_rules_of_headers_hooks_and_t_cmd_fail_the_check() {
     let fx = Fixture::new();

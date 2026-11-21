@@ -434,6 +434,9 @@ fn preview(row: &TrustRow, follow: bool) -> Vec<String> {
             "  digest {}  {} bytes  {} module files  {} lines",
             row.digest, row.size, row.modules, row.lines
         ),
+        // bn-339l: a person who runs sha256sum on the file gets another digest.
+        "  the digest covers the script and every module it can require, so it is not the sha256sum of the file"
+            .to_owned(),
     ];
     if row.registers.is_empty() {
         out.push(

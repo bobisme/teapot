@@ -2,6 +2,6 @@
 source: crates/teapot/tests/cli/scripts.rs
 expression: text
 ---
-flaky  user  disabled  ["request (line 2)"]  3  3  <p95>  disabled: 3 failures in a row, the last in its request hook at line 3: boom; its hooks are not called. Fix the script, then run `teapot scripts reload` (a reload enables it again)
+flaky  user  disabled  request (line 2)  3  3  <p95>  disabled: 3 failures in a row, the last in its request hook at line 3: boom; its hooks are not called. Fix the script, then run `teapot scripts reload` (a reload enables it again)
 Warn: flaky: disabled: 3 failures in a row, the last in its request hook at line 3: boom; its hooks are not called. Fix the script, then run `teapot scripts reload` (a reload enables it again)
 Next: teapot scripts reload

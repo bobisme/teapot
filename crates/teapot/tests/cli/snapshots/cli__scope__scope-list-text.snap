@@ -2,6 +2,6 @@
 source: crates/teapot/tests/cli/scope.rs
 expression: "text(&root, &[\"scope\", \"list\"], 0)"
 ---
-example.test                   /*      true
-https://app.example.test:8443  /api/*  false
+example.test                   /*      subdomains
+https://app.example.test:8443  /api/*  exact
 Next: teapot flows list in:scope

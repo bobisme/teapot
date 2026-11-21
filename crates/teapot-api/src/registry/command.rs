@@ -451,6 +451,10 @@ impl ArgHint {
 /// and the builder methods; checked when the command is registered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "a declaration of independent yes/no traits of one command, built in a const"
+)]
 pub struct CommandSpec {
     /// Dotted name, noun then verb: `flows.list`, `pass.attach`; one segment
     /// for meta commands (`version`, `doctor`). Lowercase ASCII letters, digits
@@ -499,6 +503,16 @@ pub struct CommandSpec {
     /// that only looks like another reads as what it is. Not in JSON.
     #[serde(skip)]
     pub ascii_text: bool,
+    /// bn-339l: text and pretty output show a cell that is a list of strings
+    /// as plain text, the items joined by `; ` (an empty list as `-`),
+    /// instead of as a JSON array. Not in JSON.
+    #[serde(skip)]
+    pub plain_lists: bool,
+    /// bn-339l: text and pretty output show a boolean column as a word:
+    /// `(column, word when true, word when false)`, so a table without
+    /// header rows still says what the cell means. Not in JSON.
+    #[serde(skip)]
+    pub bool_words: &'static [(&'static str, &'static str, &'static str)],
     /// The result field that holds the rows of a table inside a record
     /// (bn-61zf: `scripts reload`'s `scripts`). Text and pretty output print
     /// the other fields as key and value lines, then the rows as a table with
@@ -557,6 +571,8 @@ impl CommandSpec {
             columns: &[],
             wide_as_blocks: false,
             ascii_text: false,
+            plain_lists: false,
+            bool_words: &[],
             rows_field: None,
             document: None,
             preview: None,
@@ -638,6 +654,23 @@ impl CommandSpec {
     #[must_use]
     pub const fn ascii_text(mut self) -> Self {
         self.ascii_text = true;
+        self
+    }
+
+    /// Shows boolean columns as words; see [`CommandSpec::bool_words`].
+    #[must_use]
+    pub const fn bool_words(
+        mut self,
+        words: &'static [(&'static str, &'static str, &'static str)],
+    ) -> Self {
+        self.bool_words = words;
+        self
+    }
+
+    /// Shows list cells as plain text; see [`CommandSpec::plain_lists`].
+    #[must_use]
+    pub const fn plain_lists(mut self) -> Self {
+        self.plain_lists = true;
         self
     }
 

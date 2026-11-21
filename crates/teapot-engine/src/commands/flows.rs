@@ -1191,21 +1191,21 @@ fn same_body(received: Option<&Body>, sent: &Body) -> bool {
 /// Says which body is which when teapot changed a message, so the client's
 /// is not read as the one sent (bn-3akz).
 fn changed_advice(detail: &FlowDetail, id: FlowId, advice: &mut Vec<Advice>) {
-    if detail.request_sent_body_info.is_some() {
+    if detail.request_sent_body_info.is_some() || detail.request_sent_head.is_some() {
         advice.push(Advice::new(
             AdviceLevel::Info,
             "request-changed",
             format!(
-                "flow {id}: teapot changed the request before sending it: `request_sent_body` is what the server received, `request_body` what the client sent (--json has the head as sent, `request_sent_head`)"
+                "flow {id}: a rule or script changed the request before teapot sent it: `request_sent_head` and `request_sent_body` are what the server received (when they differ), `request_head` and `request_body` what the client sent"
             ),
         ));
     }
-    if detail.response_sent_body_info.is_some() {
+    if detail.response_sent_body_info.is_some() || detail.response_sent_head.is_some() {
         advice.push(Advice::new(
             AdviceLevel::Info,
             "response-changed",
             format!(
-                "flow {id}: teapot changed the response before passing it on: `response_sent_body` is what the client received, `response_body` what the server sent"
+                "flow {id}: a rule or script changed the response before teapot passed it on: `response_sent_head` and `response_sent_body` are what the client received (when they differ), `response_head` and `response_body` what the server sent"
             ),
         ));
     }
