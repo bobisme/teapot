@@ -85,6 +85,7 @@ use teapot_core::flow::{
     Annotations, Body, BodyHash, BodyRef, Completeness, ConnectionFacts, Flow, FlowId, FlowState,
     Headers, Origin, Provenance, Request, Response, Timing, WireBytes,
 };
+use teapot_core::noise::NoiseClass;
 use teapot_core::scope::Scope;
 use time::OffsetDateTime;
 
@@ -358,6 +359,9 @@ pub struct Summary {
     pub error: Option<String>,
     /// The session it was sent as.
     pub session: Option<String>,
+    /// The noise class given at capture; `none` when the flow has none
+    /// (written before schema version 4 and not classified yet).
+    pub noise: NoiseClass,
 }
 
 impl Summary {
@@ -379,8 +383,8 @@ impl Summary {
 const SUMMARY_COLUMNS: &str = "flows.id, flows.state, flows.origin, flows.parent, \
      flows.started_at, flows.ended_at, flows.scheme, flows.host, flows.port, flows.method, \
      flows.path, flows.query, flows.status, flows.res_content_type, flows.req_size, \
-     flows.res_size, flows.duration_ns, flows.websocket, flows.error, flows.session";
-const SUMMARY_LEN: usize = 20;
+     flows.res_size, flows.duration_ns, flows.websocket, flows.error, flows.session, flows.noise";
+const SUMMARY_LEN: usize = 21;
 
 impl Summary {
     fn read(r: &Row<'_>) -> rusqlite::Result<Self> {
@@ -408,6 +412,10 @@ impl Summary {
             websocket: r.get::<_, i64>(17)? != 0,
             error: r.get(18)?,
             session: r.get(19)?,
+            noise: r
+                .get::<_, Option<String>>(20)?
+                .and_then(|name| name.parse().ok())
+                .unwrap_or_default(),
         })
     }
 }

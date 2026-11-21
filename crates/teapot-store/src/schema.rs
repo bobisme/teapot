@@ -13,6 +13,7 @@
 //! old one.
 //! Version 3 is `sql/v3_live_bodies.sql` (bn-2xer: pieces of bodies still
 //! arriving).
+//! Version 4 is `sql/v4_noise.sql` (bn-272e: the noise class of a flow).
 //!
 //! Migrations run only under the engine lock (plan 5.1): see
 //! [`crate::project::ProjectDir::acquire`]. Every connection checks the result
@@ -56,7 +57,12 @@ pub const MIGRATIONS: &[Migration] = &[
     // M3 (notes/m3-layout.md): two bones add a migration. Whichever merges
     // first takes version 4; the other takes 5 after syncing (rename its
     // file and its `version`). Add yours under your own slot.
-    // bn-272e: the flows noise column, filled for old flows (`vN_noise.sql`).
+    // bn-272e: the flows noise column; old flows are classified once by the
+    // engine at start-up (`writer::noise::backfill`), not in SQL.
+    Migration {
+        version: 4,
+        sql: &[include_str!("../sql/v4_noise.sql")],
+    },
     // bn-1gbx: the script_store table (`vN_script_store.sql`).
 ];
 

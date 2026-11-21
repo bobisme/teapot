@@ -571,8 +571,8 @@ fn context_answers_the_later_milestone_terms() {
         fn has_finding(&self, _: &Flow) -> bool {
             true
         }
-        fn is_noise(&self, _: &Flow) -> bool {
-            true
+        fn noise(&self, _: &Flow) -> crate::noise::NoiseClass {
+            crate::noise::NoiseClass::Telemetry
         }
     }
     let f = flow();
@@ -581,6 +581,36 @@ fn context_answers_the_later_milestone_terms() {
     assert!(!run("in:scope", &f));
     assert!(!run("has:finding", &f));
     assert!(!run("is:noise", &f));
+}
+
+#[test]
+fn noise_terms_read_the_class_given_at_capture() {
+    use crate::noise::NoiseClass;
+    let mut f = flow();
+    // An unclassified flow is `none`.
+    assert!(run("noise:none", &f));
+    assert!(!run("noise:any", &f));
+    assert!(!run("noise:static", &f));
+    for class in [
+        NoiseClass::Static,
+        NoiseClass::Telemetry,
+        NoiseClass::Browser,
+    ] {
+        f.annotations.noise = class;
+        assert!(run("is:noise", &f), "{class}");
+        assert!(run("noise:any", &f), "{class}");
+        assert!(!run("noise:none", &f), "{class}");
+        assert!(run("-noise:none", &f), "{class}");
+        for other in NoiseClass::ALL {
+            assert_eq!(
+                run(&format!("noise:{other}"), &f),
+                *other == class,
+                "noise:{other} on {class}"
+            );
+        }
+    }
+    assert!(run("noise:static or noise:browser", &f));
+    assert!(!run("noise:static or noise:telemetry", &f));
 }
 
 #[test]
@@ -780,6 +810,8 @@ const CORPUS: &[&str] = &[
     "is:websocket",
     "is:error",
     "is:noise",
+    "noise:static",
+    "noise:any",
     "is:tls",
     "has:finding",
     "has:response",
@@ -914,6 +946,7 @@ fn arb_flow() -> impl Strategy<Value = Flow> {
                     tags,
                     note: None,
                     session,
+                    ..Annotations::default()
                 };
                 f
             },

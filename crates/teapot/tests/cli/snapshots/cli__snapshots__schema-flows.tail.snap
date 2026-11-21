@@ -223,6 +223,11 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "noise": {
+            "$ref": "#/$defs/NoiseClass",
+            "default": "none",
+            "description": "The noise class given at capture: `none`, `static` (images, fonts,\nstylesheets, media), `telemetry` (analytics and ad beacons) or\n`browser` (the browser's own background services). Filter with\n`noise:` and `is:noise`."
+          },
           "origin": {
             "default": "",
             "description": "How the flow came to be: `proxy`, `replay`, `requests-send` and so on\n(the provenance origin).",
@@ -345,6 +350,15 @@ expression: pretty(schema)
           "websocket"
         ],
         "type": "object"
+      },
+      "NoiseClass": {
+        "enum": [
+          "none",
+          "static",
+          "telemetry",
+          "browser"
+        ],
+        "type": "string"
       },
       "TailGap": {
         "description": "A gap in `flows tail`.",

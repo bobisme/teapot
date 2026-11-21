@@ -73,7 +73,7 @@ fn delivery(id: FlowId, mode: &str, from: Option<i64>) -> Result<Delivery, Query
 
 /// The columns of `flows` that [`flow`] reads.
 const FLOW_SQL: &str = "SELECT state, origin, provenance, parent, started_at, scheme, host, port, \
-     tunnel_up, tunnel_down, websocket, error, note, session, connection, server_chain_hash \
+     tunnel_up, tunnel_down, websocket, error, note, session, noise, connection, server_chain_hash \
      FROM flows WHERE id = ?1";
 
 /// One message row.
@@ -294,7 +294,12 @@ type FlowRow = (
     Option<i64>,
     (Option<i64>, Option<i64>),
     i64,
-    (Option<String>, Option<String>, Option<String>),
+    (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ),
     String,
     Option<Vec<u8>>,
 );
@@ -322,9 +327,9 @@ pub(super) fn flow(
                 r.get(7)?,
                 (r.get(8)?, r.get(9)?),
                 r.get(10)?,
-                (r.get(11)?, r.get(12)?, r.get(13)?),
-                r.get(14)?,
+                (r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?),
                 r.get(15)?,
+                r.get(16)?,
             ))
         })
         .optional()?;
@@ -339,7 +344,7 @@ pub(super) fn flow(
         port,
         (tunnel_up, tunnel_down),
         websocket,
-        (error, note, session),
+        (error, note, session, noise),
         connection,
         chain_hash,
     )) = row
@@ -459,6 +464,10 @@ pub(super) fn flow(
             tags,
             note,
             session,
+            noise: noise
+                .as_deref()
+                .and_then(|name| name.parse().ok())
+                .unwrap_or_default(),
         },
     }))
 }

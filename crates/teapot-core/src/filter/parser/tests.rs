@@ -1,7 +1,7 @@
 use proptest::prelude::*;
 
 use super::*;
-use crate::filter::ast::{CmpOp, Compare, HasFlag, IsFlag, StatusTest};
+use crate::filter::ast::{CmpOp, Compare, HasFlag, IsFlag, NoiseTerm, StatusTest};
 use crate::filter::lexer::MAX_FILTER_LEN;
 
 fn ok(src: &str) -> Expr {
@@ -113,6 +113,12 @@ fn terms_have_the_right_types() {
         term("state:live"),
         Term::State(crate::flow::FlowState::Live)
     ));
+    assert!(matches!(
+        term("noise:telemetry"),
+        Term::Noise(NoiseTerm::Class(crate::noise::NoiseClass::Telemetry))
+    ));
+    assert!(matches!(term("noise:any"), Term::Noise(NoiseTerm::Any)));
+    assert!(parse("noise:loud").is_err());
     assert!(matches!(term("in:scope"), Term::InScope));
     assert!(matches!(term("tag:to*"), Term::Tag(p) if p.has_wildcards));
     assert!(matches!(term("session:admin"), Term::Session(p) if !p.has_wildcards));

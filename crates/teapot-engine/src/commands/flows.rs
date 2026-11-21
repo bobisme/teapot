@@ -139,6 +139,7 @@ const ROW_FIELDS: &[&str] = &[
     "parent",
     "origin",
     "in_scope",
+    "noise",
 ];
 
 // ---- Errors -------------------------------------------------------------------
@@ -369,6 +370,7 @@ fn row(s: &Summary, in_scope: Option<bool>) -> FlowRow {
         parent: s.parent.map(|p| p.0),
         origin: s.origin.clone(),
         in_scope,
+        noise: s.noise,
     }
 }
 
@@ -481,7 +483,11 @@ fn list(ctx: &impl ProjectCtx, args: &FlowsListArgs) -> Result<Reply<FlowsListed
         rows.push(row(s, marked));
     }
     let first = rows.first().map(|r| r.id);
+    let noise = noise_advice(args, &rows);
     let mut reply = Reply::new(FlowsListed::Rows(rows));
+    if let Some(noise) = noise {
+        reply = reply.advise(noise);
+    }
     if let Some(stop) = page.scan.stopped {
         let message = format!(
             "this page stopped early at {} ({} flows checked); more flows may match",
@@ -525,6 +531,39 @@ fn list(ctx: &impl ProjectCtx, args: &FlowsListArgs) -> Result<Reply<FlowsListed
             },
         )),
     })
+}
+
+/// The `noise-shown` advice: how many of the rows shown are noise, and the
+/// list that leaves them out. The CLI never hides noise itself (plan 4, M3
+/// decision); this only tells. None when no row is noise, or the filter
+/// already says something about noise.
+fn noise_advice(args: &FlowsListArgs, rows: &[FlowRow]) -> Option<Advice> {
+    let noisy = rows.iter().filter(|r| r.noise.is_noise()).count();
+    if noisy == 0 || args.filter.iter().any(|t| t.contains("noise")) {
+        return None;
+    }
+    let mut hiding = args.clone();
+    hiding.after = None;
+    hiding.filter = if args.filter.is_empty() {
+        vec!["noise:none".to_owned()]
+    } else {
+        // Parentheses keep an `or` in the filter from binding to the new term.
+        vec![
+            format!("({})", args.filter.join(" ")),
+            "noise:none".to_owned(),
+        ]
+    };
+    Some(
+        Advice::new(
+            AdviceLevel::Info,
+            "noise-shown",
+            format!(
+                "{noisy} of the {} flows shown are noise (static assets, telemetry, the browser's own calls); nothing is hidden",
+                rows.len()
+            ),
+        )
+        .with_command(list_command(&hiding, None)),
+    )
 }
 
 fn count(
