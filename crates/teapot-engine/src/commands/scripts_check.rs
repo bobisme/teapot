@@ -114,9 +114,7 @@ fn targets(ctx: &impl ProjectCtx, args: &ScriptsCheckArgs) -> Result<Vec<Target>
                 reasons::NO_SUCH_SCRIPT,
                 format!("no script is named `{}`.{hint}", target.escape_default()),
             )
-            .with_fix(
-                "teapot scripts check <name|file>  (names are the .lua file names without .lua)",
-            ));
+            .with_fix("teapot scripts list"));
         }
         if !ctx.relative_paths_ok() && !path.is_absolute() {
             return Err(CommandError::usage(

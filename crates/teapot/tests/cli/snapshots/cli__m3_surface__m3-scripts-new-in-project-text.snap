@@ -1,0 +1,15 @@
+---
+source: crates/teapot/tests/cli/m3_surface.rs
+expression: lab.steady(&shown)
+---
+bytes        2304
+dry_run      false
+file         <root>/p/.teapot/scripts/audit.lua
+kind         hook
+name         audit
+needs_trust  true
+source       project
+Note: wrote <root>/p/.teapot/scripts/audit.lua; edit it, then check it
+Next: teapot scripts check audit
+Warn: a project script runs only after it is approved: run `teapot scripts trust audit` (a person at a terminal approves a project's first script)  teapot scripts trust audit
+Next: teapot scripts reload

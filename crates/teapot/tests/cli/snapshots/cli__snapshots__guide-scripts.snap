@@ -4,44 +4,62 @@ expression: text
 ---
 Extend teapot with Lua scripts
 
-1. Project scripts live in .teapot/scripts/ of this project (user scripts in ~/.config/teapot/scripts/)
-   teapot projects show
+1. Write a command script from a commented template (`hook` makes a t.on script for live traffic instead). It goes to ~/.config/teapot/scripts/, which needs no approval; this one defines `orders count` and `orders probe`
+   teapot scripts new command orders
 
-2. Start from a commented template (`hook` or `command`; add --in-project for a project script)
-   teapot scripts new hook my-hook
+2. After editing, check it for syntax and API mistakes: static, it never runs a line (safe on an untrusted script) and sees only names written out in the source, so a clean result is not a proof. Findings that are errors exit 3
+   teapot scripts check orders
 
-3. Check a script for syntax and API mistakes without running it (safe on an untrusted script)
-   teapot scripts check
+3. Every field you can call, where it works (hooks, commands or both) and what it does; `scripts check` reads the same table
+   teapot guide lua-api
 
-4. See what a project script would run: file, digest, first lines, what it registers, and the diff since it was trusted (nothing runs until trusted)
-   teapot scripts trust add-debug-header --dry-run
+4. Scripts load into a running engine, which reads them at start-up
+   teapot proxy start --detach
 
-5. A person trusts exactly that digest at a terminal (an agent cannot trust a script the first time)
-   teapot scripts trust add-debug-header --digest 3f1c...
-
-6. After it changed: re-trust exactly the diff you read (level 2, --yes off a terminal)
-   teapot scripts trust add-debug-header --changed --digest 3f1c... --yes
-
-7. While writing it, a person lets the engine load each saved change until it stops
-   teapot scripts trust add-debug-header --follow
-
-8. See what is trusted
-   teapot scripts approvals
-
-9. Withdraw the trust
-   teapot scripts untrust add-debug-header
-
-10. See what is loaded and what failed
-   teapot scripts list
-
-11. After an edit, load the new revision
+5. After every edit, load the new revision (all scripts load together; one that fails to load keeps its previous revision running)
    teapot scripts reload
 
-12. Try a file once against the running engine
+6. See what the engine did with each script: `state` is running, error, untrusted, disabled, overridden or (no engine) not-loaded
+   teapot scripts list
+
+7. The commands your scripts define (t.command), with their arguments. They are not in `teapot schema`: this is where an agent reads their shape. Each runs as `teapot orders count` (`--help` and `--json` work like a built-in's) while the engine that loaded it runs
+   teapot commands list --json
+
+8. Try one line of Lua against the running engine (level 2: --yes off a terminal; refused while the policy is locked)
+   teapot lua eval 'return 1 + 1' --yes
+
+9. Or run a file once as a job, without installing it as a script
    teapot scripts run ./probe.lua
 
-13. See the commands the running engine's scripts define (t.command); each runs as `teapot <noun> <verb>` with --help like a built-in
-   teapot commands list
+10. A script that travels with the project goes in .teapot/scripts/ and runs only after it is trusted. Write one with --in-project
+   teapot scripts new hook add-debug-header --in-project
 
-14. Try one line against the running engine (level 2: --yes off a terminal; refused while the policy is locked)
-   teapot lua eval 'return 1 + 1' --yes
+11. See what the project script would run: file, digest, first lines, what it registers, and the diff since it was trusted (nothing runs until trusted)
+   teapot scripts trust add-debug-header --dry-run
+
+12. A person trusts exactly that digest at a terminal (one --digest per name, in the order of the names; an agent cannot trust a script the first time)
+   teapot scripts trust add-debug-header --digest 3f1c...
+
+13. After it changed: re-trust exactly the diff you read (level 2, --yes off a terminal)
+   teapot scripts trust add-debug-header --changed --digest 3f1c... --yes
+
+14. While writing it, a person lets the engine load each saved change until it stops
+   teapot scripts trust add-debug-header --follow
+
+15. See what is trusted
+   teapot scripts approvals
+
+16. Withdraw the trust
+   teapot scripts untrust add-debug-header
+
+17. A script that does not run: `error` (the message, file and line are in the row: fix the file, then `scripts reload`), `untrusted` (a project script nobody trusted: trust it as above) or `disabled` (its hooks failed 20 times in a row; `last_failure` says what: fix it, then `scripts reload` enables it and zeroes the counters)
+   teapot scripts list --json
+
+18. The hooks' health per script and per event (`health.scripts`: calls, errors, limit hits, timeouts, p95)
+   teapot proxy status --json
+
+19. The [lua] keys, read when the engine starts, with their defaults: hook-deadline-ms 100 (50 and up), hook-instructions 10000000, memory-mb 256, check-instructions 10000000, check-stuck-after-ms 10000, disable-after-failures 20 (the failures in a row that disable a script)
+   teapot config set lua.disable-after-failures 50
+
+20. Stop ends running script commands and jobs at once; hooks are not jobs and keep running on relayed traffic
+   teapot stop

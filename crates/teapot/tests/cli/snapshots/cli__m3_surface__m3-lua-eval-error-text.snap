@@ -1,0 +1,5 @@
+---
+source: crates/teapot/tests/cli/m3_surface.rs
+expression: lab.steady(&stderr(&out))
+---
+Error: lua eval: eval:1: boom (script-error)

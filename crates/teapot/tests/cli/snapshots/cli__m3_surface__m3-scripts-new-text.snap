@@ -1,0 +1,14 @@
+---
+source: crates/teapot/tests/cli/m3_surface.rs
+expression: lab.steady(&shown)
+---
+bytes        2304
+dry_run      false
+file         <root>/config/teapot/scripts/audit.lua
+kind         hook
+name         audit
+needs_trust  false
+source       user
+Note: wrote <root>/config/teapot/scripts/audit.lua; edit it, then check it
+Next: teapot scripts check audit
+Next: teapot scripts reload

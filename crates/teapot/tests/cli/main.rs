@@ -14,6 +14,7 @@ mod flows_diff;
 mod flows_import;
 mod flows_values;
 mod front_end;
+mod help_engine;
 mod intercept;
 mod interop;
 mod interop_lab;

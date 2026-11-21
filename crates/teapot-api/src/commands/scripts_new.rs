@@ -91,7 +91,7 @@ impl Command for ScriptsNew {
          with `--in-project` it goes to the project's .teapot/scripts/, where it runs only after `scripts trust <name>`, \
          and the output says so. An existing file is never overwritten: pick another name or delete the file. \
          The name is the file stem: 1 to 64 letters, digits, `-` and `_`. \
-         Check templates (passive and active) arrive with `t.check` in M5. \
+         The API a script can call is in `teapot guide lua-api`. Check templates (passive and active) arrive with `t.check` in M5. \
          The result lists the next commands: `scripts check`, `scripts reload`. Works with no engine running; --dry-run shows the path and writes nothing.",
     )
     .mutating()

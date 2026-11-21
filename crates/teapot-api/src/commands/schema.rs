@@ -110,6 +110,10 @@ impl Command for Schema {
          `arguments` (the object the control socket takes), `result` (the envelope --json \
          prints, `{\"<key>\": ..., \"advice\": [...]}`) and `error` (the envelope on standard \
          error), and for a streaming command `item`. Use --json to get the schemas as data. \
+         This covers the commands built into teapot. The commands that scripts define \
+         (`t.command`) are dynamic and are not here: while an engine that loaded the script runs, \
+         `teapot commands list --json` gives each one's name, level, effect and arguments, and \
+         `teapot <its words> --help` its help. \
          Read-only; reads no project and works with no engine running.",
     )
     .args(&[ArgHint::positional("command").value_name("COMMAND")])

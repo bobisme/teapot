@@ -1,0 +1,8 @@
+---
+source: crates/teapot/tests/cli/m3_surface.rs
+expression: lab.steady(&stdout(&out))
+---
+digest  f7931964a06ea2e30f75fee65e32653ff678e53168633a13dd2e214104772520
+length  23
+result  {"a":1,"b":"x"}
+Next: teapot flows list --limit 20

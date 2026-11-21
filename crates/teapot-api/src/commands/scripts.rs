@@ -143,6 +143,8 @@ impl Command for ScriptsList {
          running at that moment (never its neighbours in the same call), and \
          when none is running it is counted under `health.scripts.unattributed` \
          of `proxy status` and charged to no script. \
+         A project script that a person is having the engine follow \
+         (`scripts trust --follow`) says `followed` in its `note`. \
          With no engine, the files are listed from disk and each is \
          `not-loaded`: nothing was run, and the hooks and commands are not \
          known. Read-only; it is not audited.",
@@ -214,6 +216,8 @@ impl Command for ScriptsReload {
          reload is already running this one is refused at once. The change \
          is recorded in the audit log.",
     )
+    .columns(&["name", "source", "state", "hooks", "calls", "errors", "p95_us", "note"])
+    .rows_field("scripts")
     .mutating()
     .args(&[ArgHint::positional("name").value_name("NAME")])
     .examples(&[

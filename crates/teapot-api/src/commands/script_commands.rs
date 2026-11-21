@@ -354,7 +354,9 @@ impl Command for CommandsList {
          dotted name as one word); `teapot <its words> --help` shows its \
          arguments. Script commands exist only while an engine that loaded \
          the script runs: with no engine this lists nothing. The built-in \
-         commands are in `teapot --help` and `teapot schema`. Read-only.",
+         commands are in `teapot --help` and `teapot schema`; the script commands are \
+         not in `teapot schema`, so `--json` here (each with its `args`, level and \
+         `mutates`) is where an agent reads their shape. Read-only.",
     )
     .columns(&["name", "script", "level", "mutates", "summary"])
     .ascii_text()
@@ -366,7 +368,7 @@ impl Command for CommandsList {
         Example::new("See what the scripts define", "teapot commands list --json").output(
             r#"{"commands":[{"name":"orders.dump","summary":"List order IDs seen","script":"orders","line":12,"mutates":false,"level":1,"args":[]}],"advice":[]}"#,
         ),
-        Example::new("Read a command's arguments and help", "teapot help"),
+        Example::new("See which script defines them and whether it runs", "teapot scripts list"),
     ]);
 }
 

@@ -11,5 +11,6 @@ refused       read a refusal, fix it with the command it names, and lift a stop
 inspect       find flows, read one, follow new ones, take them elsewhere
 limits        attach a pass, pin names, check what a target would be allowed
 housekeeping  change settings, back a project up and verify it, replace the CA
-scripts       write, check, trust, reload and call a script
+scripts       write, check, load, trust and call a script; fix one that is untrusted, disabled or in error
+lua-api       every field of t and of flow objects: where it works, how it is called, what it does
 agents        the output contract, exit codes and how to find any command's shape

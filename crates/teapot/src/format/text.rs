@@ -47,7 +47,26 @@ pub fn envelope(env: &Envelope, style: &Style) -> String {
     let mut out = String::new();
     match &env.value {
         Value::Array(items) => table(&mut out, items, style),
-        Value::Object(map) => record(&mut out, map, style),
+        Value::Object(map) => {
+            let rows = style
+                .rows_field
+                .as_deref()
+                .and_then(|field| map.get(field).map(|rows| (field, rows)));
+            if let Some((field, Value::Array(items))) = rows {
+                // A record whose rows are a table: the totals as lines, then
+                // the rows with the command's columns, as the list prints them.
+                let mut rest = map.clone();
+                rest.remove(field);
+                let plain = Style {
+                    fields: Vec::new(),
+                    ..style.clone()
+                };
+                record(&mut out, &rest, &plain);
+                table(&mut out, items, style);
+            } else {
+                record(&mut out, map, style);
+            }
+        }
         Value::Null => {}
         scalar => {
             out.push_str(&cell(scalar, style));
@@ -438,6 +457,7 @@ mod tests {
             fields: Vec::new(),
             blocks: false,
             ascii: false,
+            rows_field: None,
         }
     }
 

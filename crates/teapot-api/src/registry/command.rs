@@ -499,6 +499,12 @@ pub struct CommandSpec {
     /// that only looks like another reads as what it is. Not in JSON.
     #[serde(skip)]
     pub ascii_text: bool,
+    /// The result field that holds the rows of a table inside a record
+    /// (bn-61zf: `scripts reload`'s `scripts`). Text and pretty output print
+    /// the other fields as key and value lines, then the rows as a table with
+    /// [`CommandSpec::columns`]. Not in JSON.
+    #[serde(skip)]
+    pub rows_field: Option<&'static str>,
     /// The result field that is a document (bn-30v: `flows export`'s
     /// `content`). When the result has it as a string, text and pretty
     /// output print it alone on stdout, as a file would hold it (escaped at a
@@ -551,6 +557,7 @@ impl CommandSpec {
             columns: &[],
             wide_as_blocks: false,
             ascii_text: false,
+            rows_field: None,
             document: None,
             preview: None,
         }
@@ -631,6 +638,14 @@ impl CommandSpec {
     #[must_use]
     pub const fn ascii_text(mut self) -> Self {
         self.ascii_text = true;
+        self
+    }
+
+    /// Names the field of the result that holds a table's rows; see
+    /// [`CommandSpec::rows_field`].
+    #[must_use]
+    pub const fn rows_field(mut self, field: &'static str) -> Self {
+        self.rows_field = Some(field);
         self
     }
 

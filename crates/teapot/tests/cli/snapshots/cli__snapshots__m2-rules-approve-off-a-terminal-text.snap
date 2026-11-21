@@ -3,3 +3,4 @@ source: crates/teapot/tests/cli/snapshots.rs
 expression: "steady(&lab, &shown)"
 ---
 Error: teapot rules approve needs a person to confirm it at a terminal (human-confirmation-required)
+Fix: teapot rules approve map-local-1

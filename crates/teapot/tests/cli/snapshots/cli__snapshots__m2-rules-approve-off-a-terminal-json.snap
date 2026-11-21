@@ -2,4 +2,4 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: "steady(&lab, &shown)"
 ---
-{"error":{"code":4,"message":"teapot rules approve needs a person to confirm it at a terminal","reason":"human-confirmation-required"},"advice":[]}
+{"error":{"code":4,"fix":"teapot rules approve map-local-1","message":"teapot rules approve needs a person to confirm it at a terminal","reason":"human-confirmation-required"},"advice":[]}

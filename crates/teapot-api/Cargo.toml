@@ -16,6 +16,9 @@ schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 teapot-core.workspace = true
+# bn-61zf: `teapot guide lua-api` prints the Lua API reference from the code's own
+# table (teapot-lua is light: it depends on teapot-core and mlua only).
+teapot-lua.workspace = true
 thiserror.workspace = true
 time.workspace = true
 # bn-hnd4: the audit row of `lua eval` holds the SHA-256 of the code.

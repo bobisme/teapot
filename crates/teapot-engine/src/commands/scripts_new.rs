@@ -35,7 +35,7 @@ fn directory(ctx: &impl ProjectCtx, in_project: bool) -> Result<PathBuf, Command
                 reasons::NO_DIRECTORY,
                 format!("cannot find the user's config directory: {e}"),
             )
-            .with_fix("teapot scripts new <kind> <name> --in-project")
+            .with_fix("teapot scripts new hook my-hook --in-project")
         })
 }
 
@@ -45,9 +45,9 @@ fn new_script(
 ) -> Result<Reply<NewScript>, CommandError> {
     let kind = Kind::parse(&args.kind).map_err(|e| match e {
         KindError::Later(_) => CommandError::usage(reasons::NOT_YET, e.to_string())
-            .with_fix("teapot scripts new hook <name>"),
+            .with_fix("teapot scripts new --help"),
         KindError::Unknown(_) => CommandError::usage(reasons::UNKNOWN_KIND, e.to_string())
-            .with_fix("teapot scripts new hook <name>"),
+            .with_fix("teapot scripts new --help"),
     })?;
     let name = args.name.as_deref().unwrap_or_else(|| kind.default_name());
     let text = templates::render(kind, name).map_err(|why| {

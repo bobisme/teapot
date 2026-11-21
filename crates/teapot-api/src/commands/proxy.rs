@@ -329,7 +329,10 @@ impl Command for ProxyStatusCommand {
          while disabled the `reason` (its failures, or the watchdog: it held a Lua thread \
          past its limits and the state was replaced without it); `lua_off` once Lua is off \
          and `host` while a stuck Lua state was replaced or Lua is off. A reload zeroes them \
-         and enables every script; once Lua is off only an engine restart turns it on.",
+         and enables every script; once Lua is off only an engine restart turns it on. \
+         `health.scripts_following` lists the project scripts a person is having the engine \
+         follow (`scripts trust --follow`: it loads each saved change until it stops; empty \
+         otherwise), and `scripts list` says `followed` in the `note` of each.",
     )
     .examples(&[
         Example::new("Show the engine", "teapot proxy status"),

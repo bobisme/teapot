@@ -64,6 +64,9 @@ pub struct Style {
     /// bn-21o9: escape every character that is not plain ASCII
     /// (`CommandSpec::ascii_text`).
     pub ascii: bool,
+    /// The result field that holds a table's rows inside a record
+    /// (`CommandSpec::rows_field`).
+    pub rows_field: Option<String>,
 }
 
 /// Writes a finished result.
@@ -249,6 +252,7 @@ mod tests {
             fields: vec!["id".into()],
             blocks: false,
             ascii: false,
+            rows_field: None,
         }
     }
 

@@ -92,7 +92,28 @@ pub trait Engines {
     /// Exit 2 when an engine exists but cannot be reached or fails the
     /// handshake.
     fn connect(&self, project: Option<&Path>) -> Result<Option<Box<dyn Backend>>, CommandError>;
+
+    /// Like [`Engines::connect`], for the one question that must never hold
+    /// up or fail a command: the engine's script commands (bn-61zf). It waits
+    /// at most [`LISTING_WAIT`] for each step (the lock's database, the
+    /// handshake, the reply), so a stale, stuck or foreign engine costs a
+    /// fraction of a second and the caller falls back to the built-in
+    /// catalog. The default is `connect`.
+    ///
+    /// # Errors
+    ///
+    /// As `connect`, within the shorter bounds.
+    fn connect_for_listing(
+        &self,
+        project: Option<&Path>,
+    ) -> Result<Option<Box<dyn Backend>>, CommandError> {
+        self.connect(project)
+    }
 }
+
+/// How long the script-command listing waits for the engine at each step:
+/// the project ID, the handshake and the reply (bn-61zf: about 300 ms).
+pub const LISTING_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// No engine ever runs: for tests of the offline path.
 #[cfg(test)]
@@ -134,8 +155,12 @@ fn locate_error(error: ProjectError) -> CommandError {
     }
 }
 
-impl Engines for SocketEngines {
-    fn connect(&self, project: Option<&Path>) -> Result<Option<Box<dyn Backend>>, CommandError> {
+impl SocketEngines {
+    fn connect_with(
+        &self,
+        project: Option<&Path>,
+        config: &DiscoveryConfig,
+    ) -> Result<Option<Box<dyn Backend>>, CommandError> {
         let cwd = std::env::current_dir().map_err(|e| {
             CommandError::system(
                 "no-working-directory",
@@ -145,8 +170,31 @@ impl Engines for SocketEngines {
         let dir = teapot_store::project::locate(project, &cwd, &self.env)
             .map_err(locate_error)?
             .dir;
-        let found = proxy::find_engine(&dir, &self.env, &DiscoveryConfig::default())?;
+        let found = proxy::find_engine(&dir, &self.env, config)?;
         Ok(found.map(|found| Box::new(SocketBackend { dir, found }) as Box<dyn Backend>))
+    }
+}
+
+impl Engines for SocketEngines {
+    fn connect(&self, project: Option<&Path>) -> Result<Option<Box<dyn Backend>>, CommandError> {
+        self.connect_with(project, &DiscoveryConfig::default())
+    }
+
+    fn connect_for_listing(
+        &self,
+        project: Option<&Path>,
+    ) -> Result<Option<Box<dyn Backend>>, CommandError> {
+        let base = DiscoveryConfig::default();
+        let config = DiscoveryConfig {
+            start_grace: LISTING_WAIT,
+            client: teapot_api::socket::client::ClientConfig {
+                handshake_timeout: LISTING_WAIT,
+                request_timeout: Some(LISTING_WAIT),
+                ..base.client.clone()
+            },
+            ..base
+        };
+        self.connect_with(project, &config)
     }
 }
 

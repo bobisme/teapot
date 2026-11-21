@@ -1,0 +1,516 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: text
+---
+The Lua API reference
+
+1. Start a script that uses it (the template shows the common calls in comments)
+   teapot scripts new hook my-hook
+
+2. Check the names you wrote against this reference (static: it never runs the script)
+   teapot scripts check my-hook
+
+3. The same reference as data: one row per field
+   teapot guide lua-api --json
+
+The API: every field of `t` (= require("teapot")) and of flow objects. `both` works in hooks and commands; `check` only inside a command or job (in a hook it raises); `hook` only in hooks; `later` raises "not available" until that milestone.
+
+t.check  [later M5]
+  t.check.passive{...}, t.check.active{...}
+  passive and active checks
+
+t.lead  [later M5]
+  t.lead{id, title, weight, run}
+  lead rules
+
+t.findings  [later M5]
+  t.findings
+  findings
+
+t.sessions  [later M4]
+  t.sessions
+  sessions
+
+flow  [both]
+  flow
+  The flow a hook or check is handed: a read-only snapshot of the record and its bodies.
+
+flow.id  [both]
+  flow.id
+  The flow's number (integer), as in `teapot flows show <id>`.
+
+flow.origin  [both]
+  flow.origin
+  What produced the flow: proxy, replay, crawl, ... (string).
+
+flow.state  [both]
+  flow.state
+  Where the flow is in its life: live, intercepted, complete, error, ... (string).
+
+flow.parent  [both]
+  flow.parent
+  The flow this one was derived from (a replay's original), or nil.
+
+flow.tags  [both]
+  flow.tags
+  The tags so far, sorted, as an array of strings (a fresh table each time).
+
+flow.note  [both]
+  flow.note
+  The note so far (string), or nil. Assignable in a hook (`flow.note = text`, 64 KiB at most; the last one wins).
+
+flow.session  [both]
+  flow.session
+  The session name the flow carries, or nil.
+
+flow.in_scope  [both]
+  flow.in_scope
+  True when the request is in the confirmed scope.
+
+flow.noise  [both]
+  flow.noise
+  The flow's noise class: none, static, telemetry or browser (string), as `noise:` matches it.
+
+flow.error  [both]
+  flow.error
+  Why the flow ended in error or malformed (string), or nil.
+
+flow.timing  [both]
+  flow.timing.request.start, flow.timing.response.headers_done
+  Table with `request` and (when a response arrived) `response`, each holding RFC 3339 `start`, `headers_done`, `body_done` (a key is absent when it never happened).
+
+flow.request  [both]
+  flow.request
+  The request as received (userdata).
+
+flow.response  [both]
+  flow.response
+  The response as received (userdata), or nil when none has arrived.
+
+flow.request.method  [both]
+  flow.request.method
+  The method, case kept (byte string); nil when the request line did not parse. Assignable in a request hook.
+
+flow.request.target  [both]
+  flow.request.target
+  The request target exactly as sent: /a?b, an absolute URL, host:port or * (byte string). Assignable in a request hook; an absolute URL naming another host moves the request.
+
+flow.request.scheme  [both]
+  flow.request.scheme
+  The upstream scheme, http or https; nil when never determined. Assignable in a request hook: a destination change (one pass unit).
+
+flow.request.host  [both]
+  flow.request.host
+  The upstream host (string, no brackets for IPv6); nil when never determined. Assignable in a request hook: a destination change (one pass unit); Host follows.
+
+flow.request.port  [both]
+  flow.request.port
+  The upstream port (integer); nil when never determined. Assignable in a request hook: a destination change (one pass unit).
+
+flow.request.path  [both]
+  flow.request.path
+  The path of the target, without query or fragment (byte string); nil for a CONNECT. Assignable in a request hook (starts with /; the query is kept).
+
+flow.request.query  [both]
+  flow.request.query
+  The query string after the first `?`, undecoded; nil when the target has none, empty for a bare `?`. Assignable in a request hook; nil removes it.
+
+flow.request.url  [both]
+  flow.request.url
+  scheme://host[:port]path[?query], the default port left out (byte string). Assignable in a request hook: path, query and a destination change at once.
+
+flow.request:query_pairs  [both]
+  flow.request:query_pairs()
+  The query as an array of {name, value} tables, percent-decoded, in order, duplicates kept.
+
+flow.request.version  [both]
+  flow.request.version
+  The HTTP version text as sent, for example `HTTP/1.1`.
+
+flow.request.headers  [both]
+  flow.request.headers
+  The header list (userdata): exact bytes, wire order, casing and duplicates kept.
+
+flow.request.trailers  [both]
+  flow.request.trailers
+  The trailer list (same type as headers); nil when there was no trailer section.
+
+flow.request.body  [both]
+  flow.request.body
+  The body with content-coding removed, as a binary-safe Lua string; nil (never "") when it is not available, see body_state.
+
+flow.request.raw_body  [both]
+  flow.request.raw_body
+  The body bytes as they were on the wire (before content-coding was removed); nil when not available.
+
+flow.request.body_state  [both]
+  flow.request.body_state
+  none, buffered, not_read (a headers hook: there every body reader raises "body not read yet", naming the body hook to use), streamed or too_large: why a body is or is not available.
+
+flow.request.body_complete  [both]
+  flow.request.body_complete
+  For a buffered body: false when it was truncated or interrupted. Nil otherwise.
+
+flow.request.timing  [both]
+  flow.request.timing
+  Table with RFC 3339 `start`, `headers_done`, `body_done` (a key is absent when it never happened).
+
+flow.request:text  [both]
+  flow.request:text()
+  The body as UTF-8 text (or Latin-1 when the Content-Type says so). Returns nil and a reason when there is no body, it is not valid in its charset, or the charset is not supported.
+
+flow.request:json  [both]
+  flow.request:json()
+  Parses the body as JSON. Returns the value, or nil and an error string. JSON null is mlua's null sentinel.
+
+flow.request:form  [both]
+  flow.request:form()
+  Parses the body as urlencoded form data into an array of {name, value} tables, in order. Returns nil and a reason for multipart or other content types, or no body.
+
+flow.request.headers:get  [both]
+  flow.request.headers:get(name)
+  The first value of the header `name` (ASCII case-insensitive; byte string), or nil.
+
+flow.request.headers:get_all  [both]
+  flow.request.headers:get_all(name)
+  Every value of the header `name`, in order, as an array.
+
+flow.request.headers:has  [both]
+  flow.request.headers:has(name)
+  True when a header `name` exists.
+
+flow.request.headers:count  [both]
+  flow.request.headers:count(name)
+  How many headers are named `name`.
+
+flow.request.headers:names  [both]
+  flow.request.headers:names()
+  The distinct header names (case-insensitive), first spelling, in first-seen order.
+
+flow.request.headers:iter  [both]
+  flow.request.headers:iter()
+  Iterator over every header, in wire order, duplicates included: `for name, value in h:iter() do`. `pairs(h)` and `#h` work too.
+
+flow.response.status  [both]
+  flow.response.status
+  The status code (integer); nil when the status line did not parse. Assignable in a response hook.
+
+flow.response.reason  [both]
+  flow.response.reason
+  The reason phrase as sent (byte string, may be empty). Assignable in a response hook.
+
+flow.response.version  [both]
+  flow.response.version
+  The HTTP version text as sent, for example `HTTP/1.1`.
+
+flow.response.headers  [both]
+  flow.response.headers
+  The header list (userdata): exact bytes, wire order, casing and duplicates kept.
+
+flow.response.trailers  [both]
+  flow.response.trailers
+  The trailer list (same type as headers); nil when there was no trailer section.
+
+flow.response.body  [both]
+  flow.response.body
+  The body with content-coding removed, as a binary-safe Lua string; nil (never "") when it is not available, see body_state.
+
+flow.response.raw_body  [both]
+  flow.response.raw_body
+  The body bytes as they were on the wire (before content-coding was removed); nil when not available.
+
+flow.response.body_state  [both]
+  flow.response.body_state
+  none, buffered, not_read (a headers hook: there every body reader raises "body not read yet", naming the body hook to use), streamed or too_large: why a body is or is not available.
+
+flow.response.body_complete  [both]
+  flow.response.body_complete
+  For a buffered body: false when it was truncated or interrupted. Nil otherwise.
+
+flow.response.timing  [both]
+  flow.response.timing
+  Table with RFC 3339 `start`, `headers_done`, `body_done` (a key is absent when it never happened).
+
+flow.response:text  [both]
+  flow.response:text()
+  The body as UTF-8 text (or Latin-1 when the Content-Type says so). Returns nil and a reason when there is no body, it is not valid in its charset, or the charset is not supported.
+
+flow.response:json  [both]
+  flow.response:json()
+  Parses the body as JSON. Returns the value, or nil and an error string. JSON null is mlua's null sentinel.
+
+flow.response:form  [both]
+  flow.response:form()
+  Parses the body as urlencoded form data into an array of {name, value} tables, in order. Returns nil and a reason for multipart or other content types, or no body.
+
+flow.response.headers:get  [both]
+  flow.response.headers:get(name)
+  The first value of the header `name` (ASCII case-insensitive; byte string), or nil.
+
+flow.response.headers:get_all  [both]
+  flow.response.headers:get_all(name)
+  Every value of the header `name`, in order, as an array.
+
+flow.response.headers:has  [both]
+  flow.response.headers:has(name)
+  True when a header `name` exists.
+
+flow.response.headers:count  [both]
+  flow.response.headers:count(name)
+  How many headers are named `name`.
+
+flow.response.headers:names  [both]
+  flow.response.headers:names()
+  The distinct header names (case-insensitive), first spelling, in first-seen order.
+
+flow.response.headers:iter  [both]
+  flow.response.headers:iter()
+  Iterator over every header, in wire order, duplicates included: `for name, value in h:iter() do`. `pairs(h)` and `#h` work too.
+
+flow:tag  [hook]
+  flow:tag(name)
+  Adds a tag to the flow (1 to 64 bytes of letters, digits and _ - . : / @ + =; at most 32 per call).
+
+flow:drop  [hook]
+  flow:drop()
+  Drops the flow: a request gets the same local 502 as an intercept drop and nothing is sent; a response closes both connections.
+
+flow:respond  [hook]
+  flow:respond{status, reason, headers, body}
+  Answers from teapot: nothing is sent upstream (in a response hook, replaces the server's answer). status 200 to 599, default 200.
+
+flow:intercept  [hook]
+  flow:intercept()
+  Pauses the flow in the intercept queue.
+
+flow.request.headers:set  [hook]
+  flow.request.headers:set(name, value)
+  In a request hook: the first header `name` keeps its place and casing and takes `value`; the later ones go; appended when absent.
+
+flow.request.headers:add  [hook]
+  flow.request.headers:add(name, value)
+  In a request hook: appends a header; duplicates are kept.
+
+flow.request.headers:remove  [hook]
+  flow.request.headers:remove(name)
+  In a request hook: removes every header `name`; returns how many.
+
+flow.request:set_body  [hook]
+  flow.request:set_body(bytes)
+  In a request hook: replaces the body (sent as given; Content-Encoding removed, Content-Length corrected).
+
+flow.request:set_json  [hook]
+  flow.request:set_json(value)
+  In a request hook: the body becomes compact JSON of value (t.util.json.null is null); Content-Type added when absent.
+
+flow.request:set_form  [hook]
+  flow.request:set_form(pairs)
+  In a request hook: the body becomes a urlencoded form of { {name, value}, ... } in order, or {name = value} sorted by name.
+
+flow.response.headers:set  [hook]
+  flow.response.headers:set(name, value)
+  In a response hook: the first header `name` keeps its place and casing and takes `value`; the later ones go; appended when absent.
+
+flow.response.headers:add  [hook]
+  flow.response.headers:add(name, value)
+  In a response hook: appends a header; duplicates are kept.
+
+flow.response.headers:remove  [hook]
+  flow.response.headers:remove(name)
+  In a response hook: removes every header `name`; returns how many.
+
+flow.response:set_body  [hook]
+  flow.response:set_body(bytes)
+  In a response hook: replaces the body (sent as given; Content-Encoding removed, Content-Length corrected).
+
+flow.response:set_json  [hook]
+  flow.response:set_json(value)
+  In a response hook: the body becomes compact JSON of value (t.util.json.null is null); Content-Type added when absent.
+
+flow.response:set_form  [hook]
+  flow.response:set_form(pairs)
+  In a response hook: the body becomes a urlencoded form of { {name, value}, ... } in order, or {name = value} sorted by name.
+
+flow:stream  [hook]
+  flow:stream()
+  In a request_headers or response_headers hook: the message's body is streamed instead of buffered, so the request or response hooks do not run on it and the flow is tagged script-streamed:<script> (and body-stages-skipped when a body stage wanted it). Header edits still apply. Raises in a body hook; flow:intercept() raises in a headers hook.
+
+t.on  [both]
+  t.on(event, [{filter = "..."},] function(flow) ... end)
+  Register a hook at a script's top level. Events: request_headers, request, response_headers, response, websocket_message, flow_error, tls_connect, start, stop. The filter (the `flows list` language) is checked when the script loads and evaluated before Lua is called: a flow that matches no hook never reaches Lua. Hooks of one event run in load order on one flow object.
+
+hook:websocket_message  [both]
+  t.on("websocket_message", [{filter = "..."},] function(flow) ... end)
+  Runs in the WebSocket relay for each whole text or binary message, before it is forwarded; `flow` is the upgrade flow and `flow.message` the message. It may set the payload (`flow.message.payload = ...`, sent only while the flow is in scope), drop it (`flow:drop()`), tag and note. Frame order is kept; edits and drops are tagged on the flow (script-ws-edited, script-ws-dropped); a message over the capture cap is not held and its hooks do not run (script-ws-skipped).
+
+hook:flow_error  [both]
+  t.on("flow_error", [{filter = "..."},] function(flow) ... end)
+  Runs when an exchange of the proxy ends in the error state; `flow` is read-only and `flow.error` says why. A notification: the engine does not wait for it.
+
+hook:tls_connect  [both]
+  t.on("tls_connect", [{filter = "..."},] function(flow) ... end)
+  Runs after an intercepted CONNECT's client TLS handshake and the gate's name check, before the first request; `flow.request` is the CONNECT request (`method` "CONNECT", `host`, `port`), `flow.in_scope` the scope's answer for it. It may only tag (every flow of the connection gets the tags); it cannot change the connection or what is intercepted.
+
+hook:start  [both]
+  t.on("start", function(info) ... end)
+  Runs once in each state when the script's revision becomes live (every load or reload runs the script's top level again: a new revision), with `info.role` "hook" or "check". It cannot wait; `t.store` and `t.log` act for the script. A failure is logged and counted; the script stays loaded.
+
+hook:stop  [both]
+  t.on("stop", function(info) ... end)
+  Runs once in each state when the script's revision leaves: replaced or dropped by a reload, disabled, or at engine stop (all stop hooks get 1 s in all there). `info.role` as for start.
+
+flow.message  [both]
+  flow.message
+  In a websocket_message hook, the message: `direction` (client_to_server, server_to_client), `type` (text, binary), `seq`, `length`, `payload` and `text` (the bytes); nil in every other hook. Assignable there: `flow.message.payload = bytes` (or `.text`, the same) replaces the payload, 16 MiB at most, same opcode (a text message needs valid UTF-8); it is sent in the message's place only while the flow is in the confirmed scope (a content edit), else the original goes on, tagged script-ws-refused.
+
+t.command  [both]
+  t.command(name, {help = "...", args = {{name = "id", type = "flow", required = true, help = "...", positional = false}}, mutates = true, level = 2}, function(args) ... return value end)
+  Register a command at a script's top level: it is then `teapot <name words>` in the CLI, in the socket's `commands list` and in the palette, while an engine that loaded the script runs. Argument types: string, integer, number, boolean (a switch), flow (a flow ID). `mutates` (default true) and `level` (1 or 2, default 2: needs --yes off a terminal) are declared here. The handler runs as a job in the check state with the arguments table; its return value is the JSON result. A name that collides with a built-in fails the load.
+
+t.cmd  [check]
+  local result = t.cmd(name, args)
+  Calls any teapot command by its dotted name ("flows.replay", a script command) with its arguments by field name ({flow = "12"}, as `teapot schema` lists them) and waits for it inside a command: returns the command's result (a streaming command's is {items, cut, result}, at most 1,000 items). It runs through the same registry, policy lock and audit as the CLI, as the client script:<name> with no terminal: level 2 needs yes = true in args, level 3 is always refused, the policy lock applies, a script command called this way runs one level deeper (at most 8). Never from a script: scripts.trust in every form, re-trust included, and rules.approve (a person's approval), scripts.new (a script must not plant scripts), ca.install (the system's trust stores), scope.add (widens the scope a person set), lua.eval and scripts.run (code not loaded and trusted as a script), browser, clients.attach and proxy.start (a person's terminal or desktop); `-` for standard input is refused, give the text. A refusal or failure raises {code, reason, message, fix} (pcall catches it); in a hook it raises an error.
+
+t.http.send  [check]
+  local response, id = t.http.send{method, url, headers, body, follow, timeout}
+  Sends a request through teapot's replay client (origin `script`; scope, pass, window, stop; one request unit per request and per redirect hop) and waits for it inside a command: returns the response object and the new flow's id. A refusal or a send cut short raises {code, reason, message, fix}; in a hook it raises an error.
+
+t.http.send_all  [check]
+  local results = t.http.send_all(requests, {concurrency = n})
+  Sends a list of t.http.send request tables (at most 1,000) in one wait, at most `concurrency` in flight (default 10, 1 to 50), each exactly as t.http.send (scope, pass, window, stop, one unit each). Returns a list in request order: {response = <response>, id = <flow id or nil>} or {error = {code, reason, message, fix}}; a refused or failed send never fails the batch, and a stop or cancel returns what finished with the rest as errors. A bad request table raises naming its position; in a hook it raises an error.
+
+t.flows.list  [check]
+  t.flows.list(filter, {limit = 1000, after = cursor})
+  flows matching a `teapot flows list` filter, newest first, as a list (#, map, filter, each) of flow objects without bodies; at most 10,000 (default 1,000); list.cut says more matched, list.next continues it
+
+t.flows.get  [check]
+  t.flows.get(id)
+  the flow with this number as a flow object with its bodies; raises no-such-flow when there is none
+
+t.store.get  [both]
+  t.store.get(key)
+  This script's value for key (a copy), or nil. Reads memory, never waits: a hook sees its own set at once, and a set from the check state (or from a hook, in a command) as soon as that set returned.
+
+t.store.set  [both]
+  t.store.set(key, value)
+  Stores a JSON-compatible value (nil deletes) for this script, visible at once to both states and kept across scripts reload and engine restarts (written to the project off the hot path). Keys are 1 to 256 bytes of text; a value is at most 64 KiB (65536 bytes) as JSON, a script's store at most 1 MiB (1048576 bytes, each key costing its length + its value's size + 32): past a cap it raises an error naming the cap.
+
+t.store.delete  [both]
+  t.store.delete(key)
+  Removes this script's key; returns true when it was there.
+
+t.store.keys  [both]
+  t.store.keys()
+  This script's keys, sorted, as an array of strings.
+
+t.log.debug  [both]
+  t.log.debug(...)
+  A debug line in the engine's log, with this script's name.
+
+t.log.info  [both]
+  t.log.info(...)
+  An info line in the engine's log (and the TUI's log view), with this script's name. Arguments are joined with spaces like print; control characters and other non-ASCII bytes are escaped (\xNN); a line is cut at 1 KiB shown (4 KiB taken). At most 10 lines a second per script after a burst of 50: lines past that are dropped and counted in the next line.
+
+t.log.warn  [both]
+  t.log.warn(...)
+  A warning line in the engine's log, with this script's name.
+
+t.log.error  [both]
+  t.log.error(...)
+  An error line in the engine's log, with this script's name; it does not raise.
+
+t.scope.contains  [both]
+  t.scope.contains(url_or_host)
+  True when the confirmed scope covers it: a URL (http:// or https://) is judged as a GET to it would be (host, scheme, port, path); a bare host (or host:port) is in scope when an entry covers the host. False for anything that does not parse.
+
+t.scope.list  [both]
+  t.scope.list()
+  The confirmed scope's entries, in order, as strings like `teapot scope list` shows them. Read-only.
+
+t.util.base64.encode  [both]
+  t.util.base64.encode(s)
+  encode the bytes of s as base64; raises past the 20 MB limit
+
+t.util.base64.decode  [both]
+  t.util.base64.decode(s)
+  decode base64 text to bytes; raises on malformed input or past the limits of teapot decode
+
+t.util.base64url.encode  [both]
+  t.util.base64url.encode(s)
+  encode the bytes of s as base64url; raises past the 20 MB limit
+
+t.util.base64url.decode  [both]
+  t.util.base64url.decode(s)
+  decode base64url text to bytes; raises on malformed input or past the limits of teapot decode
+
+t.util.hex.encode  [both]
+  t.util.hex.encode(s)
+  encode the bytes of s as hex; raises past the 20 MB limit
+
+t.util.hex.decode  [both]
+  t.util.hex.decode(s)
+  decode hex text to bytes; raises on malformed input or past the limits of teapot decode
+
+t.util.url.encode  [both]
+  t.util.url.encode(s)
+  encode the bytes of s as url; raises past the 20 MB limit
+
+t.util.url.decode  [both]
+  t.util.url.decode(s)
+  decode url text to bytes; raises on malformed input or past the limits of teapot decode
+
+t.util.html.encode  [both]
+  t.util.html.encode(s)
+  encode the bytes of s as html; raises past the 20 MB limit
+
+t.util.html.decode  [both]
+  t.util.html.decode(s)
+  decode html text to bytes; raises on malformed input or past the limits of teapot decode
+
+t.util.sha1  [both]
+  t.util.sha1(data, raw)
+  sha1 of data as lowercase hex, or raw bytes when raw is true
+
+t.util.sha256  [both]
+  t.util.sha256(data, raw)
+  sha256 of data as lowercase hex, or raw bytes when raw is true
+
+t.util.md5  [both]
+  t.util.md5(data, raw)
+  md5 of data as lowercase hex, or raw bytes when raw is true
+
+t.util.hmac  [both]
+  t.util.hmac(alg, key, data, raw)
+  HMAC of data; alg is "sha1", "sha256" or "md5"; hex, or raw bytes when raw is true
+
+t.util.jwt.parse  [both]
+  t.util.jwt.parse(token)
+  header, payload, alg, typ, exp and signature_len of a JWT; structure only, nothing is verified
+
+t.util.re.find  [both]
+  t.util.re.find(pattern, s, init)
+  start, stop (1-based, inclusive) of the first match, or nil; linear-time regex, size-limited
+
+t.util.re.match  [both]
+  t.util.re.match(pattern, s, init)
+  match table (m[0], groups, m.named, m.start, m.stop) or nil
+
+t.util.re.gmatch  [both]
+  t.util.re.gmatch(pattern, s)
+  iterator of match tables
+
+t.util.re.gsub  [both]
+  t.util.re.gsub(pattern, s, repl, max)
+  replace matches; repl is a $1-template string, a function or a table; returns string and count
+
+t.util.json.encode  [both]
+  t.util.json.encode(value)
+  compact JSON text of a Lua value; raises on cycles, functions and non-UTF-8 strings
+
+t.util.json.decode  [both]
+  t.util.json.decode(text)
+  Lua value of JSON text; null is t.util.json.null; raises on malformed input
+
+t.util.json.null  [both]
+  t.util.json.null
+  the value JSON null decodes to and encodes from
