@@ -78,7 +78,13 @@ fn check_invariants(ex: &[Exchange<'_>], c: &Correlation) {
     assert_eq!(c.steps.len(), ex.len().min(MAX_EXCHANGES));
     let params: Vec<Vec<crate::shape::Param>> = ex
         .iter()
-        .map(|e| crate::shape::params(&e.request))
+        .map(|e| {
+            let mut all = crate::shape::params(&e.request);
+            if let Some(h) = e.request.headers {
+                all.extend(headers::params(h).0);
+            }
+            all
+        })
         .collect();
     for e in &c.explained {
         assert!(e.source_step < e.step, "{e:?}");
@@ -775,6 +781,218 @@ fn comparisons_are_bounded_on_a_hostile_body() {
     assert!(c.explained.is_empty(), "{c:?}");
 }
 
+// ---- request headers `core::shape` does not list (bn-25pv) ----
+
+const TOKEN_B: &str = "ckt-7Hq2Lm9Xw4Rz8Tb3";
+
+/// A response that issues [`TOKEN_B`] in `put`, then a request that sends it
+/// in the request header `carrier`.
+fn issued_then_sent(put: &str, carrier: &str) -> Vec<Rec> {
+    let source = match put {
+        "body" => rec("GET", "/app/checkout", &[], "").reply(
+            &[HTML],
+            &format!(
+                r#"<form><input type="hidden" name="checkout_token" value="{TOKEN_B}"></form>"#
+            ),
+        ),
+        "header" => rec("GET", "/app/checkout", &[], "")
+            .reply(&[HTML, ("X-Checkout-Token", TOKEN_B)], "<p>ok</p>"),
+        _ => rec("POST", "/app/api/basket", &[JSON], r#"{"item":"teapot"}"#).reply(
+            &[JSON],
+            &format!(r#"{{"basket_id":"b-1","checkout_token":"{TOKEN_B}"}}"#),
+        ),
+    };
+    vec![
+        source,
+        rec(
+            "POST",
+            "/app/checkout/confirm",
+            &[JSON, (carrier, TOKEN_B)],
+            r#"{"ok":1}"#,
+        )
+        .reply(&[JSON], r#"{"status":"placed"}"#),
+    ]
+}
+
+#[test]
+fn a_token_in_a_custom_request_header_is_explained_from_a_body_header_or_json() {
+    let table = [
+        ("body", "X-Checkout-Token", ExtractFrom::CssSelector),
+        ("header", "X-Checkout-Token", ExtractFrom::Header),
+        ("json", "X-Checkout-Token", ExtractFrom::JsonPointer),
+        ("body", "X-Foo", ExtractFrom::CssSelector),
+        ("header", "X-Foo", ExtractFrom::Header),
+        ("json", "X-Foo", ExtractFrom::JsonPointer),
+        ("json", "x-cHeCkOuT-tOkEn", ExtractFrom::JsonPointer),
+        ("header", "X-FOO", ExtractFrom::Header),
+    ];
+    for (put, carrier, from) in table {
+        let c = run(&issued_then_sent(put, carrier));
+        let lower = carrier.to_ascii_lowercase();
+        let e = find(&c, 1, &lower);
+        assert_eq!(
+            (e.location, e.source_step, e.from),
+            (Location::Header, 0, from),
+            "{put} {carrier}: {c:?}"
+        );
+        let s = sub(&c, e);
+        assert_eq!(s.at.as_str(), format!("header:{lower}"), "{put} {carrier}");
+        assert_eq!(s.value.as_str(), format!("{{{{{}}}}}", e.variable));
+        assert!(c.unexplained.is_empty(), "{put} {carrier}: {c:?}");
+    }
+}
+
+#[test]
+fn a_constant_custom_header_no_response_issued_is_not_reported_whatever_its_name() {
+    let constant = [
+        ("X-Client-Build", "build-20261121-a7f3"),
+        ("X-App-Version", "2.14.0-rc7"),
+        // Named like a credential, but no response issued it: the client's.
+        ("X-Session-Key", "Kq8Zt3Lm7Xw2Rb9Vn4"),
+        ("X-Request-Trace", "7c1e9a4b-55d2-4f0e-9b8a-2d6f3c1a0e77"),
+    ];
+    let recs: Vec<Rec> = (0..3)
+        .map(|n| {
+            rec("GET", &format!("/app/page{n}"), &constant, "").reply(&[JSON], r#"{"page":"next"}"#)
+        })
+        .collect();
+    let c = run(&recs);
+    assert!(c.explained.is_empty(), "{c:?}");
+    assert!(c.unexplained.is_empty(), "{c:?}");
+}
+
+#[test]
+fn a_custom_header_value_a_response_held_where_no_rule_reads_is_reported() {
+    let recs = vec![
+        rec("GET", "/a", &[], "").reply(&[("Location", &format!("/next?t={TOKEN_B}&x=1"))], ""),
+        rec("GET", "/next", &[("X-Foo", TOKEN_B)], "").reply(&[], ""),
+    ];
+    let c = run(&recs);
+    assert!(c.explained.is_empty(), "{c:?}");
+    assert_eq!(c.unexplained.len(), 1, "{c:?}");
+    let u = &c.unexplained[0];
+    assert_eq!(
+        (u.step, u.location, u.name.as_str(), u.why),
+        (1, Location::Header, "x-foo", Why::NoRule { step: 0 })
+    );
+    assert!(!format!("{u:?}").contains(TOKEN_B));
+    assert!(!u.preview().contains(TOKEN_B));
+}
+
+#[test]
+fn standard_request_headers_are_never_read_and_shape_keeps_its_list() {
+    // Every carrier here is a standard header: the issued value in it is
+    // neither explained nor reported.
+    for carrier in [
+        "User-Agent",
+        "Referer",
+        "Origin",
+        "Sec-Fetch-Site",
+        "If-None-Match",
+        "Accept-Language",
+        "Cache-Control",
+        "X-Forwarded-Proto",
+        "Proxy-Authorization",
+        "Upgrade",
+    ] {
+        let c = run(&issued_then_sent("json", carrier));
+        assert!(c.explained.is_empty(), "{carrier}: {c:?}");
+        assert!(c.unexplained.is_empty(), "{carrier}: {c:?}");
+    }
+    // The parameter inventory is unchanged: a custom header is not one of
+    // `core::shape`'s parameters, so neither `params list` nor a shape key
+    // sees it.
+    let recs = issued_then_sent("json", "X-Checkout-Token");
+    let ex = exchanges(&recs);
+    let listed = crate::shape::analyze(&ex[1].request);
+    let bare = rec("POST", "/app/checkout/confirm", &[JSON], r#"{"ok":1}"#);
+    let bare_ex = exchanges(std::slice::from_ref(&bare));
+    let without = crate::shape::analyze(&bare_ex[0].request);
+    assert_eq!(listed.params, without.params);
+    assert_eq!(listed.shape, without.shape);
+    assert_eq!(headers::params(&recs[1].headers).0.len(), 1);
+}
+
+#[test]
+fn hostile_header_names_are_never_read_and_become_no_substitution() {
+    let long = format!("x-{}", "a".repeat(crate::shape::MAX_NAME));
+    for name in [
+        "x-a\"b",
+        "x-a\nb",
+        "x-a]b",
+        "x-a=b",
+        "x-a b",
+        "x-a:b",
+        ":authority",
+        "x-é",
+        long.as_str(),
+    ] {
+        let c = run(&issued_then_sent("json", name));
+        assert!(c.explained.is_empty(), "{name:?}: {c:?}");
+        assert!(c.unexplained.is_empty(), "{name:?}: {c:?}");
+        assert!(!headers::is_candidate(name.as_bytes()), "{name:?}");
+    }
+    // Every token byte is allowed, and the substitution's name is that token.
+    let odd = "X-Odd!#$%&'*+.^_`|~9";
+    let c = run(&issued_then_sent("json", odd));
+    let e = find(&c, 1, &odd.to_ascii_lowercase());
+    let at = sub(&c, e).at.as_str().to_owned();
+    assert_eq!(at, format!("header:{}", odd.to_ascii_lowercase()));
+    assert!(
+        at.bytes()
+            .all(|b| b == b':' || crate::macros::template::is_tchar(b)),
+        "{at}"
+    );
+}
+
+#[test]
+fn a_thousand_request_headers_and_a_64_kib_value_stay_within_bounds() {
+    let big = "Zq9".repeat(64 * 1024 / 3 + 1);
+    let mut pairs: Vec<(String, String)> = (0..1_000)
+        .map(|n| (format!("X-H{n}"), format!("tok-{n:04}-Ab{n:04}Cd")))
+        .collect();
+    pairs.insert(0, ("X-Big".to_owned(), big.clone()));
+    let mut issued = serde_json::Map::new();
+    for (n, (_, v)) in pairs.iter().enumerate() {
+        issued.insert(format!("k{n}"), serde_json::Value::String(v.clone()));
+    }
+    let body = serde_json::Value::Object(issued).to_string();
+    let mut h = Headers::new();
+    for (n, v) in &pairs {
+        h.push(n.as_bytes().to_vec(), v.as_bytes().to_vec());
+    }
+    let recs = vec![
+        rec("GET", "/a", &[], "").reply(&[JSON], &body),
+        Rec {
+            method: "GET",
+            target: "/b".to_owned(),
+            headers: h,
+            body: Vec::new(),
+            response: None,
+        },
+    ];
+    let (listed, cut) = headers::params(&recs[1].headers);
+    assert!(cut);
+    assert!(
+        listed.len() < headers::MAX_REQUEST_HEADERS,
+        "the big one is skipped"
+    );
+    assert!(!listed.iter().any(|p| p.name == "x-big"));
+    assert!(
+        listed
+            .iter()
+            .all(|p| p.value.len() <= crate::shape::MAX_VALUE)
+    );
+    let c = run(&recs);
+    assert!(c.stats.limited);
+    assert!(c.stats.occurrences <= MAX_CANDIDATES_PER_REQUEST);
+    // 64 candidates; the source step takes at most 32 rules.
+    assert_eq!(c.explained.len(), crate::macros::MAX_EXTRACTS, "{c:?}");
+    assert!(!c.explained.iter().any(|e| e.name == "x-big"));
+    assert!(c.steps[1].substitute.len() <= crate::macros::MAX_SUBSTITUTES);
+    assert!(!format!("{c:?}").contains(&big[..64]));
+}
+
 /// One owned exchange of the arbitrary-bytes property.
 type Owned = (Vec<u8>, Headers, Vec<u8>, Vec<u8>);
 
@@ -803,6 +1021,8 @@ enum Send {
     Form,
     Cookie,
     Header,
+    /// A header `core::shape` does not list (bn-25pv).
+    CustomHeader,
     Json,
 }
 
@@ -823,6 +1043,7 @@ fn send() -> impl Strategy<Value = Send> {
         Just(Send::Form),
         Just(Send::Cookie),
         Just(Send::Header),
+        Just(Send::CustomHeader),
         Just(Send::Json),
     ]
 }
@@ -855,6 +1076,7 @@ fn scenario(tag: usize, token: &str, put: Put, send: Send) -> (Rec, Rec) {
         Send::Form => rec("POST", "/u", &[FORM], &format!("{name}={token}")),
         Send::Cookie => rec("GET", "/u", &[("Cookie", &format!("{name}={token}"))], ""),
         Send::Header => rec("GET", "/u", &[("X-Csrf-Token", token)], ""),
+        Send::CustomHeader => rec("GET", "/u", &[(&format!("X-App-{name}"), token)], ""),
         Send::Json => rec("POST", "/u", &[JSON], &format!(r#"{{"{name}":"{token}"}}"#)),
     };
     (source, user.reply(&[], ""))
@@ -881,7 +1103,7 @@ proptest! {
             0..6,
         )
     ) {
-        let names: [&[u8]; 6] = [b"Cookie", b"Set-Cookie", b"Content-Type", b"X-Csrf-Token", b"Authorization", b"Location"];
+        let names: [&[u8]; 8] = [b"Cookie", b"Set-Cookie", b"Content-Type", b"X-Csrf-Token", b"Authorization", b"Location", b"X-Checkout-Token", b"x-\"bad\nname"];
         let owned: Vec<Owned> = parts
             .into_iter()
             .map(|(target, hs, req, resp)| {

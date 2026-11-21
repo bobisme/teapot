@@ -68,6 +68,15 @@ fn replayed(value: &Value) -> &Value {
 /// The `flows replay` job rows, once none is running (the end row is
 /// written after the command answered; hang guard).
 fn replay_jobs(world: &World) -> Vec<teapot_store::jobs::JobRow> {
+    replay_jobs_at_least(world, 0)
+}
+
+/// The `replay-macro` job rows once there are `at_least` of them and none is
+/// running. A job's row is written by the job row thread after the command
+/// has answered, so right after the last call the newest job may have no
+/// row yet (bn-39nr: a count read too early was one short under load).
+/// Hang guard as everywhere.
+fn replay_jobs_at_least(world: &World, at_least: usize) -> Vec<teapot_store::jobs::JobRow> {
     let began = std::time::Instant::now();
     loop {
         let rows: Vec<_> = world
@@ -75,7 +84,8 @@ fn replay_jobs(world: &World) -> Vec<teapot_store::jobs::JobRow> {
             .into_iter()
             .filter(|j| j.kind == "replay-macro")
             .collect();
-        if rows.iter().all(|j| j.state != "running") || began.elapsed() > GUARD {
+        let settled = rows.len() >= at_least && rows.iter().all(|j| j.state != "running");
+        if settled || began.elapsed() > GUARD {
             return rows;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -161,7 +171,7 @@ fn step_four_with_a_tampered_qty_reaches_the_peer_with_a_fresh_nonce() {
     assert!(body.contains("\"qty\":2"), "{body}");
 
     // Three jobs of kind replay-macro, each with its settings and session.
-    let jobs = replay_jobs(&world);
+    let jobs = replay_jobs_at_least(&world, 3);
     assert_eq!(jobs.len(), 3, "{jobs:?}");
     assert!(jobs.iter().all(|j| j.state == "completed"), "{jobs:?}");
     assert!(jobs.iter().all(|j| j.session.as_deref() == Some("alice")));
@@ -274,7 +284,7 @@ body = { text = "x=1" }
     // touched.
     assert_eq!(state::counter("act_drop_get"), before + 1);
     assert!(nothing_connected(&world.a), "step 2 was sent");
-    let jobs = replay_jobs(&world);
+    let jobs = replay_jobs_at_least(&world, 1);
     assert_eq!(jobs.len(), 1, "{jobs:?}");
     assert_eq!(jobs[0].state, "failed", "{jobs:?}");
     assert_eq!(jobs[0].end_reason.as_deref(), Some("outcome-unknown"));
@@ -393,7 +403,7 @@ fn a_secret_toward_another_origin_stops_with_session_origin_and_edits_cannot_mov
         );
         assert!(!value.to_string().contains(SECRET_MARK));
     }
-    let jobs = replay_jobs(&world);
+    let jobs = replay_jobs_at_least(&world, 3);
     assert_eq!(jobs.len(), 3, "{jobs:?}");
     assert!(jobs.iter().all(|j| j.state == "failed"), "{jobs:?}");
     let refused = jobs

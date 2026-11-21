@@ -49,7 +49,13 @@
 //! them ([`crate::shape::params`]: templated path segments, query, form,
 //! JSON leaves, multipart fields, cookies, and the credential and token
 //! headers of [`crate::shape::INTERESTING_HEADERS`]), decoded, so a value
-//! sent url-encoded is compared in its decoded form. In a header of the form
+//! sent url-encoded is compared in its decoded form; then every other
+//! request header but the standard ones that never carry a server's value
+//! ([`headers`]: `X-Checkout-Token`, `X-Foo`), read by correlation alone so
+//! the parameter inventory and the shape keys stay as they are. Such a
+//! header is reported unexplained only when some earlier response held its
+//! value (a constant header no response issued is the client's, whatever
+//! its name). In a header of the form
 //! `<scheme> <token>` (`Authorization: Bearer ...`) the token is the value
 //! and the scheme stays literal in the substitution. A value is explained
 //! only when it cannot match by coincidence ([`value`]):
@@ -117,7 +123,8 @@
 //! Near-linear in the bytes read: no step compares every value with every
 //! response.
 //!
-//! 1. For each request, its parameters ([`crate::shape::params`]); those in
+//! 1. For each request, its parameters ([`crate::shape::params`], then
+//!    [`headers::params`]); those in
 //!    the structured or text tier (or named like a credential) are the
 //!    candidates, at most [`MAX_CANDIDATES_PER_REQUEST`]. Distinct values
 //!    are interned in a hash map.
@@ -140,7 +147,8 @@
 //! |---|---|
 //! | exchanges considered (more are ignored and counted) | [`MAX_EXCHANGES`] (256) |
 //! | candidate occurrences per request | [`MAX_CANDIDATES_PER_REQUEST`] (64) |
-//! | bytes of a candidate value | [`crate::shape::MAX_VALUE`] (1 KiB) |
+//! | header fields of a request read by [`headers`] | [`headers::MAX_REQUEST_HEADERS`] (256); a name longer than [`crate::shape::MAX_NAME`] (256) is skipped |
+//! | bytes of a candidate value | [`crate::shape::MAX_VALUE`] (1 KiB; a longer [`headers`] value is skipped, not cut) |
 //! | bytes of a response body searched and parsed | [`MAX_BODY`] (1 MiB) |
 //! | body bytes searched in all | [`MAX_SEARCHED_BYTES`] (256 MiB) |
 //! | body bytes parsed as JSON or HTML in all | [`MAX_PARSED_BYTES`] (64 MiB) |
@@ -161,6 +169,7 @@
 
 mod extract;
 mod gather;
+pub mod headers;
 mod resolve;
 mod search;
 #[cfg(test)]
@@ -288,7 +297,8 @@ pub struct Explained {
     pub step: usize,
     /// Where the value is in that request.
     pub location: Location,
-    /// The parameter's name as `core::shape` gives it.
+    /// The parameter's name as `core::shape` gives it (a header read by
+    /// [`headers`] alone: its lower-case name, at `location` `header`).
     pub name: String,
     /// Which occurrence of that location and name.
     pub occurrence: usize,
