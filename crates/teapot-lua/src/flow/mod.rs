@@ -9,3 +9,5 @@
 
 pub mod edit;
 pub mod read;
+
+pub use read::{FlowObject, HeadersObject, MessageObject, Side, flow_object};

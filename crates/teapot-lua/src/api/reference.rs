@@ -65,6 +65,296 @@ pub const REFERENCE: &[ApiEntry] = &[
     },
     // M3 (notes/m3-layout.md): each bone adds its entries under its own slot.
     // bn-1px3: flow, flow.request, flow.response (read).
+    crate::flow::read::entry(
+        "flow",
+        "flow",
+        "The flow a hook or check is handed: a read-only snapshot of the record and its bodies.",
+    ),
+    crate::flow::read::entry(
+        "flow.id",
+        "flow.id",
+        "The flow's number (integer), as in `teapot flows show <id>`.",
+    ),
+    crate::flow::read::entry(
+        "flow.origin",
+        "flow.origin",
+        "What produced the flow: proxy, replay, crawl, ... (string).",
+    ),
+    crate::flow::read::entry(
+        "flow.state",
+        "flow.state",
+        "Where the flow is in its life: live, intercepted, complete, error, ... (string).",
+    ),
+    crate::flow::read::entry(
+        "flow.parent",
+        "flow.parent",
+        "The flow this one was derived from (a replay's original), or nil.",
+    ),
+    crate::flow::read::entry(
+        "flow.tags",
+        "flow.tags",
+        "The tags so far, sorted, as an array of strings (a fresh table each time).",
+    ),
+    crate::flow::read::entry(
+        "flow.note",
+        "flow.note",
+        "The note so far (string), or nil.",
+    ),
+    crate::flow::read::entry(
+        "flow.session",
+        "flow.session",
+        "The session name the flow carries, or nil.",
+    ),
+    crate::flow::read::entry(
+        "flow.in_scope",
+        "flow.in_scope",
+        "True when the request is in the confirmed scope.",
+    ),
+    crate::flow::read::entry(
+        "flow.error",
+        "flow.error",
+        "Why the flow ended in error or malformed (string), or nil.",
+    ),
+    crate::flow::read::entry(
+        "flow.timing",
+        "flow.timing.request.start, flow.timing.response.headers_done",
+        "Table with `request` and (when a response arrived) `response`, each holding RFC 3339 `start`, `headers_done`, `body_done` (a key is absent when it never happened).",
+    ),
+    crate::flow::read::entry(
+        "flow.request",
+        "flow.request",
+        "The request as received (userdata).",
+    ),
+    crate::flow::read::entry(
+        "flow.response",
+        "flow.response",
+        "The response as received (userdata), or nil when none has arrived.",
+    ),
+    crate::flow::read::entry(
+        "flow.request.method",
+        "flow.request.method",
+        "The method, case kept (byte string); nil when the request line did not parse.",
+    ),
+    crate::flow::read::entry(
+        "flow.request.target",
+        "flow.request.target",
+        "The request target exactly as sent: /a?b, an absolute URL, host:port or * (byte string).",
+    ),
+    crate::flow::read::entry(
+        "flow.request.scheme",
+        "flow.request.scheme",
+        "The upstream scheme, http or https; nil when never determined.",
+    ),
+    crate::flow::read::entry(
+        "flow.request.host",
+        "flow.request.host",
+        "The upstream host (string, no brackets for IPv6); nil when never determined.",
+    ),
+    crate::flow::read::entry(
+        "flow.request.port",
+        "flow.request.port",
+        "The upstream port (integer); nil when never determined.",
+    ),
+    crate::flow::read::entry(
+        "flow.request.path",
+        "flow.request.path",
+        "The path of the target, without query or fragment (byte string); nil for a CONNECT.",
+    ),
+    crate::flow::read::entry(
+        "flow.request.query",
+        "flow.request.query",
+        "The query string after the first `?`, undecoded; nil when the target has none, empty for a bare `?`.",
+    ),
+    crate::flow::read::entry(
+        "flow.request.url",
+        "flow.request.url",
+        "scheme://host[:port]path[?query], the default port left out (byte string).",
+    ),
+    crate::flow::read::entry(
+        "flow.request:query_pairs",
+        "flow.request:query_pairs()",
+        "The query as an array of {name, value} tables, percent-decoded, in order, duplicates kept.",
+    ),
+    crate::flow::read::entry(
+        "flow.request.version",
+        "flow.request.version",
+        "The HTTP version text as sent, for example `HTTP/1.1`.",
+    ),
+    crate::flow::read::entry(
+        "flow.request.headers",
+        "flow.request.headers",
+        "The header list (userdata): exact bytes, wire order, casing and duplicates kept.",
+    ),
+    crate::flow::read::entry(
+        "flow.request.trailers",
+        "flow.request.trailers",
+        "The trailer list (same type as headers); nil when there was no trailer section.",
+    ),
+    crate::flow::read::entry(
+        "flow.request.body",
+        "flow.request.body",
+        "The body with content-coding removed, as a binary-safe Lua string; nil (never \"\") when it is not available, see body_state.",
+    ),
+    crate::flow::read::entry(
+        "flow.request.raw_body",
+        "flow.request.raw_body",
+        "The body bytes as they were on the wire (before content-coding was removed); nil when not available.",
+    ),
+    crate::flow::read::entry(
+        "flow.request.body_state",
+        "flow.request.body_state",
+        "none, buffered, not_read (a headers hook), streamed or too_large: why a body is or is not available.",
+    ),
+    crate::flow::read::entry(
+        "flow.request.body_complete",
+        "flow.request.body_complete",
+        "For a buffered body: false when it was truncated or interrupted. Nil otherwise.",
+    ),
+    crate::flow::read::entry(
+        "flow.request.timing",
+        "flow.request.timing",
+        "Table with RFC 3339 `start`, `headers_done`, `body_done` (a key is absent when it never happened).",
+    ),
+    crate::flow::read::entry(
+        "flow.request:text",
+        "flow.request:text()",
+        "The body as UTF-8 text (or Latin-1 when the Content-Type says so). Returns nil and a reason when there is no body, it is not valid in its charset, or the charset is not supported.",
+    ),
+    crate::flow::read::entry(
+        "flow.request:json",
+        "flow.request:json()",
+        "Parses the body as JSON. Returns the value, or nil and an error string. JSON null is mlua's null sentinel.",
+    ),
+    crate::flow::read::entry(
+        "flow.request:form",
+        "flow.request:form()",
+        "Parses the body as urlencoded form data into an array of {name, value} tables, in order. Returns nil and a reason for multipart or other content types, or no body.",
+    ),
+    crate::flow::read::entry(
+        "flow.request.headers:get",
+        "flow.request.headers:get(name)",
+        "The first value of the header `name` (ASCII case-insensitive; byte string), or nil.",
+    ),
+    crate::flow::read::entry(
+        "flow.request.headers:get_all",
+        "flow.request.headers:get_all(name)",
+        "Every value of the header `name`, in order, as an array.",
+    ),
+    crate::flow::read::entry(
+        "flow.request.headers:has",
+        "flow.request.headers:has(name)",
+        "True when a header `name` exists.",
+    ),
+    crate::flow::read::entry(
+        "flow.request.headers:count",
+        "flow.request.headers:count(name)",
+        "How many headers are named `name`.",
+    ),
+    crate::flow::read::entry(
+        "flow.request.headers:names",
+        "flow.request.headers:names()",
+        "The distinct header names (case-insensitive), first spelling, in first-seen order.",
+    ),
+    crate::flow::read::entry(
+        "flow.request.headers:iter",
+        "flow.request.headers:iter()",
+        "Iterator over every header, in wire order, duplicates included: `for name, value in h:iter() do`. `pairs(h)` and `#h` work too.",
+    ),
+    crate::flow::read::entry(
+        "flow.response.status",
+        "flow.response.status",
+        "The status code (integer); nil when the status line did not parse.",
+    ),
+    crate::flow::read::entry(
+        "flow.response.reason",
+        "flow.response.reason",
+        "The reason phrase as sent (byte string, may be empty).",
+    ),
+    crate::flow::read::entry(
+        "flow.response.version",
+        "flow.response.version",
+        "The HTTP version text as sent, for example `HTTP/1.1`.",
+    ),
+    crate::flow::read::entry(
+        "flow.response.headers",
+        "flow.response.headers",
+        "The header list (userdata): exact bytes, wire order, casing and duplicates kept.",
+    ),
+    crate::flow::read::entry(
+        "flow.response.trailers",
+        "flow.response.trailers",
+        "The trailer list (same type as headers); nil when there was no trailer section.",
+    ),
+    crate::flow::read::entry(
+        "flow.response.body",
+        "flow.response.body",
+        "The body with content-coding removed, as a binary-safe Lua string; nil (never \"\") when it is not available, see body_state.",
+    ),
+    crate::flow::read::entry(
+        "flow.response.raw_body",
+        "flow.response.raw_body",
+        "The body bytes as they were on the wire (before content-coding was removed); nil when not available.",
+    ),
+    crate::flow::read::entry(
+        "flow.response.body_state",
+        "flow.response.body_state",
+        "none, buffered, not_read (a headers hook), streamed or too_large: why a body is or is not available.",
+    ),
+    crate::flow::read::entry(
+        "flow.response.body_complete",
+        "flow.response.body_complete",
+        "For a buffered body: false when it was truncated or interrupted. Nil otherwise.",
+    ),
+    crate::flow::read::entry(
+        "flow.response.timing",
+        "flow.response.timing",
+        "Table with RFC 3339 `start`, `headers_done`, `body_done` (a key is absent when it never happened).",
+    ),
+    crate::flow::read::entry(
+        "flow.response:text",
+        "flow.response:text()",
+        "The body as UTF-8 text (or Latin-1 when the Content-Type says so). Returns nil and a reason when there is no body, it is not valid in its charset, or the charset is not supported.",
+    ),
+    crate::flow::read::entry(
+        "flow.response:json",
+        "flow.response:json()",
+        "Parses the body as JSON. Returns the value, or nil and an error string. JSON null is mlua's null sentinel.",
+    ),
+    crate::flow::read::entry(
+        "flow.response:form",
+        "flow.response:form()",
+        "Parses the body as urlencoded form data into an array of {name, value} tables, in order. Returns nil and a reason for multipart or other content types, or no body.",
+    ),
+    crate::flow::read::entry(
+        "flow.response.headers:get",
+        "flow.response.headers:get(name)",
+        "The first value of the header `name` (ASCII case-insensitive; byte string), or nil.",
+    ),
+    crate::flow::read::entry(
+        "flow.response.headers:get_all",
+        "flow.response.headers:get_all(name)",
+        "Every value of the header `name`, in order, as an array.",
+    ),
+    crate::flow::read::entry(
+        "flow.response.headers:has",
+        "flow.response.headers:has(name)",
+        "True when a header `name` exists.",
+    ),
+    crate::flow::read::entry(
+        "flow.response.headers:count",
+        "flow.response.headers:count(name)",
+        "How many headers are named `name`.",
+    ),
+    crate::flow::read::entry(
+        "flow.response.headers:names",
+        "flow.response.headers:names()",
+        "The distinct header names (case-insensitive), first spelling, in first-seen order.",
+    ),
+    crate::flow::read::entry(
+        "flow.response.headers:iter",
+        "flow.response.headers:iter()",
+        "Iterator over every header, in wire order, duplicates included: `for name, value in h:iter() do`. `pairs(h)` and `#h` work too.",
+    ),
     // bn-1plx: flow edits, flow:tag, flow:note, flow:drop, flow:respond, flow:intercept.
     // bn-s57n: flow:stream.
     // bn-2430: t.on.
