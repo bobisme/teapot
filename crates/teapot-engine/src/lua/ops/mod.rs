@@ -23,6 +23,8 @@
 pub mod cmd;
 pub mod flows;
 pub mod http;
+// bn-1vwh (M4, notes/m4-layout.md): `t.sessions.check`.
+pub mod sessions;
 
 use asupersync::Cx;
 use teapot_lua::ops::{JobId, OpError, OpRequest, OpResult, OpValue};
@@ -100,6 +102,8 @@ pub async fn run(cx: &Cx, engine: Option<&EngineCtx>, job: JobId, request: OpReq
         request @ (OpRequest::FlowsList { .. } | OpRequest::FlowsGet { .. }) => {
             flows::run(cx, engine, request).await
         }
+        // M4 (notes/m4-layout.md): one arm per bone, under its own slot.
+        // bn-1vwh: `t.sessions.check` (`sessions.rs`).
         other => Err(OpError {
             code: 1,
             reason: "not-available".to_owned(),

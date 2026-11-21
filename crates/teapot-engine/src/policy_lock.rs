@@ -199,6 +199,10 @@ pub const LOCKED: &[Locked] = &[
         Rule::InHandler,
         "scripts run of a file outside the script directories",
     ),
+    // M4 (notes/m4-layout.md): each bone adds its lines directly under its own slot.
+    // bn-ouw4: `config set proxy.mode` and `proxy start --mode`, if the bone
+    // decides a mode change widens what the proxy reaches (upstream mode
+    // still needs the proxy's address on the pass; say which in the report).
 ];
 
 /// Mutating commands in the policy nouns that the lock deliberately lets
@@ -362,6 +366,17 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
         "withdraws the trust of project scripts; it only narrows what runs (plan 13)",
     ),
     // bn-6keo: script commands (how a dynamic command is classified).
+    // M4 (notes/m4-layout.md): each bone adds its lines directly under its own slot.
+    // bn-19mi: jobs stop ("halts originated traffic").
+    // bn-4rt6: sessions create|use|remove.
+    // bn-17hn: sessions capture.
+    // bn-2pcb: sessions check.
+    // bn-yur1: authz compare.
+    // bn-1752: macros record|stop|create.
+    // bn-2mm2: macros remove.
+    // bn-3v8u: macros run.
+    // bn-1ocx: macros verify.
+    // bn-32p3: crawl start|stop.
 ];
 
 /// The [`LOCKED`] entry for `command`.

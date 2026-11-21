@@ -9,6 +9,8 @@ accepted = [
     "Zlib",
     "Unicode-3.0",
     "LicenseRef-MIT-OpenAI-Anthropic-Rider",
+    # cssparser, cssparser-macros, dtoa-short, selectors only (deny.toml limits it).
+    "MPL-2.0",
 ]
 # teapot's own crates are not third-party; they are licensed in LICENSE-MIT and LICENSE-APACHE.
 private = { ignore = true }

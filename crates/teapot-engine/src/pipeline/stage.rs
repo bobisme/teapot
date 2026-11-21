@@ -26,8 +26,9 @@
 //!
 //! Stages run in the order of their [`StageSlot`], which is the order plan 6.5
 //! gives, and within one slot in registration order. Request: session
-//! application, rules, Lua, intercept, then the gate. Response: rules, Lua,
-//! intercept, session learning.
+//! application, rules, Lua, intercept, then the gate. Response:
+//! classification (challenge tags, M4), rules, Lua, intercept, session
+//! learning.
 //!
 //! Stages are synchronous. The intercept stage waits for a person, so it
 //! answers [`StageOutcome::Hold`] in a body phase (bn-1he): the driver keeps
@@ -69,6 +70,10 @@ pub enum StageSlot {
     Lua,
     /// The intercept editor. M2.
     Intercept,
+    /// Response classification: challenge tags (bn-175c). First on the
+    /// response side, so rules, Lua hooks, intercept and session learning
+    /// all see the tag; it has no request phase (last there, a no-op). M4.
+    Classify,
 }
 
 impl StageSlot {
@@ -79,16 +84,19 @@ impl StageSlot {
             Self::Rules => 1,
             Self::Lua => 2,
             Self::Intercept => 3,
+            Self::Classify => 4,
         }
     }
 
-    /// Position in the response direction: session learning comes last.
+    /// Position in the response direction: classification comes first,
+    /// session learning last.
     const fn response_rank(self) -> u8 {
         match self {
-            Self::Rules => 0,
-            Self::Lua => 1,
-            Self::Intercept => 2,
-            Self::Session => 3,
+            Self::Classify => 0,
+            Self::Rules => 1,
+            Self::Lua => 2,
+            Self::Intercept => 3,
+            Self::Session => 4,
         }
     }
 }

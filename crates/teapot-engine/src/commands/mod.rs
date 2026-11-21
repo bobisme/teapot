@@ -15,10 +15,15 @@
 //!   The `teapot` binary runs it in its own process when no engine is running
 //!   for the project (plan 5.1), so recorded projects stay inspectable.
 
+// M4 (notes/m4-layout.md, bn-1d7b): one handler file per new types file in
+// `teapot_api::commands`, same name and owner.
+pub mod authz_compare;
+pub mod authz_matrix;
 pub mod browser;
 pub mod ca;
 pub mod clients;
 pub mod config;
+pub mod crawl;
 pub mod doctor;
 pub mod flows;
 pub mod flows_annotate;
@@ -28,7 +33,14 @@ pub mod flows_replay;
 pub mod flows_values;
 pub mod hosts;
 pub mod intercept;
+pub mod jobs;
 pub mod lua_eval;
+pub mod macros;
+pub mod macros_check;
+pub mod macros_record;
+pub mod macros_run;
+pub mod macros_verify;
+pub mod params;
 pub mod pass;
 pub mod projects;
 pub mod proxy;
@@ -42,6 +54,10 @@ pub mod scripts;
 pub mod scripts_check;
 pub mod scripts_new;
 pub mod scripts_trust;
+pub mod sessions;
+pub mod sessions_capture;
+pub mod sessions_check;
+pub mod sitemap;
 pub mod stop;
 
 use std::path::PathBuf;
@@ -185,6 +201,23 @@ pub const OFFLINE: &[Register<Offline>] = &[
     Registry::register::<teapot_api::commands::scope_suggest::ScopeSuggest>,
     // bn-6keo: script commands.
     Registry::register::<teapot_api::commands::script_commands::CommandsList>,
+    // M4 (notes/m4-layout.md): each bone adds its lines directly under its own
+    // slot; commands that need an engine (crawl, compare, run, verify,
+    // capture, check, record) are not registered here.
+    // bn-19mi: jobs list (offline from the store).
+    // bn-ybs6: sitemap show.
+    // bn-9y70: params list.
+    // bn-4rt6: sessions create|list|show|use|remove.
+    // bn-17hn: sessions capture --from (if it runs offline).
+    // bn-2pcb: sessions check (needs an engine: no line).
+    // bn-yur1: authz compare (needs an engine: no line).
+    // bn-10kq: authz matrix.
+    // bn-2mm2: macros list|show|remove.
+    // bn-1752: macros create --from.
+    // bn-211n: macros check.
+    // bn-3v8u: macros run (needs an engine: no line).
+    // bn-1ocx: macros verify (needs an engine: no line).
+    // bn-32p3: crawl status (from the store, if offline).
 ];
 
 /// The handlers of a running engine, with [`EngineCtx`] as context. Add one
@@ -306,6 +339,21 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     Registry::register::<teapot_api::commands::scope_suggest::ScopeSuggest>,
     // bn-6keo: script commands.
     Registry::register::<teapot_api::commands::script_commands::CommandsList>,
+    // M4 (notes/m4-layout.md): each bone adds its lines directly under its own slot.
+    // bn-19mi: jobs list|stop.
+    // bn-ybs6: sitemap show.
+    // bn-9y70: params list.
+    // bn-4rt6: sessions create|list|show|use|remove.
+    // bn-17hn: sessions capture.
+    // bn-2pcb: sessions check.
+    // bn-yur1: authz compare.
+    // bn-10kq: authz matrix.
+    // bn-2mm2: macros list|show|remove.
+    // bn-1752: macros record|stop|create.
+    // bn-211n: macros check.
+    // bn-3v8u: macros run.
+    // bn-1ocx: macros verify.
+    // bn-32p3: crawl start|status|stop.
 ];
 
 /// The registry a running engine serves on its control socket. Its audit rows
@@ -334,6 +382,9 @@ pub fn engine_registry(engine: &EngineCtx) -> Result<Registry<EngineCtx>, Regist
     registry.set_dynamic(crate::lua::commands::Layer);
     // bn-125r: what a script may not call through `t.cmd` (audited refusals).
     registry.add_middleware(crate::lua::ops::cmd::ScriptRules);
+    // M4 (notes/m4-layout.md): registry middleware, one slot per bone.
+    // bn-2ife: the `[sessions] default` session for sending commands that
+    // name none (if it is done as a prepare step rather than in each handler).
     Ok(registry)
 }
 

@@ -1,0 +1,8 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: text
+---
+Find IDORs
+
+1. The requests to compare: browse as one user first
+   teapot flows list 'host:app.example.test'

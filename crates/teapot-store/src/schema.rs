@@ -16,6 +16,8 @@
 //! Version 4 is `sql/v4_noise.sql` (bn-272e: the noise class of a flow).
 //! Version 5 is `sql/v5_script_store.sql` (bn-1gbx: `t.store` of Lua
 //! scripts, [`crate::script_store`]).
+//! Version 6 is `sql/v6_m4.sql` (bn-1d7b: jobs, sessions, the site map,
+//! parameters and authorization results; notes/m4-layout.md).
 //!
 //! Migrations run only under the engine lock (plan 5.1): see
 //! [`crate::project::ProjectDir::acquire`]. Every connection checks the result
@@ -69,6 +71,15 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 5,
         sql: &[include_str!("../sql/v5_script_store.sql")],
+    },
+    // M4 (notes/m4-layout.md): bn-1d7b wrote version 6 for every M4 table. A
+    // bone that needs a further change takes the next version after syncing
+    // (a new file and entry, never an edit of v6) and says so.
+    // bn-1d7b: jobs, flows.job, sessions, session_secrets, sitemap_state,
+    // sitemap_nodes, params, authz_results (tests/schema_m4.rs).
+    Migration {
+        version: 6,
+        sql: &[include_str!("../sql/v6_m4.sql")],
     },
 ];
 

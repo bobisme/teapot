@@ -1,0 +1,22 @@
+//! Testbed part 2: the `/app/` application (plan 12, M4).
+//!
+//! A routed group beside the exact table in `crate::routes` (which stays
+//! exact): path parameters (`/app/api/orders/{id}`), cookies, per-run state,
+//! counters every test reads, and a reset.
+//!
+//! | File | What | Bone |
+//! |---|---|---|
+//! | `router.rs` | the `/app/` route group with path parameters | bn-11nm |
+//! | `state.rs` | per-run state, the counters and `/app/__reset` | bn-11nm |
+//! | `auth.rs` | login, logout, the authenticated area, rotating CSRF tokens | bn-3gfk |
+//! | `spa.rs` | the single-page section whose API only a browser crawl reaches | bn-1lww |
+//! | `planted.rs` | the IDOR, checkout with a rotating token, act-then-drop, the challenge page | bn-3qy7 |
+//!
+//! bn-11nm owns this file and the hook into `crate::routes`. M4,
+//! notes/m4-layout.md (bn-1d7b wrote this list).
+
+pub mod auth;
+pub mod planted;
+pub mod router;
+pub mod spa;
+pub mod state;

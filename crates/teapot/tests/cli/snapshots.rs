@@ -445,6 +445,23 @@ const STRUCTURAL_ONLY: &[(&str, &str)] = &[
     ),
     // bn-1wd5: scope suggest.
     // bn-6keo: script commands.
+    // M4 (notes/m4-layout.md): each bone adds its lines directly under its own
+    // slot. A command whose real output needs the testbed or a job is checked
+    // in m4_surface.rs (bn-slr6) and listed here with that reason.
+    // bn-19mi: jobs list|stop.
+    // bn-ybs6: sitemap show.
+    // bn-9y70: params list.
+    // bn-4rt6: sessions create|list|show|use|remove.
+    // bn-17hn: sessions capture.
+    // bn-2pcb: sessions check.
+    // bn-yur1: authz compare.
+    // bn-10kq: authz matrix.
+    // bn-2mm2: macros list|show|remove.
+    // bn-1752: macros record|stop|create.
+    // bn-211n: macros check.
+    // bn-3v8u: macros run.
+    // bn-1ocx: macros verify.
+    // bn-32p3: crawl start|status|stop.
 ];
 
 impl Validated {
@@ -748,6 +765,23 @@ fn real_output_validates_against_the_published_schema() {
     seen.case(&lab, &["scope", "suggest"], &[0]);
     // bn-6keo: script commands.
     seen.case(&lab, &["commands", "list"], &[0]);
+    // M4 (notes/m4-layout.md): real-output cases (`seen.case`), one slot per
+    // bone. A command that needs the testbed or a running job is checked in
+    // m4_surface.rs (bn-slr6) and listed in STRUCTURAL_ONLY with that reason.
+    // bn-19mi: jobs list|stop.
+    // bn-ybs6: sitemap show.
+    // bn-9y70: params list.
+    // bn-4rt6: sessions create|list|show|use|remove.
+    // bn-17hn: sessions capture.
+    // bn-2pcb: sessions check.
+    // bn-yur1: authz compare.
+    // bn-10kq: authz matrix.
+    // bn-2mm2: macros list|show|remove.
+    // bn-1752: macros record|stop|create.
+    // bn-211n: macros check.
+    // bn-3v8u: macros run.
+    // bn-1ocx: macros verify.
+    // bn-32p3: crawl start|status|stop.
 
     // Which commands were checked how.
     let infos = infos();
@@ -1033,6 +1067,23 @@ const NOT_RUN: &[(&str, &str)] = &[
     ),
     // bn-1wd5: scope suggest.
     // bn-6keo: script commands.
+    // M4 (notes/m4-layout.md): each bone adds its lines directly under its own slot.
+    // bn-19mi: jobs list|stop.
+    // bn-ybs6: sitemap show.
+    // bn-9y70: params list.
+    // bn-4rt6: sessions create|list|show|use|remove.
+    // bn-17hn: sessions capture.
+    // bn-2pcb: sessions check.
+    // bn-yur1: authz compare.
+    // bn-10kq: authz matrix.
+    // bn-2mm2: macros list|show|remove.
+    // bn-1752: macros record|stop|create.
+    // bn-211n: macros check.
+    // bn-3v8u: macros run.
+    // bn-1ocx: macros verify.
+    // bn-32p3: crawl start|status|stop.
+    // bn-wyh7: flows replay --macro.
+    // bn-ouw4: proxy start --mode.
 ];
 
 /// Examples that exit with something other than 0 in a scratch project, and
@@ -1141,6 +1192,23 @@ const EXAMPLE_EXITS: &[(&str, i32)] = &[
     // bn-hnd4: lua eval.
     // bn-1wd5: scope suggest.
     // bn-6keo: script commands.
+    // M4 (notes/m4-layout.md): each bone adds its lines directly under its own slot.
+    // bn-19mi: jobs list|stop.
+    // bn-ybs6: sitemap show.
+    // bn-9y70: params list.
+    // bn-4rt6: sessions create|list|show|use|remove.
+    // bn-17hn: sessions capture.
+    // bn-2pcb: sessions check.
+    // bn-yur1: authz compare.
+    // bn-10kq: authz matrix.
+    // bn-2mm2: macros list|show|remove.
+    // bn-1752: macros record|stop|create.
+    // bn-211n: macros check.
+    // bn-3v8u: macros run.
+    // bn-1ocx: macros verify.
+    // bn-32p3: crawl start|status|stop.
+    // bn-wyh7: flows replay --macro.
+    // bn-ouw4: proxy start --mode.
 ];
 
 /// What a command's examples need to exist before they run: `ca` (a CA),
@@ -1177,6 +1245,14 @@ const FIXTURES: &[(&str, &[&str])] = &[
     // bn-hnd4: lua eval.
     // bn-1wd5: scope suggest.
     // bn-6keo: script commands.
+    // M4 (notes/m4-layout.md): each bone adds its lines directly under its own slot.
+    // bn-ybs6: sitemap show.
+    // bn-9y70: params list.
+    // bn-4rt6: sessions create|list|show|use|remove.
+    // bn-10kq: authz matrix.
+    // bn-2mm2: macros list|show|remove.
+    // bn-1752: macros record|stop|create.
+    // bn-211n: macros check.
 ];
 
 #[test]
@@ -1366,6 +1442,21 @@ const SHOWS_CAPTURED: &[&str] = &[
     "scope.suggest",
     // bn-6keo: script commands. (Their help and summaries are script text.)
     "commands.list",
+    // M4 (notes/m4-layout.md): each bone adds its lines directly under its own slot.
+    // bn-19mi: jobs list|stop.
+    // bn-ybs6: sitemap show.
+    // bn-9y70: params list.
+    // bn-4rt6: sessions create|list|show|use|remove.
+    // bn-17hn: sessions capture.
+    // bn-2pcb: sessions check.
+    // bn-yur1: authz compare.
+    // bn-10kq: authz matrix.
+    // bn-2mm2: macros list|show|remove.
+    // bn-1752: macros record|stop|create.
+    // bn-211n: macros check.
+    // bn-3v8u: macros run.
+    // bn-1ocx: macros verify.
+    // bn-32p3: crawl start|status|stop.
 ];
 
 /// Every other command, and why it prints no captured bytes. A new command is
@@ -1523,6 +1614,21 @@ const NO_CAPTURED: &[(&str, &str)] = &[
     // bn-hnd4: lua eval.
     // bn-1wd5: scope suggest.
     // bn-6keo: script commands.
+    // M4 (notes/m4-layout.md): each bone adds its lines directly under its own slot.
+    // bn-19mi: jobs list|stop.
+    // bn-ybs6: sitemap show.
+    // bn-9y70: params list.
+    // bn-4rt6: sessions create|list|show|use|remove.
+    // bn-17hn: sessions capture.
+    // bn-2pcb: sessions check.
+    // bn-yur1: authz compare.
+    // bn-10kq: authz matrix.
+    // bn-2mm2: macros list|show|remove.
+    // bn-1752: macros record|stop|create.
+    // bn-211n: macros check.
+    // bn-3v8u: macros run.
+    // bn-1ocx: macros verify.
+    // bn-32p3: crawl start|status|stop.
 ];
 
 #[test]
@@ -1620,6 +1726,22 @@ const ESCAPE_TESTED_IN: &[(&str, &str)] = &[
         "commands.list",
         "m3_surface.rs: script_supplied_text_is_escaped_in_text_output_and_intact_in_json",
     ),
+    // M4 (notes/m4-layout.md): each bone adds its lines directly under its own
+    // slot; leakage_m4.rs (bn-pr9j) and m4_surface.rs (bn-slr6) are the usual places.
+    // bn-19mi: jobs list|stop.
+    // bn-ybs6: sitemap show.
+    // bn-9y70: params list.
+    // bn-4rt6: sessions create|list|show|use|remove.
+    // bn-17hn: sessions capture.
+    // bn-2pcb: sessions check.
+    // bn-yur1: authz compare.
+    // bn-10kq: authz matrix.
+    // bn-2mm2: macros list|show|remove.
+    // bn-1752: macros record|stop|create.
+    // bn-211n: macros check.
+    // bn-3v8u: macros run.
+    // bn-1ocx: macros verify.
+    // bn-32p3: crawl start|status|stop.
 ];
 
 #[test]

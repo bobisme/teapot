@@ -67,11 +67,16 @@
 //! Owner: bn-2my (load, atomic rewrite, the registry). Commands that set keys:
 //! bn-lxs.
 
+// M4 (notes/m4-layout.md, bn-1d7b): authz, challenge, crawl, jobs, sessions.
+pub mod authz;
 pub mod browser;
 pub mod budget;
+pub mod challenge;
+pub mod crawl;
 pub mod hosts;
 pub mod ignore;
 pub mod intercept;
+pub mod jobs;
 pub mod log;
 pub mod lua;
 pub mod noise;
@@ -79,6 +84,7 @@ pub mod pass;
 pub mod proxy;
 pub mod rules;
 pub mod scope;
+pub mod sessions;
 pub mod writer;
 
 use std::fmt::Write as _;
@@ -320,6 +326,18 @@ pub static SECTIONS: &[SectionEntry] = &[
     entry::<lua::Lua>(),
     // bn-272e: noise::Noise.
     entry::<noise::Noise>(),
+    // M4 (notes/m4-layout.md): each bone adds its line directly under its own slot.
+    // bn-1woy: jobs::Jobs.
+
+    // bn-39r3: sessions::Sessions (bn-4rt6 adds `default` inside it).
+
+    // bn-3n26: crawl::Crawl (bn-1gy3 adds `quiet-max` inside it).
+
+    // bn-175c: challenge::Challenge (bn-1jao adds `signatures` inside it).
+
+    // bn-yur1: authz::Authz.
+
+    // (bn-ouw4: `mode` is a key of proxy::Proxy, below; no new section.)
     entry::<proxy::Proxy>(),        // bn-1kw
     entry::<hosts::Hosts>(),        // bn-3as
     entry::<pass::Pass>(),          // bn-3e1

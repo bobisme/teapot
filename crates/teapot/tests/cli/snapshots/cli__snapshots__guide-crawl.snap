@@ -1,0 +1,8 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: text
+---
+Crawl a site
+
+1. A crawl never leaves the scope: put the site in it first
+   teapot scope add app.example.test

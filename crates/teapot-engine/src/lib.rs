@@ -10,21 +10,30 @@
 
 pub mod allocator;
 pub mod approval;
+// M4 (notes/m4-layout.md, bn-1d7b): authz, challenge, crawl, discovery, jobs,
+// macros, modes, sessions; owners in each module's file.
+pub mod authz;
 pub mod browser;
 pub mod ca;
 pub mod capture;
+pub mod challenge;
 pub mod child_env;
 pub mod clock;
 pub mod commands;
 pub mod connect;
+pub mod crawl;
+pub mod discovery;
 pub mod dispatch;
 pub mod enforce;
 pub mod engine;
 pub mod gate;
 pub mod intercept;
+pub mod jobs;
 pub mod listener;
 // M3 (notes/m3-layout.md): the Lua host (bn-3pqx; files owned per its table).
 pub mod lua;
+pub mod macros;
+pub mod modes;
 // bn-272e: noise classification at capture.
 pub mod noise;
 pub mod obs;
@@ -38,6 +47,7 @@ pub mod rules;
 pub mod runtime;
 // bn-1wd5: the scope suggestion.
 pub mod scope_suggest;
+pub mod sessions;
 pub mod setup_page;
 mod spawn_retry;
 pub mod stop;

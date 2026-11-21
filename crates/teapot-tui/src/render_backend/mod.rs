@@ -127,6 +127,8 @@ pub mod cells;
 pub mod chrome;
 pub mod clipboard;
 pub mod event;
+// bn-1tuw (M4, notes/m4-layout.md): the grid adapter.
+pub mod grid;
 pub mod help;
 pub mod highlight;
 pub mod hit;
@@ -144,6 +146,8 @@ pub mod subscription;
 pub mod surface;
 pub mod text_area;
 pub mod tick;
+// bn-1ygk (M4, notes/m4-layout.md): the tree adapter.
+pub mod tree;
 
 pub use cells::RenderCell;
 pub use event::{Event, Key, KeyCode, Mods, Mouse, MouseButton, MouseKind};

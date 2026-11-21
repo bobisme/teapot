@@ -111,6 +111,10 @@ pub struct Lua {
     // bn-17me: refused script sends (`refusals.rs`).
     /// The bounded audit record of script sends the pass or scope refused.
     refusals: Arc<refusals::Refusals>,
+    // M4 (notes/m4-layout.md): one field per bone, under its own slot.
+    // bn-1vwh: what `t.sessions` reads (bound in `attach`, beside `t.store`).
+
+    // bn-1jao: the loaded scripts' challenge signatures, for the matcher.
 }
 
 impl Lua {

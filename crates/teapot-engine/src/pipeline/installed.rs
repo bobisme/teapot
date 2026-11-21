@@ -4,6 +4,8 @@
 //! (StageSlot::Rules, rules stage)       bn-g4f
 //! (StageSlot::Intercept, intercept)     bn-1he
 //! (StageSlot::Lua, Lua hooks)           bn-39op (M3; bn-s57n adds the headers phase in the same stage)
+//! (StageSlot::Session, sessions)        bn-wef0 (M4)
+//! (StageSlot::Classify, challenge tags) bn-175c (M4)
 //! ```
 //!
 //! [`stages`] builds them from [`Installed`]; the engine passes the result
@@ -31,6 +33,10 @@ pub struct Installed {
     /// Lua `request` and `response` hooks (`crate::lua::stage`);
     /// `LuaStage::off()` where no Lua runs.
     pub lua: crate::lua::stage::LuaStage,
+    // M4 (notes/m4-layout.md): one field per bone, under its own slot.
+    // bn-wef0: the session stage (`crate::sessions::stage`, `StageSlot::Session`).
+
+    // bn-175c: the challenge tag stage (`crate::challenge`, `StageSlot::Classify`).
 }
 
 /// The listener's stages, in slot order (`Stages::new` sorts them).
@@ -52,5 +58,9 @@ pub fn stages(installed: &Installed) -> Stages {
             StageSlot::Lua,
             Arc::new(installed.lua.clone()) as Arc<dyn Stage>,
         ),
+        // M4 (notes/m4-layout.md): one line per bone, under its own slot.
+        // bn-wef0: the session stage.
+
+        // bn-175c: the challenge tag stage.
     ])
 }

@@ -12,6 +12,10 @@ use crate::app::actions;
 pub mod flows;
 // bn-1904 (M3, notes/m3-layout.md): the Scripts view.
 pub mod scripts;
+// bn-1upj (M4, notes/m4-layout.md): the Sessions view.
+pub mod sessions;
+// bn-1ygk (M4, notes/m4-layout.md): the Sitemap view.
+pub mod sitemap;
 
 /// A view that has a tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -24,11 +28,23 @@ pub enum View {
     // bn-1904: Scripts.
     /// The scripts, their state and the trust command.
     Scripts,
+    // M4 (notes/m4-layout.md): one variant per bone, under its own slot.
+    // bn-1ygk: Sitemap.
+
+    // bn-1upj: Sessions.
 }
 
 impl View {
     /// Every view that has a tab, in tab order.
-    pub const ALL: &'static [Self] = &[Self::Flows, Self::Scripts];
+    pub const ALL: &'static [Self] = &[
+        Self::Flows,
+        // M4 (notes/m4-layout.md): the tab order is Flows, Sitemap, Sessions,
+        // Scripts; each bone adds its line under its own slot.
+        // bn-1ygk: Sitemap.
+
+        // bn-1upj: Sessions.
+        Self::Scripts,
+    ];
 
     /// The tab's text.
     #[must_use]
@@ -36,6 +52,10 @@ impl View {
         match self {
             Self::Flows => "Flows",
             Self::Scripts => "Scripts",
+            // M4 (notes/m4-layout.md): one arm per bone, under its own slot.
+            // bn-1ygk: Sitemap.
+
+            // bn-1upj: Sessions.
         }
     }
 
@@ -45,6 +65,10 @@ impl View {
         match self {
             Self::Flows => actions::FLOWS,
             Self::Scripts => actions::SCRIPTS,
+            // M4 (notes/m4-layout.md): one arm per bone, under its own slot.
+            // bn-1ygk: actions::SITEMAP.
+
+            // bn-1upj: actions::SESSIONS.
         }
     }
 }

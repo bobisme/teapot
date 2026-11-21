@@ -20,10 +20,13 @@ idna.workspace = true
 memchr.workspace = true
 regex.workspace = true
 schemars.workspace = true
+# bn-1d7b (M4): HTML (core/html, bn-4914) and URL joining (html, discover, crawl).
+scraper.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 time.workspace = true
+url.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]

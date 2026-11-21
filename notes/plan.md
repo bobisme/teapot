@@ -347,10 +347,10 @@ Versions current on crates.io on 2026-11-18. Pin the two pre-1.0 libraries exact
 | Storage | `rusqlite 0.43`, bundled, with FTS5 | Used directly on our own thread, not through asupersync |
 | CLI | `clap 4` (derive) | |
 | HTTP/1 header parsing | `httparse 1.10` with its lenient options, wrapped by our codec | Falls back to our own scanner when it refuses |
-| HTML | `html5ever` (via `scraper`) | Crawler, form extraction, reflection context |
+| HTML | `scraper 0.29` (html5ever 0.40), `default-features = false`, feature `deterministic`; `url 2.5` for joining | Arrive in M4 in teapot-core only, behind one wrapper (`core/html/`, with a size and depth cap and a fuzz target): crawler, form extraction, hidden fields for correlation and CSRF. Lua's `t.html` stays M5. cssparser, selectors and dtoa-short are MPL-2.0 (per-crate exceptions in `deny.toml`, `docs/licensing.md`) |
 | Compression | `flate2`, `brotli`, `zstd` | Size-limited decoders |
 | Engagement rules | `hallpass` 0.1.0, `default-features = false` | Vendored at revision `df90119` under `vendor/hallpass` and used by path until hallpass has a remote or a release (1.5, 12). Brings `time`, `toml`, `sha2`, `serde`, `serde_json`, `thiserror` |
-| Misc | `serde`, `serde_json`, `url`, `regex`, `publicsuffix`, `blake3`, `toml` | |
+| Misc | `serde`, `serde_json`, `url` (M4, above), `regex`, `publicsuffix`, `blake3`, `toml` | `publicsuffix` is not added before a bone needs it (M4 scope matches hosts) |
 | Logging | `tracing`, `tracing-subscriber` | Structured, to a size-capped rotating file; credential headers masked |
 | After the first release (M6.5, M7) | A QR encoder; a YAML parser for OpenAPI and Nuclei templates (`serde_yaml` is unmaintained); RSA and ECDSA signing for the JWT workbench (`ring` is already in the tree through rustls) | Chosen and compile-tested at the start of the milestone that needs them |
 | Tests | `insta`, `proptest`, `cargo-fuzz` | |
@@ -441,6 +441,8 @@ Listeners:
 
 - The main listener is for the operator's browser and tools.
 - Every browser the engine starts for a job (a crawl, a clearance solve) gets its own loopback listener on a free port, tied to that job. Whatever arrives there is known to be that job's traffic, whatever page script caused it, and is held to scope and pass as originated traffic (6.5, 9.1).
+- `teapot browser`'s listener (M1) carries the user's browsing (relayed); a job's listener (M4) carries the job's traffic (originated, origin `crawl`, the job's id on every flow). They share the own-traffic table; on a job listener a table host is refused even when the pass lists it. A request refused there gets a local 403 with the reason, is recorded refused and listed in the job's result, and is never dialled.
+- Listener modes (`--mode` or `proxy.mode`, M4): `regular` (the default), `reverse:<url>` and `upstream:<url>`. In reverse mode the listener peeks and serves both: TLS is intercepted with a leaf for the target's name, plain HTTP is served plain, and `Location` is not rewritten. In upstream mode the proxy's own address must be permitted by the attached pass like any destination, the target is still checked by address and name, `CONNECT` names the checked address, and credentials come only from `TEAPOT_UPSTREAM_PROXY_AUTH` (never config.toml, 13).
 
 Upstream:
 
@@ -491,7 +493,8 @@ Each direction runs in two phases, headers then body, so that traffic which neve
 **Body phase, buffered.**
 
 - Request: session application (cookies, headers, token refresh) → rules (block, map, modify) → Lua `request` hooks → intercept (if a rule matches) → pass and scope decision on the final request → upstream.
-- Response: decode for inspection (forwarded bytes untouched unless edited) → rules → Lua `response` hooks → intercept → session learning (new cookies, logged-out detection) → client → passive checks (off the hot path) → store.
+- Response: decode for inspection (forwarded bytes untouched unless edited) → classification (challenge tags, M4: `StageSlot::Classify`, on at most the first 16 KiB of the decoded body) → rules → Lua `response` hooks → intercept → session learning (new cookies, logged-out detection) → client → passive checks (off the hot path) → store.
+- **Where a session applies (M4).** Session application and learning run only on traffic teapot originates and on job-listener traffic. Relayed traffic is never edited by a session (so it stays relayed). Every sender that can name a session goes through one call, `SessionSend`.
 
 **Body phase, streamed.** Chunks are forwarded as they arrive and recorded up to the capture cap. Body rules, body hooks and intercept do not run; header edits made in the headers phase still apply. Passive checks see the captured prefix.
 
@@ -533,7 +536,8 @@ Each thing has one home. `config.toml` holds what a person declares and might co
 - Tables: `flows`, `messages`, `blobs` (small bodies inline, deduplicated by hash), `ws_messages`, `findings`, `leads`, `sessions` (live state), `clearances`, `sitemap_nodes`, `params`, `api_specs`, `jobs` (crawl, scan, fuzz runs, each with a snapshot of the scope and settings it ran under), `baselines`, `events` (audit log of commands run, each with the pass ID and digest in force; arguments that are secrets are recorded as references, not values).
 - **Headers are not rows.** A message's headers are stored as one ordered blob on `messages`, exact in bytes, order, casing and duplicates. The fields that filters use most (method, host, port, path, status, content type, sizes, duration, origin, session, scope and noise flags) are indexed columns on `flows`. A fuzz run at a few hundred requests a second would otherwise mean thousands of header-row inserts per commit. Filters on an arbitrary header go through the text index or scan the rows the other terms selected.
 - **Full-text index, built behind the writer.** One index over URLs and header text, and one over decoded text bodies keyed by body hash, so a body is indexed once however many flows share it; in a fuzz run most responses are the same page. Indexing runs on its own thread in small batches and never inside a capture commit. A new flow may take a moment to become searchable by body, and status shows the backlog. The index is complete, secrets included: finding where a token appears is a core use, and the database is owner-only. Redaction is applied to what leaves the project (section 13).
-- Macros are written as TOML under `.teapot/macros/` so they can be read, edited and committed. They refer to sessions and credentials by name and never contain values.
+- **M4 tables (schema version 6, `v6_m4.sql`):** `jobs` (its id is the engine's one job counter, shared with Lua jobs; rows left `running` become `interrupted` at start-up), `flows.job`, `sessions` and `session_secrets` (credential values, by session and name), `sitemap_nodes`, `params` and `sitemap_state` (the follower's watermark: the site map is filled behind the writer like the text index, never inside a capture commit, and rebuilt by resetting the watermark), `authz_results`.
+- Macros are written as TOML under `.teapot/macros/` so they can be read, edited and committed. They refer to sessions and credentials by name and never contain values: credential values are kept in `project.db` (`session_secrets`) and a macro refers to them as `{{secret:alice.password}}` or `{{session.cookie.sid}}`. A macro file with a literal sensitive value is refused on load.
 - Raw bodies are stored as received. Decoded views are computed on demand.
 - **Completeness is recorded, never implied.** Each stored body has its captured length, its observed length when known, and a state: `complete`, `truncated` (over the 20 MB default cap; the rest streamed through) or `interrupted`. An operation that needs the whole body (replay, diff, minimise) refuses when only a prefix exists and says why, so an empty or short body is never mistaken for the real one.
 - **Write order.** A blob file is written to a temporary name, synced, renamed into place and its directory synced before the database row that refers to it is committed, so a committed row never points at a missing file. Syncs are batched with the 50 ms commit. On start-up, flows left `live` by a crash are marked `interrupted`, and blob files no row refers to are removed, under the engine lock.
@@ -661,10 +665,10 @@ Global flags: `--project`, `--pass <file>`, `--enforce` / `--no-enforce`, `--loc
 - **Self-teaching help.** Every command's `--help` has a one-line summary, usage, real examples and an "agent workflow" block showing the calls before and after it. `teapot guide` gives end-to-end recipes ("test a login form", "find IDORs").
 - **Stable JSON.** Always an object, a named collection key, and an `advice` array. `teapot schema` publishes the shapes; they are snapshot-tested so changes are deliberate.
 - **Token-efficient text.** ID first, two-space columns, no prose, a `Next:` line. `--fields` selects columns. Bodies are truncated by default with the exact command to get the rest.
-- **No hidden state.** Nothing depends on a previous command's environment. The project is found from the working directory or `--project`.
+- **No hidden state.** Nothing depends on a previous command's environment. The project is found from the working directory or `--project`. The one default a command takes from the project is declared and visible: `sessions use <name>` sets `[sessions] default` in config.toml (shown by `config list`, in the TUI header and in every sending command's output), and `--session` overrides it. Help tells agents to pass `--session`.
 - **Idempotent where possible.** `proxy start` when already running returns the running instance. `scope add` of an existing entry is a no-op.
 - **Blocking and non-blocking jobs.** `scan start --wait` blocks and exits 3 if findings at or above `--fail-on` exist, or if the run was too incomplete to judge; without `--wait` it returns a job ID for `scan status`.
-- **Budgets before sending.** Every job has a request budget and a time budget. `--dry-run` on `scan`, `fuzz` and `crawl` prints the estimated request count beside what is left of the pass ceiling, so an agent can see the cost before it spends it.
+- **Budgets before sending.** Every job (the crawl, `authz compare`, `macros run|verify` in M4; scan and fuzz in M5) has a request budget and a time budget, runs in its own region so `jobs stop` and `teapot stop` cut it at once, and takes its id from the engine's one job counter, the same one Lua jobs use. A refused request costs no pass unit and none of the job's request budget; it is counted in the job's refused total and a job ends after `[jobs] max-refused` refusals (default 1,000). `--dry-run` on `scan`, `fuzz` and `crawl` prints the estimated request count beside what is left of the pass ceiling, so an agent can see the cost before it spends it.
 - **Safe to hand to an agent, within stated limits.** Active commands refuse out-of-scope targets with exit 4 and name the `scope add` command. With a pass they also refuse anything the pass does not permit. An engine started with a pass locks its policy for its lifetime (section 13): no client can detach or swap the pass, loosen `pass.*`, trust scripts or run `lua eval`. That stops drift through teapot's own interface. It does not contain an agent that shares your shell, which can edit files and run other programs; that is what playpen is for. Rate limits are on by default. Every state-changing command is written to the project's audit log.
 - **"What should I look at next" is a command.** `teapot leads list --json` gives an agent a ranked work list, each lead with the command that follows it up.
 - **Terminal safety.** Captured bytes are escaped in `text` and `pretty` output so a hostile response cannot inject terminal control sequences. `--raw` is the explicit opt-out.
@@ -722,6 +726,8 @@ end)
 
 **What M3 builds (decided 2026-11-20, bn-3pqx):** hooks, flow objects, `t.command`, `t.cmd`, `t.http.send`, `t.flows`, `t.store`, `t.scope`, `t.log` and the utilities. `t.check` and `t.lead` and `t.findings` arrive in M5 and `t.sessions` in M4; until then each raises "t.check is not available in this version of teapot". HTML query by CSS selector moves to M5, with the checks that use it.
 
+**What M4 adds (decided 2026-11-21, bn-1d7b):** `t.sessions` replaces M3's "not available": `list()`, `get(name)` (name, state, cookie and header names; values only in the check state and only with `values = true`), `check(name)` (check state, yields) and `session = "<name>"` on `t.http.send`. In hooks it is a read-only snapshot of names and states, never values. `t.challenge.signature{ id, vendor, status, header, body }` declares challenge signatures as data, collected at load and compiled into the Rust matcher; no Lua runs per flow (9.4). A macro step's `compute = "<command>"` calls a Lua-defined command (`t.command`) through the registry, with no new Lua API. The HTML parser arrives in M4 in teapot-core (5.3); Lua's `t.html` stays M5.
+
 - **Hooks:** `request_headers`, `request`, `response_headers`, `response`, `websocket_message`, `flow_error`, `tls_connect`, `start`, `stop`. Each takes an optional filter so the host only crosses into Lua for matching flows. The headers hooks run before the body is read and can mark a flow to be streamed (6.5); the body hooks do not run on streamed flows.
 - **Flow objects:** read and write access to method, URL parts, ordered headers, body (raw, text, JSON, form), plus `flow:tag`, `flow.note = …` (an assignment: `flow.note` also reads the note, bn-1plx), `flow:drop`, `flow:respond{…}`, `flow:intercept`, and the read-only `flow.noise` (the flow's noise class, bn-39op).
 - **Checks:** `t.check.passive{ id, title, severity, run = function(flow) … end }` and `t.check.active{ …, run = function(ctx) … end }`. An active check receives insertion points and helpers: `ctx:send(point:with(payload))`, `ctx:baseline()`, `ctx:differs(a, b)`, `ctx:timing(…)`, `ctx:report{…}`.
@@ -752,18 +758,19 @@ Common to both:
 
 - Seeds from a URL or from proxy history.
 - Stays in scope. Depth, page, time and rate limits. Endpoint deduplication by path shape and parameter names.
-- Uses a named session if given, so it crawls authenticated areas and stops when the session logs out.
+- Uses a named session if given, so it crawls authenticated areas and stops when the session logs out. In browser mode the session's cookies are put into the browser with CDP `Network.setCookie` before the first navigation (the crawler does not edit the browser's requests, which would fight its own cookie jar); responses on the job listener are learned into the session as usual.
+- Is a job (7.2): request and time budgets, its own region, `jobs stop` and `teapot stop` cut it. A `GET` or `HEAD` whose outcome is unknown may be sent once more, as a new flow linked to the first; nothing else is retried (9.3).
 - Avoids destructive-looking links, buttons and forms by default (logout, delete), configurable.
 - Everything requested is an ordinary flow with origin `crawl`.
 
-**HTTP mode.** Fast and dependency-free. Follows links, forms (submitted with typed dummy values), `robots.txt`, `sitemap.xml`, and URLs found in JavaScript and JSON by pattern. Also reads script bundles and source maps for route tables and API paths, which finds a useful share of a single-page app's endpoints without running it.
+**HTTP mode.** Fast and dependency-free. Follows links, GET forms (submitted with typed dummy values; POST forms only with `--forms all`, since on a real app a POST form is an action: an order, a message, a profile change), `robots.txt`, `sitemap.xml`, and URLs found in JavaScript and JSON by pattern. Also reads script bundles and source maps for route tables and API paths, which finds a useful share of a single-page app's endpoints without running it.
 
 **Browser mode.** For React-style apps where the HTML is empty until scripts run.
 
 - Launches headless Chromium with a throwaway profile and the CA pin, pointed at a proxy listener that exists only for this job (6.3).
 - Because the browser's traffic goes through our proxy, the crawler does not have to extract requests from the page. Its only job is to make the app exercise itself; every API call it triggers is captured as a normal flow.
-- Because the listener is the job's own, every request the page causes is attributed to the crawl: a script that fetches a third-party URL, or a redirect off scope, is refused as originated traffic whatever `pass.relay` says, and counted against the job's budget. Out-of-scope subresources are refused; the list of what was refused is in the job's result, since a page that depends on a refused script may not render.
-- Control is the Chrome DevTools Protocol over `--remote-debugging-pipe`: JSON messages separated by a NUL byte, on file descriptors 3 and 4 of the child. Handled on a plain thread. No WebSocket client and no browser-automation crate, so nothing pulls tokio in. Spike 5 drove Chromium 147 this way (create target, attach with `flatten`, navigate, wait for the load event, evaluate, close); pages loaded in 0.2 to 0.4 s. `--dump-dom` hangs in that build and is not used.
+- Because the listener is the job's own, every request the page causes is attributed to the crawl: a script that fetches a third-party URL, or a redirect off scope, is refused whatever `pass.relay` says, listed in the job's result and counted in the job's refused total. It spends no pass unit and does not use the job's request budget; a job stops after `[jobs] max-refused` refusals (default 1,000) so a page cannot loop. Out-of-scope subresources are refused; the list of what was refused is in the job's result, since a page that depends on a refused script may not render.
+- Control is the Chrome DevTools Protocol over `--remote-debugging-pipe`: JSON messages separated by a NUL byte, on file descriptors 3 and 4 of the child. Handled on a plain thread. No WebSocket client and no browser-automation crate, so nothing pulls tokio in. Spike 5 drove Chromium 147 this way (create target, attach with `flatten`, navigate, wait for the load event, evaluate, close); pages loaded in 0.2 to 0.4 s. `--dump-dom` hangs in that build and is not used. That client is in the product since M1 (`engine/browser/cdp.rs`: create target, attach with flatten, navigate, load event, evaluate, close); M4 adds `Network` (in-flight count, `Network.setCookie`), DOM queries for interactive elements, input (click, fill, back) and route-change events on top of it.
 - Chromium's flags, as confirmed in spike 5 against Chrome for Testing 147 (re-check them when the minimum Chromium version moves; WebRTC switches get renamed):
   - Always: `--remote-debugging-pipe`, `--user-data-dir=<throwaway profile>`, `--proxy-server=http://127.0.0.1:<job listener port>`, `--proxy-bypass-list=<-loopback>` (loopback targets go through the proxy too), `--ignore-certificate-errors-spki-list=<base64 SHA-256 of the CA's SPKI>`. Headless adds `--headless=new --disable-gpu`.
   - Required for zero drops: `--webrtc-ip-handling-policy=disable_non_proxied_udp` and `WebRtcHideLocalIpsWithMdns` in `--disable-features`. Without them a page that opens a WebRTC connection sends STUN and mDNS packets around the proxy (22 drops in 15 s). `--force-webrtc-ip-handling-policy` has no effect on 147 and is not used.
@@ -806,13 +813,16 @@ Browser choice (applies to `teapot browser` too):
 
 A session is a named identity: a cookie jar, extra headers, and optionally a way to log in and a way to tell it has logged out.
 
-- `sessions capture <name>` records the next login seen through the proxy (or takes `--from <flow-id>`) and stores the request as the login macro.
-- Logged-out detection is inferred from the response difference between authenticated and unauthenticated requests (redirect to login, 401, marker text) and can be set explicitly.
+- `sessions capture <name>` records the next login seen through the proxy (or takes `--from <flow-id>`) and stores the request as the login macro. Credential values are kept in `project.db` (`session_secrets`) and the macro refers to them by name (`{{secret:alice.password}}`); a macro file with a literal sensitive value is refused on load (13).
+- A session applies only to traffic teapot originates and to job-listener traffic; relayed traffic is not edited by a session (6.5).
+- `sessions use <name>` sets a project default in config.toml (`[sessions] default`), visible in `config list`, the TUI header and every sending command's output; `--session` overrides it (7.2).
+- Logged-out detection is inferred from the response difference between authenticated and unauthenticated requests (redirect to login, 401, marker text) and can be set explicitly. A challenged response (9.4) is blocked, never logged-out.
 - When a replay, crawl, scan or fuzz request comes back with a clear logged-out response, the server refused it, so the login macro runs once and the request is retried. A session that is logged out again straight after is paused, with the evidence, instead of looping.
-- When the outcome is unknown (a timeout, or a connection lost after the request was sent), nothing is retried automatically unless the method is `GET` or `HEAD`. The action may have happened. The flow shows that bytes were sent and no response came, and repeating it is the operator's decision.
+- An unknown outcome (a timeout, or a connection lost after the request was sent) is never retried by `flows replay`, `requests send` or a macro step. A job (crawl, and later scan) may send a `GET` or `HEAD` once more, as a new flow linked to the first. Nothing else is ever retried. The action may have happened: the flow shows that bytes were sent and no response came, and repeating it is the operator's decision.
 - CSRF tokens are tracked per session and substituted into outgoing requests.
 - `--session <name>` works on every command that sends traffic.
-- `authz compare` replays a set of flows as each named session (and as no session) and classifies each response as same, different or denied. This is the main IDOR and access-control workflow.
+- `authz compare` replays a set of flows as each named session (and as no session) and classifies each response as same, different, denied or blocked. This is the main IDOR and access-control workflow. It sends `GET` and `HEAD` only unless `--methods all --yes` (level 2), which shows the count of state-changing sends first: an access-control test of `DELETE /users/7` as another user really deletes.
+- `params list` and `sitemap show` mask sensitive values (cookies, `Authorization`, configured fields, secret formats); `--values` shows them. The store itself stays complete (6.6).
 - `authz matrix` shows the same data as a grid: one row per endpoint shape, one column per session, each cell allowed, denied, different or blocked (a challenge, 9.4). A cell is highlighted when it is surprising: an endpoint that only ever appeared in the admin session's own traffic but answers a plain user the same way. The TUI grid opens the pair of flows behind any cell.
 - The login macro is the one-step case of a macro (9.8).
 
@@ -828,9 +838,10 @@ Adapted from `~/src/interloper` (`transport.rs`, `solver.rs`), which does this i
 
 **Challenge detection.** A response is classed as a challenge, not as content:
 
-- Markers from interloper: the `cf-mitigated` header, and "just a moment" or `challenge-platform` near the top of the body. Equivalents for Akamai, DataDome, PerimeterX and Imperva are added as Lua-overridable signatures.
+- Markers from interloper: the `cf-mitigated` header, and "just a moment" or `challenge-platform` near the top of the body. Equivalents for Akamai, DataDome, PerimeterX and Imperva are added as Lua-overridable signatures. Signatures are data (`[challenge] signatures`, `t.challenge.signature{...}`) compiled into one Rust matcher; no Lua runs per flow (M4).
 - A challenged flow is tagged `challenge`. The scanner, fuzzer, crawler and `authz compare` treat it as "blocked", never as a response to compare. Without this a WAF turning on mid-scan produces false findings.
-- On the first challenge from a host on the `native` backend, teapot switches that host to `impersonate` if available and says so ("api.example.com is behind Cloudflare; now presenting a Chrome fingerprint. Undo: ...").
+- **M4 behaviour:** the flow is tagged (`challenge`, `challenge:<vendor>`), the job counts the host as blocked, and after three consecutive challenges (`[challenge] host-limit`) the job stops work on that host and keeps the others. Everything below that switches backends or solves challenges is M6.
+- (M6) On the first challenge from a host on the `native` backend, teapot switches that host to `impersonate` if available and says so ("api.example.com is behind Cloudflare; now presenting a Chrome fingerprint. Undo: ...").
 
 **Clearance.** Lessons taken directly from interloper:
 
@@ -843,7 +854,7 @@ Adapted from `~/src/interloper` (`transport.rs`, `solver.rs`), which does this i
 Where teapot differs: it needs no external solver service. The solver is a browser, and teapot has two.
 
 - In manual use, your own browser runs the challenge script. With the impersonating backend its traffic passes, and teapot records the clearance from the flows.
-- In jobs (replay, scan, fuzz, HTTP crawl), a challenge pauses the job, the built-in Chromium driver (9.1) loads the challenged URL through the proxy, the clearance is captured, and the job resumes. `--headed` lets you click through an interactive check yourself.
+- (M6) In jobs (replay, scan, fuzz, HTTP crawl), a challenge pauses the job, the built-in Chromium driver (9.1) loads the challenged URL through the proxy, the clearance is captured, and the job resumes. `--headed` lets you click through an interactive check yourself.
 - Interloper's note applies: the automation browser's version must agree with the `User-Agent` it presents, or Turnstile times out. The driver uses the browser's real `User-Agent` and never overrides it.
 
 Limits, stated plainly: this handles fingerprint checks and JavaScript interstitials. It does not solve image CAPTCHAs, and an active scan sends payloads a WAF will block on content no matter what the handshake looks like. For a full test of a protected target, an allowlist from the owner is still the right answer; `teapot doctor --target <url>` reports which protection it sees and what teapot can do about it.
@@ -875,7 +886,7 @@ A hallpass pass is the written approval for a test as a TOML file: who approved 
 - For a destination that lists no names, the same wire names must match teapot's scope for any traffic teapot originates. That is weaker, because scope is set by the operator and not by the owner, and `pass show` says so.
 - playpen sees packets and cannot enforce names; under enforcement this rule is still teapot's alone.
 
-One gate covers every backend. Through an upstream proxy, teapot resolves the name itself and asks the proxy to `CONNECT` to the permitted address. Some corporate proxies refuse a bare address or have their own view of DNS; then the request fails with that explanation, and teapot does not fall back to asking the proxy by name. The `impersonate` backend has `wreq`'s own redirect following switched off, so every hop comes back through the gate, and is handed the address the same way; whether `wreq` lets us pin the address per request is to be confirmed when that backend is built. If it does not, hosts under a pass use that backend only under playpen (below), where the kernel holds it to the pass, and otherwise stay on the native backend.
+One gate covers every backend. Through an upstream proxy, teapot resolves the name itself and asks the proxy to `CONNECT` to the permitted address. With a pass attached, the proxy's own address must also be permitted (it is a destination like any other, and playpen needs it listed anyway, so teapot and the kernel agree); the target is still checked by address and name. Proxy credentials come only from `TEAPOT_UPSTREAM_PROXY_AUTH`, never config.toml (13). Some corporate proxies refuse a bare address or have their own view of DNS; then the request fails with that explanation, and teapot does not fall back to asking the proxy by name. The `impersonate` backend has `wreq`'s own redirect following switched off, so every hop comes back through the gate, and is handed the address the same way; whether `wreq` lets us pin the address per request is to be confirmed when that backend is built. If it does not, hosts under a pass use that backend only under playpen (below), where the kernel holds it to the pass, and otherwise stay on the native backend.
 
 **What is bound.** Originated traffic, as defined in 6.5, is always bound: replay, `requests send`, scan, fuzz, race, macros, minimiser, parameter discovery, every M7 probe, everything a job's browser sends (crawl, clearance solving), and any relayed request that teapot edited (an edit is checked for scope and pass but spends no unit unless it changes the destination, 6.5). Traffic it relays unchanged for your own browser follows `pass.relay` (decision 1.5): allowed and tagged `off-pass` by default, refused with a local 403 that names the address when set to `block`.
 
@@ -1003,7 +1014,9 @@ A macro is a recorded sequence of requests that can be run again and stay valid:
 - `teapot flows replay --macro checkout --step 3 --set json:qty=-1` runs steps 1 and 2 fresh, then the edited step 3.
 - `fuzz start` and `scan start` take `--macro checkout --step 3` the same way, re-running the earlier steps as often as the application demands (once per request, or once per expiry).
 - Sessions use a macro for login (9.3).
-- Macros are TOML under `.teapot/macros/`, readable and editable, with the rules written out. A Lua hook can compute a value the rules cannot.
+- Macros are TOML under `.teapot/macros/`, readable and editable, with the rules written out. A value the rules cannot compute comes from a Lua-defined command: a step's `compute = "<command>"` calls it through the registry with the macro's variables (M4; no new Lua API).
+- Credential values are never in a macro. A cookie, `Authorization`, a configured sensitive field or a value matching a session secret becomes a reference (`{{session.cookie.sid}}`, `{{secret:alice.password}}`) resolved at send time from `project.db` (`session_secrets`). A macro file with a literal sensitive value is refused on load.
+- `macros run` and `macros verify` are jobs (7.2): each step spends one unit, goes through the session sender, and an unknown outcome stops the run and is never retried (9.3).
 
 ### 9.9 Race conditions and request smuggling
 
@@ -1108,7 +1121,7 @@ All frankentui types stay inside a `render_backend` module in `teapot-tui`, as i
 └──────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-Views: Flows (list plus detail), Sitemap (tree plus flows under the node), Leads, Findings, Jobs (crawl, scan, fuzz, race progress and results), Sessions (with the authorization matrix and macros), Scripts (status and log). Overlays: intercept editor, request editor, command palette, help, confirm dialogs, the `teapot demo` tour checklist.
+Views: Flows (list plus detail), Sitemap (tree plus flows under the node), Leads, Findings, Jobs (crawl, scan, fuzz, race progress and results; M5, until then a `jobs: N` count in the header opens `crawl status`), Sessions (with the authorization matrix and macros), Scripts (status and log). Overlays: intercept editor, request editor, command palette, help, confirm dialogs, the `teapot demo` tour checklist.
 
 The pass line appears only when a pass is attached. With none it is the single word `unbound` in the header. It turns to a warning colour in the last ten minutes of the window or the last tenth of a ceiling.
 
@@ -1213,12 +1226,18 @@ Two names for what ships: M1 and M2 together are the **capture preview** (HTTP/1
 
 **M4. Sessions and discovery.**
 
-- Sessions: capture, logged-out detection, CSRF refresh, the retry rules of 9.3. `authz compare` and `authz matrix`.
-- Macros: recording, correlation, `check` and `verify`, `--macro … --step n` on replay. The login macro is built on this.
-- HTTP crawler, then browser crawler on per-job listeners. Site map and parameter inventory. Sitemap and Sessions views.
-- Reverse and upstream modes.
-- Challenge detection and tagging (needed before any job can trust a response).
-- Testbed, second part: a login and an authenticated area, a single-page section, a planted IDOR, a checkout with a rotating token and an order counter that can be reset, an endpoint that performs its action and then drops the connection.
+- Foundation: the `jobs` table, job regions and budgets (one job id counter shared with Lua jobs), `jobs list|stop`, per-job proxy listeners (6.3). The Jobs view stays M5; the TUI header shows a running-jobs count that opens `crawl status`. Layout, owners and merge waves: `notes/m4-layout.md`. bn-2803 (playpen with a loopback pass) and bn-1nz3 (browser sandbox check) belong to M4.
+- Site map and parameter inventory: endpoint shapes, tables filled behind the writer, `sitemap show`, `params list` (sensitive values masked unless `--values`).
+- Sessions: the model, cookie jar and storage (`session_secrets`), the session stage on originated and job-listener traffic, `sessions create|list|show|use|remove|capture|check`, logged-out detection, the retry rules of 9.3, CSRF refresh, `--session` on every sending command, `t.sessions`.
+- Authorization: response classes (same, different, denied, blocked), `authz compare` (GET and HEAD unless `--methods all --yes`), `authz matrix`.
+- Macros: the TOML model with references instead of credential values, correlation, `record|stop|create`, `list|show|remove`, `check`, the runner and `run` (with `compute` through a Lua-defined command), `verify`, `--macro … --step n` on replay. The login macro is built on this.
+- Challenges: the classifier, tagging with one blocked class for every job (a host stops after three consecutive challenges), signatures from config and Lua (data only). Needed before any job can trust a response. Backend switching and clearance are M6.
+- Crawl: HTML link and form extraction (`scraper` and `url` in teapot-core, 5.3), URL discovery in scripts, JSON, source maps, `robots.txt` and `sitemap.xml`, the frontier, `crawl start|status|stop` in HTTP mode (GET forms only unless `--forms all`), then the CDP driver, page states and one-deep exploration, browser mode on a job listener (session cookies through CDP `Network.setCookie`), and the mode guess.
+- Listener modes: `--mode` and `proxy.mode`, reverse mode, upstream proxy mode through the pass gate.
+- TUI: tree and grid adapters, the Sitemap and Sessions views, the session in the header and the request editor.
+- Suites: uncertain outcome and session retry, job listener and crawl containment, credential leakage, CLI snapshots and schemas.
+- Testbed, second part: a login and an authenticated area, a single-page section, a planted IDOR, a checkout with a rotating token and an order counter that can be reset, an endpoint that performs its action and then drops the connection. It lives under a routed `/app/` group with path parameters (`/app/api/orders/{id}`), beside the first part's exact route table, which stays exact.
+- The exit runs on a loopback testbed under a pass, so it needs bn-2803 fixed (playpen refuses a loopback destination), or it records an unenforced run and says why.
 - Exit: crawl the testbed while authenticated, including its single-page section, whose API endpoints only the browser crawl can reach; a page script's request to an off-scope host from the crawl browser is refused; `authz compare` finds the planted IDOR; the checkout macro replays with a rotating token and passes `macros verify`; the dropped-connection endpoint is recorded as unknown outcome and its counter shows one action, not two.
 
 **M5. Find.**
@@ -1430,7 +1449,7 @@ Of 22 changes, 18 were accepted (five of them with a detail noted below) and 4 w
 - *Excluding sensitive fields from the search index.* Searching for a token to see where it appears and where it is reflected is a core part of the work, and the index lives in a database only its owner can read. Review 2's change 7 redesigns the same index and keeps it complete.
 - *Redacting command renderings by default.* `flows export --as curl` and `findings repro` exist to be run again. Redacted, they do nothing. They are complete, say so, and are written owner-only.
 
-**Change 5, adjusted.** Taken: no automatic retry when the outcome is unknown (a timeout or a lost connection after sending), and macro verification is no longer run by default, since verifying a checkout twice places two orders. Not taken: pausing on every inferred logout. A clear logged-out response means the server refused the request, so logging in once and retrying is safe, and it is what makes a long scan through an expiring session possible. A session that is logged out again immediately is paused.
+**Change 5, adjusted.** Taken: no automatic retry when the outcome is unknown (a timeout or a lost connection after sending) by `flows replay`, `requests send` or a macro step; a job (crawl, and later scan) may send a `GET` or `HEAD` once more as a new flow linked to the first, and nothing else is ever retried (9.3, decided 2026-11-21); and macro verification is no longer run by default, since verifying a checkout twice places two orders. Not taken: pausing on every inferred logout. A clear logged-out response means the server refused the request, so logging in once and retrying is safe, and it is what makes a long scan through an expiring session possible. A session that is logged out again immediately is paused.
 
 ### 16.2 Review 2
 
@@ -1508,3 +1527,27 @@ These need the owner, and no review could settle them:
 - Scripts keep the whole Lua standard library; there is no sandbox (8).
 - 20 consecutive hook failures disable a script until it is reloaded (8).
 - Left out of M3: check templates in `scripts new` (M5, with `t.check`); `tls_connect` changing the connection (not planned) (8.3).
+
+**Decided 2026-11-21 for M4 (bn-1d7b; the plan fixes and open-question defaults are from `notes/m4-plan-fixes.md`).** The sections named carry the detail; files and owners are in `notes/m4-layout.md`.
+
+- An unknown outcome is never retried by `flows replay`, `requests send` or a macro step; a job may send a `GET` or `HEAD` once more as a new linked flow; nothing else is retried (9.3, 9.1, 16.1 change 5).
+- A refused job request spends no pass unit and no job request budget; it is counted and listed, and a job ends at `[jobs] max-refused` (default 1,000) (7.2, 9.1).
+- Jobs are M4: the `jobs` table, job regions and budgets, `jobs list|stop` and per-job listeners; the Jobs view stays M5, with a `jobs: N` header count until then (7.2, 10.1, 11). M4 jobs take their ids from the same counter as Lua jobs (`lua::next_job_id`), so job-scoped stops never collide (6.6, 7.2).
+- `teapot browser`'s listener (relayed) and a job's listener (originated) are different things that share the own-traffic table; on a job listener a table host is refused even when the pass lists it (6.3).
+- `scraper` and `url` arrive in M4 in teapot-core, behind one wrapper with a fuzz target; Lua's `t.html` stays M5 (5.3, 8.2).
+- Credential values live in `project.db` (`session_secrets`); macros refer to them by name; a macro with a literal sensitive value is refused on load (6.6, 9.3, 9.8).
+- `sessions use` sets `[sessions] default` in config.toml, shown everywhere; `--session` overrides (7.2, 9.3).
+- A session applies only to originated and job-listener traffic, never to relayed traffic (6.5, 9.3).
+- Session cookies reach the crawl browser through CDP `Network.setCookie` before the first navigation (9.1).
+- In M4 a challenge tags the flow, counts the host as blocked, and stops the job's work on a host after three consecutive challenges; backend switching and clearance capture are M6 (9.4).
+- The CDP client is in the product since M1; M4 adds `Network`, DOM queries, input and route events (9.1).
+- The HTTP crawl submits GET forms only; POST forms need `--forms all` (9.1).
+- Upstream proxy mode: with a pass, the proxy's own address must be permitted too; credentials only from `TEAPOT_UPSTREAM_PROXY_AUTH` (6.3, 9.5).
+- The testbed's `/app/` part is a routed group with path parameters beside the exact route table (11).
+- The M4 exit needs bn-2803 fixed or a recorded unenforced run; bn-2803 and bn-1nz3 are M4 bones (11).
+- `params list` and `sitemap show` mask sensitive values unless `--values` (9.3).
+- `authz compare` sends GET and HEAD only unless `--methods all --yes` (9.3).
+- Reverse mode peeks and serves TLS and plain HTTP, and does not rewrite `Location` (6.3).
+- Macro values the rules cannot compute come from a Lua-defined command (`compute`), with no new Lua API (8.2, 9.8).
+- Lua challenge signatures are data only, compiled to the Rust matcher (8.2, 9.4).
+- `t.sessions` replaces M3's "not available" (8.2).
