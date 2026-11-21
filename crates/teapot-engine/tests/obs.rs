@@ -367,6 +367,8 @@ fn regenerate_through_the_engine(scratch: &Scratch, started: &Started) {
 /// Runs `name` (an ignored test below) in a child process with `dir` in the
 /// environment, and returns its output after it passed.
 fn in_child(name: &str, dir: &Path) -> String {
+    use std::os::unix::process::ExitStatusExt;
+    let started = Instant::now();
     let out = Command::new(std::env::current_exe().expect("exe"))
         .args([
             "--exact",
@@ -384,7 +386,24 @@ fn in_child(name: &str, dir: &Path) -> String {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(out.status.success(), "child {name} failed:\n{text}");
+    // A child that dies by a signal has no exit code and often no output, so
+    // say which it was and for how long it ran.
+    assert!(
+        out.status.success(),
+        "child {name} failed ({}, after {:?}):\n{text}",
+        out.status.signal().map_or_else(
+            || format!("exit code {:?}", out.status.code()),
+            |s| format!(
+                "signal {s}{}",
+                if out.status.core_dumped() {
+                    ", core dumped"
+                } else {
+                    ""
+                }
+            )
+        ),
+        started.elapsed()
+    );
     assert!(
         text.contains("CHILD DONE"),
         "child {name} did not run:\n{text}"
@@ -443,6 +462,53 @@ fn child_start_up_failure() {
 fn a_start_up_failure_after_the_supervisor_started_leaves_nothing_behind() {
     let tmp = tempfile::tempdir().expect("tempdir");
     in_child("child_start_up_failure", tmp.path());
+}
+
+#[test]
+fn a_start_up_failure_after_the_lua_host_started_leaves_no_thread_behind() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    in_child("child_lua_threads", tmp.path());
+}
+
+/// Lua threads (`lua-hook`, `lua-check`) of this process.
+fn lua_threads() -> Vec<String> {
+    thread_names()
+        .into_iter()
+        .filter(|n| n.starts_with("lua-"))
+        .collect()
+}
+
+#[test]
+#[ignore = "run in a child process by a_start_up_failure_after_the_lua_host_started_leaves_no_thread_behind"]
+fn child_lua_threads() {
+    use teapot_engine::lua::Lua;
+    use teapot_store::config::lua::LuaConfig;
+    if child_dir().is_none() {
+        return;
+    }
+    // What `engine::run` does on a failure after `Lua::start`: `stop`.
+    let lua = Lua::start(&LuaConfig::default());
+    assert_eq!(lua_threads().len(), 2, "{:?}", lua_threads());
+    lua.stop();
+    assert!(
+        lua_threads().is_empty(),
+        "left running: {:?}",
+        lua_threads()
+    );
+    // And when the host is only dropped (an early return that skipped `stop`):
+    // the threads are told to stop and end by themselves.
+    drop(Lua::start(&LuaConfig::default()));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !lua_threads().is_empty() {
+        // A hang guard, not a speed bound.
+        assert!(
+            Instant::now() < deadline,
+            "left running: {:?}",
+            lua_threads()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    println!("CHILD DONE");
 }
 
 fn walk(dir: &Path) -> Vec<PathBuf> {
