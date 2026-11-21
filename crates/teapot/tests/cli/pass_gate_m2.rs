@@ -178,13 +178,34 @@ impl World {
         }
     }
 
-    /// True when no client is waiting to connect to the origin.
+    /// True when no request reached the origin. A connection that carries
+    /// no request (a stray loopback connect to a recycled ephemeral port, from
+    /// another test's or worker's client) is drained and ignored: only bytes
+    /// that look like an HTTP request count as "connected" (bn-3n0s).
     fn nothing_connected(&self) -> bool {
         self.origin.set_nonblocking(true).expect("nonblocking");
-        let none = matches!(
-            self.origin.accept(),
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
-        );
+        let mut none = true;
+        loop {
+            match self.origin.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).expect("blocking");
+                    // A real send writes its request as soon as it connects.
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .expect("timeout");
+                    let mut buf = [0_u8; 4096];
+                    if let Ok(n) = stream.read(&mut buf) {
+                        let head = &buf[..n];
+                        if head.windows(8).any(|w| w == b" HTTP/1.") {
+                            none = false;
+                        }
+                    }
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(ref e) if e.kind() == std::io::ErrorKind::ConnectionAborted => {}
+                Err(e) => panic!("accept: {e}"),
+            }
+        }
         self.origin.set_nonblocking(false).expect("blocking");
         none
     }
