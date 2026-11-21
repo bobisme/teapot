@@ -22,4 +22,5 @@ thiserror.workspace = true
 time.workspace = true
 
 [dev-dependencies]
+teapot-core.workspace = true
 teapot-lab.workspace = true

@@ -6,9 +6,10 @@
 //! the `Dispatcher`) on the virtual network with the engine's classify stage
 //! over the bundled signatures and the real Lua host (hook calls answered
 //! with virtual time stopped, as `lua_stage.rs` explains). The origin
-//! serves the `DataDome` block page of `teapot-core/tests/challenge/positive`
-//! (the testbed's own challenge page is bn-3qy7's, not built yet) as a
-//! chunked body whose first piece is one byte, with pauses between pieces.
+//! of the first test is the testbed's own `/app/challenge` page (bn-3qy7),
+//! served on the virtual network; the other proxy tests need a chunked body
+//! whose first piece is one byte, with pauses between pieces, so their origin
+//! serves the `DataDome` block page of `teapot-core/tests/challenge/positive`.
 //! What the client got is read at the client, what was recorded from the
 //! store.
 //!
@@ -193,12 +194,47 @@ fn has_tag(flow: &Flow, tag: &str) -> bool {
 
 /// Runs the proxy with the classify stage over `challenges` and the Lua
 /// stage of `host`, the origin `origin` at the app's address, and `client`.
+/// What answers at the app's address.
+enum Origin {
+    /// A scripted peer.
+    Peer(Peer),
+    /// The testbed's own `/app/` endpoints, served on the virtual network (bn-3qy7).
+    Testbed,
+}
+
 fn proxy<T, F, Fut>(
     seed: u64,
     challenges: &Challenges,
     host: &ScriptHost,
     limits: BodyLimits,
     origin: Peer,
+    client: F,
+) -> (T, Vec<Flow>)
+where
+    T: Send + 'static,
+    F: FnOnce(Cx, VirtualNet) -> Fut + Send + 'static,
+    Fut: Future<Output = T> + Send + 'static,
+{
+    proxy_on(seed, challenges, host, limits, Origin::Peer(origin), client)
+}
+
+/// Serve the testbed's endpoints at the app's address on the virtual network.
+fn spawn_testbed(cx: &Cx, net: &VirtualNet) -> asupersync::runtime::TaskHandle<()> {
+    let listener = net.listen(sock(APP_IP, 80));
+    cx.spawn(move |scx| async move {
+        name_task(&scx, "testbed");
+        teapot_testbed::server::serve(scx, listener, None, teapot_testbed::server::Recorder::new())
+            .await;
+    })
+    .expect("spawn testbed")
+}
+
+fn proxy_on<T, F, Fut>(
+    seed: u64,
+    challenges: &Challenges,
+    host: &ScriptHost,
+    limits: BodyLimits,
+    origin: Origin,
     client: F,
 ) -> (T, Vec<Flow>)
 where
@@ -222,7 +258,13 @@ where
         ),
     ]);
     let net = VirtualNet::new();
-    net.peer(sock(APP_IP, 80), origin);
+    let testbed = match origin {
+        Origin::Peer(peer) => {
+            net.peer(sock(APP_IP, 80), peer);
+            false
+        }
+        Origin::Testbed => true,
+    };
     let resolver = resolver();
     let lab =
         Lab::new("challenge")
@@ -230,6 +272,7 @@ where
             .max_steps(MAX_STEPS)
             .run(seed, move |cx| async move {
                 let peers = net.start(&cx).expect("peers");
+                let origin_task = testbed.then(|| spawn_testbed(&cx, &net));
                 let main = net.listen(PROXY.parse().expect("addr"));
                 let mut ctx = ConnContext {
                     capture,
@@ -279,6 +322,10 @@ where
                 assert!(report.quiescent, "{report:?}");
                 drop(ctx);
                 peers.stop(&cx).await;
+                if let Some(mut task) = origin_task {
+                    task.abort();
+                    let _ = task.join(&cx).await;
+                }
                 out
             });
     let out = lab.output;
@@ -288,9 +335,14 @@ where
 /// Sends one `GET` for the app through the proxy and reads the answer to
 /// its end (the request asks to close).
 async fn fetch(net: &VirtualNet) -> Vec<u8> {
+    fetch_path(net, "/shop").await
+}
+
+/// As [`fetch`], for `path`.
+async fn fetch_path(net: &VirtualNet, path: &str) -> Vec<u8> {
     let mut c = net.client(PROXY.parse().expect("addr")).expect("client");
     let request =
-        format!("GET http://{APP}/shop HTTP/1.1\r\nHost: {APP}\r\nConnection: close\r\n\r\n");
+        format!("GET http://{APP}{path} HTTP/1.1\r\nHost: {APP}\r\nConnection: close\r\n\r\n");
     c.write_all(request.as_bytes()).await.expect("write");
     let mut got = Vec::new();
     let mut buf = vec![0_u8; 4096];
@@ -345,30 +397,35 @@ end)
 fn the_challenge_through_the_proxy_is_tagged_and_a_lua_response_hook_sees_the_tag() {
     let host = ScriptHost::load(&[("watcher", WATCHER)]);
     let challenges = Challenges::bundled(ChallengeConfig::default());
-    let (got, flows) = proxy(
+    // The origin is the testbed's own challenge page (bn-3qy7): a `403` with
+    // `cf-mitigated: challenge` and a "Just a moment..." body.
+    let (got, flows) = proxy_on(
         1,
         &challenges,
         &host,
         BodyLimits::default(),
-        challenge_origin(),
-        |_cx, net| async move { fetch(&net).await },
+        Origin::Testbed,
+        |_cx, net| async move { fetch_path(&net, "/app/challenge?client=lab-proxy").await },
     );
     let text = String::from_utf8_lossy(&got).into_owned();
     assert!(text.starts_with("HTTP/1.1 403"), "{text}");
-    assert_eq!(challenges.held(), 1);
+    // `cf-mitigated: challenge` decides on the head, so nothing is held (the
+    // streamed `DataDome` test below covers the hold).
+    assert_eq!(challenges.held(), 0);
     assert_eq!(flows.len(), 1, "{flows:?}");
     let flow = &flows[0];
     for tag in [
         "challenge",
-        "challenge:datadome",
+        "challenge:cloudflare",
         "lua-headers-saw-challenge",
         "lua-saw-challenge",
     ] {
         assert!(has_tag(flow, tag), "{tag}: {:?}", flow.annotations.tags);
     }
-    // The page reached the client whole and unchanged (buffered for the
-    // `response` hook, so written with a length).
-    assert!(got.ends_with(DATADOME), "{text}");
+    // The page reached the client whole and unchanged.
+    assert!(text.contains("cf-mitigated: challenge"), "{text}");
+    assert!(text.contains("<title>Just a moment...</title>"), "{text}");
+    assert!(text.trim_end().ends_with("</html>"), "{text}");
 }
 
 #[test]

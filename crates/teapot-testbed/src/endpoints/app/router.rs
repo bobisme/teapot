@@ -325,6 +325,7 @@ pub fn groups() -> Vec<&'static [AppRoute]> {
         // bn-1lww: the single-page section.
 
         // bn-3qy7: the IDOR, checkout, act-then-drop and the challenge page.
+        super::planted::ROUTES,
     ]
 }
 
@@ -386,6 +387,9 @@ where
     // bn-1lww: the single-page section.
 
     // bn-3qy7: the IDOR, checkout, act-then-drop and the challenge page.
+    if let Some(call) = miss.find(req, super::planted::ROUTES) {
+        return super::planted::serve(conn, req, &call).await;
+    }
 
     if miss.allow.is_empty() {
         return conn.respond(req, 404, &[TEXT], b"not found\n").await;

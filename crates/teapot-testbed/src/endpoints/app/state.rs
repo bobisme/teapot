@@ -120,6 +120,23 @@ pub const KNOWN_COUNTERS: &[&str] = &[
     // bn-1lww: single-page section counters.
     // bn-3qy7: checkout and act-then-drop counters (how many times the action
     // really ran).
+    "orders_read",
+    "orders_read_foreign",
+    "invoices_read",
+    "invoice_denied",
+    "catalog_reads",
+    "admin_users_reads",
+    "admin_denied",
+    "checkout_pages",
+    "basket_requests",
+    "baskets_created",
+    "checkout_attempts",
+    "checkout_stale",
+    "orders_placed",
+    "act_drop",
+    "act_drop_get",
+    "challenge_served",
+    "challenge_passed",
 ];
 
 /// A live session: who it belongs to.
@@ -141,6 +158,8 @@ pub struct State {
     counters: BTreeMap<&'static str, u64>,
     /// Login-flow state (bn-3gfk): CSRF tokens and profile names; reset with the rest.
     pub(super) auth: AuthState,
+    // bn-3qy7: checkout tokens, baskets and challenge counts; reset with the rest.
+    pub(super) planted: super::planted::PlantedState,
 }
 
 impl State {
@@ -163,6 +182,7 @@ impl State {
             next_session: 1,
             counters: KNOWN_COUNTERS.iter().map(|n| (*n, 0)).collect(),
             auth: AuthState::default(),
+            planted: super::planted::PlantedState::default(),
         }
     }
 
