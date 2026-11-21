@@ -486,6 +486,16 @@ pub const REFERENCE: &[ApiEntry] = &[
         summary: "the flow with this number as a flow object with its bodies; raises no-such-flow when there is none",
     },
     // bn-1gbx: t.store, t.log, t.scope.
+    crate::api::store::REFERENCE[0],
+    crate::api::store::REFERENCE[1],
+    crate::api::store::REFERENCE[2],
+    crate::api::store::REFERENCE[3],
+    crate::api::log::REFERENCE[0],
+    crate::api::log::REFERENCE[1],
+    crate::api::log::REFERENCE[2],
+    crate::api::log::REFERENCE[3],
+    crate::api::scope::REFERENCE[0],
+    crate::api::scope::REFERENCE[1],
     // bn-4z0j: t.util.
     ApiEntry {
         name: "t.util.base64.encode",

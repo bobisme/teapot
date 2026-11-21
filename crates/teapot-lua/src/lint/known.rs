@@ -11,7 +11,8 @@ use crate::api::reference::{ApiEntry, Availability};
 /// reference yet (their bones add the rows later). They are known, and
 /// nothing under them is checked, so a script that uses them is never
 /// reported as wrong.
-pub const OPAQUE_TOP: &[&str] = &["on", "command", "cmd", "store", "log", "scope"];
+// bn-1gbx: `store`, `log` and `scope` have their rows now.
+pub const OPAQUE_TOP: &[&str] = &["on", "command", "cmd"];
 
 /// The names of `t`, as a tree.
 #[derive(Debug)]
@@ -151,8 +152,14 @@ mod tests {
         }
         assert!(matches!(
             known.resolve(&segs("store.get")),
-            Resolution::Fine
+            Resolution::Entry(e) if e.name == "t.store.get"
         ));
+        match known.resolve(&segs("store.gte")) {
+            Resolution::Unknown { suggestion, .. } => {
+                assert_eq!(suggestion.as_deref(), Some("t.store.get"));
+            }
+            other => panic!("{other:?}"),
+        }
         assert!(matches!(known.resolve(&segs("util")), Resolution::Fine));
         assert!(matches!(
             known.resolve(&segs("check.passive")),

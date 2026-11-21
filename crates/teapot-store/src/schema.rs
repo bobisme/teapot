@@ -14,6 +14,8 @@
 //! Version 3 is `sql/v3_live_bodies.sql` (bn-2xer: pieces of bodies still
 //! arriving).
 //! Version 4 is `sql/v4_noise.sql` (bn-272e: the noise class of a flow).
+//! Version 5 is `sql/v5_script_store.sql` (bn-1gbx: `t.store` of Lua
+//! scripts, [`crate::script_store`]).
 //!
 //! Migrations run only under the engine lock (plan 5.1): see
 //! [`crate::project::ProjectDir::acquire`]. Every connection checks the result
@@ -64,6 +66,10 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: &[include_str!("../sql/v4_noise.sql")],
     },
     // bn-1gbx: the script_store table (`vN_script_store.sql`).
+    Migration {
+        version: 5,
+        sql: &[include_str!("../sql/v5_script_store.sql")],
+    },
 ];
 
 /// The schema version this build writes and reads.

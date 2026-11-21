@@ -175,6 +175,17 @@ pub fn begin(lua: &Lua, script: &str) {
     }
 }
 
+/// The name of the script whose top level runs now (between [`begin`] and
+/// [`finish`]), for the APIs that act for a script (`t.store`, `t.log`;
+/// bn-1gbx).
+#[must_use]
+pub fn loading(lua: &Lua) -> Option<String> {
+    lua.app_data_ref::<Collector>()?
+        .loading
+        .as_ref()
+        .map(|l| l.name.clone())
+}
+
 /// Ends the collection [`begin`] started and returns what the script
 /// registered; `None` when nothing was being collected.
 #[must_use]
@@ -549,6 +560,8 @@ impl Dispatch for ScriptDispatch {
                 tracing::warn!(op = %call.op, ?at, "a hook call names a hook this set does not have");
                 continue;
             };
+            // bn-1gbx: `t.store` and `t.log` act for this hook's script.
+            crate::api::store::running_hook(lua, script);
             // bn-2nel: what `start`, `stop`, `flow_error` and `tls_connect`
             // hooks are passed besides (or instead of) the flow.
             let ran = flow.as_ref().map_or_else(
