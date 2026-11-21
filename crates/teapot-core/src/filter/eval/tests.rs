@@ -540,6 +540,43 @@ fn has_flags() {
     assert!(!run("has:body", &f));
 }
 
+/// bn-ybs6: `shape:` is the key `crate::shape` gives the request.
+#[test]
+fn shape_is_the_key_of_the_request() {
+    let mut f = flow();
+    let key = {
+        let dest = f.destination.as_ref().expect("destination");
+        let body = b"user_id=42&name=Eve";
+        let input = crate::shape::Input::from_request(dest, &f.request, body).expect("input");
+        crate::shape::analyze(&input)
+            .shape
+            .key()
+            .as_str()
+            .to_owned()
+    };
+    assert!(run(&format!("shape:{key}"), &f));
+    assert!(!run(&format!("not shape:{key}"), &f));
+    assert!(run(&format!("host:api.example.com shape:{key}"), &f));
+    // Another path is another shape.
+    let mut other = flow();
+    other.request.line.as_mut().expect("line").target = "/admin/orders".into();
+    assert!(!run(&format!("shape:{key}"), &other));
+    // A JSON body's names are in the key.
+    f.request
+        .headers
+        .set(b"Content-Type", b"application/json".to_vec());
+    f.request.body = Some(Body::complete_bytes(br#"{"a":1}"#.to_vec()));
+    assert!(!run(&format!("shape:{key}"), &f));
+    // No destination, no shape.
+    let mut f = flow();
+    f.destination = None;
+    assert!(!run(&format!("shape:{key}"), &f));
+    // Only a key is a value.
+    assert!(parse("shape:nonsense").is_err());
+    assert!(parse("shape:S1-0123456789abcdef0123456789abcdef").is_err());
+    assert!(parse("shape:s1-0123456789abcdef0123456789abcdef").is_ok());
+}
+
 #[test]
 fn tag_and_session() {
     let mut f = flow();

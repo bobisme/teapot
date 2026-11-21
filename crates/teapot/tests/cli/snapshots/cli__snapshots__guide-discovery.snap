@@ -7,5 +7,11 @@ What was found: the site map and parameters
 1. Everything captured for the site, as flows
    teapot flows list 'host:app.example.test'
 
-2. Every parameter seen, where it appears and sample values (credentials masked)
+2. The endpoints seen so far, as a tree
+   teapot sitemap show app.example.test
+
+3. The flows of one endpoint (the shape key is in the JSON)
+   teapot flows list shape:s1-0123456789abcdef0123456789abcdef
+
+4. Every parameter seen, where it appears and sample values (credentials masked)
    teapot params list --host app.example.test

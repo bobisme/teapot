@@ -58,6 +58,8 @@ pub enum FieldKind {
     Session,
     /// `in:` (only `in:scope`).
     In,
+    /// `shape:` (bn-ybs6): the endpoint shape key of the request.
+    Shape,
 }
 
 /// How a text field compares a pattern with the flow's value.
@@ -363,7 +365,28 @@ pub static FIELDS: &[FieldInfo] = &[
         "admin",
     ),
     field("in", FieldKind::In, "membership; only in:scope", "scope"),
+    // bn-ybs6: the shape key of `sitemap show`.
+    field(
+        "shape",
+        FieldKind::Shape,
+        "the request has this endpoint shape key (the `shape_key` of `sitemap show`)",
+        "s1-0123456789abcdef0123456789abcdef",
+    ),
 ];
+
+/// Whether `text` is spelled like a shape key of this build's key version:
+/// `s<version>-` and 32 lower-case hex digits (`crate::shape::ShapeKey`).
+#[must_use]
+pub fn is_shape_key(text: &str) -> bool {
+    text.strip_prefix('s')
+        .and_then(|rest| rest.split_once('-'))
+        .is_some_and(|(version, hex)| {
+            !version.is_empty()
+                && version.bytes().all(|b| b.is_ascii_digit())
+                && hex.len() == 32
+                && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
 
 /// Look a field up by name, ignoring case.
 #[must_use]

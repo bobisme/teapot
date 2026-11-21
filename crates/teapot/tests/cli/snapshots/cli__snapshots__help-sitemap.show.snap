@@ -1,0 +1,77 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Show the site map as a tree: hosts, paths, methods and what was seen at each
+
+Usage: teapot sitemap show [OPTIONS] [HOST]
+
+Arguments:
+  [HOST]  Only this host (any scheme and port), as `sitemap show` lists it.
+
+Options:
+      --all                   Do not fold: show every child of every directory (still bounded by
+                              `--limit`).
+      --depth <N>             Show only nodes with at most this many path segments.
+      --filter <FILTER>       Only the nodes with a flow that matches this filter (the flow filter
+                              language; terms are joined with a space and every one must match).
+                              Each node is looked up with `<filter> shape:<key>`: the number of
+                              nodes checked is bounded and a result cut by it says so.
+      --fold <N>              Literal children of a directory shown before the rest are folded
+                              into one line; at least 1. [default: 20]
+      --in-scope              Show only the hosts judged in scope. The default, when the scope has
+                              entries, is to hide the hosts judged out of scope.
+      --include-out-of-scope  Show the hosts judged out of scope too.
+  -n, --limit <LIMIT>         Most node rows, 1 to 10000. [default: 50]
+      --path <PATH>           Only this path template and what is below it (`/api`): a directory as
+                              the tree shows it, with placeholders as written (`/orders/{id}`).
+  -h, --help                  Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Shows the endpoints the proxy, the crawler and replays have seen, as a tree of host, then path, then method. A path is a template: `/orders/{id}` is every `/orders/7`. Each node has its flow count, status codes, origins (`proxy`, `crawl`, ...), sessions, and how many flows were `blocked` (challenged) or `refused`; with `--json` it also has its shape key and the command that lists its flows (`teapot flows list shape:<key>`). The view is bounded: `--limit` node rows (the rest is counted and the next command is given), a directory with more than `--fold` literal children (`/users/alice`, `/users/bob`) shows the first ones and one line that says how many more there are and how to show them, and `--depth` cuts deep paths. With scope entries, hosts judged out of scope are hidden and counted (`--include-out-of-scope` shows them); a host never judged is `unknown`. `--filter` keeps the nodes that have a flow matching a flow filter. A node holds no parameter values; `params list` has those. Hosts, paths and names come from the target and are escaped. With a running engine the answer says how far behind the map is; without one it is read from the store. Read-only.
+
+Examples:
+  # The whole map, in the order it is kept
+  teapot sitemap show
+
+  # One host
+  teapot sitemap show app.example.test
+
+  # One directory, every child
+  teapot sitemap show app.example.test --path /api --all
+
+  # As JSON for an agent
+  teapot sitemap show --json
+
+  # Only endpoints that returned a server error
+  teapot sitemap show --filter status:5xx
+
+  # Two levels deep
+  teapot sitemap show --depth 2
+
+Agent workflow:
+  # Read the map
+  teapot sitemap show app.example.test --json
+  {"sitemap":{"view":"all hosts","hosts":1,...,"rows":[{"kind":"host",...},{"kind":"node","depth":1,"tree":"/api/orders/{id}","method":"GET","shape_key":"s1-0123456789abcdef0123456789abcdef","flows_command":"teapot flows list shape:s1-0123456789abcdef0123456789abcdef","count":12,...}]},"advice":[...]}
+
+  # List one endpoint's flows
+  teapot flows list shape:s1-0123456789abcdef0123456789abcdef
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

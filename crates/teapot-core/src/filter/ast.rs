@@ -117,6 +117,9 @@ pub enum Term {
     Session(Pattern),
     /// `in:scope`. Scope arrives in a later milestone; the node is final.
     InScope,
+    /// `shape:s1-<32 hex>` (bn-ybs6): the flow's request has this endpoint
+    /// shape key (`crate::shape`). The key is stored as written (lower case).
+    Shape(String),
 }
 
 /// Which side of an exchange a term looks at.

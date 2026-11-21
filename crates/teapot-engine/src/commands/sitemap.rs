@@ -1,4 +1,1019 @@
 //! Handler of `sitemap show`, offline and live, from `teapot_store::sitemap`.
 //!
 //! Owner: bn-ybs6 (M4, notes/m4-layout.md). Types:
-//! `teapot_api::commands::sitemap`.
+//! `teapot_api::commands::sitemap`, whose module docs say what the output is.
+//!
+//! # Engine or not
+//!
+//! The same function serves the engine and the CLI's own process: it reads
+//! the site map tables from a read-only connection. With an engine the
+//! answer also says how far behind the follower is
+//! ([`teapot_engine::discovery::Discovery::status`]); without one it says
+//! how many flows are not folded and that nothing folds them until an engine
+//! runs.
+//!
+//! # How a view is made, in bounded memory
+//!
+//! 1. The hosts come one grouped row at a time
+//!    ([`teapot_store::sitemap::visit_hosts`]); scope hides hosts here.
+//! 2. Each shown host's nodes are walked in tree order, one [`Slot`] at a
+//!    time ([`teapot_store::sitemap::visit_tree_order`]). [`Walk`] decides for
+//!    each whether it is shown, folded into its directory's `... and K more`
+//!    line, cut by `--depth` or left for `--limit`, keeping one small state
+//!    per directory on the current path and the (at most `--limit`) slots it
+//!    shows. Nothing else is kept: a 100,000-node host is walked, not loaded.
+//! 3. The nodes shown are read in full by id and laid out as rows.
+//!
+//! `--filter` asks, for each node the walk reaches, whether a flow matches
+//! `<filter> shape:<key>` (a one-row query, [`FILTER_CHECKS`] of them at
+//! most): the node is in the view when one does. Past the bound the walk
+//! stops and the answer says its counts are lower bounds.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::future::{Future, ready};
+
+use teapot_api::commands::sitemap::{
+    DEFAULT_FOLD, DIR, FOLD, HOST, LABEL_CLIP, MAX_LIMIT, NODE, SitemapRow, SitemapShow,
+    SitemapShowArgs, SitemapShown,
+};
+use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply, reason};
+use teapot_core::filter::Filter;
+use teapot_store::query::{FlowReader, ListOptions, ScanLimits};
+use teapot_store::sitemap::{self, HostRow, Node, Slot, Under};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
+use super::Offline;
+use super::flows::{filter_error, open_reader, query_error, shell_word};
+use super::projects::ProjectCtx;
+use crate::engine::EngineCtx;
+
+/// Most nodes `--filter` looks up in one call (one flow query each).
+pub const FILTER_CHECKS: u32 = 2_000;
+
+/// What the handler needs to know about the context it runs in.
+pub trait SitemapCtx: ProjectCtx {
+    /// The follower's numbers, with an engine that runs one.
+    fn follower(&self) -> Option<teapot_store::sitemap::FollowerStatus> {
+        None
+    }
+
+    /// Whether an engine runs this command.
+    fn engine(&self) -> bool {
+        false
+    }
+}
+
+impl SitemapCtx for Offline {}
+
+impl SitemapCtx for EngineCtx {
+    fn follower(&self) -> Option<teapot_store::sitemap::FollowerStatus> {
+        self.discovery.status()
+    }
+
+    fn engine(&self) -> bool {
+        true
+    }
+}
+
+// ---- Text ------------------------------------------------------------------
+
+/// `text` cut to [`LABEL_CLIP`] characters, with `~` where it was cut.
+fn clip(text: &str) -> String {
+    let mut chars = text.chars();
+    let mut out: String = chars.by_ref().take(LABEL_CLIP).collect();
+    if chars.next().is_some() {
+        out.push('~');
+    }
+    out
+}
+
+/// The segments of a path template (`/a//b` has `a`, `b`).
+fn segments(template: &str) -> Vec<String> {
+    template
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A placeholder segment (`{id}`, `{id}.json`): never folded.
+fn is_placeholder(segment: &str) -> bool {
+    segment.contains('{')
+}
+
+fn path_of(segments: &[String]) -> String {
+    if segments.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{}", segments.join("/"))
+    }
+}
+
+/// `scheme://host[:port]`, the port only when it is not the scheme's.
+fn host_label(scheme: &str, host: &str, port: u16) -> String {
+    let default = match scheme {
+        "http" => 80,
+        "https" => 443,
+        _ => 0,
+    };
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    if port == default {
+        format!("{scheme}://{host}")
+    } else {
+        format!("{scheme}://{host}:{port}")
+    }
+}
+
+fn rfc3339(at: Option<OffsetDateTime>) -> Option<String> {
+    at.and_then(|t| t.format(&Rfc3339).ok())
+}
+
+// ---- The walk -----------------------------------------------------------------
+
+/// The state of one directory on the path being walked.
+#[derive(Debug, Default)]
+struct Level {
+    /// The directory, as segments.
+    path: Vec<String>,
+    /// The child the walk is in.
+    child: Option<String>,
+    /// Literal children met so far.
+    literals: u32,
+    /// The current child is beyond `--fold`.
+    folded: bool,
+    /// A node below this directory was left for `--limit`: the directory's
+    /// children after it are not folded, they are `more`.
+    cut: bool,
+    /// Literal children folded away.
+    hidden_children: u64,
+    /// Nodes below them.
+    hidden_nodes: u64,
+}
+
+/// What the walk decided, in the order of the tree.
+#[derive(Debug)]
+enum Event {
+    /// The node shown at this index.
+    Node(usize),
+    /// A node below `--depth`: counted at the directory at the depth.
+    Below(Vec<String>),
+}
+
+/// A fold: a directory, the children left out and the nodes below them.
+type FoldRecord = (Vec<String>, u64, u64);
+
+/// Decides, for the nodes of one host in tree order, which are shown.
+#[derive(Debug)]
+struct Walk {
+    fold: u32,
+    depth: Option<usize>,
+    room: usize,
+    levels: Vec<Level>,
+    events: Vec<Event>,
+    shown: Vec<Slot>,
+    folds: Vec<FoldRecord>,
+    /// Nodes the view holds.
+    counted: u64,
+    /// Nodes left for `--limit`.
+    more: u64,
+    /// Nodes folded into a `... and K more` line.
+    folded: u64,
+}
+
+impl Walk {
+    const fn new(fold: u32, depth: Option<usize>, room: usize) -> Self {
+        Self {
+            fold,
+            depth,
+            room,
+            levels: Vec::new(),
+            events: Vec::new(),
+            shown: Vec::new(),
+            folds: Vec::new(),
+            counted: 0,
+            more: 0,
+            folded: 0,
+        }
+    }
+
+    /// Ends the directories from level `from` down: a directory that folded
+    /// children and kept all its first ones leaves a fold record.
+    fn finish_from(&mut self, from: usize) {
+        for level in self.levels.drain(from.min(self.levels.len())..) {
+            if level.hidden_children > 0 && !level.cut {
+                self.folds
+                    .push((level.path, level.hidden_children, level.hidden_nodes));
+            }
+        }
+    }
+
+    fn finish(&mut self) {
+        self.finish_from(0);
+    }
+
+    /// Counts a node a host past the limit holds, without deciding anything.
+    fn count_only(&mut self, template: &str) {
+        self.counted += 1;
+        if self.depth.is_none_or(|d| segments(template).len() <= d) {
+            self.more += 1;
+        }
+    }
+
+    fn feed(&mut self, slot: Slot) {
+        self.counted += 1;
+        let segs = segments(&slot.template);
+        let seen = self.depth.map_or(segs.len(), |d| segs.len().min(d));
+        for i in 0..seen {
+            if self.levels.len() <= i {
+                self.levels.push(Level {
+                    path: segs[..i].to_vec(),
+                    ..Level::default()
+                });
+            }
+            if self.levels[i].child.as_deref() != Some(segs[i].as_str()) {
+                self.finish_from(i + 1);
+                let fold = self.fold;
+                let level = &mut self.levels[i];
+                level.child = Some(segs[i].clone());
+                if is_placeholder(&segs[i]) {
+                    level.folded = false;
+                } else {
+                    level.literals += 1;
+                    level.folded = level.literals > fold;
+                    if level.folded {
+                        level.hidden_children += 1;
+                    }
+                }
+            }
+            let level = &mut self.levels[i];
+            if level.folded {
+                if level.cut {
+                    self.more += 1;
+                } else {
+                    level.hidden_nodes += 1;
+                    self.folded += 1;
+                }
+                return;
+            }
+        }
+        if self.depth.is_some_and(|d| segs.len() > d) {
+            self.events.push(Event::Below(segs[..seen].to_vec()));
+            return;
+        }
+        if self.shown.len() >= self.room {
+            let upto = segs.len().min(self.levels.len());
+            for level in &mut self.levels[..upto] {
+                level.cut = true;
+            }
+            self.more += 1;
+            return;
+        }
+        self.events.push(Event::Node(self.shown.len()));
+        self.shown.push(slot);
+    }
+}
+
+// ---- The tree -------------------------------------------------------------------
+
+/// A directory of the shown nodes.
+#[derive(Debug, Default)]
+struct Tnode {
+    segment: String,
+    /// Indexes of the shown nodes at exactly this path.
+    own: Vec<usize>,
+    children: Vec<Self>,
+    /// Folded children and the nodes below them.
+    fold: Option<(u64, u64)>,
+    /// Nodes below `--depth` under this directory.
+    below: u64,
+}
+
+impl Tnode {
+    fn child(&mut self, segment: &str) -> &mut Self {
+        // Children come in tree order, so the one being filled is the last.
+        if self.children.last().is_none_or(|c| c.segment != segment) {
+            self.children.push(Self {
+                segment: segment.to_owned(),
+                ..Self::default()
+            });
+        }
+        let last = self.children.len() - 1;
+        &mut self.children[last]
+    }
+
+    fn at(&mut self, path: &[String]) -> &mut Self {
+        let mut node = self;
+        for segment in path {
+            node = node.child(segment);
+        }
+        node
+    }
+
+    /// Nodes at or below: shown, folded away or below the depth.
+    fn total(&self) -> u64 {
+        self.own.len() as u64
+            + self.below
+            + self.fold.map_or(0, |(_, nodes)| nodes)
+            + self.children.iter().map(Self::total).sum::<u64>()
+    }
+}
+
+/// How a host's rows are made from what the walk decided.
+struct Layout<'a> {
+    host: &'a HostRow,
+    host_name: String,
+    nodes: &'a BTreeMap<i64, Node>,
+    shown: &'a [Slot],
+    filter_words: &'a str,
+    rows: Vec<SitemapRow>,
+}
+
+impl Layout<'_> {
+    fn blank(&self, kind: &str, depth: u32, tree: String, path: String) -> SitemapRow {
+        SitemapRow {
+            kind: kind.to_owned(),
+            depth,
+            tree,
+            host: self.host_name.clone(),
+            path,
+            method: None,
+            operation: None,
+            shape_key: None,
+            flows_command: None,
+            count: None,
+            refused: None,
+            blocked: None,
+            statuses: None,
+            content_types: Vec::new(),
+            origins: Vec::new(),
+            sessions: Vec::new(),
+            first_flow: None,
+            last_flow: None,
+            first_at: None,
+            last_at: None,
+            scope: None,
+            nodes: None,
+            below: None,
+            hidden: None,
+            hidden_nodes: None,
+            command: None,
+        }
+    }
+
+    fn indent(depth: u32) -> String {
+        "  ".repeat(depth as usize)
+    }
+
+    /// The rows of `node` and below. `chain` is the segments joined into this
+    /// row's label so far; `path` is the directory's whole path.
+    fn render(&mut self, node: &Tnode, depth: u32, mut chain: Vec<String>, path: &mut Vec<String>) {
+        // A directory with no node of its own and one child, and nothing to
+        // say about folds or depth, is one line with its child.
+        path.push(node.segment.clone());
+        chain.push(clip(&node.segment));
+        let plain = node.own.is_empty() && node.fold.is_none() && node.below == 0;
+        if plain && node.children.len() == 1 {
+            self.render(&node.children[0], depth, chain, path);
+            path.pop();
+            return;
+        }
+        let label = format!("/{}", chain.join("/"));
+        let full = path_of(path);
+        if node.own.is_empty() {
+            let mut row = self.blank(
+                DIR,
+                depth,
+                format!("{}{label}", Self::indent(depth)),
+                full.clone(),
+            );
+            row.nodes = Some(node.total());
+            row.below = (node.below > 0).then_some(node.below);
+            self.rows.push(row);
+        } else {
+            for &i in &node.own {
+                let row = self.node_row(self.shown[i].id, depth, &label, &full, node);
+                self.rows.push(row);
+            }
+        }
+        for child in &node.children {
+            self.render(child, depth + 1, Vec::new(), path);
+        }
+        if let Some((hidden, hidden_nodes)) = node.fold {
+            let command = format!(
+                "teapot sitemap show {} --path {} --all{}",
+                shell_word(&self.host.host),
+                shell_word(&full),
+                self.filter_words
+            );
+            let mut row = self.blank(
+                FOLD,
+                depth + 1,
+                format!(
+                    "{}... and {hidden} more ({command})",
+                    Self::indent(depth + 1)
+                ),
+                full,
+            );
+            row.hidden = Some(hidden);
+            row.hidden_nodes = Some(hidden_nodes);
+            row.nodes = Some(hidden_nodes);
+            row.command = Some(command);
+            self.rows.push(row);
+        }
+        path.pop();
+    }
+
+    fn node_row(&self, id: i64, depth: u32, label: &str, full: &str, at: &Tnode) -> SitemapRow {
+        let Some(node) = self.nodes.get(&id) else {
+            return self.blank(
+                NODE,
+                depth,
+                format!("{}{label}", Self::indent(depth)),
+                full.to_owned(),
+            );
+        };
+        let mut tree = format!("{}{label}", Self::indent(depth));
+        if let Some(op) = &node.operation {
+            let _ = write!(tree, " (operation {})", clip(op));
+        }
+        let mut row = self.blank(NODE, depth, tree, node.template.clone());
+        row.method = Some(node.method.clone());
+        row.operation.clone_from(&node.operation);
+        row.shape_key = Some(node.shape_key.clone());
+        row.flows_command = Some(format!(
+            "teapot flows list {}",
+            shell_word(&format!("shape:{}", node.shape_key))
+        ));
+        row.count = Some(node.count);
+        row.refused = Some(node.refused);
+        row.blocked = Some(node.blocked);
+        row.statuses = Some(
+            node.statuses
+                .iter()
+                .map(|(code, n)| (code.to_string(), *n))
+                .collect(),
+        );
+        row.content_types.clone_from(&node.content_types);
+        row.origins.clone_from(&node.origins);
+        row.sessions.clone_from(&node.sessions);
+        row.first_flow = node.first_flow.map(|f| f.0);
+        row.last_flow = node.last_flow.map(|f| f.0);
+        row.first_at = rfc3339(node.first_at);
+        row.last_at = rfc3339(node.last_at);
+        row.scope = Some(
+            match node.in_scope {
+                Some(true) => "in",
+                Some(false) => "out",
+                None => "unknown",
+            }
+            .to_owned(),
+        );
+        row.below = (at.below > 0).then_some(at.below);
+        row
+    }
+}
+
+const fn host_scope(host: &HostRow) -> &'static str {
+    match (host.in_scope > 0, host.out_of_scope > 0) {
+        (true, true) => "mixed",
+        (true, false) => "in",
+        (false, true) => "out",
+        (false, false) => "unknown",
+    }
+}
+
+// ---- The handler ----------------------------------------------------------------
+
+fn store_error(error: &impl std::fmt::Display) -> CommandError {
+    CommandError::system("store-unreadable", error.to_string()).with_fix("teapot projects verify")
+}
+
+fn usage(reason_word: &'static str, message: impl Into<String>) -> CommandError {
+    CommandError::usage(reason_word, message).with_fix("teapot sitemap show --help")
+}
+
+/// The command that repeats this one with changes.
+fn command(args: &SitemapShowArgs, limit: Option<u32>, include_out: bool) -> String {
+    let mut text = String::from("teapot sitemap show");
+    if let Some(host) = &args.host {
+        text.push(' ');
+        text.push_str(&shell_word(host));
+    }
+    if let Some(path) = &args.path {
+        let _ = write!(text, " --path {}", shell_word(path));
+    }
+    if !args.filter.is_empty() {
+        let _ = write!(text, " --filter {}", shell_word(&args.filter.join(" ")));
+    }
+    if let Some(depth) = args.depth {
+        let _ = write!(text, " --depth {depth}");
+    }
+    if args.all {
+        text.push_str(" --all");
+    } else if args.fold != DEFAULT_FOLD {
+        let _ = write!(text, " --fold {}", args.fold);
+    }
+    if args.in_scope {
+        text.push_str(" --in-scope");
+    }
+    if include_out {
+        text.push_str(" --include-out-of-scope");
+    }
+    if let Some(limit) = limit {
+        let _ = write!(text, " --limit {limit}");
+    }
+    text
+}
+
+/// Whether some flow matching `filter` has the shape `key`.
+fn has_matching_flow(
+    reader: &FlowReader,
+    source: &str,
+    key: &str,
+) -> Result<Option<bool>, CommandError> {
+    let filter = Filter::parse(&format!("({source}) shape:{key}"))
+        .map_err(|e| filter_error(source, &e, "list"))?;
+    let page = reader
+        .list(
+            &filter,
+            &ListOptions {
+                limit: 1,
+                scan: ScanLimits::default(),
+                ..ListOptions::default()
+            },
+        )
+        .map_err(query_error)?;
+    if !page.flows.is_empty() {
+        return Ok(Some(true));
+    }
+    // A scan that stopped at its bound did not decide.
+    Ok(page.scan.stopped.is_none().then_some(false))
+}
+
+/// What the walk of the hosts collects.
+#[derive(Default)]
+struct Totals {
+    hosts: u64,
+    hidden_hosts: u64,
+    hidden_nodes: u64,
+    nodes: u64,
+    shown: usize,
+    more: u64,
+    folded: u64,
+    filter_cut: bool,
+    checks: u32,
+    first_command: Option<String>,
+    rows: Vec<SitemapRow>,
+    error: Option<CommandError>,
+}
+
+#[allow(clippy::too_many_lines, reason = "validate, walk the hosts, say how")]
+fn show(
+    ctx: &impl SitemapCtx,
+    args: &SitemapShowArgs,
+) -> Result<Reply<SitemapShown>, CommandError> {
+    if args.limit == 0 || args.limit > MAX_LIMIT {
+        return Err(usage(
+            reason::INVALID_ARGUMENTS,
+            format!("--limit must be 1 to {MAX_LIMIT}"),
+        ));
+    }
+    if args.fold == 0 {
+        return Err(usage(
+            reason::INVALID_ARGUMENTS,
+            "--fold must be at least 1",
+        ));
+    }
+    if args.depth == Some(0) {
+        return Err(usage(
+            reason::INVALID_ARGUMENTS,
+            "--depth must be at least 1",
+        ));
+    }
+    if args.in_scope && args.include_out_of_scope {
+        return Err(usage(
+            reason::INVALID_ARGUMENTS,
+            "--in-scope and --include-out-of-scope say opposite things: give one",
+        ));
+    }
+    if let Some(path) = &args.path
+        && !path.starts_with('/')
+    {
+        return Err(usage(
+            reason::INVALID_ARGUMENTS,
+            "--path is a path template and starts with `/`, as the tree shows it (`/api/orders/{id}`)",
+        ));
+    }
+    let source = args.filter.join(" ");
+    if !source.trim().is_empty() {
+        Filter::parse(&source).map_err(|e| filter_error(&source, &e, "list"))?;
+    }
+    let scope = super::scope::scope_in_force(ctx);
+    let scoped = !scope.entries().is_empty();
+    if args.in_scope && !scoped {
+        return Err(CommandError::usage(
+            "empty-scope",
+            "--in-scope needs scope entries: the scope has none, so no host is in scope",
+        )
+        .with_fix("teapot scope list"));
+    }
+
+    let reader = open_reader(ctx)?;
+    let conn = reader.connection();
+    let counts = sitemap::counts(conn).map_err(|e| store_error(&e))?;
+    let limit = args.limit as usize;
+    let fold = if args.all { u32::MAX } else { args.fold };
+    let filtering = !source.trim().is_empty();
+    let filter_words = if filtering {
+        format!(" --filter {}", shell_word(&source))
+    } else {
+        String::new()
+    };
+
+    let mut totals = Totals::default();
+    let hosts_result = sitemap::visit_hosts(conn, args.host.as_deref(), &mut |row| {
+        if !source.trim().is_empty() && totals.shown >= limit {
+            // Hosts past the limit are not searched: their nodes are not counted.
+            totals.filter_cut = true;
+            return false;
+        }
+        let hidden = scoped
+            && if args.in_scope {
+                row.in_scope == 0
+            } else {
+                !args.include_out_of_scope && row.in_scope == 0 && row.out_of_scope > 0
+            };
+        if hidden {
+            totals.hidden_hosts += 1;
+            totals.hidden_nodes += row.nodes;
+            return true;
+        }
+        let result = one_host(
+            &reader,
+            &row,
+            args,
+            &source,
+            &filter_words,
+            fold,
+            limit,
+            &mut totals,
+        );
+        if let Err(e) = result {
+            totals.error = Some(e);
+            return false;
+        }
+        true
+    });
+    hosts_result.map_err(|e| store_error(&e))?;
+    if let Some(error) = totals.error.take() {
+        return Err(error);
+    }
+
+    let mut view = if args.in_scope {
+        "only the hosts judged in scope".to_owned()
+    } else if args.include_out_of_scope {
+        "every host, out-of-scope ones included".to_owned()
+    } else if scoped {
+        "every host not judged out of scope (the scope has entries)".to_owned()
+    } else {
+        "every host (the scope has no entries, so none is judged)".to_owned()
+    };
+    if let Some(host) = &args.host {
+        let _ = write!(view, "; host {}", clip(host));
+    }
+    if let Some(path) = &args.path {
+        let _ = write!(view, "; path {}", clip(path));
+    }
+    if filtering {
+        let _ = write!(view, "; flows matching {}", clip(&source));
+    }
+    if let Some(depth) = args.depth {
+        let _ = write!(view, "; down to {depth} segments");
+    }
+
+    let follower = ctx.follower();
+    let map = freshness(ctx.engine(), &counts, follower.as_ref());
+    let shown = SitemapShown {
+        view,
+        hosts: totals.hosts,
+        hidden_hosts: totals.hidden_hosts,
+        hidden_nodes: totals.hidden_nodes,
+        nodes: totals.nodes,
+        shown: totals.shown as u64,
+        more: totals.more,
+        folded: totals.folded,
+        filter_cut: totals.filter_cut,
+        map,
+        backlog: counts.backlog_flows,
+        follower: follower.as_ref().map(|f| f.state.as_str().to_owned()),
+        rows: totals.rows,
+    };
+    Ok(advise(
+        ctx,
+        args,
+        &counts,
+        follower.as_ref(),
+        &shown,
+        totals.first_command,
+        scoped,
+    ))
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "the walk's inputs: the reader, the host, the arguments and the running totals; one host from walk to rows"
+)]
+fn one_host(
+    reader: &FlowReader,
+    row: &HostRow,
+    args: &SitemapShowArgs,
+    source: &str,
+    filter_words: &str,
+    fold: u32,
+    limit: usize,
+    totals: &mut Totals,
+) -> Result<(), CommandError> {
+    let conn = reader.connection();
+    let under = Under {
+        scheme: &row.scheme,
+        host: &row.host,
+        port: row.port,
+        path: args.path.as_deref(),
+    };
+    let filtering = !source.trim().is_empty();
+    let budget = limit.saturating_sub(totals.shown);
+    let mut walk = Walk::new(fold, args.depth.map(|d| d as usize), budget);
+    let mut failure: Option<CommandError> = None;
+    let walked = sitemap::visit_tree_order(conn, &under, &mut |slot| {
+        if filtering {
+            if totals.checks >= FILTER_CHECKS || budget == 0 {
+                totals.filter_cut = true;
+                return false;
+            }
+            totals.checks += 1;
+            match has_matching_flow(reader, source, &slot.shape_key) {
+                Ok(Some(true)) => {}
+                Ok(Some(false)) => return true,
+                Ok(None) => {
+                    totals.filter_cut = true;
+                    return true;
+                }
+                Err(e) => {
+                    failure = Some(e);
+                    return false;
+                }
+            }
+        }
+        if budget == 0 {
+            walk.count_only(&slot.template);
+        } else {
+            walk.feed(slot);
+        }
+        true
+    });
+    if let Some(e) = failure {
+        return Err(e);
+    }
+    walked.map_err(|e| store_error(&e))?;
+    walk.finish();
+    if walk.counted == 0 {
+        return Ok(());
+    }
+
+    let ids: Vec<i64> = walk.shown.iter().map(|s| s.id).collect();
+    let mut nodes = BTreeMap::new();
+    for chunk in ids.chunks(1000) {
+        for node in sitemap::nodes_by_ids(conn, chunk).map_err(|e| store_error(&e))? {
+            nodes.insert(node.id, node);
+        }
+    }
+    let mut root = Tnode::default();
+    for event in &walk.events {
+        match event {
+            Event::Node(i) => {
+                let segs = segments(&walk.shown[*i].template);
+                root.at(&segs).own.push(*i);
+            }
+            Event::Below(path) => root.at(path).below += 1,
+        }
+    }
+    for (path, hidden, hidden_nodes) in &walk.folds {
+        root.at(path).fold = Some((*hidden, *hidden_nodes));
+    }
+
+    let name = host_label(&row.scheme, &row.host, row.port);
+    let mut layout = Layout {
+        host: row,
+        host_name: name.clone(),
+        nodes: &nodes,
+        shown: &walk.shown,
+        filter_words,
+        rows: Vec::new(),
+    };
+    let mut host_row = layout.blank(HOST, 0, clip(&name), "/".to_owned());
+    host_row.scope = Some(host_scope(row).to_owned());
+    host_row.nodes = Some(walk.counted);
+    layout.rows.push(host_row);
+    // The root path `/` is a node of its own; its other children follow it.
+    let mut path = Vec::new();
+    for &i in &root.own {
+        let node = layout.node_row(walk.shown[i].id, 1, "/", "/", &root);
+        layout.rows.push(node);
+    }
+    for child in &root.children {
+        layout.render(child, 1, Vec::new(), &mut path);
+    }
+    if let Some((hidden, hidden_nodes)) = root.fold {
+        let command = format!(
+            "teapot sitemap show {} --path / --all{filter_words}",
+            shell_word(&row.host)
+        );
+        let mut fold_row = layout.blank(
+            FOLD,
+            1,
+            format!("  ... and {hidden} more ({command})"),
+            "/".to_owned(),
+        );
+        fold_row.hidden = Some(hidden);
+        fold_row.hidden_nodes = Some(hidden_nodes);
+        fold_row.nodes = Some(hidden_nodes);
+        fold_row.command = Some(command);
+        layout.rows.push(fold_row);
+    }
+
+    totals.hosts += 1;
+    totals.nodes += walk.counted;
+    totals.shown += walk.shown.len();
+    totals.more += walk.more;
+    totals.folded += walk.folded;
+    if totals.first_command.is_none() {
+        totals.first_command = layout.rows.iter().find_map(|r| r.flows_command.clone());
+    }
+    totals.rows.append(&mut layout.rows);
+    Ok(())
+}
+
+/// How current the map is, in words.
+fn freshness(
+    engine: bool,
+    counts: &sitemap::Counts,
+    follower: Option<&teapot_store::sitemap::FollowerStatus>,
+) -> String {
+    let w = counts.watermark;
+    match (follower, counts.backlog_flows) {
+        (Some(f), 0) => format!(
+            "current: every flow up to {w} is folded (follower {})",
+            f.state.as_str()
+        ),
+        (Some(f), b) => {
+            let mut text = format!(
+                "behind: {b} flows after flow {w} are not folded yet (follower {}",
+                f.state.as_str()
+            );
+            if let Some(at) = f.waiting_on {
+                let _ = write!(text, ", waiting on flow {at}, which is not ready");
+            }
+            text.push(')');
+            text
+        }
+        (None, 0) => format!("current: every flow up to {w} is folded"),
+        (None, b) if engine => format!(
+            "behind: {b} flows after flow {w} are not folded yet (the site-map follower is not running)"
+        ),
+        (None, b) => format!(
+            "behind: {b} flows after flow {w} are not folded; no engine runs, so they are folded when one starts"
+        ),
+    }
+}
+
+fn advise(
+    ctx: &impl SitemapCtx,
+    args: &SitemapShowArgs,
+    counts: &sitemap::Counts,
+    follower: Option<&teapot_store::sitemap::FollowerStatus>,
+    shown: &SitemapShown,
+    first_command: Option<String>,
+    scoped: bool,
+) -> Reply<SitemapShown> {
+    let mut reply = Reply::new(shown.clone());
+    if shown.hidden_hosts > 0 {
+        let what = if args.in_scope {
+            "not judged in scope"
+        } else {
+            "judged out of scope"
+        };
+        let advice = Advice::new(
+            AdviceLevel::Info,
+            "hosts-hidden",
+            format!(
+                "{} hosts ({} nodes) are {what} and not shown; `--include-out-of-scope` shows them",
+                shown.hidden_hosts, shown.hidden_nodes
+            ),
+        );
+        reply = reply.advise(advice.with_command(command(
+            &SitemapShowArgs {
+                in_scope: false,
+                ..args.clone()
+            },
+            None,
+            true,
+        )));
+    }
+    if shown.more > 0 {
+        let wider = (args.limit.saturating_mul(4)).clamp(
+            u32::try_from(shown.shown + shown.more)
+                .unwrap_or(MAX_LIMIT)
+                .min(MAX_LIMIT),
+            MAX_LIMIT,
+        );
+        reply = reply.advise(
+            Advice::new(
+                AdviceLevel::Info,
+                "more",
+                format!(
+                    "{} more nodes are not shown: `--limit` is {}",
+                    shown.more, args.limit
+                ),
+            )
+            .with_command(command(args, Some(wider), args.include_out_of_scope)),
+        );
+    }
+    if shown.filter_cut {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Warn,
+            "filter-cut",
+            format!(
+                "--filter looked at {FILTER_CHECKS} nodes and stopped (or a flow search hit its \
+                 scan bound): the counts are lower bounds; narrow with a host or --path"
+            ),
+        ));
+    }
+    if counts.backlog_flows > 0 {
+        let advice = Advice::new(
+            AdviceLevel::Warn,
+            "sitemap-behind",
+            format!(
+                "the site map is behind: {} flows are not folded yet{}",
+                counts.backlog_flows,
+                if ctx.engine() {
+                    follower.map_or(", and the follower is not running", |f| {
+                        if f.waiting_on.is_some() {
+                            ", the follower waits on a flow that is not ready"
+                        } else {
+                            ", the follower is working through them"
+                        }
+                    })
+                } else {
+                    "; no engine runs, so nothing folds them until one starts"
+                }
+            ),
+        );
+        reply = reply.advise(if ctx.engine() {
+            advice.with_command("teapot proxy status")
+        } else {
+            advice
+        });
+    }
+    if shown.shown == 0 && shown.hidden_hosts == 0 {
+        let message = if counts.nodes == 0 {
+            "the site map is empty: it fills as flows are captured".to_owned()
+        } else if args.host.is_some() || args.path.is_some() || !args.filter.is_empty() {
+            "no node matches this host, path and filter".to_owned()
+        } else if scoped {
+            "nothing to show".to_owned()
+        } else {
+            "the site map has no nodes in this view".to_owned()
+        };
+        reply = reply.advise(Advice::new(AdviceLevel::Info, "no-nodes", message));
+    }
+    match first_command {
+        Some(next) => reply.next(next),
+        None => reply,
+    }
+}
+
+macro_rules! handlers {
+    ($ctx:ty) => {
+        impl Handler<$ctx> for SitemapShow {
+            fn run(
+                ctx: &$ctx,
+                args: SitemapShowArgs,
+            ) -> impl Future<Output = Result<Reply<SitemapShown>, CommandError>> + Send {
+                ready(show(ctx, &args))
+            }
+        }
+    };
+}
+
+handlers!(Offline);
+handlers!(EngineCtx);
+
+#[cfg(test)]
+mod tests;

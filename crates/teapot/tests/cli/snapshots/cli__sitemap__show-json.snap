@@ -1,0 +1,1070 @@
+---
+source: crates/teapot/tests/cli/sitemap.rs
+expression: redacted
+---
+{
+  "advice": [
+    {
+      "command": "teapot sitemap show --include-out-of-scope --project <project>",
+      "level": "info",
+      "message": "1 hosts (2 nodes) are judged out of scope and not shown; `--include-out-of-scope` shows them",
+      "type": "hosts-hidden"
+    },
+    {
+      "command": "teapot flows list shape:s1-00000000000000000000000000000008 --project <project>",
+      "level": "info",
+      "message": "teapot flows list shape:s1-00000000000000000000000000000008 --project <project>",
+      "type": "next"
+    }
+  ],
+  "sitemap": {
+    "backlog": 0,
+    "filter_cut": false,
+    "folded": 5,
+    "follower": null,
+    "hidden_hosts": 1,
+    "hidden_nodes": 2,
+    "hosts": 2,
+    "map": "current: every flow up to 0 is folded",
+    "more": 0,
+    "nodes": 32,
+    "rows": [
+      {
+        "below": null,
+        "blocked": null,
+        "command": null,
+        "content_types": [],
+        "count": null,
+        "depth": 0,
+        "first_at": null,
+        "first_flow": null,
+        "flows_command": null,
+        "hidden": null,
+        "hidden_nodes": null,
+        "host": "http://new.test:8080",
+        "kind": "host",
+        "last_at": null,
+        "last_flow": null,
+        "method": null,
+        "nodes": 1,
+        "operation": null,
+        "origins": [],
+        "path": "/",
+        "refused": null,
+        "scope": "unknown",
+        "sessions": [],
+        "shape_key": null,
+        "statuses": null,
+        "tree": "http://new.test:8080"
+      },
+      {
+        "below": null,
+        "blocked": 0,
+        "command": null,
+        "content_types": [
+          "text/html"
+        ],
+        "count": 1,
+        "depth": 1,
+        "first_at": "2025-11-21T10:00:00Z",
+        "first_flow": null,
+        "flows_command": "teapot flows list shape:s1-00000000000000000000000000000008",
+        "hidden": null,
+        "hidden_nodes": null,
+        "host": "http://new.test:8080",
+        "kind": "node",
+        "last_at": "2025-11-21T11:00:00Z",
+        "last_flow": null,
+        "method": "GET",
+        "nodes": null,
+        "operation": null,
+        "origins": [
+          "proxy"
+        ],
+        "path": "/health",
+        "refused": 0,
+        "scope": "unknown",
+        "sessions": [],
+        "shape_key": "s1-00000000000000000000000000000008",
+        "statuses": {
+          "200": 1
+        },
+        "tree": "  /health"
+      },
+      {
+        "below": null,
+        "blocked": null,
+        "command": null,
+        "content_types": [],
+        "count": null,
+        "depth": 0,
+        "first_at": null,
+        "first_flow": null,
+        "flows_command": null,
+        "hidden": null,
+        "hidden_nodes": null,
+        "host": "https://shop.test",
+        "kind": "host",
+        "last_at": null,
+        "last_flow": null,
+        "method": null,
+        "nodes": 31,
+        "operation": null,
+        "origins": [],
+        "path": "/",
+        "refused": null,
+        "scope": "in",
+        "sessions": [],
+        "shape_key": null,
+        "statuses": null,
+        "tree": "https://shop.test"
+      },
+      {
+        "below": null,
+        "blocked": 0,
+        "command": null,
+        "content_types": [
+          "text/html"
+        ],
+        "count": 1,
+        "depth": 1,
+        "first_at": "2025-11-21T10:00:00Z",
+        "first_flow": null,
+        "flows_command": "teapot flows list shape:s1-00000000000000000000000000000000",
+        "hidden": null,
+        "hidden_nodes": null,
+        "host": "https://shop.test",
+        "kind": "node",
+        "last_at": "2025-11-21T11:00:00Z",
+        "last_flow": null,
+        "method": "GET",
+        "nodes": null,
+        "operation": null,
+        "origins": [
+          "proxy"
+        ],
+        "path": "/",
+        "refused": 0,
+        "scope": "in",
+        "sessions": [],
+        "shape_key": "s1-00000000000000000000000000000000",
+        "statuses": {
+          "200": 1
+        },
+        "tree": "  /"
+      },
+      {
+        "below": null,
+        "blocked": 0,
+        "command": null,
+        "content_types": [
+          "text/html"
+        ],
+        "count": 1,
+        "depth": 1,
+        "first_at": "2025-11-21T10:00:00Z",
+        "first_flow": null,
+        "flows_command": "teapot flows list shape:s1-00000000000000000000000000000003",
+        "hidden": null,
+        "hidden_nodes": null,
+        "host": "https://shop.test",
+        "kind": "node",
+        "last_at": "2025-11-21T11:00:00Z",
+        "last_flow": null,
+        "method": "GET",
+        "nodes": null,
+        "operation": null,
+        "origins": [
+          "proxy"
+        ],
+        "path": "/api/orders",
+        "refused": 0,
+        "scope": "in",
+        "sessions": [],
+        "shape_key": "s1-00000000000000000000000000000003",
+        "statuses": {
+          "200": 1
+        },
+        "tree": "  /api/orders"
+      },
+      {
+        "below": null,
+        "blocked": 1,
+        "command": null,
+        "content_types": [
+          "application/json"
+        ],
+        "count": 2,
+        "depth": 1,
+        "first_at": "2025-11-21T10:00:00Z",
+        "first_flow": null,
+        "flows_command": "teapot flows list shape:s1-00000000000000000000000000000002",
+        "hidden": null,
+        "hidden_nodes": null,
+        "host": "https://shop.test",
+        "kind": "node",
+        "last_at": "2025-11-21T11:00:00Z",
+        "last_flow": null,
+        "method": "POST",
+        "nodes": null,
+        "operation": null,
+        "origins": [
+          "proxy"
+        ],
+        "path": "/api/orders",
+        "refused": 1,
+        "scope": "in",
+        "sessions": [],
+        "shape_key": "s1-00000000000000000000000000000002",
+        "statuses": {
+          "201": 2
+        },
+        "tree": "  /api/orders"
+      },
+      {
+        "below": null,
+        "blocked": 0,
+        "command": null,
+        "content_types": [
+          "text/html"
+        ],
+        "count": 5,
+        "depth": 2,
+        "first_at": "2025-11-21T10:00:00Z",
+        "first_flow": null,
+        "flows_command": "teapot flows list shape:s1-00000000000000000000000000000001",
+        "hidden": null,
+        "hidden_nodes": null,
+        "host": "https://shop.test",
+        "kind": "node",
+        "last_at": "2025-11-21T11:00:00Z",
+        "last_flow": null,
+        "method": "GET",
+        "nodes": null,
+        "operation": null,
+        "origins": [
+          "crawl",
+          "proxy"
+        ],
+        "path": "/api/orders/{id}",
+        "refused": 0,
+        "scope": "in",
+        "sessions": [
+          "alice"
+        ],
+        "shape_key": "s1-00000000000000000000000000000001",
+        "statuses": {
+          "200": 4,
+          "404": 1
+        },
+        "tree": "    /{id}"
+      },
+      {
+        "below": null,
+        "blocked": 0,
+        "command": null,
+        "content_types": [
+          "text/html"
+        ],
+        "count": 1,
+        "depth": 3,
+        "first_at": "2025-11-21T10:00:00Z",
+        "first_flow": null,
+        "flows_command": "teapot flows list shape:s1-00000000000000000000000000000004",
+        "hidden": null,
+        "hidden_nodes": null,
+        "host": "https://shop.test",
+        "kind": "node",
+        "last_at": "2025-11-21T11:00:00Z",
+        "last_flow": null,
+        "method": "GET",
+        "nodes": null,
+        "operation": null,
+        "origins": [
+          "proxy"
+        ],
+        "path": "/api/orders/{id}/items",
+        "refused": 0,
+        "scope": "in",
+        "sessions": [],
+        "shape_key": "s1-00000000000000000000000000000004",
+        "statuses": {
+          "200": 1
+        },
+        "tree": "      /items"
+      },
+      {
+        "below": null,
+        "blocked": 0,
+        "command": null,
+        "content_types": [
+          "text/html"
+        ],
+        "count": 1,
+        "depth": 1,
+        "first_at": "2025-11-21T10:00:00Z",
+        "first_flow": null,
+        "flows_command": "teapot flows list shape:s1-00000000000000000000000000000005",
+        "hidden": null,
+        "hidden_nodes": null,
+        "host": "https://shop.test",
+        "kind": "node",
+        "last_at": "2025-11-21T11:00:00Z",
+        "last_flow": null,
+        "method": "POST",
+        "nodes": null,
+        "operation": "FeedQuery",
+        "origins": [
+          "proxy"
+        ],
+        "path": "/graphql",
+        "refused": 0,
+        "scope": "in",
+        "sessions": [],
+        "shape_key": "s1-00000000000000000000000000000005",
+        "statuses": {
+          "200": 1
+        },
+        "tree": "  /graphql (operation FeedQuery)"
+      },
+      {
+        "below": null,
+        "blocked": null,
+        "command": null,
+        "content_types": [],
+        "count": null,
+        "depth": 1,
+        "first_at": null,
+        "first_flow": null,
+        "flows_command": null,
+        "hidden": null,
+        "hidden_nodes": null,
+        "host": "https://shop.test",
+        "kind": "dir",
+        "last_at": null,
+        "last_flow": null,
+        "method": null,
+        "nodes": 25,
+        "operation": null,
+        "origins": [],
+        "path": "/users",
+        "refused": null,
+        "scope": null,
+        "sessions": [],
+        "shape_key": null,
+        "statuses": null,
+        "tree": "  /users"
+      },
+      {
+        "below": null,
+        "blocked": 0,
+        "command": null,
+        "content_types": [
+          "text/html"
+        ],
+        "count": 1,
+        "depth": 2,
+        "first_at": "2025-11-21T10:00:00Z",
+        "first_flow": null,
+        "flows_command": "teapot flows list shape:s1-00000000000000000000000000000009",
+        "hidden": null,
+        "hidden_nodes": null,
+        "host": "https://shop.test",
+        "kind": "node",
+        "last_at": "2025-11-21T11:00:00Z",
+        "last_flow": null,
+        "method": "GET",
+        "nodes": null,
+        "operation": null,
+        "origins": [
+          "proxy"
+        ],
+        "path": "/users/u00",
+        "refused": 0,
+        "scope": "in",
+        "sessions": [],
+        "shape_key": "s1-00000000000000000000000000000009",
+        "statuses": {
+          "200": 1
+        },
+        "tree": "    /u00"
+      },
+      {
+        "below": null,
+        "blocked": 0,
+        "command": null,
+        "content_types": [
+          "text/html"
+        ],
+        "count": 1,
+        "depth": 2,
+        "first_at": "2025-11-21T10:00:00Z",
+        "first_flow": null,
+        "flows_command": "teapot flows list shape:s1-0000000000000000000000000000000a",
+        "hidden": null,
+        "hidden_nodes": null,
+        "host": "https://shop.test",
+        "kind": "node",
+        "last_at": "2025-11-21T11:00:00Z",
+        "last_flow": null,
+        "method": "GET",
+        "nodes": null,
+        "operation": null,
+        "origins": [
+          "proxy"
+        ],
+        "path": "/users/u01",
+        "refused": 0,
+        "scope": "in",
+        "sessions": [],
+        "shape_key": "s1-0000000000000000000000000000000a",
+        "statuses": {
+          "200": 1
+        },
+        "tree": "    /u01"
+      },
+      {
+        "below": null,
+        "blocked": 0,
+        "command": null,
+        "content_types": [
+          "text/html"
+        ],
+        "count": 1,
+        "depth": 2,
+        "first_at": "2025-11-21T10:00:00Z",
+        "first_flow": null,
+        "flows_command": "teapot flows list shape:s1-0000000000000000000000000000000b",
+        "hidden": null,
+        "hidden_nodes": null,
+        "host": "https://shop.test",
+        "kind": "node",
+        "last_at": "2025-11-21T11:00:00Z",
+        "last_flow": null,
+        "method": "GET",
+        "nodes": null,
+        "operation": null,
+        "origins": [
+          "proxy"
+        ],
+        "path": "/users/u02",
+        "refused": 0,
+        "scope": "in",
+        "sessions": [],
+        "shape_key": "s1-0000000000000000000000000000000b",
+        "statuses": {
+          "200": 1
+        },
+        "tree": "    /u02"
+      },
+      {
+        "below": null,
+        "blocked": 0,
+        "command": null,
+        "content_types": [
+          "text/html"
+        ],
+        "count": 1,
+        "depth": 2,
+        "first_at": "2025-11-21T10:00:00Z",
+        "first_flow": null,
+        "flows_command": "teapot flows list shape:s1-0000000000000000000000000000000c",
+        "hidden": null,
+        "hidden_nodes": null,
+        "host": "https://shop.test",
+        "kind": "node",
+        "last_at": "2025-11-21T11:00:00Z",
+        "last_flow": null,
+        "method": "GET",
+        "nodes": null,
+        "operation": null,
+        "origins": [
+          "proxy"
+        ],
+        "path": "/users/u03",
+        "refused": 0,
+        "scope": "in",
+        "sessions": [],
+        "shape_key": "s1-0000000000000000000000000000000c",
+        "statuses": {
+          "200": 1
+        },
+        "tree": "    /u03"
+      },
+      {
+        "below": null,
+        "blocked": 0,
+        "command": null,
+        "content_types": [
+          "text/html"
+        ],
+        "count": 1,
+        "depth": 2,
+        "first_at": "2025-11-21T10:00:00Z",
+        "first_flow": null,
+        "flows_command": "teapot flows list shape:s1-0000000000000000000000000000000d",
+        "hidden": null,
+        "hidden_nodes": null,
+        "host": "https://shop.test",
+        "kind": "node",
+        "last_at": "2025-11-21T11:00:00Z",
+        "last_flow": null,
+        "method": "GET",
+        "nodes": null,
+        "operation": null,
+        "origins": [
+          "proxy"
+        ],
+        "path": "/users/u04",
+        "refused": 0,
+        "scope": "in",
+        "sessions": [],
+        "shape_key": "s1-0000000000000000000000000000000d",
+        "statuses": {
+          "200": 1
+        },
+        "tree": "    /u04"
+      },
+      {
+        "below": null,
+        "blocked": 0,
+        "command": null,
+        "content_types": [
+          "text/html"
+        ],
+        "count": 1,
+        "depth": 2,
+        "first_at": "2025-11-21T10:00:00Z",
+        "first_flow": null,
+        "flows_command": "teapot flows list shape:s1-0000000000000000000000000000000e",
+        "hidden": null,
+        "hidden_nodes": null,
+        "host": "https://shop.test",
+        "kind": "node",
+        "last_at": "2025-11-21T11:00:00Z",
+        "last_flow": null,
+        "method": "GET",
+        "nodes": null,
+        "operation": null,
+        "origins": [
+          "proxy"
+        ],
+        "path": "/users/u05",
+        "refused": 0,
+        "scope": "in",
+        "sessions": [],
+        "shape_key": "s1-0000000000000000000000000000000e",
+        "statuses": {
+          "200": 1
+        },
+        "tree": "    /u05"
+      },
+      {
+        "below": null,
+        "blocked": 0,
+        "command": null,
+        "content_types": [
+          "text/html"
+        ],
+        "count": 1,
+        "depth": 2,
+        "first_at": "2025-11-21T10:00:00Z",
+        "first_flow": null,
+        "flows_command": "teapot flows list shape:s1-0000000000000000000000000000000f",
+        "hidden": null,
+        "hidden_nodes": null,
+        "host": "https://shop.test",
+        "kind": "node",
+        "last_at": "2025-11-21T11:00:00Z",
+        "last_flow": null,
+        "method": "GET",
+        "nodes": null,
+        "operation": null,
+        "origins": [
+          "proxy"
+        ],
+        "path": "/users/u06",
+        "refused": 0,
+        "scope": "in",
+        "sessions": [],
+        "shape_key": "s1-0000000000000000000000000000000f",
+        "statuses": {
+          "200": 1
+        },
+        "tree": "    /u06"
+      },
+      {
+        "below": null,
+        "blocked": 0,
+        "command": null,
+        "content_types": [
+          "text/html"
+        ],
+        "count": 1,
+        "depth": 2,
+        "first_at": "2025-11-21T10:00:00Z",
+        "first_flow": null,
+        "flows_command": "teapot flows list shape:s1-00000000000000000000000000000010",
+        "hidden": null,
+        "hidden_nodes": null,
+        "host": "https://shop.test",
+        "kind": "node",
+        "last_at": "2025-11-21T11:00:00Z",
+        "last_flow": null,
+        "method": "GET",
+        "nodes": null,
+        "operation": null,
+        "origins": [
+          "proxy"
+        ],
+        "path": "/users/u07",
+        "refused": 0,
+        "scope": "in",
+        "sessions": [],
+        "shape_key": "s1-00000000000000000000000000000010",
+        "statuses": {
+          "200": 1
+        },
+        "tree": "    /u07"
+      },
+      {
+        "below": null,
+        "blocked": 0,
+        "command": null,
+        "content_types": [
+          "text/html"
+        ],
+        "count": 1,
+        "depth": 2,
+        "first_at": "2025-11-21T10:00:00Z",
+        "first_flow": null,
+        "flows_command": "teapot flows list shape:s1-00000000000000000000000000000011",
+        "hidden": null,
+        "hidden_nodes": null,
+        "host": "https://shop.test",
+        "kind": "node",
+        "last_at": "2025-11-21T11:00:00Z",
+        "last_flow": null,
+        "method": "GET",
+        "nodes": null,
+        "operation": null,
+        "origins": [
+          "proxy"
+        ],
+        "path": "/users/u08",
+        "refused": 0,
+        "scope": "in",
+        "sessions": [],
+        "shape_key": "s1-00000000000000000000000000000011",
+        "statuses": {
+          "200": 1
+        },
+        "tree": "    /u08"
+      },
+      {
+        "below": null,
+        "blocked": 0,
+        "command": null,
+        "content_types": [
+          "text/html"
+        ],
+        "count": 1,
+        "depth": 2,
+        "first_at": "2025-11-21T10:00:00Z",
+        "first_flow": null,
+        "flows_command": "teapot flows list shape:s1-00000000000000000000000000000012",
+        "hidden": null,
+        "hidden_nodes": null,
+        "host": "https://shop.test",
+        "kind": "node",
+        "last_at": "2025-11-21T11:00:00Z",
+        "last_flow": null,
+        "method": "GET",
+        "nodes": null,
+        "operation": null,
+        "origins": [
+          "proxy"
+        ],
+        "path": "/users/u09",
+        "refused": 0,
+        "scope": "in",
+        "sessions": [],
+        "shape_key": "s1-00000000000000000000000000000012",
+        "statuses": {
+          "200": 1
+        },
+        "tree": "    /u09"
+      },
+      {
+        "below": null,
+        "blocked": 0,
+        "command": null,
+        "content_types": [
+          "text/html"
+        ],
+        "count": 1,
+        "depth": 2,
+        "first_at": "2025-11-21T10:00:00Z",
+        "first_flow": null,
+        "flows_command": "teapot flows list shape:s1-00000000000000000000000000000013",
+        "hidden": null,
+        "hidden_nodes": null,
+        "host": "https://shop.test",
+        "kind": "node",
+        "last_at": "2025-11-21T11:00:00Z",
+        "last_flow": null,
+        "method": "GET",
+        "nodes": null,
+        "operation": null,
+        "origins": [
+          "proxy"
+        ],
+        "path": "/users/u10",
+        "refused": 0,
+        "scope": "in",
+        "sessions": [],
+        "shape_key": "s1-00000000000000000000000000000013",
+        "statuses": {
+          "200": 1
+        },
+        "tree": "    /u10"
+      },
+      {
+        "below": null,
+        "blocked": 0,
+        "command": null,
+        "content_types": [
+          "text/html"
+        ],
+        "count": 1,
+        "depth": 2,
+        "first_at": "2025-11-21T10:00:00Z",
+        "first_flow": null,
+        "flows_command": "teapot flows list shape:s1-00000000000000000000000000000014",
+        "hidden": null,
+        "hidden_nodes": null,
+        "host": "https://shop.test",
+        "kind": "node",
+        "last_at": "2025-11-21T11:00:00Z",
+        "last_flow": null,
+        "method": "GET",
+        "nodes": null,
+        "operation": null,
+        "origins": [
+          "proxy"
+        ],
+        "path": "/users/u11",
+        "refused": 0,
+        "scope": "in",
+        "sessions": [],
+        "shape_key": "s1-00000000000000000000000000000014",
+        "statuses": {
+          "200": 1
+        },
+        "tree": "    /u11"
+      },
+      {
+        "below": null,
+        "blocked": 0,
+        "command": null,
+        "content_types": [
+          "text/html"
+        ],
+        "count": 1,
+        "depth": 2,
+        "first_at": "2025-11-21T10:00:00Z",
+        "first_flow": null,
+        "flows_command": "teapot flows list shape:s1-00000000000000000000000000000015",
+        "hidden": null,
+        "hidden_nodes": null,
+        "host": "https://shop.test",
+        "kind": "node",
+        "last_at": "2025-11-21T11:00:00Z",
+        "last_flow": null,
+        "method": "GET",
+        "nodes": null,
+        "operation": null,
+        "origins": [
+          "proxy"
+        ],
+        "path": "/users/u12",
+        "refused": 0,
+        "scope": "in",
+        "sessions": [],
+        "shape_key": "s1-00000000000000000000000000000015",
+        "statuses": {
+          "200": 1
+        },
+        "tree": "    /u12"
+      },
+      {
+        "below": null,
+        "blocked": 0,
+        "command": null,
+        "content_types": [
+          "text/html"
+        ],
+        "count": 1,
+        "depth": 2,
+        "first_at": "2025-11-21T10:00:00Z",
+        "first_flow": null,
+        "flows_command": "teapot flows list shape:s1-00000000000000000000000000000016",
+        "hidden": null,
+        "hidden_nodes": null,
+        "host": "https://shop.test",
+        "kind": "node",
+        "last_at": "2025-11-21T11:00:00Z",
+        "last_flow": null,
+        "method": "GET",
+        "nodes": null,
+        "operation": null,
+        "origins": [
+          "proxy"
+        ],
+        "path": "/users/u13",
+        "refused": 0,
+        "scope": "in",
+        "sessions": [],
+        "shape_key": "s1-00000000000000000000000000000016",
+        "statuses": {
+          "200": 1
+        },
+        "tree": "    /u13"
+      },
+      {
+        "below": null,
+        "blocked": 0,
+        "command": null,
+        "content_types": [
+          "text/html"
+        ],
+        "count": 1,
+        "depth": 2,
+        "first_at": "2025-11-21T10:00:00Z",
+        "first_flow": null,
+        "flows_command": "teapot flows list shape:s1-00000000000000000000000000000017",
+        "hidden": null,
+        "hidden_nodes": null,
+        "host": "https://shop.test",
+        "kind": "node",
+        "last_at": "2025-11-21T11:00:00Z",
+        "last_flow": null,
+        "method": "GET",
+        "nodes": null,
+        "operation": null,
+        "origins": [
+          "proxy"
+        ],
+        "path": "/users/u14",
+        "refused": 0,
+        "scope": "in",
+        "sessions": [],
+        "shape_key": "s1-00000000000000000000000000000017",
+        "statuses": {
+          "200": 1
+        },
+        "tree": "    /u14"
+      },
+      {
+        "below": null,
+        "blocked": 0,
+        "command": null,
+        "content_types": [
+          "text/html"
+        ],
+        "count": 1,
+        "depth": 2,
+        "first_at": "2025-11-21T10:00:00Z",
+        "first_flow": null,
+        "flows_command": "teapot flows list shape:s1-00000000000000000000000000000018",
+        "hidden": null,
+        "hidden_nodes": null,
+        "host": "https://shop.test",
+        "kind": "node",
+        "last_at": "2025-11-21T11:00:00Z",
+        "last_flow": null,
+        "method": "GET",
+        "nodes": null,
+        "operation": null,
+        "origins": [
+          "proxy"
+        ],
+        "path": "/users/u15",
+        "refused": 0,
+        "scope": "in",
+        "sessions": [],
+        "shape_key": "s1-00000000000000000000000000000018",
+        "statuses": {
+          "200": 1
+        },
+        "tree": "    /u15"
+      },
+      {
+        "below": null,
+        "blocked": 0,
+        "command": null,
+        "content_types": [
+          "text/html"
+        ],
+        "count": 1,
+        "depth": 2,
+        "first_at": "2025-11-21T10:00:00Z",
+        "first_flow": null,
+        "flows_command": "teapot flows list shape:s1-00000000000000000000000000000019",
+        "hidden": null,
+        "hidden_nodes": null,
+        "host": "https://shop.test",
+        "kind": "node",
+        "last_at": "2025-11-21T11:00:00Z",
+        "last_flow": null,
+        "method": "GET",
+        "nodes": null,
+        "operation": null,
+        "origins": [
+          "proxy"
+        ],
+        "path": "/users/u16",
+        "refused": 0,
+        "scope": "in",
+        "sessions": [],
+        "shape_key": "s1-00000000000000000000000000000019",
+        "statuses": {
+          "200": 1
+        },
+        "tree": "    /u16"
+      },
+      {
+        "below": null,
+        "blocked": 0,
+        "command": null,
+        "content_types": [
+          "text/html"
+        ],
+        "count": 1,
+        "depth": 2,
+        "first_at": "2025-11-21T10:00:00Z",
+        "first_flow": null,
+        "flows_command": "teapot flows list shape:s1-0000000000000000000000000000001a",
+        "hidden": null,
+        "hidden_nodes": null,
+        "host": "https://shop.test",
+        "kind": "node",
+        "last_at": "2025-11-21T11:00:00Z",
+        "last_flow": null,
+        "method": "GET",
+        "nodes": null,
+        "operation": null,
+        "origins": [
+          "proxy"
+        ],
+        "path": "/users/u17",
+        "refused": 0,
+        "scope": "in",
+        "sessions": [],
+        "shape_key": "s1-0000000000000000000000000000001a",
+        "statuses": {
+          "200": 1
+        },
+        "tree": "    /u17"
+      },
+      {
+        "below": null,
+        "blocked": 0,
+        "command": null,
+        "content_types": [
+          "text/html"
+        ],
+        "count": 1,
+        "depth": 2,
+        "first_at": "2025-11-21T10:00:00Z",
+        "first_flow": null,
+        "flows_command": "teapot flows list shape:s1-0000000000000000000000000000001b",
+        "hidden": null,
+        "hidden_nodes": null,
+        "host": "https://shop.test",
+        "kind": "node",
+        "last_at": "2025-11-21T11:00:00Z",
+        "last_flow": null,
+        "method": "GET",
+        "nodes": null,
+        "operation": null,
+        "origins": [
+          "proxy"
+        ],
+        "path": "/users/u18",
+        "refused": 0,
+        "scope": "in",
+        "sessions": [],
+        "shape_key": "s1-0000000000000000000000000000001b",
+        "statuses": {
+          "200": 1
+        },
+        "tree": "    /u18"
+      },
+      {
+        "below": null,
+        "blocked": 0,
+        "command": null,
+        "content_types": [
+          "text/html"
+        ],
+        "count": 1,
+        "depth": 2,
+        "first_at": "2025-11-21T10:00:00Z",
+        "first_flow": null,
+        "flows_command": "teapot flows list shape:s1-0000000000000000000000000000001c",
+        "hidden": null,
+        "hidden_nodes": null,
+        "host": "https://shop.test",
+        "kind": "node",
+        "last_at": "2025-11-21T11:00:00Z",
+        "last_flow": null,
+        "method": "GET",
+        "nodes": null,
+        "operation": null,
+        "origins": [
+          "proxy"
+        ],
+        "path": "/users/u19",
+        "refused": 0,
+        "scope": "in",
+        "sessions": [],
+        "shape_key": "s1-0000000000000000000000000000001c",
+        "statuses": {
+          "200": 1
+        },
+        "tree": "    /u19"
+      },
+      {
+        "below": null,
+        "blocked": null,
+        "command": "teapot sitemap show shop.test --path /users --all --project <project>",
+        "content_types": [],
+        "count": null,
+        "depth": 2,
+        "first_at": null,
+        "first_flow": null,
+        "flows_command": null,
+        "hidden": 5,
+        "hidden_nodes": 5,
+        "host": "https://shop.test",
+        "kind": "fold",
+        "last_at": null,
+        "last_flow": null,
+        "method": null,
+        "nodes": 5,
+        "operation": null,
+        "origins": [],
+        "path": "/users",
+        "refused": null,
+        "scope": null,
+        "sessions": [],
+        "shape_key": null,
+        "statuses": null,
+        "tree": "    ... and 5 more (teapot sitemap show shop.test --path /users --all)"
+      }
+    ],
+    "shown": 27,
+    "view": "every host not judged out of scope (the scope has entries)"
+  }
+}

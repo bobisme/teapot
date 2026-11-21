@@ -403,6 +403,8 @@ enum Leaf {
     Tag(StrCheck),
     Session(StrCheck),
     InScope,
+    /// bn-ybs6: the request's endpoint shape key.
+    Shape(Box<str>),
 }
 
 /// A text comparison lowered from a [`Pattern`] or regular expression.
@@ -445,7 +447,7 @@ fn cost(node: &Node) -> u8 {
         Node::And(items) | Node::Or(items) => items.iter().map(cost).max().unwrap_or(0),
         Node::Not(inner) => cost(inner),
         Node::Leaf(leaf) => match leaf {
-            Leaf::Text(_) | Leaf::Body { .. } => 3,
+            Leaf::Text(_) | Leaf::Body { .. } | Leaf::Shape(_) => 3,
             Leaf::Str(..) | Leaf::Header { .. } | Leaf::Tag(_) | Leaf::Session(_) => 2,
             Leaf::InScope | Leaf::Is(_) | Leaf::Has(_) | Leaf::State(_) | Leaf::Noise(_) => 1,
             Leaf::Method(_) | Leaf::Port(_) | Leaf::Status(_) | Leaf::Size(_) | Leaf::Time(_) => 0,
@@ -490,6 +492,7 @@ fn lower_term(term: &Term) -> Leaf {
         Term::Tag(pattern) => Leaf::Tag(lower_pattern(pattern, NAME_RULES)),
         Term::Session(pattern) => Leaf::Session(lower_pattern(pattern, NAME_RULES)),
         Term::InScope => Leaf::InScope,
+        Term::Shape(key) => Leaf::Shape(key.as_str().into()),
     }
 }
 
@@ -796,7 +799,32 @@ fn eval_leaf<C: FlowContext + ?Sized>(leaf: &Leaf, view: &mut View<'_, C>) -> bo
             .session(flow)
             .is_some_and(|name| check_str(check, name)),
         Leaf::InScope => view.ctx.in_scope(flow),
+        Leaf::Shape(key) => request_shape_key(view).is_some_and(|k| k == **key),
     }
+}
+
+/// bn-ybs6: the shape key of the flow's request, as the site map follower
+/// reads it: the destination, the request line and headers, and the decoded
+/// request body when it is text. A flow with no destination or request line
+/// has none. A body that sniffs as binary, or that cannot be had, is read as
+/// no body (the follower reads the bytes), so a flow whose key depends on
+/// the names in a binary multipart body can differ from its node's key.
+fn request_shape_key<C: FlowContext + ?Sized>(view: &View<'_, C>) -> Option<String> {
+    let flow = view.flow;
+    let destination = flow.destination.as_ref()?;
+    let text = view.body_text(BodySide::Request);
+    let body: &[u8] = match &text {
+        BodyText::Text(text) => text.as_bytes(),
+        BodyText::Absent | BodyText::Unavailable | BodyText::Binary => &[],
+    };
+    let input = crate::shape::Input::from_request(destination, &flow.request, body)?;
+    Some(
+        crate::shape::analyze(&input)
+            .shape
+            .key()
+            .as_str()
+            .to_owned(),
+    )
 }
 
 fn eval_text<C: FlowContext + ?Sized>(needle: &[u8], view: &mut View<'_, C>) -> bool {

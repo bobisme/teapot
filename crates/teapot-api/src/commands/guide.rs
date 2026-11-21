@@ -693,7 +693,14 @@ pub const TOPICS: &[Topic] = &[
                 "teapot flows list 'host:app.example.test'",
             ),
             // bn-ybs6: sitemap show.
-
+            step(
+                "The endpoints seen so far, as a tree",
+                "teapot sitemap show app.example.test",
+            ),
+            step(
+                "The flows of one endpoint (the shape key is in the JSON)",
+                "teapot flows list shape:s1-0123456789abcdef0123456789abcdef",
+            ),
             // bn-9y70: params list.
             step(
                 "Every parameter seen, where it appears and sample values (credentials masked)",
