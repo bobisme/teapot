@@ -475,7 +475,7 @@ pub const TOPICS: &[Topic] = &[
             ),
             // bn-hnd4: lua eval.
             step(
-                "Try one line of Lua against the running engine (level 2: --yes off a terminal; refused while the policy is locked)",
+                "Try one line of Lua against the running engine (level 2: --yes off a terminal; refused while the policy is locked, unless the engine was started with --allow-eval: then it runs in a Lua state of its own that can only read)",
                 "teapot lua eval 'return 1 + 1' --yes",
             ),
             step(

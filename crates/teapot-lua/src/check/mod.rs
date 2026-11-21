@@ -55,9 +55,22 @@
 //! (`resolve`: `load` of an eval chunk or a file, which runs no hook) is a
 //! run of the gauge of its own, so the watchdog's fixed bound covers it too.
 //!
-//! Owner: bn-1qnr. `budget` (the per-resume instruction limit) is bn-3tp9's.
+//! # A locked eval runs in a state of its own (bn-2mrh)
+//!
+//! A [`JobKind::LockedEval`] job gets a fresh state built for it on this
+//! thread (`locked.rs`), and its coroutine runs there, not in the check
+//! state; the state is dropped with the job. Everything else about the job
+//! (queue, ops, cancel, stop, halt, the per-resume budget and the gauge the
+//! watchdog reads) is the same as for any job: its state's limiter shares
+//! the check state's [`Gauge`].
+//!
+//! Owner: bn-1qnr. `budget` (the per-resume instruction limit) is bn-3tp9's;
+//! `locked` (a locked eval's state) bn-2mrh's.
 
 pub mod budget;
+mod locked;
+
+pub use locked::NO_REQUIRE;
 
 use budget::Budget;
 
@@ -585,6 +598,10 @@ struct Running {
     /// bn-125r: how deep in script-to-script calls ([`crate::ops::Caller::depth`]).
     depth: u8,
     op: Option<OpId>,
+    /// bn-2mrh: a locked eval's own state, which its coroutine runs in;
+    /// `None` for a job of the check state. Last, so the coroutine is
+    /// dropped before its state.
+    own: Option<locked::Own>,
 }
 
 struct Scheduler {
@@ -647,10 +664,14 @@ impl Scheduler {
                 };
                 let resumed = self.jobs.get_mut(&job).map(|r| {
                     r.op = None;
-                    r.thread.clone()
+                    (r.thread.clone(), r.own.as_ref().map(|o| o.lua.clone()))
                 });
-                if let Some(thread) = resumed {
-                    let arg = lua.create_userdata(OpOutcome(Some(result)));
+                if let Some((thread, own)) = resumed {
+                    // bn-2mrh: made in the state the coroutine runs in.
+                    let arg = own
+                        .as_ref()
+                        .unwrap_or(lua)
+                        .create_userdata(OpOutcome(Some(result)));
                     match arg {
                         Ok(arg) => self.step(lua, job, &thread, Value::UserData(arg)),
                         Err(e) => self.fail(job, &e),
@@ -720,12 +741,18 @@ impl Scheduler {
         self.gauge.begin();
         self.gauge.set_label(Some(&script));
         self.halts.enter(id);
-        let resolved = resolve(lua, &kind);
+        // bn-2mrh: a locked eval's state is built here, under the same watch.
+        let resolved = match &kind {
+            JobKind::LockedEval { chunk } => locked::state(lua, &self.limits, self.gauge.clone())
+                .and_then(|own| Ok((locked::compile(&own, chunk)?, Some(own))))
+                .map_err(Resolve::Lua),
+            _ => resolve(lua, &kind).map(|body| (body, None)),
+        };
         self.halts.leave();
         self.gauge.end();
         self.gauge.set_label(None);
-        let body = match resolved {
-            Ok(body) => body,
+        let (body, own) = match resolved {
+            Ok(resolved) => resolved,
             Err(Resolve::Lua(e)) => {
                 self.stats.failed += 1;
                 done(Err(JobError::Script(script_error(&script, &e))));
@@ -736,7 +763,8 @@ impl Scheduler {
                 return;
             }
         };
-        let thread = match lua.create_thread(body) {
+        let made = own.as_ref().map_or(lua, |o| &o.lua).create_thread(body);
+        let thread = match made {
             Ok(thread) => thread,
             Err(e) => {
                 self.stats.failed += 1;
@@ -752,6 +780,7 @@ impl Scheduler {
                 script,
                 depth,
                 op: None,
+                own,
             },
         );
         self.step(lua, id, &thread, Value::Nil);
@@ -759,9 +788,16 @@ impl Scheduler {
 
     /// Resumes `thread` with `arg` and handles what it does next: wait on an
     /// operation, finish, or fail.
-    fn step(&mut self, lua: &Lua, job: JobId, thread: &Thread, arg: Value) {
+    fn step(&mut self, main: &Lua, job: JobId, thread: &Thread, arg: Value) {
+        // bn-2mrh: a locked eval resumes in its own state, under its own
+        // state's limiter (over the same gauge and budget).
+        let own = self.jobs.get(&job).and_then(|r| r.own.clone());
+        let (lua, limiter) = match &own {
+            Some(own) => (&own.lua, Some(own.limiter.clone())),
+            None => (main, self.limiter.clone()),
+        };
         // bn-3tp9: the instruction budget is per resume.
-        match &self.limiter {
+        match &limiter {
             Some(limiter) => limiter.fresh(lua),
             None => self.budget.reset(),
         }
@@ -781,7 +817,7 @@ impl Scheduler {
         let resumed = thread.resume::<MultiValue>(arg);
         self.halts.leave();
         // bn-16am: the normal step back if the resume hit the limit.
-        if let Some(limiter) = &self.limiter {
+        if let Some(limiter) = &limiter {
             limiter.settle(lua);
         }
         self.gauge.set_label(None);
@@ -946,6 +982,11 @@ enum Resolve {
 /// The function a job's coroutine runs.
 fn resolve(lua: &Lua, kind: &JobKind) -> Result<Function, Resolve> {
     match kind {
+        // bn-2mrh: `LockedEval` never compiles here (`begin`, `locked.rs`);
+        // as a check-state job it would escape its own state.
+        JobKind::LockedEval { .. } => Err(Resolve::Lua(mlua::Error::runtime(
+            "a locked eval runs only in its own state",
+        ))),
         JobKind::Eval { chunk } => lua
             .load(chunk.as_str())
             .set_name(format!("={EVAL_NAME}"))

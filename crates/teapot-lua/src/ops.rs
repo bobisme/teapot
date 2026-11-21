@@ -77,6 +77,14 @@ pub enum JobKind {
         /// The chunk's text.
         chunk: String,
     },
+    /// `teapot lua eval` on a locked engine started with `--allow-eval`
+    /// (bn-2mrh): the chunk runs in a fresh state of its own, built for it
+    /// and dropped after it, with no OS library and only the reading part
+    /// of `t` (`check::locked`). Same limits as any job.
+    LockedEval {
+        /// The chunk's text (compiled as text only).
+        chunk: String,
+    },
     /// `teapot scripts run FILE` (bn-3j1u).
     RunFile {
         /// The file; its stem names the script (chunk name, `script:<name>`
