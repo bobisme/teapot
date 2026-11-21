@@ -15,6 +15,7 @@ mod help;
 mod hex;
 mod intercept;
 mod keymap;
+mod lua_log;
 mod m2_path;
 mod message;
 mod mouse;

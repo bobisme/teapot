@@ -102,6 +102,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use mlua::chunk::ChunkMode;
 use mlua::{Function, Lua, Table, Value};
@@ -203,13 +204,25 @@ pub enum CommitError {
 /// `require("teapot")`, C loading off, and the dispatcher of the loaded set
 /// (empty until the first [`commit`]).
 pub fn hook_setup(library: &'static [Bundled]) -> crate::hook::Setup {
+    hook_setup_counting(library, Arc::default())
+}
+
+/// [`hook_setup`] whose dispatcher counts its re-matched calls.
+///
+/// Each call matched again in the current set (a call queued across a
+/// reload, see the module doc) adds one to `rematched` (bn-2f2m). The
+/// engine keeps one counter across replaced states.
+pub fn hook_setup_counting(
+    library: &'static [Bundled],
+    rematched: Arc<AtomicU64>,
+) -> crate::hook::Setup {
     Box::new(move |lua| {
         let t = crate::api::module(lua, Role::Hook)?;
         loaded(lua)?.set("teapot", t)?;
         harden(lua)?;
         let active = Rc::new(RefCell::new(None));
         lua.set_app_data(Store::new(Role::Hook, library, Some(Rc::clone(&active))));
-        Ok(Box::new(SetDispatch { active }) as Box<dyn Dispatch>)
+        Ok(Box::new(SetDispatch { active, rematched }) as Box<dyn Dispatch>)
     })
 }
 
@@ -691,6 +704,8 @@ fn copy_hooks(hooks: &ScriptHooks) -> ScriptHooks {
 /// another generation).
 pub struct SetDispatch {
     active: Rc<RefCell<Option<Active>>>,
+    /// Calls matched again in the current set (bn-2f2m).
+    rematched: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for SetDispatch {
@@ -698,6 +713,7 @@ impl fmt::Debug for SetDispatch {
         let generation = self.active.borrow().as_ref().map(|a| a.table.generation());
         f.debug_struct("SetDispatch")
             .field("generation", &generation)
+            .field("rematched", &self.rematched.load(Ordering::Relaxed))
             .finish()
     }
 }
@@ -718,6 +734,7 @@ impl Dispatch for SetDispatch {
         // Matched in a set that was replaced while the call was queued: run
         // the current set's hooks for it instead, never none and never both.
         let hooks = active.table.matching(call.event, call.flow.as_deref());
+        self.rematched.fetch_add(1, Ordering::Relaxed);
         tracing::debug!(op = %call.op, from = call.generation.0, to = generation.0, "a hook call matched again in the current set");
         if hooks.is_empty() {
             return Ok(FlowChange::default());

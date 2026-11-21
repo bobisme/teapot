@@ -69,6 +69,18 @@ pub fn outside_coroutine(api: &str) -> String {
     OUTSIDE_COROUTINE.replace("$api", api)
 }
 
+/// The text a yielding call raises inside a coroutine the script made.
+///
+/// In `coroutine.wrap` or `coroutine.create` its yield would go to the
+/// script, not to teapot, and the operation would never run (bn-2f2m).
+pub const NESTED_COROUTINE: &str = "$api cannot be called inside a coroutine the script made (coroutine.wrap or coroutine.create): its yield would never reach teapot; call it from the command or job itself";
+
+/// [`NESTED_COROUTINE`] for `api` (`"t.http.send"`).
+#[must_use]
+pub fn nested_coroutine(api: &str) -> String {
+    NESTED_COROUTINE.replace("$api", api)
+}
+
 /// What kind of failure a [`ScriptError`] is. Stable spellings
 /// ([`ErrorKind::as_str`]) go into JSON (`reason`) and flow tags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

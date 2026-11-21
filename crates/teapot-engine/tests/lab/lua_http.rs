@@ -91,6 +91,9 @@ const APP_IP: &str = "192.0.2.10";
 const SLOW_IP: &str = "192.0.2.20";
 const SILENT_IP: &str = "192.0.2.41";
 const OTHER_IP: &str = "192.0.2.60";
+/// bn-2f2m: in scope but not in the pass.
+const NOPASS: &str = "nopass.example.test";
+const NOPASS_IP: &str = "192.0.2.70";
 
 const OK: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 2\r\n\r\nok";
 /// How long the slow peer waits before it answers.
@@ -135,12 +138,14 @@ fn world() -> (VirtualNet, ScriptedResolver) {
     );
     net.peer(sock(SILENT_IP), Peer::silent());
     net.peer(sock(OTHER_IP), Peer::http(HttpPeer::new().respond(OK)));
+    net.peer(sock(NOPASS_IP), Peer::http(HttpPeer::new().respond(OK)));
     let ip = |s: &str| [s.parse::<IpAddr>().expect("ip")];
     let resolver = ScriptedResolver::new()
         .script(APP, (0..10).map(|_| Step::answer(ip(APP_IP))))
         .script(SLOW, (0..60).map(|_| Step::answer(ip(SLOW_IP))))
         .script(SILENT, (0..10).map(|_| Step::answer(ip(SILENT_IP))))
-        .script(OTHER, [Step::answer(ip(OTHER_IP))]);
+        .script(OTHER, [Step::answer(ip(OTHER_IP))])
+        .script(NOPASS, (0..4).map(|_| Step::answer(ip(NOPASS_IP))));
     (net, resolver)
 }
 
@@ -1012,4 +1017,40 @@ fn cancelling_the_job_cuts_every_send_of_the_batch_in_flight() {
     );
     assert_eq!(ran.net.handle(sock(SILENT_IP)).accepted(), 4);
     assert_eq!(ran.units, 4);
+}
+
+/// bn-2f2m (case 6): a destination in scope that the pass does not list is
+/// refused with the gate's documented reason before anything is dialled or
+/// spent; the error is a value the job can catch, and the job goes on (its
+/// next send, to a listed peer, is sent and spends its unit).
+#[test]
+fn a_send_the_pass_refuses_is_a_caught_error_nothing_is_dialled_and_the_job_goes_on() {
+    let ran = run(9, &[APP, NOPASS], |cx, ctl| async move {
+        ctl.submit(
+            1,
+            r#"local t = require("teapot")
+            local ok, e = pcall(t.http.send, { url = "http://nopass.example.test/x" })
+            local after = t.http.send({ url = "http://app.example.test/after" })
+            return { ok = ok, code = e.code, reason = e.reason, fix = e.fix,
+                     text = tostring(e), after = after.status }"#,
+        );
+        ctl.wait_ended(&cx, 2).await;
+        let results = ctl.results(1);
+        (results, ctl)
+    });
+    let value = ok_value(&ran.out[0].1).clone();
+    assert_eq!(value["ok"], json!(false), "{value}");
+    assert_eq!(value["code"], json!(4), "{value}");
+    assert_eq!(value["reason"], json!("address-not-listed"), "{value}");
+    assert_eq!(value["fix"], json!("teapot pass show"), "{value}");
+    let text = value["text"].as_str().expect("text");
+    assert!(
+        text.contains(NOPASS) && text.contains(&format!("{NOPASS_IP}:80 address-not-listed")),
+        "{text}"
+    );
+    assert_eq!(value["after"], json!(200), "the job went on: {value}");
+    assert_eq!(ran.net.handle(sock(NOPASS_IP)).accepted(), 0, "not dialled");
+    assert_eq!(ran.units, 1, "only the listed send spent a unit");
+    // As for a send out of scope: no flow is stored for a refused send.
+    assert_eq!(ran.flows.len(), 1, "{:?}", ran.flows);
 }

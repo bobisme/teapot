@@ -14,6 +14,7 @@ mod lua_cmd;
 mod lua_commands;
 mod lua_edit;
 mod lua_faults;
+mod lua_faults_more;
 mod lua_flows;
 mod lua_headers;
 mod lua_health;

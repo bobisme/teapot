@@ -65,7 +65,7 @@ use crate::lua_stage::{
 
 /// A proxied request: absolute form, odd casing, repeated headers, a body
 /// (`lua_edit.rs`'s, so byte-identity is judged on an awkward message).
-const REQUEST: &[u8] = b"POST http://app.example.test/v1/items?x=1 HTTP/1.1\r\n\
+pub const REQUEST: &[u8] = b"POST http://app.example.test/v1/items?x=1 HTTP/1.1\r\n\
 Host: app.example.test\r\n\
 x-Odd-CASE:  spaced \r\n\
 X-Dup: 1\r\n\
@@ -76,7 +76,7 @@ Content-Length: 11\r\n\
 {\"a\":[1,2]}";
 
 /// Waits for `what` with a hang guard only (rule 11).
-fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+pub fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
     let began = Instant::now();
     while !ready() {
         assert!(began.elapsed() < HANG_GUARD, "timed out waiting for {what}");
@@ -84,18 +84,18 @@ fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
     }
 }
 
-fn text(bytes: &[u8]) -> String {
+pub fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
 /// A Lua string literal for `path`.
-fn lua_path(path: &Path) -> String {
+pub fn lua_path(path: &Path) -> String {
     format!("{:?}", path.to_str().expect("utf-8 path"))
 }
 
 /// The deadline only a hang guard; a small instruction budget and memory
 /// limit so the limit cases end fast.
-fn tight() -> LuaConfig {
+pub fn tight() -> LuaConfig {
     LuaConfig {
         hook_deadline: HANG_GUARD,
         hook_instructions: 2_000_000,
@@ -107,14 +107,14 @@ fn tight() -> LuaConfig {
 
 /// A started Lua host whose scripts come from a user script directory the
 /// test may change between loads; stopped when dropped.
-struct Host {
+pub struct Host {
     tmp: tempfile::TempDir,
-    lua: Arc<Lua>,
+    pub lua: Arc<Lua>,
 }
 
 impl Host {
     /// `scripts` (name, text) loaded under `config`; every one must load.
-    fn load(scripts: &[(&str, &str)], config: &LuaConfig) -> Self {
+    pub fn load(scripts: &[(&str, &str)], config: &LuaConfig) -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
         let host = Self {
             lua: Arc::new(Lua::start(config)),
@@ -138,16 +138,16 @@ impl Host {
         host
     }
 
-    fn dir(&self) -> PathBuf {
+    pub fn dir(&self) -> PathBuf {
         self.tmp.path().join("scripts")
     }
 
     /// A path for the scripts' marker files.
-    fn mark(&self, name: &str) -> PathBuf {
+    pub fn mark(&self, name: &str) -> PathBuf {
         self.tmp.path().join(name)
     }
 
-    fn write(&self, name: &str, text: &str) {
+    pub fn write(&self, name: &str, text: &str) {
         std::fs::write(self.dir().join(format!("{name}.lua")), text).expect("write");
     }
 
@@ -155,16 +155,16 @@ impl Host {
         std::fs::remove_file(self.dir().join(format!("{name}.lua"))).expect("remove");
     }
 
-    fn reload(&self) -> Arc<ScriptSet> {
+    pub fn reload(&self) -> Arc<ScriptSet> {
         on_runtime(async |cx| self.lua.reload_scripts(cx, None).await.expect("reload"))
     }
 
     /// One exchange of [`REQUEST`], answered by `lua_edit::RESPONSE`.
-    fn flow(&self) -> Exchanged {
+    pub fn flow(&self) -> Exchanged {
         exchanges(&self.lua, &[REQUEST.to_vec()], RESPONSE).remove(0)
     }
 
-    fn health(&self, name: &str) -> ScriptHealth {
+    pub fn health(&self, name: &str) -> ScriptHealth {
         self.lua
             .health()
             .report()
@@ -174,7 +174,7 @@ impl Host {
             .unwrap_or_else(|| panic!("no health for {name}"))
     }
 
-    fn stored(&self, script: &str, key: &str) -> Option<serde_json::Value> {
+    pub fn stored(&self, script: &str, key: &str) -> Option<serde_json::Value> {
         self.lua.access().store().get(script, key)
     }
 }
@@ -258,19 +258,19 @@ impl RequestGate for AllowAll {
 
 /// What one exchange of [`exchanges`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Exchanged {
-    tags: Vec<String>,
-    upstream: Vec<u8>,
-    client: Vec<u8>,
-    calls: usize,
+pub struct Exchanged {
+    pub tags: Vec<String>,
+    pub upstream: Vec<u8>,
+    pub client: Vec<u8>,
+    pub calls: usize,
 }
 
 impl Exchanged {
-    fn tagged(&self, tag: &str) -> bool {
+    pub fn tagged(&self, tag: &str) -> bool {
         self.tags.iter().any(|t| t == tag)
     }
 
-    fn any_script_tag(&self) -> bool {
+    pub fn any_script_tag(&self) -> bool {
         self.tags.iter().any(|t| t.starts_with("script-"))
     }
 }
@@ -286,8 +286,18 @@ fn app_scope() -> ScopeSnapshot {
 /// after another on one runtime, each answered by `response`: the
 /// production driver and the engine's hook caller with its deadline, as the
 /// proxy loop does.
-fn exchanges(lua: &Lua, requests: &[Vec<u8>], response: &[u8]) -> Vec<Exchanged> {
+pub fn exchanges(lua: &Lua, requests: &[Vec<u8>], response: &[u8]) -> Vec<Exchanged> {
     let stage: Arc<dyn Stage> = Arc::new(lua.stage(app_scope()));
+    exchanges_through(&[(StageSlot::Lua, stage)], requests, response)
+}
+
+/// [`exchanges`] through `stages`, in the order given (bn-2f2m: a rules
+/// stage before the Lua stage).
+pub fn exchanges_through(
+    stages: &[(StageSlot, Arc<dyn Stage>)],
+    requests: &[Vec<u8>],
+    response: &[u8],
+) -> Vec<Exchanged> {
     on_runtime(async |cx| {
         let mut out = Vec::with_capacity(requests.len());
         for request in requests {
@@ -296,7 +306,12 @@ fn exchanges(lua: &Lua, requests: &[Vec<u8>], response: &[u8]) -> Vec<Exchanged>
                 clock: clock.shared(),
                 facts: ConnectionFacts::default(),
                 provenance: FlowProvenance::from_listener(ListenerRole::Main),
-                stages: Stages::new(vec![(StageSlot::Lua, Arc::clone(&stage))]),
+                stages: Stages::new(
+                    stages
+                        .iter()
+                        .map(|(slot, stage)| (*slot, Arc::clone(stage)))
+                        .collect(),
+                ),
                 gate: Arc::new(AllowAll),
                 limits: BodyLimits::default(),
                 next_hop: NextHop::Origin,
@@ -360,7 +375,7 @@ fn exchanges(lua: &Lua, requests: &[Vec<u8>], response: &[u8]) -> Vec<Exchanged>
 
 /// What a flow that no hook changed looks like on the wire: the bytes the
 /// upstream and the client get through a host whose hooks change nothing.
-fn unedited() -> Exchanged {
+pub fn unedited() -> Exchanged {
     let quiet = Host::load(
         &[(
             "quiet",
@@ -392,7 +407,7 @@ fn request_hook(body: &str) -> String {
 }
 
 /// Adds `X-Fine: 1` to every request.
-const FINE: &str = "local t = require('teapot')\nt.on('request', function(flow)\n  flow.request.headers:set('X-Fine', '1')\nend)\n";
+pub const FINE: &str = "local t = require('teapot')\nt.on('request', function(flow)\n  flow.request.headers:set('X-Fine', '1')\nend)\n";
 
 // ---- erroring on every flow, in every way -------------------------------------------
 
@@ -1224,7 +1239,7 @@ fn ten_thousand_flows_with_five_hooks_are_all_edited_or_byte_identical() {
 
 // ---- on a real engine: the on-disable wiring and the blame rule ---------------------
 
-mod real_engine {
+pub mod real_engine {
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::path::Path;

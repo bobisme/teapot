@@ -22,6 +22,7 @@ mod json_schema;
 mod kill;
 mod leakage;
 mod lua_eval;
+mod lua_faults;
 mod m2_surface;
 mod m2_trial;
 mod m3_exit;

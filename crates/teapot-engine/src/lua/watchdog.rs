@@ -546,7 +546,10 @@ impl super::Lua {
                 let limits = self.limits;
                 let setup = super::with_access(
                     self.access.engine_access(),
-                    teapot_lua::loader::hook_setup(teapot_lua::loader::bundled::LIBRARY),
+                    teapot_lua::loader::hook_setup_counting(
+                        teapot_lua::loader::bundled::LIBRARY,
+                        Arc::clone(&self.rematched),
+                    ),
                 );
                 // `start` waits for the new thread's set-up: not on a worker.
                 let started = off_worker(cx, move || HookHost::start(&limits, setup)).await;
