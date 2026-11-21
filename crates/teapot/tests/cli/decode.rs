@@ -27,6 +27,10 @@ fn with_stdin(dir: &std::path::Path, args: &[&str], input: &[u8]) -> std::proces
         .args(args)
         .current_dir(dir)
         .env("NO_COLOR", "1")
+        // Private XDG directories: never reach the user's real project (bn-3n0s).
+        .env("XDG_RUNTIME_DIR", dir)
+        .env("XDG_DATA_HOME", dir)
+        .env("XDG_STATE_HOME", dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

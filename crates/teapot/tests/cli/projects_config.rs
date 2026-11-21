@@ -71,6 +71,10 @@ fn init_with_a_directory_argument_creates_it_there() {
         .arg(&other)
         .arg("--json")
         .env("HOME", tmp.path())
+        // Private XDG directories: never reach the user's real project (bn-3n0s).
+        .env("XDG_RUNTIME_DIR", tmp.path())
+        .env("XDG_DATA_HOME", tmp.path())
+        .env("XDG_STATE_HOME", tmp.path())
         .current_dir(tmp.path())
         .output()
         .expect("runs");
