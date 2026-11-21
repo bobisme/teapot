@@ -1,10 +1,173 @@
 //! One hook call from an async task (plan 5.4, 8; spike 3; bn-2zkj).
 //!
-//! Makes an asupersync `oneshot`, wraps its sender's `send_blocking` as the
-//! call's `teapot_lua::handoff::ReplyFn`, `try_send`s the
-//! `teapot_lua::handoff::HookCall` (full: `HookOutcome::Busy` at once) and
-//! awaits `asupersync::time::timeout(cx.now(), limits.hook_deadline, rx)`
-//! (expired: `HookOutcome::TimedOut`; the late reply goes nowhere). Never
-//! blocks an async worker.
+//! [`HookCaller::call`] gives the call a fresh [`OpId`], makes an asupersync
+//! `oneshot`, wraps its sender's `send_blocking` as the call's
+//! [`teapot_lua::handoff::ReplyFn`], and `try_send`s the [`HookCall`]
+//! (`teapot_lua::hook::HookHost::try_call`): a full queue is
+//! [`HookOutcome::Busy`] at once. It then awaits the reply with
+//! `asupersync::time::timeout(cx.now(), deadline, rx.recv(cx))`: expired is
+//! [`HookOutcome::TimedOut`]. The receiver is dropped when the wait ends, so
+//! a late reply finds no one; it is counted ([`HookCaller::late_replies`])
+//! and dropped. A reply whose op id is not the call's is dropped the same
+//! way. Never blocks an async worker: the only blocking step,
+//! [`HookCaller::stop`], runs in teardown and is bounded by
+//! [`teapot_lua::hook::STOP_BOUND`].
+//!
+//! Time is the runtime's (`cx.now()`): under the lab runtime it is virtual.
+//! The hook thread itself is a real thread, so tests of this file run on
+//! the real runtime (`tests/lab/lua_host.rs` says why).
 //!
 //! Owner: bn-2zkj.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use asupersync::Cx;
+use asupersync::channel::oneshot;
+use asupersync::time::timeout;
+use teapot_lua::Limits;
+use teapot_lua::handoff::{
+    FlowSnapshot, HookCall, HookEvent, HookOutcome, HookRef, HookReply, OpId,
+};
+use teapot_lua::hook::{HookHost, Refused, Setup, StartError, StopOutcome};
+use teapot_lua::limits::MIN_HOOK_DEADLINE;
+use teapot_lua::script::Generation;
+
+/// What a hook call asks for; [`HookCaller::call`] adds the id and the reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookRequest {
+    /// The set the hooks were matched in.
+    pub generation: Generation,
+    /// Which event.
+    pub event: HookEvent,
+    /// The hooks whose filter matched, in load order.
+    pub hooks: Vec<HookRef>,
+    /// The flow; `None` for `start` and `stop`.
+    pub flow: Option<Box<FlowSnapshot>>,
+}
+
+/// The engine's side of the hook state: the thread's handle, the deadline,
+/// the op ids and the late-reply count. Shareable across async workers.
+#[derive(Debug)]
+pub struct HookCaller {
+    /// `None` when the thread could not start: every call is `Stopped`.
+    host: Option<HookHost>,
+    /// How long a call waits for its reply.
+    deadline: Duration,
+    /// The next call's id.
+    next_op: AtomicU64,
+    /// Replies that arrived after their wait ended, or for another op.
+    late: Arc<AtomicU64>,
+}
+
+impl HookCaller {
+    /// Starts the hook thread with `setup` under `limits`. The deadline is
+    /// `limits.hook_deadline`, never below [`MIN_HOOK_DEADLINE`].
+    ///
+    /// # Errors
+    ///
+    /// [`StartError`] when the thread or its set-up fails.
+    pub fn start(limits: &Limits, setup: Setup) -> Result<Self, StartError> {
+        Ok(Self::with_host(
+            limits,
+            Some(HookHost::start(limits, setup)?),
+        ))
+    }
+
+    /// A caller with no hook thread: every call is [`HookOutcome::Stopped`]
+    /// and the flow goes on unedited. Used when the thread cannot start.
+    #[must_use]
+    pub fn unavailable(limits: &Limits) -> Self {
+        Self::with_host(limits, None)
+    }
+
+    fn with_host(limits: &Limits, host: Option<HookHost>) -> Self {
+        Self {
+            host,
+            deadline: limits.hook_deadline.max(MIN_HOOK_DEADLINE),
+            next_op: AtomicU64::new(1),
+            late: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// The deadline in force.
+    #[must_use]
+    pub const fn deadline(&self) -> Duration {
+        self.deadline
+    }
+
+    /// Replies dropped so far: they came after their call's wait ended
+    /// (timeout, cancel) or named an op that was not their call's.
+    #[must_use]
+    pub fn late_replies(&self) -> u64 {
+        self.late.load(Ordering::Relaxed)
+    }
+
+    /// Sends one hook call and waits for its reply, at most the deadline.
+    ///
+    /// Returns at once with [`HookOutcome::Busy`] when the queue is full and
+    /// [`HookOutcome::Stopped`] when the thread is stopping or gone; with
+    /// [`HookOutcome::TimedOut`] when the deadline passes first. The reply's
+    /// `op` is always the call's.
+    pub async fn call(&self, cx: &Cx, request: HookRequest) -> HookReply {
+        let op = OpId(self.next_op.fetch_add(1, Ordering::Relaxed));
+        let reply = |outcome| HookReply { op, outcome };
+        let Some(host) = &self.host else {
+            return reply(HookOutcome::Stopped);
+        };
+        let (tx, mut rx) = oneshot::channel::<HookReply>();
+        let late = Arc::clone(&self.late);
+        let call = HookCall {
+            op,
+            generation: request.generation,
+            event: request.event,
+            hooks: request.hooks,
+            flow: request.flow,
+            reply: Box::new(move |answer: HookReply| {
+                // The late-reply guard: only this call's answer, and only
+                // while its wait lasts.
+                if answer.op != op {
+                    tracing::warn!(%op, got = %answer.op, "a hook reply for another op; dropped");
+                    late.fetch_add(1, Ordering::Relaxed);
+                } else if tx.send_blocking(answer).is_err() {
+                    tracing::debug!(%op, "a late hook reply; dropped");
+                    late.fetch_add(1, Ordering::Relaxed);
+                }
+            }),
+        };
+        match host.try_call(call) {
+            Ok(()) => {}
+            Err(Refused::Busy) => return reply(HookOutcome::Busy),
+            Err(Refused::Stopped) => return reply(HookOutcome::Stopped),
+        }
+        match timeout(cx.now(), self.deadline, rx.recv(cx)).await {
+            Ok(Ok(answer)) => answer,
+            // The thread stopped with the call queued, or this task was
+            // cancelled: either way no answer is coming.
+            Ok(Err(_)) => reply(HookOutcome::Stopped),
+            Err(_) => {
+                tracing::debug!(%op, deadline_ms = self.deadline.as_millis(), "a hook call timed out");
+                reply(HookOutcome::TimedOut)
+            }
+        }
+    }
+
+    /// Stops the hook thread and joins it within
+    /// [`teapot_lua::hook::STOP_BOUND`], a call in flight or not. Blocks the
+    /// caller for at most that bound; called once, in teardown.
+    pub fn stop(&self) -> StopOutcome {
+        self.host
+            .as_ref()
+            .map_or(StopOutcome::AlreadyStopped, HookHost::stop)
+    }
+}
+
+impl super::Lua {
+    /// The hook state's caller (bn-2zkj): the pipeline stage (bn-39op) and
+    /// the other hooks (bn-2nel) send their calls through it.
+    #[must_use]
+    pub const fn hook(&self) -> &HookCaller {
+        &self.hook
+    }
+}
