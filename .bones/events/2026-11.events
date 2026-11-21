@@ -1971,3 +1971,9 @@
 1795230221827974	teapot-gyf0rt	itc:AQ		item.assign	bn-16am	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:wE5Ts7ntvzQMki4DrGQg43C8_-VU2m3-Qky1ioKzjuk
 1795230363219484	teapot-gyf0rt	itc:AQ		item.move	bn-2dne	{"reason":"Merged c0aa9a5; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:h8B9x2urTTKmPEZ8uDXeye69xogmE7EC8P8DQs9VvMU
 1795230567080500	teapot-gyf0rt	itc:AQ		item.move	bn-1plx	{"reason":"Merged e08f683; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:OkPNd6dXhJExFIv6igvW5LRAlAX_QRGO88WRLbVc6Wg
+1795230583386087	teapot-gyf0rt	itc:AQ		item.move	bn-39op	{"state":"doing"}	blake3:BJW2uA32w2zZGfUeaCQUJpFOoaOnspQxdsdtlXawRhY
+1795230583676877	teapot-gyf0rt	itc:AQ		item.assign	bn-39op	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:wRdmM0dNOUz-yINDjjkiy7iWlPdnTcQmC-RDakZx3yc
+1795230785569923	teapot-gyf0rt	itc:AQ		item.comment	bn-35lx	{"body":"Exit check from bn-11e7 (lead): the scope offer row, the ◇ mark on suggested hosts, accept (S) and dismiss (X, kept in .teapot/tui-scope-offer.json) were tested only in the simulator: drive the real TUI in a PTY with an empty scope and real traffic, at 80x24 and wide, with noise hidden at the same time."}	blake3:_5JslrhV-6Tcd-u1a762upBG-Kvls4rkts5zCUiwdyI
+1795230954588380	teapot-gyf0rt	itc:AQ		item.move	bn-3adi	{"reason":"Merged 38fd92e; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:pnbv3nSbjLPzGICLCrvC20aJQslrJDPh_3-_ME8YtdQ
+1795231198823434	teapot-gyf0rt	itc:AQ		item.move	bn-11e7	{"reason":"Merged 348c863; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:Pe5RAE67vZEQ9GHKap6fU8z_B3av4CVqYU00nRbshT4
+1795231198846999	teapot-gyf0rt	itc:AQ		item.move	bn-fo2a	{"reason":"auto-completed: all children of bn-fo2a are done","state":"done"}	blake3:NkKtzjp9j-T3wIX2lMeF6HEoRsSM7fek-p4feWS4GUE
