@@ -118,6 +118,17 @@ pub const KNOWN_COUNTERS: &[&str] = &[
     "logged_out_responses",
     "session_expired",
     // bn-1lww: single-page section counters.
+    "spa_shell",
+    "spa_script",
+    "spa_api_config",
+    "spa_api_items",
+    "spa_api_item",
+    "spa_api_summary",
+    "spa_api_pulse",
+    "spa_api_lookup",
+    "spa_api_feedback",
+    "spa_delete_account",
+    "spa_offscope_hits",
     // bn-3qy7: checkout and act-then-drop counters (how many times the action
     // really ran).
     "orders_read",

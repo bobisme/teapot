@@ -68,7 +68,7 @@ use std::io;
 
 use serde_json::{Value, json};
 
-use super::{auth, state};
+use super::{auth, spa, state};
 use crate::server::{Conn, Next, Request, Stream};
 
 const JSON: (&str, &str) = ("Content-Type", "application/json");
@@ -323,7 +323,7 @@ pub fn groups() -> Vec<&'static [AppRoute]> {
         // bn-3gfk: login, logout and the authenticated area.
         auth::ROUTES,
         // bn-1lww: the single-page section.
-
+        spa::ROUTES,
         // bn-3qy7: the IDOR, checkout, act-then-drop and the challenge page.
         super::planted::ROUTES,
     ]
@@ -385,6 +385,9 @@ where
     }
 
     // bn-1lww: the single-page section.
+    if let Some(call) = miss.find(req, spa::ROUTES) {
+        return spa::serve(conn, req, &call).await;
+    }
 
     // bn-3qy7: the IDOR, checkout, act-then-drop and the challenge page.
     if let Some(call) = miss.find(req, super::planted::ROUTES) {
