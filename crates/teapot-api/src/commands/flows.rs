@@ -86,7 +86,7 @@ pub struct FlowsListArgs {
     /// help.
     #[serde(default)]
     pub filter: Vec<String>,
-    /// What to order by: `id`, `time`, `size` or `status`.
+    /// What to order by: `id`, `time`, `size` or `status` (flows in flight last).
     #[serde(default)]
     pub sort: SortBy,
     /// `newest` (default) or `oldest` first.
@@ -210,8 +210,12 @@ impl Command for FlowsList {
         .about(
             "Lists the project's flows, newest first, filtered by the filter language \
              (plan 6.4). Pages are cut by a keyset cursor: the `next-page` advice gives \
-             the cursor and the command for the next page, and paging visits every \
-             matching flow once even while flows are being captured. Filters on bodies \
+             the cursor and the command for the next page. Paging by ID (the default) \
+             visits every matching flow once even while flows are being captured. With \
+             `--sort time|size|status`, flows still in flight (live or intercepted) come \
+             last, by ID, in either order: paging lists no flow twice and every flow \
+             that did not end meanwhile once, but a flow that ends while you page moves \
+             to its final place and is missed if the pages already passed it. Filters on bodies \
              and other terms the index cannot answer are checked flow by flow; that \
              work is bounded per call, and when it stops early the reply says so \
              (`scan-stopped`) with the command that continues. Text shows the columns \

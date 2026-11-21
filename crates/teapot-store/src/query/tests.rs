@@ -115,6 +115,13 @@ fn store(tx: &Sender, flow: &Flow) -> FlowId {
         .expect("body");
         send(tx, Record::Body(Box::new(end)));
     }
+    store_rest(tx, id, flow);
+    id
+}
+
+/// The rest of [`store`] after the request: response, WebSocket messages,
+/// annotations and the end. Sent alone, it finishes a flow stored live.
+fn store_rest(tx: &Sender, id: FlowId, flow: &Flow) {
     if let Some(res) = &flow.response {
         send(
             tx,
@@ -189,7 +196,6 @@ fn store(tx: &Sender, flow: &Flow) -> FlowId {
             }),
         ),
     }
-    id
 }
 
 // ---------------------------------------------------------------------------
@@ -1658,6 +1664,10 @@ fn cursors_print_and_parse_back_and_hostile_ones_are_refused() {
 // ---------------------------------------------------------------------------
 // Paging under concurrent capture.
 
+/// Flows arrive and finish while pages are read. No row comes twice in any
+/// sort (flows in flight sort last, so a key that changes moves a row back
+/// past the walk, never ahead of it: bn-16cu, forced in the next test), and
+/// every flow that was final before the walk is listed.
 #[test]
 fn pages_return_every_row_once_while_flows_are_being_captured() {
     let world = world(0x5eed_0005, 80, 20);
@@ -1745,6 +1755,139 @@ fn pages_return_every_row_once_while_flows_are_being_captured() {
     stop.store(true, AtomicOrdering::Relaxed);
     let written = inserter.join().expect("inserter");
     assert!(written > 0);
+}
+
+/// bn-16cu: the race of the test above, forced. Flows stored live (no status,
+/// size or time yet) finish one after each page, so their sort key changes
+/// between pages. Whatever the key and order, a walk lists every row at most
+/// once, and every flow that did not change during the walk (final from the
+/// start, or live to the end) exactly once. By id the walk is exact: every
+/// flow is listed once, finished or not.
+#[test]
+fn a_flow_that_finishes_between_pages_is_listed_at_most_once() {
+    let mut rng = Rng(0x16c0);
+    let mut flows = Vec::new();
+    while flows.len() < 12 {
+        let flow = random_flow(&mut rng);
+        if flow.state == FlowState::Complete
+            && flow.websocket.is_none()
+            && flow.response.as_ref().is_some_and(|r| {
+                r.line.is_some() && r.body.is_some() && r.timing.body_done.is_some()
+            })
+        {
+            flows.push(flow);
+        }
+    }
+    let as_live = |flow: &Flow, state: FlowState| {
+        let mut live = flow.clone();
+        live.response = None;
+        live.annotations = Annotations::default();
+        live.state = state;
+        live
+    };
+    let all = parse("");
+    for sort in [SortKey::Id, SortKey::Time, SortKey::Size, SortKey::Status] {
+        for order in [Order::NewestFirst, Order::OldestFirst] {
+            let (_tmp, dir, acquired) = project();
+            let writer = start_writer(&dir, &acquired);
+            let tx = writer.sender();
+            // Final and live flows interleaved by id; the last two stay live
+            // (one held by an intercept rule) for the whole walk.
+            let mut unchanged = HashSet::new();
+            let mut finishing = Vec::new();
+            for (i, flow) in flows.iter().enumerate() {
+                if i >= 10 {
+                    let state = if i == 10 {
+                        FlowState::Live
+                    } else {
+                        FlowState::Intercepted
+                    };
+                    unchanged.insert(store(&tx, &as_live(flow, state)));
+                } else if i % 2 == 0 {
+                    unchanged.insert(store(&tx, flow));
+                } else {
+                    finishing.push((store(&tx, &as_live(flow, FlowState::Live)), flow));
+                }
+            }
+            committed(&writer);
+            let reader = FlowReader::open(&dir).expect("reader");
+            let what = format!("{sort:?} {order:?}");
+
+            let mut seen = Vec::new();
+            let mut after = None;
+            let mut to_finish = finishing.iter();
+            for _ in 0..100 {
+                let page = reader
+                    .list(
+                        &all,
+                        &ListOptions {
+                            after,
+                            limit: 1,
+                            sort,
+                            order,
+                            ..ListOptions::default()
+                        },
+                    )
+                    .expect("page");
+                seen.extend(page.flows.iter().map(|s| s.id));
+                // A caller that cuts a page itself makes the store's cursor.
+                if let Some(last) = page.flows.last() {
+                    assert_eq!(page.next, Some(last.cursor(sort, order)), "{what}");
+                }
+                if let Some((id, flow)) = to_finish.next() {
+                    store_rest(&tx, *id, flow);
+                    committed(&writer);
+                }
+                match page.next {
+                    Some(next) => after = Some(next),
+                    None => break,
+                }
+            }
+            let unique: HashSet<FlowId> = seen.iter().copied().collect();
+            assert_eq!(
+                unique.len(),
+                seen.len(),
+                "{what}: a row came twice: {seen:?}"
+            );
+            for id in &unchanged {
+                assert!(unique.contains(id), "{what}: {id} missing: {seen:?}");
+            }
+            if sort == SortKey::Id {
+                assert_eq!(unique.len(), flows.len(), "{what}: not exact: {seen:?}");
+            }
+
+            in_flight_come_last(&reader, &all, sort, order, flows.len());
+        }
+    }
+}
+
+/// Flows still in flight come last, whatever the order: the walk reaches them
+/// last, and a key that changes moves a flow only back past the walk, never
+/// ahead of it.
+fn in_flight_come_last(reader: &FlowReader, all: &Filter, sort: SortKey, order: Order, n: usize) {
+    let whole = reader
+        .list(
+            all,
+            &ListOptions {
+                sort,
+                order,
+                ..ListOptions::default()
+            },
+        )
+        .expect("whole list");
+    assert_eq!(whole.flows.len(), n, "{sort:?} {order:?}");
+    if sort != SortKey::Id {
+        let in_flight = |s: &Summary| s.flow_state().is_some_and(|st| !st.is_final());
+        let first = whole
+            .flows
+            .iter()
+            .position(in_flight)
+            .expect("flows in flight");
+        assert!(
+            whole.flows[first..].iter().all(in_flight),
+            "{sort:?} {order:?}: a final flow after one in flight"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

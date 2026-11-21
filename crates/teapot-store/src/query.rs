@@ -50,9 +50,29 @@
 //! first, and paged by keyset ([`Cursor`]), never by offset. Flow ids are given
 //! out in commit order (`crate::record`), so newest-first paging by id is
 //! stable under concurrent capture: new flows have higher ids and never shift
-//! a page. Oldest-first paging returns them at the end. Sorting by time, size
-//! or status is stable for final flows; a live flow's value can still change
-//! between pages.
+//! a page. Oldest-first paging returns them at the end. A walk by id is exact:
+//! every flow that matched for the whole walk is listed once, and none twice.
+//!
+//! Time, size and status are mutable while a flow is in flight (`live` or
+//! `intercepted`: the response head, its body and its end arrive in separate
+//! writer batches) and fixed once it is final. A keyset cursor knows only the
+//! key a row has now, so a row listed under its old key and moved ahead of the
+//! cursor would be listed again (bn-16cu: a live flow without a status, listed
+//! first oldest-first, then given its status). So in these sorts every flow
+//! in flight sorts after every final one, in either order, by id, under one
+//! fixed key ([`SortKey`]): the walk reaches them last, a flow's key changes
+//! once (when it ends), and that change moves it from the end of the walk to
+//! a place before it. The promise for a walk by time, size or status:
+//!
+//! - no row twice;
+//! - every flow that matched for the whole walk and did not end during it
+//!   (final from the start, or still in flight at the end) is listed once;
+//! - a flow that ended during the walk is listed at most once: it is missed
+//!   when it ended before the walk reached it and its final key lies behind
+//!   the cursor. Walk by id for an exact list of everything.
+//!
+//! This rests on the writer never changing a final flow's time, size or
+//! status (the end is the last record of a flow that does).
 //!
 //! # Transactions
 //!
@@ -152,29 +172,54 @@ pub enum Order {
 }
 
 /// What rows are ordered by, before the flow id.
+///
+/// By time, size or status, a final flow without the value sorts lowest, and
+/// a flow still in flight (`live` or `intercepted`) sorts after every final
+/// one in either order, by id: its value can still change, and the end of the
+/// walk is the one place a change cannot move a row ahead of the walk (module
+/// docs, "Order and paging").
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SortKey {
     /// Flow id: arrival order. Stable under concurrent capture.
     #[default]
     Id,
-    /// `time:` (response body end minus request start); flows without one sort
-    /// lowest.
+    /// `time:` (response body end minus request start).
     Time,
-    /// Response body size; flows without one sort lowest.
+    /// Response body size.
     Size,
-    /// Response status; flows without one sort lowest.
+    /// Response status.
     Status,
 }
 
+/// The key of a flow in flight, newest first: below every final key (-1 is
+/// the lowest, a final flow without the value).
+const IN_FLIGHT_NEWEST: i64 = -2;
+/// The key of a flow in flight, oldest first: above every final key.
+const IN_FLIGHT_OLDEST: i64 = i64::MAX;
+
+const fn in_flight_key(order: Order) -> i64 {
+    match order {
+        Order::NewestFirst => IN_FLIGHT_NEWEST,
+        Order::OldestFirst => IN_FLIGHT_OLDEST,
+    }
+}
+
 impl SortKey {
-    /// The SQL key: never NULL, so keyset comparisons are total.
-    const fn sql(self) -> &'static str {
-        match self {
-            Self::Id => "flows.id",
-            Self::Time => "coalesce(flows.duration_ns, -1)",
-            Self::Size => "coalesce(flows.res_size, -1)",
-            Self::Status => "coalesce(flows.status, -1)",
-        }
+    /// The SQL key: never NULL, so keyset comparisons are total. Equal to
+    /// [`Summary::cursor`]'s key for the same row.
+    fn sql(self, order: Order) -> String {
+        let column = match self {
+            Self::Id => return "flows.id".to_owned(),
+            Self::Time => "duration_ns",
+            Self::Size => "res_size",
+            Self::Status => "status",
+        };
+        format!(
+            "(CASE WHEN flows.state IN ('{}', '{}') THEN {} ELSE coalesce(flows.{column}, -1) END)",
+            FlowState::Live.as_str(),
+            FlowState::Intercepted.as_str(),
+            in_flight_key(order),
+        )
     }
 }
 
@@ -377,6 +422,23 @@ impl Summary {
     #[must_use]
     pub fn flow_origin(&self) -> Option<Origin> {
         self.origin.parse().ok()
+    }
+
+    /// The cursor just after this row in a list by `sort` and `order`: the
+    /// key the store sorts it by, for a caller that cuts a page short itself
+    /// (`flows list` asks for one row more than it shows).
+    #[must_use]
+    pub fn cursor(&self, sort: SortKey, order: Order) -> Cursor {
+        let signed = |v: Option<u64>| v.map_or(-1, |v| i64::try_from(v).unwrap_or(i64::MAX));
+        let in_flight = self.flow_state().is_some_and(|s| !s.is_final());
+        let key = match sort {
+            SortKey::Id => self.id.to_rowid().unwrap_or(i64::MAX),
+            _ if in_flight => in_flight_key(order),
+            SortKey::Time => signed(self.time_ns),
+            SortKey::Size => signed(self.res_size),
+            SortKey::Status => self.status.map_or(-1, i64::from),
+        };
+        Cursor { key, id: self.id }
     }
 }
 
@@ -1142,7 +1204,7 @@ fn list_sql(compiled: &CompiledFilter, opts: &ListOptions, access: Access) -> (S
         params.push(v);
         format!("?{}", params.len())
     };
-    let key = opts.sort.sql();
+    let key = opts.sort.sql(opts.order);
     let (cmp, dir) = match opts.order {
         Order::NewestFirst => ("<", "DESC"),
         Order::OldestFirst => (">", "ASC"),
