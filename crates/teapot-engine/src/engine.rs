@@ -451,7 +451,9 @@ pub struct EngineCtx {
     // bn-17hn: a waiting `sessions capture` (`crate::sessions::capture`).
 
     // bn-2de1: the site-map follower's handle and backlog (`crate::discovery`).
-
+    /// The site-map follower (bn-2de1): `proxy status` reads its backlog;
+    /// teardown stops it.
+    pub discovery: Arc<crate::discovery::Discovery>,
     // bn-175c: the challenge matcher in force (`crate::challenge`).
     /// The challenge matcher and `[challenge]` settings (bn-175c), shared by
     /// the classify stage and the replay client; bn-1jao swaps signatures in
@@ -558,6 +560,7 @@ impl EngineCtx {
         health.jobs = Some(jobs);
 
         // bn-2de1: the site-map follower's backlog.
+        health.pending.sitemap_backlog = self.discovery.backlog();
 
         // bn-1752: the macro being recorded, if any.
         health
@@ -1065,6 +1068,12 @@ pub fn run(
     // bn-wef0: load the sessions (`teapot_store::sessions`, `config::sessions`).
 
     // bn-2de1: start the site-map follower behind the writer (`crate::discovery`).
+    let discovery = Arc::new(crate::discovery::Discovery::start(
+        &project,
+        control.lock(),
+        capture.clone(),
+        scope.clone(),
+    ));
 
     // bn-175c: build the challenge matcher from the bundled table and `[challenge]`.
     // Built with the classify stage above; the replay client shares it.
@@ -1133,7 +1142,7 @@ pub fn run(
         // bn-17hn: a waiting `sessions capture`.
 
         // bn-2de1: the site-map follower.
-
+        discovery,
         // bn-175c: the challenge matcher.
         challenges,
         // bn-1752: the macro recording mark.
@@ -1409,6 +1418,7 @@ pub fn run(
                 }
 
                 // bn-2de1: stop the site-map follower (it resumes from its watermark).
+                stop_ctx.discovery.shutdown();
             },
         )
         .await;
