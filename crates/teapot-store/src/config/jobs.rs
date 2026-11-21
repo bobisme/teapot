@@ -1,23 +1,29 @@
 //! The `[jobs]` config section.
 //!
-//! Plan 7.2, 9.1: the defaults of every job's budgets,
+//! Plan 7.2, 9.1, 9.2: the defaults of every job's budgets,
 //! `max-requests` and `max-time`, and `max-refused` (default 1,000): a job
 //! ends with `refused-limit` after that many refusals, which cost no unit
-//! and no request budget (lead decision, notes/m4-plan-fixes.md).
+//! and no request budget (lead decision, notes/m4-plan-fixes.md). The
+//! per-host limits every job shares (bn-32mb, `teapot_engine::jobs::lanes`):
+//! `rate` requests a second and `concurrency` requests at once to one host,
+//! and `max-concurrency` requests at once in all.
 //!
 //! ```toml
 //! [jobs]
 //! max-requests = 10000     # requests one job may send, unless --max-requests says
 //! max-time-secs = 3600     # seconds one job may run, unless --max-time says
 //! max-refused = 1000       # refusals that end a job (refused-limit)
+//! rate = 10                # requests a second to one host, all jobs together
+//! concurrency = 4          # requests at once to one host, all jobs together
+//! max-concurrency = 32     # requests at once, all hosts and jobs together
 //! ```
 //!
 //! The time key has the `-secs` unit suffix every duration key of
 //! `config.toml` has (`proxy.idle-timeout-secs`); the command flag stays
 //! `--max-time`. The engine reads the section at start-up.
 //!
-//! Owner: bn-1woy. Registered in `super::SECTIONS` under its slot. M4,
-//! notes/m4-layout.md.
+//! Owner: bn-1woy; the three limiter keys bn-32mb. Registered in
+//! `super::SECTIONS` under its slot. M4, notes/m4-layout.md.
 
 use std::time::Duration;
 
@@ -38,6 +44,18 @@ pub const MAX_MAX_TIME_SECS: u64 = 604_800;
 pub const DEFAULT_MAX_REFUSED: u64 = 1_000;
 /// The largest `max-refused`.
 pub const MAX_MAX_REFUSED: u64 = 10_000_000;
+/// The default requests a second to one host.
+pub const DEFAULT_RATE: u64 = 10;
+/// The largest `rate`.
+pub const MAX_RATE: u64 = 1_000;
+/// The default requests at once to one host.
+pub const DEFAULT_CONCURRENCY: u64 = 4;
+/// The largest `concurrency`.
+pub const MAX_CONCURRENCY: u64 = 256;
+/// The default requests at once in all.
+pub const DEFAULT_MAX_CONCURRENCY: u64 = 32;
+/// The largest `max-concurrency`.
+pub const MAX_MAX_CONCURRENCY: u64 = 4_096;
 
 /// Section `jobs` as written in `config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +70,15 @@ pub struct Jobs {
     /// Refusals that end a job.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_refused: Option<u64>,
+    /// Requests a second to one host, all jobs together.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate: Option<u64>,
+    /// Requests at once to one host, all jobs together.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub concurrency: Option<u64>,
+    /// Requests at once, all hosts together.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_concurrency: Option<u64>,
 }
 
 /// The `[jobs]` values with defaults applied and ranges checked.
@@ -63,6 +90,12 @@ pub struct JobLimits {
     pub max_time: Duration,
     /// Refusals that end a job.
     pub max_refused: u64,
+    /// Requests a second to one host.
+    pub rate: u32,
+    /// Requests at once to one host.
+    pub concurrency: u32,
+    /// Requests at once in all.
+    pub max_concurrency: u32,
 }
 
 impl Default for JobLimits {
@@ -71,8 +104,16 @@ impl Default for JobLimits {
             max_requests: DEFAULT_MAX_REQUESTS,
             max_time: Duration::from_secs(DEFAULT_MAX_TIME_SECS),
             max_refused: DEFAULT_MAX_REFUSED,
+            rate: small(DEFAULT_RATE),
+            concurrency: small(DEFAULT_CONCURRENCY),
+            max_concurrency: small(DEFAULT_MAX_CONCURRENCY),
         }
     }
+}
+
+/// A checked value that fits (every limiter maximum is far below `u32::MAX`).
+fn small(v: u64) -> u32 {
+    u32::try_from(v).unwrap_or(u32::MAX)
 }
 
 fn ranged(key: &str, value: Option<u64>, default: u64, max: u64) -> Result<u64, String> {
@@ -110,6 +151,19 @@ impl Jobs {
                 DEFAULT_MAX_REFUSED,
                 MAX_MAX_REFUSED,
             )?,
+            rate: small(ranged("rate", self.rate, DEFAULT_RATE, MAX_RATE)?),
+            concurrency: small(ranged(
+                "concurrency",
+                self.concurrency,
+                DEFAULT_CONCURRENCY,
+                MAX_CONCURRENCY,
+            )?),
+            max_concurrency: small(ranged(
+                "max-concurrency",
+                self.max_concurrency,
+                DEFAULT_MAX_CONCURRENCY,
+                MAX_MAX_CONCURRENCY,
+            )?),
         })
     }
 }
@@ -141,6 +195,30 @@ impl Section for Jobs {
             "Refused requests (scope, pass) that end a job with refused-limit; a refusal costs no unit",
         )
         .range(1, MAX_MAX_REFUSED),
+        KeyInfo::new(
+            "jobs.rate",
+            "integer",
+            Some("10"),
+            AtStart,
+            "Requests a second to one host, every job together; a job may ask for less, never more",
+        )
+        .range(1, MAX_RATE),
+        KeyInfo::new(
+            "jobs.concurrency",
+            "integer",
+            Some("4"),
+            AtStart,
+            "Requests at once to one host, every job together; a job may ask for less, never more",
+        )
+        .range(1, MAX_CONCURRENCY),
+        KeyInfo::new(
+            "jobs.max-concurrency",
+            "integer",
+            Some("32"),
+            AtStart,
+            "Requests at once from every job to every host together",
+        )
+        .range(1, MAX_MAX_CONCURRENCY),
     ];
 
     fn check_range(&self) -> Result<(), String> {
@@ -172,21 +250,44 @@ mod tests {
             .expect("resolve");
         assert_eq!(limits, JobLimits::default());
         assert_eq!(limits.max_refused, 1_000);
+        assert_eq!(
+            (limits.rate, limits.concurrency, limits.max_concurrency),
+            (10, 4, 32)
+        );
     }
 
     #[test]
     fn set_keys_apply_and_out_of_range_ones_are_refused() {
-        let limits = load("[jobs]\nmax-requests = 5\nmax-time-secs = 10\nmax-refused = 2\n")
-            .expect("load")
-            .section::<Jobs>()
-            .expect("section")
-            .resolve()
-            .expect("resolve");
+        let limits = load(
+            "[jobs]\nmax-requests = 5\nmax-time-secs = 10\nmax-refused = 2\nrate = 3\nconcurrency = 2\nmax-concurrency = 8\n",
+        )
+        .expect("load")
+        .section::<Jobs>()
+        .expect("section")
+        .resolve()
+        .expect("resolve");
         assert_eq!(limits.max_requests, 5);
         assert_eq!(limits.max_time, Duration::from_secs(10));
         assert_eq!(limits.max_refused, 2);
+        assert_eq!(
+            (limits.rate, limits.concurrency, limits.max_concurrency),
+            (3, 2, 8)
+        );
         let error = load("[jobs]\nmax-refused = 0\n").expect_err("out of range");
         assert!(error.to_string().contains("jobs.max-refused"), "{error}");
+        for bad in [
+            "rate = 0",
+            "rate = 1001",
+            "concurrency = 0",
+            "max-concurrency = 5000",
+        ] {
+            let error = load(&format!("[jobs]\n{bad}\n")).expect_err(bad);
+            let key = bad.split(' ').next().unwrap_or_default();
+            assert!(
+                error.to_string().contains(&format!("jobs.{key}")),
+                "{error}"
+            );
+        }
         assert!(load("[jobs]\nmax-time = 3\n").is_err(), "unknown key");
     }
 }

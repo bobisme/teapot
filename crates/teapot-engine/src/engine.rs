@@ -1104,6 +1104,8 @@ pub fn run(
                 records
             }
         },
+        // bn-32mb: `[challenge] host-limit`, for each job's blocked hosts.
+        challenge_host_limit: installed.challenge.challenges().config().host_limit,
     });
 
     // bn-wef0: load the sessions (`teapot_store::sessions`, `config::sessions`).
