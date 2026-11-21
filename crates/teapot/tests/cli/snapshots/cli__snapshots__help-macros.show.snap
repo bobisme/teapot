@@ -1,0 +1,50 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Show a macro: its steps, what each reads and substitutes, and its references
+
+Usage: teapot macros show [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  The macro: its file name without `.toml`.
+
+Options:
+  -h, --help  Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Shows one macro: the steps in order with method and URL, which steps change state on the target, what each step extracts from its response and substitutes into its request, the references it uses by name (`{{csrf}}`, `{{session.cookie.sid}}`, `{{secret:alice.password}}`), and whether it is verified. A macro that changed since it was verified is `unverified`, and the reason says so. Nothing shown is a credential value: macros hold references only, and a file with a literal value is refused. A file that cannot be read is an error with the reason, line and column, and the fix. Read-only; works with or without a running engine.
+
+Examples:
+  # Read a macro
+  teapot macros show checkout
+
+  # As JSON for an agent
+  teapot macros show checkout --json
+
+Agent workflow:
+  # Find the macro
+  teapot macros list
+
+  # Read it
+  teapot macros show checkout --json
+  {"macro":{"name":"checkout","status":"unverified","verified_at":null,"verified_cleared":false,"reason":"never verified","last_run":null,"step_count":2,"state_changing":[2],"references":["csrf"],"secrets":[],"steps":[{"step":1,"method":"GET","url":"https://shop.test/cart","state_changing":false,...}],"file":"..."},"advice":[...]}
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

@@ -213,6 +213,9 @@ pub const OFFLINE: &[Register<Offline>] = &[
     // bn-yur1: authz compare (needs an engine: no line).
     // bn-10kq: authz matrix.
     // bn-2mm2: macros list|show|remove.
+    Registry::register::<teapot_api::commands::macros::MacrosList>,
+    Registry::register::<teapot_api::commands::macros::MacrosShow>,
+    Registry::register::<teapot_api::commands::macros::MacrosRemove>,
     // bn-1752: macros create --from.
     // bn-211n: macros check.
     // bn-3v8u: macros run (needs an engine: no line).
@@ -349,6 +352,9 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     // bn-yur1: authz compare.
     // bn-10kq: authz matrix.
     // bn-2mm2: macros list|show|remove.
+    Registry::register::<teapot_api::commands::macros::MacrosList>,
+    Registry::register::<teapot_api::commands::macros::MacrosShow>,
+    Registry::register::<teapot_api::commands::macros::MacrosRemove>,
     // bn-1752: macros record|stop|create.
     // bn-211n: macros check.
     // bn-3v8u: macros run.

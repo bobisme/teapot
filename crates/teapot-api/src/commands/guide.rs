@@ -605,7 +605,18 @@ pub const TOPICS: &[Topic] = &[
             // bn-211n: macros check.
 
             // bn-2mm2: macros list|show|remove.
-
+            step(
+                "The project's macros, and which are verified",
+                "teapot macros list",
+            ),
+            step(
+                "One macro: steps, what each reads and substitutes, references",
+                "teapot macros show checkout",
+            ),
+            step(
+                "Delete a macro file (needs --yes off a terminal)",
+                "teapot macros remove checkout --dry-run",
+            ),
             // bn-3v8u: macros run.
 
             // bn-1ocx: macros verify.

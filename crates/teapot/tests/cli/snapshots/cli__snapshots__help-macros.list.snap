@@ -1,0 +1,47 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+List the project's macros and whether each is verified
+
+Usage: teapot macros list [OPTIONS]
+
+Options:
+  -h, --help  Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Lists the macros in .teapot/macros/: name, steps, how many of them change state on the target, `verified` or `unverified` (a macro that was only checked, or changed since it was verified, is unverified wherever it is used), and when it last ran. A file that cannot be read is listed as `broken` with the reason word, line and column, and the command still exits 0: look at the `status` of each row. Macro files can come from someone else's project, so names are escaped, and no credential value is ever shown (a file that holds one is broken). Read-only; works with or without a running engine.
+
+Examples:
+  # What macros are there
+  teapot macros list
+
+  # As JSON for an agent
+  teapot macros list --json
+
+Agent workflow:
+  # List them
+  teapot macros list --json
+  {"macros":[{"name":"checkout","status":"unverified","steps":3,"state_changing":1,"last_run":null,"verified_cleared":false,"reason":null,"line":null,"column":null,"error":null}],"advice":[...]}
+
+  # Read one
+  teapot macros show checkout
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

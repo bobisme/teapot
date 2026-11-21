@@ -1,0 +1,8 @@
+---
+source: crates/teapot/tests/cli/macros.rs
+expression: text
+---
+name      status      steps  state_changing  last_run  error
+checkout  unverified  2      1               -         -
+ping      verified    1      0               -         -
+Next: teapot macros show checkout --project <project>

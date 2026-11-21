@@ -374,6 +374,10 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
     // bn-yur1: authz compare.
     // bn-1752: macros record|stop|create.
     // bn-2mm2: macros remove.
+    (
+        "macros.remove",
+        "deletes a macro file in the project; changes no pass, scope or what the proxy may reach, and the audit log keeps the record",
+    ),
     // bn-3v8u: macros run.
     // bn-1ocx: macros verify.
     // bn-32p3: crawl start|stop.

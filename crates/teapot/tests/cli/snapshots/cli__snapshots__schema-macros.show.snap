@@ -1,0 +1,359 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "MacrosShowArgs": {
+        "description": "Arguments of `teapot macros show`.",
+        "properties": {
+          "name": {
+            "description": "The macro: its file name without `.toml`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/MacrosShowArgs"
+  },
+  "command": "macros show",
+  "destructive": 1,
+  "effect": "read-only",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "description": "The command that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "macros.show",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "MacroShown": {
+        "description": "One macro, as `macros show` prints it.",
+        "properties": {
+          "file": {
+            "description": "The file.",
+            "type": "string"
+          },
+          "last_run": {
+            "description": "When it last ran; null when never, or until `macros run` records it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "The name.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why it is unverified, in words; null when verified.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "references": {
+            "description": "Every reference in the macro, by name, each once, as written in the\nfile: `{{csrf}}`, `{{session.cookie.sid}}`,\n`{{secret:alice.password}}`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "secrets": {
+            "description": "The session secrets the macro refers to, as `<session>.<name>`:\n`macros check` looks them up. Never a value.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "state_changing": {
+            "description": "The steps (from 1) marked state-changing.",
+            "items": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "status": {
+            "description": "`verified` or `unverified`.",
+            "type": "string"
+          },
+          "step_count": {
+            "description": "Steps.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "steps": {
+            "description": "The steps.",
+            "items": {
+              "$ref": "#/$defs/StepView"
+            },
+            "type": "array"
+          },
+          "verified_at": {
+            "description": "When it was verified, as RFC 3339; null when it is not verified.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "verified_cleared": {
+            "description": "The file had `[verified]` and the macro changed since: the mark was\ncleared and the macro is unverified until `macros verify` runs.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "status",
+          "verified_cleared",
+          "step_count",
+          "state_changing",
+          "references",
+          "secrets",
+          "steps",
+          "file"
+        ],
+        "type": "object"
+      },
+      "StepView": {
+        "description": "One step of a macro, as `macros show` prints it.",
+        "properties": {
+          "compute": {
+            "description": "The Lua command that computes values for the step (`orders.sign`),\nor null.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "extracts": {
+            "description": "Values read from the response: `<variable> <- <from> <expression>`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "method": {
+            "description": "The request method.",
+            "type": "string"
+          },
+          "references": {
+            "description": "The references the step uses, by name, in file order, each once.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "state_changing": {
+            "description": "The step changes state on the target.",
+            "type": "boolean"
+          },
+          "step": {
+            "description": "The step, from 1.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "substitutes": {
+            "description": "Values put into the request: `<location> = <value template>`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "url": {
+            "description": "The URL as written, references by name (`{{csrf}}`), never a value.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "step",
+          "method",
+          "url",
+          "state_changing",
+          "extracts",
+          "substitutes",
+          "references"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "macro": {
+        "$ref": "#/$defs/MacroShown"
+      }
+    },
+    "required": [
+      "macro",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Show a macro: its steps, what each reads and substitutes, and its references"
+}
