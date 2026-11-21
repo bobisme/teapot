@@ -1357,3 +1357,63 @@ fn a_live_body_a_piece_ahead_of_its_sent_form_is_not_a_change() {
     ));
     assert!(!same_body(None, &received));
 }
+
+/// bn-35lx (the `kill` watch item): `flows show` reads the flow and then its
+/// bytes, each in its own read transaction, so a live body can grow between
+/// the two. The body shown is cut to what the flow's read saw, so `captured`
+/// and the bytes come from one commit. Here the flow's read saw 3 bytes of a
+/// live body and the bytes' read found 6 (`hello\n`, stored by then).
+#[test]
+fn a_live_body_that_grew_between_the_two_reads_is_shown_as_the_flow_saw_it() {
+    let p = Project::new();
+    let id = p.store(&plain("/drip", 200));
+    let reader = p.reader();
+    let flow = reader.get(id).expect("read").expect("the flow");
+    let response = flow.response.as_ref().expect("response");
+    let mut seen = response.body.clone().expect("a body");
+    seen.completeness = Completeness::Partial;
+    seen.captured_len = 3;
+    let args: FlowsShowArgs =
+        serde_json::from_value(json!({"flow": id.to_string()})).expect("args");
+    let v = body_view(
+        &reader,
+        id,
+        MessageKind::Response,
+        &response.headers,
+        &seen,
+        &args,
+    )
+    .expect("view");
+    assert_eq!(v.text.as_deref(), Some("hel"));
+    assert_eq!((v.info.captured, v.info.shown), (3, 3));
+    assert!(!v.info.whole);
+    assert_eq!(v.info.rest, None, "all of what the flow saw is shown");
+    // A window past what the flow saw is empty, not the newer bytes.
+    let args: FlowsShowArgs =
+        serde_json::from_value(json!({"flow": id.to_string(), "offset": 4})).expect("args");
+    let v = body_view(
+        &reader,
+        id,
+        MessageKind::Response,
+        &response.headers,
+        &seen,
+        &args,
+    )
+    .expect("view");
+    assert_eq!(v.info.shown, 0, "{:?}", v.text);
+    // A body the flow saw whole is shown whole, as before.
+    let whole = response.body.clone().expect("a body");
+    let args: FlowsShowArgs =
+        serde_json::from_value(json!({"flow": id.to_string()})).expect("args");
+    let v = body_view(
+        &reader,
+        id,
+        MessageKind::Response,
+        &response.headers,
+        &whole,
+        &args,
+    )
+    .expect("view");
+    assert_eq!(v.text.as_deref(), Some("hello\n"));
+    assert!(v.info.whole);
+}

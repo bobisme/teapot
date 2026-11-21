@@ -509,7 +509,7 @@ pub const TOPICS: &[Topic] = &[
                 "teapot proxy status --json",
             ),
             step(
-                "The [lua] keys, read when the engine starts, with their defaults: hook-deadline-ms 100 (50 and up), hook-instructions 10000000, memory-mb 256, check-instructions 10000000, check-stuck-after-ms 10000, disable-after-failures 20 (the failures in a row that disable a script)",
+                "The [lua] keys, read when the engine starts, with their defaults: hook-deadline-ms 100 (50 and up), hook-instructions 10000000, memory-mb 256, check-instructions 10000000, check-stuck-after-ms 10000, disable-after-failures 20 (the failures in a row that disable a script). The instruction limit is always on and has a cost: it makes loop-heavy Lua about 2.5 times slower (10 M instructions take about 23 ms, not 9 ms) and adds about 75 ns to each small hook call, and there is no per-script opt-out",
                 "teapot config set lua.disable-after-failures 50",
             ),
             step(

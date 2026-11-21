@@ -100,6 +100,14 @@ impl CommandClient for Engine {
         }
         let args: FlowsListArgs = serde_json::from_value(call.args.clone()).expect("list args");
         self.calls.lock().expect("lock").push(args.clone());
+        // As the engine refuses it (bn-35lx: the count once asked with
+        // limit 0, so the real screen never showed it).
+        if !(1..=1000).contains(&args.limit) {
+            return Err(CommandError::usage(
+                "invalid-arguments",
+                "--limit must be 1 to 1000",
+            ));
+        }
         let text = args.filter.join(" ");
         let hits: Vec<FlowRow> = self
             .rows

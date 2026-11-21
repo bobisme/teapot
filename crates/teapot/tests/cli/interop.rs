@@ -692,10 +692,21 @@ fn an_engine_killed_with_sigkill_leaves_its_browser_and_the_next_launch_sweeps_t
     });
     // The kernel closes a dying process's descriptors in turn, so the pipe
     // is seen closed before the listener is. Release the browser's probe
-    // only once the engine has really exited (gone or a zombie).
+    // only once the engine has really exited: every thread gone or a
+    // zombie (bn-35lx: a zombie leader alone is not enough, its other
+    // threads can still hold the listener. "The dead engine's proxy port
+    // still answers" failed once in 48 runs of the whole binary, 8 at a
+    // time; this is the likely cause, the other being a new engine of
+    // another test bound to the freed port).
     wait_for("the killed engine to exit", || {
-        fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
-            stat.rsplit(") ").next().is_some_and(|r| r.starts_with('Z'))
+        fs::read_dir(format!("/proc/{pid}/task")).map_or(true, |tasks| {
+            tasks.flatten().all(|task| {
+                fs::read_to_string(task.path().join("stat")).map_or(true, |stat| {
+                    stat.rsplit(") ")
+                        .next()
+                        .is_some_and(|r| r.starts_with('Z') || r.starts_with('X'))
+                })
+            })
         })
     });
     fs::write(run.join("engine-gone"), "").expect("engine-gone");

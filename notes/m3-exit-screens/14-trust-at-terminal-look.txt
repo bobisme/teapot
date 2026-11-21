@@ -1,0 +1,15 @@
+Running as unit: vessel-agent-tr1.scope; invocation ID: 76be5a36d21940a988ba5a91924f1d6c
+project script add-debug-header: <scratch>/p/.teapot/scripts/add-debug-header.lua
+  digest 47db1948040d976b41521fc3ae5129325cb55dbcec59377f2e90d5541d26b00b  511 bytes  0 module files  15 lines
+  registers (read from the source, not run): line 4: on request; line 8: on response; line 13: command orders.dump
+  never trusted here. First lines:
+    -- .teapot/scripts/add-debug-header.lua
+    local t = require("teapot")
+
+    t.on("request", { filter = "in:scope method:post" }, function(flow)
+      flow.request.headers:set("X-Debug", "1")
+    end)
+
+    t.on("response", { filter = "type:json" }, function(flow)
+    ... 7 more lines: read the whole file before you trust it
+teapot scripts trust needs a person to confirm it. Type 'scripts trust' to confirm:

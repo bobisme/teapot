@@ -1,0 +1,24 @@
+ teapot p  proxy :18536  intercept on  session -  unbound
+ Flows │ Scripts
+             # Host       Path               St│ Request   Response   Timing   N
+ ◇           1 127.0.0.1  /                 200│#20 GET http://127.0.0.1:18535/v
+ ◇           2 127.0.0.1  /v1/orders.json   200│[as the client sent it]  u: as s
+ ◇           7 127.0.0.1  /v1/orders.json   200│GET http://127.0.0.1:18535/v1/or
+ ◇          10 127.0.0.1  /v1/orders.json   200│ders.json?s=6 HTTP/1.1
+ ◇┌Add to scope──────────────────────────────────────────────────────────────┐
+ ◇│                                                                          │
+ ◇│ Scope is empty. Add what teapot saw?                                     │
+ ◇│                                                                          │
+ ◇│ > 1 Exact origin  http://127.0.0.1:18535                                 │
+  │     teapot scope add http://127.0.0.1:18535                              │
+  │                                                                          │te
+  │ Enter adds   Esc adds nothing                                            │by
+  │                                                                          │
+  └──────────────────────────────────────────────────────────────────────────┘
+                                               │
+                                               │
+                                               │
+ Scope is empty. Add http://127.0.0.1:18535? S opens   X dismisses
+
+                                                    11 hidden (noise) · n shows
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move
