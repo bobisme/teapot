@@ -3,6 +3,8 @@
 
 use std::borrow::Cow;
 
+use rusqlite::OptionalExtension as _;
+
 use teapot_core::flow::{
     BodyHash, Completeness, ConnectionFacts, Delivery, FlowId, FlowState, Headers, Provenance,
 };
@@ -16,6 +18,28 @@ use crate::record::{
     Annotation, AnnotationChange, AuditEvent, BodyChunk, BodyContent, BodyEnd, FlowEnd, FlowStart,
     FlowUpdate, MessageDone, MessageHead, MessageKind, Record, StartLine, WsRecord, to_nanos,
 };
+
+/// The SQL condition "this flow has not ended" (bn-1y28), for the statements
+/// that write a flow's status, sizes, time or state: they change no row when
+/// the flow is final, and [`late_if_unchanged`] turns that into a refusal.
+/// The names are [`FlowState::Live`] and [`FlowState::Intercepted`] (a test
+/// pins them).
+macro_rules! in_flight {
+    () => {
+        "state IN ('live', 'intercepted')"
+    };
+}
+
+/// A statement guarded by `in_flight!` changed no row. The flow exists (a
+/// record that names an unknown flow fails earlier, on a foreign key or on
+/// the message row it updates), so it has ended.
+const fn late_if_unchanged(changed: usize, flow: FlowId, kind: &'static str) -> Result<(), Fault> {
+    if changed == 0 {
+        Err(Fault::Late { kind, flow })
+    } else {
+        Ok(())
+    }
+}
 
 /// Why one record was rejected.
 #[derive(Debug, thiserror::Error)]
@@ -179,6 +203,33 @@ impl<S: BlobSink> Run<S> {
         Ok(())
     }
 
+    /// Refuses (`Fault::Late`) a record of `kind` that would change the
+    /// status, sizes, time or state of `flow` when the flow has ended
+    /// (bn-1y28; module docs, "Final flows"). An unknown flow passes: the
+    /// record's own statement then rejects it.
+    ///
+    /// This is a read. The ordinary path never runs it: the statements that
+    /// already write the flow's row carry `AND state IN ('live',
+    /// 'intercepted')` (`in_flight!`), and only when one of them changes no
+    /// row is this called, to tell an ended flow from an unknown one. Only a
+    /// new streamed body reads first (once per body, not per chunk).
+    fn refuse_if_final(&self, flow: FlowId, kind: &'static str) -> Result<(), Fault> {
+        let state: Option<String> = self
+            .conn
+            .prepare_cached("SELECT state FROM flows WHERE id = ?1")?
+            .query_row([int(flow.0)?], |r| r.get(0))
+            .optional()?;
+        match state {
+            Some(state)
+                if state != FlowState::Live.as_str()
+                    && state != FlowState::Intercepted.as_str() =>
+            {
+                Err(Fault::Late { kind, flow })
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn update(&mut self, update: FlowUpdate) -> Result<(), Fault> {
         if let Some(state) = update.state
             && state.is_final()
@@ -200,7 +251,8 @@ impl<S: BlobSink> Run<S> {
                  port = coalesce(?4, port), connection = coalesce(?5, connection), \
                  server_chain_hash = CASE WHEN ?5 IS NULL THEN server_chain_hash ELSE ?6 END, \
                  provenance = coalesce(?7, provenance), state = coalesce(?8, state), \
-                 host_rev = coalesce(?9, host_rev), websocket = websocket OR ?10 WHERE id = ?1",
+                 host_rev = coalesce(?9, host_rev), websocket = websocket OR ?10 WHERE id = ?1 \
+                 AND (?8 IS NULL OR state IN ('live', 'intercepted'))",
             )?
             .execute((
                 int(update.flow.0)?,
@@ -215,6 +267,9 @@ impl<S: BlobSink> Run<S> {
                 update.websocket,
             ))?;
         if changed == 0 {
+            if update.state.is_some() {
+                self.refuse_if_final(update.flow, "state_update")?;
+            }
             return Err(RecordError::UnknownFlow(update.flow).into());
         }
         if dest.is_some() {
@@ -274,11 +329,13 @@ impl<S: BlobSink> Run<S> {
             MessageKind::Request => {
                 let target = target.map(lossy);
                 let (path, query) = target.as_deref().map_or((None, None), path_and_query);
-                self.conn
-                    .prepare_cached(
+                let changed = self
+                    .conn
+                    .prepare_cached(concat!(
                         "UPDATE flows SET method = ?2, path = ?3, query = ?4, \
-                         req_content_type = ?5 WHERE id = ?1",
-                    )?
+                         req_content_type = ?5 WHERE id = ?1 AND ",
+                        in_flight!()
+                    ))?
                     .execute((
                         flow,
                         method.map(lossy),
@@ -286,15 +343,19 @@ impl<S: BlobSink> Run<S> {
                         query,
                         media_type(&head.headers),
                     ))?;
+                late_if_unchanged(changed, head.flow, "head")?;
                 self.set_duration(flow)?;
                 noise::reclassify(&self.conn, &self.noise, flow)?;
             }
             MessageKind::Response => {
-                self.conn
-                    .prepare_cached(
-                        "UPDATE flows SET status = ?2, res_content_type = ?3 WHERE id = ?1",
-                    )?
+                let changed = self
+                    .conn
+                    .prepare_cached(concat!(
+                        "UPDATE flows SET status = ?2, res_content_type = ?3 WHERE id = ?1 AND ",
+                        in_flight!()
+                    ))?
                     .execute((flow, status, media_type(&head.headers)))?;
+                late_if_unchanged(changed, head.flow, "head")?;
                 noise::reclassify(&self.conn, &self.noise, flow)?;
             }
             MessageKind::RequestSent | MessageKind::ResponseSent => {}
@@ -314,6 +375,11 @@ impl<S: BlobSink> Run<S> {
             )?
             .execute((flow, done.kind.as_str(), to_nanos(done.done_at)))?;
         if changed == 0 {
+            // Either no such open message, or the message of an ended flow
+            // (whose body is stored): the read says which.
+            if done.kind == MessageKind::Response {
+                self.refuse_if_final(done.flow, "message_done")?;
+            }
             return Err(RecordError::NoHead {
                 flow: done.flow,
                 kind: done.kind,
@@ -321,7 +387,7 @@ impl<S: BlobSink> Run<S> {
             .into());
         }
         if done.kind == MessageKind::Response {
-            self.set_duration(flow)?;
+            late_if_unchanged(self.set_duration(flow)?, done.flow, "message_done")?;
         }
         Ok(())
     }
@@ -331,6 +397,11 @@ impl<S: BlobSink> Run<S> {
     /// no byte is still recorded as a body).
     fn chunk(&mut self, chunk: &BodyChunk) -> Result<(), Fault> {
         let key = (chunk.flow, chunk.kind);
+        // A body already open belongs to a flow that has not ended: the end
+        // closes every body of its flow.
+        if chunk.kind.is_received() && !self.pending.contains_key(&key) {
+            self.refuse_if_final(chunk.flow, "body_chunk")?;
+        }
         self.sink.append(key, &chunk.bytes)?;
         self.pending
             .entry(key)
@@ -436,19 +507,34 @@ impl<S: BlobSink> Run<S> {
                 trailers.map(Headers::to_blob),
             ))?;
         if changed == 0 {
+            // No such message: the read tells a body for an ended flow
+            // (refused) from one for a message never begun (rejected).
+            if kind.is_received() {
+                self.refuse_if_final(flow, "body")?;
+            }
             return Err(RecordError::NoHead { flow, kind }.into());
         }
         let size = int(observed)?;
         match kind {
             MessageKind::Request => {
-                self.conn
-                    .prepare_cached("UPDATE flows SET req_size = ?2 WHERE id = ?1")?
+                let changed = self
+                    .conn
+                    .prepare_cached(concat!(
+                        "UPDATE flows SET req_size = ?2 WHERE id = ?1 AND ",
+                        in_flight!()
+                    ))?
                     .execute((flow_id, size))?;
+                late_if_unchanged(changed, flow, "body")?;
             }
             MessageKind::Response => {
-                self.conn
-                    .prepare_cached("UPDATE flows SET res_size = ?2 WHERE id = ?1")?
+                let changed = self
+                    .conn
+                    .prepare_cached(concat!(
+                        "UPDATE flows SET res_size = ?2 WHERE id = ?1 AND ",
+                        in_flight!()
+                    ))?
                     .execute((flow_id, size))?;
+                late_if_unchanged(changed, flow, "body")?;
                 self.set_duration(flow_id)?;
             }
             MessageKind::RequestSent | MessageKind::ResponseSent => {}
@@ -501,10 +587,11 @@ impl<S: BlobSink> Run<S> {
         }
         let changed = self
             .conn
-            .prepare_cached(
+            .prepare_cached(concat!(
                 "UPDATE flows SET state = ?2, ended_at = ?3, error = ?4, \
-                 tunnel_up = ?5, tunnel_down = ?6 WHERE id = ?1",
-            )?
+                 tunnel_up = ?5, tunnel_down = ?6 WHERE id = ?1 AND ",
+                in_flight!()
+            ))?
             .execute((
                 int(end.flow.0)?,
                 end.state.as_str(),
@@ -514,6 +601,7 @@ impl<S: BlobSink> Run<S> {
                 opt_int(end.tunnel.map(|t| t.server_to_client))?,
             ))?;
         if changed == 0 {
+            self.refuse_if_final(end.flow, "end")?;
             return Err(RecordError::UnknownFlow(end.flow).into());
         }
         Ok(())
@@ -524,17 +612,20 @@ impl<S: BlobSink> Run<S> {
     /// request's start, both as received; NULL until the response body ended.
     /// A flow with no request head is timed from `flows.started_at`, as the
     /// query layer (bn-55p) reads it back.
-    fn set_duration(&self, flow: i64) -> Result<(), Fault> {
-        self.conn
-            .prepare_cached(
+    ///
+    /// Returns the rows changed: 0 when the flow has ended (`in_flight!`).
+    fn set_duration(&self, flow: i64) -> Result<usize, Fault> {
+        Ok(self
+            .conn
+            .prepare_cached(concat!(
                 "UPDATE flows SET duration_ns = (SELECT max(r.body_done_at - coalesce(\
                  (SELECT q.started_at FROM messages AS q WHERE q.flow_id = r.flow_id \
                  AND q.kind = 'request'), flows.started_at), 0) FROM messages AS r \
                  WHERE r.flow_id = flows.id AND r.kind = 'response' \
-                 AND r.body_done_at IS NOT NULL) WHERE id = ?1",
-            )?
-            .execute([flow])?;
-        Ok(())
+                 AND r.body_done_at IS NOT NULL) WHERE id = ?1 AND ",
+                in_flight!()
+            ))?
+            .execute([flow])?)
     }
 
     fn websocket(&mut self, ws: WsRecord) -> Result<(), Fault> {
@@ -648,6 +739,21 @@ pub(super) fn wall_now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_in_flight_condition_names_the_states_that_are_not_final() {
+        assert_eq!(
+            in_flight!(),
+            format!(
+                "state IN ('{}', '{}')",
+                FlowState::Live.as_str(),
+                FlowState::Intercepted.as_str()
+            )
+        );
+        for state in [FlowState::Live, FlowState::Intercepted] {
+            assert!(!state.is_final());
+        }
+    }
 
     #[test]
     fn targets_split_like_the_filter_language() {

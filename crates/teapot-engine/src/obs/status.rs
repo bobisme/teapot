@@ -218,6 +218,9 @@ pub struct WriterSnapshot {
     pub committed_batches: u64,
     /// Records rejected on their own.
     pub rejected_records: u64,
+    /// Records refused because they would have changed a flow that had
+    /// already ended (its status, sizes, time or state).
+    pub refused_late_records: u64,
     /// Records discarded because the writer failed.
     pub discarded_records: u64,
     /// Sends that found the queue full (backpressure).
@@ -305,6 +308,7 @@ impl From<&CaptureStatus> for CaptureSnapshot {
                 committed_records: w.committed_records,
                 committed_batches: w.committed_batches,
                 rejected_records: w.rejected_records,
+                refused_late_records: w.refused_late_records,
                 discarded_records: w.discarded_records,
                 full_events: w.full_events,
                 busy_retries: w.busy_retries,

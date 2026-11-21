@@ -1795,6 +1795,7 @@ fn a_flow_that_finishes_between_pages_is_listed_at_most_once() {
             // (one held by an intercept rule) for the whole walk.
             let mut unchanged = HashSet::new();
             let mut finishing = Vec::new();
+            let mut finals = Vec::new();
             for (i, flow) in flows.iter().enumerate() {
                 if i >= 10 {
                     let state = if i == 10 {
@@ -1804,7 +1805,9 @@ fn a_flow_that_finishes_between_pages_is_listed_at_most_once() {
                     };
                     unchanged.insert(store(&tx, &as_live(flow, state)));
                 } else if i % 2 == 0 {
-                    unchanged.insert(store(&tx, flow));
+                    let id = store(&tx, flow);
+                    finals.push((id, flow));
+                    unchanged.insert(id);
                 } else {
                     finishing.push((store(&tx, &as_live(flow, FlowState::Live)), flow));
                 }
@@ -1837,6 +1840,12 @@ fn a_flow_that_finishes_between_pages_is_listed_at_most_once() {
                 if let Some((id, flow)) = to_finish.next() {
                     store_rest(&tx, *id, flow);
                     committed(&writer);
+                    // bn-1y28: a hostile caller keeps writing to flows that
+                    // ended, and the writer refuses it.
+                    for (hit, flow) in finals.iter().chain([&(*id, *flow)]) {
+                        hostile_late(&tx, *hit, flow);
+                    }
+                    committed(&writer);
                 }
                 match page.next {
                     Some(next) => after = Some(next),
@@ -1857,8 +1866,44 @@ fn a_flow_that_finishes_between_pages_is_listed_at_most_once() {
             }
 
             in_flight_come_last(&reader, &all, sort, order, flows.len());
+            assert!(
+                writer.stats().refused_late_records >= 3,
+                "{what}: the hostile records were not refused"
+            );
         }
     }
+}
+
+/// bn-1y28: records that would change a flow that has ended: another status,
+/// another size and end time for the response, and the state set back to
+/// `intercepted`. The writer refuses every one, so the flow's sort key stays
+/// what it was.
+fn hostile_late(tx: &Sender, id: FlowId, flow: &Flow) {
+    let mut response = flow.response.clone().expect("a response");
+    if let Some(line) = response.line.as_mut() {
+        line.status = 599;
+    }
+    send(
+        tx,
+        Record::Head(Box::new(MessageHead::from_response(
+            id,
+            MessageKind::Response,
+            &response,
+        ))),
+    );
+    let late = Body::complete_bytes(vec![b'x'; 70_000]);
+    let end = BodyEnd::from_body(
+        id,
+        MessageKind::Response,
+        &late,
+        Some(OffsetDateTime::UNIX_EPOCH + time::Duration::days(3650)),
+        None,
+    )
+    .expect("body");
+    send(tx, Record::Body(Box::new(end)));
+    let mut update = FlowUpdate::new(id);
+    update.state = Some(FlowState::Intercepted);
+    send(tx, Record::FlowUpdate(Box::new(update)));
 }
 
 /// Flows still in flight come last, whatever the order: the walk reaches them

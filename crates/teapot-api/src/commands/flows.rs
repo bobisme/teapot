@@ -211,6 +211,57 @@ pub struct FlowRow {
     pub noise: teapot_core::noise::NoiseClass,
 }
 
+impl FlowRow {
+    /// True while the flow can still change: `live` or `intercepted`.
+    #[must_use]
+    pub fn in_flight(&self) -> bool {
+        matches!(self.state.as_str(), "live" | "intercepted")
+    }
+
+    /// The row's value for `sort`: the flow ID, status, size in bytes or time
+    /// in milliseconds. `None` for a final flow without the value.
+    fn sort_value(&self, sort: SortBy) -> Option<u64> {
+        match sort {
+            SortBy::Id => Some(self.id),
+            SortBy::Time => self.time_ms,
+            SortBy::Size => self.length,
+            SortBy::Status => self.status.map(u64::from),
+        }
+    }
+}
+
+/// The order of `flows list --sort SORT --order ORDER`, for rows held in
+/// memory (bn-1y28): the TUI's flow table sorts with it, so the two agree.
+///
+/// By id, the IDs. By time, size or status: a flow in flight (`live` or
+/// `intercepted`) comes after every final flow, in either order, by id (its
+/// value can still change); a final flow without the value comes before every
+/// one with it, oldest first, and after them newest first; equal values are
+/// ordered by id. `Newest` is the whole order reversed, except that flows in
+/// flight stay last. The store sorts the same way in SQL
+/// (`teapot_store::query::SortKey`); a test in `teapot-engine` pins the two to
+/// each other.
+#[must_use]
+pub fn compare_rows(sort: SortBy, order: Order, a: &FlowRow, b: &FlowRow) -> std::cmp::Ordering {
+    let ascending = if sort == SortBy::Id {
+        a.id.cmp(&b.id)
+    } else {
+        match (a.in_flight(), b.in_flight()) {
+            (false, true) => return std::cmp::Ordering::Less,
+            (true, false) => return std::cmp::Ordering::Greater,
+            (true, true) => a.id.cmp(&b.id),
+            (false, false) => a
+                .sort_value(sort)
+                .cmp(&b.sort_value(sort))
+                .then(a.id.cmp(&b.id)),
+        }
+    };
+    match order {
+        Order::Oldest => ascending,
+        Order::Newest => ascending.reverse(),
+    }
+}
+
 /// How many flows match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct FlowCount {

@@ -124,8 +124,8 @@ fn a_click_on_the_status_header_sorts_by_status_as_a_number() {
     let screen = sim.screen(LARGE.0, LARGE.1);
     assert_eq!(
         ids(&screen, 7),
-        [3, 5, 4, 1, 6, 2],
-        "descending; ties stay in arrival order"
+        [3, 5, 4, 6, 1, 2],
+        "descending; ties by flow id, highest first, as in flows list (bn-1y28)"
     );
 
     sim.click(x, y);

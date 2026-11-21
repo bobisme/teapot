@@ -442,6 +442,66 @@ fn cursors_page_every_row_once_in_every_order() {
     }
 }
 
+/// bn-1y28: the TUI sorts its rows with `compare_rows`; `flows list` sorts in
+/// SQL (`SortKey::sql`). The two orders are the same for flows in flight, for
+/// missing values and for ties, whatever the sort and the order.
+#[test]
+fn the_tuis_row_order_is_the_order_of_flows_list() {
+    let p = Project::new();
+    for i in 0..24_u16 {
+        let mut f = plain(&format!("/f{i}"), [200, 404, 500][usize::from(i % 3)]);
+        // Sizes and times with ties and gaps.
+        let body = vec![b'x'; usize::from(i % 4) * 10];
+        if let Some(res) = f.response.as_mut() {
+            res.body = (i % 5 != 0).then(|| Body::complete_bytes(body));
+            res.timing.body_done = Some(T0 + time::Duration::milliseconds(i64::from(i % 6) * 20));
+        }
+        match i % 8 {
+            // No response at all: a final flow without status, size or time.
+            0 => {
+                f.response = None;
+                f.state = FlowState::Error;
+            }
+            // In flight with a response that already has every value.
+            1 => f.state = FlowState::Live,
+            _ => {}
+        }
+        p.store(&f);
+    }
+    store_paused(&p, "/paused");
+    let env = p
+        .invoke("flows.list", json!({"limit": 100}))
+        .expect("every row");
+    let rows: Vec<FlowRow> = env
+        .value
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|r| serde_json::from_value(r.clone()).expect("a row"))
+        .collect();
+    assert_eq!(rows.len(), 25);
+    assert!(rows.iter().any(|r| r.state == "intercepted"));
+    for (sort, by) in [
+        ("id", SortBy::Id),
+        ("status", SortBy::Status),
+        ("size", SortBy::Size),
+        ("time", SortBy::Time),
+    ] {
+        for (order, how) in [("newest", Order::Newest), ("oldest", Order::Oldest)] {
+            let env = p
+                .invoke(
+                    "flows.list",
+                    json!({"sort": sort, "order": order, "limit": 100}),
+                )
+                .expect("sorted");
+            let mut sorted = rows.clone();
+            sorted.sort_by(|a, b| teapot_api::commands::flows::compare_rows(by, how, a, b));
+            let want: Vec<u64> = sorted.iter().map(|r| r.id).collect();
+            assert_eq!(ids(&env), want, "{sort} {order}");
+        }
+    }
+}
+
 #[test]
 fn count_and_filters() {
     let p = Project::new();

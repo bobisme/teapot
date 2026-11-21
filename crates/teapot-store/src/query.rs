@@ -71,8 +71,9 @@
 //!   when it ended before the walk reached it and its final key lies behind
 //!   the cursor. Walk by id for an exact list of everything.
 //!
-//! This rests on the writer never changing a final flow's time, size or
-//! status (the end is the last record of a flow that does).
+//! This rests on the writer never changing a final flow's time, size, status
+//! or state: it refuses any record that would (bn-1y28, `crate::writer`,
+//! "Final flows"), whatever a caller sends.
 //!
 //! # Transactions
 //!

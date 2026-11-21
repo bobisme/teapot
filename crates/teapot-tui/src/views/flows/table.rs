@@ -15,8 +15,11 @@
 //! - **Order.** By default rows are in arrival order, newest last, and the
 //!   table follows the tail: the newest row is selected as rows arrive. A
 //!   sort ([`Sort`]) is by a typed key ([`SortKey`]: id, status, size, time,
-//!   host) compared as numbers or text, never as cell text, with ties in
-//!   arrival order. A sorted table keeps an index of sequence numbers: built
+//!   host) compared as numbers or text, never as cell text. Id, status, size
+//!   and time are in the order of `flows list --sort` (bn-1y28,
+//!   `teapot_api::commands::flows::compare_rows`): flows in flight come last
+//!   in either direction, a missing value is lowest, ties go by flow id (host
+//!   ties, by arrival). A sorted table keeps an index of sequence numbers: built
 //!   once (O(n log n)) when the sort or the store's epoch changes, then each
 //!   Dirty sorts only the new rows and merges them in (O(n) worst case, O(k)
 //!   when they sort last), and trims rows the store dropped.
@@ -43,7 +46,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
-use teapot_api::commands::flows::FlowRow;
+use teapot_api::commands::flows::{FlowRow, Order, SortBy, compare_rows};
 
 use crate::bridge::store::{Row, ViewStore};
 use crate::render_backend::list::{ListCell, ListRow, VirtualList, draw_row};
@@ -64,7 +67,8 @@ pub const HEADER: &str = "flows.header";
 pub enum SortKey {
     /// Flow id.
     Id,
-    /// Response status, as a number; no status sorts first.
+    /// Response status, as a number; no status sorts first, and flows in
+    /// flight last.
     Status,
     /// Response body size in bytes.
     Size,
@@ -82,13 +86,27 @@ impl SortKey {
         Self::ALL.iter().position(|k| *k == self).unwrap_or(0)
     }
 
-    fn compare(self, a: &FlowRow, b: &FlowRow) -> Ordering {
+    /// Compares two rows in direction `dir`. Id, status, size and time are
+    /// `flows list`'s own order ([`compare_rows`]: flows in flight last, a
+    /// missing value lowest, ties by flow id; bn-1y28).
+    fn compare(self, dir: Dir, a: &FlowRow, b: &FlowRow) -> Ordering {
+        let order = match dir {
+            Dir::Asc => Order::Oldest,
+            Dir::Desc => Order::Newest,
+        };
+        let listed = |sort| compare_rows(sort, order, a, b);
         match self {
-            Self::Id => a.id.cmp(&b.id),
-            Self::Status => a.status.cmp(&b.status),
-            Self::Size => a.length.cmp(&b.length),
-            Self::Time => a.time_ms.cmp(&b.time_ms),
-            Self::Host => a.host.as_deref().cmp(&b.host.as_deref()),
+            Self::Id => listed(SortBy::Id),
+            Self::Status => listed(SortBy::Status),
+            Self::Size => listed(SortBy::Size),
+            Self::Time => listed(SortBy::Time),
+            Self::Host => {
+                let asc = a.host.as_deref().cmp(&b.host.as_deref());
+                match dir {
+                    Dir::Asc => asc,
+                    Dir::Desc => asc.reverse(),
+                }
+            }
         }
     }
 }
@@ -108,7 +126,7 @@ pub enum Sort {
     /// As the flows arrived, newest last (the default; follows the tail).
     #[default]
     Arrival,
-    /// By a key; ties stay in arrival order.
+    /// By a key; ties by flow id (host: in arrival order).
     By(SortKey, Dir),
 }
 
@@ -151,8 +169,7 @@ impl Sort {
     fn compare(self, (sa, a): (u64, &FlowRow), (sb, b): (u64, &FlowRow)) -> Ordering {
         let by = match self {
             Self::Arrival => Ordering::Equal,
-            Self::By(key, Dir::Asc) => key.compare(a, b),
-            Self::By(key, Dir::Desc) => key.compare(b, a),
+            Self::By(key, dir) => key.compare(dir, a, b),
         };
         by.then(sa.cmp(&sb))
     }
@@ -871,7 +888,7 @@ mod tests {
     }
 
     #[test]
-    fn status_sorts_as_a_number_with_ties_in_arrival_order() {
+    fn status_sorts_as_a_number_with_ties_by_flow_id_as_in_flows_list() {
         let mut store = ViewStore::new(16);
         store.append(
             [(1, 200), (2, 99), (3, 1000), (4, 200), (5, 404)]
@@ -883,7 +900,37 @@ mod tests {
         t.set_sort(&store, Sort::By(SortKey::Status, Dir::Asc));
         assert_eq!(shown(&t, &store), [2, 1, 4, 5, 3]);
         t.set_sort(&store, Sort::By(SortKey::Status, Dir::Desc));
-        assert_eq!(shown(&t, &store), [3, 5, 1, 4, 2]);
+        // `flows list --order newest`: the reverse, ties by id, highest first.
+        assert_eq!(shown(&t, &store), [3, 5, 4, 1, 2]);
+    }
+
+    /// bn-1y28: flows in flight come last in either direction (by id), and a
+    /// missing status is the lowest, as in `flows list`.
+    #[test]
+    fn flows_in_flight_sort_last_in_either_direction() {
+        let flight = |id, state: &str| -> Row {
+            Arc::new(
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "state": state, "started_at": "", "websocket": false,
+                    "status": serde_json::Value::Null,
+                }))
+                .expect("a flow row"),
+            )
+        };
+        let mut store = ViewStore::new(16);
+        store.append(vec![
+            flight(1, "live"),
+            row(2, Some(500)),
+            row(3, None),
+            flight(4, "intercepted"),
+            row(5, Some(200)),
+        ]);
+        let mut t = FlowTable::new();
+        t.sync(&store);
+        t.set_sort(&store, Sort::By(SortKey::Status, Dir::Asc));
+        assert_eq!(shown(&t, &store), [3, 5, 2, 1, 4]);
+        t.set_sort(&store, Sort::By(SortKey::Status, Dir::Desc));
+        assert_eq!(shown(&t, &store), [2, 5, 3, 4, 1]);
     }
 
     #[test]

@@ -21,6 +21,25 @@
 //! logged; the rest of the batch commits. That is a bug in the sender, not
 //! lost capture, and it is never silent.
 //!
+//! # Final flows (bn-1y28)
+//!
+//! A flow is final once its end record has been applied (any state but `live`
+//! and `intercepted`). Paging by time, size or status (`crate::query`) rests on
+//! a final flow's sort key never changing, so whatever a caller sends, the
+//! writer refuses a record that would change a final flow's status, sizes,
+//! time or state: a request or response head, a request or response body (or
+//! its chunks, or its end time), a state update, a second end. The record is
+//! rolled back alone, counted ([`WriterStats::refused_late_records`]) and
+//! logged at warn with the flow ID, once for each kind of record; the rest of
+//! the batch is applied.
+//!
+//! Records that still work after the end, because none of them touches those
+//! four: tags and notes and the session name ([`crate::record::Annotation`]),
+//! WebSocket messages and the WebSocket mark of an upgraded flow, the heads and
+//! bodies of the `request_sent` and `response_sent` messages, and the audit
+//! log. A flow a replay derived from another one is linked by its start, not
+//! by a later record.
+//!
 //! # Live bodies (bn-2xer)
 //!
 //! A streamed body becomes a blob only when it ends: its hash is not known
@@ -345,6 +364,11 @@ pub struct WriterStats {
     pub rejected_records: u64,
     /// Why the last one was rejected.
     pub last_rejection: Option<String>,
+    /// Records refused because they would have changed the status, size, time
+    /// or state of a flow that had already ended (bn-1y28; module docs,
+    /// "Final flows"). A sender bug, counted apart from
+    /// [`WriterStats::rejected_records`].
+    pub refused_late_records: u64,
     /// Records discarded because the writer failed.
     pub discarded_records: u64,
     /// Sends refused because the queue was full (backpressure events).
@@ -412,6 +436,7 @@ impl Shared {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone(),
+            refused_late_records: get(&c.refused_late_records),
             discarded_records: get(&c.discarded_records),
             full_events: get(&c.full),
             busy_retries: get(&c.busy_retries),
@@ -557,6 +582,7 @@ impl Writer {
             uncommitted_bytes: 0,
             guard: supervision.guard,
             noise: supervision.noise,
+            late_logged: std::collections::BTreeSet::new(),
         };
         let guard_shared = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
@@ -784,6 +810,14 @@ pub(crate) enum Fault {
     Busy(rusqlite::Error),
     /// This record does not fit: roll it back alone.
     Reject(String),
+    /// This record would change a flow that has ended (bn-1y28): roll it back
+    /// alone, count it and log it once per kind.
+    Late {
+        /// What kind of record it was.
+        kind: &'static str,
+        /// The flow.
+        flow: teapot_core::flow::FlowId,
+    },
     /// The writer fails.
     Fatal(WriteError),
 }
@@ -827,6 +861,9 @@ impl Fault {
             Self::Fatal(err) => err,
             Self::Busy(err) => WriteError::Sqlite(err),
             Self::Reject(text) => WriteError::Constraint(text),
+            Self::Late { kind, flow } => {
+                WriteError::Constraint(format!("a late {kind} record for flow {flow}"))
+            }
         }
     }
 }
@@ -855,6 +892,8 @@ struct Run<S> {
     guard: Option<Arc<BudgetGuard>>,
     /// Where noise classes come from (bn-272e).
     noise: noise::NoiseSlot,
+    /// Kinds of late record already logged (bn-1y28).
+    late_logged: std::collections::BTreeSet<&'static str>,
 }
 
 impl<S: BlobSink> Run<S> {
@@ -1159,6 +1198,13 @@ impl<S: BlobSink> Run<S> {
                 self.reject(&reason);
                 Ok(false)
             }
+            Err(Fault::Late { kind, flow }) => {
+                self.sink.unstage(staged);
+                self.exec_cached("ROLLBACK TO rec")?;
+                self.exec_cached("RELEASE rec")?;
+                self.refuse_late(kind, flow);
+                Ok(false)
+            }
             Err(fault) => Err(fault.fatal()),
         }
     }
@@ -1182,6 +1228,23 @@ impl<S: BlobSink> Run<S> {
             .last_rejection
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(reason.to_owned());
+    }
+
+    /// Counts a record refused for a flow that had ended; logs the first of
+    /// each kind (with its flow ID), so a flood of them is one line.
+    fn refuse_late(&mut self, kind: &'static str, flow: teapot_core::flow::FlowId) {
+        self.shared
+            .counters
+            .refused_late_records
+            .fetch_add(1, Ordering::Relaxed);
+        if self.late_logged.insert(kind) {
+            tracing::warn!(
+                %flow,
+                kind,
+                "store writer refused a record that would change a flow that has ended \
+                 (later ones of this kind are only counted)"
+            );
+        }
     }
 
     fn apply_queued(&mut self, queued: Queued) -> Result<(), WriteError> {
