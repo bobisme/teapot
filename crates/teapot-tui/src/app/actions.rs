@@ -578,7 +578,19 @@ pub const ACTIONS: &[ActionDef] = &[
     // bn-1904: Scripts view (reload, show the trust command) and the script commands' palette entries.
 
     // bn-2dne: noise toggle in the flow table.
-
+    ActionDef::ui(
+        crate::views::flows::noise::TOGGLE,
+        crate::views::flows::noise::toggle,
+    )
+    .keys(&[(FLOWS, "n")])
+    .hint("noise")
+    .help("Hide or show noise (static assets, telemetry, the browser's own calls)"),
+    ActionDef::ui(
+        crate::views::flows::noise::REFRESH,
+        crate::views::flows::noise::refresh,
+    )
+    .hint("noise")
+    .help("Take in the hidden-noise count a worker read"),
     // bn-11e7: accept or dismiss the scope offer.
 
     // bn-1cq: quit behaviour.

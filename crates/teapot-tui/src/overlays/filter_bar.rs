@@ -430,6 +430,16 @@ pub fn refresh(app: &mut App) -> Cmd<Msg> {
     Cmd::Batch(cmds)
 }
 
+/// Runs the filter in force again, for the current noise choice (bn-2dne).
+pub fn rerun(app: &mut App) -> Cmd<Msg> {
+    {
+        let mut s = app.filter.state.borrow_mut();
+        let text = s.current_text().to_owned();
+        s.wanted = Some(text);
+    }
+    refresh(app)
+}
+
 /// Makes `text` the filter in force, as if typed into the bar and kept: for
 /// `:flows list <filter>` (bn-fh0). The text goes into the bar's history.
 ///
@@ -558,6 +568,7 @@ fn start_query(app: &App, text: String) -> Cmd<Msg> {
         generation,
         text,
         filter,
+        hide_noise: app.noise().hiding(),
     };
     Cmd::task(move || {
         job.run();
@@ -588,6 +599,8 @@ struct Job {
     generation: u64,
     text: String,
     filter: Filter,
+    /// Noise is hidden beneath `text` (bn-2dne).
+    hide_noise: bool,
 }
 
 impl Job {
@@ -608,12 +621,12 @@ impl Job {
         lock(&self.inbox).outcome = Some(outcome);
     }
 
+    /// The filter terms to ask for: the text with noise hidden beneath it
+    /// when that is on (bn-2dne).
     fn terms(&self) -> Vec<String> {
-        if self.text.trim().is_empty() {
-            Vec::new()
-        } else {
-            vec![self.text.clone()]
-        }
+        crate::views::flows::noise::effective(&self.text, self.hide_noise)
+            .into_iter()
+            .collect()
     }
 
     fn call(&self, args: &FlowsListArgs) -> Result<Envelope, CommandError> {
@@ -1036,6 +1049,7 @@ mod tests {
             generation: 1,
             text: "host:a".into(),
             filter: Filter::parse("host:a").expect("parses"),
+            hide_noise: false,
         };
         job.run();
         let outcome = lock(&inbox).outcome.take().expect("an outcome");

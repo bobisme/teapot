@@ -405,7 +405,14 @@ fn run_inner(args: &TuiArgs, env: &Env, stderr: &mut dyn Write) -> Result<(), Co
         let _ = log_sink::install_buffer_only(&buffer, render_backend::Level::Info);
     }
     let (bridge, feed) = Bridge::new(DEFAULT_CAPACITY);
-    let attachment = Attachment::start(reached.endpoint.clone(), feed)?;
+    // bn-2dne: the flow stream starts under the project's noise choice, so
+    // the first load never holds the noise that is hidden.
+    let noise_file = dir.store().join(teapot_tui::views::flows::noise::FILE_NAME);
+    let first_filter = teapot_tui::views::flows::noise::effective(
+        "",
+        teapot_tui::views::flows::noise::stored_choice(&noise_file).unwrap_or(true),
+    );
+    let attachment = Attachment::start_with(reached.endpoint.clone(), feed, first_filter)?;
     let client = SharedClient::new(attachment.command_client());
     let answer = QuitHandle::new();
     watch_signals(&answer)?;
@@ -415,6 +422,8 @@ fn run_inner(args: &TuiArgs, env: &Env, stderr: &mut dyn Write) -> Result<(), Co
         .with_client(client.clone())
         .with_filter_values(CommandValues::new(client))
         .with_selection(attachment.selection())
+        // bn-2dne: the noise choice is kept per project; before the tail filter.
+        .with_noise_file(noise_file)
         .with_tail_filter(attachment.tail_filter());
     app = if reached.engine.is_some() {
         // The engine is ours: quitting asks what to do with it (bn-1cq).

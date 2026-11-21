@@ -1,9 +1,447 @@
 //! Noise hidden by default in the flow table (plan 4; bn-2dne).
 //!
-//! `noise:none` applied beneath the user's filter (off when the user's own filter names
-//! `noise:`), one key toggles, the choice kept per project, and "N hidden
-//! (noise)" with the key in the status bar.
+//! The table shows `noise:none` beneath the user's own filter, so static
+//! assets, telemetry and the browser's own calls are captured but not listed.
+//! One key (`n`, action `flows.noise`) turns the hiding off and on. The
+//! status line shows how many flows are hidden, and the key.
 //!
-//! Owner: bn-2dne. One line in `views/flows/table.rs` where the table's
-//! filter is built, and the count in the shell's status line, named in its
-//! report.
+//! - **Where the hiding is.** [`effective`] turns the user's filter text into
+//!   the text the engine is asked for: `noise:none (<user filter>)`. The
+//!   filter bar's query (`overlays::filter_bar`) and the flow stream
+//!   (`app::attach::App::follow_filter`) both ask through it, so the rows,
+//!   the counts and the rows that arrive later agree. The CLI hides nothing.
+//! - **The user's filter wins.** When the user's own filter names noise
+//!   (`noise:` or `is:noise`, in any form, also negated), the hiding is off
+//!   for that filter: the person said what they want.
+//! - **The hidden count** is one `flows list --count` of `is:noise (<user
+//!   filter>)`: the flows the hiding keeps out. Flows hidden never reach the
+//!   store, so no event says one arrived. The count is read again on a toggle,
+//!   when the filter in force changes and every [`POLL_EVERY`] on the tick, so
+//!   it follows flows that stream in. A reply for a filter that is no longer
+//!   in force is dropped.
+//! - **Kept per project.** The choice is written to a small file in the
+//!   project directory ([`App::with_noise_file`]); a file that is missing or
+//!   unreadable means the default (hidden).
+//!
+//! Owner: bn-2dne.
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use serde_json::json;
+use teapot_api::commands::flows::{FlowCount, FlowsListArgs};
+
+use crate::app::actions::{ActionId, FLOWS};
+use crate::app::client::Call;
+use crate::app::{App, Msg};
+use crate::render_backend::{Cmd, Role, Surface};
+use crate::shell::toasts::Level;
+
+/// The action the key runs.
+pub const TOGGLE: ActionId = "flows.noise";
+/// The action that takes in a finished count.
+pub const REFRESH: ActionId = "flows.noise-refresh";
+
+/// How often the tick reads the hidden count again.
+pub const POLL_EVERY: Duration = Duration::from_secs(2);
+
+/// The file in the project directory that keeps the choice.
+pub const FILE_NAME: &str = "tui-noise.json";
+
+/// The key when the keymap has none for the toggle.
+const DEFAULT_KEY: &str = "n";
+
+/// Whether `user`'s own filter says anything about noise.
+#[must_use]
+pub fn names_noise(user: &str) -> bool {
+    let lower = user.to_ascii_lowercase();
+    lower.contains("noise:") || lower.contains("is:noise")
+}
+
+/// The filter text to ask the engine for: `user` with noise hidden beneath it
+/// when `hide` is set and `user` does not name noise. `None` means every flow.
+#[must_use]
+pub fn effective(user: &str, hide: bool) -> Option<String> {
+    if user.trim().is_empty() {
+        return hide.then(|| "noise:none".to_owned());
+    }
+    if !hide || names_noise(user) {
+        return Some(user.to_owned());
+    }
+    Some(format!("noise:none ({})", user.trim()))
+}
+
+/// The hidden count one worker read, and what it was a count of.
+#[derive(Debug)]
+struct Counted {
+    user: String,
+    result: Result<FlowCount, String>,
+}
+
+#[derive(Debug)]
+struct State {
+    /// Noise is hidden (the choice; the default).
+    hide: bool,
+    /// Flows the hiding keeps out of the table, as last counted.
+    hidden: Option<FlowCount>,
+    /// The user filter the count in `hidden` is for.
+    counted_for: Option<String>,
+    /// The filter generation the last count was started for.
+    generation: u64,
+    since_poll: Option<Duration>,
+    poll_every: Duration,
+    counting: bool,
+    again: bool,
+    file: Option<PathBuf>,
+    failure: Option<String>,
+    inbox: Arc<Mutex<Vec<Counted>>>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            hide: true,
+            hidden: None,
+            counted_for: None,
+            generation: 0,
+            since_poll: None,
+            poll_every: POLL_EVERY,
+            counting: false,
+            again: false,
+            file: None,
+            failure: None,
+            inbox: Arc::default(),
+        }
+    }
+}
+
+/// The app's noise state: shared cell, UI thread only.
+#[derive(Debug, Clone, Default)]
+pub struct NoiseHandle(Rc<RefCell<State>>);
+
+impl NoiseHandle {
+    /// Whether noise is hidden (the choice, whatever the user's filter says).
+    #[must_use]
+    pub fn hiding(&self) -> bool {
+        self.0.borrow().hide
+    }
+
+    /// The hidden count as last read; `None` before the first.
+    #[must_use]
+    pub fn hidden(&self) -> Option<u64> {
+        self.0.borrow().hidden.map(|c| c.matched)
+    }
+
+    fn save(&self) -> Result<(), String> {
+        let s = self.0.borrow();
+        let Some(path) = &s.file else { return Ok(()) };
+        write_file(path, s.hide)
+    }
+}
+
+/// What the project's file says: `Some(true)` for hidden, `Some(false)` for
+/// shown, `None` when there is no usable file (the default is hidden).
+#[must_use]
+pub fn stored_choice(path: &Path) -> Option<bool> {
+    read_file(path)
+}
+
+fn read_file(path: &Path) -> Option<bool> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<serde_json::Value>(&text)
+        .ok()?
+        .get("hide")?
+        .as_bool()
+}
+
+/// Writes the choice atomically (a temporary file, then a rename), mode 0600
+/// like everything in the project directory.
+fn write_file(path: &Path, hide: bool) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let text = json!({ "hide": hide }).to_string();
+    let tmp = path.with_extension("json.tmp");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    file.write_all(text.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl App {
+    /// Keeps the noise choice in `path` (the project directory's
+    /// [`FILE_NAME`]) and starts from what is there. Call it before
+    /// [`App::with_tail_filter`], so the flow stream starts with the choice.
+    #[must_use]
+    pub fn with_noise_file(self, path: PathBuf) -> Self {
+        {
+            let mut s = self.noise.0.borrow_mut();
+            if let Some(hide) = read_file(&path) {
+                s.hide = hide;
+            }
+            s.file = Some(path);
+        }
+        self
+    }
+
+    /// Starts with noise hidden or shown (the default is hidden), before the
+    /// project's file, if any, says otherwise.
+    #[must_use]
+    pub fn with_noise_hidden(self, hide: bool) -> Self {
+        self.noise.0.borrow_mut().hide = hide;
+        self
+    }
+
+    /// The noise state: whether it is hidden and how many flows that hides.
+    #[must_use]
+    pub const fn noise(&self) -> &NoiseHandle {
+        &self.noise
+    }
+
+    /// The filter text the flow table follows: the filter bar's applied text
+    /// with the noise hiding beneath it.
+    #[must_use]
+    pub fn effective_filter(&self) -> Option<String> {
+        effective(&self.user_filter(), self.noise.hiding())
+    }
+
+    fn user_filter(&self) -> String {
+        self.filter().applied().map_or_default(|a| a.text)
+    }
+}
+
+/// Sets the period of the count's fallback read (default [`POLL_EVERY`]); a
+/// test sets it to zero so each tick reads.
+pub fn set_poll_every(app: &App, every: Duration) {
+    app.noise.0.borrow_mut().poll_every = every;
+}
+
+/// `n`: hides or shows noise, reloads the table and counts again.
+pub fn toggle(app: &mut App) -> Cmd<Msg> {
+    let hide = {
+        let mut s = app.noise.0.borrow_mut();
+        s.hide = !s.hide;
+        s.hidden = None;
+        s.counted_for = None;
+        s.hide
+    };
+    if let Err(e) = app.noise.save() {
+        tracing::warn!("noise choice not saved: {e}");
+        app.toast(Level::Error, &format!("noise choice not saved: {e}"));
+    }
+    if hide && names_noise(&app.user_filter()) {
+        app.toast(
+            Level::Info,
+            "your filter names noise, so it decides; hiding applies to other filters",
+        );
+    }
+    let rerun = crate::overlays::filter_bar::rerun(app);
+    Cmd::Batch(vec![rerun, start_count(app)])
+}
+
+/// Reads the hidden count, unless the hiding is off or the user's filter
+/// decides (then there is nothing hidden to count), or one read runs (then one
+/// more follows it).
+fn start_count(app: &App) -> Cmd<Msg> {
+    let user = app.user_filter();
+    let Some(client) = app.client.clone() else {
+        return Cmd::None;
+    };
+    let mut s = app.noise.0.borrow_mut();
+    s.since_poll = Some(Duration::ZERO);
+    s.generation = app.filter().generation();
+    if !s.hide || names_noise(&user) {
+        s.hidden = None;
+        s.counted_for = None;
+        return Cmd::None;
+    }
+    if s.counting {
+        s.again = true;
+        return Cmd::None;
+    }
+    s.counting = true;
+    let inbox = Arc::clone(&s.inbox);
+    drop(s);
+    Cmd::task(move || {
+        let text = user.trim();
+        let query = if text.is_empty() {
+            "is:noise".to_owned()
+        } else {
+            format!("is:noise ({text})")
+        };
+        let args = FlowsListArgs {
+            filter: vec![query],
+            count: true,
+            ..FlowsListArgs::default()
+        };
+        let result = serde_json::to_value(&args)
+            .map_err(|e| e.to_string())
+            .and_then(|args| {
+                client
+                    .call(&Call::new("flows.list", args))
+                    .map_err(|e| e.message().to_owned())
+            })
+            .and_then(|envelope| {
+                serde_json::from_value::<FlowCount>(envelope.value).map_err(|e| e.to_string())
+            });
+        lock(&inbox).push(Counted {
+            user: user.clone(),
+            result,
+        });
+        Msg::Action(REFRESH)
+    })
+}
+
+/// [`REFRESH`]: takes in the counts the worker finished.
+pub fn refresh(app: &mut App) -> Cmd<Msg> {
+    let arrived: Vec<Counted> = {
+        let s = app.noise.0.borrow();
+        std::mem::take(&mut *lock(&s.inbox))
+    };
+    let user = app.user_filter();
+    let again = {
+        let mut s = app.noise.0.borrow_mut();
+        s.counting = false;
+        for counted in arrived {
+            // A count for a filter that is no longer in force says nothing.
+            if counted.user != user {
+                s.again = true;
+                continue;
+            }
+            match counted.result {
+                Ok(count) => {
+                    s.hidden = Some(count);
+                    s.counted_for = Some(counted.user);
+                    s.failure = None;
+                }
+                Err(e) => s.failure = Some(e),
+            }
+        }
+        std::mem::take(&mut s.again)
+    };
+    if again { start_count(app) } else { Cmd::None }
+}
+
+/// After every message: a newly applied filter needs its own hidden count.
+pub(crate) fn after_update(app: &App) -> Cmd<Msg> {
+    let changed = app.noise.0.borrow().generation != app.filter().generation();
+    if changed { start_count(app) } else { Cmd::None }
+}
+
+/// The tick: the first one counts, then every [`POLL_EVERY`].
+pub(crate) fn on_tick(app: &App, dt: Duration) -> Cmd<Msg> {
+    let due = {
+        let mut s = app.noise.0.borrow_mut();
+        match s.since_poll {
+            None => true,
+            Some(since) => {
+                let since = since.saturating_add(dt);
+                s.since_poll = Some(since);
+                since >= s.poll_every && !s.counting
+            }
+        }
+    };
+    if due { start_count(app) } else { Cmd::None }
+}
+
+/// `1234567` as `1,234,567`.
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The key the toggle has now, for the status line.
+fn key_label(app: &App) -> String {
+    app.keymap()
+        .footer(&[FLOWS])
+        .into_iter()
+        .find(|k| k.hint == "noise")
+        .map_or_else(|| DEFAULT_KEY.to_owned(), |k| k.chord)
+}
+
+/// What the status line says about noise, with its look.
+#[must_use]
+pub fn status_text(app: &App) -> Option<(Role, String)> {
+    let key = key_label(app);
+    let user = app.user_filter();
+    let s = app.noise.0.borrow();
+    if names_noise(&user) {
+        return Some((Role::Muted, format!("noise: your filter decides ({key})")));
+    }
+    if !s.hide {
+        return Some((Role::Warning, format!("noise shown · {key} hides it")));
+    }
+    let hidden = s.hidden?;
+    let more = if hidden.complete { "" } else { "+" };
+    let n = grouped(hidden.matched);
+    Some((
+        if hidden.matched == 0 {
+            Role::Muted
+        } else {
+            Role::Accent
+        },
+        format!("{n}{more} hidden (noise) · {key} shows"),
+    ))
+}
+
+/// Draws the noise line at the right of the status line `area`.
+pub fn draw(app: &App, surface: &mut Surface<'_, '_>, area: crate::render_backend::Rect) {
+    let Some((role, text)) = status_text(app) else {
+        return;
+    };
+    let text = format!("{text} ");
+    let width = u16::try_from(text.chars().count()).unwrap_or(u16::MAX);
+    let x = area.right().saturating_sub(width).max(area.x);
+    surface.print(x, area.y, &text, role.style());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hiding_goes_beneath_the_users_filter() {
+        assert_eq!(effective("", true).as_deref(), Some("noise:none"));
+        assert_eq!(effective("  ", true).as_deref(), Some("noise:none"));
+        assert_eq!(
+            effective("host:a or host:b", true).as_deref(),
+            Some("noise:none (host:a or host:b)")
+        );
+        assert_eq!(effective("", false), None);
+        assert_eq!(effective("host:a", false).as_deref(), Some("host:a"));
+    }
+
+    #[test]
+    fn a_filter_that_names_noise_turns_the_hiding_off() {
+        for text in [
+            "noise:any",
+            "is:noise",
+            "-is:noise",
+            "not NOISE:static host:a",
+        ] {
+            assert!(names_noise(text), "{text}");
+            assert_eq!(effective(text, true).as_deref(), Some(text));
+        }
+        assert!(!names_noise("host:noisy.example"));
+    }
+}

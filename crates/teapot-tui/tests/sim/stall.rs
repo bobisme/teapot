@@ -521,7 +521,12 @@ impl Drop for WriteLock {
 /// The TUI as `teapot tui` builds it on an engine it attaches to.
 fn tui(engine: &Engine) -> (Simulator<App>, Attachment) {
     let (bridge, feed) = Bridge::new(20_000);
-    let attachment = Attachment::start(engine.endpoint(), feed).expect("attach");
+    let attachment = Attachment::start_with(
+        engine.endpoint(),
+        feed,
+        teapot_tui::views::flows::noise::effective("", true),
+    )
+    .expect("attach");
     let app = App::new(LogBuffer::default())
         .with_keymap(Keymap::defaults(teapot_tui::app::actions::ACTIONS))
         .with_bridge(bridge)

@@ -1,0 +1,24 @@
+ teapot  proxy offline  intercept -  session -
+ Flows
+             # Host       Path               St│ Request   Response   Timing   N
+             1 app.test   /p/1              200│#4 GET ?://app.test/p/4 → 200
+             4 app.test   /p/4              200│Not loaded: flows.list only
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+
+                                                     3 hidden (noise) · n shows
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move

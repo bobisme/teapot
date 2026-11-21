@@ -105,8 +105,8 @@ pub struct App {
     // M3 (notes/m3-layout.md): one field per bone, under its own slot.
     // bn-1904: the Scripts view and the script commands the palette lists.
 
-    // bn-2dne: noise shown or hidden (kept per project).
-
+    // bn-2dne: noise shown or hidden (kept per project) and how many are hidden.
+    pub(crate) noise: crate::views::flows::noise::NoiseHandle,
     // bn-11e7: the scope offer and the hosts dismissed.
 }
 
@@ -157,7 +157,7 @@ impl App {
             // bn-1904.
 
             // bn-2dne.
-
+            noise: crate::views::flows::noise::NoiseHandle::default(),
             // bn-11e7.
         }
     }
@@ -358,7 +358,9 @@ impl App {
                 let shell = self.tick_shell(dt);
                 // bn-317: read the intercept queue on attach and now and then.
                 let intercept = crate::overlays::intercept::on_tick(self, dt);
-                return Cmd::Batch(vec![shell, intercept]);
+                // bn-2dne: the hidden-noise count follows flows that stream in.
+                let noise = crate::views::flows::noise::on_tick(self, dt);
+                return Cmd::Batch(vec![shell, intercept, noise]);
             }
 
             Event::Dirty => {
@@ -421,7 +423,9 @@ impl Model for App {
         };
         // bn-1nb: a newly applied filter restarts `flows tail`.
         self.follow_filter();
-        cmd
+        // bn-2dne: a newly applied filter needs its own hidden count.
+        let noise = crate::views::flows::noise::after_update(self);
+        Cmd::Batch(vec![cmd, noise])
     }
 
     fn view(&self, surface: &mut Surface<'_, '_>) {
@@ -430,6 +434,8 @@ impl Model for App {
         let areas = crate::shell::Areas::of(surface.area(), self.shell.pass().has_row());
         let keys = self.keymap.footer(&[self.shell.context()]);
         self.shell.draw_frame(surface, &areas, &keys);
+        // bn-2dne: "N hidden (noise)" and its key, right of the status line.
+        crate::views::flows::noise::draw(self, surface, areas.status);
 
         // bn-13v: the filter line (the open bar draws itself as an overlay).
         self.filter.draw(surface, areas.filter);
