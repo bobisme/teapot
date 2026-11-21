@@ -496,6 +496,8 @@ impl super::Lua {
         // bn-30oe: new counters for the new set; a disabled script runs again
         // (bn-240q: not after a replacement, which keeps every record).
         self.count_anew(&set, keep_previous);
+        // bn-17me: the refusals counted under the old set are written.
+        self.refusals.flush_all();
         log_set(&set);
         if let Some(bus) = bus {
             bus.publish_engine(EngineEvent::ScriptsChanged {
@@ -685,6 +687,8 @@ impl super::Lua {
         // bn-30oe: the other scripts keep their counters in the new generation.
         self.health
             .carry(generation, set.running.iter().map(|id| id.name.as_str()));
+        // bn-17me: the disabled scripts' refusals counted are written.
+        self.refusals.flush_all();
         for (name, changed) in names {
             let reason = super::trust::untrusted_message(name, *changed);
             tracing::warn!(script = %name.escape_debug(), "a running project script was disabled: {reason}");

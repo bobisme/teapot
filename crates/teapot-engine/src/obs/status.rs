@@ -87,6 +87,10 @@ pub struct HealthSnapshot {
     /// timeouts, busy, p95 round trip, and which scripts are disabled; set
     /// by the engine, `None` in a bare snapshot.
     pub scripts: Option<crate::lua::health::HealthReport>,
+    /// Script sends the pass or the scope refused (bn-17me): the total
+    /// since the engine started, the audit rows written for them, and the
+    /// counts not written yet; set by the engine, `None` in a bare snapshot.
+    pub script_refusals: Option<crate::lua::refusals::RefusalsStatus>,
 }
 
 /// Numbers whose source is not built yet; each is `null` until its bone
@@ -370,6 +374,7 @@ impl HealthSnapshot {
             gate: None,
             scripts_following: Vec::new(),
             scripts: None,
+            script_refusals: None,
         }
     }
 }

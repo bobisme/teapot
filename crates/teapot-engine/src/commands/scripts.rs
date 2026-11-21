@@ -40,6 +40,7 @@ use crate::lua::health::{self, HealthReport, ScriptHealth};
 use crate::lua::loader::{
     LoadError, ScriptDirs, ScriptEntry, ScriptSet, ScriptStatus, TrustCheck, off_worker,
 };
+use crate::lua::refusals::Refusals;
 use crate::lua::trust::{Verdict, open_nonblocking, untrusted_message};
 
 /// The most rows `scripts list` returns; scripts are files in two
@@ -112,6 +113,34 @@ fn blank(id: &ScriptId, state: &str, generation: Option<u64>) -> ScriptRow {
         p95_us: None,
         consecutive_failures: 0,
         last_failure: None,
+        refused_sends: 0,
+        last_refused_send: None,
+    }
+}
+
+/// Puts each script's refused sends in its row (bn-17me): the count, the
+/// last one, and that one in the note (the text table has no column for it).
+fn with_refusals(rows: &mut [ScriptRow], refusals: &Refusals) {
+    // An overridden row shares its name with the script that ran instead.
+    for row in rows.iter_mut().filter(|r| r.state != state::OVERRIDDEN) {
+        let Some(refused) = refusals.of_script(&row.name) else {
+            continue;
+        };
+        row.refused_sends = refused.refused;
+        let Some(last) = refused.last else {
+            continue;
+        };
+        let text = format!("{} to {} at {}", last.reason, last.destination, last.at);
+        let note = format!(
+            "{} refused send{}, the last {text}",
+            refused.refused,
+            if refused.refused == 1 { "" } else { "s" }
+        );
+        row.note = Some(match row.note.take() {
+            Some(before) => format!("{before}; {note}"),
+            None => note,
+        });
+        row.last_refused_send = Some(text);
     }
 }
 
@@ -365,6 +394,8 @@ fn list_engine(ctx: &EngineCtx) -> Reply<Vec<ScriptRow>> {
     let set = ctx.lua.scripts();
     let report = ctx.lua.health().report();
     let mut rows = rows_of(&set, &report);
+    // bn-17me: the sends the pass or the scope refused.
+    with_refusals(&mut rows, ctx.lua.refusals());
     // bn-1s43: the scripts the engine follows (`scripts trust --follow`).
     super::scripts_trust::mark_followed(ctx, &mut rows);
     let flag = super::projects::project_flag(ctx);
@@ -524,7 +555,9 @@ impl Handler<EngineCtx> for ScriptsReload {
             .reload_scripts(&cx, Some(&ctx.bus))
             .await
             .map_err(|e| load_error(&e))?;
-        let all = rows_of(&set, &ctx.lua.health().report());
+        let mut all = rows_of(&set, &ctx.lua.health().report());
+        // bn-17me: the sends the pass or the scope refused.
+        with_refusals(&mut all, ctx.lua.refusals());
         let (running, failed, untrusted) = counts(&all);
         let rows: Vec<ScriptRow> = match &args.name {
             None => all,

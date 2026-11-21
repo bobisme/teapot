@@ -440,6 +440,8 @@ pub async fn watch(cx: &Cx, engine: Weak<EngineCtx>) {
             return;
         };
         let bus = engine.bus.clone();
+        // bn-17me: repeats of refused script sends whose period is over.
+        engine.lua.refusals().flush_due();
         // bn-1s43: a followed file's saved change is loaded first, so the
         // look below does not disable it.
         engine.lua.follow_tick(cx, &engine).await;

@@ -105,6 +105,16 @@ pub struct ScriptRow {
     /// script it is the failure that disabled it.
     #[serde(default)]
     pub last_failure: Option<String>,
+    /// Sends of the script (`t.http.send`, `send_all`) that the pass or the
+    /// scope refused since the engine started (bn-17me). Each is in the
+    /// audit log (`lua.http.send`, exit 4), repeats as counted rows; 0
+    /// offline.
+    #[serde(default)]
+    pub refused_sends: u64,
+    /// The last of them, as `<reason> to <scheme://host:port> at <time>`;
+    /// null when none. The text table shows it in `note`.
+    #[serde(default)]
+    pub last_refused_send: Option<String>,
 }
 
 /// Arguments of `teapot scripts list`: none.
@@ -145,6 +155,11 @@ impl Command for ScriptsList {
          of `proxy status` and charged to no script. \
          A project script that a person is having the engine follow \
          (`scripts trust --follow`) says `followed` in its `note`. \
+         `refused_sends` counts the script's sends (`t.http.send`, `send_all`) \
+         that the pass or the scope refused since the engine started, and \
+         `last_refused_send` (in `note` in the text table) names the last: \
+         each is in the audit log as `lua.http.send` with exit 4, the first \
+         per reason and destination at once, repeats as one counted row. \
          With no engine, the files are listed from disk and each is \
          `not-loaded`: nothing was run, and the hooks and commands are not \
          known. Read-only; it is not audited.",

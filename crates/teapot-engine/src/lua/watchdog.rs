@@ -474,6 +474,8 @@ impl super::Lua {
                 },
                 reason.clone(),
             );
+            // bn-17me: a disabled script's refusals counted are written.
+            self.refusals.flush_all();
         }
         *self
             .watch

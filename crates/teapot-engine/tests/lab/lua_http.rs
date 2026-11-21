@@ -46,12 +46,15 @@ use teapot_core::scope::{Scope, ScopeEntry};
 use teapot_engine::allocator::{Allocator, COUNTER, SpendOn, StateDirSpender};
 use teapot_engine::capture::bus::{BusConfig, EventBus};
 use teapot_engine::clock::SharedClock;
+use teapot_engine::commands::projects::EngineAudit;
 use teapot_engine::dispatch::ConnSettings;
 use teapot_engine::gate::load::{self, PassLocation, PassSource};
 use teapot_engine::gate::window::{RequestTime, Window};
 use teapot_engine::gate::{GateSettings, RelayPolicy};
 use teapot_engine::lua::ops::http;
+use teapot_engine::lua::refusals::{self, Refusals, RefusalsStatus, Sink};
 use teapot_engine::obs::counters::Counters;
+use teapot_engine::policy_lock::pass_in_force;
 use teapot_engine::relay::http1::RelayParts;
 use teapot_engine::relay::loop_guard::OwnListeners;
 use teapot_engine::replay::{ReplayClient, ReplayParts, ReplaySettings};
@@ -67,6 +70,7 @@ use teapot_lua::handoff::OpId;
 use teapot_lua::ops::{
     Caller, CompletionFn, Job, JobError, JobId, JobKind, JobResult, OpError, OpRequest, OpRunner,
 };
+use teapot_store::audit;
 use teapot_store::backup::GcGate;
 use teapot_store::blob::BlobConfig;
 use teapot_store::budget::{CaptureHandle, CaptureSupervisor, SupervisorParts, SystemProbes};
@@ -236,12 +240,18 @@ impl Store {
         self.supervisor.as_ref().expect("running").handle()
     }
 
-    /// Stops the writer (every record committed) and reads every flow back.
-    fn flows(mut self) -> Vec<Flow> {
+    /// Stops the writer (every record committed) and reads every flow back,
+    /// and the audit rows of refused script sends (bn-17me).
+    fn flows(mut self) -> (Vec<Flow>, Vec<audit::Event>) {
         if let Some(supervisor) = self.supervisor.take() {
             supervisor.shutdown().expect("writer");
         }
         let conn = open_read(&self.dir).expect("reader");
+        let refused: Vec<audit::Event> = audit::recent(&conn, 100_000)
+            .expect("audit rows")
+            .into_iter()
+            .filter(|e| e.command == refusals::COMMAND)
+            .collect();
         let ids: Vec<i64> = conn
             .prepare("SELECT id FROM flows ORDER BY id")
             .expect("prepare")
@@ -250,12 +260,14 @@ impl Store {
             .collect::<Result<_, _>>()
             .expect("rows");
         let reader = FlowReader::open(&self.dir).expect("flow reader");
-        ids.into_iter()
+        let flows = ids
+            .into_iter()
             .map(|id| {
                 let id = FlowId::from_rowid(id).expect("id");
                 reader.get(id).expect("get").expect("flow")
             })
-            .collect()
+            .collect();
+        (flows, refused)
     }
 }
 
@@ -410,6 +422,10 @@ struct Ran<T> {
     /// Units used: the ledger's tally of `requests` after the run, less
     /// what the allocator drew in its block and did not use.
     units: u64,
+    /// bn-17me: the audit rows of refused script sends, after the
+    /// engine-stop flush, and the recorder's totals.
+    refused: Vec<audit::Event>,
+    refusals: RefusalsStatus,
 }
 
 /// Runs `scenario` with the check thread, the lab runner and the engine's
@@ -445,6 +461,15 @@ where
         clock.clone(),
     );
     gate.scope().replace(scope(in_scope));
+    // bn-17me: refused sends are recorded as the engine records them.
+    let refusals = Arc::new(Refusals::new());
+    let pass_gate = gate.clone();
+    refusals.bind(Sink {
+        clock: clock.clone(),
+        audit: Arc::new(EngineAudit::new(capture.clone())),
+        pass: Arc::new(move || pass_in_force(&pass_gate)),
+    });
+    let lab_refusals = Arc::clone(&refusals);
     let lab_net = net.clone();
     let lab =
         Lab::new("lua_http")
@@ -490,6 +515,7 @@ where
                 let (tx, mut rx) = unbounded::<Queued>();
                 let serve_ended = Arc::clone(&ended);
                 let serve_clock = clock.clone();
+                let serve_refusals = lab_refusals;
                 let mut serve = cx
                     .spawn(move |scx| async move {
                         // One region per job, as `lua::runner` keeps them.
@@ -516,13 +542,21 @@ where
                             let client = client.clone();
                             let clock: SharedClock = serve_clock.clone();
                             let ended = Arc::clone(&serve_ended);
+                            let refusals = Arc::clone(&serve_refusals);
                             let _ = region.cx().spawn(move |ocx| async move {
+                                // As the engine's arms: refusals recorded (bn-17me).
                                 let result = match request {
                                     OpRequest::HttpSend(op) => {
-                                        http::send(&ocx, &client, &clock, job, op).await
+                                        http::send_recorded(
+                                            &ocx, &client, &clock, job, op, &refusals,
+                                        )
+                                        .await
                                     }
                                     OpRequest::HttpSendAll(batch) => {
-                                        http::send_all(&ocx, &client, &clock, job, batch).await
+                                        http::send_all_recorded(
+                                            &ocx, &client, &clock, job, batch, &refusals,
+                                        )
+                                        .await
                                     }
                                     other => Err(OpError {
                                         code: 1,
@@ -577,13 +611,18 @@ where
             });
     let (out, unused) = lab.output;
     let units = ledger(&pass) - unused;
-    let flows = store.flows();
+    // bn-17me: as `Lua::stop` does, before the store's writer stops.
+    refusals.stop();
+    let refusals = refusals.status();
+    let (flows, refused) = store.flows();
     drop(dir);
     Ran {
         out,
         flows,
         net,
         units,
+        refused,
+        refusals,
     }
 }
 
@@ -1053,4 +1092,86 @@ fn a_send_the_pass_refuses_is_a_caught_error_nothing_is_dialled_and_the_job_goes
     assert_eq!(ran.units, 1, "only the listed send spent a unit");
     // As for a send out of scope: no flow is stored for a refused send.
     assert_eq!(ran.flows.len(), 1, "{:?}", ran.flows);
+}
+
+/// bn-17me: a send the scope refuses and one the pass refuses each leave an
+/// audit row (not a flow): command `lua.http.send`, client
+/// `script:<name>`, exit 4, the refusal's reason, the pass in force, and
+/// in the arguments the script, the job, the destination (scheme, host and
+/// port only: no path, query or body) and the exact count. The first of
+/// each (reason, destination) pair is written at once; the repeat is
+/// counted and written as one row at the stop.
+#[test]
+fn a_send_the_scope_or_the_pass_refuses_leaves_an_audit_row_without_path_query_or_body() {
+    let ran = run(10, &[APP, NOPASS], |cx, ctl| async move {
+        ctl.submit(
+            1,
+            r#"local t = require("teapot")
+            local a = pcall(t.http.send, { method = "POST", url = "http://other.example.test/secret-path?token=s3cret", body = "pw=hunter2" })
+            local b = pcall(t.http.send, { url = "http://other.example.test/again" })
+            local c = pcall(t.http.send, { url = "http://nopass.example.test/x?token=s3cret" })
+            local d = pcall(t.http.send, { url = "http://nopass.example.test/y" })
+            local after = t.http.send({ url = "http://app.example.test/after" })
+            return { refused = not (a or b or c or d), after = after.status }"#,
+        );
+        ctl.wait_ended(&cx, 5).await;
+        let results = ctl.results(1);
+        (results, ctl)
+    });
+    let value = ok_value(&ran.out[0].1).clone();
+    assert_eq!(value, json!({ "refused": true, "after": 200 }));
+    assert_eq!(ran.flows.len(), 1, "no flow for a refused send");
+    let rows = &ran.refused;
+    assert_eq!(rows.len(), 4, "{rows:#?}");
+    for row in rows {
+        assert_eq!(row.client, "lua");
+        assert_eq!(row.client_id.as_deref(), Some("script:probe"));
+        assert_eq!(row.exit_code, 4);
+        assert_eq!(row.destructive, 1);
+        assert_eq!(
+            row.pass.as_ref().map(|(id, _)| id.as_str()),
+            Some("lua-http-lab")
+        );
+        for secret in ["secret-path", "s3cret", "hunter2", "/again", "/x", "/y"] {
+            assert!(!row.args.contains(secret), "{secret} in {}", row.args);
+        }
+    }
+    let args: Vec<Value> = rows
+        .iter()
+        .map(|r| serde_json::from_str(&r.args).expect("args"))
+        .collect();
+    let of = |reason: &str, host: &str| -> Vec<&Value> {
+        rows.iter()
+            .zip(&args)
+            .filter(|(r, a)| {
+                r.reason.as_deref() == Some(reason) && a["destination"]["host"] == json!(host)
+            })
+            .map(|(_, a)| a)
+            .collect()
+    };
+    for (reason, host) in [("out-of-scope", OTHER), ("address-not-listed", NOPASS)] {
+        let pair = of(reason, host);
+        assert_eq!(pair.len(), 2, "{reason}: {args:#?}");
+        // The first at once, then the counted repeat (at the stop).
+        assert_eq!(pair[0]["repeats"], json!(false));
+        assert_eq!(pair[1]["repeats"], json!(true));
+        for a in &pair {
+            assert_eq!(a["count"], json!(1));
+            assert_eq!(a["script"], json!(SCRIPT));
+            assert_eq!(a["job"], json!(1));
+            assert_eq!(
+                a["destination"],
+                json!({ "scheme": "http", "host": host, "port": 80 })
+            );
+        }
+    }
+    assert_eq!(
+        ran.refusals,
+        RefusalsStatus {
+            total: 4,
+            rows: 4,
+            pending: 0,
+            failed_writes: 0
+        }
+    );
 }

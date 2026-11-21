@@ -518,6 +518,8 @@ impl EngineCtx {
         scripts.host = self.lua.host_problem();
         health.pending.hook_latency_p95_us = scripts.scripts.iter().filter_map(|s| s.p95_us).max();
         health.scripts = Some(scripts);
+        // bn-17me: script sends the pass or the scope refused.
+        health.script_refusals = Some(self.lua.refusals().status());
         health.pending.index_backlog = self
             .control
             .upgrade()
