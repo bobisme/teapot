@@ -275,6 +275,20 @@ const PAGE_SCRIPT: &str = "JSON.stringify({href: location.href, title: document.
 ///
 /// [`CdpError`] when the session itself fails.
 pub fn load_page(cdp: &mut Cdp, url: &str, timeout: Duration) -> Result<PageLoad, CdpError> {
+    let session = open_page(cdp, timeout)?;
+    navigate_page(cdp, &session, url, timeout)
+}
+
+/// Opens a blank tab (`about:blank`) and attaches to it, without navigating.
+///
+/// The browser's renderer for it can then be checked before the page is
+/// asked for (bn-1nz3). Returns the `DevTools` session id for
+/// [`navigate_page`].
+///
+/// # Errors
+///
+/// [`CdpError`] when the session itself fails.
+pub fn open_page(cdp: &mut Cdp, timeout: Duration) -> Result<String, CdpError> {
     let step = timeout;
     let target = cdp.call(
         "Target.createTarget",
@@ -299,7 +313,24 @@ pub fn load_page(cdp: &mut Cdp, url: &str, timeout: Duration) -> Result<PageLoad
         .ok_or_else(|| CdpError::BadMessage("Target.attachToTarget gave no sessionId".to_owned()))?
         .to_owned();
     cdp.call("Page.enable", &json!({}), Some(&session), step)?;
-    let navigated = cdp.call("Page.navigate", &json!({"url": url}), Some(&session), step)?;
+    Ok(session)
+}
+
+/// Navigates the tab of `session` to `url`, waits for the load event and
+/// reads the final address and title. A navigation the browser refused is a
+/// [`PageLoad`] with `error` set, not an `Err`.
+///
+/// # Errors
+///
+/// [`CdpError`] when the session itself fails.
+pub fn navigate_page(
+    cdp: &mut Cdp,
+    session: &str,
+    url: &str,
+    timeout: Duration,
+) -> Result<PageLoad, CdpError> {
+    let step = timeout;
+    let navigated = cdp.call("Page.navigate", &json!({"url": url}), Some(session), step)?;
     let mut page = PageLoad {
         url: url.to_owned(),
         href: None,
@@ -313,11 +344,11 @@ pub fn load_page(cdp: &mut Cdp, url: &str, timeout: Duration) -> Result<PageLoad
     if page.error.is_some() {
         return Ok(page);
     }
-    cdp.wait_event("Page.loadEventFired", Some(&session), timeout)?;
+    cdp.wait_event("Page.loadEventFired", Some(session), timeout)?;
     let evaluated = cdp.call(
         "Runtime.evaluate",
         &json!({"expression": PAGE_SCRIPT, "returnByValue": true}),
-        Some(&session),
+        Some(session),
         step,
     )?;
     let facts = evaluated

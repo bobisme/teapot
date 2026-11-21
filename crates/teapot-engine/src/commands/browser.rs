@@ -43,7 +43,7 @@ use crate::browser::flags::{self, FlagInput};
 use crate::browser::launch::{LaunchError, Session, SessionEvent, SessionSpec};
 use crate::browser::listener::SessionListener;
 use crate::browser::profile::{self, Profile};
-use crate::browser::sandbox::SANDBOX_FIX;
+use crate::browser::sandbox::{SANDBOX_FIX, sandbox_off_fix};
 use crate::clock::{SharedClock, SystemClock};
 use crate::engine::EngineCtx;
 
@@ -314,7 +314,9 @@ fn launch_error(error: &LaunchError, removed: bool) -> CommandError {
         LaunchError::SandboxUnavailable { .. } => {
             system("browser-sandbox-unavailable", message, SANDBOX_FIX)
         }
-        LaunchError::SandboxOff(_) => system("browser-sandbox-off", message, SANDBOX_FIX),
+        LaunchError::SandboxOff { report, .. } => {
+            system("browser-sandbox-off", message, sandbox_off_fix(report))
+        }
         LaunchError::Spawn { .. } => system("browser-start-failed", message, "teapot doctor"),
         LaunchError::Exited { .. } => system("browser-exited", message, "teapot doctor"),
         LaunchError::Cdp(_) => system("browser-devtools", message, "teapot doctor"),
