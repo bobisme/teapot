@@ -25,7 +25,10 @@
 //!   held flow that matches the filter its row in state `intercepted` (the
 //!   bus delivers the event after that state is committed). No head or
 //!   body of the paused message is ever on the stream; the client re-reads
-//!   `intercept queue list`. Notices are not counted by `--max`;
+//!   `intercept queue list`. Notices are not counted by `--max`. The tail
+//!   starts with a `held` notice for each flow already paused when it
+//!   subscribed (after the `--since` replay), so a reader that listed the
+//!   store before it subscribed still has every paused flow (bn-1mdh);
 //! - on a bus gap (the handler fell behind, its ring overflowed), re-reads the
 //!   finished flows of the gap's ID range from the store (at most
 //!   [`RECOVER_MAX`]) and sends the ones it has not sent; what it cannot
@@ -101,6 +104,7 @@ use crate::capture::bus::{
     Item,
 };
 use crate::engine::EngineCtx;
+use crate::intercept::queue::InterceptQueue;
 
 /// Most finished flows `tail --since` sends from the store before the live
 /// ones.
@@ -2063,13 +2067,15 @@ fn tail_args(args: &FlowsTailArgs) -> Result<(Filter, Option<u64>), CommandError
     Ok((filter, since))
 }
 
-/// Runs one `flows tail` over `source` (already subscribed) and the store.
+/// Runs one `flows tail` over `source` (already subscribed) and the store;
+/// `held` are the flows paused when it subscribed (sent with `--intercept`).
 pub(crate) async fn run_tail<S: TailSource>(
     source: &mut S,
     reader: FlowReader,
     args: &FlowsTailArgs,
     filter: &Filter,
     since: Option<u64>,
+    held: &[InterceptEvent],
     mut items: impl TailOut,
 ) -> Result<Reply<TailEnd>, CommandError> {
     let mut tail = Tail::new(reader, &args.filter, filter, args.max);
@@ -2085,6 +2091,13 @@ pub(crate) async fn run_tail<S: TailSource>(
             Sent::Ok => {}
             Sent::Max => return Ok(finish(&tail, "max-reached")),
             Sent::Gone => return Ok(finish(&tail, "client-gone")),
+        }
+    }
+    if args.intercept {
+        for event in held {
+            if matches!(tail.intercept(event, &mut items)?, Sent::Gone) {
+                return Ok(finish(&tail, "client-gone"));
+            }
         }
     }
     loop {
@@ -2146,6 +2159,7 @@ async fn tail_engine(
         ctx.capture.commit_senders(),
         &ctx.project,
         Some(ctx.scope.current()),
+        Some(ctx.intercept.queue()),
         args,
         items,
     )
@@ -2169,17 +2183,39 @@ async fn tail_engine(
 /// Without `--since` there is no replay, by design: the tail follows flows
 /// that finish after it subscribed, and a flow that finished a moment before
 /// is not sent (use `--since` to include it).
+///
+/// With `--intercept`, the flows `queue` holds once subscribed are sent as
+/// `held` notices before the live events (bn-1mdh). A flow paused before
+/// the subscription published its event to nobody, and a reader that listed
+/// the store before it subscribed did not see it either: it would have no
+/// row until it finished. Read after subscribing, every paused flow is in
+/// the queue then or its event follows (a flow in both is noticed twice,
+/// which a reader takes as one). The driver records `intercepted` before it
+/// holds a flow, so the wait for the writer below makes the row say so.
 async fn tail_live(
     bus: &EventBus,
     writers: Vec<Sender>,
     project: &ProjectDir,
     scope: Option<Arc<Scope>>,
+    queue: Option<&InterceptQueue>,
     args: FlowsTailArgs,
     items: impl TailOut,
 ) -> Result<Reply<TailEnd>, CommandError> {
     let (filter, since) = tail_args(&args)?;
     let mut subscription = bus.subscribe();
-    if since.is_some() {
+    let held: Vec<InterceptEvent> = match queue {
+        Some(queue) if args.intercept => queue
+            .list()
+            .into_iter()
+            .map(|p| InterceptEvent {
+                hold: p.id,
+                flow: p.flow,
+                change: InterceptChange::Held(p.direction),
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    if since.is_some() || !held.is_empty() {
         for writer in &writers {
             committed_so_far(writer).await;
         }
@@ -2190,7 +2226,16 @@ async fn tail_live(
     if let Some(scope) = scope {
         reader.set_scope(scope);
     }
-    run_tail(&mut subscription, reader, &args, &filter, since, items).await
+    run_tail(
+        &mut subscription,
+        reader,
+        &args,
+        &filter,
+        since,
+        &held,
+        items,
+    )
+    .await
 }
 
 /// Waits until every record `writer` has accepted so far is committed, or

@@ -134,10 +134,17 @@ impl FlowsView {
 
 /// Runs `f` on the flow table and the store, under the store's lock.
 /// When the selected flow changed, publishes it for `@sel`.
+///
+/// A store reloaded since the last Dirty is taken in first (bn-1mdh): the
+/// screen already shows it (`FlowTable::draw`), so a key or click acts on
+/// those rows, not on sequence numbers the reload retired.
 fn with_table<R>(app: &mut App, f: impl FnOnce(&mut FlowTable, &ViewStore) -> R) -> R {
     let before = app.flows.table.selected_id();
     let App { bridge, flows, .. } = &mut *app;
-    let out = bridge.with_store(|store| f(&mut flows.table, store));
+    let out = bridge.with_store(|store| {
+        flows.table.sync_if_reloaded(store);
+        f(&mut flows.table, store)
+    });
     let after = app.flows.table.selected_id();
     if after != before {
         app.publish_selection(after);

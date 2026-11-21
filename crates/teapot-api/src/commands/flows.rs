@@ -579,7 +579,8 @@ pub struct FlowsTailArgs {
     #[serde(default = "default_true")]
     pub recover: bool,
     /// Also send an `intercept` item each time a flow is paused or leaves the
-    /// intercept queue (default off, so existing readers see only `flow` and
+    /// intercept queue, and at the start one `held` item for each flow
+    /// already paused (default off, so existing readers see only `flow` and
     /// `gap` items).
     #[serde(default)]
     pub intercept: bool,
