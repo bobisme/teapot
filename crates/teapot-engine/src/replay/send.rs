@@ -52,7 +52,7 @@ use teapot_store::queue::Sender;
 use teapot_store::record::{BodyContent, FlowStart, MessageKind};
 use time::OffsetDateTime;
 
-use super::outcome::{Hop, OUTCOME_UNKNOWN_TAG, Outcome, SendError};
+use super::outcome::{Answered, Hop, OUTCOME_UNKNOWN_TAG, Outcome, SendError};
 use super::raw::HOST_NONCANONICAL_TAG;
 use super::{Leg, Prepared, ReplayClient, prepare_request};
 use crate::allocator::{AllocError, Units};
@@ -217,6 +217,8 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             prepared,
             destination,
             provenance,
+            tags,
+            keep,
         } = *leg;
         let target = target_of(destination)?;
         let started = cx.now();
@@ -269,6 +271,9 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         if !self.gate.is_bound() {
             rec.tag(cx, UNBOUND_TAG).await;
         }
+        for tag in tags {
+            rec.tag(cx, tag).await;
+        }
         if prepared.raw && permit.noncanonical().is_some() {
             rec.tag(cx, HOST_NONCANONICAL_TAG).await;
         }
@@ -278,6 +283,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             headers_done: Some(now),
             body_done: Some(now),
         };
+        let kept_given = keep.then(|| given.clone());
         rec.put(
             cx,
             CaptureEvent::RequestHead(MessageKind::Request, Box::new(given)),
@@ -342,6 +348,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             headers_done: (written >= head_len).then_some(sent_at),
             body_done: (written == prepared.bytes.len()).then_some(sent_at),
         };
+        let kept_sent = keep.then(|| sent.clone());
         rec.put(
             cx,
             CaptureEvent::RequestHead(MessageKind::RequestSent, Box::new(sent)),
@@ -375,6 +382,8 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         };
         drop(stream);
         let end = self.clock.now_utc();
+        let mut kept_body = None;
+        let mut kept_complete = Completeness::Complete;
         if let Some(response) = &answer.response {
             let mut response = response.clone();
             response.timing.body_done = Some(end);
@@ -387,9 +396,13 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             // Before the body is taken: `completeness` compares what was kept
             // with what was observed.
             let completeness = answer.completeness(complete);
+            kept_complete = completeness;
             let event = if answer.no_body {
                 CaptureEvent::MessageDone(MessageKind::Response, end)
             } else {
+                if keep {
+                    kept_body = Some(answer.body.clone());
+                }
                 CaptureEvent::Body(Box::new(BodyRecord {
                     kind: MessageKind::Response,
                     content: BodyContent::Bytes(std::mem::take(&mut answer.body)),
@@ -449,6 +462,16 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             elapsed: Duration::from_nanos(cx.now().as_nanos().saturating_sub(started.as_nanos())),
             tags: rec.tags,
             location,
+            answer: kept_given.zip(kept_sent).map(|(request, request_sent)| {
+                Box::new(Answered {
+                    request,
+                    request_body: prepared.given_body.clone(),
+                    request_sent,
+                    response: answer.response.clone(),
+                    response_body: kept_body,
+                    response_complete: kept_complete,
+                })
+            }),
         })
     }
 

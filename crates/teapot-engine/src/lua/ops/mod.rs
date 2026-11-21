@@ -53,6 +53,21 @@ pub async fn run(cx: &Cx, engine: Option<&EngineCtx>, job: JobId, request: OpReq
             }
         }
         // bn-33ca: `OpRequest::HttpSend` (`http.rs`).
+        OpRequest::HttpSend(send) => match engine {
+            Some(engine) => {
+                let result = http::send(cx, &engine.replay, &engine.clock, send).await;
+                // As `requests send`: the flow id it returns can be read at
+                // once (`t.flows.get`).
+                engine.replay.committed().await;
+                result
+            }
+            None => Err(OpError {
+                code: 1,
+                reason: "not-available".to_owned(),
+                message: "t.http.send needs a running engine".to_owned(),
+                fix: None,
+            }),
+        },
         // bn-125r: `OpRequest::Cmd` (`cmd.rs`).
         // bn-2ps4: `OpRequest::FlowsList`, `OpRequest::FlowsGet` (`flows.rs`).
         other => Err(OpError {

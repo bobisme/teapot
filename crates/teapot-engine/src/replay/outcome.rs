@@ -22,7 +22,7 @@ use std::time::Duration;
 use serde::Serialize;
 use teapot_api::registry::{Advice, CommandError, ErrorClass};
 use teapot_core::codec::serialize::ForwardError;
-use teapot_core::flow::{Completeness, Destination, FlowId, FlowState};
+use teapot_core::flow::{Completeness, Destination, FlowId, FlowState, Request, Response};
 
 use crate::allocator::AllocError;
 use crate::gate::refusal::Refusal;
@@ -91,6 +91,29 @@ pub struct Hop {
     /// The `Location` of a redirect response, as sent (lossy UTF-8, at most
     /// [`super::send::MAX_LOCATION`] bytes).
     pub location: Option<String>,
+    /// The request and response, when the send asked for them
+    /// ([`super::Send::keep_answer`]); `None` otherwise.
+    #[serde(skip)]
+    pub answer: Option<Box<Answered>>,
+}
+
+/// One hop's messages as recorded, kept for a caller that hands them on
+/// without reading the store (`t.http.send`, bn-33ca).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answered {
+    /// The request as given (the flow's `request`).
+    pub request: Request,
+    /// Its body, when it has one.
+    pub request_body: Option<Vec<u8>>,
+    /// The request as written (the flow's `request_sent`).
+    pub request_sent: Request,
+    /// The response head, when one arrived.
+    pub response: Option<Response>,
+    /// The response body as captured (chunk framing removed, content-coding
+    /// kept); `None` when the response has no body section.
+    pub response_body: Option<Vec<u8>>,
+    /// Whether `response_body` is the whole body.
+    pub response_complete: Completeness,
 }
 
 #[allow(

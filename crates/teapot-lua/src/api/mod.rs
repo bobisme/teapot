@@ -76,6 +76,7 @@ pub fn module(lua: &Lua, role: Role) -> mlua::Result<Table> {
     // bn-6keo: t.command (registration).
     // bn-125r: t.cmd (check: yields; hook: raises NOT_IN_HOOK).
     // bn-33ca: t.http.send (check: yields; hook: raises NOT_IN_HOOK).
+    http::install(lua, &t, role)?;
     // bn-2ps4: t.flows.list, t.flows.get (check: yields; hook: raises NOT_IN_HOOK).
     // bn-1gbx: t.store, t.log, t.scope.
     // bn-4z0j: t.util.

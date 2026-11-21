@@ -44,14 +44,14 @@ use crate::stop::WorkKind;
 /// The work label on the stop path; never request bytes.
 const LABEL: &str = "requests send";
 
-/// A URL read for a send.
+/// A URL read for a send (also `t.http.send`'s, bn-33ca).
 #[derive(Debug, PartialEq, Eq)]
-struct Url {
-    destination: Destination,
+pub(crate) struct Url {
+    pub(crate) destination: Destination,
     /// The authority as typed, userinfo-free: the `Host` value.
-    authority: String,
+    pub(crate) authority: String,
     /// Path and query: the request target.
-    target: String,
+    pub(crate) target: String,
 }
 
 fn bad_url(url: &str, why: &str) -> CommandError {
@@ -67,7 +67,7 @@ fn bad_url(url: &str, why: &str) -> CommandError {
 
 /// Reads `scheme://host[:port][/path][?query]`. A fragment is dropped, user
 /// information is refused.
-fn parse_url(url: &str) -> Result<Url, CommandError> {
+pub(crate) fn parse_url(url: &str) -> Result<Url, CommandError> {
     if url.bytes().any(|b| b <= b' ' || b == 0x7f) {
         return Err(bad_url(url, "it has a space or a control character"));
     }
@@ -191,7 +191,7 @@ fn words(args: &RequestsSendArgs) -> Result<(Option<&str>, &str), CommandError> 
 }
 
 /// The request before any edit: the request line, `Host`, `User-Agent`.
-fn base_request(method: &str, target: &Url, now: time::OffsetDateTime) -> Request {
+pub(crate) fn base_request(method: &str, target: &Url, now: time::OffsetDateTime) -> Request {
     let mut headers = Headers::default();
     headers.push("Host", target.authority.as_str());
     headers.push(

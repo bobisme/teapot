@@ -436,6 +436,9 @@ impl Scheduler {
     fn step(&mut self, lua: &Lua, job: JobId, thread: &Thread, arg: Value) {
         // bn-3tp9: the instruction budget is per resume.
         self.budget.reset();
+        // bn-33ca: the job's script, for the ops it yields (`current_script`).
+        let script = self.jobs.get(&job).map(|r| r.script.clone());
+        lua.set_app_data(CurrentScript(script));
         let resumed = thread.resume::<MultiValue>(arg);
         if self.budget.exceeded() {
             // Also when the script caught the limit error and went on.
@@ -678,6 +681,19 @@ where
     lua.load(WRAPPER)
         .set_name(format!("={api}"))
         .call((make, finish, outside_coroutine(api)))
+}
+
+/// The script of the job the check thread is running now (set before each
+/// resume; bn-33ca).
+struct CurrentScript(Option<String>);
+
+/// The name of the script whose job is running (its [`crate::ops::Caller`]
+/// script, [`EVAL_NAME`] for `lua eval`), for an op that records who sent
+/// it (`t.http.send` tags its flow `script:<name>`). `None` outside a job.
+#[must_use]
+pub fn current_script(lua: &Lua) -> Option<String> {
+    lua.app_data_ref::<CurrentScript>()
+        .and_then(|current| current.0.clone())
 }
 
 /// The table an [`OpError`] is raised as: `code`, `reason`, `message`,
