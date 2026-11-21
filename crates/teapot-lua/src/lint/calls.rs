@@ -1,10 +1,11 @@
 //! Token helpers, and the check of `t.on(...)` and `t.command(...)` calls
 //! whose arguments are written out in the source (literals).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use teapot_core::filter::error::nearest;
 
+use super::alias::Aliases;
 use super::lex::{Kind, Token};
 use super::{Finding, Severity, shown};
 use crate::api::on::{OPTIONS, event_names};
@@ -14,6 +15,32 @@ use crate::handoff::HookEvent;
 pub const HOOK: u8 = 1;
 /// Handler role bit: registered with `t.command`.
 pub const COMMAND: u8 = 2;
+
+/// What a function registered with `t.on` is handed, as far as the file
+/// shows: where its flow is in its life decides what the flow's methods do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// A `request_headers` hook: the request body has not been read.
+    RequestHeaders,
+    /// A `response_headers` hook: the response body has not been read.
+    ResponseHeaders,
+    /// A `request` or `response` hook: the body is buffered.
+    Body,
+    /// Any other event, or a function registered for more than one kind.
+    Other,
+}
+
+impl Phase {
+    /// The phase of a hook for `event` (`None` when the event is unknown).
+    const fn of(event: Option<HookEvent>) -> Self {
+        match event {
+            Some(HookEvent::RequestHeaders) => Self::RequestHeaders,
+            Some(HookEvent::ResponseHeaders) => Self::ResponseHeaders,
+            Some(HookEvent::Request | HookEvent::Response) => Self::Body,
+            _ => Self::Other,
+        }
+    }
+}
 
 /// The keys the options table of `t.command` takes: the loader's own list
 /// (bn-6keo), so an unknown key here is the error the load gives.
@@ -121,6 +148,9 @@ pub struct Scan {
     /// and `on <event>` or `command <name>` (`?` when the name is not a
     /// literal), escaped and bounded (`scripts trust` shows it).
     pub registered: Vec<(u32, String)>,
+    /// `function` token index to the phase of the hooks it is registered
+    /// for ([`Phase::Other`] when they differ).
+    pub phases: HashMap<usize, Phase>,
 }
 
 /// bn-1s43: the longest name kept in [`Scan::registered`], in characters.
@@ -180,24 +210,31 @@ fn register(found: &mut Scan, line: u32, what: String) {
 
 /// Scans every `alias.on(...)` and `alias.command(...)` call.
 #[must_use]
-pub fn scan(toks: &[Token], aliases: &HashSet<String>, out: &mut Vec<Finding>) -> Scan {
+pub fn scan(toks: &[Token], aliases: &Aliases, out: &mut Vec<Finding>) -> Scan {
     let mut found = Scan::default();
     let named = named_functions(toks);
     let mut at = 0;
     while at < toks.len() {
         let tok = &toks[at];
-        let is_alias = tok.is_name()
-            && aliases.contains(&tok.text)
-            && !(at > 0 && (toks[at - 1].is(".") || toks[at - 1].is(":")));
-        if is_alias
-            && toks.get(at + 1).is_some_and(|t| t.is("."))
-            && toks.get(at + 3).is_some_and(|t| t.is("("))
-            && let Some(field) = toks.get(at + 2)
+        if tok.is_name()
+            && !(at > 0 && (toks[at - 1].is(".") || toks[at - 1].is(":")))
+            && let Some(base) = aliases.get(&tok.text)
+            && (!base.is_empty() || toks.get(at + 1).is_some_and(|t| t.is(".")))
         {
-            match field.text.as_str() {
-                "on" => check_on(toks, at + 3, tok.line, &named, &mut found, out),
-                "command" => check_command(toks, at + 3, tok.line, &named, &mut found, out),
-                _ => {}
+            let mut segments: Vec<&str> = base.iter().map(String::as_str).collect();
+            let mut next = at + 1;
+            while toks.get(next).is_some_and(|t| t.is("."))
+                && let Some(field) = toks.get(next + 1).filter(|t| t.is_name())
+            {
+                segments.push(field.text.as_str());
+                next += 2;
+            }
+            if toks.get(next).is_some_and(|t| t.is("(")) {
+                match segments.as_slice() {
+                    ["on"] => check_on(toks, next, tok.line, &named, &mut found, out),
+                    ["command"] => check_command(toks, next, tok.line, &named, &mut found, out),
+                    _ => {}
+                }
             }
         }
         at += 1;
@@ -245,20 +282,32 @@ const fn finding(line: u32, severity: Severity, code: &'static str, message: Str
 fn handler(
     toks: &[Token],
     range: (usize, usize),
-    role: u8,
+    (role, phase): (u8, Phase),
     named: &HashMap<String, usize>,
     found: &mut Scan,
 ) -> bool {
     let (s, e) = range;
     let first = &toks[s];
+    let mut register = |at: usize| {
+        *found.handlers.entry(at).or_default() |= role;
+        found
+            .phases
+            .entry(at)
+            .and_modify(|p| {
+                if *p != phase {
+                    *p = Phase::Other;
+                }
+            })
+            .or_insert(phase);
+    };
     if first.is("function") {
-        *found.handlers.entry(s).or_default() |= role;
+        register(s);
         return true;
     }
     if e - s == 1 {
         if first.is_name() {
             if let Some(&at) = named.get(&first.text) {
-                *found.handlers.entry(at).or_default() |= role;
+                register(at);
             }
             return true;
         }
@@ -333,7 +382,7 @@ fn check_on(
         return;
     };
     let role = if lifecycle { 0 } else { HOOK };
-    if !handler(toks, last, role, named, found) {
+    if !handler(toks, last, (role, Phase::of(event)), named, found) {
         out.push(finding(
             toks[last.0].line,
             Severity::Error,
@@ -487,7 +536,7 @@ fn check_command(
         ));
         return;
     };
-    if !handler(toks, last, COMMAND, named, found) {
+    if !handler(toks, last, (COMMAND, Phase::Other), named, found) {
         out.push(finding(
             toks[last.0].line,
             Severity::Error,

@@ -34,22 +34,28 @@
 //! What it cannot see: names built at run time (`t[name]`, `t["ht".."tp"]`),
 //! an event or a filter held in a variable, a handler that is not a function
 //! literal or a function defined in the same file, an API reached through
-//! another alias (`local on = t.on`), helper functions (which role calls
+//! an alias that is reassigned or is not a plain path, helper functions (which role calls
 //! them is not known, so nothing is said inside them), code in a `require`d
 //! module, and `load`ed strings. A clean check is not a proof; the real
 //! errors still come at load and at run time with the same texts.
 //!
-//! Plain names of the API are found through the variable that holds
-//! `require("teapot")`.
+//! The API is found through the variable that holds `require("teapot")` and
+//! through single-assignment aliases of it and of its tables
+//! (`local on = t.on`, `local http = t.http`): see [`alias`]. A name that is
+//! bound more than once stays unknown.
+//!
+//! Beyond names, the walk reports what the reference says cannot work where
+//! it is written: a body read or `flow:intercept()` in a `request_headers`
+//! or `response_headers` hook, `flow:stream()` in a `request` or `response`
+//! hook, `t.cmd` of a command a script may never call, `t.cmd` in a hook.
 //!
 //! Owner: bn-26nu.
 
+mod alias;
 mod calls;
 mod known;
 mod lex;
 mod walk;
-
-use std::collections::HashSet;
 
 use mlua::chunk::ChunkMode;
 use mlua::{Lua, LuaOptions, StdLib};
@@ -162,11 +168,18 @@ pub fn check_with(source: &[u8], reference: &[ApiEntry]) -> Report {
         };
     }
     let toks = lex::tokens(source);
-    let aliases = aliases(&toks);
+    let aliases = alias::Aliases::find(&toks);
     let known = known::Known::new(reference);
     let mut findings = Vec::new();
     let scan = calls::scan(&toks, &aliases, &mut findings);
-    walk::walk(&toks, &aliases, &scan.handlers, &known, &mut findings);
+    walk::walk(
+        &toks,
+        &aliases,
+        &scan.handlers,
+        &scan.phases,
+        &known,
+        &mut findings,
+    );
     findings.sort_by(|a, b| {
         (a.line, a.severity, a.code, &a.message).cmp(&(b.line, b.severity, b.code, &b.message))
     });
@@ -219,29 +232,6 @@ fn syntax(source: &[u8]) -> Option<Finding> {
         detail: None,
         fix: None,
     })
-}
-
-/// The variables that hold `require("teapot")`.
-fn aliases(toks: &[lex::Token]) -> HashSet<String> {
-    let mut found = HashSet::new();
-    for (at, tok) in toks.iter().enumerate() {
-        if !(tok.is_name()
-            && toks.get(at + 1).is_some_and(|t| t.is("="))
-            && toks
-                .get(at + 2)
-                .is_some_and(|t| t.is_name() && t.text == "require"))
-        {
-            continue;
-        }
-        let arg = match toks.get(at + 3) {
-            Some(t) if t.is("(") => toks.get(at + 4),
-            other => other,
-        };
-        if arg.is_some_and(|t| t.kind == lex::Kind::Str && t.text == "teapot") {
-            found.insert(tok.text.clone());
-        }
-    }
-    found
 }
 
 #[cfg(test)]

@@ -356,3 +356,86 @@ t.command("orders.show", {
     assert_eq!(kind["fix"], "type = \"flow\"");
     insta::assert_snapshot!("command-text", fx.text(&["scripts", "check", "orders"], 3));
 }
+
+#[test]
+fn a_bad_filters_error_prints_on_its_own_lines_in_text() {
+    // bn-36rx: the filter line and the caret are lines of their own (no
+    // `\x0a`), indented under the finding; JSON keeps one string.
+    let fx = Fixture::new();
+    fx.script(
+        "orders",
+        "local t = require(\"teapot\")\nt.on(\"response\", { filter = \"hots:api.example.com\" }, function(flow) end)\n",
+    );
+    let text = fx.text(&["scripts", "check", "orders"], 3);
+    assert!(!text.contains("\\x0a"), "{text}");
+    let lines: Vec<&str> = text.lines().collect();
+    let filter = lines
+        .iter()
+        .position(|l| l.trim() == "1 | hots:api.example.com")
+        .expect("the filter line");
+    assert_eq!(lines[filter + 1].trim(), "| ^^^^", "{text}");
+    insta::assert_snapshot!("filter-lines-text", text);
+    let v = fx.json(&["scripts", "check", "orders"], 3);
+    assert!(
+        findings(&v)[0]["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains('\n'))
+    );
+}
+
+#[test]
+fn aliases_of_t_are_followed_and_a_reassigned_one_is_not() {
+    let fx = Fixture::new();
+    fx.script(
+        "aliased",
+        r#"local t = require("teapot")
+local on = t.on
+local h = t.http
+on("reqeust", function(flow) end)
+on("request", function(flow)
+  h.send { url = "http://x/" }
+end)
+"#,
+    );
+    let v = fx.json(&["scripts", "check", "aliased"], 3);
+    assert_eq!(codes(&v), ["unknown-event", "check-api-in-hook"], "{v}");
+    fx.script(
+        "reassigned",
+        r#"local t = require("teapot")
+local on = t.on
+on = print
+on("reqeust", function(flow) end)
+"#,
+    );
+    let v = fx.json(&["scripts", "check", "reassigned"], 0);
+    assert!(findings(&v).is_empty(), "{v}");
+}
+
+#[test]
+fn the_reference_rules_of_headers_hooks_and_t_cmd_fail_the_check() {
+    let fx = Fixture::new();
+    fx.script(
+        "phases",
+        r#"local t = require("teapot")
+t.on("request_headers", function(flow)
+  local b = flow.request.body
+  flow:intercept()
+end)
+t.on("request", function(flow) flow:stream() end)
+t.on("request", function(flow) t.cmd("flows.list") end)
+t.command("x.go", {}, function() t.cmd("scripts.trust", { name = "x" }) end)
+"#,
+    );
+    let v = fx.json(&["scripts", "check", "phases"], 3);
+    assert_eq!(
+        codes(&v),
+        [
+            "body-read-in-headers-hook",
+            "intercept-in-headers-hook",
+            "stream-in-body-hook",
+            "check-api-in-hook",
+            "cmd-refused"
+        ],
+        "{v}"
+    );
+}

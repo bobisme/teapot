@@ -8,12 +8,14 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use super::calls::{COMMAND, HOOK};
+use super::alias::Aliases;
+use super::calls::{COMMAND, HOOK, Phase};
 use super::known::{Known, Resolution};
 use super::lex::{Kind, Token};
 use super::{Finding, Severity, shown};
+use crate::api::cmd::refused;
 use crate::api::reference::Availability;
-use crate::error::{not_available, not_in_hook, outside_coroutine};
+use crate::error::{body_not_read, not_available, not_in_hook, outside_coroutine};
 
 /// Where a piece of code runs, as far as the file shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,11 +31,26 @@ enum Ctx {
     Other,
 }
 
+/// What a hook function knows about the flow it is handed.
+#[derive(Debug, Clone)]
+struct HookInfo {
+    phase: Phase,
+    /// The first parameter, while nothing in the function rebinds it.
+    flow: Option<String>,
+}
+
 enum Frame {
-    Func { ctx: Ctx, locals: HashSet<String> },
-    Block { awaiting_do: bool },
+    Func {
+        ctx: Ctx,
+        locals: HashSet<String>,
+        hook: Option<HookInfo>,
+    },
+    Block {
+        awaiting_do: bool,
+    },
     Repeat,
-    Paren,
+    /// A `(`; true after `pcall` or `xpcall`, which catch what raises inside.
+    Paren(bool),
     Brace,
 }
 
@@ -93,8 +110,9 @@ struct Use {
 /// Walks `toks`; findings are appended to `out`.
 pub fn walk(
     toks: &[Token],
-    aliases: &HashSet<String>,
+    aliases: &Aliases,
     handlers: &HashMap<usize, u8>,
+    phases: &HashMap<usize, Phase>,
     known: &Known<'_>,
     out: &mut Vec<Finding>,
 ) {
@@ -102,6 +120,7 @@ pub fn walk(
         toks,
         aliases,
         handlers,
+        phases,
         known,
         stack: Vec::new(),
         top_locals: HashSet::new(),
@@ -115,8 +134,9 @@ pub fn walk(
 
 struct Walker<'a, 'o> {
     toks: &'a [Token],
-    aliases: &'a HashSet<String>,
+    aliases: &'a Aliases,
     handlers: &'a HashMap<usize, u8>,
+    phases: &'a HashMap<usize, Phase>,
     known: &'a Known<'a>,
     stack: Vec<Frame>,
     top_locals: HashSet<String>,
@@ -148,8 +168,14 @@ impl Walker<'_, '_> {
 
     fn declare(&mut self, name: &str) {
         for frame in self.stack.iter_mut().rev() {
-            if let Frame::Func { locals, .. } = frame {
+            if let Frame::Func { locals, hook, .. } = frame {
                 locals.insert(name.to_owned());
+                // A local of the same name hides the flow: stay silent.
+                if let Some(h) = hook
+                    && h.flow.as_deref() == Some(name)
+                {
+                    h.flow = None;
+                }
                 return;
             }
         }
@@ -165,6 +191,9 @@ impl Walker<'_, '_> {
         }
     }
 
+    // bn-240q: the watchdog may refuse `__gc`, `__close` and `debug.sethook`
+    // at run time; the lint for them goes here once that is on main.
+
     fn run(&mut self) {
         let mut at = 0;
         while at < self.toks.len() {
@@ -179,9 +208,14 @@ impl Walker<'_, '_> {
             Kind::Keyword => self.keyword(at),
             Kind::Sym => {
                 match tok.text.as_str() {
-                    "(" => self.stack.push(Frame::Paren),
+                    "(" => {
+                        let protected = at > 0
+                            && self.toks[at - 1].is_name()
+                            && matches!(self.toks[at - 1].text.as_str(), "pcall" | "xpcall");
+                        self.stack.push(Frame::Paren(protected));
+                    }
                     "{" => self.stack.push(Frame::Brace),
-                    ")" => self.pop_until(|f| matches!(f, Frame::Paren)),
+                    ")" => self.pop_until(|f| matches!(f, Frame::Paren(_))),
                     "}" => self.pop_until(|f| matches!(f, Frame::Brace)),
                     ":" => self.method(at),
                     _ => {}
@@ -279,6 +313,7 @@ impl Walker<'_, '_> {
             _ => Ctx::Other,
         };
         let mut locals = HashSet::new();
+        let mut first_param = None;
         // The name path (`function a.b:c(`), then the parameter list.
         let mut next = at + 1;
         while let Some(t) = self.tok(next) {
@@ -293,6 +328,10 @@ impl Walker<'_, '_> {
         }
         if self.is_at(next, "(") {
             let close = super::calls::matching(self.toks, next);
+            first_param = self
+                .tok(next + 1)
+                .filter(|t| t.is_name())
+                .map(|t| t.text.clone());
             for t in &self.toks[next + 1..close.min(self.toks.len())] {
                 if t.is_name() {
                     locals.insert(t.text.clone());
@@ -300,12 +339,158 @@ impl Walker<'_, '_> {
             }
             next = close + 1;
         }
-        self.stack.push(Frame::Func { ctx, locals });
+        let hook = (self.handlers.get(&at) == Some(&HOOK))
+            .then(|| self.phases.get(&at).copied())
+            .flatten()
+            .filter(|p| *p != Phase::Other)
+            .map(|phase| HookInfo {
+                phase,
+                flow: first_param.clone(),
+            });
+        self.stack.push(Frame::Func { ctx, locals, hook });
         next
+    }
+
+    /// The phase of the hook whose flow parameter is `name`, here.
+    fn hook_phase(&self, name: &str) -> Option<Phase> {
+        for frame in self.stack.iter().rev() {
+            if let Frame::Func { locals, hook, .. } = frame
+                && locals.contains(name)
+            {
+                return hook
+                    .as_ref()
+                    .filter(|h| h.flow.as_deref() == Some(name))
+                    .map(|h| h.phase);
+            }
+        }
+        None
+    }
+
+    /// True inside the parentheses of a `pcall`: what raises there is caught.
+    fn protected(&self) -> bool {
+        self.stack.iter().any(|f| matches!(f, Frame::Paren(true)))
+    }
+
+    fn push_error(&mut self, line: u32, code: &'static str, message: String, fix: String) {
+        self.out.push(Finding {
+            line: Some(line),
+            severity: Severity::Error,
+            code,
+            message,
+            detail: None,
+            fix: Some(fix),
+        });
+    }
+
+    /// `flow.request.body` and `flow.request.raw_body` in a headers hook of
+    /// the same message: the body has not arrived, and every body reader
+    /// raises (reference: `body_state`).
+    fn body_read(&mut self, at: usize) {
+        let Some(phase) = self.hook_phase(&self.toks[at].text) else {
+            return;
+        };
+        let (side, event, body_event) = match phase {
+            Phase::RequestHeaders => ("request", "request_headers", "request"),
+            Phase::ResponseHeaders => ("response", "response_headers", "response"),
+            _ => return,
+        };
+        if !(self.is_at(at + 1, ".")
+            && self
+                .tok(at + 2)
+                .is_some_and(|t| t.text == side && t.is_name())
+            && self.is_at(at + 3, ".")
+            && self
+                .tok(at + 4)
+                .is_some_and(|t| t.is_name() && matches!(t.text.as_str(), "body" | "raw_body")))
+            || self.is_at(at + 5, "=")
+            || self.protected()
+        {
+            return;
+        }
+        let member = self.toks[at + 4].text.clone();
+        let line = self.toks[at].line;
+        let api = format!("flow.{side}.{member}");
+        self.push_error(
+            line,
+            "body-read-in-headers-hook",
+            format!(
+                "{} (this is a {event} hook)",
+                body_not_read(&api, side == "response")
+            ),
+            format!(
+                "read the body in t.on(\"{body_event}\", ...), or stream it with flow:stream()"
+            ),
+        );
+    }
+
+    /// `flow:intercept()` in a headers hook, `flow:stream()` in a body hook,
+    /// and `flow.request:text()` (`:json()`, `:form()`) in a headers hook of
+    /// the same message: each raises when it runs.
+    fn flow_method(&mut self, at: usize) {
+        let (Some(method), true) = (self.tok(at + 1), self.is_at(at + 2, "(")) else {
+            return;
+        };
+        if at == 0 || !self.toks[at - 1].is_name() {
+            return;
+        }
+        let method = method.text.clone();
+        let line = self.toks[at].line;
+        let dotted = |i: usize| i > 0 && (self.toks[i - 1].is(".") || self.toks[i - 1].is(":"));
+        // `flow:m(` or `flow.request:m(`.
+        let (recv, side) = if at >= 3
+            && self.toks[at - 2].is(".")
+            && self.toks[at - 3].is_name()
+            && !dotted(at - 3)
+            && matches!(self.toks[at - 1].text.as_str(), "request" | "response")
+        {
+            (at - 3, Some(self.toks[at - 1].text.clone()))
+        } else if !dotted(at - 1) {
+            (at - 1, None)
+        } else {
+            return;
+        };
+        let Some(phase) = self.hook_phase(&self.toks[recv].text) else {
+            return;
+        };
+        if self.protected() {
+            return;
+        }
+        let headers = matches!(phase, Phase::RequestHeaders | Phase::ResponseHeaders);
+        match (side.as_deref(), method.as_str()) {
+            (None, "intercept") if headers => self.push_error(
+                line,
+                "intercept-in-headers-hook",
+                "flow:intercept() raises in a request_headers or response_headers hook: the intercept queue holds whole messages, and a headers hook does not have the body yet".to_owned(),
+                "intercept in t.on(\"request\", ...) or t.on(\"response\", ...)".to_owned(),
+            ),
+            (None, "stream") if phase == Phase::Body => self.push_error(
+                line,
+                "stream-in-body-hook",
+                "flow:stream() raises in a request or response hook: only a request_headers or response_headers hook can stream a body, here the body is already read".to_owned(),
+                "call flow:stream() in t.on(\"request_headers\", ...) or t.on(\"response_headers\", ...)".to_owned(),
+            ),
+            (Some(side), "text" | "json" | "form")
+                if (side == "request" && phase == Phase::RequestHeaders)
+                    || (side == "response" && phase == Phase::ResponseHeaders) =>
+            {
+                let api = format!("flow.{side}:{method}");
+                self.push_error(
+                    line,
+                    "body-read-in-headers-hook",
+                    format!(
+                        "{} (this is a {side}_headers hook)",
+                        body_not_read(&api, side == "response")
+                    ),
+                    format!("read the body in t.on(\"{side}\", ...), or stream it with flow:stream()"),
+                );
+            }
+            _ => {}
+        }
     }
 
     /// `:name(` after an expression: a hook-only method in a command.
     fn method(&mut self, at: usize) {
+        self.flow_method(at);
         if self.ctx() != Ctx::Command {
             return;
         }
@@ -337,9 +522,12 @@ impl Walker<'_, '_> {
         if after_dot {
             return at + 1;
         }
-        if self.aliases.contains(&tok.text) && self.is_at(at + 1, ".") {
-            return self.api_chain(at);
+        if let Some(base) = self.aliases.get(&tok.text)
+            && (!base.is_empty() || self.is_at(at + 1, "."))
+        {
+            return self.api_chain(at, base.to_vec());
         }
+        self.body_read(at);
         if tok.text == "table"
             && self.is_at(at + 1, ".")
             && self
@@ -411,8 +599,8 @@ impl Walker<'_, '_> {
     }
 
     /// `t.a.b(...)`: resolves the chain against the reference.
-    fn api_chain(&mut self, at: usize) -> usize {
-        let mut segments = Vec::new();
+    fn api_chain(&mut self, at: usize, base: Vec<String>) -> usize {
+        let mut segments = base;
         let mut next = at + 1;
         while self.is_at(next, ".") && self.tok(next + 1).is_some_and(Token::is_name) {
             segments.push(self.toks[next + 1].text.clone());
@@ -432,6 +620,9 @@ impl Walker<'_, '_> {
                 detail: None,
                 fix: Some("move the t.on call out of the function".to_owned()),
             });
+        }
+        if segments.as_slice() == ["cmd"] {
+            self.refused_command(next, line);
         }
         match self.known.resolve(&segments) {
             Resolution::Unknown {
@@ -496,6 +687,39 @@ impl Walker<'_, '_> {
             Resolution::Fine => {}
         }
         next
+    }
+
+    /// `t.cmd("scripts.trust", ...)`: a command a script may never call. The
+    /// list is the one `t.cmd` itself refuses by (`api::cmd::SCRIPT_REFUSED`).
+    fn refused_command(&mut self, open: usize, line: u32) {
+        if !self.is_at(open, "(") {
+            return;
+        }
+        let Some(name) = self.tok(open + 1).filter(|t| {
+            t.kind == Kind::Str && (self.is_at(open + 2, ",") || self.is_at(open + 2, ")"))
+        }) else {
+            return;
+        };
+        let name = name.text.clone();
+        let Some(entry) = refused(&name) else {
+            return;
+        };
+        let message = format!(
+            "{} cannot be called from a script: {}; a person runs it",
+            shown(&name),
+            entry.why
+        );
+        self.out.push(Finding {
+            line: Some(line),
+            severity: Severity::Error,
+            code: "cmd-refused",
+            message,
+            detail: None,
+            fix: Some(format!(
+                "a person runs it: teapot {}",
+                shown(&name).replace('.', " ")
+            )),
+        });
     }
 
     /// The warning for names one role writes and the other reads.
