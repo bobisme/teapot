@@ -2004,3 +2004,27 @@
 1795233236813206	teapot-gyf0rt	itc:AQ		item.move	bn-1gbx	{"reason":"Merged ac744d5; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:I0YOfqMF-1ssGDjF7MwxpIK1TaRXH7EepnIG6Hbfqtw
 1795233586512614	teapot-gyf0rt	itc:AQ		item.comment	bn-a8jf	{"body":"Watch item (lead): tests/obs.rs a_start_up_failure_after_the_lua_host_started_leaves_no_thread_behind failed 20 of 30 runs at main 6887a26 ('left running: [lua-hook]' after drop(Lua)) per the bn-3adi worker, and 0 of 40 at ac744d5 (after bn-3j1u, bn-16am, bn-1gbx). The cause was not identified: find which change fixed it (bisect those three) and confirm it is fixed, not rarer: a hook thread that outlives drop is a leak."}	blake3:CnFvTLoGJ-7PXjZP2mJ7V17_l8ly2_hijbESex57itU
 1795233721183428	teapot-gyf0rt	itc:AQ		item.move	bn-3adi	{"reason":"Merged 7c72e33; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:rc1bedSzEqoZjL0KZN-9Hmm_v1LvE5EmnYoKG27ZDJw
+1795234072992543	teapot-gyf0rt	itc:AQ		item.move	bn-6keo	{"reason":"Merged c22ba29; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:NlswZbZV82Kf-hL3hyogR4jct2_LqEtQs9oU3ZPylMM
+1795234085049619	teapot-gyf0rt	itc:AQ		item.move	bn-125r	{"state":"doing"}	blake3:ckbtkfaUIFXaAFPwz2AGqZSkSWsCHPIU9J2wNJN6R-s
+1795234085063223	teapot-gyf0rt	itc:AQ		item.assign	bn-125r	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:M4euzC0mvPd3Y2hb9WlBCWQlxaZcy-9rk1bQzokrKdM
+1795234085415944	teapot-gyf0rt	itc:AQ		item.move	bn-1904	{"state":"doing"}	blake3:oGzvoErUvM_eKyJT_i0rEBkD32CPG-nHlh7ITnaGey8
+1795234085429645	teapot-gyf0rt	itc:AQ		item.assign	bn-1904	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:9QQUrUqTFad8PHRvv4HYfDE6Zjj0djQqWDWp1OK-zPc
+1795234085858271	teapot-gyf0rt	itc:AQ		item.move	bn-2wv9	{"state":"doing"}	blake3:HI_vv_x2-rT8bDfLA1NQBLsb_xVe24uNy4Inb4lrubE
+1795234085871723	teapot-gyf0rt	itc:AQ		item.assign	bn-2wv9	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:izTz6e3HP88bjlrz5BIg2IWyXosDdNHcgD803P0bKJc
+1795234086293593	teapot-gyf0rt	itc:AQ		item.move	bn-hnd4	{"state":"doing"}	blake3:g7GNPIs10lg6bCfjR2XQ5F9xC24Hp-cMqbhJFRA0Phk
+1795234086307215	teapot-gyf0rt	itc:AQ		item.assign	bn-hnd4	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:2HbiUppsTYyMXPJBGktAahYJ4JeU90Q3YiH2cWOAyjw
+1795234086747709	teapot-gyf0rt	itc:AQ		item.move	bn-pba0	{"state":"doing"}	blake3:GdhLUeioOp_hAgyRWY5Ux247Kn-xiJ_fTUS4l9PXAhA
+1795234086770982	teapot-gyf0rt	itc:AQ		item.assign	bn-pba0	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:V9W6Df10Yq8Z06Szs8MO-ZcMoSzIUMjkB_TewbKIiJ4
+1795234274617423	teapot-gyf0rt	itc:AQ		item.move	bn-39op	{"reason":"Merged b84e227; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:QSO9aNtjs7yBt_o0MT6cdhFT_hqSb_wJZpM245CraHQ
+1795234282693596	teapot-gyf0rt	itc:AQ		item.move	bn-26qc	{"state":"doing"}	blake3:P9gls-f50CwNZUim-ZU8NimQkLiF4piumbnq2rR5bjg
+1795234282709896	teapot-gyf0rt	itc:AQ		item.assign	bn-26qc	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:JIgfzvTHyiVvSENW416Kb9t7qPdtfBeXt22f8MRm17k
+1795234283097896	teapot-gyf0rt	itc:AQ		item.move	bn-2nel	{"state":"doing"}	blake3:6x_4yapLH_8S_LefaKRSck6GOD6FkPLTGj9SGtpYUF0
+1795234283113530	teapot-gyf0rt	itc:AQ		item.assign	bn-2nel	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:xGM5HudLcnZUjgrco9KDZa2FdGpwwdGYWiAnPBDbBic
+1795234283510024	teapot-gyf0rt	itc:AQ		item.move	bn-30oe	{"state":"doing"}	blake3:LLw7z96LW4UHCgfuyHkW6_r1DQXdKmOGARG8nkY9FRM
+1795234283521532	teapot-gyf0rt	itc:AQ		item.assign	bn-30oe	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:V7dGJk4rxYJe8HcoMVSuEs0Or3DqGK2XbjRC52Ux6yY
+1795234283899334	teapot-gyf0rt	itc:AQ		item.move	bn-s57n	{"state":"doing"}	blake3:blmS8aONlwVDJXV29aDNkFHO7i_8AUUxKAiTFW_WuGY
+1795234283916316	teapot-gyf0rt	itc:AQ		item.assign	bn-s57n	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:nfb-pvXIEHNhT42ySaQF0iytUkQkEn-AFkuIVfXRRvc
+1795235965016495	teapot-gyf0rt	itc:AQ		item.create	bn-2y8p	{"description":"CI run 44864074953 failed at tests/obs.rs:491: assert_eq!(lua_threads().len(), 2) right after Lua::start saw only [lua-hook]. A thread sets its comm from inside the new thread, so /proc/self/task shows the name late on a slow machine. Same kind of lag after stop: a joined thread can still be listed for a moment (seen locally as 'left running: [lua-hook]'). Fix: bounded waits in the test for both; a real leak still fails. Acceptance: test passes 200 runs under load; CI green.","kind":"bug","parent":"bn-2n4p","size":"xs","title":"obs child_lua_threads races thread naming: counts Lua threads before the new thread has set its name (CI red)"}	blake3:w49YyfZxvF8tDFZ_7Y547D0jxPFdMte4hAQ6cQsWCiM
+1795235968795405	teapot-gyf0rt	itc:AQ		item.move	bn-2y8p	{"state":"doing"}	blake3:fbVTAFzxIXqX4NVl9YXqqQXu0lr9p1Kv83BWdIv2KlA
+1795235968813396	teapot-gyf0rt	itc:AQ		item.assign	bn-2y8p	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:MXuQ6K4BVWf-UDivhfXV4Eu7Nuvdj_GV5o4AMD4bOCs
+1795236461895610	teapot-gyf0rt	itc:AQ		item.move	bn-2y8p	{"reason":"Merged ba8d5f1; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:H-hoY-4Mr_Fe43jQL2_bqsbrmFVyjYBRsWDFQma2S8M
