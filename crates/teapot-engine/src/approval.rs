@@ -6,13 +6,25 @@
 //!
 //! [`ApprovalStore::is_approved`], [`ApprovalStore::approve`],
 //! [`ApprovalStore::revoke`]; approving is refused while the policy is locked.
-//! Used by map-local rules now and `scripts trust` (M3) later.
+//! Used by map-local rules and `scripts trust` (bn-2o5i).
 //! `browser/approval.rs` (bn-1a5) is the M1 precedent.
 //!
 //! ```text
-//! <state>/approvals.json   {"version":1,"projects":{"<id>":{"<kind>":["<digest>",..]}}}   0600
+//! <state>/approvals.json   {"version":1,"projects":{"<id>":{"<key>":["<digest>",..]}}}   0600
 //! <state>/approvals.lock   serializes read-modify-write between processes
 //! ```
+//!
+//! # Keys: kind, or kind and path (bn-2o5i)
+//!
+//! An approval is kept under a key. For a map-local rule the key is its
+//! kind (`map-local`), and the rule's text and file are in its digest. For
+//! an item that lives at a path, a project script, the key is the kind and
+//! the absolute path (`script:/home/me/shop/.teapot/scripts/sign.lua`;
+//! [`ApprovalStore::approve_at`] and the other `_at` calls), so the store
+//! can say which revisions of which file were approved: "changed since
+//! trusted" is a path with approved digests none of which is the file's,
+//! and a project copied to another path is a new key, so not approved. The
+//! file format is unchanged (version 1): a key is any string.
 //!
 //! # Hostile input
 //!
@@ -138,6 +150,20 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
+/// The key an approval is kept under: the kind, or `<kind>:<path>` for an
+/// item at a path.
+fn key(kind: Kind, path: Option<&str>) -> String {
+    path.map_or_else(
+        || kind.as_str().to_owned(),
+        |p| format!("{}:{p}", kind.as_str()),
+    )
+}
+
+/// A path usable in a key: absolute, with no control characters.
+fn is_key_path(path: &str) -> bool {
+    path.starts_with('/') && !path.chars().any(char::is_control)
+}
+
 fn is_digest(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -172,6 +198,17 @@ impl ApprovalStore {
     /// closed: a missing, damaged or untrusted file approves nothing.
     #[must_use]
     pub fn is_approved(&self, project_id: &str, kind: Kind, digest: &str) -> bool {
+        self.is_approved_key(project_id, &key(kind, None), digest)
+    }
+
+    /// Whether the user approved exactly this digest for the item of `kind`
+    /// at `path` in the project. Fails closed, as [`Self::is_approved`].
+    #[must_use]
+    pub fn is_approved_at(&self, project_id: &str, kind: Kind, path: &str, digest: &str) -> bool {
+        is_key_path(path) && self.is_approved_key(project_id, &key(kind, Some(path)), digest)
+    }
+
+    fn is_approved_key(&self, project_id: &str, key: &str, digest: &str) -> bool {
         if project_id.is_empty() || !is_digest(digest) {
             return false;
         }
@@ -180,10 +217,102 @@ impl ApprovalStore {
             .and_then(|items| {
                 items
                     .get(project_id)?
-                    .get(kind.as_str())
+                    .get(key)
                     .map(|set| set.contains(digest))
             })
             .unwrap_or(false)
+    }
+
+    /// Every digest approved for the item of `kind` at `path`.
+    ///
+    /// # Errors
+    ///
+    /// [`ApprovalError::Untrusted`] when the store file is not safe to read
+    /// (nothing in it counts then).
+    pub fn approved_at(
+        &self,
+        project_id: &str,
+        kind: Kind,
+        path: &str,
+    ) -> Result<BTreeSet<String>, ApprovalError> {
+        let items = self.load()?;
+        Ok(items
+            .get(project_id)
+            .and_then(|keys| keys.get(&key(kind, Some(path))))
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// The items of `kind` approved at a path in the project: each path and
+    /// its approved digests, in path order.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::approved_at`].
+    pub fn listing(
+        &self,
+        project_id: &str,
+        kind: Kind,
+    ) -> Result<Vec<(String, BTreeSet<String>)>, ApprovalError> {
+        let prefix = format!("{}:", kind.as_str());
+        let items = self.load()?;
+        Ok(items
+            .get(project_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|(k, set)| Some((k.strip_prefix(&prefix)?.to_owned(), set.clone())))
+            .collect())
+    }
+
+    /// Records the approval of `digest` for the item of `kind` at `path`
+    /// (absolute). Refused while `lock` is locked, as [`Self::approve`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::approve`]; [`ApprovalError::Invalid`] for a path that is
+    /// not absolute or holds a control character.
+    pub fn approve_at(
+        &self,
+        lock: &PolicyLock,
+        project_id: &str,
+        kind: Kind,
+        path: &str,
+        digest: &str,
+    ) -> Result<(), ApprovalError> {
+        if !is_key_path(path) {
+            return Err(ApprovalError::Invalid(
+                "the path is not absolute or holds a control character",
+            ));
+        }
+        self.approve_key(lock, project_id, key(kind, Some(path)), digest)
+    }
+
+    /// Withdraws approvals of the item of `kind` at `path`: `digest`, or
+    /// every digest when `None`. Allowed while locked. Returns how many were
+    /// withdrawn.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::revoke`].
+    pub fn revoke_at(
+        &self,
+        project_id: &str,
+        kind: Kind,
+        path: &str,
+        digest: Option<&str>,
+    ) -> Result<usize, ApprovalError> {
+        let mut removed = 0;
+        self.revoke_key(project_id, &key(kind, Some(path)), |set| {
+            let before = set.len();
+            match digest {
+                Some(d) => {
+                    set.remove(d);
+                }
+                None => set.clear(),
+            }
+            removed = before - set.len();
+        })?;
+        Ok(removed)
     }
 
     /// Records the approval. Refused while `lock` is locked, as
@@ -200,6 +329,16 @@ impl ApprovalStore {
         kind: Kind,
         digest: &str,
     ) -> Result<(), ApprovalError> {
+        self.approve_key(lock, project_id, key(kind, None), digest)
+    }
+
+    fn approve_key(
+        &self,
+        lock: &PolicyLock,
+        project_id: &str,
+        key: String,
+        digest: &str,
+    ) -> Result<(), ApprovalError> {
         if lock.is_locked() {
             return Err(ApprovalError::PolicyLocked);
         }
@@ -213,7 +352,7 @@ impl ApprovalStore {
             items
                 .entry(project_id.to_owned())
                 .or_default()
-                .entry(kind.as_str().to_owned())
+                .entry(key)
                 .or_default()
                 .insert(digest.to_owned());
         })
@@ -226,15 +365,26 @@ impl ApprovalStore {
     ///
     /// [`ApprovalError::Untrusted`] or the file system's error.
     pub fn revoke(&self, project_id: &str, kind: Kind, digest: &str) -> Result<(), ApprovalError> {
+        self.revoke_key(project_id, &key(kind, None), |set| {
+            set.remove(digest);
+        })
+    }
+
+    fn revoke_key(
+        &self,
+        project_id: &str,
+        key: &str,
+        change: impl FnOnce(&mut BTreeSet<String>),
+    ) -> Result<(), ApprovalError> {
         if !self.path().exists() && fs::symlink_metadata(self.path()).is_err() {
             return Ok(());
         }
         self.modify(|items| {
             if let Some(kinds) = items.get_mut(project_id) {
-                if let Some(set) = kinds.get_mut(kind.as_str()) {
-                    set.remove(digest);
+                if let Some(set) = kinds.get_mut(key) {
+                    change(set);
                     if set.is_empty() {
-                        kinds.remove(kind.as_str());
+                        kinds.remove(key);
                     }
                 }
                 if kinds.is_empty() {
@@ -608,6 +758,66 @@ mod tests {
         fs::create_dir_all(project.join(".teapot")).expect("dir");
         fs::write(project.join(".teapot/approvals.json"), body_for("p", &x)).expect("write");
         assert!(!s.is_approved("p", Kind::MapLocal, &x));
+    }
+
+    #[test]
+    fn an_approval_at_a_path_is_kept_per_path_and_lists_and_revokes() {
+        let (_t, s) = store();
+        let (a, b) = (d("a"), d("b"));
+        let here = "/home/me/shop/.teapot/scripts/sign.lua";
+        let copy = "/tmp/shop-copy/.teapot/scripts/sign.lua";
+        s.approve_at(&unlocked(), "p", Kind::Script, here, &a)
+            .expect("approve");
+        assert!(s.is_approved_at("p", Kind::Script, here, &a));
+        assert!(!s.is_approved_at("p", Kind::Script, copy, &a), "per path");
+        assert!(
+            !s.is_approved("p", Kind::Script, &a),
+            "a path key is not the kind key"
+        );
+        assert!(!s.is_approved_at("p", Kind::MapLocal, here, &a), "per kind");
+        assert!(
+            !s.is_approved_at("q", Kind::Script, here, &a),
+            "per project"
+        );
+        s.approve_at(&unlocked(), "p", Kind::Script, here, &b)
+            .expect("approve");
+        assert_eq!(
+            s.listing("p", Kind::Script).expect("list"),
+            [(here.to_owned(), [a.clone(), b].into_iter().collect())]
+        );
+        assert_eq!(s.listing("p", Kind::MapLocal).expect("list"), []);
+        assert_eq!(
+            s.revoke_at("p", Kind::Script, here, Some(&a))
+                .expect("revoke"),
+            1
+        );
+        assert_eq!(
+            s.approved_at("p", Kind::Script, here).expect("read").len(),
+            1
+        );
+        assert_eq!(
+            s.revoke_at("p", Kind::Script, here, None).expect("revoke"),
+            1
+        );
+        assert_eq!(s.listing("p", Kind::Script).expect("list"), []);
+        for bad in ["relative/x.lua", "/a\nb.lua", ""] {
+            assert!(matches!(
+                s.approve_at(&unlocked(), "p", Kind::Script, bad, &a),
+                Err(ApprovalError::Invalid(_))
+            ));
+            assert!(!s.is_approved_at("p", Kind::Script, bad, &a));
+        }
+        assert!(matches!(
+            s.approve_at(&locked(), "p", Kind::Script, here, &a),
+            Err(ApprovalError::PolicyLocked)
+        ));
+        // Map-local approvals sit beside them untouched.
+        s.approve(&unlocked(), "p", Kind::MapLocal, &a)
+            .expect("approve");
+        s.approve_at(&unlocked(), "p", Kind::Script, here, &a)
+            .expect("approve");
+        s.revoke_at("p", Kind::Script, here, None).expect("revoke");
+        assert!(s.is_approved("p", Kind::MapLocal, &a));
     }
 
     #[test]

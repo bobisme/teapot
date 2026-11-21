@@ -3,9 +3,11 @@ source: crates/teapot/tests/cli/scripts.rs
 expression: text
 ---
 broken  user     not-loaded  []  []  no engine is running, so nothing is loaded
+dup     user     not-loaded  []  []  no engine is running, so nothing is loaded
 tagger  user     not-loaded  []  []  no engine is running, so nothing is loaded
-dup     project  not-loaded  []  []  no engine is running; a project script runs only once approved
-theirs  project  not-loaded  []  []  no engine is running; a project script runs only once approved
-dup     user     overridden  []  []  a script of the same name from project wins
+dup     project  untrusted   []  []  not trusted, so nothing of it runs; it would override user once trusted
+theirs  project  untrusted   []  []  not trusted, so nothing of it runs
 Note: no engine is running: these are the files found, none is loaded; start one with `teapot proxy start`
+Warn: dup: not trusted, so nothing of it runs; it would override user once trusted; check it with `teapot scripts trust dup --dry-run`, then run `teapot scripts trust dup`
+Warn: theirs: not trusted, so nothing of it runs; check it with `teapot scripts trust theirs --dry-run`, then run `teapot scripts trust theirs`
 Next: teapot proxy start

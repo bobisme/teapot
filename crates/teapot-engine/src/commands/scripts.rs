@@ -28,7 +28,7 @@ use teapot_api::commands::scripts::{
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply};
 use teapot_core::dirs::Env;
 use teapot_lua::error::ScriptError;
-use teapot_lua::loader::{Places, ScriptFile, bundled, discover};
+use teapot_lua::loader::{Places, bundled, discover_opened};
 use teapot_lua::ops::{Caller, Job, JobError, JobId, JobKind, JobResult};
 use teapot_lua::registrations::Registrations;
 use teapot_lua::script::{ScriptId, Source};
@@ -36,7 +36,10 @@ use teapot_lua::script::{ScriptId, Source};
 use super::Offline;
 use super::projects::{ProjectCtx, located};
 use crate::engine::EngineCtx;
-use crate::lua::loader::{LoadError, ScriptDirs, ScriptEntry, ScriptSet, ScriptStatus, off_worker};
+use crate::lua::loader::{
+    LoadError, ScriptDirs, ScriptEntry, ScriptSet, ScriptStatus, TrustCheck, off_worker,
+};
+use crate::lua::trust::{Verdict, open_nonblocking, untrusted_message};
 
 /// The most rows `scripts list` returns; scripts are files in two
 /// directories, and a directory holding more is a mistake worth saying so.
@@ -99,7 +102,25 @@ fn blank(id: &ScriptId, state: &str, generation: Option<u64>) -> ScriptRow {
         previous_running: false,
         overridden_by: None,
         note: None,
+        fix: None,
     }
+}
+
+/// The note and fix of an untrusted project script (bn-2o5i): whether it
+/// changed since it was trusted, what it would override once trusted, and
+/// the command that trusts it.
+fn mark_untrusted(row: &mut ScriptRow, changed: bool, would_override: Option<Source>) {
+    state::UNTRUSTED.clone_into(&mut row.state);
+    let mut note = if changed {
+        "changed since trusted, so nothing of it runs".to_owned()
+    } else {
+        "not trusted, so nothing of it runs".to_owned()
+    };
+    if let Some(by) = would_override {
+        let _ = write!(note, "; it would override {by} once trusted");
+    }
+    row.note = Some(note);
+    row.fix = Some(format!("teapot scripts trust {}", row.name));
 }
 
 /// One row of what the engine loaded.
@@ -131,13 +152,10 @@ fn engine_row(entry: &ScriptEntry, generation: u64) -> ScriptRow {
                 "nothing of this script runs".to_owned()
             });
         }
-        ScriptStatus::Untrusted => {
-            state::UNTRUSTED.clone_into(&mut row.state);
-            row.note = Some(
-                "its digest is not approved, so nothing of it runs (teapot scripts trust)"
-                    .to_owned(),
-            );
-        }
+        ScriptStatus::Untrusted {
+            changed,
+            would_override,
+        } => mark_untrusted(&mut row, *changed, *would_override),
         ScriptStatus::Overridden { by } => {
             state::OVERRIDDEN.clone_into(&mut row.state);
             row.overridden_by = Some(place(*by));
@@ -156,23 +174,42 @@ fn rows_of(set: &ScriptSet) -> Vec<ScriptRow> {
         .collect()
 }
 
-/// The rows of the files on disk, for a process with no engine.
-fn offline_rows(dirs: &ScriptDirs) -> Vec<ScriptRow> {
-    let found = discover(&Places {
-        bundled: bundled::ALL,
-        user: dirs.user.clone(),
-        project: dirs.project.clone(),
-    });
+/// The rows of the files on disk, for a process with no engine. A project
+/// script is judged by `trust` as the engine would judge it.
+fn offline_rows(dirs: &ScriptDirs, trust: &TrustCheck) -> Vec<ScriptRow> {
+    let mut changed = std::collections::HashMap::new();
+    let found = discover_opened(
+        &Places {
+            bundled: bundled::ALL,
+            user: dirs.user.clone(),
+            project: dirs.project.clone(),
+        },
+        &mut |file| {
+            let verdict = trust(file);
+            changed.insert(file.id.name.clone(), verdict == Verdict::Changed);
+            verdict == Verdict::Trusted
+        },
+        open_nonblocking,
+    );
     let mut rows: Vec<ScriptRow> = Vec::new();
     for file in &found.scripts {
         let mut row = blank(&file.id, state::NOT_LOADED, None);
         row.note = Some(
             if file.id.source.needs_trust() {
-                "no engine is running; a project script runs only once approved"
+                "no engine is running; it is trusted, so it runs when one starts"
             } else {
                 "no engine is running, so nothing is loaded"
             }
             .to_owned(),
+        );
+        rows.push(row);
+    }
+    for file in &found.untrusted {
+        let mut row = blank(&file.id, state::NOT_LOADED, None);
+        mark_untrusted(
+            &mut row,
+            changed.get(&file.id.name).copied().unwrap_or(false),
+            file.would_override,
         );
         rows.push(row);
     }
@@ -217,7 +254,10 @@ fn counts(rows: &[ScriptRow]) -> (u64, u64, u64) {
 // ---- list ---------------------------------------------------------------------
 
 fn list_offline(ctx: &Offline) -> Result<Reply<Vec<ScriptRow>>, CommandError> {
-    let rows = offline_rows(&offline_dirs(ctx)?);
+    // No readable approval store (no project yet): nothing is trusted.
+    let trust = super::scripts_trust::offline_trust(ctx)
+        .unwrap_or_else(|| std::sync::Arc::new(|_: &_| Verdict::Untrusted));
+    let rows = offline_rows(&offline_dirs(ctx)?, &trust);
     let mut reply = Reply::new(rows.clone());
     reply = reply.advise(Advice::new(
         AdviceLevel::Info,
@@ -234,6 +274,9 @@ fn list_offline(ctx: &Offline) -> Result<Reply<Vec<ScriptRow>>, CommandError> {
                 row.error.as_deref().unwrap_or("unreadable")
             ),
         ));
+    }
+    for row in rows.iter().filter(|r| r.state == state::UNTRUSTED) {
+        reply = reply.advise(untrusted_advice(row));
     }
     Ok(reply.next("teapot proxy start"))
 }
@@ -284,8 +327,11 @@ fn untrusted_advice(row: &ScriptRow) -> Advice {
         AdviceLevel::Warn,
         "script-untrusted",
         format!(
-            "{}: a project script runs only once its digest is approved: teapot scripts trust {}",
-            row.name, row.name
+            "{}: {}; check it with `teapot scripts trust {} --dry-run`, then run `teapot scripts trust {}`",
+            row.name,
+            row.note.as_deref().unwrap_or("not trusted"),
+            row.name,
+            row.name
         ),
     )
 }
@@ -492,40 +538,85 @@ fn job_error(error: &JobError, file: &str) -> CommandError {
     }
 }
 
-/// Whether `found` may run: a project file at an approved digest, a user
-/// file, or an own file outside the script directories while the policy is
-/// not locked.
-fn admit(ctx: &EngineCtx, found: &Found, stem: &str) -> Result<(), CommandError> {
-    match found.inside {
-        Some(Source::Project) => {
-            let script = ScriptFile {
-                id: ScriptId::new(stem.to_owned(), Source::Project, Some(found.path.clone())),
-                text: found.text.clone(),
-            };
-            if !ctx.lua.script_trusted(&script) {
-                return Err(CommandError::refused(
-                    "script-not-trusted",
-                    format!(
-                        "`{}` is a project script and its digest is not approved, so it does not run",
-                        found.path.display()
-                    ),
-                )
-                .with_fix(format!("teapot scripts trust {stem}")));
+/// The bytes a project file runs with (bn-2o5i): it is read as discovery
+/// reads project scripts (no links, no special files, its modules with
+/// it) and runs only at a digest the trust check approves. A file in a
+/// subdirectory is a module, not a script. Blocking: off the workers.
+fn trusted_project_text(
+    trust: &TrustCheck,
+    project: &Path,
+    path: &Path,
+    stem: &str,
+) -> Result<Vec<u8>, CommandError> {
+    let shown = path.display();
+    if path.parent() != Some(canonical(project).as_path()) {
+        return Err(CommandError::refused(
+            "project-module",
+            format!(
+                "`{shown}` is in a subdirectory of the project's scripts, so it is a module; only a script directly in .teapot/scripts/ runs"
+            ),
+        )
+        .with_fix("teapot scripts list"));
+    }
+    let mut verdict = Verdict::Untrusted;
+    let found = discover_opened(
+        &Places {
+            bundled: &[],
+            user: None,
+            project: Some(project.to_owned()),
+        },
+        &mut |file| {
+            let v = trust(file);
+            if file.id.name == stem {
+                verdict = v;
             }
-        }
-        Some(_) => {}
-        None => {
-            ctx.policy.refuse_outside_script()?;
-            if !found.own {
-                return Err(CommandError::refused(
-                    "file-not-yours",
-                    format!(
-                        "`{}` belongs to another user than the project; only your own files run outside the script directories",
-                        found.path.display()
-                    ),
-                )
-                .with_fix("teapot scripts run ~/.config/teapot/scripts/<file>.lua"));
-            }
+            v == Verdict::Trusted
+        },
+        open_nonblocking,
+    );
+    if let Some(file) = found.scripts.into_iter().find(|f| f.id.name == stem) {
+        return Ok(file.text);
+    }
+    if found.untrusted.iter().any(|u| u.id.name == stem) {
+        return Err(CommandError::refused(
+            "script-not-trusted",
+            format!(
+                "`{shown}` does not run: {}",
+                untrusted_message(stem, verdict == Verdict::Changed)
+            ),
+        )
+        .with_fix(format!("teapot scripts trust {stem}")));
+    }
+    let why = found
+        .problems
+        .into_iter()
+        .find(|(id, _)| id.name == stem || id.name == "project")
+        .map_or_else(
+            || "it is not a script name teapot loads".to_owned(),
+            |(_, e)| e.message,
+        );
+    Err(CommandError::refused(
+        "script-unreadable",
+        format!("`{shown}` cannot be taken as a project script: {why}"),
+    )
+    .with_fix("teapot scripts list"))
+}
+
+/// Whether `found` may run: a user file, or an own file outside the script
+/// directories while the policy is not locked. A project file is judged by
+/// [`trusted_project_text`].
+fn admit(ctx: &EngineCtx, found: &Found) -> Result<(), CommandError> {
+    if found.inside.is_none() {
+        ctx.policy.refuse_outside_script()?;
+        if !found.own {
+            return Err(CommandError::refused(
+                "file-not-yours",
+                format!(
+                    "`{}` belongs to another user than the project; only your own files run outside the script directories",
+                    found.path.display()
+                ),
+            )
+            .with_fix("teapot scripts run ~/.config/teapot/scripts/<file>.lua"));
         }
     }
     Ok(())
@@ -564,7 +655,30 @@ impl Handler<EngineCtx> for ScriptsRun {
             .path
             .file_stem()
             .map_or_else(|| "script".to_owned(), |s| s.to_string_lossy().into_owned());
-        admit(ctx, &found, &stem)?;
+        admit(ctx, &found)?;
+        let source = if found.inside == Some(Source::Project) {
+            let trust = ctx.lua.trust_check();
+            let project = ctx
+                .lua
+                .script_dirs()
+                .and_then(|d| d.project)
+                .ok_or_else(|| {
+                    CommandError::system(
+                        "no-project-scripts",
+                        "the engine has no project scripts directory",
+                    )
+                })?;
+            let (path, name) = (found.path.clone(), stem.clone());
+            off_worker(&cx, move || {
+                trusted_project_text(&trust, &project, &path, &name)
+            })
+            .await
+            .ok_or_else(|| {
+                CommandError::system("file-unreadable", "the file could not be read in time")
+            })??
+        } else {
+            found.text
+        };
 
         let (tx, mut rx) = oneshot::channel::<JobResult>();
         let id = crate::lua::next_job_id();
@@ -573,7 +687,7 @@ impl Handler<EngineCtx> for ScriptsRun {
             kind: JobKind::RunFile {
                 path: found.path.clone(),
                 args: args.args.clone().into_boxed_slice(),
-                source: found.text.into_boxed_slice(),
+                source: source.into_boxed_slice(),
             },
             caller: Caller {
                 script: Some(stem),

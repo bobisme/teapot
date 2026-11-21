@@ -154,6 +154,10 @@ pub const ALL: &[Describe] = &[
     CommandInfo::of::<scripts_check::ScriptsCheck>,
     // bn-2wv9: scripts new.
     // bn-1s43: scripts trust|untrust.
+    // (bn-2o5i: the first form of scripts trust|untrust|approvals.)
+    CommandInfo::of::<scripts_trust::ScriptsTrust>,
+    CommandInfo::of::<scripts_trust::ScriptsUntrust>,
+    CommandInfo::of::<scripts_trust::ScriptsApprovals>,
     // bn-hnd4: lua eval.
     // bn-1wd5: scope suggest.
     CommandInfo::of::<scope_suggest::ScopeSuggest>,

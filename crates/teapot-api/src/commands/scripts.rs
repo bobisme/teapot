@@ -66,8 +66,12 @@ pub struct ScriptRow {
     /// For `overridden`: the place of the script that runs instead.
     pub overridden_by: Option<String>,
     /// One line that explains the state when the state alone does not
-    /// (`no engine is running`, `its digest is not approved`).
+    /// (`no engine is running`, `changed since trusted`, `would override
+    /// user once trusted`).
     pub note: Option<String>,
+    /// The command that makes it run, when one does: `teapot scripts trust
+    /// <name>` for an `untrusted` project script (bn-2o5i).
+    pub fix: Option<String>,
 }
 
 /// Arguments of `teapot scripts list`: none.

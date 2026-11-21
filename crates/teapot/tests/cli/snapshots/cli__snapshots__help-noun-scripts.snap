@@ -2,16 +2,19 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: help
 ---
-check, list, reload, run
+approvals, check, list, reload, run, trust, untrust
 
 Usage: teapot scripts [OPTIONS] <COMMAND>
 
 Commands:
-  check   Find syntax and API mistakes in scripts without running them
-  list    List the scripts, where they are from, and whether they run
-  reload  Find the scripts again and load the new revisions
-  run     Run a Lua file once in the running engine and print what it returns
-  help    Print this message or the help of the given subcommand(s)
+  approvals  List the trusted digests of this project's scripts
+  check      Find syntax and API mistakes in scripts without running them
+  list       List the scripts, where they are from, and whether they run
+  reload     Find the scripts again and load the new revisions
+  run        Run a Lua file once in the running engine and print what it returns
+  trust      Trust project scripts at their current digest
+  untrust    Withdraw the trust of project scripts
+  help       Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help

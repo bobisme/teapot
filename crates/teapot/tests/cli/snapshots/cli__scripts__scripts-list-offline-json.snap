@@ -10,6 +10,16 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
       "type": "engine-not-running"
     },
     {
+      "level": "warn",
+      "message": "dup: not trusted, so nothing of it runs; it would override user once trusted; check it with `teapot scripts trust dup --dry-run`, then run `teapot scripts trust dup`",
+      "type": "script-untrusted"
+    },
+    {
+      "level": "warn",
+      "message": "theirs: not trusted, so nothing of it runs; check it with `teapot scripts trust theirs --dry-run`, then run `teapot scripts trust theirs`",
+      "type": "script-untrusted"
+    },
+    {
       "command": "teapot proxy start",
       "level": "info",
       "message": "teapot proxy start",
@@ -23,6 +33,7 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
       "error_kind": null,
       "error_line": null,
       "file": "<root>/config/teapot/scripts/broken.lua",
+      "fix": null,
       "generation": null,
       "hooks": [],
       "name": "broken",
@@ -37,7 +48,24 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
       "error": null,
       "error_kind": null,
       "error_line": null,
+      "file": "<root>/config/teapot/scripts/dup.lua",
+      "fix": null,
+      "generation": null,
+      "hooks": [],
+      "name": "dup",
+      "note": "no engine is running, so nothing is loaded",
+      "overridden_by": null,
+      "previous_running": false,
+      "source": "user",
+      "state": "not-loaded"
+    },
+    {
+      "commands": [],
+      "error": null,
+      "error_kind": null,
+      "error_line": null,
       "file": "<root>/config/teapot/scripts/tagger.lua",
+      "fix": null,
       "generation": null,
       "hooks": [],
       "name": "tagger",
@@ -53,14 +81,15 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
       "error_kind": null,
       "error_line": null,
       "file": "<root>/p/.teapot/scripts/dup.lua",
+      "fix": "teapot scripts trust dup",
       "generation": null,
       "hooks": [],
       "name": "dup",
-      "note": "no engine is running; a project script runs only once approved",
+      "note": "not trusted, so nothing of it runs; it would override user once trusted",
       "overridden_by": null,
       "previous_running": false,
       "source": "project",
-      "state": "not-loaded"
+      "state": "untrusted"
     },
     {
       "commands": [],
@@ -68,29 +97,15 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
       "error_kind": null,
       "error_line": null,
       "file": "<root>/p/.teapot/scripts/theirs.lua",
+      "fix": "teapot scripts trust theirs",
       "generation": null,
       "hooks": [],
       "name": "theirs",
-      "note": "no engine is running; a project script runs only once approved",
+      "note": "not trusted, so nothing of it runs",
       "overridden_by": null,
       "previous_running": false,
       "source": "project",
-      "state": "not-loaded"
-    },
-    {
-      "commands": [],
-      "error": null,
-      "error_kind": null,
-      "error_line": null,
-      "file": "<root>/config/teapot/scripts/dup.lua",
-      "generation": null,
-      "hooks": [],
-      "name": "dup",
-      "note": "a script of the same name from project wins",
-      "overridden_by": "project",
-      "previous_running": false,
-      "source": "user",
-      "state": "overridden"
+      "state": "untrusted"
     }
   ]
 }

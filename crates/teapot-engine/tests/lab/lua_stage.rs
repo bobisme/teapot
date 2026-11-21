@@ -988,3 +988,91 @@ fn a_pipeline_hook_using_t_store_writes_to_its_own_scripts_store() {
     );
     assert_eq!(store.get("b-path", "seen"), None);
 }
+
+/// bn-2o5i, with real traffic: a trusted project hook edits flows; one
+/// byte of it changes on disk; at the trust watcher's next look it is
+/// disabled, and the flows that follow go through unedited, nobody having
+/// edited anything.
+#[test]
+fn a_one_byte_change_to_a_trusted_project_hook_leaves_the_next_flows_unedited() {
+    use teapot_engine::approval::ApprovalStore;
+    use teapot_engine::lua::trust::ScriptTrust;
+    use teapot_engine::policy_lock::PolicyLock;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let project = tmp.path().join("shop/.teapot/scripts");
+    std::fs::create_dir_all(&project).expect("dir");
+    let path = project.join("add-debug-header.lua");
+    std::fs::write(&path, EXAMPLE_8_1).expect("write");
+    let trust = ScriptTrust::new(
+        ApprovalStore::new(tmp.path().join("state/teapot")),
+        "p-shop",
+        &project,
+    );
+    let file = teapot_lua::loader::discover(&teapot_lua::loader::Places {
+        bundled: &[],
+        user: None,
+        project: Some(project.clone()),
+    })
+    .scripts
+    .remove(0);
+    trust.trust(&PolicyLock::unlocked(), &file).expect("trust");
+    let lua = Arc::new(Lua::start(&LuaConfig {
+        hook_deadline: HANG_GUARD,
+        ..LuaConfig::default()
+    }));
+    lua.set_script_trust(trust.check());
+    let dirs = ScriptDirs {
+        user: None,
+        project: Some(project),
+    };
+    let set = on_runtime(async |cx| lua.load_scripts(cx, dirs, None).await.expect("load"));
+    assert_eq!(
+        set.entry("add-debug-header").map(|e| &e.status),
+        Some(&ScriptStatus::Loaded)
+    );
+    let host = ScriptHost {
+        _tmp: tmp,
+        lua,
+        set,
+    };
+    let setup = Setup {
+        pass: false,
+        relay: RelayPolicy::Allow,
+        scope: scope(&[APP]),
+        host: &host,
+        waiting: Waiting::Blocking,
+    };
+    let posting = |_cx, net: VirtualNet| async move {
+        send(&net, &post("/v1/orders", APP, r#"{"qty":1}"#)).await
+    };
+
+    // Trusted: the hook edits the flow.
+    let (before, net) = run(1, &setup, posting);
+    assert_eq!(before.out.expect("reply").body, "ok");
+    let seen = net.handle(sock(APP_IP, 80)).requests();
+    assert!(
+        head_of(&seen[0]).contains("X-Debug: 1\r\n"),
+        "{}",
+        head_of(&seen[0])
+    );
+    assert!(has_tag(&before.flows[0], EDITED_CONTENT_TAG));
+
+    // One byte changes: the hook would now set `X-Debuh`.
+    std::fs::write(&path, EXAMPLE_8_1.replacen("X-Debug", "X-Debuh", 1)).expect("write");
+    let off = on_runtime(async |cx| host.lua.trust_tick(cx, None).await);
+    assert_eq!(off, [("add-debug-header".to_owned(), true)]);
+
+    // The next flow goes through as received: no hook ran on it.
+    let (after, net) = run(2, &setup, posting);
+    assert_eq!(after.out.expect("reply").body, "ok");
+    let seen = net.handle(sock(APP_IP, 80)).requests();
+    assert_eq!(seen.len(), 1);
+    let head = head_of(&seen[0]);
+    assert!(!head.contains("X-Debu"), "{head}");
+    assert_eq!(seen[0].body, br#"{"qty":1}"#);
+    let flow = &after.flows[0];
+    assert_eq!(flow.provenance, Provenance::Relayed, "unedited");
+    assert!(!has_tag(flow, EDITED_CONTENT_TAG));
+    assert_eq!(flow.state, FlowState::Complete, "{flow:?}");
+}
