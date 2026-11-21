@@ -49,6 +49,9 @@ pub enum Mode {
     Line,
     /// A block such as a body: newline and tab are kept.
     Block,
+    /// bn-21o9: a line that also escapes every character that is not plain
+    /// ASCII, so a look-alike name (`h\u{43e}\u{43e}k`) reads as what it is.
+    Ascii,
 }
 
 /// Whether `c` is an invisible or reordering character that is escaped: the
@@ -98,8 +101,8 @@ pub const fn is_control(c: char) -> bool {
 #[must_use]
 pub const fn needs_escape(c: char, mode: Mode) -> bool {
     match c {
-        '\n' | '\t' => matches!(mode, Mode::Line),
-        _ => is_control(c) || is_hidden(c),
+        '\n' | '\t' => matches!(mode, Mode::Line | Mode::Ascii),
+        _ => is_control(c) || is_hidden(c) || (matches!(mode, Mode::Ascii) && !c.is_ascii()),
     }
 }
 

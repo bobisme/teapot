@@ -318,6 +318,7 @@ fn run(
     let mut style = parsed.globals.style(env);
     let info = parsed.info;
     style.blocks = info.spec().wide_as_blocks;
+    style.ascii = info.spec().ascii_text;
     if style.fields.is_empty() {
         style.fields = info
             .spec()

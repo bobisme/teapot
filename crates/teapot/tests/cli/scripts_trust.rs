@@ -27,16 +27,16 @@ use serde_json::Value;
 use crate::exit_codes::{code, stderr, stdout};
 
 /// Hang guard for one wait.
-const GUARD: Duration = Duration::from_secs(45);
+pub const GUARD: Duration = Duration::from_secs(45);
 
-struct World {
+pub struct World {
     tmp: tempfile::TempDir,
     /// The project directory, under `tmp`.
-    project: PathBuf,
+    pub project: PathBuf,
 }
 
 impl World {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
         for dir in ["bin", "run", "p", "config/teapot/scripts"] {
             fs::create_dir_all(tmp.path().join(dir)).expect("dir");
@@ -51,23 +51,23 @@ impl World {
         w
     }
 
-    fn root(&self) -> &Path {
+    pub fn root(&self) -> &Path {
         self.tmp.path()
     }
 
-    fn scripts(&self) -> PathBuf {
+    pub fn scripts(&self) -> PathBuf {
         self.project.join(".teapot/scripts")
     }
 
-    fn user_scripts(&self) -> PathBuf {
+    pub fn user_scripts(&self) -> PathBuf {
         self.root().join("config/teapot/scripts")
     }
 
-    fn marker(&self, name: &str) -> PathBuf {
+    pub fn marker(&self, name: &str) -> PathBuf {
         self.root().join(format!("{name}.ran"))
     }
 
-    fn env(&self, cmd: &mut Command) {
+    pub fn env(&self, cmd: &mut Command) {
         cmd.env("HOME", self.root())
             .env("PATH", self.root().join("bin"))
             .env("XDG_RUNTIME_DIR", self.root().join("run"))
@@ -86,7 +86,7 @@ impl World {
     }
 
     /// `teapot <args> --project <project>` as this test's user.
-    fn command_in(&self, project: &Path, args: &[&str]) -> Command {
+    pub fn command_in(&self, project: &Path, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_teapot"));
         cmd.args(args).arg("--project").arg(project);
         self.env(&mut cmd);
@@ -94,21 +94,21 @@ impl World {
         cmd
     }
 
-    fn command(&self, args: &[&str]) -> Command {
+    pub fn command(&self, args: &[&str]) -> Command {
         self.command_in(&self.project, args)
     }
 
-    fn run(&self, args: &[&str]) -> Output {
+    pub fn run(&self, args: &[&str]) -> Output {
         self.command(args).output().expect("teapot runs")
     }
 
     /// `args --json`, which must exit `want`: the envelope.
-    fn json(&self, args: &[&str], want: i32) -> Value {
+    pub fn json(&self, args: &[&str], want: i32) -> Value {
         self.json_in(&self.project, args, want)
     }
 
     /// As [`Self::json`], in the project at `project`.
-    fn json_in(&self, project: &Path, args: &[&str], want: i32) -> Value {
+    pub fn json_in(&self, project: &Path, args: &[&str], want: i32) -> Value {
         let mut all = args.to_vec();
         all.push("--json");
         let out = self
@@ -137,7 +137,7 @@ impl World {
 
     /// A person at a terminal runs `teapot <args>` and types `answer` at its
     /// prompt. `None` where no `script` program gives a pseudo-terminal.
-    fn at_terminal(&self, args: &[&str], answer: &str) -> Option<Output> {
+    pub fn at_terminal(&self, args: &[&str], answer: &str) -> Option<Output> {
         let script = ["/usr/bin/script", "/bin/script"]
             .into_iter()
             .find(|p| Path::new(p).exists())?;
@@ -170,7 +170,7 @@ impl World {
     /// shows `shown` (hang guard only), runs `between`, and only then
     /// types `answer`. Returns everything the terminal showed and the exit
     /// status; `None` without a `script` program.
-    fn at_terminal_after(
+    pub fn at_terminal_after(
         &self,
         args: &[&str],
         shown: &str,
@@ -235,11 +235,11 @@ impl World {
         Some((text, status))
     }
 
-    fn start(&self) {
+    pub fn start(&self) {
         self.start_in(&self.project);
     }
 
-    fn start_in(&self, project: &Path) {
+    pub fn start_in(&self, project: &Path) {
         self.json_in(
             project,
             &["proxy", "start", "--detach", "--listen", "127.0.0.1:0"],
@@ -247,12 +247,12 @@ impl World {
         );
     }
 
-    fn stop(&self) {
+    pub fn stop(&self) {
         self.json(&["proxy", "stop"], 0);
     }
 
     /// Waits until the engine log holds `needle` (hang guard only).
-    fn wait_for_log(&self, needle: &str) -> String {
+    pub fn wait_for_log(&self, needle: &str) -> String {
         let logs = self.root().join("state/teapot/logs");
         let began = Instant::now();
         loop {
@@ -287,7 +287,7 @@ impl Drop for World {
 }
 
 /// Waits until `path` exists (hang guard only).
-fn wait_for(path: &Path) {
+pub fn wait_for(path: &Path) {
     let began = Instant::now();
     while !path.exists() {
         assert!(began.elapsed() < GUARD, "{} never appeared", path.display());
@@ -296,14 +296,14 @@ fn wait_for(path: &Path) {
 }
 
 /// The advice of `kind` in an envelope.
-fn advice<'a>(envelope: &'a Value, kind: &str) -> Option<&'a Value> {
+pub fn advice<'a>(envelope: &'a Value, kind: &str) -> Option<&'a Value> {
     envelope["advice"]
         .as_array()
         .and_then(|a| a.iter().find(|x| x["code"] == kind || x["type"] == kind))
 }
 
 /// The `next` command of an envelope.
-fn next(envelope: &Value) -> String {
+pub fn next(envelope: &Value) -> String {
     envelope["advice"]
         .as_array()
         .and_then(|a| a.iter().find(|x| x["type"] == "next"))
@@ -313,11 +313,11 @@ fn next(envelope: &Value) -> String {
 }
 
 /// One audit row: client, client id, confirmation, reason, arguments.
-type AuditRow = (String, Option<String>, String, Option<String>, String);
+pub type AuditRow = (String, Option<String>, String, Option<String>, String);
 
 /// The `scripts.trust` rows of the project's audit log: client, client
 /// id, confirmation, reason and arguments.
-fn trust_audit(project: &Path) -> Vec<AuditRow> {
+pub fn trust_audit(project: &Path) -> Vec<AuditRow> {
     let dir = teapot_store::project::ProjectDir::new(project);
     let conn = teapot_store::open::open_read(&dir).expect("reader");
     conn.prepare(
@@ -330,12 +330,12 @@ fn trust_audit(project: &Path) -> Vec<AuditRow> {
     .expect("rows")
 }
 
-fn shell_word(word: &str) -> String {
+pub fn shell_word(word: &str) -> String {
     format!("'{}'", word.replace('\'', r"'\''"))
 }
 
 /// A script whose top level writes `marker`.
-fn marking(marker: &Path) -> String {
+pub fn marking(marker: &Path) -> String {
     format!(
         "local f = assert(io.open([[{}]], 'w'))\nf:write('ran')\nf:close()\nlocal t = require('teapot')\nt.on('request', function() end)\n",
         marker.display()
@@ -343,7 +343,7 @@ fn marking(marker: &Path) -> String {
 }
 
 /// A user script that marks the load: the engine loaded its scripts.
-fn mark_loaded(w: &World, name: &str) -> PathBuf {
+pub fn mark_loaded(w: &World, name: &str) -> PathBuf {
     let marker = w.marker(name);
     fs::write(
         w.user_scripts().join(format!("{name}.lua")),
@@ -353,7 +353,7 @@ fn mark_loaded(w: &World, name: &str) -> PathBuf {
     marker
 }
 
-fn write_project_script(w: &World, name: &str, marker: &Path) {
+pub fn write_project_script(w: &World, name: &str, marker: &Path) {
     fs::write(w.scripts().join(format!("{name}.lua")), marking(marker)).expect("write");
 }
 
@@ -648,7 +648,7 @@ fn scripts_run_runs_a_trusted_project_script_and_refuses_it_once_changed() {
 // ---- bn-1s43: re-trust at level 2, the diff, --follow ------------------------------
 
 /// A script that registers a hook and a command; `tag` changes one line.
-fn tagged(tag: &str) -> String {
+pub fn tagged(tag: &str) -> String {
     format!(
         "local t = require('teapot')\nt.on('request', function(flow)\n  flow.request.headers:set('X-Tag', '{tag}')\nend)\nt.command('hook.ping', function() return 1 end)\n"
     )
@@ -983,7 +983,7 @@ fn follow_needs_a_running_engine() {
 }
 
 /// The prompt of a level-3 `scripts trust`.
-const PHRASE: &str = "Type 'scripts trust' to confirm";
+pub const PHRASE: &str = "Type 'scripts trust' to confirm";
 
 #[test]
 fn at_a_terminal_the_look_comes_before_the_phrase_and_pins_what_it_showed() {

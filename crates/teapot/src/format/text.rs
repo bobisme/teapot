@@ -139,6 +139,8 @@ fn paint(style: &Style, color: &'static str) -> (&'static str, &'static str) {
 fn text<'a>(s: &'a str, style: &Style) -> Cow<'a, str> {
     if style.raw {
         Cow::Borrowed(s)
+    } else if style.ascii {
+        escape_str(s, Mode::Ascii)
     } else {
         escape_str(s, Mode::Line)
     }
@@ -435,6 +437,7 @@ mod tests {
             raw: false,
             fields: Vec::new(),
             blocks: false,
+            ascii: false,
         }
     }
 

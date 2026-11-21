@@ -15,8 +15,9 @@ Options:
                       `--yes` works). Each must have an earlier trusted revision whose
                       text is kept, a diff shown in full by `--dry-run`, and be pinned
                       with `--digest`; otherwise refused (use the level-3 form).
-      --digest <HEX>  Trust only these digests (64 hex digits, from `--dry-run`): a script
-                      whose file no longer has one of them is refused. Repeatable.
+      --digest <HEX>  Trust only these digests (64 hex digits, from `--dry-run`), one per
+                      name, in the order of the names: a script whose file is no longer at
+                      its digest is refused, and so is any other number of digests.
       --follow        The running engine trusts the named scripts at whatever digest they
                       are saved with, and loads each saved change, until it stops (level
                       3; held in memory only; refused while the policy is locked).

@@ -268,6 +268,7 @@ impl Globals {
             raw: self.raw,
             fields: self.fields.clone(),
             blocks: false,
+            ascii: false,
         }
     }
 }

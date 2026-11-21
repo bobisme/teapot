@@ -556,10 +556,33 @@ async fn trust<C: TrustCtx>(
     let found = read_scripts(dir);
     // Every name is checked before anything is recorded.
     let mut files = Vec::with_capacity(wanted.len());
-    for name in &wanted {
+    // bn-21o9: pins are one per name, in the order of the names (as the
+    // look at a terminal and the dry run's `next` give them): each pins the
+    // digest of its own script. As a set, two files swapped between the
+    // look and the phrase would each match the other's pin and be trusted
+    // under a name the person never saw them under.
+    if !pinned.is_empty() && pinned.len() != wanted.len() {
+        let form = wanted.iter().fold(String::new(), |mut out, name| {
+            use std::fmt::Write as _;
+            let _ = write!(out, " --digest <{name}>");
+            out
+        });
+        return Err(CommandError::usage(
+            "digest-per-name",
+            format!(
+                "give one --digest per script name, in the order of the names ({} names, {} digests): `teapot scripts trust {}{form}`; nothing was trusted",
+                wanted.len(),
+                pinned.len(),
+                wanted.join(" "),
+            ),
+        )
+        .with_fix(format!("teapot scripts trust {} --dry-run", wanted.join(" "))));
+    }
+    for (at, name) in wanted.iter().enumerate() {
         let file = find(&found, name)?;
         let digest = file.digest().to_hex();
-        if !pinned.is_empty() && !pinned.contains(&digest) {
+        let pin_ok = pinned.get(at).is_none_or(|pin| *pin == digest);
+        if !pin_ok {
             return Err(CommandError::usage(
                 "digest-changed",
                 format!(

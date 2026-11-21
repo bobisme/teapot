@@ -149,6 +149,7 @@ impl Command for ScriptsList {
     )
     .offline()
     .columns(&["name", "source", "state", "hooks", "calls", "errors", "p95_us", "note"])
+    .ascii_text()
     .examples(&[
         Example::new("What scripts are there", "teapot scripts list"),
         Example::new("As JSON for an agent", "teapot scripts list --json"),

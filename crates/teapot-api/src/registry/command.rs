@@ -494,6 +494,11 @@ pub struct CommandSpec {
     /// so a list keeps one line per row whatever its data. Not in JSON.
     #[serde(skip)]
     pub wide_as_blocks: bool,
+    /// bn-21o9: text and pretty output show every character that is not
+    /// plain ASCII escaped (`h\u{43e}\u{43e}k`), so a script name or path
+    /// that only looks like another reads as what it is. Not in JSON.
+    #[serde(skip)]
+    pub ascii_text: bool,
     /// The result field that is a document (bn-30v: `flows export`'s
     /// `content`). When the result has it as a string, text and pretty
     /// output print it alone on stdout, as a file would hold it (escaped at a
@@ -545,6 +550,7 @@ impl CommandSpec {
             args: &[],
             columns: &[],
             wide_as_blocks: false,
+            ascii_text: false,
             document: None,
             preview: None,
         }
@@ -618,6 +624,13 @@ impl CommandSpec {
     #[must_use]
     pub const fn wide_as_blocks(mut self) -> Self {
         self.wide_as_blocks = true;
+        self
+    }
+
+    /// Escapes non-ASCII text output; see [`CommandSpec::ascii_text`].
+    #[must_use]
+    pub const fn ascii_text(mut self) -> Self {
+        self.ascii_text = true;
         self
     }
 
