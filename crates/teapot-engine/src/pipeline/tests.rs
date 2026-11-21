@@ -253,6 +253,11 @@ fn drive_cut(exchange: &mut Exchange, request: &[u8], response: &[u8], step: usi
                 decision: crate::intercept::queue::Decision::Forward,
                 timed_out: false,
             })),
+            // bn-39op: no stage here calls a hook.
+            Want::HookReply => Input::Abort {
+                reason: "no hook call was made here".to_owned(),
+                reply: None,
+            },
             Want::Connection => Input::Connected(Upstream {
                 server_addr: server(),
                 server_tls: None,

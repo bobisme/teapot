@@ -72,11 +72,15 @@ pub const HOST_SCRIPT: &str = "teapot";
 pub trait Dispatch {
     /// Runs the hooks `call` names, in order, and returns what they changed.
     ///
+    /// The call is taken by value (bn-39op): its snapshot, bodies included,
+    /// moves into the flow object instead of being cloned. Its `reply` has
+    /// been taken out by the host and is a no-op here.
+    ///
     /// # Errors
     ///
     /// The failing hook's script, its Lua error, and what the hooks before
     /// it changed.
-    fn run(&mut self, lua: &Lua, call: &HookCall) -> Result<FlowChange, Box<HookFailure>>;
+    fn run(&mut self, lua: &Lua, call: HookCall) -> Result<FlowChange, Box<HookFailure>>;
 }
 
 /// A hook that failed: which script, the Lua error, the edits before it.
@@ -329,7 +333,12 @@ fn set_up(
                 mlua::Error::external(Interrupted)
             })
         })
-        .and_then(|limiter| Ok((setup(&lua)?, limiter)));
+        .and_then(|limiter| {
+            // bn-39op: the dispatcher reads the budget between hooks
+            // ([`spent`]).
+            lua.set_app_data(limiter.clone());
+            Ok((setup(&lua)?, limiter))
+        });
     match built {
         Ok((dispatch, limiter)) => {
             let _ = ready.send(Ok(()));
@@ -368,9 +377,12 @@ fn serve(
 }
 
 /// Runs one call and sends its reply. Never panics out.
-fn answer(lua: &Lua, dispatch: &mut dyn Dispatch, limiter: &Limiter, call: HookCall) {
+fn answer(lua: &Lua, dispatch: &mut dyn Dispatch, limiter: &Limiter, mut call: HookCall) {
     limiter.fresh(lua);
-    let ran = panic::catch_unwind(AssertUnwindSafe(|| dispatch.run(lua, &call)));
+    // The reply stays here; the call itself moves into the dispatcher.
+    let reply = std::mem::replace(&mut call.reply, Box::new(|_| {}));
+    let op = call.op;
+    let ran = panic::catch_unwind(AssertUnwindSafe(|| dispatch.run(lua, call)));
     // bn-16am: the normal step back if the call hit the limit.
     limiter.settle(lua);
     let budget = limiter.budget();
@@ -407,15 +419,34 @@ fn answer(lua: &Lua, dispatch: &mut dyn Dispatch, limiter: &Limiter, call: HookC
         },
         Err(panic) => {
             let message = format!("the hook host failed: {}", panic_text(panic.as_ref()));
-            tracing::error!(op = %call.op, %message, "panic in a hook call");
+            tracing::error!(%op, %message, "panic in a hook call");
             HookOutcome::Failed {
                 error: ScriptError::new(HOST_SCRIPT, ErrorKind::BadResult, message),
                 partial: FlowChange::default(),
             }
         }
     };
-    let HookCall { op, reply, .. } = call;
     reply(HookReply { op, outcome });
+}
+
+/// The error to blame on a hook that returned with the call's budget spent.
+///
+/// A hook that caught the limit error and returned is failed itself, not
+/// the next one, which would fail at its first instruction (bn-39op). The
+/// stop error when stopping; `None` in a state without the hook host's
+/// limiter.
+#[must_use]
+pub fn spent(lua: &Lua) -> Option<mlua::Error> {
+    let limiter = lua.app_data_ref::<Limiter>()?;
+    if limiter.stopping() {
+        return Some(mlua::Error::external(Interrupted));
+    }
+    let budget = limiter.budget();
+    budget.exceeded().then(|| {
+        mlua::Error::external(InstructionLimitHit {
+            limit: budget.limit(),
+        })
+    })
 }
 
 /// The error the instruction hook raises when the host is stopping.
@@ -499,7 +530,7 @@ pub fn no_scripts() -> Setup {
 struct NoScripts;
 
 impl Dispatch for NoScripts {
-    fn run(&mut self, _: &Lua, call: &HookCall) -> Result<FlowChange, Box<HookFailure>> {
+    fn run(&mut self, _: &Lua, call: HookCall) -> Result<FlowChange, Box<HookFailure>> {
         if !call.hooks.is_empty() {
             tracing::debug!(op = %call.op, "a hook call before any script was loaded");
         }
@@ -529,7 +560,7 @@ struct Chunk {
 }
 
 impl Dispatch for Chunk {
-    fn run(&mut self, _: &Lua, call: &HookCall) -> Result<FlowChange, Box<HookFailure>> {
+    fn run(&mut self, _: &Lua, call: HookCall) -> Result<FlowChange, Box<HookFailure>> {
         let tags: Option<Vec<String>> = self
             .hook
             .call((call.event.as_str(), call.op.0))
@@ -687,7 +718,7 @@ mod tests {
     fn a_panicking_dispatcher_does_not_end_the_thread() {
         struct Panics(u32);
         impl Dispatch for Panics {
-            fn run(&mut self, _: &Lua, _: &HookCall) -> Result<FlowChange, Box<HookFailure>> {
+            fn run(&mut self, _: &Lua, _: HookCall) -> Result<FlowChange, Box<HookFailure>> {
                 self.0 += 1;
                 assert!(self.0 > 1, "first call panics");
                 Ok(FlowChange::default())

@@ -86,6 +86,9 @@ pub enum CaptureEvent {
     Update(Box<FlowChange>),
     /// A tag for the flow.
     Tag(String),
+    /// The flow's note, set by a stage (bn-39op: `flow.note = ...` in a
+    /// hook).
+    Note(String),
     /// The flow ended.
     End(FlowFinal),
     /// A WebSocket message relayed after the `101` (bn-qap); may come after
@@ -178,6 +181,10 @@ impl CaptureEvent {
             Self::Tag(tag) => Record::Annotate(Annotation {
                 flow,
                 change: AnnotationChange::AddTag(tag),
+            }),
+            Self::Note(note) => Record::Annotate(Annotation {
+                flow,
+                change: AnnotationChange::Note(Some(note)),
             }),
             Self::End(end) => Record::FlowEnd(FlowEnd {
                 flow,

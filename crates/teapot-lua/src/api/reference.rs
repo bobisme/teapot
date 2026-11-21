@@ -111,6 +111,11 @@ pub const REFERENCE: &[ApiEntry] = &[
         "True when the request is in the confirmed scope.",
     ),
     crate::flow::read::entry(
+        "flow.noise",
+        "flow.noise",
+        "The flow's noise class: none, static, telemetry or browser (string), as `noise:` matches it.",
+    ),
+    crate::flow::read::entry(
         "flow.error",
         "flow.error",
         "Why the flow ended in error or malformed (string), or nil.",
@@ -355,7 +360,7 @@ pub const REFERENCE: &[ApiEntry] = &[
         "flow.response.headers:iter()",
         "Iterator over every header, in wire order, duplicates included: `for name, value in h:iter() do`. `pairs(h)` and `#h` work too.",
     ),
-    // bn-1plx: flow edits, flow:tag, flow:note, flow:drop, flow:respond, flow:intercept.
+    // bn-1plx: flow edits, flow:tag, flow.note = text, flow:drop, flow:respond, flow:intercept.
     ApiEntry {
         name: "flow:tag",
         availability: Availability::HookOnly,

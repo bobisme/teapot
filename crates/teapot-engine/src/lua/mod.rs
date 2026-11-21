@@ -59,16 +59,18 @@ pub struct Lua {
     limits: Limits,
     // M3 (notes/m3-layout.md): one field per bone, under its own slot.
     // bn-2zkj: the hook state's handle (`teapot_lua::hook`).
-    /// The hook thread and the engine's wait on it (`call.rs`).
-    hook: call::HookCaller,
+    /// The hook thread and the engine's wait on it (`call.rs`); shared with
+    /// the pipeline stage (bn-39op, `stage.rs`).
+    hook: Arc<call::HookCaller>,
     // bn-1qnr: the check state's handle (`teapot_lua::check`) and the runner (`runner.rs`).
     /// The check thread (bn-1qnr); `None` when the OS refused the thread.
     check: Option<CheckHost>,
     /// What the check state's coroutines wait on (bn-1qnr).
     runner: Arc<runner::Runner>,
     // bn-3vtc: the loaded set and its generation (`loader.rs`).
-    /// The scripts running and the load guard (bn-3vtc).
-    scripts: loader::Loader,
+    /// The scripts running and the load guard (bn-3vtc); shared with the
+    /// pipeline stage (bn-39op).
+    scripts: Arc<loader::Loader>,
     // bn-2o5i: the trust watcher (`trust.rs`).
     // bn-1s43: `--follow` (`follow.rs`).
     // bn-30oe: per-script health (`health.rs`).
@@ -118,12 +120,12 @@ impl Lua {
             limits,
             // M3: the fields above, in the same order.
             // bn-2zkj.
-            hook,
+            hook: Arc::new(hook),
             // bn-1qnr.
             check,
             runner,
             // bn-3vtc.
-            scripts: loader::Loader::new(),
+            scripts: Arc::new(loader::Loader::new()),
             // bn-2o5i.
             // bn-1s43.
             // bn-30oe.

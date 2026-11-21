@@ -44,13 +44,14 @@ use teapot_core::filter::eval::{
     BodySide, BodyText, FlowContext, Matcher, Scratch, is_binary_body,
 };
 use teapot_core::flow::Flow;
+use teapot_core::noise::NoiseClass;
 
 use crate::api::Role;
 use crate::api::reference::{ApiEntry, Availability};
 use crate::error::{ErrorKind, ScriptError};
-use crate::flow::flow_object;
+use crate::flow::edit::{Access, change_of, hook_flow_object};
 use crate::handoff::{BodyState, FlowChange, FlowSnapshot, HookCall, HookEvent, HookRef};
-use crate::hook::{Dispatch, HOST_SCRIPT, HookFailure, Setup, script_error};
+use crate::hook::{Dispatch, HOST_SCRIPT, HookFailure, Setup, script_error, spent};
 use crate::registrations::{HookReg, Registrations};
 use crate::script::Generation;
 
@@ -349,6 +350,8 @@ struct TableHook {
     at: HookRef,
     event: HookEvent,
     filter: Option<Matcher>,
+    /// The line of the `t.on` call (bn-39op: a script drop names it).
+    line: Option<u32>,
 }
 
 /// The hooks of a loaded set with their compiled filters, for the engine:
@@ -462,6 +465,40 @@ impl HookTable {
         })
     }
 
+    /// The line of the `t.on` call that registered `at`, when known.
+    #[must_use]
+    pub fn line(&self, at: HookRef) -> Option<u32> {
+        self.hooks.iter().find(|h| h.at == at).and_then(|h| h.line)
+    }
+
+    /// As [`HookTable::plan`] for a flow, but a flow no hook matches is
+    /// handed back, so the caller can put back what it moved into the
+    /// snapshot (bn-39op: the stage moves the body in rather than copy it).
+    ///
+    /// # Errors
+    ///
+    /// The snapshot, unchanged, when no hook of `event` matches it.
+    pub fn plan_or_back(
+        &self,
+        event: HookEvent,
+        flow: FlowSnapshot,
+    ) -> Result<HookPlan, Box<FlowSnapshot>> {
+        if !self.wants(event) {
+            return Err(Box::new(flow));
+        }
+        let hooks = self.matching(event, Some(&flow));
+        if hooks.is_empty() {
+            return Err(Box::new(flow));
+        }
+        self.handoffs.fetch_add(1, Ordering::Relaxed);
+        Ok(HookPlan {
+            generation: self.generation,
+            event,
+            hooks,
+            flow: Some(Box::new(flow)),
+        })
+    }
+
     /// How many plans this table made: the hand-offs the engine was told to
     /// send.
     #[must_use]
@@ -477,8 +514,8 @@ impl HookTable {
     }
 }
 
-/// What filters know beyond the flow record: the snapshot's scope flag and
-/// its decoded bodies.
+/// What filters know beyond the flow record: the snapshot's scope flag, its
+/// noise class and its decoded bodies.
 struct SnapshotContext<'a> {
     snap: &'a FlowSnapshot,
 }
@@ -486,6 +523,13 @@ struct SnapshotContext<'a> {
 impl FlowContext for SnapshotContext<'_> {
     fn in_scope(&self, _: &Flow) -> bool {
         self.snap.in_scope
+    }
+
+    /// `noise:` and `is:noise`: the class the engine's stage classified the
+    /// flow in hand with (bn-39op, `engine/noise.rs`) and put on the
+    /// snapshot, as it will be stored.
+    fn noise(&self, _: &Flow) -> NoiseClass {
+        self.snap.flow.annotations.noise
     }
 
     fn body_text<'b>(&'b self, _: &'b Flow, side: BodySide, max: usize) -> BodyText<'b> {
@@ -534,30 +578,40 @@ impl ScriptDispatch {
 }
 
 impl Dispatch for ScriptDispatch {
-    fn run(&mut self, lua: &Lua, call: &HookCall) -> Result<FlowChange, Box<HookFailure>> {
+    fn run(&mut self, lua: &Lua, call: HookCall) -> Result<FlowChange, Box<HookFailure>> {
         self.runs.fetch_add(1, Ordering::Relaxed);
         if call.generation != self.generation {
             // A call matched against another set (rule 9): run nothing.
             tracing::debug!(op = %call.op, ?call.generation, "a hook call for another script set; dropped");
             return Ok(FlowChange::default());
         }
-        let first = call
-            .hooks
+        let HookCall {
+            op,
+            event,
+            hooks,
+            flow,
+            ..
+        } = call;
+        let first = hooks
             .first()
             .and_then(|&at| self.function(at))
             .map_or(HOST_SCRIPT, |(s, _)| s);
         // One flow object for the whole call: each hook sees the edits of the
-        // ones before it (they are recorded on the object, bn-1plx).
-        let flow: Option<AnyUserData> = match &call.flow {
+        // ones before it (they are recorded on the object, bn-1plx). The
+        // snapshot moves in; nothing is cloned.
+        let flow: Option<AnyUserData> = match flow {
             Some(snap) => Some(
-                flow_object(lua, (**snap).clone())
+                hook_flow_object(lua, *snap, Access::of(event))
                     .map_err(|cause| Box::new(HookFailure::new(first, cause)))?,
             ),
             None => None,
         };
-        for &at in &call.hooks {
+        // What the hooks so far changed: kept for a failure after them, and
+        // compared to name the hook that set the action (bn-39op).
+        let mut so_far = FlowChange::default();
+        for &at in &hooks {
             let Some((script, function)) = self.function(at) else {
-                tracing::warn!(op = %call.op, ?at, "a hook call names a hook this set does not have");
+                tracing::warn!(%op, ?at, "a hook call names a hook this set does not have");
                 continue;
             };
             // bn-1gbx: `t.store` and `t.log` act for this hook's script.
@@ -568,18 +622,27 @@ impl Dispatch for ScriptDispatch {
                 || function.call::<()>(()),
                 |object| function.call::<()>(object.clone()),
             );
-            if let Err(cause) = ran {
+            // A hook that caught the limit error and returned spent the
+            // call's budget: it fails, not the next hook (bn-39op).
+            if let Some(cause) = ran.err().or_else(|| spent(lua)) {
                 return Err(Box::new(HookFailure {
                     script: script.to_owned(),
                     cause,
-                    // bn-1plx: the edits the hooks before this one made.
-                    partial: FlowChange::default(),
+                    partial: so_far,
                 }));
             }
+            if let Some(object) = &flow {
+                let now =
+                    change_of(object).map_err(|cause| Box::new(HookFailure::new(script, cause)))?;
+                let action_by = if now.action == so_far.action {
+                    so_far.action_by
+                } else {
+                    now.action.as_ref().map(|_| at)
+                };
+                so_far = FlowChange { action_by, ..now };
+            }
         }
-        // bn-1plx: the change the hooks' edits made, read from `flow`.
-        drop(flow);
-        Ok(FlowChange::default())
+        Ok(so_far)
     }
 }
 
@@ -599,6 +662,7 @@ pub fn assemble(generation: Generation, scripts: Vec<ScriptHooks>) -> (HookTable
                 at: HookRef { script, hook },
                 event: collected.reg.event,
                 filter: collected.filter,
+                line: collected.reg.line,
             });
             fns.push(collected.function);
         }
@@ -957,7 +1021,7 @@ mod tests {
             .expect("matches");
         let failure = loaded
             .dispatch
-            .run(&lua, &call_of(plan))
+            .run(&lua, call_of(plan))
             .expect_err("t.on in a hook raises");
         assert_eq!(failure.script, "late");
         assert!(
@@ -1094,7 +1158,7 @@ mod tests {
                 HookRef { script: 1, hook: 0 },
             ]
         );
-        loaded.dispatch.run(&lua, &call_of(plan)).expect("runs");
+        loaded.dispatch.run(&lua, call_of(plan)).expect("runs");
         let order: Vec<String> = lua.load("return order").eval().expect("order");
         assert_eq!(order, ["a1:POST", "a2:POST", "b1:POST"]);
     }
@@ -1125,12 +1189,177 @@ mod tests {
             .expect("matches");
         let failure = loaded
             .dispatch
-            .run(&lua, &call_of(plan))
+            .run(&lua, call_of(plan))
             .expect_err("b fails");
         let error = script_error(&failure.script, &failure.cause);
         assert_eq!((error.script.as_str(), error.line), ("b", Some(3)));
         let ran: Vec<String> = lua.load("return ran").eval().expect("ran");
         assert_eq!(ran, ["a"]);
+    }
+
+    #[test]
+    fn the_second_hook_sees_the_first_ones_edit_and_the_reply_carries_both() {
+        // bn-39op (from bn-2430): two hooks on one event; the second reads
+        // the header the first set, and the change holds both edits.
+        let first = "local t = require('teapot')\nt.on('request', function(flow)\n  flow.request.headers:set('X-One', '1')\nend)";
+        let second = "local t = require('teapot')\nt.on('request', function(flow)\n  local one = flow.request.headers:get('X-One')\n  flow.request.headers:set('X-Two', one .. '+2')\n  flow:tag('two')\nend)";
+        let (lua, loaded) = load(&[("a", first), ("b", second)]);
+        let mut loaded = loaded.expect("loads");
+        let plan = loaded
+            .table
+            .plan(
+                HookEvent::Request,
+                Some(snapshot("GET", "a.test", "/", None)),
+            )
+            .expect("matches");
+        let change = loaded.dispatch.run(&lua, call_of(plan)).expect("runs");
+        let request = change.request.expect("an edited request").request;
+        assert_eq!(request.headers.get(b"x-one"), Some(&b"1"[..]));
+        assert_eq!(request.headers.get(b"x-two"), Some(&b"1+2"[..]));
+        assert_eq!(change.tags, ["two"]);
+        assert_eq!(change.action_by, None, "no action");
+    }
+
+    #[test]
+    fn the_hook_that_spent_the_budget_is_blamed_not_the_next() {
+        // bn-39op (from bn-16am): `a` catches the limit error and returns;
+        // the call's budget is spent, so `a` fails, and `b` never runs.
+        let a = "local t = require('teapot')\nt.on('request', function(flow)\n  flow:tag('a')\n  pcall(function() while true do end end)\nend)";
+        let b = "local t = require('teapot')\nt.on('request', function(flow) flow:tag('b') end)";
+        let (setup, tables) = setup(
+            Generation(1),
+            vec![ScriptText::new("a", a), ScriptText::new("b", b)],
+        );
+        let limits = Limits {
+            hook_instructions: 50_000,
+            ..Limits::default()
+        };
+        let host = HookHost::start(&limits, setup).expect("start");
+        let table = tables.recv_timeout(HANG_GUARD).expect("table");
+        let plan = table
+            .plan(
+                HookEvent::Request,
+                Some(snapshot("GET", "a.test", "/", None)),
+            )
+            .expect("matches");
+        let (tx, rx) = mpsc::channel();
+        host.try_call(HookCall {
+            reply: Box::new(move |r| {
+                let _ = tx.send(r);
+            }),
+            ..call_of(plan)
+        })
+        .expect("queued");
+        let reply = rx.recv_timeout(HANG_GUARD).expect("answered");
+        let HookOutcome::Failed { error, partial } = reply.outcome else {
+            panic!("expected a failure: {:?}", reply.outcome);
+        };
+        assert_eq!(
+            (error.script.as_str(), error.kind),
+            ("a", ErrorKind::InstructionLimit)
+        );
+        assert!(
+            partial.tags.is_empty(),
+            "a's own edits are not kept: {partial:?}"
+        );
+        host.stop();
+    }
+
+    #[test]
+    fn a_failure_keeps_the_edits_of_the_hooks_before_it() {
+        let (lua, loaded) = load(&[
+            (
+                "a",
+                "local t = require('teapot')\nt.on('request', function(flow) flow:tag('a') flow.request.headers:set('X-A', '1') end)",
+            ),
+            (
+                "b",
+                "local t = require('teapot')\nt.on('request', function(flow)\n  flow:tag('b')\n  error('boom')\nend)",
+            ),
+        ]);
+        let mut loaded = loaded.expect("loads");
+        let plan = loaded
+            .table
+            .plan(
+                HookEvent::Request,
+                Some(snapshot("GET", "a.test", "/", None)),
+            )
+            .expect("matches");
+        let failure = loaded
+            .dispatch
+            .run(&lua, call_of(plan))
+            .expect_err("b fails");
+        assert_eq!(failure.script, "b");
+        assert_eq!(failure.partial.tags, ["a"], "b's own tag is not kept");
+        let request = failure.partial.request.expect("a's edit").request;
+        assert_eq!(request.headers.get(b"x-a"), Some(&b"1"[..]));
+    }
+
+    #[test]
+    fn the_change_names_the_hook_that_set_the_action_and_its_line() {
+        let (lua, loaded) = load(&[
+            (
+                "a",
+                "local t = require('teapot')\nt.on('request', function(flow) flow:tag('a') end)",
+            ),
+            (
+                "dropper",
+                "local t = require('teapot')\n\nt.on('request', function(flow) flow:drop() end)",
+            ),
+            (
+                "c",
+                "local t = require('teapot')\nt.on('request', function(flow) flow:tag('c') end)",
+            ),
+        ]);
+        let mut loaded = loaded.expect("loads");
+        let plan = loaded
+            .table
+            .plan(
+                HookEvent::Request,
+                Some(snapshot("GET", "a.test", "/", None)),
+            )
+            .expect("matches");
+        let change = loaded.dispatch.run(&lua, call_of(plan)).expect("runs");
+        let by = change.action_by.expect("named");
+        assert_eq!(by, HookRef { script: 1, hook: 0 });
+        assert_eq!(loaded.table.line(by), Some(3), "the t.on line");
+        assert_eq!(change.tags, ["a", "c"]);
+    }
+
+    #[test]
+    fn noise_terms_in_a_hook_filter_read_the_snapshots_class() {
+        let (_lua, loaded) = load(&[(
+            "n",
+            "local t = require('teapot')\nt.on('request', { filter = 'is:noise' }, function() end)\nt.on('response', { filter = 'noise:telemetry' }, function() end)",
+        )]);
+        let loaded = loaded.expect("loads");
+        let quiet = snapshot("GET", "a.test", "/", Some(200));
+        assert!(
+            loaded
+                .table
+                .plan(HookEvent::Request, Some(quiet.clone()))
+                .is_none()
+        );
+        assert!(
+            loaded
+                .table
+                .plan(HookEvent::Response, Some(quiet.clone()))
+                .is_none()
+        );
+        let mut noisy = quiet;
+        noisy.flow.annotations.noise = teapot_core::noise::NoiseClass::Telemetry;
+        assert!(
+            loaded
+                .table
+                .plan(HookEvent::Request, Some(noisy.clone()))
+                .is_some()
+        );
+        assert!(
+            loaded
+                .table
+                .plan(HookEvent::Response, Some(noisy))
+                .is_some()
+        );
     }
 
     #[test]

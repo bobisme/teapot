@@ -34,6 +34,13 @@
 //! the working message, yields `driver::Action::Hold` and waits for
 //! `driver::Input::Decision`, then runs the stages after the one that held.
 //!
+//! The Lua stage waits for its hook thread (bn-39op), at most the hook
+//! deadline: it answers [`StageOutcome::Call`] in a body phase, the driver
+//! yields `driver::Action::CallHook`, the proxy loop awaits the call and
+//! answers `driver::Input::HookReply`, and the driver applies the reply on
+//! the same edit handle (`crate::lua::stage::HookResume`), then runs the
+//! stages after the Lua stage.
+//!
 //! A body streamed although some stage wanted it whole skips the body
 //! stages; each stage is told ([`Stage::request_streamed`],
 //! [`Stage::response_streamed`]) and may name a tag for the flow (bn-1he:
@@ -104,6 +111,10 @@ pub enum StageOutcome {
     /// Hold the message until a decision comes (the intercept queue,
     /// bn-1he). Only in a body phase; in a headers phase it is `Continue`.
     Hold(crate::intercept::queue::Hold),
+    /// Call Lua hooks and wait for their reply, at most the hook deadline
+    /// (bn-39op). Only in a body phase; in a headers phase it is `Continue`
+    /// (bn-s57n adds the headers phase).
+    Call(Box<crate::lua::stage::HookWait>),
 }
 
 /// A hook point in the pipeline. Every method has a no-op default.
@@ -354,11 +365,24 @@ impl RequestEdit<'_> {
     }
 }
 
+/// The request body as sent, as a response stage sees it (bn-39op).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SentBody<'a> {
+    /// The request had no body section.
+    Absent,
+    /// The whole body, buffered.
+    Buffered(&'a [u8]),
+    /// The body was streamed (or this is a headers phase): not held.
+    NotHeld,
+}
+
 /// A stage's access to the response: the working copy that will be written
 /// to the client. As [`RequestEdit`].
 #[derive(Debug)]
 pub struct ResponseEdit<'a> {
     pub(crate) request: &'a Request,
+    /// The request body as sent (bn-39op).
+    pub(crate) request_body: SentBody<'a>,
     pub(crate) response: &'a mut Response,
     pub(crate) body: Option<&'a mut Option<Vec<u8>>>,
     pub(crate) tags: &'a mut Vec<String>,
@@ -385,6 +409,12 @@ impl ResponseEdit<'_> {
     #[must_use]
     pub const fn request(&self) -> &Request {
         self.request
+    }
+
+    /// The request body as it was sent (bn-39op: a response hook reads it).
+    #[must_use]
+    pub const fn request_body(&self) -> SentBody<'_> {
+        self.request_body
     }
 
     /// The response as it stands (its `body` field is not filled).

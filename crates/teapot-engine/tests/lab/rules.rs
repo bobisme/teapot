@@ -447,6 +447,8 @@ where
             None,
         )
         .stage(),
+        // bn-39op: no Lua here.
+        lua: teapot_engine::lua::stage::LuaStage::off(),
     });
     let ctl = Ctl {
         net: net.clone(),

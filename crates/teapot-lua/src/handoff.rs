@@ -213,10 +213,14 @@ pub struct FlowChange {
     pub response: Option<ResponseOut>,
     /// `flow:tag(...)`, in order.
     pub tags: Vec<String>,
-    /// `flow:note(...)`, the last one wins.
+    /// `flow.note = ...`, the last one wins.
     pub note: Option<String>,
     /// Drop, respond, intercept or stream.
     pub action: Option<FlowAction>,
+    /// The hook that set `action` (the last one that changed it), when the
+    /// dispatcher knows: a script drop's reply names its script and line
+    /// (bn-39op).
+    pub action_by: Option<HookRef>,
 }
 
 impl FlowChange {

@@ -434,6 +434,8 @@ where
     let installed_stages = installed::stages(&Installed {
         rules: RulesStage::new(rules, gate.scope().clone()),
         intercept: stage,
+        // bn-39op: no Lua here.
+        lua: teapot_engine::lua::stage::LuaStage::off(),
     });
     let ctl = Ctl {
         net: net.clone(),

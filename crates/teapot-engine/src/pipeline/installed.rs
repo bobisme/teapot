@@ -11,7 +11,7 @@
 //! every listener of the engine (the browser's too) shares it. bn-1he adds
 //! its field and its line under its slots.
 //!
-//! Owner: bn-g4f (bn-1he adds one field and one line).
+//! Owner: bn-g4f (bn-1he and bn-39op add one field and one line each).
 
 use std::sync::Arc;
 
@@ -28,6 +28,9 @@ pub struct Installed {
     /// Pause, edit, resume and drop (`crate::intercept`).
     pub intercept: crate::intercept::stage::InterceptStage,
     // bn-39op: the Lua stage (`crate::lua::stage`).
+    /// Lua `request` and `response` hooks (`crate::lua::stage`);
+    /// `LuaStage::off()` where no Lua runs.
+    pub lua: crate::lua::stage::LuaStage,
 }
 
 /// The listener's stages, in slot order (`Stages::new` sorts them).
@@ -45,5 +48,9 @@ pub fn stages(installed: &Installed) -> Stages {
             Arc::new(installed.intercept.clone()) as Arc<dyn Stage>,
         ),
         // bn-39op: the Lua stage.
+        (
+            StageSlot::Lua,
+            Arc::new(installed.lua.clone()) as Arc<dyn Stage>,
+        ),
     ])
 }

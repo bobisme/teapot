@@ -347,6 +347,7 @@ pub(crate) fn run_response_headers(
     for stage in stages.response_order() {
         let mut edit = ResponseEdit {
             request,
+            request_body: super::stage::SentBody::NotHeld,
             response,
             body: None,
             tags,
