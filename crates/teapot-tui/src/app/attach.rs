@@ -253,6 +253,36 @@ impl CommandClient for AttachedClient {
         }
         self.endpoint
             .call(&call.command, &args, call.confirmation, items)
+            .map_err(plain)
+    }
+}
+
+/// The sentence the screen shows when the engine cannot be reached.
+pub const ENGINE_STOPPED: &str = "the engine has stopped";
+
+/// Whether `error` says the engine is gone: nothing listens on its socket,
+/// the connection broke, or the engine is shutting down. A busy engine is
+/// not gone.
+#[must_use]
+pub fn is_gone(error: &CommandError) -> bool {
+    use teapot_api::socket::protocol::reason;
+    matches!(
+        error.reason(),
+        reason::ENGINE_UNREACHABLE | reason::CONNECTION_LOST | reason::ENGINE_STOPPING
+    )
+}
+
+/// Turns the socket's own text (a path and an OS error) into a sentence for
+/// the person, keeping the reason (bn-dqg3). Other errors pass unchanged.
+#[must_use]
+pub fn plain(error: CommandError) -> CommandError {
+    use teapot_api::socket::protocol::reason;
+    match error.reason() {
+        reason::ENGINE_UNREACHABLE => {
+            CommandError::system(reason::ENGINE_UNREACHABLE, ENGINE_STOPPED)
+        }
+        reason::CONNECTION_LOST => CommandError::system(reason::CONNECTION_LOST, ENGINE_STOPPED),
+        _ => error,
     }
 }
 

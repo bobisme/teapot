@@ -302,6 +302,42 @@ fn sighup_leaves_an_engine_that_answers_proxy_status() {
     no_leftovers(&world);
 }
 
+/// bn-dqg3 (M3 exit F8): the engine this TUI owns is stopped from the CLI.
+/// The status line says so in a sentence, `q` quits at once with no dialog and
+/// no raw socket error, and the way out says the engine had already stopped.
+#[test]
+fn an_engine_stopped_from_the_cli_lets_the_owner_quit_at_once() {
+    let world = World::new();
+    let mut tui = world.open_tui();
+    world.engine_up();
+    let began = Instant::now();
+    loop {
+        let (_, value) = world.json(&["clients", "list"]);
+        if value["clients"].as_array().is_some_and(|c| !c.is_empty()) {
+            break;
+        }
+        assert!(began.elapsed() < GUARD, "never attached: {value}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (exit, value) = world.json(&["proxy", "stop"]);
+    assert_eq!(exit, 0, "{value}");
+
+    tui.wait_for("the engine has stopped; q quits");
+    tui.send(b"q");
+    tui.wait_for("the engine had already stopped");
+    assert_eq!(tui.exit_code(), Some(0), "nothing failed");
+    let seen = tui.seen();
+    for raw in [
+        "os error",
+        "No such file",
+        "Leave running",
+        "leaving the engine",
+    ] {
+        assert!(!seen.contains(raw), "{raw:?} in {seen:?}");
+    }
+    no_leftovers(&world);
+}
+
 /// Acceptance: quit with a paused flow asks; "leave running" keeps the flow
 /// paused and visible to `intercept queue list`, the terminal is given back
 /// with a message, and the engine (this process) still stops on SIGINT.

@@ -46,6 +46,7 @@ use self::header::Header;
 use self::pass_line::PassLine;
 use self::toasts::{Level, Toasts, escape};
 use crate::app::actions::{self, CommandDone};
+use crate::app::attach::{ENGINE_STOPPED, is_gone};
 use crate::app::client::Call;
 use crate::app::keymap::FooterKey;
 use crate::render_backend::{Constraint, Line, Rect, Role, Span, Surface, chrome, layout};
@@ -128,6 +129,8 @@ pub struct Shell {
     status: Option<(Role, String)>,
     since_poll: Duration,
     polling: bool,
+    /// The engine cannot be reached any more (bn-dqg3).
+    gone: bool,
 }
 
 impl Default for Shell {
@@ -143,11 +146,28 @@ impl Default for Shell {
             // The first tick asks at once.
             since_poll: STATUS_EVERY,
             polling: false,
+            gone: false,
         }
     }
 }
 
 impl Shell {
+    /// Whether the engine was found gone (stopped from elsewhere): quitting
+    /// then asks nothing (bn-dqg3).
+    #[must_use]
+    pub const fn engine_gone(&self) -> bool {
+        self.gone
+    }
+
+    /// The engine could not be reached: say so once, in a sentence. The views
+    /// keep what they loaded; commands fail with the same sentence.
+    fn note_gone(&mut self) {
+        if !self.gone {
+            self.gone = true;
+            self.status = Some((Role::Error, format!("{ENGINE_STOPPED}; q quits")));
+        }
+    }
+
     /// The view with the focus.
     #[must_use]
     pub const fn view(&self) -> View {
@@ -244,9 +264,15 @@ impl Shell {
                 self.header.apply_status(&envelope.value);
                 // bn-1i1: the pass line reads the same status.
                 self.pass.apply_status(&envelope.value);
+                self.gone = false;
             } else {
                 self.header.offline();
                 self.pass.clear();
+                if let Err(e) = &done.result
+                    && is_gone(e)
+                {
+                    self.note_gone();
+                }
             }
             self.header.set_unbound(self.pass.unbound());
             return true;
@@ -263,6 +289,14 @@ impl Shell {
     }
 
     fn refused(&mut self, command: &str, error: &CommandError) {
+        if is_gone(error) {
+            // Never the socket's own text: a sentence, and the quit key.
+            self.gone = false;
+            self.note_gone();
+            self.toasts
+                .push(Level::Error, &format!("{command}: {ENGINE_STOPPED}"));
+            return;
+        }
         let mut text = format!("{command}: {}", error.message());
         if let Some(fix) = error.fix() {
             text = format!("{text} - run: {fix}");
