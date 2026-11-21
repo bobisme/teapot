@@ -3,3 +3,650 @@
 //!
 //! Owner: bn-19mi (M4, notes/m4-layout.md). Types:
 //! `teapot_api::commands::jobs`.
+//!
+//! # One handler for both contexts
+//!
+//! Like `macros`, one set of functions serves [`Offline`] (the CLI's own
+//! process, no engine) and [`EngineCtx`], through [`JobsCtx`]: the store is
+//! read the same way in both, and an engine adds [`Live`], the running jobs
+//! with their live counters. So both print the same columns.
+//!
+//! # What the store says and what is true
+//!
+//! A job's row says `running` from its start until its end row is written.
+//! With no engine, a `running` row was left by an engine that died, and is
+//! shown as `interrupted` with reason `engine-crashed`, exactly what the
+//! next engine start writes (`teapot_store::jobs::interrupt_running`); its
+//! end time is not known, so it has no `ended` and no `elapsed_secs`. With an
+//! engine, a `running` row is live when `Jobs::status` lists the job, and
+//! `ending` when it does not (its end row is still being written).
+//!
+//! # `jobs stop`
+//!
+//! `Jobs::stop_job` sets the job's end state (`stopped`, reason `operator`)
+//! and cuts its requests in flight; the job's owner then finishes it and the
+//! row is written. The handler waits for both, polling every
+//! [`POLL`] for at most [`teapot_api::commands::jobs::STOP_WAIT_SECS`]
+//! seconds counted in polls (never the wall clock), and says in the result
+//! which happened: `ended` true with the end state from the row, or
+//! `ending`. A script job (`scripts run`, ids from the same counter) has no
+//! row: it is stopped through the stop controller and reported as kind
+//! `script`.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::future::Future;
+use std::time::Duration;
+
+use asupersync::Cx;
+use asupersync::time::sleep;
+use hallpass::stamp;
+use teapot_api::commands::jobs::{
+    DEFAULT_LIST_LIMIT, ENDING, INTERRUPTED, JobListed, JobStopped, JobsList, JobsListArgs,
+    JobsStop, JobsStopArgs, JobsStopped, MAX_LIST_LIMIT, RUNNING, STOP_WAIT_SECS, StateFilter,
+};
+use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply, reason};
+use teapot_store::jobs::{self as store, ENGINE_CRASHED, JobFilter, JobRow, JobState};
+use teapot_store::open::{self, OpenError};
+use teapot_store::project::ProjectDir;
+use time::OffsetDateTime;
+
+use super::Offline;
+use super::flows::shell_word;
+use super::projects::{ProjectCtx, existing};
+use crate::clock::{Clock as _, SharedClock};
+use crate::engine::EngineCtx;
+use crate::jobs::{ActiveJob, Jobs};
+use crate::stop::{JobId, StopController, StopReason};
+
+/// How often `jobs stop` looks whether the job ended.
+pub const POLL: Duration = Duration::from_millis(25);
+
+/// How many ids an unknown-id error names.
+const NEAREST: usize = 3;
+/// Rows read from the store at a time while a filter looks for a page.
+const CHUNK: usize = 500;
+/// Longest text a message quotes, in characters.
+const CLIP: usize = 120;
+
+/// The running engine's side of the jobs: what [`Offline`] does not have.
+#[derive(Debug, Clone, Copy)]
+pub struct Live<'a> {
+    /// The jobs the engine runs.
+    pub jobs: &'a Jobs,
+    /// The stop path, for script jobs.
+    pub stop: &'a StopController,
+    /// The engine clock (elapsed time of a running job).
+    pub clock: &'a SharedClock,
+}
+
+/// What the `jobs` handlers need from the context they run in.
+pub trait JobsCtx: ProjectCtx {
+    /// The running engine's jobs; `None` with no engine.
+    fn live(&self) -> Option<Live<'_>>;
+}
+
+impl JobsCtx for Offline {
+    fn live(&self) -> Option<Live<'_>> {
+        None
+    }
+}
+
+impl JobsCtx for EngineCtx {
+    fn live(&self) -> Option<Live<'_>> {
+        Some(Live {
+            jobs: &self.jobs,
+            stop: &self.stop,
+            clock: &self.clock,
+        })
+    }
+}
+
+/// `text` fit for a message: control characters escaped, clipped.
+fn esc(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars().take(CLIP) {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    if text.chars().count() > CLIP {
+        out.push_str("...");
+    }
+    out
+}
+
+fn at(ns: i64) -> OffsetDateTime {
+    // A stored time is always in range; a damaged one reads as the oldest time.
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(ns))
+        .unwrap_or_else(|_| OffsetDateTime::new_utc(time::Date::MIN, time::Time::MIDNIGHT))
+}
+
+fn secs_between(from: OffsetDateTime, to: OffsetDateTime) -> u64 {
+    u64::try_from((to - from).whole_seconds()).unwrap_or(0)
+}
+
+fn open_error(error: &OpenError) -> CommandError {
+    CommandError::system("store-unreadable", error.to_string()).with_fix("teapot projects verify")
+}
+
+fn open_store(ctx: &impl JobsCtx) -> Result<rusqlite_alias::Connection, CommandError> {
+    let dir: ProjectDir = existing(ctx)?;
+    open::open_read(&dir).map_err(|e| open_error(&e))
+}
+
+/// The store's connection type, named once (the engine does not depend on
+/// rusqlite itself).
+mod rusqlite_alias {
+    pub use teapot_store::annotate::Connection;
+}
+
+fn store_error(error: &store::JobsError) -> CommandError {
+    CommandError::system("store-unreadable", error.to_string()).with_fix("teapot projects verify")
+}
+
+/// The live jobs by id.
+fn active_of(live: Option<&Live<'_>>) -> BTreeMap<u64, ActiveJob> {
+    live.map_or_else(BTreeMap::new, |l| {
+        l.jobs
+            .status()
+            .active
+            .into_iter()
+            .map(|a| (a.id, a))
+            .collect()
+    })
+}
+
+/// One stored row as `jobs list` shows it: with an engine a `running` row
+/// is live or `ending`; with none it was left by an engine that died.
+fn listed(row: &JobRow, live: Option<&Live<'_>>, active: &BTreeMap<u64, ActiveJob>) -> JobListed {
+    let started = at(row.started_at_ns);
+    let mut out = JobListed {
+        id: row.id,
+        kind: row.kind.clone(),
+        state: row.state.clone(),
+        started: stamp(started),
+        ended: row.ended_at_ns.map(|ns| stamp(at(ns))),
+        elapsed_secs: row.ended_at_ns.map(|ns| secs_between(started, at(ns))),
+        sent: row.counters.sent,
+        max_requests: row.max_requests,
+        max_time_secs: row.max_time_ns.map(|ns| ns / 1_000_000_000),
+        refused: row.counters.refused,
+        blocked: row.counters.blocked,
+        errors: row.counters.errors,
+        units: row.counters.units,
+        waiting: 0,
+        session: row.session.clone(),
+        reason: row.end_reason.clone(),
+        live: false,
+    };
+    if row.state != RUNNING {
+        return out;
+    }
+    if let (Some(job), Some(live)) = (active.get(&row.id), live) {
+        out.elapsed_secs = Some(secs_between(started, live.clock.now_utc()));
+        out.sent = job.counters.sent;
+        out.refused = job.counters.refused;
+        out.blocked = job.counters.blocked;
+        out.errors = job.counters.errors;
+        out.units = job.counters.units;
+        out.waiting = job.in_flight;
+        out.max_requests = Some(job.budget.max_requests);
+        out.max_time_secs = Some(job.budget.max_time.as_secs());
+        out.live = true;
+    } else if live.is_some() {
+        ENDING.clone_into(&mut out.state);
+    } else {
+        INTERRUPTED.clone_into(&mut out.state);
+        out.reason = Some(ENGINE_CRASHED.to_owned());
+        out.ended = None;
+        out.elapsed_secs = None;
+    }
+    out
+}
+
+fn state_matches(wanted: Option<StateFilter>, row: &JobListed) -> bool {
+    wanted.is_none_or(|s| s.as_str() == row.state)
+}
+
+// ---- list -------------------------------------------------------------------------
+
+/// The command that shows the page after `last`, with the same filters.
+fn more_command(args: &JobsListArgs, last: u64) -> String {
+    let mut out = format!("teapot jobs list --before {last}");
+    if let Some(state) = args.state {
+        out.push_str(" --state ");
+        out.push_str(state.as_str());
+    }
+    if let Some(kind) = &args.kind {
+        out.push_str(" --kind ");
+        out.push_str(&shell_word(kind));
+    }
+    if args.limit != DEFAULT_LIST_LIMIT {
+        let _ = write!(out, " --limit {}", args.limit);
+    }
+    out
+}
+
+fn list(ctx: &impl JobsCtx, args: &JobsListArgs) -> Result<Reply<Vec<JobListed>>, CommandError> {
+    if args.limit == 0 || args.limit > MAX_LIST_LIMIT {
+        return Err(CommandError::usage(
+            "invalid-limit",
+            format!("--limit must be 1 to {MAX_LIST_LIMIT}, not {}", args.limit),
+        )
+        .with_fix(format!("teapot jobs list --limit {DEFAULT_LIST_LIMIT}")));
+    }
+    let conn = open_store(ctx)?;
+    let live = ctx.live();
+    let active = active_of(live.as_ref());
+    // `running` and `interrupted` are what a row looks like after the
+    // mapping above, not what it says: they are filtered after it.
+    let in_store = match args.state {
+        None | Some(StateFilter::Running | StateFilter::Interrupted) => None,
+        Some(state) => JobState::parse(state.as_str()),
+    };
+    let want = args.limit as usize + 1;
+    let mut rows: Vec<JobListed> = Vec::new();
+    let mut stale = 0_usize;
+    let mut before = args.before;
+    'pages: loop {
+        let page = store::list(
+            &conn,
+            &JobFilter {
+                state: in_store,
+                kind: args.kind.clone(),
+                before,
+                limit: CHUNK,
+            },
+        )
+        .map_err(|e| store_error(&e))?;
+        let full = page.len() == CHUNK;
+        for row in &page {
+            before = Some(row.id);
+            let shown = listed(row, live.as_ref(), &active);
+            if state_matches(args.state, &shown) {
+                if row.state == RUNNING && live.is_none() {
+                    stale += 1;
+                }
+                rows.push(shown);
+                if rows.len() == want {
+                    break 'pages;
+                }
+            }
+        }
+        if !full {
+            break;
+        }
+    }
+    let more = rows.len() == want;
+    if more {
+        rows.pop();
+    }
+    let next_stop = rows.iter().find(|r| r.live).map(|r| r.id);
+    let last = rows.last().map(|r| r.id);
+    let empty = rows.is_empty();
+    let mut reply = Reply::new(rows);
+    if stale > 0 {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Warn,
+            "engine-crashed",
+            format!(
+                "{stale} job(s) were left running by an engine that died and are shown as \
+                 interrupted; the next engine start records that in the store"
+            ),
+        ));
+    }
+    if more && let Some(last) = last {
+        reply = reply.advise(
+            Advice::new(
+                AdviceLevel::Info,
+                "more",
+                format!("more jobs below id {last}; this is the command for the rest"),
+            )
+            .with_command(more_command(args, last)),
+        );
+    }
+    if empty {
+        let message = if args.state.is_some() || args.kind.is_some() || args.before.is_some() {
+            "no job matches"
+        } else {
+            "no job has run in this project yet"
+        };
+        reply = reply.advise(Advice::new(AdviceLevel::Info, "no-jobs", message));
+    }
+    Ok(match next_stop {
+        Some(id) => reply.next(format!("teapot jobs stop {id}")),
+        None => reply,
+    })
+}
+
+// ---- stop -------------------------------------------------------------------------
+
+/// `jobs stop`'s answer for a job that is not running (or never was).
+fn already_over(row: &JobListed, engine: bool) -> (JobStopped, Advice) {
+    let how = row
+        .reason
+        .as_deref()
+        .map_or_else(String::new, |r| format!(" ({})", esc(r)));
+    let when = row
+        .ended
+        .as_deref()
+        .map_or_else(String::new, |e| format!(" at {e}"));
+    let message = if engine {
+        format!(
+            "job {} ({}) already ended: {}{how}{when}; nothing to stop",
+            row.id,
+            esc(&row.kind),
+            row.state
+        )
+    } else {
+        format!(
+            "no engine is running, and job {} ({}) is not running either: {}{how}{when}",
+            row.id,
+            esc(&row.kind),
+            row.state
+        )
+    };
+    (
+        JobStopped {
+            id: row.id,
+            kind: row.kind.clone(),
+            state: row.state.clone(),
+            reason: row.reason.clone(),
+            stopped_now: false,
+            ended: true,
+            sent: row.sent,
+        },
+        Advice::new(AdviceLevel::Info, "already-ended", message).with_command("teapot jobs list"),
+    )
+}
+
+fn no_such_job(conn: &rusqlite_alias::Connection, id: u64) -> CommandError {
+    let near = store::nearest_ids(conn, id, NEAREST).unwrap_or_default();
+    let message = if near.is_empty() {
+        format!("no job {id}: no job has run in this project yet")
+    } else {
+        let mut ids = near;
+        ids.sort_unstable();
+        let list: Vec<String> = ids.iter().map(u64::to_string).collect();
+        format!("no job {id}; the nearest ids are {}", list.join(", "))
+    };
+    CommandError::usage("no-such-job", message).with_fix("teapot jobs list")
+}
+
+fn stored(conn: &rusqlite_alias::Connection, id: u64) -> Result<Option<JobRow>, CommandError> {
+    store::get(conn, id).map_err(|e| store_error(&e))
+}
+
+/// Waits (counted in polls) until `done` says so; true when it did.
+async fn wait_for(cx: &Cx, mut done: impl FnMut() -> bool) -> bool {
+    let polls = Duration::from_secs(STOP_WAIT_SECS).as_millis() / POLL.as_millis();
+    for _ in 0..polls {
+        if done() {
+            return true;
+        }
+        sleep(cx.now(), POLL).await;
+    }
+    done()
+}
+
+/// A job the command asked the engine to stop.
+struct Asked {
+    id: u64,
+    kind: String,
+    /// A script job: no row.
+    script: bool,
+    sent: u64,
+}
+
+fn stopped_after(dir: &ProjectDir, asked: &Asked, gone: bool) -> Result<JobStopped, CommandError> {
+    if asked.script {
+        return Ok(JobStopped {
+            id: asked.id,
+            kind: asked.kind.clone(),
+            state: if gone { "stopped" } else { ENDING }.to_owned(),
+            reason: gone.then(|| "operator".to_owned()),
+            stopped_now: true,
+            ended: gone,
+            sent: asked.sent,
+        });
+    }
+    let conn = open::open_read(dir).map_err(|e| open_error(&e))?;
+    let row = stored(&conn, asked.id)?;
+    Ok(match row {
+        Some(row) if row.state != RUNNING => {
+            let stopped_now = row.state == JobState::Stopped.as_str();
+            JobStopped {
+                id: asked.id,
+                kind: asked.kind.clone(),
+                state: row.state,
+                reason: row.end_reason,
+                stopped_now,
+                ended: true,
+                sent: row.counters.sent,
+            }
+        }
+        _ => JobStopped {
+            id: asked.id,
+            kind: asked.kind.clone(),
+            state: ENDING.to_owned(),
+            reason: None,
+            stopped_now: true,
+            ended: false,
+            sent: asked.sent,
+        },
+    })
+}
+
+/// What asking the engine to stop jobs did, before the wait.
+enum Asking {
+    /// The reply is complete (no engine; nothing to wait for).
+    Done(Reply<JobsStopped>),
+    /// Stops were sent; wait for these, then answer.
+    Wait {
+        dir: ProjectDir,
+        asked: Vec<Asked>,
+        over: Vec<(JobStopped, Advice)>,
+    },
+}
+
+/// The part of `jobs stop` that holds the store connection, which is not
+/// `Sync` and so never lives across the wait.
+fn ask(ctx: &impl JobsCtx, args: &JobsStopArgs) -> Result<Asking, CommandError> {
+    match (args.id, args.all) {
+        (Some(_), true) => {
+            return Err(
+                CommandError::usage("id-and-all", "give a job id or --all, not both")
+                    .with_fix("teapot jobs stop --all"),
+            );
+        }
+        (None, false) => {
+            return Err(
+                CommandError::usage("no-job-named", "name the job to stop, or give --all")
+                    .with_fix("teapot jobs list"),
+            );
+        }
+        _ => {}
+    }
+    let dir: ProjectDir = existing(ctx)?;
+    let conn = open::open_read(&dir).map_err(|e| open_error(&e))?;
+    let Some(live) = ctx.live() else {
+        return stop_without_engine(&conn, args).map(Asking::Done);
+    };
+    let mut asked: Vec<Asked> = Vec::new();
+    let mut over: Vec<(JobStopped, Advice)> = Vec::new();
+    let active = active_of(Some(&live));
+    let ids: Vec<u64> = args
+        .id
+        .map_or_else(|| active.keys().copied().collect(), |id| vec![id]);
+    for id in ids {
+        if live.jobs.stop_job(JobId(id), "teapot jobs stop").is_some() {
+            let job = active.get(&id);
+            asked.push(Asked {
+                id,
+                kind: job.map_or_else(String::new, |j| j.kind.clone()),
+                script: false,
+                sent: job.map_or(0, |j| j.counters.sent),
+            });
+        } else if live
+            .stop
+            .in_flight()
+            .iter()
+            .any(|(_, work)| work.job == Some(JobId(id)))
+        {
+            live.stop
+                .stop_job(JobId(id), StopReason::Operator, "teapot jobs stop");
+            asked.push(Asked {
+                id,
+                kind: "script".to_owned(),
+                script: true,
+                sent: 0,
+            });
+        } else if let Some(row) = stored(&conn, id)? {
+            over.push(already_over(&listed(&row, Some(&live), &active), true));
+        } else {
+            return Err(no_such_job(&conn, id));
+        }
+    }
+    Ok(Asking::Wait { dir, asked, over })
+}
+
+async fn stop(ctx: &impl JobsCtx, args: &JobsStopArgs) -> Result<Reply<JobsStopped>, CommandError> {
+    let (dir, asked, over) = match ask(ctx, args)? {
+        Asking::Done(reply) => return Ok(reply),
+        Asking::Wait { dir, asked, over } => (dir, asked, over),
+    };
+    let Some(live) = ctx.live() else {
+        return Err(CommandError::system(
+            reason::INTERNAL,
+            "jobs stop waits for an engine that is not there",
+        ));
+    };
+    let cx = Cx::current();
+    let mut jobs: Vec<JobStopped> = Vec::new();
+    for job in &asked {
+        let gone = if let Some(cx) = &cx {
+            wait_for(cx, || job_gone(&live, &dir, job)).await
+        } else {
+            job_gone(&live, &dir, job)
+        };
+        jobs.push(stopped_after(&dir, job, gone)?);
+    }
+    let mut advice = Vec::new();
+    for (row, note) in over {
+        jobs.push(row);
+        advice.push(note);
+    }
+    jobs.sort_by_key(|j| j.id);
+    Ok(stop_reply(jobs, advice, true, args.all))
+}
+
+/// True once `job` left the engine's running jobs and (for a job with a
+/// row) its end row is written.
+fn job_gone(live: &Live<'_>, dir: &ProjectDir, job: &Asked) -> bool {
+    if job.script {
+        return !live
+            .stop
+            .in_flight()
+            .iter()
+            .any(|(_, work)| work.job == Some(JobId(job.id)));
+    }
+    if live.jobs.status().active.iter().any(|a| a.id == job.id) {
+        return false;
+    }
+    open::open_read(dir)
+        .ok()
+        .and_then(|conn| store::get(&conn, job.id).ok().flatten())
+        .is_some_and(|row| row.state != RUNNING)
+}
+
+fn stop_without_engine(
+    conn: &rusqlite_alias::Connection,
+    args: &JobsStopArgs,
+) -> Result<Reply<JobsStopped>, CommandError> {
+    let mut jobs = Vec::new();
+    let mut advice = Vec::new();
+    if let Some(id) = args.id {
+        let Some(row) = stored(conn, id)? else {
+            return Err(no_such_job(conn, id));
+        };
+        let (job, note) = already_over(&listed(&row, None, &BTreeMap::new()), false);
+        jobs.push(job);
+        advice.push(note);
+    } else {
+        advice.push(
+            Advice::new(
+                AdviceLevel::Info,
+                "not-running",
+                "no engine runs for this project, so no job is running; nothing to stop",
+            )
+            .with_command("teapot jobs list"),
+        );
+    }
+    Ok(stop_reply(jobs, advice, false, args.all))
+}
+
+fn stop_reply(
+    jobs: Vec<JobStopped>,
+    mut advice: Vec<Advice>,
+    engine_running: bool,
+    all: bool,
+) -> Reply<JobsStopped> {
+    if all && engine_running && jobs.is_empty() {
+        advice.push(Advice::new(
+            AdviceLevel::Info,
+            "none-running",
+            "no job is running; nothing to stop",
+        ));
+    }
+    for job in jobs.iter().filter(|j| !j.ended) {
+        advice.push(
+            Advice::new(
+                AdviceLevel::Warn,
+                "still-ending",
+                format!(
+                    "job {} was cut and has not ended after {STOP_WAIT_SECS} s; it ends at its \
+                     next step",
+                    job.id
+                ),
+            )
+            .with_command("teapot jobs list"),
+        );
+    }
+    let mut reply = Reply::new(JobsStopped {
+        engine_running,
+        wait_secs: STOP_WAIT_SECS,
+        jobs,
+    });
+    for note in advice {
+        reply = reply.advise(note);
+    }
+    reply.next("teapot jobs list")
+}
+
+macro_rules! handlers {
+    ($ctx:ty) => {
+        impl Handler<$ctx> for JobsList {
+            fn run(
+                ctx: &$ctx,
+                args: JobsListArgs,
+            ) -> impl Future<Output = Result<Reply<Vec<JobListed>>, CommandError>> + Send {
+                std::future::ready(list(ctx, &args))
+            }
+        }
+
+        impl Handler<$ctx> for JobsStop {
+            fn run(
+                ctx: &$ctx,
+                args: JobsStopArgs,
+            ) -> impl Future<Output = Result<Reply<JobsStopped>, CommandError>> + Send {
+                async move { stop(ctx, &args).await }
+            }
+        }
+    };
+}
+
+handlers!(Offline);
+handlers!(EngineCtx);

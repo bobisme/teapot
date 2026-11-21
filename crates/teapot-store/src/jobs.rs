@@ -414,6 +414,25 @@ pub fn max_id(conn: &Connection) -> Result<u64, JobsError> {
     Ok(max.map_or(0, uint))
 }
 
+/// The `n` stored ids nearest to `id` (by distance, the lower first on a
+/// tie), for `jobs stop` of an id that is not stored (bn-19mi).
+///
+/// # Errors
+///
+/// SQLite errors.
+pub fn nearest_ids(conn: &Connection, id: u64, n: usize) -> Result<Vec<u64>, JobsError> {
+    let id = i64::try_from(id).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare_cached("SELECT id FROM jobs ORDER BY abs(id - ?1), id LIMIT ?2")?;
+    let rows = stmt.query_map(params![id, i64::try_from(n).unwrap_or(i64::MAX)], |r| {
+        r.get::<_, i64>(0)
+    })?;
+    Ok(rows
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .map(uint)
+        .collect())
+}
+
 const COLUMNS: &str = "id, kind, state, instance, started_at, ended_at, session, scope, settings, \
      pass_id, pass_digest, max_requests, max_time_ns, sent, refused, blocked, errors, units, \
      own_traffic_refused, end_reason, result";
@@ -661,6 +680,17 @@ mod tests {
             insert(&conn, &new_job(2, true)).is_err(),
             "ids never repeat"
         );
+    }
+
+    #[test]
+    fn the_nearest_ids_are_by_distance_and_empty_for_no_rows() {
+        let conn = conn();
+        assert_eq!(nearest_ids(&conn, 5, 3).expect("none"), Vec::<u64>::new());
+        for id in [2, 10, 11, 40] {
+            insert(&conn, &new_job(id, false)).expect("insert");
+        }
+        assert_eq!(nearest_ids(&conn, 9, 3).expect("near"), [10, 11, 2]);
+        assert_eq!(nearest_ids(&conn, 1000, 2).expect("near"), [40, 11]);
     }
 
     #[test]

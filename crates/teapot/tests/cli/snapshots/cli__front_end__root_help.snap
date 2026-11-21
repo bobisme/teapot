@@ -19,6 +19,7 @@ Commands:
   guide      Walk through a task, command by command
   hosts      add, list, remove, suggest
   intercept  off, on, queue, rules, status
+  jobs       list, stop
   lua        eval
   macros     list, remove, show
   params     list

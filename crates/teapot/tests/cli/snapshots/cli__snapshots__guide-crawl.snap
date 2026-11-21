@@ -6,3 +6,9 @@ Crawl a site
 
 1. A crawl never leaves the scope: put the site in it first
    teapot scope add app.example.test
+
+2. See what the jobs are doing and how finished ones ended
+   teapot jobs list
+
+3. Stop a running job by its id from the list, or every job
+   teapot jobs stop --all

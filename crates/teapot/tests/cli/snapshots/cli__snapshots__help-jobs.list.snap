@@ -1,0 +1,59 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+List jobs: what is running, what ended and how
+
+Usage: teapot jobs list [OPTIONS]
+
+Options:
+      --before <BEFORE>  Only jobs with an id below this: the next page, from the `more`
+                         advice of the call before (same filters).
+      --kind <KIND>      Only jobs of this kind (`crawl`, `authz-compare`, `macro-run`,
+                         `macro-verify`).
+      --limit <LIMIT>    Most rows, 1 to 1000. [default: 50]
+      --state <STATE>    Only jobs in this state. [possible values: running, completed, stopped, budget, refused-limit, pass-stop, failed, interrupted]
+  -h, --help             Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Lists the project's jobs (crawls, authorization compares, macro runs and verifies), newest first: id, kind, state, when it started, seconds elapsed, requests sent against its request budget, refused, blocked, pass units used, requests waiting, and why it ended. With no engine it reads the store: finished jobs with their end state and reason, and a job an engine that died left running is shown as `interrupted` (reason `engine-crashed`), never as running. With an engine the same rows come with live numbers for the running jobs (`live` is true for them). Bounded: `--limit` (default 50, at most 1000) and a `more` line that names the command for the next page. `--state` and `--kind` filter. Read-only; no credential is ever shown.
+
+Examples:
+  # What jobs are there
+  teapot jobs list
+
+  # Only the running ones
+  teapot jobs list --state running
+
+  # Crawls that hit a budget
+  teapot jobs list --kind crawl --state budget
+
+  # As JSON for an agent
+  teapot jobs list --json
+
+Agent workflow:
+  # List the jobs
+  teapot jobs list --json
+  {"jobs":[{"id":3,"kind":"crawl","state":"running","started":"2026-11-21T10:00:00Z","ended":null,"elapsed_secs":42,"sent":120,"max_requests":500,"max_time_secs":600,"refused":4,"blocked":0,"errors":1,"units":120,"waiting":2,"session":null,"reason":null,"live":true}],"advice":[...]}
+
+  # Stop a running one
+  teapot jobs stop 3
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

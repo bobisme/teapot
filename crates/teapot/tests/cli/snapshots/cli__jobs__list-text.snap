@@ -1,0 +1,10 @@
+---
+source: crates/teapot/tests/cli/jobs.rs
+expression: text
+---
+id  kind           state        started               elapsed_secs  sent  max_requests  refused  blocked  units  waiting  reason
+4   crawl          interrupted  2026-11-20T10:04:00Z  -             130   500           13       1        130    0        engine-crashed
+3   authz-compare  stopped      2026-11-20T10:03:00Z  3             7     500           0        0        7      0        operator
+2   macro-run      budget       2026-11-20T10:02:00Z  12            500   500           50       1        500    0        budget-requests
+1   crawl          completed    2026-11-20T10:01:00Z  95            40    500           4        0        40     0        -
+Warn: 1 job(s) were left running by an engine that died and are shown as interrupted; the next engine start records that in the store

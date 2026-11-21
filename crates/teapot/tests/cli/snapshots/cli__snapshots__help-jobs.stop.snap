@@ -1,0 +1,57 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Stop one job, or every job, and wait for it to end
+
+Usage: teapot jobs stop [OPTIONS] [ID]
+
+Arguments:
+  [ID]  The job to stop, from `jobs list`.
+
+Options:
+      --all   Stop every running job.
+  -h, --help  Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Stops a running job: its requests in flight are cut before their next byte, no further request is admitted, and the job ends `stopped` with reason `operator`. The command returns when the job has ended, or after at most 10 seconds: then the job's `state` is `ending` and `ended` is false (it is cut and ends at its next step; look at `teapot jobs list`). Only that job stops: relayed traffic, other jobs and `teapot stop` are not touched; use --all for every running job. It only narrows, so it asks for no confirmation and is allowed while the policy is locked. Idempotent: a job that already ended is a no-op that exits 0 and says how it ended, and with no engine running no job is running, which it says too. An id that no job has exits 1 and names the nearest ids. Recorded in the audit log. Works with or without a running engine.
+
+Examples:
+  # Stop a job
+  teapot jobs stop 3
+
+  # Stop every running job
+  teapot jobs stop --all
+
+  # As JSON for an agent
+  teapot jobs stop 3 --json
+
+Agent workflow:
+  # Find the job
+  teapot jobs list --state running
+
+  # Stop it
+  teapot jobs stop 3 --json
+  {"stopped":{"engine_running":true,"wait_secs":10,"jobs":[{"id":3,"kind":"crawl","state":"stopped","reason":"operator","stopped_now":true,"ended":true,"sent":120}]},"advice":[...]}
+
+  # Look again
+  teapot jobs list
+
+Changes state; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

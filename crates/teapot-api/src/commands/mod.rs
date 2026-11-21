@@ -186,6 +186,8 @@ pub const ALL: &[Describe] = &[
     CommandInfo::of::<script_commands::CommandsList>,
     // M4 (notes/m4-layout.md): each bone adds its lines directly under its own slot.
     // bn-19mi: jobs list|stop.
+    CommandInfo::of::<jobs::JobsList>,
+    CommandInfo::of::<jobs::JobsStop>,
     // bn-ybs6: sitemap show.
     // bn-9y70: params list.
     CommandInfo::of::<params::ParamsList>,
