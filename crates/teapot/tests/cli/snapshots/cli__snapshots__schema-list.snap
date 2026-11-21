@@ -702,6 +702,14 @@ expression: pretty(&listing)
       "summary": "Stop one job, or every job, and wait for it to end"
     },
     {
+      "command": "sitemap show",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "sitemap.show",
+      "streaming": false,
+      "summary": "Show the site map as a tree: hosts, paths, methods and what was seen at each"
+    },
+    {
       "command": "params list",
       "destructive": 2,
       "effect": "read-only",

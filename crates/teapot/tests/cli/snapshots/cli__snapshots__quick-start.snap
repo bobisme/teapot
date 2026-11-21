@@ -112,5 +112,6 @@ Commands:
   teapot sessions set            Change a session's origins, login or rule
   teapot sessions show           Show one session
   teapot sessions use            Set the project's default session
+  teapot sitemap show            Show the site map as a tree: hosts, paths, methods and what was seen at each
   teapot stop                    Halt every job and all traffic teapot originates, now
   teapot version                 Show the version and build details for bug reports

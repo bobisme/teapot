@@ -47,6 +47,7 @@
 //! | `is:websocket` | `websocket = 1` sure; `status 101` maybe | the `Upgrade` header is not a column |
 //! | `is:tls` | `https` sure; TLS facts in the connection JSON maybe | a hostile JSON shape is decided by the evaluator |
 //! | `is:challenge` | `flow_tags` row `challenge` (whole value, case kept): exact | |
+//! | `shape:<key>` | `maybe` only: the key's node in `sitemap_nodes` gives scheme, host, port and method; `sure` is false (bn-ybs6) | the shape also holds the path template and the parameter names, which only `teapot_core::shape` reads, so the evaluator decides every candidate row |
 //! | `has:response/body` | `messages` rows: exact | |
 //! | `tag:`, `session:` | `flow_tags` / `session` with `LIKE`: exact (whole value, ASCII case folded) | |
 //! | bare word, `body:` text | FTS5 (`flow_text`, `body_text`): exact on covered flows for a 3-character needle; longer needles are a trigram superset (`detail = column` keeps no positions), so only "maybe" | not covered ([`crate::index::NOT_COVERED_SQL`]; for the URL and header half of a bare word only the backlog, [`crate::index::BACKLOG_SQL`]), needles of 1-2 characters or over 1,024 bytes, needles with a newline or U+FFFD: unknown |
@@ -435,6 +436,33 @@ impl Builder {
                 sure: Sql::False,
             },
             Term::InScope => Cond::exact(Sql::False),
+            Term::Shape(key) => self.shape(key),
+        }
+    }
+
+    /// `shape:<key>` (bn-ybs6). The shape is decided from the request, its
+    /// parameter names included, so no column holds it and the evaluator
+    /// decides every row (`sure` is false). `maybe` narrows the rows it must
+    /// read by what the key itself says: the key's node in `sitemap_nodes`
+    /// gives the scheme, host, port and method every flow of that shape has
+    /// (the destination is in the key as `core::shape` writes it; the
+    /// host is compared lower-cased and without trailing dots, as the key
+    /// writes it). A key with no node
+    /// (not folded yet, or never seen) narrows by nothing but a destination.
+    /// A host or method the key writes cut, escaped or case-folded beyond
+    /// ASCII (over 255 or 32 bytes, or with a byte outside `!`..`~` and
+    /// space) is never narrowed away.
+    fn shape(&mut self, key: &str) -> Cond {
+        let p = self.param(key.to_owned());
+        Cond {
+            maybe: Sql::expr(format!(
+                "COALESCE((SELECT (flows.scheme IS n.scheme AND rtrim(lower(flows.host), '.') = n.host \
+                 AND flows.port IS n.port AND flows.method IS n.method) \
+                 OR length(flows.host) > 255 OR length(flows.method) > 32 \
+                 OR flows.host GLOB '*[^ -~]*' OR flows.method GLOB '*[^ -~]*' \
+                 FROM sitemap_nodes AS n WHERE n.shape_key = {p}), flows.host IS NOT NULL)"
+            )),
+            sure: Sql::False,
         }
     }
 

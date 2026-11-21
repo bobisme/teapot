@@ -208,6 +208,7 @@ pub const OFFLINE: &[Register<Offline>] = &[
     Registry::register::<teapot_api::commands::jobs::JobsList>,
     Registry::register::<teapot_api::commands::jobs::JobsStop>,
     // bn-ybs6: sitemap show.
+    Registry::register::<teapot_api::commands::sitemap::SitemapShow>,
     // bn-9y70: params list.
     Registry::register::<teapot_api::commands::params::ParamsList>,
     // bn-4rt6: sessions create|list|show|use|remove.
@@ -357,6 +358,7 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     Registry::register::<teapot_api::commands::jobs::JobsList>,
     Registry::register::<teapot_api::commands::jobs::JobsStop>,
     // bn-ybs6: sitemap show.
+    Registry::register::<teapot_api::commands::sitemap::SitemapShow>,
     // bn-9y70: params list.
     Registry::register::<teapot_api::commands::params::ParamsList>,
     // bn-4rt6: sessions create|list|show|use|remove.

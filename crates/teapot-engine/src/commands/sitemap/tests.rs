@@ -1,0 +1,193 @@
+//! Tests of the walk that decides what `sitemap show` prints: folds, depth,
+//! limit, with no database. The command itself is tested through the CLI
+//! (`crates/teapot/tests/cli/sitemap.rs`).
+
+// Path templates are written `/shop/{id}`; they are not format strings.
+#![allow(clippy::literal_string_with_formatting_args)]
+
+use super::*;
+
+fn slot(id: i64, template: &str) -> Slot {
+    Slot {
+        id,
+        shape_key: format!("s1-{id:032x}"),
+        template: template.to_owned(),
+        method: "GET".to_owned(),
+    }
+}
+
+fn walk(fold: u32, depth: Option<usize>, room: usize, templates: &[&str]) -> Walk {
+    let mut walk = Walk::new(fold, depth, room);
+    for (i, t) in templates.iter().enumerate() {
+        walk.feed(slot(i64::try_from(i).expect("small"), t));
+    }
+    walk.finish();
+    walk
+}
+
+fn shown(walk: &Walk) -> Vec<&str> {
+    walk.shown.iter().map(|s| s.template.as_str()).collect()
+}
+
+#[test]
+fn a_directory_with_more_literal_children_than_the_fold_shows_the_first_ones() {
+    let templates: Vec<String> = (0..7).map(|i| format!("/users/u{i}")).collect();
+    let refs: Vec<&str> = templates.iter().map(String::as_str).collect();
+    let w = walk(3, None, 100, &refs);
+    assert_eq!(shown(&w), ["/users/u0", "/users/u1", "/users/u2"]);
+    // Exact: 4 children and 4 nodes left out, on the directory they are in.
+    assert_eq!(w.folds, [(vec!["users".to_owned()], 4, 4)]);
+    assert_eq!(w.folded, 4);
+    assert_eq!(w.counted, 7);
+    assert_eq!(w.more, 0);
+}
+
+#[test]
+fn children_are_counted_by_segment_not_by_node() {
+    // One literal child with many nodes below it is one child.
+    let mut templates = vec!["/a/x".to_owned()];
+    templates.extend((0..30).map(|i| format!("/a/x/{i:02}-leaf")));
+    templates.push("/a/y".to_owned());
+    let refs: Vec<&str> = templates.iter().map(String::as_str).collect();
+    let w = walk(2, None, 100, &refs);
+    // x, two of its 30 children, and y (a second child of `/a`: not folded).
+    assert_eq!(shown(&w), ["/a/x", "/a/x/00-leaf", "/a/x/01-leaf", "/a/y"]);
+    // The other 28 children of `/a/x` are literal and folded, on `/a/x`.
+    assert_eq!(w.folds, [(vec!["a".to_owned(), "x".to_owned()], 28, 28)]);
+}
+
+#[test]
+fn placeholders_are_never_folded_and_do_not_count() {
+    let w = walk(
+        1,
+        None,
+        100,
+        &["/a/b", "/a/{id}", "/a/{id}/x", "/a/{id}.json", "/a/c"],
+    );
+    // `b` is the one literal child; `c` is folded; the placeholders stay.
+    assert_eq!(shown(&w), ["/a/b", "/a/{id}", "/a/{id}/x", "/a/{id}.json"]);
+    assert_eq!(w.folds, [(vec!["a".to_owned()], 1, 1)]);
+}
+
+#[test]
+fn all_turns_folding_off() {
+    let templates: Vec<String> = (0..50).map(|i| format!("/d/f{i}")).collect();
+    let refs: Vec<&str> = templates.iter().map(String::as_str).collect();
+    let w = walk(u32::MAX, None, 1000, &refs);
+    assert_eq!(w.shown.len(), 50);
+    assert_eq!(w.folds.len(), 0);
+    assert_eq!(w.folded, 0);
+}
+
+#[test]
+fn a_fold_inside_a_fold_is_only_about_the_directory_that_is_shown() {
+    // Child `b` is folded away whole: its own children are not a fold of
+    // their own.
+    let w = walk(1, None, 100, &["/a/x", "/a/b/1", "/a/b/2", "/a/b/3"]);
+    assert_eq!(shown(&w), ["/a/x"]);
+    assert_eq!(w.folds, [(vec!["a".to_owned()], 1, 3)]);
+}
+
+#[test]
+fn the_limit_leaves_the_rest_counted_and_gives_no_fold_for_a_cut_directory() {
+    let templates: Vec<String> = (0..10).map(|i| format!("/d/f{i}")).collect();
+    let refs: Vec<&str> = templates.iter().map(String::as_str).collect();
+    // Room for 4, fold at 6: the cut directory's later children are `more`,
+    // never `folded`, and there is no fold line to contradict `more`.
+    let w = walk(6, None, 4, &refs);
+    assert_eq!(w.shown.len(), 4);
+    assert_eq!(w.more, 6);
+    assert_eq!(w.folded, 0);
+    assert_eq!(w.folds.len(), 0);
+    assert_eq!(w.counted, 10);
+}
+
+#[test]
+fn a_directory_whose_first_children_are_all_shown_folds_before_the_limit_is_met() {
+    let templates: Vec<String> = (0..10).map(|i| format!("/d/f{i}")).collect();
+    let refs: Vec<&str> = templates.iter().map(String::as_str).collect();
+    let w = walk(3, None, 4, &refs);
+    assert_eq!(w.shown.len(), 3);
+    assert_eq!(w.more, 0);
+    assert_eq!(w.folds, [(vec!["d".to_owned()], 7, 7)]);
+}
+
+#[test]
+fn depth_cuts_deep_nodes_and_says_where() {
+    let w = walk(
+        20,
+        Some(2),
+        100,
+        &["/a", "/a/b", "/a/b/c", "/a/b/d", "/z/y/x"],
+    );
+    assert_eq!(shown(&w), ["/a", "/a/b"]);
+    assert_eq!(w.counted, 5);
+    let below: Vec<&Vec<String>> = w
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Below(path) => Some(path),
+            Event::Node(_) => None,
+        })
+        .collect();
+    assert_eq!(below.len(), 3);
+    assert_eq!(below[0], &["a".to_owned(), "b".to_owned()]);
+    assert_eq!(below[2], &["z".to_owned(), "y".to_owned()]);
+}
+
+#[test]
+fn the_root_path_is_a_node_with_no_segments() {
+    let w = walk(20, None, 10, &["/", "/a"]);
+    assert_eq!(shown(&w), ["/", "/a"]);
+}
+
+#[test]
+fn labels_are_clipped_and_hosts_say_their_port() {
+    assert_eq!(clip("short"), "short");
+    let long = "x".repeat(LABEL_CLIP + 10);
+    let clipped = clip(&long);
+    assert_eq!(clipped.chars().count(), LABEL_CLIP + 1);
+    assert!(clipped.ends_with('~'));
+    assert_eq!(host_label("https", "a.test", 443), "https://a.test");
+    assert_eq!(host_label("http", "a.test", 8080), "http://a.test:8080");
+    assert_eq!(host_label("https", "::1", 8443), "https://[::1]:8443");
+}
+
+#[test]
+fn a_chain_of_directories_is_one_row() {
+    let w = walk(
+        20,
+        None,
+        10,
+        &["/api/v1/orders/{id}", "/api/v1/orders/{id}/items"],
+    );
+    let mut root = Tnode::default();
+    for event in &w.events {
+        if let Event::Node(i) = event {
+            root.at(&segments(&w.shown[*i].template)).own.push(*i);
+        }
+    }
+    let nodes = BTreeMap::new();
+    let host = HostRow {
+        scheme: "https".to_owned(),
+        host: "a.test".to_owned(),
+        port: 443,
+        nodes: 2,
+        in_scope: 0,
+        out_of_scope: 0,
+    };
+    let mut layout = Layout {
+        host: &host,
+        host_name: "https://a.test".to_owned(),
+        nodes: &nodes,
+        shown: &w.shown,
+        filter_words: "",
+        rows: Vec::new(),
+    };
+    let mut path = Vec::new();
+    for child in &root.children {
+        layout.render(child, 1, Vec::new(), &mut path);
+    }
+    let trees: Vec<&str> = layout.rows.iter().map(|r| r.tree.as_str()).collect();
+    assert_eq!(trees, ["  /api/v1/orders/{id}", "    /items"]);
+}

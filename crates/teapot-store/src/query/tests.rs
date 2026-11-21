@@ -952,6 +952,109 @@ const EXAMPLES: &[&str] = &[
     "abcd and status:200",
 ];
 
+/// The shape of a stored flow's request as the evaluator reads it (an inline,
+/// plain body; others read as no body).
+fn shape_of_flow(flow: &Flow) -> Option<teapot_core::shape::Shape> {
+    let destination = flow.destination.as_ref()?;
+    let body: &[u8] = match flow.request.body.as_ref().map(|b| &b.content) {
+        Some(teapot_core::flow::BodyRef::Bytes(b))
+            if flow
+                .request
+                .headers
+                .get_all(b"content-encoding")
+                .next()
+                .is_none() =>
+        {
+            b.as_bytes()
+        }
+        _ => &[],
+    };
+    let input = teapot_core::shape::Input::from_request(destination, &flow.request, body)?;
+    Some(teapot_core::shape::analyze(&input).shape)
+}
+
+/// bn-ybs6: `shape:<key>` is decided by the evaluator, narrowed by the key's
+/// node when the site map has it, and gives the evaluator's set both with the
+/// node, without it, and for a key that no flow has.
+#[test]
+#[allow(
+    clippy::used_underscore_binding,
+    reason = "the world keeps the project lock in a field it otherwise only holds"
+)]
+fn shape_terms_return_the_evaluators_set() {
+    let world = world(0x05ee_d0b6, 100, 30);
+    let reader = world.reader();
+    let mut shapes: Vec<teapot_core::shape::Shape> = Vec::new();
+    for (_, flow) in &world.flows {
+        if let Some(shape) = shape_of_flow(flow)
+            && !shapes.iter().any(|s| s.key() == shape.key())
+        {
+            shapes.push(shape);
+        }
+    }
+    assert!(shapes.len() >= 6, "{} shapes", shapes.len());
+    // Not vacuous: some key is shared by several flows, and the evaluator
+    // finds flows the corpus's own helper does not (bodies it reads as text).
+    let widest = shapes
+        .iter()
+        .map(|s| {
+            world
+                .want(&parse(&format!("shape:{}", s.key().as_str())))
+                .len()
+        })
+        .max()
+        .unwrap_or(0);
+    assert!(widest >= 2, "widest key matches {widest} flows");
+    // The nodes of the first half are in the site map; the rest are not.
+    let half = shapes.len() / 2;
+    let conn = crate::open::open_write(&world.dir, &world._acquired.lock).expect("write");
+    for shape in &shapes[..half] {
+        conn.execute(
+            "INSERT INTO sitemap_nodes (shape_key, scheme, host, port, method, template) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                shape.key().as_str(),
+                shape.scheme(),
+                shape.host(),
+                shape.port(),
+                shape.method(),
+                shape.template()
+            ],
+        )
+        .expect("node");
+    }
+    drop(conn);
+    for shape in &shapes {
+        let key = shape.key().as_str();
+        for src in [
+            format!("shape:{key}"),
+            format!("not shape:{key}"),
+            format!("shape:{key} status:200"),
+            format!("host:example.com or shape:{key}"),
+        ] {
+            check(&world, &reader, &src, false);
+        }
+    }
+    check(
+        &world,
+        &reader,
+        "shape:s1-00000000000000000000000000000000",
+        false,
+    );
+    // A known key reads fewer flows in memory than an unknown one: the node
+    // narrows what the evaluator must read.
+    let known = parse(&format!("shape:{}", shapes[0].key().as_str()));
+    let unknown = parse("shape:s1-00000000000000000000000000000000");
+    let read = |f: &Filter| {
+        reader
+            .count(f, ScanLimits::default())
+            .expect("count")
+            .scan
+            .checked_in_memory
+    };
+    assert!(read(&known) < read(&unknown), "the node narrows the scan");
+}
+
 #[test]
 fn every_example_returns_the_evaluators_set() {
     let world = world(0x5eed_0001, 120, 50);

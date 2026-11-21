@@ -2019,6 +2019,153 @@ pub fn node_by_key(conn: &Connection, key: &str) -> rusqlite::Result<Option<Node
         .optional()
 }
 
+/// One host of the site map: a scheme, host and port, with what its nodes
+/// say about scope (bn-ybs6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostRow {
+    /// `http` or `https`.
+    pub scheme: String,
+    /// Canonical host.
+    pub host: String,
+    /// Port.
+    pub port: u16,
+    /// Nodes of the host.
+    pub nodes: u64,
+    /// Of them, judged in scope at their last fold.
+    pub in_scope: u64,
+    /// Of them, judged out of scope.
+    pub out_of_scope: u64,
+}
+
+/// Calls `visit` for every host of the site map, one grouped row at a time.
+///
+/// Only `host` when given (no case); ordered by host, port and scheme. The
+/// memory used does not depend on the number of hosts or nodes (bn-ybs6).
+/// `visit` returns whether to go on.
+///
+/// # Errors
+///
+/// SQLite errors.
+pub fn visit_hosts(
+    conn: &Connection,
+    host: Option<&str>,
+    visit: &mut dyn FnMut(HostRow) -> bool,
+) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT scheme, host, port, count(*), coalesce(sum(in_scope = 1), 0), \
+                coalesce(sum(in_scope = 0), 0) \
+         FROM sitemap_nodes WHERE (?1 IS NULL OR host = ?1) \
+         GROUP BY host, port, scheme ORDER BY host, port, scheme",
+    )?;
+    let mut rows = stmt.query(params![host])?;
+    while let Some(r) = rows.next()? {
+        let row = HostRow {
+            scheme: r.get(0)?,
+            host: r.get(1)?,
+            port: u16::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
+            nodes: u64_of(r.get(3)?),
+            in_scope: u64_of(r.get(4)?),
+            out_of_scope: u64_of(r.get(5)?),
+        };
+        if !visit(row) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// The part of a node that decides where it sits in a tree (bn-ybs6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Slot {
+    /// Row id.
+    pub id: i64,
+    /// The shape key.
+    pub shape_key: String,
+    /// The path template.
+    pub template: String,
+    /// Method, upper case.
+    pub method: String,
+}
+
+/// Which nodes [`visit_tree_order`] reads: one host, and the subtree of one
+/// path when given.
+#[derive(Debug, Clone, Copy)]
+pub struct Under<'a> {
+    /// `http` or `https`.
+    pub scheme: &'a str,
+    /// Canonical host.
+    pub host: &'a str,
+    /// Port.
+    pub port: u16,
+    /// Only this path template and the ones below it (`/api` and
+    /// `/api/orders`, not `/apix`); `None` or `/`: all.
+    pub path: Option<&'a str>,
+}
+
+/// Calls `visit` for each node of one host, in tree order.
+///
+/// A path comes before the paths below it and every segment is compared as
+/// a whole (`/a`, `/a/b`, `/a-b`; byte order of the template would put `/a-b`
+/// between `/a` and `/a/b`), then by method and id. It reads only
+/// [`Slot`], one row at a time, so a host of 100,000 nodes is walked in
+/// constant memory; SQLite sorts it (the order is not the index's). `visit`
+/// returns whether to go on (bn-ybs6).
+///
+/// # Errors
+///
+/// SQLite errors.
+pub fn visit_tree_order(
+    conn: &Connection,
+    under: &Under<'_>,
+    visit: &mut dyn FnMut(Slot) -> bool,
+) -> rusqlite::Result<()> {
+    let path = under
+        .path
+        .map(|p| p.trim_end_matches('/'))
+        .filter(|p| !p.is_empty());
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, shape_key, template, method FROM sitemap_nodes \
+         WHERE scheme = ?1 AND host = ?2 AND port = ?3 AND (?4 IS NULL OR template = ?4 \
+               OR (template >= ?4 || '/' AND template < ?4 || '0')) \
+         ORDER BY replace(template, '/', char(1)), method, id",
+    )?;
+    let mut rows = stmt.query(params![
+        under.scheme,
+        under.host,
+        i64::from(under.port),
+        path
+    ])?;
+    while let Some(r) = rows.next()? {
+        let slot = Slot {
+            id: r.get(0)?,
+            shape_key: r.get(1)?,
+            template: r.get(2)?,
+            method: r.get(3)?,
+        };
+        if !visit(slot) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// The nodes with these row ids (at most 1,000 are read), in no particular
+/// order (bn-ybs6).
+///
+/// # Errors
+///
+/// SQLite errors.
+pub fn nodes_by_ids(conn: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<Node>> {
+    let ids: Vec<&i64> = ids.iter().take(1000).collect();
+    let list = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_owned());
+    let sql = format!(
+        "SELECT {NODE_COLUMNS} FROM sitemap_nodes WHERE id IN (SELECT value FROM json_each(?1))"
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let rows = stmt.query_map([list], node_of)?;
+    rows.collect()
+}
+
 /// Parameters, ordered by node, location and name.
 ///
 /// # Errors

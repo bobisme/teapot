@@ -1515,3 +1515,129 @@ fn parameter_groups_add_up_over_nodes_in_a_fixed_order_and_page() {
     });
     assert_eq!(percent.len(), 0);
 }
+
+/// bn-ybs6: the read side of `sitemap show`: hosts with their scope tallies,
+/// nodes in tree order (a path before the paths below it, whole segments
+/// compared), a subtree by path, and nodes by id.
+#[test]
+#[allow(clippy::too_many_lines, reason = "one fixture read three ways")]
+fn the_tree_walk_reads_hosts_and_nodes_in_tree_order() {
+    let (_tmp, dir, acquired) = project();
+    let writer = start_writer(&dir, &acquired);
+    let conn = crate::open::open_write(&dir, &acquired.lock).expect("write");
+    let add = |host: &str, template: &str, method: &str, scope: Option<i64>| {
+        let key = format!("s1-{host}-{template}-{method}");
+        conn.execute(
+            "INSERT INTO sitemap_nodes (shape_key, scheme, host, port, method, template, in_scope) \
+             VALUES (?1, 'https', ?2, 443, ?3, ?4, ?5)",
+            rusqlite::params![key, host, method, template, scope],
+        )
+        .expect("node");
+    };
+    for t in [
+        "/a-b",
+        "/a/{id}.json",
+        "/a/b",
+        "/a",
+        "/ax",
+        "/",
+        "/a/{id}/x",
+        "/a/{id}",
+    ] {
+        add("one.test", t, "GET", Some(1));
+    }
+    add("one.test", "/a", "POST", Some(0));
+    add("two.test", "/z", "GET", None);
+    add("two.test", "/y", "GET", Some(0));
+    drop(conn);
+    drop(writer);
+    let read = open_read(&dir).expect("read");
+
+    let mut hosts = Vec::new();
+    visit_hosts(&read, None, &mut |h| {
+        hosts.push(h);
+        true
+    })
+    .expect("hosts");
+    let tallies: Vec<_> = hosts
+        .iter()
+        .map(|h| (h.host.as_str(), h.nodes, h.in_scope, h.out_of_scope))
+        .collect();
+    assert_eq!(tallies, [("one.test", 9, 8, 1), ("two.test", 2, 0, 1)]);
+    let mut only = Vec::new();
+    visit_hosts(&read, Some("TWO.test"), &mut |h| {
+        only.push(h.host);
+        true
+    })
+    .expect("one host");
+    assert_eq!(only, ["two.test"]);
+
+    let walk = |path: Option<&str>| {
+        let mut seen = Vec::new();
+        let under = Under {
+            scheme: "https",
+            host: "one.test",
+            port: 443,
+            path,
+        };
+        visit_tree_order(&read, &under, &mut |s| {
+            seen.push(format!("{} {}", s.method, s.template));
+            true
+        })
+        .expect("walk");
+        seen
+    };
+    assert_eq!(
+        walk(None),
+        [
+            "GET /",
+            "GET /a",
+            "POST /a",
+            "GET /a/b",
+            "GET /a/{id}",
+            "GET /a/{id}/x",
+            "GET /a/{id}.json",
+            "GET /a-b",
+            "GET /ax"
+        ]
+    );
+    // A subtree is the path and what is below it, never a longer name.
+    assert_eq!(
+        walk(Some("/a")),
+        [
+            "GET /a",
+            "POST /a",
+            "GET /a/b",
+            "GET /a/{id}",
+            "GET /a/{id}/x",
+            "GET /a/{id}.json"
+        ]
+    );
+    assert_eq!(walk(Some("/a/")).len(), 6);
+    assert_eq!(walk(Some("/")).len(), 9);
+    assert_eq!(walk(Some("/nothing")).len(), 0);
+    // A visitor that says stop ends the walk.
+    let under = Under {
+        scheme: "https",
+        host: "one.test",
+        port: 443,
+        path: None,
+    };
+    let mut n = 0;
+    visit_tree_order(&read, &under, &mut |_| {
+        n += 1;
+        false
+    })
+    .expect("stopped walk");
+    assert_eq!(n, 1);
+
+    let ids = [1, 3, 99_999];
+    let mut got: Vec<i64> = nodes_by_ids(&read, &ids)
+        .expect("by ids")
+        .iter()
+        .map(|n| n.id)
+        .collect();
+    got.sort_unstable();
+    assert_eq!(got, [1, 3]);
+    assert_eq!(nodes_by_ids(&read, &[]).expect("none").len(), 0);
+}

@@ -537,6 +537,17 @@ fn word_term(info: &'static FieldInfo, text: String, span: Span) -> Result<Term,
             pick(info, &text, &[(fields::IN_SCOPE, ())], span)?;
             Term::InScope
         }
+        FieldKind::Shape => {
+            if !fields::is_shape_key(&text) {
+                return Err(invalid(
+                    info,
+                    &text,
+                    "a shape key such as s1- and 32 lower-case hex digits (from `sitemap show`)",
+                    span,
+                ));
+            }
+            Term::Shape(text)
+        }
     })
 }
 

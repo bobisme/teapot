@@ -1,0 +1,50 @@
+---
+source: crates/teapot/tests/cli/sitemap.rs
+expression: text
+---
+backlog       0
+filter_cut    false
+folded        5
+follower      -
+hidden_hosts  1
+hidden_nodes  2
+hosts         2
+map           current: every flow up to 0 is folded
+more          0
+nodes         32
+shown         27
+view          every host not judged out of scope (the scope has entries)
+tree                                                                    method  count  statuses      origins       sessions  blocked  refused  scope
+http://new.test:8080                                                    -       -      -             -             -         -        -        unknown
+  /health                                                               GET     1      200=1         proxy         -         0        0        unknown
+https://shop.test                                                       -       -      -             -             -         -        -        in
+  /                                                                     GET     1      200=1         proxy         -         0        0        in
+  /api/orders                                                           GET     1      200=1         proxy         -         0        0        in
+  /api/orders                                                           POST    2      201=2         proxy         -         1        1        in
+    /{id}                                                               GET     5      200=4, 404=1  crawl; proxy  alice     0        0        in
+      /items                                                            GET     1      200=1         proxy         -         0        0        in
+  /graphql (operation FeedQuery)                                        POST    1      200=1         proxy         -         0        0        in
+  /users                                                                -       -      -             -             -         -        -        -
+    /u00                                                                GET     1      200=1         proxy         -         0        0        in
+    /u01                                                                GET     1      200=1         proxy         -         0        0        in
+    /u02                                                                GET     1      200=1         proxy         -         0        0        in
+    /u03                                                                GET     1      200=1         proxy         -         0        0        in
+    /u04                                                                GET     1      200=1         proxy         -         0        0        in
+    /u05                                                                GET     1      200=1         proxy         -         0        0        in
+    /u06                                                                GET     1      200=1         proxy         -         0        0        in
+    /u07                                                                GET     1      200=1         proxy         -         0        0        in
+    /u08                                                                GET     1      200=1         proxy         -         0        0        in
+    /u09                                                                GET     1      200=1         proxy         -         0        0        in
+    /u10                                                                GET     1      200=1         proxy         -         0        0        in
+    /u11                                                                GET     1      200=1         proxy         -         0        0        in
+    /u12                                                                GET     1      200=1         proxy         -         0        0        in
+    /u13                                                                GET     1      200=1         proxy         -         0        0        in
+    /u14                                                                GET     1      200=1         proxy         -         0        0        in
+    /u15                                                                GET     1      200=1         proxy         -         0        0        in
+    /u16                                                                GET     1      200=1         proxy         -         0        0        in
+    /u17                                                                GET     1      200=1         proxy         -         0        0        in
+    /u18                                                                GET     1      200=1         proxy         -         0        0        in
+    /u19                                                                GET     1      200=1         proxy         -         0        0        in
+    ... and 5 more (teapot sitemap show shop.test --path /users --all)  -       -      -             -             -         -        -        -
+Note: 1 hosts (2 nodes) are judged out of scope and not shown; `--include-out-of-scope` shows them  teapot sitemap show --include-out-of-scope --project <project>
+Next: teapot flows list shape:s1-00000000000000000000000000000008 --project <project>

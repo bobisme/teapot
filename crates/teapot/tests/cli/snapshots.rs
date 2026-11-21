@@ -753,6 +753,8 @@ fn real_output_validates_against_the_published_schema() {
     seen.case(&lab, &["jobs", "list"], &[0]);
     seen.case(&lab, &["jobs", "stop", "--all"], &[0]);
     seen.case(&lab, &["jobs", "stop", "7"], &[1]);
+    // bn-ybs6: sitemap show (an empty site map; sitemap.rs has the real one).
+    seen.case(&lab, &["sitemap", "show"], &[0]);
     // bn-2mm2: macros list|show|remove.
     std::fs::create_dir_all(lab.project.join(".teapot/macros")).expect("macros");
     std::fs::write(
@@ -1491,6 +1493,9 @@ const SHOWS_CAPTURED: &[&str] = &[
     // tests the escaping).
     "jobs.list",
     "jobs.stop",
+    // bn-ybs6: sitemap show (hosts, paths, operation names and content types
+    // come from the target; sitemap.rs tests the escaping).
+    "sitemap.show",
     // bn-2mm2: macros list|show|remove (names and messages come from files a
     // project can bring; macros.rs tests the escaping).
     "macros.list",
@@ -1785,6 +1790,11 @@ const ESCAPE_TESTED_IN: &[(&str, &str)] = &[
     (
         "jobs.stop",
         "jobs.rs: hostile_kinds_sessions_and_reasons_are_escaped_in_text_and_intact_in_json",
+    ),
+    // bn-ybs6: sitemap show.
+    (
+        "sitemap.show",
+        "sitemap.rs: hostile_hosts_paths_operations_and_types_are_escaped_in_text_and_intact_in_json",
     ),
     // bn-2mm2: macros list|show|remove.
     (
