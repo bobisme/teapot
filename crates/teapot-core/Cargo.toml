@@ -24,6 +24,9 @@ schemars.workspace = true
 scraper.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# bn-2s3i (M4): the endpoint shape key is a SHA-256 of its canonical text
+# (core/shape); stored and compared across runs, so a cryptographic hash.
+sha2.workspace = true
 thiserror.workspace = true
 time.workspace = true
 url.workspace = true

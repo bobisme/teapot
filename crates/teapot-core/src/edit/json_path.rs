@@ -262,27 +262,79 @@ fn is_plain(key: &str) -> bool {
             .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
 }
 
+impl JsonPath {
+    /// The path written from the root, `$.items[0].qty` (`$` alone for the
+    /// root). It parses back to the same path with [`JsonPath::parse`].
+    /// The parameter inventory (`core::shape`, bn-2s3i) names JSON
+    /// parameters this way.
+    #[must_use]
+    pub const fn rooted(&self) -> Rooted<'_> {
+        Rooted {
+            path: self,
+            collapse: false,
+        }
+    }
+
+    /// As [`JsonPath::rooted`], with every index written `[]`:
+    /// `$.items[].qty` names the `qty` of every element. A pattern, not a
+    /// path: it does not parse back. The endpoint shape key uses it
+    /// (bn-2s3i).
+    #[must_use]
+    pub const fn collapsed(&self) -> Rooted<'_> {
+        Rooted {
+            path: self,
+            collapse: true,
+        }
+    }
+}
+
+/// [`JsonPath::rooted`] and [`JsonPath::collapsed`]: the path text from `$`.
+#[derive(Debug, Clone, Copy)]
+pub struct Rooted<'a> {
+    path: &'a JsonPath,
+    collapse: bool,
+}
+
+impl fmt::Display for Rooted<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("$")?;
+        write_segments(f, &self.path.segments, true, self.collapse)
+    }
+}
+
+/// Writes `segments`; `dot_first` puts a `.` before a plain first key (after
+/// `$`), `collapse` writes every index as `[]`.
+fn write_segments(
+    f: &mut fmt::Formatter<'_>,
+    segments: &[Segment],
+    dot_first: bool,
+    collapse: bool,
+) -> fmt::Result {
+    for (n, segment) in segments.iter().enumerate() {
+        match segment {
+            Segment::Key(key) if is_plain(key) => {
+                if n > 0 || dot_first {
+                    f.write_str(".")?;
+                }
+                f.write_str(key)?;
+            }
+            Segment::Key(key) => {
+                let quoted = serde_json::to_string(key).map_err(|_| fmt::Error)?;
+                write!(f, "[{quoted}]")?;
+            }
+            Segment::Index(_) if collapse => f.write_str("[]")?,
+            Segment::Index(index) => write!(f, "[{index}]")?,
+        }
+    }
+    Ok(())
+}
+
 impl fmt::Display for JsonPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.segments.is_empty() {
             return f.write_str("$");
         }
-        for (n, segment) in self.segments.iter().enumerate() {
-            match segment {
-                Segment::Key(key) if is_plain(key) => {
-                    if n > 0 {
-                        f.write_str(".")?;
-                    }
-                    f.write_str(key)?;
-                }
-                Segment::Key(key) => {
-                    let quoted = serde_json::to_string(key).map_err(|_| fmt::Error)?;
-                    write!(f, "[{quoted}]")?;
-                }
-                Segment::Index(index) => write!(f, "[{index}]")?,
-            }
-        }
-        Ok(())
+        write_segments(f, &self.segments, false, false)
     }
 }
 
@@ -849,6 +901,19 @@ mod tests {
         assert!(path("$").is_root());
         assert_eq!(path("$x").segments(), [Key("$x".into())]);
         assert_eq!(path("a-b_c").to_string(), "a-b_c");
+    }
+
+    #[test]
+    fn rooted_and_collapsed_forms() {
+        let p = path("items[0].qty");
+        assert_eq!(p.rooted().to_string(), "$.items[0].qty");
+        assert_eq!(p.collapsed().to_string(), "$.items[].qty");
+        assert_eq!(JsonPath::parse(&p.rooted().to_string()), Ok(p));
+        let quoted = path("[\"a.b\"][3]");
+        assert_eq!(quoted.rooted().to_string(), "$[\"a.b\"][3]");
+        assert_eq!(JsonPath::parse(&quoted.rooted().to_string()), Ok(quoted));
+        assert_eq!(JsonPath::default().rooted().to_string(), "$");
+        assert_eq!(path("[0][1]").collapsed().to_string(), "$[][]");
     }
 
     #[test]
