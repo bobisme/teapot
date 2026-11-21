@@ -6,3 +6,6 @@ What was found: the site map and parameters
 
 1. Everything captured for the site, as flows
    teapot flows list 'host:app.example.test'
+
+2. Every parameter seen, where it appears and sample values (credentials masked)
+   teapot params list --host app.example.test

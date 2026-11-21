@@ -1450,3 +1450,68 @@ fn throughput_with_and_without_the_follower() {
         (best(&with) / best(&without) - 1.0) * 100.0
     );
 }
+
+// ---------------------------------------------------------------------------
+// The inventory by name (bn-9y70).
+
+#[test]
+fn parameter_groups_add_up_over_nodes_in_a_fixed_order_and_page() {
+    let (_tmp, dir, acquired) = project();
+    let writer = start_writer(&dir, &acquired);
+    let tx = writer.sender();
+    for target in ["/a?id=1", "/a?id=2", "/b?id=3", "/b?other=x"] {
+        store(&tx, &get(target, 200));
+    }
+    let follower = start_follower(&dir, &acquired, &writer, fast());
+    drain(&writer, &follower);
+    follower.shutdown();
+    writer.shutdown().expect("writer");
+
+    let conn = open_read(&dir).expect("read");
+    let all = param_groups(&conn, &GroupQuery::default()).expect("groups");
+    let names: Vec<(&str, &str, u64, u64)> = all
+        .iter()
+        .map(|g| (g.location.as_str(), g.name.as_str(), g.count, g.nodes))
+        .collect();
+    assert_eq!(names, [("query", "id", 3, 2), ("query", "other", 1, 1)]);
+    // The busiest node is the example, and its samples come first.
+    assert_eq!(all[0].example.template, "/a");
+    assert_eq!(all[0].samples, ["1", "2", "3"]);
+    assert!(all[0].first_flow.is_some());
+
+    let one = |query: GroupQuery<'_>| param_groups(&conn, &query).expect("groups");
+    let page = |limit, offset| {
+        one(GroupQuery {
+            limit,
+            offset,
+            ..GroupQuery::default()
+        })
+    };
+    assert_eq!(page(1, 0).len(), 1);
+    assert_eq!(page(1, 1)[0].name, "other");
+    assert_eq!(page(1, 2).len(), 0);
+    let matching = one(GroupQuery {
+        name_contains: Some("OTH"),
+        ..GroupQuery::default()
+    });
+    assert_eq!(matching.len(), 1, "a part of the name, no case");
+    let host = |host| {
+        one(GroupQuery {
+            host: Some(host),
+            ..GroupQuery::default()
+        })
+    };
+    assert_eq!(host("SHOP.example").len(), 2, "no case");
+    assert_eq!(host("elsewhere.test").len(), 0);
+    let cookies = one(GroupQuery {
+        location: Some(Location::Cookie),
+        ..GroupQuery::default()
+    });
+    assert_eq!(cookies.len(), 0);
+    // Wildcard characters are text.
+    let percent = one(GroupQuery {
+        name_contains: Some("%"),
+        ..GroupQuery::default()
+    });
+    assert_eq!(percent.len(), 0);
+}

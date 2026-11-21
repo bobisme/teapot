@@ -188,6 +188,7 @@ pub const ALL: &[Describe] = &[
     // bn-19mi: jobs list|stop.
     // bn-ybs6: sitemap show.
     // bn-9y70: params list.
+    CommandInfo::of::<params::ParamsList>,
     // bn-4rt6: sessions create|list|show|use|remove.
     CommandInfo::of::<sessions::SessionsCreate>,
     CommandInfo::of::<sessions::SessionsList>,

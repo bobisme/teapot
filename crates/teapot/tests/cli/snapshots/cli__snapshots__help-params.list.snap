@@ -1,0 +1,66 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+List every parameter seen, with where it appears and sample values
+
+Usage: teapot params list [OPTIONS]
+
+Options:
+      --host <HOST>          Only endpoints of this host (no case).
+      --limit <LIMIT>        Most rows, 1 to 500. [default: 50]
+      --location <LOCATION>  Only this location: `query`, `form`, `json`, `multipart`, `cookie`,
+                             `header` or `path`. [possible values: query, form, json, multipart, cookie, header, path]
+      --name <NAME>          Only names that contain this text (no case, no wildcards).
+      --offset <OFFSET>      Rows to skip first (the `more` line gives the next page's value). [default: 0]
+      --values               Show sensitive sample values (cookies, credentials, secret formats)
+                             too. They are credentials: the rows are marked sensitive, so do not
+                             paste the output into a report.
+  -h, --help                 Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Lists the parameters the proxy and the crawler saw (query, form, JSON, multipart, cookie, header and path), one row for each location and name, most carried first: on how many endpoints it appears, how many flows carried it, one example endpoint (`sitemap show` has the rest) and up to five sample values. `--host`, `--location` and `--name` (a part of the name, no case) narrow the list; `--limit` and `--offset` page it, and a `more` line says how. Values of cookies, `Authorization` and other credentials, sensitive names and secret formats are masked (`••••(32)`, or `[REDACTED]` as the store keeps them): the output is often pasted into agent transcripts. `--values` shows them, from the first flow that carried the parameter: it is destructive level 2 (off a terminal it needs `--yes`), marks the rows `sensitive`, warns, and is recorded in the audit log without any value. Names and values come from the target and are escaped in text output; JSON keeps them as they are. The map is folded behind capture: when it lags, the reply says by how many flows. Read-only; works with or without a running engine.
+
+Examples:
+  # Every parameter seen
+  teapot params list
+
+  # The cookies of one host
+  teapot params list --host app.example.test --location cookie
+
+  # Parameters named id
+  teapot params list --name id
+
+  # As JSON for an agent
+  teapot params list --json
+
+  # With the credential values (sensitive, audited)
+  teapot params list --location cookie --values --yes
+
+Agent workflow:
+  # List the parameters
+  teapot params list --json
+  {"params":[{"location":"query","name":"id","nodes":2,"count":14,"example":"GET https://app.example.test/orders","example_node":3,"first_flow":1,"samples":["7","9"],"samples_shown":["7","9"],"masked":false,"sensitive":false}],"advice":[...]}
+
+  # Read the first flow that had one
+  teapot flows show 1
+
+Read-only; runs without an engine when none is running.
+Destructive (level 2): confirm with --yes when not at a terminal.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.
