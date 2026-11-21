@@ -2,5 +2,6 @@
 source: crates/teapot/tests/cli/intercept.rs
 expression: "w.text(&[\"intercept\", \"rules\", \"add\", \"host:app.example.test method:POST\"], 0)"
 ---
-added  1  intercept-1  host:app.example.test method:POST  request
-Next: teapot intercept queue list --wait
+change  n  name         filter                             direction
+added   1  intercept-1  host:app.example.test method:POST  request
+Next: teapot intercept queue list --wait --project <root>/p

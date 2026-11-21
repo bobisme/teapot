@@ -2,4 +2,4 @@
 source: crates/teapot/tests/cli/intercept.rs
 expression: "w.text(&[\"intercept\", \"status\", \"--json\"], 0)"
 ---
-{"intercept":{"active_rules":0,"change":null,"enabled":false,"on_timeout":"forward","paused":null,"rules":3,"timeout_secs":null},"advice":[{"level":"warn","type":"intercept-off","message":"intercept is off, so no rule pauses anything","command":"teapot intercept on"},{"level":"info","type":"next","message":"teapot intercept on","command":"teapot intercept on"}]}
+{"intercept":{"active_rules":0,"change":null,"enabled":false,"on_timeout":"forward","paused":null,"rules":3,"timeout_secs":null},"advice":[{"level":"warn","type":"intercept-off","message":"intercept is off, so no rule pauses anything","command":"teapot intercept on --project <root>/p"},{"level":"info","type":"next","message":"teapot intercept on --project <root>/p","command":"teapot intercept on --project <root>/p"}]}

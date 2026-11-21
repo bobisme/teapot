@@ -10,5 +10,5 @@ name         demo-hook
 needs_trust  false
 source       user
 Note: wrote <tmp>/config/teapot/scripts/demo-hook.lua; edit it, then check it
-Next: teapot scripts check demo-hook
-Next: teapot scripts reload
+Next: teapot scripts check demo-hook --project <project>
+Next: teapot scripts reload --project <project>

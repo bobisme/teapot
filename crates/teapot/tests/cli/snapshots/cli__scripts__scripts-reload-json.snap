@@ -11,18 +11,18 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
     },
     {
       "level": "warn",
-      "message": "dup: not trusted, so nothing of it runs; it would override user once trusted; check it with `teapot scripts trust dup --dry-run`, then run `teapot scripts trust dup`",
+      "message": "dup: not trusted, so nothing of it runs; it would override user once trusted; check it with `teapot scripts trust dup --dry-run --project <root>/p`, then run `teapot scripts trust dup --project <root>/p`",
       "type": "script-untrusted"
     },
     {
       "level": "warn",
-      "message": "theirs: not trusted, so nothing of it runs; check it with `teapot scripts trust theirs --dry-run`, then run `teapot scripts trust theirs`",
+      "message": "theirs: not trusted, so nothing of it runs; check it with `teapot scripts trust theirs --dry-run --project <root>/p`, then run `teapot scripts trust theirs --project <root>/p`",
       "type": "script-untrusted"
     },
     {
-      "command": "teapot scripts list",
+      "command": "teapot scripts list --project <root>/p",
       "level": "info",
-      "message": "teapot scripts list",
+      "message": "teapot scripts list --project <root>/p",
       "type": "next"
     }
   ],
@@ -124,7 +124,7 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
         "error_line": null,
         "errors": 0,
         "file": "<root>/p/.teapot/scripts/dup.lua",
-        "fix": "teapot scripts trust dup",
+        "fix": "teapot scripts trust dup --project <root>/p",
         "generation": 2,
         "hooks": [],
         "last_failure": null,
@@ -150,7 +150,7 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
         "error_line": null,
         "errors": 0,
         "file": "<root>/p/.teapot/scripts/theirs.lua",
-        "fix": "teapot scripts trust theirs",
+        "fix": "teapot scripts trust theirs --project <root>/p",
         "generation": 2,
         "hooks": [],
         "last_failure": null,

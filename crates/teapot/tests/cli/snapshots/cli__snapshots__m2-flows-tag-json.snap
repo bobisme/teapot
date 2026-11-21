@@ -2,4 +2,4 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: "steady(&lab, &shown)"
 ---
-{"tagged":{"action":"add","added":2,"count":1,"flows":[1],"removed":0,"tags":["todo","suspect"],"truncated":false},"advice":[{"level":"info","type":"next","message":"teapot flows list tag:todo","command":"teapot flows list tag:todo"}]}
+{"tagged":{"action":"add","added":2,"count":1,"flows":[1],"removed":0,"tags":["todo","suspect"],"truncated":false},"advice":[{"level":"info","type":"next","message":"teapot flows list tag:todo --project <root>/p","command":"teapot flows list tag:todo --project <root>/p"}]}

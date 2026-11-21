@@ -232,7 +232,8 @@ fn the_plan_8_1_script_unmodified_hooks_tags_and_answers_its_command() {
         "{refused}"
     );
     assert_eq!(
-        refused["error"]["fix"], "teapot orders dump --yes",
+        refused["error"]["fix"],
+        w.printed("teapot orders dump --yes"),
         "{refused}"
     );
     let dumped = w.json(&["orders.dump", "--yes"], 0);
@@ -384,7 +385,11 @@ fn a_hook_calling_a_command_or_a_send_gets_the_error_and_50_concurrent_flows_com
             .is_some_and(|m| m.contains("t.cmd is not available in hooks")),
         "{raises}"
     );
-    assert_eq!(raises["fix"], "teapot scripts reload", "{raises}");
+    assert_eq!(
+        raises["fix"],
+        w.printed("teapot scripts reload"),
+        "{raises}"
+    );
     let catches = row("b-catches");
     assert_eq!(catches["state"], "running", "{catches}");
     assert_eq!(

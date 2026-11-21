@@ -5,4 +5,4 @@ expression: "steady(&lab, &shown)"
 flow      1
 note      -
 previous  x
-Next: teapot flows show 1
+Next: teapot flows show 1 --project <root>/p

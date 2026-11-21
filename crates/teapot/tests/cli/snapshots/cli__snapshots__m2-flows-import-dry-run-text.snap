@@ -12,8 +12,8 @@ imported           1
 incomplete         0
 sanitized_headers  0
 skipped            1
-skipped_entries    [{"index":1,"reason":"the URL is not http or https"}]
-tags               []
+skipped_entries    (index=1, reason=the URL is not http or https)
+tags               -
 Note: nothing was written; 1 of 2 entries would be imported
 Warn: 1 entries were skipped; the first reasons are in skipped_entries
-Next: teapot flows import capture.har
+Next: teapot flows import capture.har --project <root>/p

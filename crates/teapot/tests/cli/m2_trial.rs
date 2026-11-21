@@ -351,8 +351,19 @@ fn next_args(value: &Value) -> Vec<String> {
     split_command_line(next).into_iter().skip(1).collect()
 }
 
+/// A printed command's arguments as [`World::json`] takes them: without the
+/// `--project` it carries (bn-20av), which the world adds itself.
 fn refs(args: &[String]) -> Vec<&str> {
-    args.iter().map(String::as_str).collect()
+    let mut out = Vec::new();
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        if word == "--project" {
+            words.next();
+        } else {
+            out.push(word.as_str());
+        }
+    }
+    out
 }
 
 #[test]
@@ -414,9 +425,20 @@ fn the_trial_session_reads_true_and_a_refused_request_costs_no_unit() {
     let (exit, shown) = w.json(&["flows", "show", &order]);
     assert_eq!(exit, 0, "{shown:#}");
     let next = next_args(&shown);
+    // bn-20av: the working directory does not lead to the project, so the
+    // printed command names it.
+    let project = w.root().join("p").to_string_lossy().into_owned();
     assert_eq!(
         next,
-        ["flows", "export", &order, "--as", "har"],
+        [
+            "flows",
+            "export",
+            &order,
+            "--as",
+            "har",
+            "--project",
+            &project
+        ],
         "{shown:#}"
     );
     let (exit, exported) = w.json(&refs(&next));

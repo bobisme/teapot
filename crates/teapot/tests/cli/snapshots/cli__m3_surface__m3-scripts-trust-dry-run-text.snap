@@ -2,6 +2,7 @@
 source: crates/teapot/tests/cli/m3_surface.rs
 expression: lab.steady(&shown)
 ---
-hello  would-trust  untrusted  3  2077ac37af0fd14d5d416337c974d20196c3bba01fa96dc98fb6647d185b0579  60  0  <root>/p/.teapot/scripts/hello.lua
+name   change       state      level  digest                                                            size  modules  path
+hello  would-trust  untrusted  3      2077ac37af0fd14d5d416337c974d20196c3bba01fa96dc98fb6647d185b0579  60    0        <root>/p/.teapot/scripts/hello.lua
 Note: nothing was trusted; read each file (and each diff) before trusting it; what a script registers is read from its source, not run, and does not see names built at run time or code in its modules
-Next: teapot scripts trust hello --digest 2077ac37af0fd14d5d416337c974d20196c3bba01fa96dc98fb6647d185b0579
+Next: teapot scripts trust hello --digest 2077ac37af0fd14d5d416337c974d20196c3bba01fa96dc98fb6647d185b0579 --project <root>/p

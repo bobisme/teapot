@@ -3,4 +3,4 @@ source: crates/teapot/tests/cli/snapshots.rs
 expression: "steady(&lab, &shown)"
 ---
 Error: teapot requests send changes state and needs a running engine; none runs for this project (engine-not-running)
-Fix: teapot proxy start
+Fix: teapot proxy start --project <root>/p

@@ -55,6 +55,11 @@ impl Lab {
     }
 
     fn run(&self, args: &[&str]) -> Output {
+        self.run_in(self.root(), args)
+    }
+
+    /// As [`Lab::run`], from the working directory `cwd`.
+    fn run_in(&self, cwd: &Path, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_teapot"))
             .args(args)
             .arg("--project")
@@ -73,10 +78,16 @@ impl Lab {
             .env_remove("TEAPOT_DETACHED")
             .env("NO_COLOR", "1")
             .env("TERM", "xterm")
-            .current_dir(self.root())
+            .current_dir(cwd)
             .stdin(Stdio::null())
             .output()
             .expect("teapot runs")
+    }
+
+    /// bn-20av: `command` as a result prints it here: the working directory
+    /// does not lead to the project, so it carries `--project`.
+    fn printed(&self, command: &str) -> String {
+        format!("{command} --project {}", self.project.display())
     }
 
     fn redact(&self, text: &str) -> String {
@@ -165,7 +176,10 @@ fn the_advice_carries_the_exact_next_commands_in_json() {
     );
     assert_eq!(
         advice(&v, "next"),
-        ["teapot scripts check orders", "teapot scripts reload"]
+        [
+            lab.printed("teapot scripts check orders"),
+            lab.printed("teapot scripts reload")
+        ]
     );
     assert!(advice(&v, "needs-trust").is_empty(), "{v}");
 }
@@ -181,14 +195,17 @@ fn a_project_script_says_it_needs_trust_with_the_exact_command() {
     let trust = advice(&v, "needs-trust");
     assert_eq!(trust.len(), 1, "{v}");
     assert!(
-        trust[0].contains("`teapot scripts trust orders`"),
+        trust[0].contains(&format!("`{}`", lab.printed("teapot scripts trust orders"))),
         "{trust:?}"
     );
     let command = v["advice"]
         .as_array()
         .and_then(|a| a.iter().find(|a| a["type"] == "needs-trust"))
         .map(|a| a["command"].clone());
-    assert_eq!(command, Some(Value::from("teapot scripts trust orders")));
+    assert_eq!(
+        command,
+        Some(Value::from(lab.printed("teapot scripts trust orders")))
+    );
     insta::assert_snapshot!(
         "new-project-text",
         lab.ok(&["scripts", "new", "hook", "audit", "--in-project"])
@@ -198,13 +215,11 @@ fn a_project_script_says_it_needs_trust_with_the_exact_command() {
     assert_eq!(checked["findings"], serde_json::json!([]), "{checked}");
 }
 
-/// bn-339l: a project found from the working directory needs no `--project`
-/// in the commands printed (the other tests use `--project`, which a person
-/// reads from their own command); the default project is not found from
-/// there, so the printed commands carry its path, and the written line says
-/// why the file went where it did.
+/// bn-339l: the written line says the file went to the default project.
+/// bn-20av: the printed commands carry no `--project`: the same command typed
+/// in the same directory reaches the default project anyway.
 #[test]
-fn the_default_project_adds_project_to_the_printed_commands() {
+fn the_default_project_is_named_in_the_written_line_not_in_the_commands() {
     let lab = Lab::new();
     // No `--project`; the working directory has no `.teapot` above it.
     let run = |args: &[&str]| {
@@ -241,34 +256,52 @@ fn the_default_project_adds_project_to_the_printed_commands() {
         ),
         "{text}"
     );
+    // bn-20av (lead decision): typed in the same directory, the printed
+    // commands reach the default project anyway, so they carry no path.
     assert!(
-        text.contains(&format!("teapot scripts trust tagger --project {dir}")),
+        text.contains("`teapot scripts trust tagger`")
+            && text.contains("Next: teapot scripts check tagger\n")
+            && !text.contains("--project"),
         "{text}"
     );
-    assert!(
-        text.contains(&format!(
-            "Next: teapot scripts check tagger --project {dir}"
-        )),
-        "{text}"
-    );
-    // The list's untrusted line and next step carry it too.
     let out = run(&["scripts", "list"]);
     let text = stdout(&out);
     assert!(
-        text.contains(&format!(
-            "`teapot scripts trust tagger --dry-run --project {dir}`"
-        )),
+        text.contains("`teapot scripts trust tagger --dry-run`") && !text.contains("--project"),
         "{text}"
     );
 }
 
+/// bn-20av: a `--project` the working directory leads to anyway adds
+/// nothing; one it does not lead to is carried by every printed command.
 #[test]
-fn an_explicit_project_adds_no_project_flag() {
+fn an_explicit_project_is_carried_only_where_the_directory_does_not_lead() {
     let lab = Lab::new();
-    let out = lab.run(&["scripts", "new", "hook", "tagger", "--in-project"]);
+    let out = lab.run_in(
+        &lab.project,
+        &["scripts", "new", "hook", "tagger", "--in-project"],
+    );
     let text = stdout(&out);
     assert!(
         text.contains("`teapot scripts trust tagger`") && !text.contains("--project"),
+        "{text}"
+    );
+    let out = lab.run(&["scripts", "new", "hook", "other", "--in-project"]);
+    let text = stdout(&out);
+    let dir = lab.project.display();
+    assert!(
+        text.contains(&format!("`teapot scripts trust other --project {dir}`"))
+            && text.contains(&format!("Next: teapot scripts check other --project {dir}"))
+            && text.contains(&format!("Next: teapot scripts reload --project {dir}")),
+        "{text}"
+    );
+    // The list's rows and advice carry it as well.
+    let out = lab.run(&["scripts", "list"]);
+    let text = stdout(&out);
+    assert!(
+        text.contains(&format!(
+            "teapot scripts trust other --dry-run --project {dir}"
+        )),
         "{text}"
     );
 }
@@ -381,7 +414,7 @@ fn the_engine_loads_both_templates_and_the_command_template_answers() {
         .and_then(|a| a["command"].as_str())
         .expect("trust command")
         .to_owned();
-    assert_eq!(trust, "teapot scripts trust x");
+    assert_eq!(trust, lab.printed("teapot scripts trust x"));
     lab.ok(&["scripts", "reload"]);
     let listed = lab.json(&["scripts", "list"], 0);
     let x = listed["scripts"]

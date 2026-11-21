@@ -160,40 +160,17 @@ pub(crate) fn located(ctx: &impl ProjectCtx) -> Result<Located, CommandError> {
     teapot_store::project::locate(ctx.explicit(), &cwd()?, &process_env()).map_err(project_error)
 }
 
-/// bn-339l: what to add to a command a person runs for this project, so it
-/// reaches the same project: ` --project <path>` (the path quoted for a
-/// shell) when the project is the default one in the user's data directory,
-/// which a person's working directory does not lead to; empty when the
-/// project is found from the working directory. Also says which it is, for
-/// a one-clause explanation.
-pub(crate) fn project_flag(ctx: &impl ProjectCtx) -> String {
+/// bn-339l: whether the project in use is the default one in the user's
+/// data directory, which a person's working directory does not lead to, for
+/// a one-clause explanation. bn-20av: the `--project` a printed command
+/// then needs is added by the CLI, for every command it prints
+/// (`crates/teapot/src/printed.rs`), not here.
+pub(crate) fn default_in_use(ctx: &impl ProjectCtx) -> bool {
     let Ok(found) = located(ctx) else {
-        return String::new();
+        return false;
     };
     let default = dirs::default_project_dir(&process_env()).ok();
-    let is_default =
-        found.found == Found::Default || default.is_some_and(|d| d.as_path() == found.dir.root());
-    if is_default {
-        format!(
-            " --project {}",
-            shell_quote(&found.dir.root().to_string_lossy())
-        )
-    } else {
-        String::new()
-    }
-}
-
-/// A word for a shell: bare when it is plain, else in single quotes.
-fn shell_quote(word: &str) -> String {
-    let plain = !word.is_empty()
-        && word
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "/._-+=,:@%".contains(c));
-    if plain {
-        word.to_owned()
-    } else {
-        format!("'{}'", word.replace('\'', "'\\''"))
-    }
+    found.found == Found::Default || default.is_some_and(|d| d.as_path() == found.dir.root())
 }
 
 /// A [`ProjectError`] as a command error.

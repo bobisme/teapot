@@ -6,23 +6,23 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
   "advice": [
     {
       "level": "info",
-      "message": "no engine is running: these are the files found, none is loaded; start one with `teapot proxy start`",
+      "message": "no engine is running: these are the files found, none is loaded; start one with `teapot proxy start --project <root>/p`",
       "type": "engine-not-running"
     },
     {
       "level": "warn",
-      "message": "dup: not trusted, so nothing of it runs; it would override user once trusted; check it with `teapot scripts trust dup --dry-run`, then run `teapot scripts trust dup`",
+      "message": "dup: not trusted, so nothing of it runs; it would override user once trusted; check it with `teapot scripts trust dup --dry-run --project <root>/p`, then run `teapot scripts trust dup --project <root>/p`",
       "type": "script-untrusted"
     },
     {
       "level": "warn",
-      "message": "theirs: not trusted, so nothing of it runs; check it with `teapot scripts trust theirs --dry-run`, then run `teapot scripts trust theirs`",
+      "message": "theirs: not trusted, so nothing of it runs; check it with `teapot scripts trust theirs --dry-run --project <root>/p`, then run `teapot scripts trust theirs --project <root>/p`",
       "type": "script-untrusted"
     },
     {
-      "command": "teapot proxy start",
+      "command": "teapot proxy start --project <root>/p",
       "level": "info",
-      "message": "teapot proxy start",
+      "message": "teapot proxy start --project <root>/p",
       "type": "next"
     }
   ],
@@ -115,7 +115,7 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
       "error_line": null,
       "errors": 0,
       "file": "<root>/p/.teapot/scripts/dup.lua",
-      "fix": "teapot scripts trust dup",
+      "fix": "teapot scripts trust dup --project <root>/p",
       "generation": null,
       "hooks": [],
       "last_failure": null,
@@ -141,7 +141,7 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
       "error_line": null,
       "errors": 0,
       "file": "<root>/p/.teapot/scripts/theirs.lua",
-      "fix": "teapot scripts trust theirs",
+      "fix": "teapot scripts trust theirs --project <root>/p",
       "generation": null,
       "hooks": [],
       "last_failure": null,

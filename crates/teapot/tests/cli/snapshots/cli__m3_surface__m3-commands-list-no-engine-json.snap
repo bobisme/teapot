@@ -2,4 +2,4 @@
 source: crates/teapot/tests/cli/m3_surface.rs
 expression: lab.steady(&shown)
 ---
-{"commands":[],"advice":[{"level":"info","type":"engine-not-running","message":"script commands exist only while an engine that loaded the scripts runs; none runs for this project"},{"level":"info","type":"next","message":"teapot proxy start","command":"teapot proxy start"}]}
+{"commands":[],"advice":[{"level":"info","type":"engine-not-running","message":"script commands exist only while an engine that loaded the scripts runs; none runs for this project"},{"level":"info","type":"next","message":"teapot proxy start --project <root>/p","command":"teapot proxy start --project <root>/p"}]}

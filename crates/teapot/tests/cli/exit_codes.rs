@@ -15,8 +15,9 @@ use serde_json::Value;
 /// directories: never the user's. With the real ones a test without
 /// `--project` finds the user's default project, and an engine running for it
 /// gets the test's commands (bn-3kop).
+static HOME: OnceLock<tempfile::TempDir> = OnceLock::new();
+
 fn binary() -> Command {
-    static HOME: OnceLock<tempfile::TempDir> = OnceLock::new();
     let home = HOME
         .get_or_init(|| tempfile::tempdir().expect("temp dir"))
         .path();
@@ -52,18 +53,30 @@ pub fn code(out: &Output) -> i32 {
 }
 
 pub fn stdout(out: &Output) -> String {
-    String::from_utf8(out.stdout.clone()).expect("utf-8 stdout")
+    steady(String::from_utf8(out.stdout.clone()).expect("utf-8 stdout"))
 }
 
 pub fn stderr(out: &Output) -> String {
-    String::from_utf8(out.stderr.clone()).expect("utf-8 stderr")
+    steady(String::from_utf8(out.stderr.clone()).expect("utf-8 stderr"))
+}
+
+/// bn-20av: [`teapot`]'s private directories as `<home>`: the default
+/// project under them is in every printed command's `--project`.
+fn steady(text: String) -> String {
+    match HOME.get() {
+        Some(home) => text.replace(home.path().to_string_lossy().as_ref(), "<home>"),
+        None => text,
+    }
 }
 
 #[test]
 fn success_is_0() {
     let out = teapot(&["debug", "echo", "hi"]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
-    assert_eq!(stdout(&out), "1  2  hi\nNext: teapot debug echo again\n");
+    assert_eq!(
+        stdout(&out),
+        "id  bytes  text\n1   2      hi\nNext: teapot debug echo again\n"
+    );
     assert_eq!(stderr(&out), "");
 }
 
@@ -118,7 +131,7 @@ fn a_failed_gate_is_3_and_still_prints_the_result() {
     assert_eq!(code(&out), 3);
     assert_eq!(
         stdout(&out),
-        "1  1  x\nNext: teapot debug echo again\nError: debug-gate: the debug gate failed\n"
+        "id  bytes  text\n1   1      x\nNext: teapot debug echo again\nError: debug-gate: the debug gate failed\n"
     );
     let out = teapot(&["debug", "echo", "x", "--fail", "gate", "--json"]);
     assert_eq!(code(&out), 3);
@@ -294,8 +307,23 @@ fn format_env_var_and_fields() {
         .stdin(Stdio::null())
         .output()
         .expect("runs");
-    assert_eq!(stdout(&out), "1  1  a\nNext: teapot debug echo again\n");
+    assert_eq!(
+        stdout(&out),
+        "id  bytes  text\n1   1      a\nNext: teapot debug echo again\n"
+    );
     let out = teapot(&["debug", "echo", "a", "bb", "--fields", "text,id", "--quiet"]);
+    assert_eq!(stdout(&out), "text  id\na     1\nbb    2\n");
+    // bn-20av: `--no-header` leaves the header out.
+    let out = teapot(&[
+        "debug",
+        "echo",
+        "a",
+        "bb",
+        "--fields",
+        "text,id",
+        "--quiet",
+        "--no-header",
+    ]);
     assert_eq!(stdout(&out), "a   1\nbb  2\n");
 }
 
@@ -313,7 +341,8 @@ fn no_arguments_off_a_terminal_prints_the_quick_start() {
 #[test]
 fn streaming_is_one_item_per_line() {
     let out = teapot(&["debug", "tail", "a", "b"]);
-    assert_eq!(stdout(&out), "1  1  a\n2  1  b\nsent  2\n");
+    // bn-20av: the stream's header comes before its first record.
+    assert_eq!(stdout(&out), "id  bytes  text\n1  1  a\n2  1  b\nsent  2\n");
     let out = teapot(&["debug", "tail", "a", "b", "--json"]);
     let lines: Vec<Value> = stdout(&out)
         .lines()

@@ -25,7 +25,7 @@ Options:
       --part <PART>    Raw only: which message. [default: request] [possible values: request, request-received, response, response-sent]
   -h, --help           Print help
 
-Global options: --project, --format/--json, --fields, --raw, --quiet and --no-color apply; the engine flags (--pass, --enforce, --lock-policy), --yes and --dry-run do not (see `teapot --help`).
+Global options: --project, --format/--json, --fields, --no-header, --raw, --quiet and --no-color apply; the engine flags (--pass, --enforce, --lock-policy), --yes and --dry-run do not (see `teapot --help`).
 
 Writes flows for use elsewhere. Redaction by format: --as har (the default) is meant to be shared, so it is redacted (cookies, authorization, configured sensitive fields and URL parameters, secret formats) unless --no-redact; --as curl, --as httpie and --as raw are never redacted: they exist to be run again, so they keep cookies, Authorization and every other credential (do not paste them where others read). A complete export says so on standard error. With --output the file is created mode 0600; without it, text output prints the export alone on standard output (escaped when that is a terminal) and the notes on standard error. Bodies longer than 20 MB are cut, and the notes say so. Read-only; works with no engine running. Name the flows by ID or selector, by a filter (see `teapot flows list --help` for the grammar), or `--all`. The engine is the background process `teapot proxy start` runs; when one is running it writes --output files itself from its own working directory, so give it an absolute path.
 

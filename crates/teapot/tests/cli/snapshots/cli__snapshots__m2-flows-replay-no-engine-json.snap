@@ -2,4 +2,4 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: "steady(&lab, &shown)"
 ---
-{"error":{"code":2,"fix":"teapot proxy start","message":"teapot flows replay changes state and needs a running engine; none runs for this project","reason":"engine-not-running"},"advice":[]}
+{"error":{"code":2,"fix":"teapot proxy start --project <root>/p","message":"teapot flows replay changes state and needs a running engine; none runs for this project","reason":"engine-not-running"},"advice":[]}

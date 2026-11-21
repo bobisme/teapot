@@ -2,5 +2,6 @@
 source: crates/teapot/tests/cli/m3_surface.rs
 expression: lab.steady(&shown)
 ---
-hello  not-trusted  untrusted  0  2077ac37af0fd14d5d416337c974d20196c3bba01fa96dc98fb6647d185b0579  60  0  <root>/p/.teapot/scripts/hello.lua
-Next: teapot scripts approvals
+name   change       state      level  digest                                                            size  modules  path
+hello  not-trusted  untrusted  0      2077ac37af0fd14d5d416337c974d20196c3bba01fa96dc98fb6647d185b0579  60    0        <root>/p/.teapot/scripts/hello.lua
+Next: teapot scripts approvals --project <root>/p

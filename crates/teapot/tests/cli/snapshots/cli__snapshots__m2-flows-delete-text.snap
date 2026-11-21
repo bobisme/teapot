@@ -9,6 +9,6 @@ count          1
 deleted        1
 dry_run        false
 files_removed  0
-flows          [1]
+flows          1
 truncated      false
-Next: teapot projects verify
+Next: teapot projects verify --project <root>/p

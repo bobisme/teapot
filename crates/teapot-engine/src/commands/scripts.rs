@@ -364,9 +364,9 @@ fn list_offline(ctx: &Offline) -> Result<Reply<Vec<ScriptRow>>, CommandError> {
     // No readable approval store (no project yet): nothing is trusted.
     let trust = super::scripts_trust::offline_trust(ctx)
         .unwrap_or_else(|| std::sync::Arc::new(|_: &_| Verdict::Untrusted));
-    let mut rows = offline_rows(&offline_dirs(ctx)?, &trust);
-    let flag = super::projects::project_flag(ctx);
-    flag_fixes(&mut rows, &flag);
+    // bn-20av: the CLI adds `--project` to every printed command when the
+    // person's working directory does not lead to this project.
+    let rows = offline_rows(&offline_dirs(ctx)?, &trust);
     let mut reply = Reply::new(rows.clone());
     reply = reply.advise(Advice::new(
         AdviceLevel::Info,
@@ -385,7 +385,7 @@ fn list_offline(ctx: &Offline) -> Result<Reply<Vec<ScriptRow>>, CommandError> {
         ));
     }
     for row in rows.iter().filter(|r| r.state == state::UNTRUSTED) {
-        reply = reply.advise(untrusted_advice(row, &flag));
+        reply = reply.advise(untrusted_advice(row));
     }
     Ok(reply.next("teapot proxy start"))
 }
@@ -398,8 +398,6 @@ fn list_engine(ctx: &EngineCtx) -> Reply<Vec<ScriptRow>> {
     with_refusals(&mut rows, ctx.lua.refusals());
     // bn-1s43: the scripts the engine follows (`scripts trust --follow`).
     super::scripts_trust::mark_followed(ctx, &mut rows);
-    let flag = super::projects::project_flag(ctx);
-    flag_fixes(&mut rows, &flag);
     let mut reply = Reply::new(rows.clone());
     if rows.is_empty() {
         reply = reply.advise(Advice::new(
@@ -412,7 +410,7 @@ fn list_engine(ctx: &EngineCtx) -> Reply<Vec<ScriptRow>> {
         reply = reply.advise(script_error_advice(row));
     }
     for row in rows.iter().filter(|r| r.state == state::UNTRUSTED) {
-        reply = reply.advise(untrusted_advice(row, &flag));
+        reply = reply.advise(untrusted_advice(row));
     }
     for row in rows.iter().filter(|r| r.state == state::DISABLED) {
         reply = reply.advise(disabled_advice(row));
@@ -421,7 +419,7 @@ fn list_engine(ctx: &EngineCtx) -> Reply<Vec<ScriptRow>> {
     if let Some(problem) = ctx.lua.host_problem() {
         reply = reply.advise(Advice::new(AdviceLevel::Warn, "lua-host", problem));
     }
-    match next_step(&rows, report.lua_off.is_some(), &flag) {
+    match next_step(&rows, report.lua_off.is_some()) {
         Some(next) => reply.next(next),
         None => reply,
     }
@@ -431,39 +429,24 @@ fn list_engine(ctx: &EngineCtx) -> Reply<Vec<ScriptRow>> {
 /// first, then a disabled script (a reload enables it), an error (check
 /// finds it), an untrusted one (the dry run says what trusting approves),
 /// and when all run, the commands they define; nothing when there are none.
-fn next_step(rows: &[ScriptRow], lua_off: bool, flag: &str) -> Option<String> {
+fn next_step(rows: &[ScriptRow], lua_off: bool) -> Option<String> {
     if lua_off {
-        return Some(format!("teapot proxy stop{flag}"));
+        return Some("teapot proxy stop".to_owned());
     }
     let first = |wanted: &str| rows.iter().find(|r| r.state == wanted);
     if first(state::DISABLED).is_some() {
-        Some(format!("teapot scripts reload{flag}"))
+        Some("teapot scripts reload".to_owned())
     } else if let Some(r) = first(state::ERROR) {
-        Some(format!("teapot scripts check {}{flag}", r.name))
+        Some(format!("teapot scripts check {}", r.name))
     } else if let Some(r) = first(state::UNTRUSTED) {
-        Some(format!("teapot scripts trust {} --dry-run{flag}", r.name))
+        Some(format!("teapot scripts trust {} --dry-run", r.name))
     } else if rows
         .iter()
         .any(|r| r.state == state::RUNNING && !r.commands.is_empty())
     {
-        Some(format!("teapot commands list{flag}"))
+        Some("teapot commands list".to_owned())
     } else {
         None
-    }
-}
-
-/// `teapot scripts trust` commands in a row's `fix` reach the project a
-/// person's working directory may not lead to (bn-339l): add `--project`.
-fn flag_fixes(rows: &mut [ScriptRow], flag: &str) {
-    if flag.is_empty() {
-        return;
-    }
-    for row in rows {
-        if let Some(fix) = &mut row.fix
-            && fix.starts_with("teapot scripts ")
-        {
-            fix.push_str(flag);
-        }
     }
 }
 
@@ -498,12 +481,12 @@ fn disabled_advice(row: &ScriptRow) -> Advice {
     )
 }
 
-fn untrusted_advice(row: &ScriptRow, flag: &str) -> Advice {
+fn untrusted_advice(row: &ScriptRow) -> Advice {
     Advice::new(
         AdviceLevel::Warn,
         "script-untrusted",
         format!(
-            "{}: {}; check it with `teapot scripts trust {} --dry-run{flag}`, then run `teapot scripts trust {}{flag}`",
+            "{}: {}; check it with `teapot scripts trust {} --dry-run`, then run `teapot scripts trust {}`",
             row.name,
             row.note.as_deref().unwrap_or("not trusted"),
             row.name,
@@ -576,7 +559,6 @@ impl Handler<EngineCtx> for ScriptsReload {
                 one
             }
         };
-        let flag = super::projects::project_flag(ctx);
         let mut reply = Reply::new(ReloadResult {
             generation: set.generation.0,
             running,
@@ -589,7 +571,7 @@ impl Handler<EngineCtx> for ScriptsReload {
             reply = reply.advise(script_error_advice(row));
         }
         for row in rows.iter().filter(|r| r.state == state::UNTRUSTED) {
-            reply = reply.advise(untrusted_advice(row, &flag));
+            reply = reply.advise(untrusted_advice(row));
         }
         Ok(reply.next("teapot scripts list"))
     }
@@ -1025,7 +1007,7 @@ mod health_tests {
             r.commands = commands.iter().map(|c| (*c).to_owned()).collect();
             r
         };
-        let next = |rows: &[ScriptRow]| next_step(rows, false, "");
+        let next = |rows: &[ScriptRow]| next_step(rows, false);
         assert_eq!(
             next(&[row("a", state::UNTRUSTED, &[])]).as_deref(),
             Some("teapot scripts trust a --dry-run")
@@ -1043,13 +1025,7 @@ mod health_tests {
             Some("teapot commands list")
         );
         assert_eq!(next(&[row("a", state::RUNNING, &[])]), None);
-        assert_eq!(
-            next_step(&[], true, "").as_deref(),
-            Some("teapot proxy stop")
-        );
-        assert_eq!(
-            next_step(&[row("a", state::UNTRUSTED, &[])], false, " --project /d").as_deref(),
-            Some("teapot scripts trust a --dry-run --project /d")
-        );
+        assert_eq!(next_step(&[], true).as_deref(), Some("teapot proxy stop"));
+        // bn-20av: `--project` is the CLI's to add, not the next step's.
     }
 }

@@ -2,6 +2,7 @@
 source: crates/teapot/tests/cli/m3_surface.rs
 expression: lab.steady(&stdout(&out))
 ---
-orders.count  orders  1  false  Count the recorded flows that match a filter
-orders.probe  orders  2  true   Send one GET request and report the status
-Next: teapot orders count --help
+name          script  level  mutates  summary
+orders.count  orders  1      false    Count the recorded flows that match a filter
+orders.probe  orders  2      true     Send one GET request and report the status
+Next: teapot orders count --help --project <root>/p

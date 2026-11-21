@@ -5,8 +5,8 @@ expression: "steady(&lab, &shown)"
 action     add
 added      2
 count      1
-flows      [1]
+flows      1
 removed    0
-tags       ["todo","suspect"]
+tags       todo; suspect
 truncated  false
-Next: teapot flows list tag:todo
+Next: teapot flows list tag:todo --project <root>/p

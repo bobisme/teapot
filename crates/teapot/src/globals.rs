@@ -5,8 +5,11 @@
 //!
 //! Owner: bn-1qi.
 //!
-//! Two more are global because the front end applies them to every command's
-//! output: `--raw` (no terminal escaping) and `--fields` (columns). `--remote`
+//! Three more are global because the front end applies them to every command's
+//! output: `--raw` (no terminal escaping), `--no-header` (bn-20av: tables
+//! without their header row) and `--fields` (columns). `--no-header` has no
+//! environment variable: of the output flags only `--format` has one
+//! (`TEAPOT_FORMAT`). `--remote`
 //! is a later release (10.4) and is not here.
 //!
 //! `--json` is a documented flag, shown in every command's help, as plan 7
@@ -37,25 +40,29 @@ use crate::format::{Format, Style};
 /// The heading global flags are listed under in help.
 pub const HEADING: &str = "Global options";
 
+/// A global switch.
+fn flag(id: &'static str, long: &'static str, help: &'static str) -> Arg {
+    Arg::new(id)
+        .long(long)
+        .help(help)
+        .action(ArgAction::SetTrue)
+        .global(true)
+        .help_heading(HEADING)
+}
+
+/// A global flag that takes a value.
+fn value(id: &'static str, long: &'static str, help: &'static str) -> Arg {
+    Arg::new(id)
+        .long(long)
+        .help(help)
+        .action(ArgAction::Set)
+        .global(true)
+        .help_heading(HEADING)
+}
+
 /// Adds the global flags to the root command.
 #[must_use]
 pub fn add(root: Command) -> Command {
-    let flag = |id: &'static str, long: &'static str, help: &'static str| {
-        Arg::new(id)
-            .long(long)
-            .help(help)
-            .action(ArgAction::SetTrue)
-            .global(true)
-            .help_heading(HEADING)
-    };
-    let value = |id: &'static str, long: &'static str, help: &'static str| {
-        Arg::new(id)
-            .long(long)
-            .help(help)
-            .action(ArgAction::Set)
-            .global(true)
-            .help_heading(HEADING)
-    };
     root.arg(
         value(
             "project",
@@ -118,6 +125,11 @@ pub fn add(root: Command) -> Command {
         "raw",
         "Print captured data unescaped (terminal control sequences included)",
     ))
+    .arg(flag(
+        "no_header",
+        "no-header",
+        "Leave out the header row of a table (text and pretty)",
+    ))
     .arg(
         value(
             "fields",
@@ -160,6 +172,11 @@ pub struct Env {
     pub no_color: bool,
     /// `TERM=dumb`.
     pub term_dumb: bool,
+    /// bn-20av: the working directory, for the `--project` printed commands
+    /// need ([`crate::printed`]); `None` adds none.
+    pub cwd: Option<PathBuf>,
+    /// bn-20av: the environment the default project is found from.
+    pub vars: teapot_core::dirs::Env,
 }
 
 impl Env {
@@ -175,6 +192,8 @@ impl Env {
                 .filter(|f| !f.is_empty()),
             no_color: std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()),
             term_dumb: std::env::var_os("TERM").is_some_and(|t| t == "dumb"),
+            cwd: std::env::current_dir().ok(),
+            vars: std::env::vars_os().collect(),
         }
     }
 
@@ -213,6 +232,8 @@ pub struct Globals {
     pub dry_run: bool,
     /// `--raw`.
     pub raw: bool,
+    /// bn-20av: `--no-header`.
+    pub no_header: bool,
     /// `--fields`.
     pub fields: Vec<String>,
     /// bn-1nb: `--client`.
@@ -240,6 +261,7 @@ impl Globals {
             yes: flags.yes,
             dry_run: flags.dry_run,
             raw: flags.raw,
+            no_header: flags.no_header,
             fields: flags.fields.clone(),
             client: flags.client.clone(),
         }
@@ -269,7 +291,7 @@ impl Globals {
             fields: self.fields.clone(),
             blocks: false,
             ascii: false,
-            plain_lists: false,
+            header: !self.no_header,
             bool_words: &[],
             rows_field: None,
         }

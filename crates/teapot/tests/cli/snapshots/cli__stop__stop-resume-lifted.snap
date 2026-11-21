@@ -5,7 +5,7 @@ expression: "steady(w.root(), &lifted)"
 $ teapot resume
 exit 0
 --- stdout
-lifted   {"at":"<time>","fix":"nothing: the owner withdrew the approval. Only a new approval from the owner allows more; then teapot resume","message":"refused (revoked): the owner revoked this pass; stop. Nothing more is permitted under it; fix: nothing: the owner withdrew the approval. Only a new approval from the owner allows more","reason":"pass-revoked","resumable":true}
+lifted   at=<time>, fix=nothing: the owner withdrew the approval. Only a new approval from the owner allows more; then teapot resume, message=refused (revoked): the owner revoked this pass; stop. Nothing more is permitted under it; fix: nothing: the owner withdrew the approval. Only a new approval from the owner allows more, reason=pass-revoked, resumable=true
 running  true
 --- stderr
 

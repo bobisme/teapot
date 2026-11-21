@@ -2,4 +2,4 @@
 source: crates/teapot/tests/cli/intercept.rs
 expression: "w.text(&[\"intercept\", \"rules\", \"list\", \"--json\"], 0)"
 ---
-{"rules":[{"direction":"request","enabled":true,"filter":"host:app.example.test method:POST","n":1,"name":"intercept-1"},{"direction":"response","enabled":true,"filter":"status:5xx","n":2,"name":"errors"},{"direction":"request","enabled":true,"filter":"in:scope","n":3,"name":"intercept-2"}],"advice":[{"level":"info","type":"next","message":"teapot intercept queue list","command":"teapot intercept queue list"}]}
+{"rules":[{"direction":"request","enabled":true,"filter":"host:app.example.test method:POST","n":1,"name":"intercept-1"},{"direction":"response","enabled":true,"filter":"status:5xx","n":2,"name":"errors"},{"direction":"request","enabled":true,"filter":"in:scope","n":3,"name":"intercept-2"}],"advice":[{"level":"info","type":"next","message":"teapot intercept queue list --project <root>/p","command":"teapot intercept queue list --project <root>/p"}]}

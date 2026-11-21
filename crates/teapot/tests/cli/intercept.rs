@@ -56,6 +56,12 @@ impl World {
         self.root().join("p")
     }
 
+    /// bn-20av: `command` as a result prints it here: the working directory
+    /// does not lead to the project, so it carries `--project`.
+    fn printed(&self, command: &str) -> String {
+        format!("{command} --project {}", self.project().display())
+    }
+
     fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_teapot"));
         cmd.args(args)
@@ -103,11 +109,13 @@ impl World {
             stdout(&out),
             stderr(&out)
         );
-        if want == 0 {
+        let text = if want == 0 {
             stdout(&out)
         } else {
             stderr(&out)
-        }
+        };
+        // bn-20av: printed commands carry `--project <root>/p`.
+        text.replace(self.root().to_string_lossy().as_ref(), "<root>")
     }
 
     /// `proxy start --detach` on a free loopback port: the listener.
@@ -505,7 +513,8 @@ fn an_agent_intercepts_edits_and_resumes_a_request_with_json_only() {
     );
     assert_eq!(refused["error"]["reason"], "out-of-scope", "{refused:#}");
     assert_eq!(
-        refused["error"]["fix"], "teapot scope add elsewhere.example.test",
+        refused["error"]["fix"],
+        w.printed("teapot scope add elsewhere.example.test"),
         "{refused:#}"
     );
     // A bad edit is a usage error, and still paused.
@@ -797,7 +806,8 @@ fn an_agent_edits_a_paused_response_and_the_client_gets_exactly_that() {
         let wrong = w.json(&args, 1);
         assert_eq!(wrong["error"]["reason"], "wrong-direction", "{wrong:#}");
         assert_eq!(
-            wrong["error"]["fix"], "teapot intercept queue resume <id> --response FILE",
+            wrong["error"]["fix"],
+            w.printed("teapot intercept queue resume <id> --response FILE"),
             "{wrong:#}"
         );
     }
@@ -967,7 +977,8 @@ fn an_agent_edits_a_paused_response_and_the_client_gets_exactly_that() {
     let wrong = w.json(&["intercept", "queue", "resume", &id, "--response", "-"], 1);
     assert_eq!(wrong["error"]["reason"], "wrong-direction", "{wrong:#}");
     assert_eq!(
-        wrong["error"]["fix"], "teapot intercept queue resume <id> --request FILE",
+        wrong["error"]["fix"],
+        w.printed("teapot intercept queue resume <id> --request FILE"),
         "{wrong:#}"
     );
     w.json(&["intercept", "queue", "drop", &id], 0);

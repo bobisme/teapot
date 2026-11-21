@@ -59,6 +59,12 @@ impl World {
         self.project.join(".teapot/scripts")
     }
 
+    /// bn-20av: `command` as a result prints it here: the working directory
+    /// does not lead to the project, so it carries `--project`.
+    pub fn printed(&self, command: &str) -> String {
+        format!("{command} --project {}", self.project.display())
+    }
+
     pub fn user_scripts(&self) -> PathBuf {
         self.root().join("config/teapot/scripts")
     }
@@ -394,7 +400,10 @@ fn off_a_terminal_trust_is_refused_and_records_nothing_and_dry_run_shows_the_fil
         .and_then(|a| a.iter().find(|x| x["type"] == "next"))
         .and_then(|x| x["command"].as_str())
         .expect("next");
-    assert_eq!(next, format!("teapot scripts trust hook --digest {digest}"));
+    assert_eq!(
+        next,
+        w.printed(&format!("teapot scripts trust hook --digest {digest}"))
+    );
     // bn-339l: the digest is not the file's sha256sum, and the preview says so.
     let preview = row["preview"].as_array().expect("preview");
     assert!(
@@ -528,7 +537,7 @@ fn a_locked_engine_refuses_trust_and_follow_and_allows_untrust_and_a_dry_run() {
         advice(&dry, "policy-locked").is_some(),
         "the dry run says the policy is locked: {dry}"
     );
-    assert_eq!(next(&dry), "teapot proxy stop", "{dry}");
+    assert_eq!(next(&dry), w.printed("teapot proxy stop"), "{dry}");
     let digest = dry["scripts"][0]["digest"]
         .as_str()
         .expect("digest")
@@ -604,7 +613,11 @@ fn scripts_run_runs_a_trusted_project_script_and_refuses_it_once_changed() {
             .is_some_and(|n| n.contains("would override user once trusted")),
         "{listed:#}"
     );
-    assert_eq!(project["fix"], "teapot scripts trust sum", "{listed:#}");
+    assert_eq!(
+        project["fix"],
+        w.printed("teapot scripts trust sum"),
+        "{listed:#}"
+    );
     assert_eq!(row(&listed, "user")["state"], "running", "{listed:#}");
     let file = path.to_str().expect("utf-8");
     let refused = w.json(&["scripts", "run", file], 4);
@@ -630,7 +643,8 @@ fn scripts_run_runs_a_trusted_project_script_and_refuses_it_once_changed() {
         "{refused}"
     );
     assert_eq!(
-        refused["error"]["fix"], "teapot scripts trust sum",
+        refused["error"]["fix"],
+        w.printed("teapot scripts trust sum"),
         "{refused}"
     );
     assert!(
@@ -649,7 +663,11 @@ fn scripts_run_runs_a_trusted_project_script_and_refuses_it_once_changed() {
             .is_some_and(|n| n.starts_with("changed since trusted")),
         "{listed:#}"
     );
-    assert_eq!(project["fix"], "teapot scripts trust sum", "{listed:#}");
+    assert_eq!(
+        project["fix"],
+        w.printed("teapot scripts trust sum"),
+        "{listed:#}"
+    );
     w.stop();
 }
 
@@ -701,7 +719,9 @@ fn a_changed_script_is_re_trusted_at_level_two_only_with_its_whole_diff_pinned()
     let new_digest = row["digest"].as_str().expect("digest").to_owned();
     assert_eq!(
         next(&dry),
-        format!("teapot scripts trust hook --changed --digest {new_digest}")
+        w.printed(&format!(
+            "teapot scripts trust hook --changed --digest {new_digest}"
+        ))
     );
     // Off a terminal --changed needs --yes, a pin, and the pin must match.
     let r = w.json(

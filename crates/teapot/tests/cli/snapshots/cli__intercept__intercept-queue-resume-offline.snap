@@ -3,4 +3,4 @@ source: crates/teapot/tests/cli/intercept.rs
 expression: "w.text(&[\"intercept\", \"queue\", \"resume\", \"1\"], 2)"
 ---
 Error: teapot intercept queue resume changes state and needs a running engine; none runs for this project (engine-not-running)
-Fix: teapot proxy start
+Fix: teapot proxy start --project <root>/p

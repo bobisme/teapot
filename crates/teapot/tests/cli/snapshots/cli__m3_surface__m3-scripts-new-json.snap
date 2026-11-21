@@ -2,4 +2,4 @@
 source: crates/teapot/tests/cli/m3_surface.rs
 expression: lab.steady(&shown)
 ---
-{"script":{"bytes":2304,"dry_run":false,"file":"<root>/config/teapot/scripts/audit.lua","kind":"hook","name":"audit","needs_trust":false,"source":"user"},"advice":[{"level":"info","type":"written","message":"wrote <root>/config/teapot/scripts/audit.lua; edit it, then check it"},{"level":"info","type":"next","message":"teapot scripts check audit","command":"teapot scripts check audit"},{"level":"info","type":"next","message":"teapot scripts reload","command":"teapot scripts reload"}]}
+{"script":{"bytes":2304,"dry_run":false,"file":"<root>/config/teapot/scripts/audit.lua","kind":"hook","name":"audit","needs_trust":false,"source":"user"},"advice":[{"level":"info","type":"written","message":"wrote <root>/config/teapot/scripts/audit.lua; edit it, then check it"},{"level":"info","type":"next","message":"teapot scripts check audit --project <root>/p","command":"teapot scripts check audit --project <root>/p"},{"level":"info","type":"next","message":"teapot scripts reload --project <root>/p","command":"teapot scripts reload --project <root>/p"}]}

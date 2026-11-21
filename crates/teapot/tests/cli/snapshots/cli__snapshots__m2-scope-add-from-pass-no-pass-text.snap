@@ -3,4 +3,4 @@ source: crates/teapot/tests/cli/snapshots.rs
 expression: "steady(&lab, &shown)"
 ---
 Error: no pass is attached, so there are no names to take (no-pass)
-Fix: teapot pass attach <file>
+Fix: teapot pass attach <file> --project <root>/p

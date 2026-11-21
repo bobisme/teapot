@@ -520,7 +520,11 @@ fn a_script_that_always_errors_is_disabled_and_visible_until_reload() {
     assert_eq!(flaky["state"], "disabled", "{v:#}");
     assert_eq!(flaky["error_line"], 3);
     assert_eq!(flaky["error_kind"], "error");
-    assert_eq!(flaky["fix"], "teapot scripts reload");
+    // bn-20av: the working directory does not lead to the project.
+    assert_eq!(
+        flaky["fix"],
+        format!("teapot scripts reload --project {}", w.project().display())
+    );
     assert_eq!(
         (flaky["calls"].as_u64(), flaky["errors"].as_u64()),
         (Some(3), Some(3))
@@ -538,7 +542,21 @@ fn a_script_that_always_errors_is_disabled_and_visible_until_reload() {
     );
     // The round trip varies from run to run: the number is checked above.
     let p95 = flaky["p95_us"].as_u64().expect("a round trip");
-    let text = text.replace(&format!("  3  3  {p95}  "), "  3  3  <p95>  ");
+    // bn-20av: the columns line up under a header, so the cell is the
+    // number and its padding up to the next column.
+    let cell = format!(" {p95} ");
+    let text = match text.find(&cell) {
+        Some(at) => {
+            let start = at + 1;
+            let spaces = text[start + p95.to_string().len()..]
+                .chars()
+                .take_while(|c| *c == ' ')
+                .count();
+            let end = start + p95.to_string().len() + spaces;
+            format!("{}<p95>  {}", &text[..start], &text[end..])
+        }
+        None => text,
+    };
     assert!(text.contains("<p95>"), "{text}");
     insta::assert_snapshot!("scripts-list-disabled-text", text);
 

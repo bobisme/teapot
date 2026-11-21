@@ -230,7 +230,9 @@ fn the_8_1_command_runs_from_the_cli_and_is_listed_while_the_engine_runs() {
     let listed = lab.json(&["commands", "list"], 0);
     insta::assert_snapshot!(
         "commands-list-json",
-        serde_json::to_string_pretty(&listed).expect("json")
+        serde_json::to_string_pretty(&listed)
+            .expect("json")
+            .replace(lab.root().to_string_lossy().as_ref(), "<root>")
     );
     let names: Vec<&str> = listed["commands"]
         .as_array()
@@ -262,7 +264,15 @@ fn the_8_1_command_runs_from_the_cli_and_is_listed_while_the_engine_runs() {
     // Level 2 by default: --yes off a terminal.
     let error = lab.json(&["orders.show", "1"], 1);
     assert_eq!(error["error"]["reason"], "confirmation-required", "{error}");
-    assert_eq!(error["error"]["fix"], "teapot orders show --yes", "{error}");
+    // bn-20av: the working directory does not lead to the project.
+    assert_eq!(
+        error["error"]["fix"],
+        format!(
+            "teapot orders show --yes --project {}",
+            lab.project.display()
+        ),
+        "{error}"
+    );
 
     // A Lua error: exit 1 with script, line and message.
     let error = lab.json(&["orders.boom"], 1);

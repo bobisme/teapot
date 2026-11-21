@@ -2,6 +2,7 @@
 source: crates/teapot/tests/cli/scripts_check.rs
 expression: "fx.text(&[\"scripts\", \"check\", \"orders\"], 3)"
 ---
+file                                          line
 <project>/.teapot/scripts/orders.lua  3
   severity  error
   code      unknown-option

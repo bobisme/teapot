@@ -10,6 +10,6 @@ name         audit
 needs_trust  true
 source       project
 Note: wrote <project>/.teapot/scripts/audit.lua; edit it, then check it
-Next: teapot scripts check audit
-Warn: a project script runs only after it is approved: run `teapot scripts trust audit` (a person at a terminal approves a project's first script)  teapot scripts trust audit
-Next: teapot scripts reload
+Next: teapot scripts check audit --project <project>
+Warn: a project script runs only after it is approved: run `teapot scripts trust audit --project <project>` (a person at a terminal approves a project's first script)  teapot scripts trust audit --project <project>
+Next: teapot scripts reload --project <project>

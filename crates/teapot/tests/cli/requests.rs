@@ -571,7 +571,9 @@ fn text_and_json_output_are_stable() {
         JSON_BODY,
     ];
     let clean = |text: String| {
-        text.replace(&w.port.to_string(), "PORT")
+        // bn-20av: printed commands carry `--project <root>/p`.
+        text.replace(w.tmp.path().to_string_lossy().as_ref(), "<root>")
+            .replace(&w.port.to_string(), "PORT")
             .replace(VERSION, "VERSION")
     };
 

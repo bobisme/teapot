@@ -70,6 +70,12 @@ impl Lab {
         self.tmp.path()
     }
 
+    /// bn-20av: `command` as a result prints it here: the working directory
+    /// does not lead to the project, so it carries `--project`.
+    fn printed(&self, command: &str) -> String {
+        format!("{command} --project {}", self.project.display())
+    }
+
     fn user_scripts(&self) -> PathBuf {
         self.root().join("config/teapot/scripts")
     }
@@ -601,7 +607,7 @@ fn a_config_dry_run_has_no_next_step_and_a_save_has() {
             .as_array()
             .expect("advice")
             .iter()
-            .any(|a| a["command"] == "teapot config get lua.disable-after-failures"),
+            .any(|a| a["command"] == lab.printed("teapot config get lua.disable-after-failures")),
         "{saved}"
     );
 }
@@ -617,9 +623,14 @@ fn a_level_3_refusal_names_the_command_for_a_person() {
     // The look comes first for a command that has one.
     let error = lab.valid(&["scripts", "trust", "hello", "--follow"], 4);
     assert_eq!(
-        error["error"]["fix"], "teapot scripts trust hello --dry-run",
+        error["error"]["fix"],
+        lab.printed("teapot scripts trust hello --dry-run"),
         "{error}"
     );
     let error = lab.valid(&["rules", "approve", "r1"], 4);
-    assert_eq!(error["error"]["fix"], "teapot rules approve r1", "{error}");
+    assert_eq!(
+        error["error"]["fix"],
+        lab.printed("teapot rules approve r1"),
+        "{error}"
+    );
 }

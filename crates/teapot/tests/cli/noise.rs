@@ -203,7 +203,7 @@ fn the_noise_terms_filter_offline() {
         &["flows", "list", "--fields", "id,noise", "noise:any"],
     );
     assert!(
-        stdout(&out).starts_with("3  browser\n2  static\n1  telemetry\n"),
+        stdout(&out).starts_with("id  noise\n3   browser\n2   static\n1   telemetry\n"),
         "{}",
         stdout(&out)
     );

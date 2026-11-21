@@ -2,4 +2,4 @@
 source: crates/teapot/tests/cli/intercept.rs
 expression: "w.text(&[\"intercept\", \"rules\", \"remove\", \"errors\", \"--json\"], 0)"
 ---
-{"removed":[{"change":"removed","direction":"response","enabled":true,"filter":"status:5xx","n":2,"name":"errors"}],"advice":[{"level":"info","type":"restore","message":"to put the rule back","command":"teapot intercept rules add status:5xx --name errors --direction response"},{"level":"info","type":"next","message":"teapot intercept rules list","command":"teapot intercept rules list"}]}
+{"removed":[{"change":"removed","direction":"response","enabled":true,"filter":"status:5xx","n":2,"name":"errors"}],"advice":[{"level":"info","type":"restore","message":"to put the rule back","command":"teapot intercept rules add status:5xx --name errors --direction response --project <root>/p"},{"level":"info","type":"next","message":"teapot intercept rules list --project <root>/p","command":"teapot intercept rules list --project <root>/p"}]}

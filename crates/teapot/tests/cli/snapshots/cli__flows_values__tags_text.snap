@@ -2,6 +2,7 @@
 source: crates/teapot/tests/cli/flows_values.rs
 expression: stdout(&out)
 ---
+value        count
 todo         3
 \x1b[2Jevil  1
 50%_off      1

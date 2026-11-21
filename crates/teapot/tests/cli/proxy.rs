@@ -114,6 +114,12 @@ impl World {
         ProjectDir::new(self.project())
     }
 
+    /// bn-20av: the `--project` a printed command carries here: the working
+    /// directory does not lead to the project.
+    fn flag(&self) -> String {
+        format!(" --project {}", self.project().display())
+    }
+
     /// The binary with a private HOME and XDG directories, `PATH` the
     /// test's own `bin` (nothing but a fake playpen, when a test puts one
     /// there) and the project given.
@@ -660,7 +666,7 @@ fn capture_resume_while_the_disk_is_still_short_is_exit_2_with_the_fix() {
     assert!(
         status["advice"].as_array().is_some_and(|a| a
             .iter()
-            .any(|x| x["command"] == "teapot proxy capture resume")),
+            .any(|x| x["command"] == format!("teapot proxy capture resume{}", world.flag()))),
         "{status:#}"
     );
 
@@ -707,7 +713,10 @@ fn a_held_project_without_an_answering_engine_is_exit_2_with_the_fix() {
     let (exit, refused) = world.json(&["proxy", "start"]);
     assert_eq!(exit, 2, "{refused:#}");
     assert_eq!(refused["error"]["reason"], "engine-unreachable");
-    assert_eq!(refused["error"]["fix"], "teapot proxy status");
+    assert_eq!(
+        refused["error"]["fix"],
+        format!("teapot proxy status{}", world.flag())
+    );
     drop(lock);
     world.assert_no_leftovers();
 }
@@ -1170,7 +1179,10 @@ fn a_stop_the_engine_accepts_but_never_finishes_is_exit_2_with_the_fix() {
     let pid = std::process::id();
     assert_eq!(
         refused["error"]["fix"],
-        format!("teapot proxy stop --timeout 2, or kill -TERM {pid}"),
+        format!(
+            "teapot proxy stop --timeout 2{}, or kill -TERM {pid}",
+            world.flag()
+        ),
         "{refused:#}"
     );
     // The stub still holds the project: nothing was taken from it.
