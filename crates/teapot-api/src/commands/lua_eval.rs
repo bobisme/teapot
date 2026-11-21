@@ -72,7 +72,7 @@ impl Command for LuaEval {
          engine's policy is locked, unless the engine was started with \
          `--allow-eval`. Ctrl-C, or a closed connection, cancels the chunk. \
          The run is recorded in the audit log without the code: the row \
-         holds its SHA-256 and byte length (the result has them too). Needs a running engine.",
+         holds its SHA-256 and byte length (the result has them too). The API is in `teapot guide lua-api`. Needs a running engine.",
     )
     .mutating()
     .destructive(Destructive::Confirm)

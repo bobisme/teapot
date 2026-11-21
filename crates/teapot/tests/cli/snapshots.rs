@@ -429,11 +429,11 @@ const STRUCTURAL_ONLY: &[(&str, &str)] = &[
     // bn-3j1u: scripts list|reload|run.
     (
         "scripts.reload",
-        "needs a running engine; scripts.rs runs it against one, with a script added, broken and fixed",
+        "needs a running engine; scripts.rs runs it against one, with a script added, broken and fixed, and m3_surface.rs checks its real output against this schema",
     ),
     (
         "scripts.run",
-        "needs a running engine; scripts.rs runs it against one",
+        "needs a running engine; scripts.rs runs it against one, and m3_surface.rs checks its real output against this schema",
     ),
     // bn-26nu: scripts check.
     // bn-2wv9: scripts new.
@@ -441,7 +441,7 @@ const STRUCTURAL_ONLY: &[(&str, &str)] = &[
     // bn-hnd4: lua eval.
     (
         "lua.eval",
-        "needs a running engine; lua_eval.rs runs it against one",
+        "needs a running engine; lua_eval.rs runs it against one, and m3_surface.rs checks its real output against this schema",
     ),
     // bn-1wd5: scope suggest.
     // bn-6keo: script commands.
@@ -1355,12 +1355,15 @@ const SHOWS_CAPTURED: &[&str] = &[
     // bn-26nu: scripts check.
     "scripts.check",
     // bn-2wv9: scripts new.
-    // bn-1s43: scripts trust|untrust.
+    // bn-1s43: scripts trust|untrust. (`scripts trust` shows the first lines
+    // of a script file and the diff of a change: text a script supplies.)
+    "scripts.trust",
     // bn-hnd4: lua eval.
     "lua.eval",
     // bn-1wd5: scope suggest.
     "scope.suggest",
-    // bn-6keo: script commands.
+    // bn-6keo: script commands. (Their help and summaries are script text.)
+    "commands.list",
 ];
 
 /// Every other command, and why it prints no captured bytes. A new command is
@@ -1507,10 +1510,6 @@ const NO_CAPTURED: &[(&str, &str)] = &[
     // bn-1s43: scripts trust|untrust.
     // (bn-2o5i: the first form.)
     (
-        "scripts.trust",
-        "the caller's own script files: names, paths, digests, and first lines escaped; no captured bytes",
-    ),
-    (
         "scripts.untrust",
         "the caller's own script files: names, paths and digests; no captured bytes",
     ),
@@ -1521,10 +1520,6 @@ const NO_CAPTURED: &[(&str, &str)] = &[
     // bn-hnd4: lua eval.
     // bn-1wd5: scope suggest.
     // bn-6keo: script commands.
-    (
-        "commands.list",
-        "names, summaries and argument declarations from the user's own scripts",
-    ),
 ];
 
 #[test]
@@ -1603,6 +1598,10 @@ const ESCAPE_TESTED_IN: &[(&str, &str)] = &[
     ),
     // bn-2wv9: scripts new.
     // bn-1s43: scripts trust|untrust.
+    (
+        "scripts.trust",
+        "m3_surface.rs: script_supplied_text_is_escaped_in_text_output_and_intact_in_json",
+    ),
     // bn-hnd4: lua eval.
     (
         "lua.eval",
@@ -1614,6 +1613,10 @@ const ESCAPE_TESTED_IN: &[(&str, &str)] = &[
         "scope_suggest.rs: a_hostile_host_name_is_not_offered_or_printed_raw",
     ),
     // bn-6keo: script commands.
+    (
+        "commands.list",
+        "m3_surface.rs: script_supplied_text_is_escaped_in_text_output_and_intact_in_json",
+    ),
 ];
 
 #[test]

@@ -705,4 +705,102 @@ mod tests {
             assert!(matches!(entry.availability, Availability::Later(_)));
         }
     }
+
+    /// Every name installed on `t`, walked from the real tables of each state.
+    fn installed(role: crate::api::Role) -> Vec<String> {
+        fn walk(path: &str, table: &mlua::Table, out: &mut Vec<String>) {
+            for pair in table.pairs::<mlua::Value, mlua::Value>() {
+                let (key, value) = pair.expect("a pair");
+                let mlua::Value::String(key) = key else {
+                    continue;
+                };
+                let name = format!("{path}.{}", key.to_str().expect("a UTF-8 key"));
+                match value {
+                    mlua::Value::Table(inner) => {
+                        out.push(name.clone());
+                        walk(&name, &inner, out);
+                    }
+                    _ => out.push(name),
+                }
+            }
+        }
+        let lua = mlua::Lua::new();
+        let t = crate::api::module(&lua, role).expect("module");
+        let mut out = Vec::new();
+        walk("t", &t, &mut out);
+        out
+    }
+
+    /// The reverse of "a documented field exists" (bn-1px3, bn-61zf): a field
+    /// that is installed has a row, so that `teapot guide lua-api` and
+    /// `scripts check` cannot miss it.
+    #[test]
+    fn every_installed_field_of_t_has_a_row() {
+        use crate::api::Role;
+        let mut missing = Vec::new();
+        for role in [Role::Hook, Role::Check, Role::Lint] {
+            for name in installed(role) {
+                let prefix = format!("{name}.");
+                let documented = REFERENCE
+                    .iter()
+                    .any(|e| e.name == name || e.name.starts_with(&prefix));
+                if !documented {
+                    missing.push(format!("{name} ({})", role.as_str()));
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "installed but not in REFERENCE: {missing:?}"
+        );
+    }
+
+    /// The same for the members of flow objects: every getter, setter and
+    /// method the `UserData` impls register has a row whose last word is its
+    /// name (a name is one word on a flow, message or header list, so the
+    /// check is by the last word; the forward check, row to field, is in
+    /// `flow/read.rs` and `flow/edit.rs`).
+    #[test]
+    fn every_member_of_a_flow_object_has_a_row() {
+        let sources = [
+            include_str!("../flow/read.rs"),
+            include_str!("../flow/edit.rs"),
+            include_str!("../flow/message.rs"),
+        ];
+        let call = regex::Regex::new(
+            r#"add_(?:field_method_get|field_method_set|method)\(\s*"([a-z_]+)""#,
+        )
+        .expect("a regex");
+        let mut names: std::collections::BTreeSet<String> =
+            ["payload", "text"].map(str::to_owned).into();
+        for source in sources {
+            // Test modules register throwaway members; only the code above counts.
+            let code = source.split("#[cfg(test)]").next().unwrap_or(source);
+            for found in call.captures_iter(code) {
+                names.insert(found[1].to_owned());
+            }
+        }
+        assert!(names.len() > 40, "the scan found only {}", names.len());
+        let mut documented: std::collections::BTreeSet<&str> = REFERENCE
+            .iter()
+            .filter(|e| e.name == "flow" || e.name.starts_with("flow"))
+            .filter_map(|e| e.name.rsplit(['.', ':']).next())
+            .collect();
+        // The members of `flow.message` are described inside its one row (the
+        // object exists only in a websocket_message hook, so a row of its own
+        // per member could not be checked the way the others are).
+        let message = entry("flow.message").expect("a row").summary;
+        for member in ["direction", "type", "seq", "length", "payload", "text"] {
+            assert!(message.contains(member), "flow.message row lacks {member}");
+            documented.insert(member);
+        }
+        let missing: Vec<&String> = names
+            .iter()
+            .filter(|n| !documented.contains(n.as_str()))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "registered but not in REFERENCE: {missing:?}"
+        );
+    }
 }

@@ -93,6 +93,7 @@ impl Command for ScriptsCheck {
          It cannot see names built at run time (`t[name]`), a filter or an event held in a variable, helper functions (it does not know which role calls them), \
          `require`d modules or `load`ed strings, so a clean result is not a proof. The shared-state warning is a heuristic. \
          Errors are a failed gate: exit 3, with every finding still printed; warnings alone exit 0. \
+         The names it knows are the Lua API reference, `teapot guide lua-api`. \
          Read-only; works with no engine running.",
     )
     .args(&[ArgHint::positional("targets").value_name("NAME|FILE")])

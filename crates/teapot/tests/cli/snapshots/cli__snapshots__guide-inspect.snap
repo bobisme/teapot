@@ -10,41 +10,47 @@ Read what was captured
 2. The first flow that completed (an error flow has no response to work from)
    teapot flows list state:complete --order oldest --limit 1
 
-3. One flow in full; bodies are cut with the command to get the rest
+3. Leave out browser telemetry, analytics and static assets (the `noise` class given at capture; this command never hides them by itself, and an advice line counts the noise shown). `noise:telemetry`, `noise:static`, `noise:browser` and `noise:any` select one
+   teapot flows list noise:none
+
+4. Class more traffic as noise, or protect a host from it. The [noise] keys, both empty by default (the bundled list applies): `extra` (a list of {host, path, class}, class static, telemetry or browser) and `never` (hosts that are never noise). The engine reads them at start-up, for flows captured from then on
+   teapot config set noise.never '["analytics.target.example"]'
+
+5. One flow in full; bodies are cut with the command to get the rest
    teapot flows show 412
 
-4. Only the response headers of the newest flow
+6. Only the response headers of the newest flow
    teapot flows show @last --part headers
 
-5. Follow new flows as they finish (needs the engine)
+7. Follow new flows as they finish (needs the engine)
    teapot flows tail host:app.example.test
 
-6. A curl command to replay it (complete: it keeps cookies and Authorization)
+8. A curl command to replay it (complete: it keeps cookies and Authorization)
    teapot flows export 412 --as curl
 
-7. A redacted HAR to share
+9. A redacted HAR to share
    teapot flows export host:app.example.test --output ./app.har
 
-8. The shape of what `flows list --json` prints
+10. The shape of what `flows list --json` prints
    teapot schema flows list --json
 
-9. See which tags, sessions or hosts the project holds
+11. See which tags, sessions or hosts the project holds
    teapot flows values tag
 
-10. Read a HAR from a browser or another tool as flows (nothing is sent)
+12. Read a HAR from a browser or another tool as flows (nothing is sent)
    teapot flows import ./capture.har --tag browser
 
-11. Tag flows to come back to (then `flows list tag:todo`)
+13. Tag flows to come back to (then `flows list tag:todo`)
    teapot flows tag 412 todo
 
-12. Write down what you found
+14. Write down what you found
    teapot flows note 412 'token is reflected in the error page'
 
-13. See what a delete would remove, then delete (off a terminal it needs --yes)
+15. See what a delete would remove, then delete (off a terminal it needs --yes)
    teapot flows delete host:ads.example.com --dry-run
 
-14. Find out what an encoded value is
+16. Find out what an encoded value is
    teapot decode eyJ1c2VyIjoiYWxpY2UifQ==
 
-15. Encode a changed value again
+17. Encode a changed value again
    teapot encode '{"user":"bob"}' --as base64

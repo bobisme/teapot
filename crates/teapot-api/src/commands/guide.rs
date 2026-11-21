@@ -290,6 +290,15 @@ pub const TOPICS: &[Topic] = &[
                 "The first flow that completed (an error flow has no response to work from)",
                 "teapot flows list state:complete --order oldest --limit 1",
             ),
+            // bn-272e: noise classes.
+            step(
+                "Leave out browser telemetry, analytics and static assets (the `noise` class given at capture; this command never hides them by itself, and an advice line counts the noise shown). `noise:telemetry`, `noise:static`, `noise:browser` and `noise:any` select one",
+                "teapot flows list noise:none",
+            ),
+            step(
+                "Class more traffic as noise, or protect a host from it. The [noise] keys, both empty by default (the bundled list applies): `extra` (a list of {host, path, class}, class static, telemetry or browser) and `never` (hosts that are never noise). The engine reads them at start-up, for flows captured from then on",
+                "teapot config set noise.never '[\"analytics.target.example\"]'",
+            ),
             step(
                 "One flow in full; bodies are cut with the command to get the rest",
                 "teapot flows show 412",
@@ -412,36 +421,68 @@ pub const TOPICS: &[Topic] = &[
             step("Delete it", "teapot projects remove --yes"),
         ],
     },
-    // M3 (notes/m3-layout.md): the scripts recipe. Each command bone adds its
-    // steps under its own slot; bn-61zf orders them into one walk from
-    // `scripts new` to a working command and adds `lua-api`.
+    // M3 (notes/m3-layout.md): the scripts recipe, one walk (bn-61zf): write
+    // a command script, check it, load it, call it; then a project script
+    // and its trust; then what to do when a script is not running. The
+    // tests in `tests/cli/m3_surface.rs` run every step.
     Topic {
         name: "scripts",
         title: "Extend teapot with Lua scripts",
-        summary: "write, check, trust, reload and call a script",
+        summary: "write, check, load, trust and call a script; fix one that is untrusted, disabled or in error",
         steps: &[
-            step(
-                "Project scripts live in .teapot/scripts/ of this project (user scripts in ~/.config/teapot/scripts/)",
-                "teapot projects show",
-            ),
             // bn-2wv9: scripts new.
             step(
-                "Start from a commented template (`hook` or `command`; add --in-project for a project script)",
-                "teapot scripts new hook my-hook",
+                "Write a command script from a commented template (`hook` makes a t.on script for live traffic instead). It goes to ~/.config/teapot/scripts/, which needs no approval; this one defines `orders count` and `orders probe`",
+                "teapot scripts new command orders",
             ),
             // bn-26nu: scripts check.
             step(
-                "Check a script for syntax and API mistakes without running it (safe on an untrusted script)",
-                "teapot scripts check",
+                "After editing, check it for syntax and API mistakes: static, it never runs a line (safe on an untrusted script) and sees only names written out in the source, so a clean result is not a proof. Findings that are errors exit 3",
+                "teapot scripts check orders",
+            ),
+            step(
+                "Every field you can call, where it works (hooks, commands or both) and what it does; `scripts check` reads the same table",
+                "teapot guide lua-api",
+            ),
+            step(
+                "Scripts load into a running engine, which reads them at start-up",
+                "teapot proxy start --detach",
+            ),
+            // bn-3j1u: scripts list|reload|run.
+            step(
+                "After every edit, load the new revision (all scripts load together; one that fails to load keeps its previous revision running)",
+                "teapot scripts reload",
+            ),
+            step(
+                "See what the engine did with each script: `state` is running, error, untrusted, disabled, overridden or (no engine) not-loaded",
+                "teapot scripts list",
+            ),
+            // bn-6keo: script commands.
+            step(
+                "The commands your scripts define (t.command), with their arguments. They are not in `teapot schema`: this is where an agent reads their shape. Each runs as `teapot orders count` (`--help` and `--json` work like a built-in's) while the engine that loaded it runs",
+                "teapot commands list --json",
+            ),
+            // bn-hnd4: lua eval.
+            step(
+                "Try one line of Lua against the running engine (level 2: --yes off a terminal; refused while the policy is locked)",
+                "teapot lua eval 'return 1 + 1' --yes",
+            ),
+            step(
+                "Or run a file once as a job, without installing it as a script",
+                "teapot scripts run ./probe.lua",
             ),
             // bn-1s43: scripts trust|untrust.
             // (bn-2o5i: the first form.)
             step(
-                "See what a project script would run: file, digest, first lines, what it registers, and the diff since it was trusted (nothing runs until trusted)",
+                "A script that travels with the project goes in .teapot/scripts/ and runs only after it is trusted. Write one with --in-project",
+                "teapot scripts new hook add-debug-header --in-project",
+            ),
+            step(
+                "See what the project script would run: file, digest, first lines, what it registers, and the diff since it was trusted (nothing runs until trusted)",
                 "teapot scripts trust add-debug-header --dry-run",
             ),
             step(
-                "A person trusts exactly that digest at a terminal (an agent cannot trust a script the first time)",
+                "A person trusts exactly that digest at a terminal (one --digest per name, in the order of the names; an agent cannot trust a script the first time)",
                 "teapot scripts trust add-debug-header --digest 3f1c...",
             ),
             // bn-1s43: re-trust at level 2, and --follow.
@@ -458,25 +499,41 @@ pub const TOPICS: &[Topic] = &[
                 "Withdraw the trust",
                 "teapot scripts untrust add-debug-header",
             ),
-            // bn-3j1u: scripts list|reload|run.
-            step("See what is loaded and what failed", "teapot scripts list"),
+            // The three states that are not running.
             step(
-                "After an edit, load the new revision",
-                "teapot scripts reload",
+                "A script that does not run: `error` (the message, file and line are in the row: fix the file, then `scripts reload`), `untrusted` (a project script nobody trusted: trust it as above) or `disabled` (its hooks failed 20 times in a row; `last_failure` says what: fix it, then `scripts reload` enables it and zeroes the counters)",
+                "teapot scripts list --json",
             ),
             step(
-                "Try a file once against the running engine",
-                "teapot scripts run ./probe.lua",
+                "The hooks' health per script and per event (`health.scripts`: calls, errors, limit hits, timeouts, p95)",
+                "teapot proxy status --json",
             ),
-            // bn-6keo: script commands.
             step(
-                "See the commands the running engine's scripts define (t.command); each runs as `teapot <noun> <verb>` with --help like a built-in",
-                "teapot commands list",
+                "The [lua] keys, read when the engine starts, with their defaults: hook-deadline-ms 100 (50 and up), hook-instructions 10000000, memory-mb 256, check-instructions 10000000, check-stuck-after-ms 10000, disable-after-failures 20 (the failures in a row that disable a script)",
+                "teapot config set lua.disable-after-failures 50",
             ),
-            // bn-hnd4: lua eval.
             step(
-                "Try one line against the running engine (level 2: --yes off a terminal; refused while the policy is locked)",
-                "teapot lua eval 'return 1 + 1' --yes",
+                "Stop ends running script commands and jobs at once; hooks are not jobs and keep running on relayed traffic",
+                "teapot stop",
+            ),
+        ],
+    },
+    Topic {
+        name: LUA_API,
+        title: "The Lua API reference",
+        summary: "every field of t and of flow objects: where it works, how it is called, what it does",
+        steps: &[
+            step(
+                "Start a script that uses it (the template shows the common calls in comments)",
+                "teapot scripts new hook my-hook",
+            ),
+            step(
+                "Check the names you wrote against this reference (static: it never runs the script)",
+                "teapot scripts check my-hook",
+            ),
+            step(
+                "The same reference as data: one row per field",
+                "teapot guide lua-api --json",
             ),
         ],
     },
@@ -632,6 +689,72 @@ pub struct TopicDetail {
     pub commands: Vec<String>,
     /// The recipe as text: what text output prints, ready to read.
     pub content: String,
+    /// For `lua-api` only: the Lua API reference as data, one row per field
+    /// of `t` and of flow objects (empty for every other topic).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reference: Vec<ApiRow>,
+}
+
+/// One field of the Lua API, as data (`teapot guide lua-api --json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct ApiRow {
+    /// The name as a script writes it (`t.http.send`, `flow:tag`).
+    pub name: String,
+    /// Where it works: `both`, `check` (a command or job; it raises in a
+    /// hook), `hook` (hooks only) or `later` (a later version raises).
+    pub works_in: String,
+    /// When `works_in` is `later`, the milestone that brings it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub available_in: Option<String>,
+    /// How it is called.
+    pub signature: String,
+    /// What it does.
+    pub summary: String,
+}
+
+/// The topic that prints the Lua API reference.
+pub const LUA_API: &str = "lua-api";
+
+fn api_rows() -> Vec<ApiRow> {
+    use teapot_lua::api::reference::{Availability, REFERENCE};
+    REFERENCE
+        .iter()
+        .map(|e| {
+            let (works_in, available_in) = match e.availability {
+                Availability::Both => ("both", None),
+                Availability::CheckOnly => ("check", None),
+                Availability::HookOnly => ("hook", None),
+                Availability::Later(m) => ("later", Some(m.to_owned())),
+            };
+            ApiRow {
+                name: e.name.to_owned(),
+                works_in: works_in.to_owned(),
+                available_in,
+                signature: e.signature.to_owned(),
+                summary: e.summary.to_owned(),
+            }
+        })
+        .collect()
+}
+
+fn render_api(rows: &[ApiRow]) -> String {
+    let mut out = String::from(
+        "\nThe API: every field of `t` (= require(\"teapot\")) and of flow objects. \
+         `both` works in hooks and commands; `check` only inside a command or job (in a hook it raises); \
+         `hook` only in hooks; `later` raises \"not available\" until that milestone.\n",
+    );
+    for row in rows {
+        let works = row
+            .available_in
+            .as_deref()
+            .map_or_else(|| row.works_in.clone(), |m| format!("{} {m}", row.works_in));
+        let _ = write!(
+            out,
+            "\n{}  [{works}]\n  {}\n  {}\n",
+            row.name, row.signature, row.summary
+        );
+    }
+    out
 }
 
 /// What `teapot guide` prints: the topics, or one recipe.
@@ -720,6 +843,14 @@ pub fn answer(infos: &[CommandInfo], name: Option<&str>) -> Result<GuideOutput, 
             }
         }
     }
+    let mut content = render(t);
+    let reference = if t.name == LUA_API {
+        let rows = api_rows();
+        content.push_str(&render_api(&rows));
+        rows
+    } else {
+        Vec::new()
+    };
     Ok(GuideOutput::One(Box::new(TopicDetail {
         topic: t.name.to_owned(),
         title: t.title.to_owned(),
@@ -733,7 +864,8 @@ pub fn answer(infos: &[CommandInfo], name: Option<&str>) -> Result<GuideOutput, 
             })
             .collect(),
         commands,
-        content: render(t),
+        content,
+        reference,
     })))
 }
 

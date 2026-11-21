@@ -37,6 +37,7 @@ mod tests;
 
 use std::any::Any;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::future::Future;
 use std::pin::Pin;
 
@@ -536,6 +537,88 @@ fn check_args(info: &CommandInfo, args: &Value) -> Result<Value, CommandError> {
     Ok(args.clone())
 }
 
+/// The command line a person runs at a terminal for a level-3 call (bn-61zf):
+/// the call's own words and arguments as the CLI takes them, or, when the
+/// command has a look (`Preview`, as `scripts trust` has), the look first:
+/// the same line with `--dry-run`, which an agent may run and show a person
+/// before the person confirms.
+fn person_command(info: &CommandInfo, args: &Value) -> String {
+    let spec = info.spec();
+    let mut line = format!("teapot {}", spec.words());
+    let Value::Object(map) = args else {
+        return line;
+    };
+    let quote = |text: &str| {
+        if !text.is_empty()
+            && text
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_./:=@,+%".contains(c))
+        {
+            text.to_owned()
+        } else {
+            format!("'{}'", text.replace('\'', "'\\''"))
+        }
+    };
+    let words = |value: &Value| -> Vec<String> {
+        match value {
+            Value::String(s) => vec![quote(s)],
+            Value::Number(n) => vec![n.to_string()],
+            Value::Array(items) => items
+                .iter()
+                .filter_map(|v| match v {
+                    Value::String(s) => Some(quote(s)),
+                    Value::Number(n) => Some(n.to_string()),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    let mut positional: Vec<_> = info
+        .args()
+        .iter()
+        .filter(|a| a.position.is_some() && !a.secret)
+        .collect();
+    positional.sort_by_key(|a| a.position);
+    for arg in positional {
+        if let Some(value) = map.get(&arg.name) {
+            for word in words(value) {
+                line.push(' ');
+                line.push_str(&word);
+            }
+        }
+    }
+    if let Some(preview) = spec.preview {
+        let _ = write!(line, " --{}", preview.flag.replace('_', "-"));
+        return line;
+    }
+    for arg in info
+        .args()
+        .iter()
+        .filter(|a| a.position.is_none() && !a.secret)
+    {
+        let Some(value) = map.get(&arg.name) else {
+            continue;
+        };
+        match arg.kind {
+            ArgKind::Switch => {
+                if value == &Value::Bool(true) && arg.default != Some(Value::Bool(true)) {
+                    let _ = write!(line, " --{}", arg.long);
+                }
+            }
+            ArgKind::Single | ArgKind::Repeated => {
+                if arg.default.as_ref() == Some(value) {
+                    continue;
+                }
+                for word in words(value) {
+                    let _ = write!(line, " --{} {word}", arg.long);
+                }
+            }
+        }
+    }
+    line
+}
+
 fn confirm(info: &CommandInfo, level: Destructive, request: &Request) -> Result<(), CommandError> {
     if level.is_confirmed_by(request.confirmation) {
         return Ok(());
@@ -545,7 +628,8 @@ fn confirm(info: &CommandInfo, level: Destructive, request: &Request) -> Result<
         Destructive::HumanOnly => CommandError::refused(
             reason::HUMAN_CONFIRMATION_REQUIRED,
             format!("teapot {words} needs a person to confirm it at a terminal"),
-        ),
+        )
+        .with_fix(person_command(info, &request.args)),
         Destructive::Confirm | Destructive::Reversible => CommandError::usage(
             reason::CONFIRMATION_REQUIRED,
             format!("teapot {words} is destructive; confirm it with --yes"),

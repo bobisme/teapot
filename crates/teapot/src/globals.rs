@@ -269,6 +269,7 @@ impl Globals {
             fields: self.fields.clone(),
             blocks: false,
             ascii: false,
+            rows_field: None,
         }
     }
 }

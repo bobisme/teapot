@@ -185,6 +185,41 @@ expression: pretty(schema)
           }
         ]
       },
+      "ApiRow": {
+        "description": "One field of the Lua API, as data (`teapot guide lua-api --json`).",
+        "properties": {
+          "available_in": {
+            "description": "When `works_in` is `later`, the milestone that brings it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "The name as a script writes it (`t.http.send`, `flow:tag`).",
+            "type": "string"
+          },
+          "signature": {
+            "description": "How it is called.",
+            "type": "string"
+          },
+          "summary": {
+            "description": "What it does.",
+            "type": "string"
+          },
+          "works_in": {
+            "description": "Where it works: `both`, `check` (a command or job; it raises in a\nhook), `hook` (hooks only) or `later` (a later version raises).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "works_in",
+          "signature",
+          "summary"
+        ],
+        "type": "object"
+      },
       "GuideOutput": {
         "anyOf": [
           {
@@ -255,6 +290,13 @@ expression: pretty(schema)
           "content": {
             "description": "The recipe as text: what text output prints, ready to read.",
             "type": "string"
+          },
+          "reference": {
+            "description": "For `lua-api` only: the Lua API reference as data, one row per field\nof `t` and of flow objects (empty for every other topic).",
+            "items": {
+              "$ref": "#/$defs/ApiRow"
+            },
+            "type": "array"
           },
           "steps": {
             "description": "The steps, in order.",

@@ -1,0 +1,5 @@
+---
+source: crates/teapot/tests/cli/m3_surface.rs
+expression: lab.steady(&shown)
+---
+{"scripts":[{"change":"not-trusted","diff":null,"digest":"2077ac37af0fd14d5d416337c974d20196c3bba01fa96dc98fb6647d185b0579","first_lines":[],"followed":false,"level":0,"level_note":null,"lines":2,"modules":0,"name":"hello","path":"<root>/p/.teapot/scripts/hello.lua","preview":[],"registers":[],"size":60,"state":"untrusted"}],"advice":[{"level":"info","type":"next","message":"teapot scripts approvals","command":"teapot scripts approvals"}]}

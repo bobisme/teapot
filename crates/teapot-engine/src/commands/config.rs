@@ -508,8 +508,13 @@ pub(crate) fn set(
         previous,
         saved,
         path: config.path().to_string_lossy().into_owned(),
-    })
-    .next(format!("teapot config get {key}"));
+    });
+    // Nothing was saved (a dry run, or the value already was): no next step.
+    let reply = if saved {
+        reply.next(format!("teapot config get {key}"))
+    } else {
+        reply
+    };
     Ok(if saved && ctx.engine_running() {
         reply.advise(restart_advice())
     } else {
@@ -540,8 +545,12 @@ pub(crate) fn unset(
         previous,
         saved,
         path: config.path().to_string_lossy().into_owned(),
-    })
-    .next("teapot config list");
+    });
+    let reply = if saved {
+        reply.next("teapot config list")
+    } else {
+        reply
+    };
     Ok(if saved && ctx.engine_running() {
         reply.advise(restart_advice())
     } else {

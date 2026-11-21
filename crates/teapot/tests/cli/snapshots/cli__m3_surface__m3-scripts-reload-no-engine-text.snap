@@ -1,0 +1,6 @@
+---
+source: crates/teapot/tests/cli/m3_surface.rs
+expression: lab.steady(&shown)
+---
+Error: teapot scripts reload changes state and needs a running engine; none runs for this project (engine-not-running)
+Fix: teapot proxy start

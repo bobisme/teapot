@@ -1,0 +1,5 @@
+---
+source: crates/teapot/tests/cli/m3_surface.rs
+expression: lab.steady(&shown)
+---
+{"error":{"code":1,"fix":"teapot scripts list","message":"there is no project script `nonesuch` (.teapot/scripts/nonesuch.lua)","reason":"no-such-script"},"advice":[]}

@@ -180,7 +180,7 @@ fn engine_script_commands(
     engines: &dyn Engines,
 ) -> Result<Option<Vec<teapot_api::commands::script_commands::ScriptCommand>>, CommandError> {
     use teapot_api::commands::script_commands::LIST;
-    let Some(mut engine) = engines.connect(project)? else {
+    let Some(mut engine) = engines.connect_for_listing(project)? else {
         return Ok(None);
     };
     let call = Call {
@@ -210,15 +210,21 @@ fn engine_script_commands(
 /// first word that could only be a script command (no built-in is near it)
 /// is exit 2 with the command that starts one.
 ///
+/// Built-in help and built-in commands never depend on the engine (bn-61zf):
+/// it is asked only for such a word or a root listing, within
+/// [`route::LISTING_WAIT`] per step. When it cannot answer (a stale socket,
+/// an engine that never replies, an older one, a garbage reply) the built-in
+/// catalog is used as it is, and the returned note says why script commands
+/// could not be listed.
+///
 /// # Errors
 ///
-/// Exit 2 when no engine runs for such a word, or the engine cannot be
-/// asked.
+/// Exit 2 when no engine runs for such a word.
 fn script_commands(
     args: &[OsString],
     catalog: Catalog,
     engines: &dyn Engines,
-) -> Result<(Vec<OsString>, Catalog), CommandError> {
+) -> Result<(Vec<OsString>, Catalog, Option<String>), CommandError> {
     let mut args = args.to_vec();
     let first = first_word(&args);
     let help_only = || args.iter().skip(1).any(|a| a == "--help" || a == "-h");
@@ -235,17 +241,29 @@ fn script_commands(
         None => help_only(),
     };
     if !unknown && !root_help {
-        return Ok((args, catalog));
+        return Ok((args, catalog, None));
     }
     let project = project_arg(&args);
+    let mut note = None;
     let listed = match engine_script_commands(project.as_deref(), engines) {
         Ok(listed) => listed,
-        // The root help does not need the engine.
-        Err(_) if root_help => None,
-        Err(e) => return Err(e),
+        // Neither the help nor a typo needs the engine: the built-in catalog
+        // stands, and one note says why the script commands are missing.
+        Err(e) => {
+            note = Some(format!(
+                "Note: script commands could not be listed: {} ({})",
+                e.message()
+                    .chars()
+                    .take(200)
+                    .collect::<String>()
+                    .escape_default(),
+                e.reason()
+            ));
+            None
+        }
     };
     let Some(listed) = listed else {
-        if let Some((_, word)) = first.filter(|_| unknown)
+        if let Some((_, word)) = first.filter(|_| unknown && note.is_none())
             && teapot_api::commands::script_commands::is_name(&word)
             && catalog.suggest(&cli::words(&args)).is_empty()
         {
@@ -258,7 +276,7 @@ fn script_commands(
             )
             .with_fix("teapot proxy start"));
         }
-        return Ok((args, catalog));
+        return Ok((args, catalog, note));
     };
     let extra =
         teapot_api::commands::script_commands::infos(&listed, &|name| catalog.get(name).is_some());
@@ -274,7 +292,35 @@ fn script_commands(
         let words: Vec<OsString> = word.split('.').map(OsString::from).collect();
         args.splice(at..=at, words);
     }
+    Ok((args, catalog, None))
+}
+
+/// [`script_commands`], with its note (one line on stderr, never in front of
+/// a JSON error: stderr stays parseable).
+fn script_commands_noted(
+    args: &[OsString],
+    catalog: Catalog,
+    engines: &dyn Engines,
+    stderr: &mut dyn Write,
+    style: &format::Style,
+) -> Result<(Vec<OsString>, Catalog), CommandError> {
+    let (args, catalog, note) = script_commands(args, catalog, engines)?;
+    if let Some(note) = note
+        && style.format != format::Format::Json
+    {
+        let _ = writeln!(stderr, "{note}");
+    }
     Ok((args, catalog))
+}
+
+/// What a command's declaration says about how its text is laid out.
+fn apply_spec(style: &mut format::Style, spec: &teapot_api::registry::CommandSpec) {
+    style.blocks = spec.wide_as_blocks;
+    style.ascii = spec.ascii_text;
+    style.rows_field = spec.rows_field.map(str::to_owned);
+    if style.fields.is_empty() {
+        style.fields = spec.columns.iter().map(|c| (*c).to_owned()).collect();
+    }
 }
 
 /// Runs one command line and returns the exit code.
@@ -304,7 +350,7 @@ fn run(
         };
     }
     // bn-6keo: an unknown name may be a script command of the running engine.
-    let (args, catalog) = match script_commands(args, catalog, engines) {
+    let (args, catalog) = match script_commands_noted(args, catalog, engines, stderr, &early) {
         Ok(found) => found,
         Err(e) => return errors::report(stderr, &e, &early),
     };
@@ -317,16 +363,7 @@ fn run(
     };
     let mut style = parsed.globals.style(env);
     let info = parsed.info;
-    style.blocks = info.spec().wide_as_blocks;
-    style.ascii = info.spec().ascii_text;
-    if style.fields.is_empty() {
-        style.fields = info
-            .spec()
-            .columns
-            .iter()
-            .map(|c| (*c).to_owned())
-            .collect();
-    }
+    apply_spec(&mut style, info.spec());
     // bn-1nb: then `--client`, the TUI whose selection `@sel` is.
     if let Err(e) = tui::apply_globals(&mut parsed, &catalog) {
         return errors::report(stderr, &e, &style);

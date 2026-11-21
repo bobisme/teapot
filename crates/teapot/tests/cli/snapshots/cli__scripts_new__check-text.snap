@@ -3,4 +3,4 @@ source: crates/teapot/tests/cli/scripts_new.rs
 expression: lab.redact(&stderr(&out))
 ---
 Error: `check` templates arrive with t.check in M5; this version writes `hook` and `command` templates (not-yet-available)
-Fix: teapot scripts new hook <name>
+Fix: teapot scripts new --help
