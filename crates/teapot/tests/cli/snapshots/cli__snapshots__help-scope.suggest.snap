@@ -1,0 +1,56 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Offer what to put in scope, from recorded traffic and the pass
+
+Usage: teapot scope suggest [OPTIONS]
+
+Options:
+      --limit <N>  Most offers to list (default 10, at most 50).
+  -h, --help       Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Lists origins you may want in scope, best first: the origin of the first page you navigated to, then every host by how many requests that are not noise went to it, then the hostnames the attached pass names (marked `pass`). Each row carries the exact `teapot scope add` command that adds it, and the separate command that also covers its subdomains. Telemetry, browser and static-asset hosts are left out: the noise class stored with each flow decides. A host the pass cannot cover is listed with the reason and with no add command. This only reads: a suggestion is never scope, and a send to a host that is suggested but not added is refused exactly as before. Read-only; works from the stored flows with no engine running; entries the scope covers already are not offered again.
+
+Examples:
+  # What to put in scope
+  teapot scope suggest
+
+  # As JSON for an agent
+  teapot scope suggest --json
+
+  # Only the best three
+  teapot scope suggest --limit 3
+
+Agent workflow:
+  # See the offers
+  teapot scope suggest --json
+  {"suggestions":[{"rank":1,"entry":"https://app.example.test","host":"app.example.test","sources":["first-site","traffic"],"flows":41,"add":"teapot scope add https://app.example.test","add_subdomains":"teapot scope add app.example.test --subdomains","refused":null}],"advice":[...]}
+
+  # Preview the one you want
+  teapot scope add https://app.example.test --dry-run
+
+  # Add it
+  teapot scope add https://app.example.test
+
+  # Find the flows in scope
+  teapot flows list in:scope
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

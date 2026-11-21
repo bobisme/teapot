@@ -152,6 +152,7 @@ pub const ALL: &[Describe] = &[
     // bn-1s43: scripts trust|untrust.
     // bn-hnd4: lua eval.
     // bn-1wd5: scope suggest.
+    CommandInfo::of::<scope_suggest::ScopeSuggest>,
     // bn-6keo: script commands (Lua-defined commands are not here: they live in the engine).
 ];
 
