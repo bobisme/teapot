@@ -1029,6 +1029,18 @@ pub fn run(
     // bn-125r: hand `t.cmd` the registry (`crate::lua::ops::cmd`).
     // bn-6keo: the script commands join the registry's dynamic layer (`crate::lua::commands`).
     // bn-3vtc: the first load of the scripts, once the above are in place (`crate::lua::loader`).
+    {
+        let dirs = crate::lua::loader::ScriptDirs::of(&env, &project);
+        let lua_ctx = Arc::clone(&engine_ctx);
+        let bus = bus.clone();
+        let loaded = rt.runtime.block_on(async move {
+            let cx = Cx::current()?;
+            Some(lua_ctx.lua.load_scripts(&cx, dirs, Some(&bus)).await)
+        });
+        if let Some(Err(e)) = loaded {
+            tracing::error!(error = %e, "the scripts did not load");
+        }
+    }
     // bn-2g9: the connector admits through the loop guard and the gate.
     let upstream_tls = match UpstreamTls::new(clock.clone(), &TrustSettings::system()) {
         Ok(tls) => Some(tls),

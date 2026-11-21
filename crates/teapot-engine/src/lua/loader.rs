@@ -8,4 +8,585 @@
 //! together. Publishes `EngineEvent::ScriptsChanged` on the bus. `scripts
 //! reload` (bn-3j1u) calls this.
 //!
+//! # A load
+//!
+//! [`super::Lua::load_scripts`] (start-up) and [`super::Lua::reload_scripts`]
+//! (`scripts reload`) run the two phases of `teapot_lua::loader` on the
+//! two Lua threads, as work queued behind their calls and jobs, and await
+//! the answers on asupersync oneshots (nothing here blocks a worker on a
+//! Lua thread):
+//!
+//! 1. discover, and leave out the project scripts trust does not approve;
+//! 2. prepare in both states at once, await both;
+//! 3. decide: a script that loaded in both runs its new revision, one that
+//!    failed in either keeps its previous revision (if it had one) in both;
+//! 4. commit in both states, await both; the hook state hands back the new
+//!    [`HookTable`];
+//! 5. swap the engine's [`ScriptSet`] and publish `ScriptsChanged`.
+//!
+//! The pipeline (bn-39op) matches every hook call in the [`ScriptSet`] it
+//! reads at that moment ([`super::Lua::scripts`]); the hook thread runs a
+//! call of a replaced set against the current one (`teapot_lua::loader`,
+//! "Old or new"), so every flow sees one set: the old or the new.
+//!
+//! One load runs at a time; a second one is refused at once
+//! ([`LoadError::Busy`]).
+//!
 //! Owner: bn-3vtc.
+
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use asupersync::Cx;
+use asupersync::channel::oneshot;
+use asupersync::time::{sleep, timeout};
+use teapot_core::dirs::{self, Env};
+use teapot_lua::api::on::HookTable;
+use teapot_lua::error::{ErrorKind, ScriptError};
+use teapot_lua::hook::Refused;
+use teapot_lua::loader::{
+    self, Answer, CommitError, Committed, FileOutcome, Places, Prepared, ScriptFile, bundled,
+};
+use teapot_lua::registrations::Registrations;
+use teapot_lua::script::{Generation, ScriptId, Source};
+use teapot_store::project::ProjectDir;
+
+use crate::capture::bus::{EngineEvent, EventBus};
+
+/// The longest one step of a load may take on a Lua thread (a hang guard:
+/// a top level that never returns; WORKER rule 11).
+pub const STEP_BOUND: Duration = Duration::from_secs(30);
+
+/// How long to wait before queueing a load step again on a full hook queue.
+const BUSY_RETRY: Duration = Duration::from_millis(1);
+
+/// Where the user's and the project's scripts are.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScriptDirs {
+    /// `~/.config/teapot/scripts/`; `None` when no home is known.
+    pub user: Option<PathBuf>,
+    /// `.teapot/scripts/`.
+    pub project: Option<PathBuf>,
+}
+
+impl ScriptDirs {
+    /// The directories of `project` for the user of `env`.
+    #[must_use]
+    pub fn of(env: &Env, project: &ProjectDir) -> Self {
+        Self {
+            user: dirs::config_dir(env).ok().map(|d| d.join("scripts")),
+            project: Some(project.scripts_dir()),
+        }
+    }
+}
+
+/// Decides whether a project script may run (bn-2o5i: its digest is
+/// approved). Called for project scripts only: bundled and user scripts are
+/// trusted as the user's own (lead decision, bn-3pqx).
+pub type TrustCheck = Arc<dyn Fn(&ScriptFile) -> bool + Send + Sync>;
+
+/// The trust check until bn-2o5i: no project script is trusted, so none
+/// runs (bn-152: default not loaded).
+#[must_use]
+pub fn untrusted() -> TrustCheck {
+    // bn-2o5i: look the script's digest up in the approval store here.
+    Arc::new(|_| false)
+}
+
+/// Where one script found by a load stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ScriptStatus {
+    /// Its new revision runs.
+    Loaded,
+    /// It failed to load (in either state, or it could not be read).
+    Failed {
+        /// The error, with the script and line.
+        error: ScriptError,
+        /// Its previous revision goes on running.
+        previous_running: bool,
+    },
+    /// A project script whose digest is not approved: nothing of it runs.
+    Untrusted,
+    /// A later place has a script of the same name.
+    Overridden {
+        /// The place of the script that replaced it.
+        by: Source,
+    },
+}
+
+/// One script of a [`ScriptSet`], for `scripts list` (bn-3j1u).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptEntry {
+    /// Name, place and file.
+    pub id: ScriptId,
+    /// Where it stands.
+    pub status: ScriptStatus,
+    /// What it registered: the running revision's (empty when nothing of
+    /// it runs).
+    pub registrations: Registrations,
+}
+
+/// The loaded scripts: what the pipeline matches hooks in and what
+/// `scripts list` shows. Replaced whole by each load.
+#[derive(Debug, Clone)]
+pub struct ScriptSet {
+    /// The generation of this set; 0 before the first load.
+    pub generation: Generation,
+    /// The hooks and their compiled filters (bn-2430): every hook call is
+    /// matched here.
+    pub table: Arc<HookTable>,
+    /// The scripts that run, in load order (`HookRef::script` indexes it).
+    pub running: Vec<ScriptId>,
+    /// Every script the load found, in load order, then the overridden.
+    pub scripts: Vec<ScriptEntry>,
+}
+
+impl ScriptSet {
+    /// The set before any load: no scripts, no hooks.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            generation: Generation::default(),
+            table: Arc::new(HookTable::empty(Generation::default())),
+            running: Vec::new(),
+            scripts: Vec::new(),
+        }
+    }
+
+    /// The entry of the script called `name`, if the load found one (the
+    /// one that is not overridden).
+    #[must_use]
+    pub fn entry(&self, name: &str) -> Option<&ScriptEntry> {
+        self.scripts
+            .iter()
+            .find(|e| e.id.name == name && !matches!(e.status, ScriptStatus::Overridden { .. }))
+    }
+}
+
+/// Why a load did not run or did not swap.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum LoadError {
+    /// Another load is running.
+    #[error("a script load is already running; try again when it ends")]
+    Busy,
+    /// [`super::Lua::reload_scripts`] before the first
+    /// [`super::Lua::load_scripts`].
+    #[error("the scripts were never loaded in this engine")]
+    NeverLoaded,
+    /// A state did not take or finish the commit; the previous set runs.
+    #[error("the Lua {state} state did not commit the new scripts: {why}")]
+    Commit {
+        /// `hook` or `check`.
+        state: &'static str,
+        /// Why.
+        why: String,
+    },
+}
+
+/// The engine's loader: the current [`ScriptSet`] and the load guard.
+pub struct Loader {
+    set: Mutex<Arc<ScriptSet>>,
+    dirs: Mutex<Option<ScriptDirs>>,
+    trust: Mutex<TrustCheck>,
+    loading: AtomicBool,
+}
+
+impl fmt::Debug for Loader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Loader")
+            .field("generation", &self.current().generation)
+            .field("loading", &self.loading.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Loader {
+    /// No scripts yet; project scripts untrusted until bn-2o5i.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            set: Mutex::new(Arc::new(ScriptSet::empty())),
+            dirs: Mutex::new(None),
+            trust: Mutex::new(untrusted()),
+            loading: AtomicBool::new(false),
+        }
+    }
+
+    /// The set running now.
+    #[must_use]
+    pub fn current(&self) -> Arc<ScriptSet> {
+        Arc::clone(&self.set.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn swap(&self, set: Arc<ScriptSet>) {
+        *self.set.lock().unwrap_or_else(PoisonError::into_inner) = set;
+    }
+}
+
+impl Default for Loader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Clears the load guard when a load ends, however it ends.
+struct Loading<'a>(&'a AtomicBool);
+
+impl Drop for Loading<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl super::Lua {
+    /// The script set running now: the pipeline matches hook calls in its
+    /// [`ScriptSet::table`]; `scripts list` shows its entries.
+    #[must_use]
+    pub fn scripts(&self) -> Arc<ScriptSet> {
+        self.scripts.current()
+    }
+
+    /// Replaces the trust check for project scripts (bn-2o5i; tests). Takes
+    /// effect at the next load.
+    pub fn set_script_trust(&self, trust: TrustCheck) {
+        *self
+            .scripts
+            .trust
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = trust;
+    }
+
+    /// The first load (start-up): remembers `dirs` for later reloads, then
+    /// loads as [`Self::reload_scripts`] does.
+    ///
+    /// # Errors
+    ///
+    /// [`LoadError`]; script errors are not errors here, they are in the
+    /// set's entries.
+    pub async fn load_scripts(
+        &self,
+        cx: &Cx,
+        dirs: ScriptDirs,
+        bus: Option<&EventBus>,
+    ) -> Result<Arc<ScriptSet>, LoadError> {
+        *self
+            .scripts
+            .dirs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(dirs);
+        self.reload_scripts(cx, bus).await
+    }
+
+    /// Finds the scripts again, loads them into both states and swaps the
+    /// new set in at once (the module doc has the steps). Publishes
+    /// `EngineEvent::ScriptsChanged` on `bus` when it swapped.
+    ///
+    /// # Errors
+    ///
+    /// [`LoadError::Busy`] at once when a load is running,
+    /// [`LoadError::NeverLoaded`] before [`Self::load_scripts`],
+    /// [`LoadError::Commit`] when a state did not commit (the previous set
+    /// runs on in the engine).
+    pub async fn reload_scripts(
+        &self,
+        cx: &Cx,
+        bus: Option<&EventBus>,
+    ) -> Result<Arc<ScriptSet>, LoadError> {
+        if self.scripts.loading.swap(true, Ordering::AcqRel) {
+            return Err(LoadError::Busy);
+        }
+        let _guard = Loading(&self.scripts.loading);
+        let dirs = self
+            .scripts
+            .dirs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or(LoadError::NeverLoaded)?;
+        let trust = Arc::clone(
+            &self
+                .scripts
+                .trust
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        let found = loader::discover(&Places {
+            bundled: bundled::ALL,
+            user: dirs.user,
+            project: dirs.project,
+        });
+        let previous = self.scripts.current();
+        let generation = previous.generation.next();
+
+        // 1. What may run.
+        let mut files = Vec::with_capacity(found.scripts.len());
+        let mut untrusted = Vec::new();
+        for file in found.scripts {
+            if file.id.source.needs_trust() && !trust(&file) {
+                untrusted.push(file.id);
+            } else {
+                files.push(file);
+            }
+        }
+        let files = Arc::new(files);
+
+        // 2. Prepare in both states.
+        let (hook, check) = self.both(
+            |answer| loader::prepare_on_hook(generation, Arc::clone(&files), answer),
+            |answer| loader::prepare_on_check(generation, Arc::clone(&files), answer),
+        );
+        let hook = self.answer(cx, hook).await;
+        let check = self.answer(cx, check).await;
+        let hook = hook.unwrap_or_else(|| no_answer(&files, "hook"));
+        let check = check.unwrap_or_else(|| no_answer(&files, "check"));
+
+        // 3. Decide.
+        let running: Vec<String> = previous.running.iter().map(|id| id.name.clone()).collect();
+        let (plan, outcomes) = loader::decide(&files, &hook, &check, &running);
+        let plan = Arc::new(plan);
+
+        // 4. Commit in both states.
+        let (hook, check) = self.both(
+            |answer| loader::commit_on_hook(generation, Arc::clone(&plan), answer),
+            |answer| loader::commit_on_check(generation, Arc::clone(&plan), answer),
+        );
+        let hook = committed("hook", self.answer(cx, hook).await)?;
+        let check = committed("check", self.answer(cx, check).await)?;
+        if hook.scripts != check.scripts {
+            tracing::error!(hook = ?hook.scripts, check = ?check.scripts, "the two Lua states run different script sets");
+        }
+
+        // 5. Swap and tell.
+        let set = Arc::new(ScriptSet {
+            generation,
+            table: hook
+                .table
+                .unwrap_or_else(|| Arc::new(HookTable::empty(generation))),
+            scripts: entries(
+                &files,
+                outcomes,
+                &previous,
+                untrusted,
+                found.overridden,
+                found.problems,
+            ),
+            running: hook.scripts,
+        });
+        self.scripts.swap(Arc::clone(&set));
+        log_set(&set);
+        if let Some(bus) = bus {
+            bus.publish_engine(EngineEvent::ScriptsChanged {
+                generation: generation.0,
+            });
+        }
+        Ok(set)
+    }
+
+    /// Queues one step on both threads; the receivers of their answers
+    /// (`None` for a state that did not take it).
+    fn both<T: Send + 'static>(
+        &self,
+        on_hook: impl FnOnce(Answer<T>) -> teapot_lua::hook::Work,
+        on_check: impl FnOnce(Answer<T>) -> teapot_lua::check::Work,
+    ) -> (Pending<T>, Pending<T>) {
+        let (htx, hrx) = oneshot::channel::<T>();
+        let hook = Pending::Hook(
+            on_hook(Box::new(move |v| {
+                let _ = htx.send_blocking(v);
+            })),
+            hrx,
+        );
+        let (ctx, crx) = oneshot::channel::<T>();
+        let work = on_check(Box::new(move |v| {
+            let _ = ctx.send_blocking(v);
+        }));
+        let check = match &self.check {
+            Some(host) if host.run(work).is_ok() => Pending::Queued(crx),
+            _ => Pending::Refused,
+        };
+        tracing::trace!("a script load step queued");
+        (hook, check)
+    }
+
+    /// Waits for one state's answer, at most [`STEP_BOUND`] (the hook queue
+    /// may first be full: the step is queued again until it fits).
+    async fn answer<T>(&self, cx: &Cx, pending: Pending<T>) -> Option<T> {
+        let began = cx.now();
+        let mut rx = match pending {
+            Pending::Refused => return None,
+            Pending::Queued(rx) => rx,
+            Pending::Hook(mut work, rx) => loop {
+                match self.hook.try_run(work) {
+                    Ok(()) => break rx,
+                    Err((Refused::Stopped, _)) => return None,
+                    Err((Refused::Busy, back)) => {
+                        if Duration::from_nanos(cx.now().duration_since(began)) >= STEP_BOUND {
+                            tracing::warn!(
+                                "the hook queue stayed full; the script load step was not queued"
+                            );
+                            return None;
+                        }
+                        work = back;
+                        sleep(cx.now(), BUSY_RETRY).await;
+                    }
+                }
+            },
+        };
+        match timeout(cx.now(), STEP_BOUND, rx.recv(cx)).await {
+            Ok(Ok(value)) => Some(value),
+            Ok(Err(_)) => None,
+            Err(_) => {
+                tracing::warn!(
+                    bound_s = STEP_BOUND.as_secs(),
+                    "a script load step did not finish in time"
+                );
+                None
+            }
+        }
+    }
+}
+
+/// A queued (or not yet queued) load step.
+enum Pending<T> {
+    /// For the hook thread, queued when awaited (its queue is bounded).
+    Hook(teapot_lua::hook::Work, oneshot::Receiver<T>),
+    /// Queued on the check thread.
+    Queued(oneshot::Receiver<T>),
+    /// The state is not running.
+    Refused,
+}
+
+/// Every file failed: `state` did not answer.
+fn no_answer(files: &[ScriptFile], state: &str) -> Prepared {
+    files
+        .iter()
+        .map(|f| {
+            Err(ScriptError::new(
+                f.id.name.clone(),
+                ErrorKind::Stopped,
+                format!("the Lua {state} state did not load it (not running, or it took longer than {} s)", STEP_BOUND.as_secs()),
+            ))
+        })
+        .collect()
+}
+
+fn committed(
+    state: &'static str,
+    answer: Option<Result<Committed, CommitError>>,
+) -> Result<Committed, LoadError> {
+    match answer {
+        Some(Ok(c)) => Ok(c),
+        Some(Err(e)) => Err(LoadError::Commit {
+            state,
+            why: e.to_string(),
+        }),
+        None => Err(LoadError::Commit {
+            state,
+            why: "it is not running or did not answer in time".to_owned(),
+        }),
+    }
+}
+
+/// The entries of a new set: each loaded file, then the untrusted, the
+/// unreadable and the overridden.
+fn entries(
+    files: &[ScriptFile],
+    outcomes: Vec<FileOutcome>,
+    previous: &ScriptSet,
+    untrusted: Vec<ScriptId>,
+    overridden: Vec<ScriptId>,
+    problems: Vec<(ScriptId, ScriptError)>,
+) -> Vec<ScriptEntry> {
+    let mut out = Vec::with_capacity(files.len() + untrusted.len() + overridden.len());
+    for (file, outcome) in files.iter().zip(outcomes) {
+        let (status, registrations) = match outcome {
+            FileOutcome::Loaded(r) => (ScriptStatus::Loaded, r),
+            FileOutcome::Failed { error, kept } => {
+                // The previous revision's registrations, which still run.
+                let registrations = if kept {
+                    previous
+                        .entry(&file.id.name)
+                        .map_or_else(Registrations::default, |e| e.registrations.clone())
+                } else {
+                    Registrations::default()
+                };
+                (
+                    ScriptStatus::Failed {
+                        error,
+                        previous_running: kept,
+                    },
+                    registrations,
+                )
+            }
+        };
+        out.push(ScriptEntry {
+            id: file.id.clone(),
+            status,
+            registrations,
+        });
+    }
+    for id in untrusted {
+        out.push(ScriptEntry {
+            id,
+            status: ScriptStatus::Untrusted,
+            registrations: Registrations::default(),
+        });
+    }
+    for (id, error) in problems {
+        out.push(ScriptEntry {
+            id,
+            status: ScriptStatus::Failed {
+                error,
+                previous_running: false,
+            },
+            registrations: Registrations::default(),
+        });
+    }
+    for id in overridden {
+        let by = out
+            .iter()
+            .find(|e| e.id.name == id.name)
+            .map_or(Source::Project, |e| e.id.source);
+        out.push(ScriptEntry {
+            id,
+            status: ScriptStatus::Overridden { by },
+            registrations: Registrations::default(),
+        });
+    }
+    out
+}
+
+fn log_set(set: &ScriptSet) {
+    for e in &set.scripts {
+        match &e.status {
+            ScriptStatus::Failed {
+                error,
+                previous_running,
+            } => tracing::warn!(
+                script = %e.id,
+                file = ?e.id.path,
+                line = error.line,
+                kind = %error.kind,
+                previous_running,
+                "a script did not load: {}",
+                error.message.escape_debug()
+            ),
+            ScriptStatus::Untrusted => tracing::info!(
+                script = %e.id,
+                "a project script is not trusted and does not run (teapot scripts trust)"
+            ),
+            ScriptStatus::Loaded | ScriptStatus::Overridden { .. } => {}
+        }
+    }
+    tracing::info!(
+        generation = set.generation.0,
+        running = set.running.len(),
+        hooks = set.table.len(),
+        "scripts loaded"
+    );
+}

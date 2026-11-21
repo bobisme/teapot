@@ -134,11 +134,20 @@ pub struct StartError(#[from] std::io::Error);
 
 enum Msg {
     Job(Job),
-    Completion { op: OpId, result: OpResult },
+    Completion {
+        op: OpId,
+        result: OpResult,
+    },
     Cancel(JobId),
     Stats(mpsc::SyncSender<CheckStats>),
+    /// bn-3vtc: work on the state between two messages (a script load).
+    Run(Work),
     Stop,
 }
+
+/// Work that runs on the check thread between two messages, with the state
+/// (bn-3vtc: loading scripts). A panic in it is caught and logged.
+pub type Work = Box<dyn FnOnce(&Lua) + Send>;
 
 /// The engine's handle on the check thread. `Send + Sync`: it holds no Lua
 /// value, only the queue.
@@ -253,6 +262,23 @@ impl CheckHost {
         let _ = self.send(Msg::Cancel(job));
     }
 
+    /// Queues `work` (bn-3vtc) behind the messages already queued. Never
+    /// waits; work still queued at stop is dropped without running.
+    ///
+    /// # Errors
+    ///
+    /// The work, handed back, when the state is stopping or has ended.
+    pub fn run(&self, work: Work) -> Result<(), Work> {
+        if self.stopping.load(Ordering::Acquire) {
+            return Err(work);
+        }
+        match self.send(Msg::Run(work)) {
+            Ok(()) => Ok(()),
+            Err(Msg::Run(work)) => Err(work),
+            Err(_) => unreachable!("only a Run message was sent"),
+        }
+    }
+
     /// The counters, asked of the thread; `None` once it has ended or when it
     /// does not answer within [`STOP_WITHIN`].
     #[must_use]
@@ -330,7 +356,7 @@ impl Scheduler {
         if let Err(e) = setup(&lua) {
             tracing::error!(error = %e, "setting up the check state failed");
         }
-        // bn-3vtc: (re)loading scripts into this state arrives as a message here.
+        // bn-3vtc: (re)loading scripts into this state arrives as `Msg::Run`.
         while let Ok(msg) = rx.recv() {
             if self.stopping.load(Ordering::Acquire) || matches!(msg, Msg::Stop) {
                 if let Msg::Job(job) = msg {
@@ -380,6 +406,12 @@ impl Scheduler {
                 stats.jobs = self.jobs.len();
                 stats.waiting = self.pending.len();
                 let _ = reply.try_send(stats);
+            }
+            Msg::Run(work) => {
+                // bn-3tp9: a fresh per-resume budget for each script's top level.
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(lua))).is_err() {
+                    tracing::error!("panic in work on the check thread");
+                }
             }
             Msg::Stop => {}
         }

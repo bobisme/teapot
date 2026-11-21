@@ -147,9 +147,19 @@ pub enum StartError {
 enum Msg {
     /// One call.
     Call(HookCall),
+    /// Work on the state between two calls (bn-3vtc: a script load).
+    Run(Work),
     /// The explicit stop message.
     Stop,
 }
+
+/// Work that runs on the hook thread between two calls, with the state
+/// (bn-3vtc: loading scripts).
+///
+/// The second argument gives what runs next a
+/// fresh per-call instruction budget (one per script's top level). A panic
+/// in it is caught and logged; the thread goes on.
+pub type Work = Box<dyn FnOnce(&Lua, &dyn Fn()) + Send>;
 
 /// The engine's handle on the hook thread. Holds no Lua value.
 pub struct HookHost {
@@ -231,6 +241,26 @@ impl HookHost {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => Err(Refused::Busy),
             Err(TrySendError::Disconnected(_)) => Err(Refused::Stopped),
+        }
+    }
+
+    /// Queues `work` (bn-3vtc) behind the calls already queued, without
+    /// waiting.
+    ///
+    /// # Errors
+    ///
+    /// As [`HookHost::try_call`], with the work handed back so the caller
+    /// may try again (a full queue). Work still queued at stop is dropped
+    /// without running.
+    pub fn try_run(&self, work: Work) -> Result<(), (Refused, Work)> {
+        if self.stopping.load(Ordering::Acquire) {
+            return Err((Refused::Stopped, work));
+        }
+        match self.queue.try_send(Msg::Run(work)) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(Msg::Run(work))) => Err((Refused::Busy, work)),
+            Err(TrySendError::Disconnected(Msg::Run(work))) => Err((Refused::Stopped, work)),
+            Err(_) => unreachable!("only a Run message was sent"),
         }
     }
 
@@ -322,6 +352,12 @@ fn serve(
         match msg {
             Msg::Stop => break,
             Msg::Call(call) => answer(lua, dispatch, budget, call),
+            Msg::Run(work) => {
+                let fresh = || budget.reset();
+                if panic::catch_unwind(AssertUnwindSafe(|| work(lua, &fresh))).is_err() {
+                    tracing::error!("panic in work on the hook thread");
+                }
+            }
         }
     }
     tracing::debug!("the Lua hook thread stopped");
