@@ -221,6 +221,10 @@ pub struct FlowChange {
     /// dispatcher knows: a script drop's reply names its script and line
     /// (bn-39op).
     pub action_by: Option<HookRef>,
+    /// bn-2nel: the payload a `websocket_message` hook gave the message
+    /// (`flow.message.payload = ...`), to send instead; `None` keeps it.
+    /// The opcode stays the message's own.
+    pub message: Option<Vec<u8>>,
 }
 
 impl FlowChange {

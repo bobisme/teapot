@@ -37,6 +37,27 @@
 //! hooks. So a call runs the hooks of exactly one set: the one it was
 //! matched in, or the one that replaced it.
 //!
+//! # `start` and `stop` (bn-2nel)
+//!
+//! A script's `start` hooks run when its revision becomes live, in each
+//! state, during [`commit`] (after the swap); its `stop` hooks run when that
+//! revision leaves: replaced by a new revision or dropped by a reload (in
+//! [`commit`], before the swap), stopped alone ([`stop_scripts`]: a script
+//! disabled by trust or health), or at engine stop ([`stop_scripts`] of
+//! every script). Each revision is started once and stopped at most once,
+//! whichever comes first, so across reloads every generation's revision of
+//! a script runs `start` and `stop` exactly once in each state. A revision
+//! kept because its new one failed to load is neither stopped nor started
+//! again.
+//!
+//! Both are called with one table, `{ role = "hook" }` or `{ role =
+//! "check" }`, outside any coroutine (a waiting call raises), under the
+//! state's instruction budget (a fresh one per hook, as for a top level),
+//! with `t.store` and `t.log` acting for the script. A failure is reported
+//! ([`Committed::lifecycle`], [`Stopped::failed`]) and changes nothing
+//! else: the script stays loaded. How long they may take in all at engine
+//! stop is bounded by the engine (`engine/lua/events.rs`).
+//!
 //! # A script's environment
 //!
 //! Each script's top level runs with its own `_ENV`, a table whose reads
@@ -93,7 +114,7 @@ pub use self::discover::{
 use crate::api::Role;
 use crate::api::on::{self, Collected, HookTable, ScriptDispatch, ScriptHooks};
 use crate::error::{ErrorKind, ScriptError, outside_coroutine};
-use crate::handoff::{FlowChange, HookCall};
+use crate::handoff::{FlowChange, HookCall, HookEvent};
 use crate::hook::{Dispatch, HookFailure};
 use crate::limits::TopLevel;
 use crate::registrations::Registrations;
@@ -146,6 +167,23 @@ pub struct Committed {
     /// The scripts now loaded, in load order (`HookRef::script` indexes
     /// this).
     pub scripts: Vec<ScriptId>,
+    /// bn-2nel: the `start` and `stop` hooks of this commit that failed
+    /// (the scripts stay loaded), with which of the two.
+    pub lifecycle: Vec<(HookEvent, ScriptError)>,
+    /// bn-2nel: how many `stop` and `start` hooks this commit ran, in that
+    /// order.
+    pub lifecycle_ran: (usize, usize),
+}
+
+/// What a [`stop_scripts`] ran (bn-2nel).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Stopped {
+    /// The scripts whose `stop` hooks ran (or that had none), in load order.
+    pub scripts: Vec<String>,
+    /// The `stop` hooks that failed.
+    pub failed: Vec<ScriptError>,
+    /// How many `stop` hooks ran.
+    pub ran: usize,
 }
 
 /// Why a [`commit`] did not swap anything.
@@ -250,12 +288,115 @@ pub fn commit(
     generation: Generation,
     plan: &[Planned],
 ) -> Result<Committed, CommitError> {
+    commit_with(lua, generation, plan, &|| {})
+}
+
+/// [`commit`], with `top` giving each `start` and `stop` hook a fresh
+/// instruction budget and reporting an overrun (bn-2nel).
+///
+/// # Errors
+///
+/// As [`commit`].
+pub fn commit_with(
+    lua: &Lua,
+    generation: Generation,
+    plan: &[Planned],
+    top: &dyn TopLevel,
+) -> Result<Committed, CommitError> {
     let mut store = lua
         .remove_app_data::<Store>()
         .ok_or(CommitError::NotSetUp)?;
-    let committed = store.commit(generation, plan);
+    let committed = store.commit(lua, generation, plan, top);
     lua.set_app_data(store);
     committed
+}
+
+/// bn-2nel: runs the `stop` hooks of the running scripts called `names`.
+///
+/// `None` is every running script. Each revision stops at most once: a
+/// script disabled while running (trust, health), or every script at engine
+/// stop. The scripts stay in the set; a later [`commit`] does not stop them
+/// again.
+#[must_use]
+pub fn stop_scripts(lua: &Lua, names: Option<&[String]>, top: &dyn TopLevel) -> Stopped {
+    let Some(mut store) = lua.remove_app_data::<Store>() else {
+        return Stopped::default();
+    };
+    let role = store.role;
+    let mut stopped = Stopped::default();
+    for instance in &mut store.current {
+        let wanted = names.is_none_or(|n| n.contains(&instance.id.name));
+        if wanted && !instance.stopped {
+            instance.stopped = true;
+            let (ran, failed) = lifecycle(lua, role, instance, HookEvent::Stop, top);
+            stopped.ran += ran;
+            stopped.failed.extend(failed);
+            stopped.scripts.push(instance.id.name.clone());
+        }
+    }
+    lua.set_app_data(store);
+    stopped
+}
+
+/// [`stop_scripts`] as hook-thread work.
+pub fn stop_on_hook(names: Option<Vec<String>>, answer: Answer<Stopped>) -> crate::hook::Work {
+    Box::new(move |lua, top| answer(stop_scripts(lua, names.as_deref(), top)))
+}
+
+/// [`stop_scripts`] as check-thread work.
+pub fn stop_on_check(names: Option<Vec<String>>, answer: Answer<Stopped>) -> crate::check::Work {
+    Box::new(move |lua, top| answer(stop_scripts(lua, names.as_deref(), top)))
+}
+
+/// Runs the `start` or `stop` hooks of `instance` in a state of `role`, in
+/// registration order (module doc); the failures.
+fn lifecycle(
+    lua: &Lua,
+    role: Role,
+    instance: &Instance,
+    event: HookEvent,
+    top: &dyn TopLevel,
+) -> (usize, Vec<ScriptError>) {
+    let name = instance.id.name.as_str();
+    let mut failed = Vec::new();
+    let mut ran_hooks = 0;
+    for collected in &instance.hooks.hooks {
+        let Some(function) = collected.function.as_ref() else {
+            continue;
+        };
+        if collected.reg.event != event {
+            continue;
+        }
+        // bn-1gbx: `t.store` and `t.log` act for this script.
+        match role {
+            Role::Check => crate::check::set_current_script(lua, Some(name.to_owned())),
+            _ => crate::api::store::running_hook(lua, name),
+        }
+        top.begin(lua);
+        ran_hooks += 1;
+        let ran = lua.create_table().and_then(|info| {
+            info.set("role", role.as_str())?;
+            function.call::<()>(info)
+        });
+        let overran = top.overran(lua, name);
+        if role == Role::Check {
+            crate::check::set_current_script(lua, None);
+        }
+        let error = overran.or_else(|| {
+            ran.err().map(|e| match role {
+                Role::Check => crate::check::script_error(name, &e),
+                _ => crate::hook::script_error(name, &e),
+            })
+        });
+        if let Some(mut error) = error {
+            if error.line.is_none() {
+                error.line = collected.reg.line;
+            }
+            tracing::warn!(script = name, %event, role = role.as_str(), %error, "a script's lifecycle hook failed");
+            failed.push(error);
+        }
+    }
+    (ran_hooks, failed)
 }
 
 /// Picks the set to commit from both states' answers to one [`prepare`] of
@@ -343,7 +484,7 @@ pub fn commit_on_hook(
     plan: Arc<Vec<Planned>>,
     answer: Answer<Result<Committed, CommitError>>,
 ) -> crate::hook::Work {
-    Box::new(move |lua, _| answer(commit(lua, generation, &plan)))
+    Box::new(move |lua, top| answer(commit_with(lua, generation, &plan, top)))
 }
 
 /// [`commit`] of `plan` as check-thread work.
@@ -352,7 +493,7 @@ pub fn commit_on_check(
     plan: Arc<Vec<Planned>>,
     answer: Answer<Result<Committed, CommitError>>,
 ) -> crate::check::Work {
-    Box::new(move |lua, _| answer(commit(lua, generation, &plan)))
+    Box::new(move |lua, top| answer(commit_with(lua, generation, &plan, top)))
 }
 
 /// bn-6keo: records `script`'s command names in `taken`, or fails its load
@@ -405,6 +546,8 @@ struct Instance {
     /// bn-6keo: its command handlers by name (check state only).
     commands: Vec<(String, Function)>,
     registrations: Registrations,
+    /// bn-2nel: its `stop` hooks ran (it is stopped for good).
+    stopped: bool,
     /// Holds the script's globals (its functions' upvalue) alive with it.
     _env: Table,
 }
@@ -418,6 +561,8 @@ struct Active {
 
 /// The loader's state in one Lua state (Lua app data, on its thread).
 struct Store {
+    /// Which state (bn-2nel: what `start` and `stop` are told).
+    role: Role,
     library: &'static [Bundled],
     /// Running, in load order.
     current: Vec<Instance>,
@@ -435,6 +580,7 @@ impl Store {
     ) -> Self {
         tracing::trace!(role = role.as_str(), "script store set up");
         Self {
+            role,
             library,
             current: Vec::new(),
             staged: None,
@@ -444,8 +590,10 @@ impl Store {
 
     fn commit(
         &mut self,
+        lua: &Lua,
         generation: Generation,
         plan: &[Planned],
+        top: &dyn TopLevel,
     ) -> Result<Committed, CommitError> {
         let (prepared, mut staged) = self
             .staged
@@ -454,17 +602,36 @@ impl Store {
         if prepared != generation {
             return Err(CommitError::NotPrepared(generation.0));
         }
+        // bn-2nel: the revisions that leave (replaced or dropped) stop
+        // first, in the old load order.
+        let mut lifecycle_failed = Vec::new();
+        let mut lifecycle_ran = (0, 0);
+        for old in &mut self.current {
+            let kept = plan
+                .iter()
+                .any(|p| p.name == old.id.name && p.choice == Choice::Keep);
+            if !kept && !old.stopped {
+                old.stopped = true;
+                let (ran, failed) = lifecycle(lua, self.role, old, HookEvent::Stop, top);
+                lifecycle_ran.0 += ran;
+                lifecycle_failed.extend(failed.into_iter().map(|e| (HookEvent::Stop, e)));
+            }
+        }
         let mut running: HashMap<String, Instance> = self
             .current
             .drain(..)
             .map(|i| (i.id.name.clone(), i))
             .collect();
+        let mut started = Vec::new();
         for p in plan {
             let instance = match p.choice {
                 Choice::New => staged.remove(&p.name),
                 Choice::Keep => running.remove(&p.name),
             };
             if let Some(i) = instance {
+                if p.choice == Choice::New {
+                    started.push(self.current.len());
+                }
                 self.current.push(i);
             } else {
                 tracing::warn!(script = %p.name, choice = ?p.choice, "a planned script is not in this state; left out");
@@ -480,10 +647,21 @@ impl Store {
             });
             table
         });
+        // bn-2nel: the new revisions start, in load order, once the set is
+        // in place.
+        for at in started {
+            if let Some(instance) = self.current.get(at) {
+                let (ran, failed) = lifecycle(lua, self.role, instance, HookEvent::Start, top);
+                lifecycle_ran.1 += ran;
+                lifecycle_failed.extend(failed.into_iter().map(|e| (HookEvent::Start, e)));
+            }
+        }
         Ok(Committed {
             generation,
             table,
             scripts: self.current.iter().map(|i| i.id.clone()).collect(),
+            lifecycle: lifecycle_failed,
+            lifecycle_ran,
         })
     }
 }
@@ -594,6 +772,7 @@ fn load_one(
         hooks,
         commands,
         registrations,
+        stopped: false,
         _env: env,
     })
 }

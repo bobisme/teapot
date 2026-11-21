@@ -182,6 +182,9 @@ pub struct ConnContext<R, D: Dial> {
     /// bn-g4f: the stop path: a relayed request a stage edited is admitted
     /// here as originated work. `None` admits everything (tests).
     pub stop: Option<crate::stop::StopController>,
+    /// bn-2nel: the Lua hooks that are not pipeline stages
+    /// (`websocket_message`, `tls_connect`, `flow_error`); off by default.
+    pub lua: crate::lua::events::LuaEvents,
 }
 
 impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
@@ -219,6 +222,7 @@ impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
             own_traffic: None,
             allocator: crate::allocator::Allocator::off(),
             stop: None,
+            lua: crate::lua::events::LuaEvents::off(),
         }
     }
 
@@ -251,6 +255,7 @@ impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
             own_traffic,
             allocator: self.allocator.clone(),
             stop: self.stop.clone(),
+            lua: self.lua.clone(),
         }
     }
 

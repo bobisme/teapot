@@ -477,6 +477,19 @@ impl Exchange {
         self.working.as_ref()
     }
 
+    /// Where the request goes, once its head phase ran (bn-2nel: the
+    /// `flow_error` and `websocket_message` hooks' flow).
+    #[must_use]
+    pub const fn destination(&self) -> Option<&Destination> {
+        self.destination.as_ref()
+    }
+
+    /// The flow's tags so far (bn-2nel: the hooks' flow).
+    #[must_use]
+    pub fn tags(&self) -> &[String] {
+        &self.tags
+    }
+
     /// The request as written upstream, once sent (bn-qap: the WebSocket
     /// handshake check after a `101`).
     #[must_use]

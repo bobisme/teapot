@@ -467,6 +467,41 @@ pub const REFERENCE: &[ApiEntry] = &[
     // bn-2430: t.on.
     crate::api::on::REFERENCE,
     // bn-2nel: the start, stop, websocket_message, flow_error and tls_connect hook arguments.
+    ApiEntry {
+        name: "hook:websocket_message",
+        availability: Availability::Both,
+        signature: "t.on(\"websocket_message\", [{filter = \"...\"},] function(flow) ... end)",
+        summary: "Runs in the WebSocket relay for each whole text or binary message, before it is forwarded; `flow` is the upgrade flow and `flow.message` the message. It may set the payload (`flow.message.payload = ...`, sent only while the flow is in scope), drop it (`flow:drop()`), tag and note. Frame order is kept; edits and drops are tagged on the flow (script-ws-edited, script-ws-dropped); a message over the capture cap is not held and its hooks do not run (script-ws-skipped).",
+    },
+    ApiEntry {
+        name: "hook:flow_error",
+        availability: Availability::Both,
+        signature: "t.on(\"flow_error\", [{filter = \"...\"},] function(flow) ... end)",
+        summary: "Runs when an exchange of the proxy ends in the error state; `flow` is read-only and `flow.error` says why. A notification: the engine does not wait for it.",
+    },
+    ApiEntry {
+        name: "hook:tls_connect",
+        availability: Availability::Both,
+        signature: "t.on(\"tls_connect\", [{filter = \"...\"},] function(flow) ... end)",
+        summary: "Runs after an intercepted CONNECT's client TLS handshake and the gate's name check, before the first request; `flow.request` is the CONNECT request (`method` \"CONNECT\", `host`, `port`), `flow.in_scope` the scope's answer for it. It may only tag (every flow of the connection gets the tags); it cannot change the connection or what is intercepted.",
+    },
+    ApiEntry {
+        name: "hook:start",
+        availability: Availability::Both,
+        signature: "t.on(\"start\", function(info) ... end)",
+        summary: "Runs once in each state when the script's revision becomes live (every load or reload runs the script's top level again: a new revision), with `info.role` \"hook\" or \"check\". It cannot wait; `t.store` and `t.log` act for the script. A failure is logged and counted; the script stays loaded.",
+    },
+    ApiEntry {
+        name: "hook:stop",
+        availability: Availability::Both,
+        signature: "t.on(\"stop\", function(info) ... end)",
+        summary: "Runs once in each state when the script's revision leaves: replaced or dropped by a reload, disabled, or at engine stop (all stop hooks get 1 s in all there). `info.role` as for start.",
+    },
+    crate::flow::read::entry(
+        "flow.message",
+        "flow.message",
+        "In a websocket_message hook, the message: `direction` (client_to_server, server_to_client), `type` (text, binary), `seq`, `length`, `payload` and `text` (the bytes); nil in every other hook. Assignable there: `flow.message.payload = bytes` (or `.text`, the same) replaces the payload, 16 MiB at most, same opcode (a text message needs valid UTF-8); it is sent in the message's place only while the flow is in the confirmed scope (a content edit), else the original goes on, tagged script-ws-refused.",
+    ),
     // bn-6keo: t.command.
     crate::api::command::REFERENCE,
     // bn-125r: t.cmd.

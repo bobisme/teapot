@@ -30,7 +30,8 @@
 //! |---|---|
 //! | `request_headers`, `request` | the request; tag, note, drop, respond, intercept |
 //! | `response_headers`, `response` | the response; tag, note, drop, respond, intercept |
-//! | `websocket_message`, `tls_connect` | tag and note only (bn-2nel owns the message edit) |
+//! | `websocket_message` | the message's payload (`flow.message.payload`, `flow.message.text`); tag, note, drop (bn-2nel) |
+//! | `tls_connect` | tag and note only |
 //! | `flow_error`, `start`, `stop`, and `t.flows.get` | nothing |
 //!
 //! A write a hook may not make raises a Lua error naming the API (catchable
@@ -102,8 +103,11 @@ pub const NOTE_MAX_BYTES: usize = 64 * 1024;
 pub enum Access {
     /// Nothing (`t.flows.get`, `flow_error`, `start`, `stop`).
     ReadOnly,
-    /// Tags and the note (`tls_connect`, `websocket_message`).
+    /// Tags and the note (`tls_connect`).
     TagOnly,
+    /// One WebSocket message: its payload, tags, the note and a drop
+    /// (`websocket_message`, bn-2nel).
+    Message,
     /// The request, and the flow's fate (`request_headers`, `request`).
     Request,
     /// The response, and the flow's fate (`response_headers`, `response`).
@@ -117,9 +121,9 @@ impl Access {
         match event {
             HookEvent::RequestHeaders | HookEvent::Request => Self::Request,
             HookEvent::ResponseHeaders | HookEvent::Response => Self::Response,
-            // bn-2nel: a WebSocket message edit is its own shape; until it
-            // lands a websocket hook may tag and note.
-            HookEvent::WebsocketMessage | HookEvent::TlsConnect => Self::TagOnly,
+            // bn-2nel: a WebSocket message edit is its own shape.
+            HookEvent::WebsocketMessage => Self::Message,
+            HookEvent::TlsConnect => Self::TagOnly,
             HookEvent::FlowError | HookEvent::Start | HookEvent::Stop => Self::ReadOnly,
         }
     }
@@ -135,6 +139,7 @@ impl Access {
         match self {
             Self::ReadOnly => "read-only",
             Self::TagOnly => "notification",
+            Self::Message => "websocket_message",
             Self::Request => "request",
             Self::Response => "response",
         }
@@ -193,6 +198,9 @@ pub enum Edit {
     Note(String),
     /// `flow:drop()`, `flow:respond{...}`, `flow:intercept()`.
     Action(FlowAction),
+    /// bn-2nel: `flow.message.payload = ...` (or `.text`) in a
+    /// `websocket_message` hook.
+    Message(Vec<u8>),
 }
 
 impl Edit {
@@ -215,6 +223,7 @@ impl Edit {
             Self::Action(FlowAction::Respond(_)) => "flow:respond".to_owned(),
             Self::Action(FlowAction::Intercept) => "flow:intercept".to_owned(),
             Self::Action(_) => "flow:stream".to_owned(),
+            Self::Message(_) => "flow.message.payload".to_owned(),
         }
     }
 
@@ -226,7 +235,7 @@ impl Edit {
             | Self::Body { side, .. } => Some(*side),
             Self::Method(_) | Self::Target(_) | Self::Destination(_) => Some(Side::Request),
             Self::Status(_) | Self::Reason(_) => Some(Side::Response),
-            Self::Tag(_) | Self::Note(_) | Self::Action(_) => None,
+            Self::Tag(_) | Self::Note(_) | Self::Action(_) | Self::Message(_) => None,
         }
     }
 }
@@ -276,7 +285,7 @@ pub enum EditError {
     },
 }
 
-fn invalid(api: impl Into<String>, why: impl Into<String>) -> EditError {
+pub(super) fn invalid(api: impl Into<String>, why: impl Into<String>) -> EditError {
     EditError::Invalid {
         api: api.into(),
         why: why.into(),
@@ -341,6 +350,13 @@ impl View {
         Rc::clone(&self.current)
     }
 
+    /// What the hooks of this view may change (bn-2nel: `flow.message`
+    /// exists only for [`Access::Message`]).
+    #[must_use]
+    pub const fn access(&self) -> Access {
+        self.access
+    }
+
     /// The snapshot as it was handed to the hooks.
     #[must_use]
     pub fn received(&self) -> &FlowSnapshot {
@@ -388,6 +404,7 @@ impl View {
             }
             Edit::Note(text) => self.note = Some(text.clone()),
             Edit::Action(action) => self.action = Some(action.clone()),
+            Edit::Message(bytes) => super::message::set_payload(self.working(), bytes),
             Edit::SetHeader { side, name, value } => {
                 self.headers_mut(*side).set(name, value.clone());
             }
@@ -419,8 +436,8 @@ impl View {
         Ok(())
     }
 
-    /// May this hook make `edit`, and is its value valid?
-    fn check(&self, edit: &Edit) -> Result<(), EditError> {
+    /// May this hook's access make `edit` at all (its side, read-only)?
+    fn check_access(&self, edit: &Edit) -> Result<(), EditError> {
         let api = edit.api();
         if self.access == Access::ReadOnly {
             return Err(EditError::ReadOnly {
@@ -430,23 +447,32 @@ impl View {
         }
         if let Some(side) = edit.side() {
             if !self.access.edits(side) {
-                return Err(if self.access == Access::TagOnly {
-                    EditError::ReadOnly {
-                        api,
-                        hook: self.access.hook(),
-                    }
-                } else {
-                    EditError::WrongSide {
-                        api,
-                        side: side.as_str(),
-                        hook: self.access.hook(),
-                    }
-                });
+                return Err(
+                    if matches!(self.access, Access::TagOnly | Access::Message) {
+                        EditError::ReadOnly {
+                            api,
+                            hook: self.access.hook(),
+                        }
+                    } else {
+                        EditError::WrongSide {
+                            api,
+                            side: side.as_str(),
+                            hook: self.access.hook(),
+                        }
+                    },
+                );
             }
             if side == Side::Response && self.current.flow.response.is_none() {
                 return Err(invalid(api, "there is no response yet"));
             }
         }
+        Ok(())
+    }
+
+    /// May this hook make `edit`, and is its value valid?
+    fn check(&self, edit: &Edit) -> Result<(), EditError> {
+        self.check_access(edit)?;
+        let api = edit.api();
         match edit {
             Edit::Tag(tag) => {
                 check_tag(&api, tag)?;
@@ -469,6 +495,13 @@ impl View {
                         api,
                         hook: self.access.hook(),
                     });
+                }
+                // bn-2nel: a message is forwarded or dropped, nothing else.
+                if self.access == Access::Message && *action != FlowAction::Drop {
+                    return Err(invalid(
+                        api,
+                        "a websocket_message hook may drop the message (flow:drop()) or set its payload, nothing else",
+                    ));
                 }
                 match action {
                     FlowAction::Respond(out) => check_response(&api, out)?,
@@ -512,6 +545,15 @@ impl View {
                         state: state_name(state),
                     });
                 }
+            }
+            Edit::Message(bytes) => {
+                if self.access != Access::Message {
+                    return Err(EditError::ReadOnly {
+                        api,
+                        hook: self.access.hook(),
+                    });
+                }
+                super::message::check_payload(&api, &self.current, bytes)?;
             }
             Edit::Destination(_) | Edit::Note(_) | Edit::Status(_) => {}
         }
@@ -685,6 +727,10 @@ impl View {
                 })
             })
             .flatten();
+        // bn-2nel: the message's payload, when a hook changed it.
+        let message = (self.access == Access::Message)
+            .then(|| super::message::changed(received, current))
+            .flatten();
         FlowChange {
             request,
             response,
@@ -693,6 +739,7 @@ impl View {
             action: self.action.clone(),
             // The dispatcher knows which hook ran (`api::on`, bn-39op).
             action_by: None,
+            message,
         }
     }
 }
@@ -951,7 +998,7 @@ pub fn run_once(
     change_of(&flow).map_err(failed)
 }
 
-fn apply(view: &RefCell<View>, edit: Edit) -> mlua::Result<()> {
+pub(super) fn apply(view: &RefCell<View>, edit: Edit) -> mlua::Result<()> {
     view.borrow_mut()
         .apply(edit)
         .map_err(|e| mlua::Error::runtime(e.to_string()))

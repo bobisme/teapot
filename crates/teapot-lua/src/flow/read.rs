@@ -521,6 +521,8 @@ impl UserData for FlowObject {
         });
         // bn-1plx: flow.note = text.
         edit::flow_fields(fields);
+        // bn-2nel: `flow.message` in a `websocket_message` hook.
+        super::message::flow_field(fields);
     }
 
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {

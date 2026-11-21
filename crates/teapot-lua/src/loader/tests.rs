@@ -459,3 +459,78 @@ fn a_project_script_runs_the_bytes_discovery_read_not_what_is_on_disk_later() {
         "{error}"
     );
 }
+
+/// A script that appends `<mark>-<event>-<role>;` to `_G.life` on `start`
+/// and `stop` (bn-2nel).
+fn lifer(mark: &str) -> String {
+    format!(
+        "local t = require('teapot')\n\
+         local function note(e, info) _G.life = (_G.life or '') .. '{mark}-' .. e .. '-' .. info.role .. ';' end\n\
+         t.on('start', function(info) note('start', info) end)\n\
+         t.on('stop', function(info) note('stop', info) end)\n"
+    )
+}
+
+fn life(lua: &Lua) -> String {
+    lua.globals()
+        .get::<Option<String>>("life")
+        .expect("life")
+        .unwrap_or_default()
+}
+
+#[test]
+fn start_and_stop_run_once_per_revision_and_a_disabled_script_stops() {
+    let mut pair = Pair::new();
+    pair.load(&[
+        file("a", Source::User, &lifer("a1")),
+        file("b", Source::User, &lifer("b1")),
+    ]);
+    assert_eq!(life(&pair.hook), "a1-start-hook;b1-start-hook;");
+    assert_eq!(life(&pair.check), "a1-start-check;b1-start-check;");
+    // A reload is a new revision of each script: the old ones stop before
+    // the swap, the new ones start after it.
+    pair.load(&[
+        file("a", Source::User, &lifer("a1")),
+        file("b", Source::User, &lifer("b2")),
+    ]);
+    assert_eq!(
+        life(&pair.hook),
+        "a1-start-hook;b1-start-hook;a1-stop-hook;b1-stop-hook;a1-start-hook;b2-start-hook;"
+    );
+    pair.check.globals().set("life", "").expect("reset");
+    // Disabling a (the trust watcher's seam): its stop runs, once.
+    let names = vec!["a".to_owned()];
+    let stopped = stop_scripts(&pair.check, Some(&names), &|| {});
+    assert_eq!((stopped.scripts.clone(), stopped.ran), (names.clone(), 1));
+    let again = stop_scripts(&pair.check, Some(&names), &|| {});
+    assert_eq!(again.ran, 0, "stopped once");
+    // Engine stop: the rest stop; a is not stopped twice.
+    let rest = stop_scripts(&pair.check, None, &|| {});
+    assert_eq!(rest.scripts, ["b"]);
+    assert_eq!(life(&pair.check), "a1-stop-check;b2-stop-check;");
+    // A later reload that drops the stopped a does not stop it again; b's
+    // new revision starts.
+    pair.load(&[file("b", Source::User, &lifer("b2"))]);
+    assert_eq!(
+        life(&pair.check),
+        "a1-stop-check;b2-stop-check;b2-start-check;"
+    );
+}
+
+#[test]
+fn a_failing_stop_hook_is_reported_and_the_others_still_stop() {
+    let mut pair = Pair::new();
+    pair.load(&[
+        file(
+            "bad",
+            Source::User,
+            "local t = require('teapot')\nt.on('stop', function() error('no') end)\n",
+        ),
+        file("good", Source::User, &lifer("g")),
+    ]);
+    let stopped = stop_scripts(&pair.hook, None, &|| {});
+    assert_eq!(stopped.ran, 2);
+    assert_eq!(stopped.failed.len(), 1);
+    assert_eq!(stopped.failed[0].script, "bad");
+    assert!(life(&pair.hook).ends_with("g-stop-hook;"));
+}

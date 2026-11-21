@@ -1,7 +1,3 @@
-// base blob: 4ffd45ccc8896ab22098d08c5485780b653696be
-// side epoch blob: 2adeaf1608c2a609a9d612844848f4b3baf60283
-// side bn-2o5i blob: 73adf3283c3b45221bebc8ddbf03df92508ba780
-
 //! Loading scripts in the engine (plan 8.3; bn-3vtc).
 //!
 //! The three directories (bundled, `~/.config/teapot/scripts/`,
@@ -54,6 +50,7 @@ use asupersync::time::{sleep, timeout};
 use teapot_core::dirs::{self, Env};
 use teapot_lua::api::on::HookTable;
 use teapot_lua::error::{ErrorKind, ScriptError};
+use teapot_lua::handoff::HookEvent;
 use teapot_lua::hook::Refused;
 use teapot_lua::loader::{
     self, Answer, Choice, CommitError, Committed, FileOutcome, Places, Planned, Prepared,
@@ -436,6 +433,15 @@ impl super::Lua {
         );
         let hook = committed("hook", self.answer(cx, hook).await)?;
         let check = committed("check", self.answer(cx, check).await)?;
+        // bn-2nel: the `start` and `stop` hooks of the swap that failed.
+        let counters = self.event_counters();
+        for done in [&hook, &check] {
+            counters.lifecycle(HookEvent::Stop, done.lifecycle_ran.0, &[]);
+            counters.lifecycle(HookEvent::Start, done.lifecycle_ran.1, &[]);
+            for (event, error) in &done.lifecycle {
+                counters.lifecycle(*event, 0, std::slice::from_ref(error));
+            }
+        }
         if hook.scripts != check.scripts {
             tracing::error!(hook = ?hook.scripts, check = ?check.scripts, "the two Lua states run different script sets");
         }

@@ -126,11 +126,23 @@ pub trait HookService: Send + Sync {
     /// Sends `request` and waits for its reply: `Busy` at once on a full
     /// queue, `TimedOut` after the deadline.
     fn call<'a>(&'a self, cx: &'a Cx, request: HookRequest) -> HookFuture<'a>;
+
+    /// bn-2nel: sends `request` without waiting (a notification hook,
+    /// `flow_error`); `done` gets the outcome when there is one. A service
+    /// that cannot notify answers `Stopped` (the default).
+    fn notify(&self, request: HookRequest, done: Box<dyn FnOnce(HookOutcome) + Send>) {
+        drop(request);
+        done(HookOutcome::Stopped);
+    }
 }
 
 impl HookService for HookCaller {
     fn call<'a>(&'a self, cx: &'a Cx, request: HookRequest) -> HookFuture<'a> {
         Box::pin(Self::call(self, cx, request))
+    }
+
+    fn notify(&self, request: HookRequest, done: Box<dyn FnOnce(HookOutcome) + Send>) {
+        Self::notify(self, request, done);
     }
 }
 
@@ -721,8 +733,9 @@ fn script_names(set: &ScriptSet, hooks: &[HookRef]) -> Vec<String> {
 }
 
 /// `<prefix>:<name>`, kept to what a tag may hold (the store's rule: 1 to
-/// 64 bytes of letters, digits and `_ - . : / @ + =`).
-fn script_tag(prefix: &str, name: &str) -> String {
+/// 64 bytes of letters, digits and `_ - . : / @ + =`). bn-2nel tags with it
+/// too (`events.rs`).
+pub(crate) fn script_tag(prefix: &str, name: &str) -> String {
     let mut tag = String::with_capacity(prefix.len() + 1 + name.len());
     tag.push_str(prefix);
     tag.push(':');

@@ -891,6 +891,13 @@ pub fn current_depth(lua: &Lua) -> u8 {
     lua.app_data_ref::<CurrentDepth>().map_or(0, |d| d.0)
 }
 
+/// bn-2nel: sets the script [`current_script`] names, outside a job: a
+/// `start` or `stop` hook of the check state acts for its script
+/// (`t.store`, `t.log`). `None` clears it after the hook.
+pub fn set_current_script(lua: &Lua, script: Option<String>) {
+    lua.set_app_data(CurrentScript(script));
+}
+
 /// The table an [`OpError`] is raised as: `code`, `reason`, `message`,
 /// `fix` (nil when none), and a `__tostring` that gives the message.
 ///

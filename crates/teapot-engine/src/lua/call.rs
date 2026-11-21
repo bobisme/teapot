@@ -153,6 +153,48 @@ impl HookCaller {
         }
     }
 
+    /// bn-2nel: sends one hook call without waiting for it: a notification
+    /// (`flow_error`). `done` gets the outcome on the hook thread when the
+    /// call ran, or here at once when it was refused (`Busy`, `Stopped`).
+    /// No deadline applies: nothing waits, and the call is bounded on the
+    /// thread by the instruction limit like any other.
+    pub fn notify(&self, request: HookRequest, done: Box<dyn FnOnce(HookOutcome) + Send>) {
+        let op = OpId(self.next_op.fetch_add(1, Ordering::Relaxed));
+        let Some(host) = &self.host else {
+            return done(HookOutcome::Stopped);
+        };
+        let done = std::sync::Arc::new(std::sync::Mutex::new(Some(done)));
+        let on_thread = std::sync::Arc::clone(&done);
+        let call = HookCall {
+            op,
+            generation: request.generation,
+            event: request.event,
+            hooks: request.hooks,
+            flow: request.flow,
+            reply: Box::new(move |answer: HookReply| {
+                let taken = on_thread
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(done) = taken {
+                    done(answer.outcome);
+                }
+            }),
+        };
+        let refused = match host.try_call(call) {
+            Ok(()) => return,
+            Err(Refused::Busy) => HookOutcome::Busy,
+            Err(Refused::Stopped) => HookOutcome::Stopped,
+        };
+        let taken = done
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(done) = taken {
+            done(refused);
+        }
+    }
+
     /// Queues `work` on the hook thread (bn-3vtc: a script load), without
     /// waiting.
     ///

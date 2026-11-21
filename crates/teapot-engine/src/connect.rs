@@ -327,6 +327,9 @@ pub struct InnerConn {
     pub target: ConnectTarget,
     /// The provenance the `CONNECT` was checked with.
     pub provenance: Provenance,
+    /// bn-2nel: tags for every flow of the stream (the `tls_connect`
+    /// hooks').
+    pub tags: Vec<String>,
 }
 
 /// The HTTP/1 loop, entered with a stream that is already inside a tunnel
@@ -1043,6 +1046,7 @@ where
                 scheme: Scheme::Http,
                 target: parts.target,
                 provenance: req.provenance,
+                tags: Vec::new(),
             };
             let ended = env.inner.serve_http1(cx, ctx, stream, conn).await;
             outcome(Route::PlainHttp, ended)
@@ -1233,11 +1237,17 @@ where
             .await;
         return outcome(Route::RefusedInside(refusal.code()), ended);
     }
+    // bn-2nel: `tls_connect` (tags only; the connection is already decided).
+    let tags = ctx
+        .lua
+        .tls_connect(cx, &req.request, target.destination(Scheme::Https), &facts)
+        .await;
     let conn = InnerConn {
         facts,
         scheme: Scheme::Https,
         target,
         provenance: req.provenance,
+        tags,
     };
     let ended = env.inner.serve_http1(cx, ctx, tls, conn).await;
     outcome(Route::Intercepted, ended)
