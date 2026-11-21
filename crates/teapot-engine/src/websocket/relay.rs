@@ -35,7 +35,8 @@
 //! data message longer than the capture cap (plus [`HOLD_SLACK`]) is not
 //! held whole: its bytes are released as they come, its hooks do not run,
 //! and the flow is tagged `script-ws-skipped`; so is a direction whose
-//! parsing stopped at a protocol violation (it is relayed raw from there).
+//! parsing stopped at a protocol violation (it is relayed raw from there),
+//! and a connection whose server named an extension (no hook runs on it).
 //! The store keeps each message as it was received; edits and drops are
 //! tagged on the flow.
 //!
@@ -429,6 +430,11 @@ where
             .await;
             if extensions {
                 rec.tag(COMPRESSED_TAG.to_owned()).await;
+                // bn-a8jf: the frames cannot be read, so the hooks of this
+                // relay never run (no hold, `pumps`): say so on the flow.
+                if rec.hooks.is_some() {
+                    rec.tag_once(WS_SKIPPED_TAG.to_owned()).await;
+                }
             }
             Some((
                 Observer::new(WsDirection::ClientToServer, limits.message_cap, extensions),

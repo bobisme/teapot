@@ -739,6 +739,7 @@ impl View {
             action: self.action.clone(),
             // The dispatcher knows which hook ran (`api::on`, bn-39op).
             action_by: None,
+            action_script: None,
             message,
             failed: Vec::new(),
         }
