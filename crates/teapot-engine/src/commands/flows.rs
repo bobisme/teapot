@@ -387,16 +387,11 @@ const fn sort_key(sort: SortBy) -> SortKey {
     }
 }
 
-/// The cursor just after `s` in `sort` order: its key as the store sorts it.
-fn cursor_at(s: &Summary, sort: SortBy) -> Cursor {
-    let signed = |v: Option<u64>| v.and_then(|v| i64::try_from(v).ok()).unwrap_or(-1);
-    let key = match sort {
-        SortBy::Id => i64::try_from(s.id.0).unwrap_or(i64::MAX),
-        SortBy::Time => signed(s.time_ns),
-        SortBy::Size => signed(s.res_size),
-        SortBy::Status => s.status.map_or(-1, i64::from),
-    };
-    Cursor { key, id: s.id }
+const fn store_order(order: Order) -> teapot_store::query::Order {
+    match order {
+        Order::Newest => teapot_store::query::Order::NewestFirst,
+        Order::Oldest => teapot_store::query::Order::OldestFirst,
+    }
 }
 
 /// `teapot flows list ...` with the same filter, sort, order and limit.
@@ -462,10 +457,7 @@ fn list(ctx: &impl ProjectCtx, args: &FlowsListArgs) -> Result<Reply<FlowsListed
     let limit = args.limit as usize;
     let opts = ListOptions {
         sort: sort_key(args.sort),
-        order: match args.order {
-            Order::Newest => teapot_store::query::Order::NewestFirst,
-            Order::Oldest => teapot_store::query::Order::OldestFirst,
-        },
+        order: store_order(args.order),
         after,
         // One more than asked, to know whether there is a next page.
         limit: limit + 1,
@@ -475,7 +467,8 @@ fn list(ctx: &impl ProjectCtx, args: &FlowsListArgs) -> Result<Reply<FlowsListed
     let more = page.flows.len() > limit;
     let next = if more {
         page.flows.truncate(limit);
-        page.flows.last().map(|s| cursor_at(s, args.sort))
+        // The store's key for the row (a flow in flight has its own).
+        page.flows.last().map(|s| s.cursor(opts.sort, opts.order))
     } else if page.scan.stopped.is_some() {
         page.next
     } else {

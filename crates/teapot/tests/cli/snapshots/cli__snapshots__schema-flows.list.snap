@@ -52,7 +52,7 @@ expression: pretty(schema)
           "sort": {
             "$ref": "#/$defs/SortBy",
             "default": "id",
-            "description": "What to order by: `id`, `time`, `size` or `status`."
+            "description": "What to order by: `id`, `time`, `size` or `status` (flows in flight last)."
           }
         },
         "type": "object"

@@ -380,8 +380,20 @@ fn human_units_read_like_the_plan() {
 #[test]
 fn cursors_page_every_row_once_in_every_order() {
     let p = Project::new();
-    for i in 0..23_u16 {
-        p.store(&plain(&format!("/p{i}"), 200 + (i % 4) * 100));
+    let mut live = Vec::new();
+    for i in 0..25_u16 {
+        if i % 4 == 1 || i > 20 {
+            // In flight (bn-16cu): sorted by status or time it comes after
+            // every final flow, and a page that ends on it continues from the
+            // store's key for it, not from its status.
+            live.push(p.store(&flow(Spec {
+                path: format!("/live{i}").as_bytes(),
+                state: FlowState::Live,
+                ..Spec::default()
+            })));
+        } else {
+            p.store(&plain(&format!("/p{i}"), 200 + (i % 4) * 100));
+        }
     }
     for (sort, order) in [
         ("id", "newest"),
@@ -415,10 +427,18 @@ fn cursors_page_every_row_once_in_every_order() {
         let mut sorted = seen.clone();
         sorted.sort_unstable();
         sorted.dedup();
-        assert_eq!(sorted.len(), 23, "{sort} {order}: {seen:?}");
-        assert_eq!(seen.len(), 23, "{sort} {order}: a row came twice: {seen:?}");
-        // 23 rows in pages of 5: the fifth page is the last, and says so.
+        assert_eq!(sorted.len(), 25, "{sort} {order}: {seen:?}");
+        assert_eq!(seen.len(), 25, "{sort} {order}: a row came twice: {seen:?}");
+        // 25 rows in pages of 5: the fifth page is the last, and says so.
         assert_eq!(pages, 5, "{sort} {order}");
+        if sort != "id" {
+            let tail: Vec<u64> = seen[seen.len() - live.len()..].to_vec();
+            let mut want: Vec<u64> = live.iter().map(|id| id.0).collect();
+            if order == "newest" {
+                want.reverse();
+            }
+            assert_eq!(tail, want, "{sort} {order}: in flight last, by id");
+        }
     }
 }
 
