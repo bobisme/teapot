@@ -368,6 +368,10 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
     // bn-6keo: script commands (how a dynamic command is classified).
     // M4 (notes/m4-layout.md): each bone adds its lines directly under its own slot.
     // bn-19mi: jobs stop ("halts originated traffic").
+    (
+        "jobs.stop",
+        "halts originated traffic and only narrows what teapot sends; it changes no pass, scope or what the proxy may reach",
+    ),
     // bn-4rt6: sessions create|use|remove.
     (
         "sessions.create",

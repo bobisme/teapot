@@ -204,7 +204,9 @@ pub const OFFLINE: &[Register<Offline>] = &[
     // M4 (notes/m4-layout.md): each bone adds its lines directly under its own
     // slot; commands that need an engine (crawl, compare, run, verify,
     // capture, check, record) are not registered here.
-    // bn-19mi: jobs list (offline from the store).
+    // bn-19mi: jobs list (offline from the store), jobs stop (`.offline()`: with no engine no job runs).
+    Registry::register::<teapot_api::commands::jobs::JobsList>,
+    Registry::register::<teapot_api::commands::jobs::JobsStop>,
     // bn-ybs6: sitemap show.
     // bn-9y70: params list.
     Registry::register::<teapot_api::commands::params::ParamsList>,
@@ -351,6 +353,8 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     Registry::register::<teapot_api::commands::script_commands::CommandsList>,
     // M4 (notes/m4-layout.md): each bone adds its lines directly under its own slot.
     // bn-19mi: jobs list|stop.
+    Registry::register::<teapot_api::commands::jobs::JobsList>,
+    Registry::register::<teapot_api::commands::jobs::JobsStop>,
     // bn-ybs6: sitemap show.
     // bn-9y70: params list.
     Registry::register::<teapot_api::commands::params::ParamsList>,

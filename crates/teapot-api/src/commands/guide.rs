@@ -666,6 +666,14 @@ pub const TOPICS: &[Topic] = &[
             // bn-3572: the mode guess.
 
             // bn-19mi: jobs list|stop.
+            step(
+                "See what the jobs are doing and how finished ones ended",
+                "teapot jobs list",
+            ),
+            step(
+                "Stop a running job by its id from the list, or every job",
+                "teapot jobs stop --all",
+            ),
         ],
     },
     Topic {

@@ -1,0 +1,91 @@
+---
+source: crates/teapot/tests/cli/jobs.rs
+expression: v
+---
+{
+  "advice": [
+    {
+      "level": "warn",
+      "message": "1 job(s) were left running by an engine that died and are shown as interrupted; the next engine start records that in the store",
+      "type": "engine-crashed"
+    }
+  ],
+  "jobs": [
+    {
+      "blocked": 1,
+      "elapsed_secs": null,
+      "ended": null,
+      "errors": 0,
+      "id": 4,
+      "kind": "crawl",
+      "live": false,
+      "max_requests": 500,
+      "max_time_secs": 600,
+      "reason": "engine-crashed",
+      "refused": 13,
+      "sent": 130,
+      "session": null,
+      "started": "2026-11-20T10:04:00Z",
+      "state": "interrupted",
+      "units": 130,
+      "waiting": 0
+    },
+    {
+      "blocked": 0,
+      "elapsed_secs": 3,
+      "ended": "2026-11-20T10:03:03Z",
+      "errors": 0,
+      "id": 3,
+      "kind": "authz-compare",
+      "live": false,
+      "max_requests": 500,
+      "max_time_secs": 600,
+      "reason": "operator",
+      "refused": 0,
+      "sent": 7,
+      "session": "bob",
+      "started": "2026-11-20T10:03:00Z",
+      "state": "stopped",
+      "units": 7,
+      "waiting": 0
+    },
+    {
+      "blocked": 1,
+      "elapsed_secs": 12,
+      "ended": "2026-11-20T10:02:12Z",
+      "errors": 0,
+      "id": 2,
+      "kind": "macro-run",
+      "live": false,
+      "max_requests": 500,
+      "max_time_secs": 600,
+      "reason": "budget-requests",
+      "refused": 50,
+      "sent": 500,
+      "session": "alice",
+      "started": "2026-11-20T10:02:00Z",
+      "state": "budget",
+      "units": 500,
+      "waiting": 0
+    },
+    {
+      "blocked": 0,
+      "elapsed_secs": 95,
+      "ended": "2026-11-20T10:02:35Z",
+      "errors": 0,
+      "id": 1,
+      "kind": "crawl",
+      "live": false,
+      "max_requests": 500,
+      "max_time_secs": 600,
+      "reason": null,
+      "refused": 4,
+      "sent": 40,
+      "session": null,
+      "started": "2026-11-20T10:01:00Z",
+      "state": "completed",
+      "units": 40,
+      "waiting": 0
+    }
+  ]
+}

@@ -748,6 +748,11 @@ fn real_output_validates_against_the_published_schema() {
     // bn-6keo: script commands.
     seen.case(&lab, &["commands", "list"], &[0]);
     // M4 (notes/m4-layout.md): real-output cases, one slot per bone.
+    // bn-19mi: jobs list|stop (the scratch project has no job: an empty list, a stop of
+    // nothing, and an id no job has).
+    seen.case(&lab, &["jobs", "list"], &[0]);
+    seen.case(&lab, &["jobs", "stop", "--all"], &[0]);
+    seen.case(&lab, &["jobs", "stop", "7"], &[1]);
     // bn-2mm2: macros list|show|remove.
     std::fs::create_dir_all(lab.project.join(".teapot/macros")).expect("macros");
     std::fs::write(
@@ -1216,6 +1221,9 @@ const EXAMPLE_EXITS: &[(&str, i32)] = &[
     // bn-1wd5: scope suggest.
     // bn-6keo: script commands.
     // M4 (notes/m4-layout.md): one slot per bone.
+    // bn-19mi: jobs stop (the scratch project has no job 3).
+    ("teapot jobs stop 3", 1),
+    ("teapot jobs stop 3 --json", 1),
     // bn-2mm2: macros list|show|remove (the scratch project has no macro `checkout`).
     ("teapot macros show checkout", 1),
     ("teapot macros show checkout --json", 1),
@@ -1465,6 +1473,10 @@ const SHOWS_CAPTURED: &[&str] = &[
     // bn-6keo: script commands. (Their help and summaries are script text.)
     "commands.list",
     // M4 (notes/m4-layout.md): one slot per bone.
+    // bn-19mi: jobs list|stop (kinds, sessions and reasons come from store rows; jobs.rs
+    // tests the escaping).
+    "jobs.list",
+    "jobs.stop",
     // bn-2mm2: macros list|show|remove (names and messages come from files a
     // project can bring; macros.rs tests the escaping).
     "macros.list",
@@ -1748,6 +1760,15 @@ const ESCAPE_TESTED_IN: &[(&str, &str)] = &[
         "m3_surface.rs: script_supplied_text_is_escaped_in_text_output_and_intact_in_json",
     ),
     // M4 (notes/m4-layout.md): one slot per bone.
+    // bn-19mi: jobs list|stop.
+    (
+        "jobs.list",
+        "jobs.rs: hostile_kinds_sessions_and_reasons_are_escaped_in_text_and_intact_in_json",
+    ),
+    (
+        "jobs.stop",
+        "jobs.rs: hostile_kinds_sessions_and_reasons_are_escaped_in_text_and_intact_in_json",
+    ),
     // bn-2mm2: macros list|show|remove.
     (
         "macros.list",

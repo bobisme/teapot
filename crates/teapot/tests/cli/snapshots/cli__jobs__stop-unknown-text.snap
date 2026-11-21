@@ -1,0 +1,6 @@
+---
+source: crates/teapot/tests/cli/jobs.rs
+expression: text
+---
+Error: no job 9; the nearest ids are 2, 3, 4 (no-such-job)
+Fix: teapot jobs list --project <project>

@@ -686,6 +686,22 @@ expression: pretty(&listing)
       "summary": "List the commands the running engine's scripts define (t.command)"
     },
     {
+      "command": "jobs list",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "jobs.list",
+      "streaming": false,
+      "summary": "List jobs: what is running, what ended and how"
+    },
+    {
+      "command": "jobs stop",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "jobs.stop",
+      "streaming": false,
+      "summary": "Stop one job, or every job, and wait for it to end"
+    },
+    {
       "command": "params list",
       "destructive": 2,
       "effect": "read-only",

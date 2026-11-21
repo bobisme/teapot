@@ -1,0 +1,10 @@
+---
+source: crates/teapot/tests/cli/jobs.rs
+expression: text
+---
+engine_running  false
+wait_secs       10
+id  kind       state   reason           stopped_now  ended  sent
+2   macro-run  budget  budget-requests  -            ended  500
+Note: no engine is running, and job 2 (macro-run) is not running either: budget (budget-requests) at 2026-11-20T10:02:12Z  teapot jobs list --project <project>
+Next: teapot jobs list --project <project>
