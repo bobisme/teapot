@@ -276,9 +276,18 @@ enum Queued {
 /// The check state's [`OpRunner`] for the lab: counts each start (so the
 /// scenario can wait for the check thread) and queues it to the lab task
 /// that runs it.
+///
+/// Each count is taken after the request is queued to the lab, never
+/// before: the lab never starts an OS thread, so a scenario blocked on a
+/// count holds the virtual clock, and once the count is seen the lab task
+/// that acts on the request is already runnable. Counted first, the
+/// scenario could go on into a virtual sleep while the check thread had not
+/// queued yet, and the lab clock would jump ahead by real-thread timing.
 struct LabRunner {
     tx: UnboundedSender<Queued>,
     started: Mutex<usize>,
+    /// The jobs whose cancel reached the runner, in order.
+    cancelled: Mutex<Vec<JobId>>,
     changed: Condvar,
 }
 
@@ -292,20 +301,40 @@ impl LabRunner {
         drop(guard);
         assert!(!timeout.timed_out(), "only {started} ops started");
     }
+
+    /// Blocks (holding the virtual clock) until the check thread has handed
+    /// `job`'s cancel to the runner, so the lab cancels its region at the
+    /// virtual instant the scenario asked, whatever the OS scheduling.
+    fn wait_cancelled(&self, job: JobId) {
+        let (guard, timeout) = self
+            .changed
+            .wait_timeout_while(self.cancelled.lock().expect("lock"), HANG, |c| {
+                !c.contains(&job)
+            })
+            .expect("lock");
+        drop(guard);
+        assert!(
+            !timeout.timed_out(),
+            "the cancel of job {job} never reached the runner"
+        );
+    }
 }
 
 impl OpRunner for LabRunner {
     fn start(&self, job: JobId, _op: OpId, request: OpRequest, done: CompletionFn) {
-        *self.started.lock().expect("lock") += 1;
-        self.changed.notify_all();
+        // Queued first, then counted (see the type's docs).
         assert!(
             self.tx.send(Queued::Start(job, request, done)).is_ok(),
             "the lab runner has ended"
         );
+        *self.started.lock().expect("lock") += 1;
+        self.changed.notify_all();
     }
 
     fn cancel(&self, job: JobId) {
         let _ = self.tx.send(Queued::Cancel(job));
+        self.cancelled.lock().expect("lock").push(job);
+        self.changed.notify_all();
     }
 }
 
@@ -513,6 +542,7 @@ where
                 let runner = Arc::new(LabRunner {
                     tx,
                     started: Mutex::new(0),
+                    cancelled: Mutex::new(Vec::new()),
                     changed: Condvar::new(),
                 });
                 let host = CheckHost::start(
@@ -962,6 +992,11 @@ fn cancelling_the_job_cuts_every_send_of_the_batch_in_flight() {
         sleep(cx.now(), Duration::from_secs(2)).await;
         let cancelled_at = cx.now().as_nanos();
         ctl.host.cancel(JobId(1));
+        // The cancel crosses the real check thread; the virtual clock is
+        // held until it reaches the runner, so what is measured below is
+        // the engine side alone: region cancelled to sends cut.
+        ctl.runner.wait_cancelled(JobId(1));
+        assert_eq!(cx.now().as_nanos(), cancelled_at, "the clock moved");
         let ended = ctl.wait_ended(&cx, 1).await;
         let results = ctl.results(1);
         ((results, ended, cancelled_at), ctl)

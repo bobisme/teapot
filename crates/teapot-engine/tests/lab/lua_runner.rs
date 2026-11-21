@@ -74,8 +74,6 @@ impl Recording {
 
 impl OpRunner for Recording {
     fn start(&self, job: JobId, op: OpId, request: OpRequest, done: CompletionFn) {
-        *self.started.lock().expect("lock") += 1;
-        self.changed.notify_all();
         let ended = Arc::clone(&self.ended);
         self.inner.start(
             job,
@@ -88,6 +86,11 @@ impl OpRunner for Recording {
                 done(result);
             }),
         );
+        // Counted once queued to the runner (bn-3adi): a scenario blocked
+        // in `wait_started` holds the virtual clock, so counting first let
+        // the clock jump ahead of a start the check thread had not queued.
+        *self.started.lock().expect("lock") += 1;
+        self.changed.notify_all();
     }
 
     fn cancel(&self, job: JobId) {
