@@ -133,6 +133,8 @@ pub struct CommandReg {
     pub mutates: bool,
     /// The declared level (default 2).
     pub level: CommandLevel,
+    /// Whether the script wrote `level` (bn-2e30); false when it is the default.
+    pub level_declared: bool,
     /// The line of the `t.command` call.
     pub line: Option<u32>,
 }

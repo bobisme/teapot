@@ -615,3 +615,103 @@ fn a_toast_at_the_narrowest_width_still_shows_the_whole_reason() {
         }
     }
 }
+
+// ---- bn-2e30: the dialogs, the status line and the trust box speak TUI --------
+
+#[test]
+fn the_confirm_dialog_of_an_undeclared_script_command_says_what_runs_and_the_keys() {
+    let (mut sim, _) = rig(vec![running()], vec![level_two()]);
+    palette_run(&mut sim);
+    assert_eq!(sim.model().overlays().top(), Some("confirm"));
+    let text = sim.screen(LARGE.0, LARGE.1).text();
+    for needle in [
+        "Run `orders dump` (List order IDs seen)?",
+        "This script command did not declare what it changes",
+        "y: Run",
+        "n, Esc or Enter: Cancel",
+    ] {
+        assert!(text.contains(needle), "{needle}: {text}");
+    }
+    for banned in ["--yes", "destructive", "is destructive; confirm"] {
+        assert!(!text.contains(banned), "{banned}: {text}");
+    }
+}
+
+#[test]
+fn a_script_command_that_declared_level_2_says_the_script_declared_it() {
+    let mut declared = level_two();
+    declared["level_declared"] = json!(true);
+    let (mut sim, _) = rig(vec![running()], vec![declared]);
+    palette_run(&mut sim);
+    let text = sim.screen(LARGE.0, LARGE.1).text();
+    assert!(
+        text.contains("Script `orders` declares it destructive."),
+        "{text}"
+    );
+    assert!(!text.contains("--yes"), "{text}");
+    assert!(!text.contains("did not declare"), "{text}");
+}
+
+#[test]
+fn the_status_line_after_a_command_is_a_sentence_and_goes_stale_no_more() {
+    let (mut sim, _) = rig(vec![running()], vec![dump()]);
+    sim.key(Key::char('2'));
+    sim.key(Key::char('r'));
+    assert_eq!(
+        sim.model().shell().status(),
+        Some("scripts reloaded"),
+        "a sentence, never `scripts.reload: done`"
+    );
+    // Gone after the toast lifetime ...
+    sim.model_mut().age_shell(std::time::Duration::from_secs(3));
+    assert_eq!(sim.model().shell().status(), Some("scripts reloaded"));
+    sim.model_mut().age_shell(std::time::Duration::from_secs(2));
+    assert_eq!(sim.model().shell().status(), None);
+    // ... and with the next change of view.
+    sim.key(Key::char('r'));
+    assert_eq!(sim.model().shell().status(), Some("scripts reloaded"));
+    sim.key(Key::char('1'));
+    assert_eq!(sim.model().shell().status(), None);
+}
+
+#[test]
+fn the_trust_box_and_the_detail_name_the_project_only_when_told_to() {
+    let mut odd = untrusted();
+    odd["fix"] = json!("teapot scripts trust probe");
+    // The flag is the CLI's one rule's answer (`teapot::printed::project_flag`,
+    // tested there: the default project gets none, a project the start
+    // directory does not lead to gets one); the TUI adds what it is given.
+    for (project, want, absent) in [
+        (None, "teapot scripts trust probe", "--project"),
+        (
+            Some(" --project '/tmp/my proj'".to_owned()),
+            "teapot scripts trust probe --project '/tmp/my proj'",
+            "default",
+        ),
+    ] {
+        let (mut sim, _) = rig(vec![odd.clone()], vec![]);
+        sim.model().scripts().set_project(project);
+        sim.key(Key::char('2'));
+        let detail = sim.screen(LARGE.0, LARGE.1).text();
+        assert!(detail.contains(want), "{want}: {detail}");
+        assert!(!detail.contains(absent), "{absent}: {detail}");
+        sim.key(Key::char('t'));
+        let boxed = sim.screen(LARGE.0, LARGE.1).text();
+        assert!(boxed.contains(want), "{want}: {boxed}");
+        assert!(!boxed.contains(absent), "{absent}: {boxed}");
+    }
+}
+
+#[test]
+fn a_trust_command_that_names_a_project_already_gets_no_second_flag() {
+    let mut named = untrusted();
+    named["fix"] = json!("teapot scripts trust probe --project /tmp/p");
+    let (mut sim, _) = rig(vec![named], vec![]);
+    sim.model()
+        .scripts()
+        .set_project(Some(" --project /tmp/q".to_owned()));
+    sim.key(Key::char('2'));
+    let text = sim.screen(LARGE.0, LARGE.1).text();
+    assert!(text.contains("trust probe --project /tmp/p"), "{text}");
+    assert!(!text.contains("/tmp/q"), "{text}");
+}

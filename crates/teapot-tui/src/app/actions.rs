@@ -789,6 +789,39 @@ pub fn run_call(app: &App, action: ActionId, call: Call) -> Cmd<Msg> {
     })
 }
 
+/// The question of the confirm dialog for `command` (bn-2e30): what will
+/// run, with the command's own summary, and why it asks, in the TUI's words:
+/// never the CLI's "confirm it with --yes", and "destructive" only for a
+/// command that declares itself so. A script command at level 2 only by
+/// default says it did not declare what it changes.
+pub(crate) fn run_question(app: &App, command: &str) -> String {
+    let words = command.replace('.', " ");
+    let info = app.catalog().get(command).cloned();
+    let summary = info
+        .as_ref()
+        .map(|i| i.spec().summary.trim().trim_end_matches('.').to_owned())
+        .filter(|s| !s.is_empty());
+    let mut text = format!("Run `{words}`");
+    if let Some(summary) = summary {
+        text = format!("{text} ({summary})");
+    }
+    text.push('?');
+    let script = app
+        .scripts()
+        .commands()
+        .into_iter()
+        .find(|c| c.name == command);
+    let why = match script {
+        Some(c) if !c.level_declared => format!(
+            "This script command did not declare what it changes (script `{}`).",
+            c.script
+        ),
+        Some(c) => format!("Script `{}` declares it destructive.", c.script),
+        None => "It is destructive.".to_owned(),
+    };
+    format!("{text} {why}")
+}
+
 /// A command finished. A destructive command that wants a yes is asked
 /// again with a confirm dialog; everything else is kept for the shell
 /// (`App::last_command`) and logged.
@@ -804,7 +837,7 @@ fn on_done(app: &mut App, done: CommandDone) -> Cmd<Msg> {
         && done.call.confirmation == Confirmation::None
     {
         let title = app.keymap.find(done.action).map_or("Confirm", |d| d.help);
-        let question = format!("Run `{}`?", done.call.command);
+        let question = run_question(app, &done.call.command);
         app.confirm(
             Confirm::new(title, question, Msg::ActionConfirmed(done.action))
                 .labels("Run", "Cancel"),

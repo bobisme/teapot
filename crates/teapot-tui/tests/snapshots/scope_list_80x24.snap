@@ -20,5 +20,5 @@
                                                │
                                                │
 
- scope.list: done
+ scope: 2 rules
  q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move

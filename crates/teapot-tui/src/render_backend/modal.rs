@@ -251,6 +251,18 @@ impl<M> Confirm<M> {
         }
     }
 
+    /// The key line: what `y`, `n`, Escape and Enter do.
+    fn key_hint(&self) -> String {
+        if self.yes_focused {
+            format!(
+                "y or Enter: {}   n or Esc: {}",
+                self.yes_label, self.no_label
+            )
+        } else {
+            format!("y: {}   n, Esc or Enter: {}", self.yes_label, self.no_label)
+        }
+    }
+
     fn button_line(&self) -> (Line<'_>, [u16; 2]) {
         let style = |focused: bool| {
             if focused {
@@ -296,6 +308,7 @@ impl<M> Modal<M> for Confirm<M> {
         let longest = message
             .width()
             .max(buttons.width())
+            .max(Line::raw(self.key_hint()).width())
             .max(Span::raw(self.title.as_str()).width() + 2);
         let width = u16::try_from(longest + 4)
             .unwrap_or(u16::MAX)
@@ -303,7 +316,7 @@ impl<M> Modal<M> for Confirm<M> {
         // Message rows: a rough wrap estimate, at least one.
         let inner_width = usize::from(width.saturating_sub(4)).max(1);
         let message_rows = u16::try_from(message.width().div_ceil(inner_width).max(1)).unwrap_or(1);
-        let area = screen.centered(width, message_rows + 5);
+        let area = screen.centered(width, message_rows + 6);
         surface.fill(area, Style::new());
         let inner = surface.panel(area, &self.title, Style::new());
         let body = Rect::new(
@@ -320,6 +333,9 @@ impl<M> Modal<M> for Confirm<M> {
             1,
         );
         surface.line(row, &buttons);
+        // bn-3gnn, bn-2e30: say which key does what, and what Enter takes.
+        let hint = Rect::new(row.x, row.y + 1, row.width, 1);
+        surface.line(hint, &Line::raw(self.key_hint()));
         surface.record_hit(Rect::new(row.x, row.y, widths[0], 1), CONFIRM_BUTTON, 0);
         surface.record_hit(
             Rect::new(row.x + widths[0] + 2, row.y, widths[1], 1),

@@ -5,7 +5,6 @@
                                                │
                                                │
                                                │
-                                               │
   ┌Quit teapot───────────────────────────────────────────────────────────────┐
   │                                                                          │
   │ Active: 1 paused flow. Stop everything (paused flows are forwarded       │
@@ -13,6 +12,7 @@
   │ it is stopped?                                                           │
   │                                                                          │
   │ [ Stop everything ]  [ Leave running ]                                   │
+  │ y: Stop everything   n, Esc or Enter: Leave running                      │
   └──────────────────────────────────────────────────────────────────────────┘
                                                │
                                                │
