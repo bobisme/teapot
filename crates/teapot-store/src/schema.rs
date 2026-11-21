@@ -18,6 +18,8 @@
 //! scripts, [`crate::script_store`]).
 //! Version 6 is `sql/v6_m4.sql` (bn-1d7b: jobs, sessions, the site map,
 //! parameters and authorization results; notes/m4-layout.md).
+//! Version 7 is `sql/v7_m4_origins.sql` (bn-39r3: `sessions.origins`,
+//! `sitemap_nodes.operation`).
 //!
 //! Migrations run only under the engine lock (plan 5.1): see
 //! [`crate::project::ProjectDir::acquire`]. Every connection checks the result
@@ -80,6 +82,12 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 6,
         sql: &[include_str!("../sql/v6_m4.sql")],
+    },
+    // bn-39r3 (lead decision): sessions.origins and sitemap_nodes.operation,
+    // the one v7 file of M4 (tests/schema_v7.rs).
+    Migration {
+        version: 7,
+        sql: &[include_str!("../sql/v7_m4_origins.sql")],
     },
 ];
 

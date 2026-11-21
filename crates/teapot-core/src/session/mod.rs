@@ -1,18 +1,72 @@
 //! The session model (plan 9.3): a named identity.
 //!
-//! `Session { name, jar, headers, login: Option<MacroName>, logged_out:
+//! [`Session`] `{ name, jar, headers, login: Option<MacroName>, logged_out:
 //! Option<LoggedOutRule>, csrf: CsrfState, state: Active | Paused { reason,
-//! evidence: Vec<FlowId> } }`. `anon` is a reserved name: no cookies and no
-//! `Authorization` (bn-wef0 applies it). Sans-io: storage is
-//! `teapot_store::sessions`, the declared part `teapot_store::config::sessions`.
+//! evidence: Vec<FlowId> } }`. `anon` is a reserved name ([`SessionRef::Anon`]):
+//! a pseudo-session with no row, no cookies and no `Authorization` (bn-wef0
+//! applies it). Sans-io: storage is `teapot_store::sessions` (the live part
+//! and credential values, in `project.db`), the declared part (login macro
+//! name, logged-out rule text, extra header names) is
+//! `teapot_store::config::sessions`. A loaded [`Session`] carries both: the
+//! store fills the live fields, the config the declared ones.
+//!
+//! # Secret values
+//!
+//! Cookie values, extra header values, CSRF tokens and credentials are
+//! [`Secret`]s. A `Secret` has a redacting `Debug`, no `Display`, no
+//! `Serialize`, and one accessor, [`Secret::expose_secret`], so a value
+//! reaches a log, an error, an audit row or JSON output only through a
+//! deliberate call that the leak suite (bn-pr9j) can grep for. The error
+//! types here never carry a value.
+//!
+//! # Where credentials may go: origins
+//!
+//! A session's extra headers, its CSRF tokens, and the macro references
+//! `{{secret:<session>.<name>}}` and `{{session.header.<name>}}` are sent
+//! ONLY to a destination that matches one of the session's origins
+//! ([`Session::origins`], at most [`MAX_ORIGINS`] [`OriginPattern`]s of
+//! the form `scheme://host[:port]`, `*.` for subdomains). Every sender asks
+//! one question, `sends_credentials_to(scheme, host, port)`
+//! ([`Session::sends_credentials_to`]),
+//! for the final destination of each request (after rules and edits). The
+//! five places that implement this: the session stage (bn-wef0, extra
+//! headers), the CSRF substitution (bn-1143), the macro runner's reference
+//! resolution (bn-3v8u, with verify bn-1ocx), the login macro (bn-k64x) and
+//! `t.sessions` (bn-1vwh).
+//!
+//! - Cookies follow cookie matching alone (`crate::cookie`), which already
+//!   binds them to their domain and path.
+//! - A session with no origins sends cookies only: its headers, tokens and
+//!   secrets are never sent. A destination outside the origins gets the
+//!   request without them (a macro step that needs a secret is refused);
+//!   the caller says so with the reason word [`ORIGIN_REFUSAL`]
+//!   (`session-origin`).
+//! - `anon` has no origins and sends nothing of a session.
+//!
+//! So a macro file from a cloned repository that names another host cannot
+//! move a session's credentials there.
+//!
+//! # Bounds
+//!
+//! | What | Bound |
+//! |---|---|
+//! | sessions per project (jars per project) | [`MAX_SESSIONS`] |
+//! | session, secret and macro names | [`MAX_NAME_LEN`] bytes of `A-Z a-z 0-9 _ -`, starting with a letter or digit |
+//! | extra headers per session | [`MAX_EXTRA_HEADERS`], values up to [`MAX_HEADER_VALUE_LEN`] |
+//! | CSRF tokens per session | [`MAX_CSRF_TOKENS`], values up to [`MAX_TOKEN_LEN`] |
+//! | credential secrets per session | [`MAX_SECRETS`], values up to [`MAX_SECRET_LEN`] |
+//! | paused evidence | [`MAX_EVIDENCE`] flows, reason up to [`MAX_REASON_LEN`] |
+//! | logged-out rule text | [`MAX_RULE_LEN`] |
+//! | origins per session | [`MAX_ORIGINS`] patterns of up to [`MAX_ORIGIN_LEN`] bytes |
+//! | cookies | `crate::cookie` |
 //!
 //! Owner: bn-39r3 (this file and the types the files below fill in). The
 //! files beside it, each with its own owner:
 //!
 //! | File | What | Bone |
 //! |---|---|---|
-//! | `logged_out.rs` | `LoggedOutRule` (a filter expression over the response) and rule inference from an authenticated and an `anon` response | bn-2pcb |
-//! | `csrf.rs` | token discovery in responses and substitution into requests | bn-1143 |
+//! | `logged_out.rs` | compiling and evaluating [`LoggedOutRule`] (a filter expression over the response) and rule inference from an authenticated and an `anon` response | bn-2pcb |
+//! | `csrf.rs` | token discovery in responses and substitution into requests, kept in [`CsrfState`] | bn-1143 |
 //! | `login.rs` | login recognition (a login request; a response that sets a session cookie or returns a bearer token) | bn-17hn |
 //!
 //! M4, notes/m4-layout.md.
@@ -20,3 +74,829 @@
 pub mod csrf;
 pub mod logged_out;
 pub mod login;
+mod origin;
+
+pub use origin::{MAX_ORIGIN_LEN, OriginError, OriginPattern};
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use time::OffsetDateTime;
+
+use crate::cookie::Jar;
+use crate::flow::FlowId;
+
+/// Most sessions in one project (each has one jar).
+pub const MAX_SESSIONS: usize = 256;
+/// Longest session, secret or macro name, in bytes.
+pub const MAX_NAME_LEN: usize = 64;
+/// Most extra headers per session.
+pub const MAX_EXTRA_HEADERS: usize = 32;
+/// Longest extra header name, in bytes.
+pub const MAX_HEADER_NAME_LEN: usize = 128;
+/// Longest extra header value, in bytes.
+pub const MAX_HEADER_VALUE_LEN: usize = 8 * 1024;
+/// Most CSRF tokens tracked per session.
+pub const MAX_CSRF_TOKENS: usize = 64;
+/// Longest CSRF token name or source, in bytes.
+pub const MAX_TOKEN_NAME_LEN: usize = 256;
+/// Longest CSRF token value, in bytes.
+pub const MAX_TOKEN_LEN: usize = 8 * 1024;
+/// Most credential secrets per session.
+pub const MAX_SECRETS: usize = 64;
+/// Longest credential secret, in bytes.
+pub const MAX_SECRET_LEN: usize = 64 * 1024;
+/// Most evidence flows of a paused session.
+pub const MAX_EVIDENCE: usize = 64;
+/// Longest pause reason, in bytes.
+pub const MAX_REASON_LEN: usize = 1024;
+/// Longest logged-out rule text, in bytes.
+pub const MAX_RULE_LEN: usize = 4096;
+/// Most origin patterns per session.
+pub const MAX_ORIGINS: usize = 16;
+
+/// The reason word a sender gives when it leaves a session's headers,
+/// tokens or secrets off a request (or refuses a step that needs them)
+/// because the destination is outside the session's origins.
+pub const ORIGIN_REFUSAL: &str = "session-origin";
+
+/// The reserved pseudo-session: no cookies, no `Authorization`, no row.
+pub const ANON: &str = "anon";
+
+/// A secret value: a cookie, extra header value, CSRF token or credential.
+///
+/// `Debug` prints no part of it, and it has no `Display` and no
+/// `Serialize`: the value is read only through [`Self::expose_secret`].
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
+pub struct Secret(String);
+
+impl Secret {
+    /// Wraps a value.
+    #[must_use]
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// The value. The one way to read it: every call is a place the value
+    /// can leave, and the leak suite (bn-pr9j) looks for them.
+    #[must_use]
+    pub fn expose_secret(&self) -> &str {
+        &self.0
+    }
+
+    /// Length in bytes (no part of the value).
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// True when empty.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(<redacted>)")
+    }
+}
+
+/// Why a session, or a part of one, was refused. Never carries a secret
+/// value; a name is not secret and is quoted.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SessionError {
+    /// A session, secret or macro name is not valid.
+    #[error("{what} name {name:?} is not valid: {why}")]
+    BadName {
+        /// `session`, `secret` or `macro`.
+        what: &'static str,
+        /// The name, cut to 64 characters.
+        name: String,
+        /// What is wrong.
+        why: &'static str,
+    },
+    /// An extra header name is not an HTTP token, or is one a session may
+    /// not set.
+    #[error("extra header name {name:?} is not allowed: {why}")]
+    BadHeaderName {
+        /// The name, cut to 64 characters.
+        name: String,
+        /// What is wrong.
+        why: &'static str,
+    },
+    /// An extra header value has CR, LF or NUL, or is too long.
+    #[error("the value of extra header {name:?} is not allowed: {why}")]
+    BadHeaderValue {
+        /// The header name.
+        name: String,
+        /// What is wrong.
+        why: &'static str,
+    },
+    /// A count or size bound was exceeded.
+    #[error("{what} is over its bound of {bound}")]
+    TooMany {
+        /// What.
+        what: &'static str,
+        /// The bound.
+        bound: usize,
+    },
+    /// A CSRF token name, source or value is not valid.
+    #[error("CSRF token {name:?} is not valid: {why}")]
+    BadToken {
+        /// The token name, cut to 64 characters.
+        name: String,
+        /// What is wrong.
+        why: &'static str,
+    },
+}
+
+fn cut(name: &str) -> String {
+    name.chars().take(64).collect()
+}
+
+/// Checks a session, secret or macro name: 1 to [`MAX_NAME_LEN`] bytes of
+/// ASCII letters, digits, `_` and `-`, starting with a letter or digit.
+/// Names go into `{{secret:<session>.<name>}}` references, the filter
+/// language (`session:<name>`) and shells, so no dot, space or quote.
+fn check_name(what: &'static str, name: &str) -> Result<(), SessionError> {
+    let bad = |why| SessionError::BadName {
+        what,
+        name: cut(name),
+        why,
+    };
+    if name.is_empty() {
+        return Err(bad("it is empty"));
+    }
+    if name.len() > MAX_NAME_LEN {
+        return Err(bad("it is longer than 64 bytes"));
+    }
+    if !name.as_bytes()[0].is_ascii_alphanumeric() {
+        return Err(bad("it must start with a letter or digit"));
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(bad("it may hold ASCII letters, digits, `_` and `-` only"));
+    }
+    Ok(())
+}
+
+/// The name of a real session. Never `anon` (the pseudo-session,
+/// [`SessionRef::Anon`]) and never `default` (the key `[sessions] default`
+/// of config.toml), compared without case.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SessionName(String);
+
+impl SessionName {
+    /// Checks and wraps a name.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::BadName`] for a reserved or malformed name.
+    pub fn new(name: &str) -> Result<Self, SessionError> {
+        check_name("session", name)?;
+        if name.eq_ignore_ascii_case(ANON) || name.eq_ignore_ascii_case("default") {
+            return Err(SessionError::BadName {
+                what: "session",
+                name: cut(name),
+                why: "`anon` and `default` are reserved",
+            });
+        }
+        Ok(Self(name.to_owned()))
+    }
+
+    /// The name.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SessionName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// What a `--session` argument names: a real session or `anon`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum SessionRef {
+    /// The reserved pseudo-session: strips `Cookie`, `Authorization` and
+    /// the extra header names; has no row.
+    Anon,
+    /// A named session.
+    Named(SessionName),
+}
+
+impl SessionRef {
+    /// Reads `anon` (exactly) or a session name.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::BadName`].
+    pub fn parse(text: &str) -> Result<Self, SessionError> {
+        if text == ANON {
+            Ok(Self::Anon)
+        } else {
+            SessionName::new(text).map(Self::Named)
+        }
+    }
+
+    /// The name as written (`anon` for [`Self::Anon`]).
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Anon => ANON,
+            Self::Named(name) => name.as_str(),
+        }
+    }
+}
+
+/// The name of a credential secret of a session (`password` in
+/// `{{secret:alice.password}}`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SecretName(String);
+
+impl SecretName {
+    /// Checks and wraps a name.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::BadName`].
+    pub fn new(name: &str) -> Result<Self, SessionError> {
+        check_name("secret", name)?;
+        Ok(Self(name.to_owned()))
+    }
+
+    /// The name.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SecretName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The name of the macro a session logs in with (a file under
+/// `.teapot/macros/`, bn-3k9g). Same rules as a session name.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct MacroName(String);
+
+impl MacroName {
+    /// Checks and wraps a name.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::BadName`].
+    pub fn new(name: &str) -> Result<Self, SessionError> {
+        check_name("macro", name)?;
+        Ok(Self(name.to_owned()))
+    }
+
+    /// The name.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for MacroName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A logged-out rule as declared (`[sessions.<name>] logged-out`): the
+/// filter-language text. bn-2pcb (`logged_out.rs`) compiles and evaluates
+/// it; here it is only text with a bound.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoggedOutRule(String);
+
+impl LoggedOutRule {
+    /// Wraps rule text.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::TooMany`] when empty or over [`MAX_RULE_LEN`].
+    pub fn new(text: &str) -> Result<Self, SessionError> {
+        if text.trim().is_empty() || text.len() > MAX_RULE_LEN {
+            return Err(SessionError::TooMany {
+                what: "logged-out rule text (1 byte at least)",
+                bound: MAX_RULE_LEN,
+            });
+        }
+        Ok(Self(text.to_owned()))
+    }
+
+    /// The rule text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Checks an extra header name: an HTTP token (RFC 9110 `tchar`), and not
+/// one the session may not set (`Cookie` is the jar's; the framing and
+/// routing headers are the sender's).
+///
+/// # Errors
+///
+/// [`SessionError::BadHeaderName`].
+pub fn check_header_name(name: &str) -> Result<(), SessionError> {
+    const FORBIDDEN: [&str; 7] = [
+        "cookie",
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "upgrade",
+        "te",
+    ];
+    let bad = |why| SessionError::BadHeaderName {
+        name: cut(name),
+        why,
+    };
+    if name.is_empty() || name.len() > MAX_HEADER_NAME_LEN {
+        return Err(bad("it must be 1 to 128 bytes"));
+    }
+    let tchar = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+    if !name.bytes().all(tchar) {
+        return Err(bad("it is not an HTTP header name"));
+    }
+    if FORBIDDEN.iter().any(|f| name.eq_ignore_ascii_case(f)) {
+        return Err(bad(
+            "Cookie comes from the jar and Host, Content-Length, Transfer-Encoding, Connection, Upgrade and TE from the request",
+        ));
+    }
+    Ok(())
+}
+
+/// An extra header a session adds to every request it sends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtraHeader {
+    name: String,
+    value: Secret,
+}
+
+impl ExtraHeader {
+    /// Checks and builds a header.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::BadHeaderName`] or [`SessionError::BadHeaderValue`]
+    /// (CR, LF or NUL in the value, or longer than [`MAX_HEADER_VALUE_LEN`]).
+    pub fn new(name: &str, value: Secret) -> Result<Self, SessionError> {
+        check_header_name(name)?;
+        let bad = |why| SessionError::BadHeaderValue {
+            name: cut(name),
+            why,
+        };
+        if value.len() > MAX_HEADER_VALUE_LEN {
+            return Err(bad("it is longer than 8 KiB"));
+        }
+        if value
+            .expose_secret()
+            .bytes()
+            .any(|b| matches!(b, b'\r' | b'\n' | 0))
+        {
+            return Err(bad("it has CR, LF or NUL"));
+        }
+        Ok(Self {
+            name: name.to_owned(),
+            value,
+        })
+    }
+
+    /// The header name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The value.
+    #[must_use]
+    pub const fn value(&self) -> &Secret {
+        &self.value
+    }
+}
+
+/// The latest value of one CSRF token and where it was seen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CsrfToken {
+    /// The value.
+    pub value: Secret,
+    /// Where it came from, as bn-1143 describes it (for example
+    /// `form:csrf_token` or `cookie:XSRF-TOKEN`); no value.
+    pub source: String,
+    /// When it was seen.
+    pub seen_at: OffsetDateTime,
+}
+
+/// CSRF tokens of a session: the latest value per token name (bn-1143
+/// discovers and substitutes them, `csrf.rs`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CsrfState {
+    tokens: BTreeMap<String, CsrfToken>,
+}
+
+impl CsrfState {
+    /// No tokens.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            tokens: BTreeMap::new(),
+        }
+    }
+
+    /// The token named `name`.
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<&CsrfToken> {
+        self.tokens.get(name)
+    }
+
+    /// Sets the latest value of `name`, replacing the previous one.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::BadToken`] for an empty or long name or source, a
+    /// value over [`MAX_TOKEN_LEN`]; [`SessionError::TooMany`] for a new
+    /// name past [`MAX_CSRF_TOKENS`].
+    pub fn set(&mut self, name: &str, token: CsrfToken) -> Result<(), SessionError> {
+        let bad = |why| SessionError::BadToken {
+            name: cut(name),
+            why,
+        };
+        if name.is_empty() || name.len() > MAX_TOKEN_NAME_LEN {
+            return Err(bad("the name must be 1 to 256 bytes"));
+        }
+        if token.source.len() > MAX_TOKEN_NAME_LEN {
+            return Err(bad("the source is longer than 256 bytes"));
+        }
+        if token.value.len() > MAX_TOKEN_LEN {
+            return Err(bad("the value is longer than 8 KiB"));
+        }
+        if !self.tokens.contains_key(name) && self.tokens.len() >= MAX_CSRF_TOKENS {
+            return Err(SessionError::TooMany {
+                what: "CSRF tokens per session",
+                bound: MAX_CSRF_TOKENS,
+            });
+        }
+        self.tokens.insert(name.to_owned(), token);
+        Ok(())
+    }
+
+    /// Removes a token; true when it was there.
+    pub fn remove(&mut self, name: &str) -> bool {
+        self.tokens.remove(name).is_some()
+    }
+
+    /// The tokens by name.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &CsrfToken)> {
+        self.tokens.iter().map(|(k, v)| (k.as_str(), v))
+    }
+
+    /// Number of tokens.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.tokens.len()
+    }
+
+    /// True when there are none.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.tokens.is_empty()
+    }
+}
+
+/// Whether a session sends.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum SessionState {
+    /// Sends.
+    #[default]
+    Active,
+    /// Refuses sends (`session-paused`) until resumed: logged out again
+    /// straight after a login (bn-k64x), with the flows that showed it.
+    Paused {
+        /// Why, in words (no secret value).
+        reason: String,
+        /// The flows that showed it.
+        evidence: Vec<FlowId>,
+    },
+}
+
+impl SessionState {
+    /// `active` or `paused`.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Paused { .. } => "paused",
+        }
+    }
+
+    /// A paused state, checked against [`MAX_REASON_LEN`] and
+    /// [`MAX_EVIDENCE`].
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::TooMany`].
+    pub fn paused(reason: &str, evidence: Vec<FlowId>) -> Result<Self, SessionError> {
+        if reason.len() > MAX_REASON_LEN {
+            return Err(SessionError::TooMany {
+                what: "pause reason bytes",
+                bound: MAX_REASON_LEN,
+            });
+        }
+        if evidence.len() > MAX_EVIDENCE {
+            return Err(SessionError::TooMany {
+                what: "pause evidence flows",
+                bound: MAX_EVIDENCE,
+            });
+        }
+        Ok(Self::Paused {
+            reason: reason.to_owned(),
+            evidence,
+        })
+    }
+}
+
+/// A named identity (plan 9.3).
+///
+/// The live fields (`jar`, `headers` values, `origins`, `csrf`, `state`,
+/// `login_generation`, times) are kept in `project.db`; `login` and
+/// `logged_out` are declared in config.toml and filled in by the caller
+/// that loads both.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    /// The name.
+    pub name: SessionName,
+    /// The cookie jar.
+    pub jar: Jar,
+    headers: Vec<ExtraHeader>,
+    origins: Vec<OriginPattern>,
+    /// The login macro (declared).
+    pub login: Option<MacroName>,
+    /// The logged-out rule (declared).
+    pub logged_out: Option<LoggedOutRule>,
+    /// CSRF tokens.
+    pub csrf: CsrfState,
+    /// Active or paused.
+    pub state: SessionState,
+    /// Logins run so far; concurrent senders that see logged-out wait on
+    /// one login per generation (bn-k64x).
+    pub login_generation: u64,
+    /// When the session was created.
+    pub created_at: OffsetDateTime,
+    /// When its live state last changed.
+    pub updated_at: OffsetDateTime,
+    /// When it last sent, if ever.
+    pub last_used_at: Option<OffsetDateTime>,
+}
+
+impl Session {
+    /// A new, empty, active session.
+    #[must_use]
+    pub const fn new(name: SessionName, now: OffsetDateTime) -> Self {
+        Self {
+            name,
+            jar: Jar::new(),
+            headers: Vec::new(),
+            origins: Vec::new(),
+            login: None,
+            logged_out: None,
+            csrf: CsrfState::new(),
+            state: SessionState::Active,
+            login_generation: 0,
+            created_at: now,
+            updated_at: now,
+            last_used_at: None,
+        }
+    }
+
+    /// The extra headers, in the order they are sent.
+    #[must_use]
+    pub fn headers(&self) -> &[ExtraHeader] {
+        &self.headers
+    }
+
+    /// Sets an extra header: replaces the value of a header with the same
+    /// name (ASCII case-insensitive), else appends it.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::TooMany`] past [`MAX_EXTRA_HEADERS`].
+    pub fn set_header(&mut self, header: ExtraHeader) -> Result<(), SessionError> {
+        if let Some(old) = self
+            .headers
+            .iter_mut()
+            .find(|h| h.name.eq_ignore_ascii_case(&header.name))
+        {
+            *old = header;
+            return Ok(());
+        }
+        if self.headers.len() >= MAX_EXTRA_HEADERS {
+            return Err(SessionError::TooMany {
+                what: "extra headers per session",
+                bound: MAX_EXTRA_HEADERS,
+            });
+        }
+        self.headers.push(header);
+        Ok(())
+    }
+
+    /// Removes the extra header `name`; true when it was there.
+    pub fn remove_header(&mut self, name: &str) -> bool {
+        let before = self.headers.len();
+        self.headers.retain(|h| !h.name.eq_ignore_ascii_case(name));
+        before != self.headers.len()
+    }
+
+    /// True when the session refuses sends.
+    #[must_use]
+    pub const fn is_paused(&self) -> bool {
+        matches!(self.state, SessionState::Paused { .. })
+    }
+
+    /// Where the session's headers, tokens and secrets may go (module doc,
+    /// "Where credentials may go"). Empty: nowhere; cookies only.
+    #[must_use]
+    pub fn origins(&self) -> &[OriginPattern] {
+        &self.origins
+    }
+
+    /// Sets the origins; duplicates are folded, order kept.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::TooMany`] past [`MAX_ORIGINS`] distinct patterns.
+    pub fn set_origins(&mut self, origins: Vec<OriginPattern>) -> Result<(), SessionError> {
+        let mut kept: Vec<OriginPattern> = Vec::with_capacity(origins.len().min(MAX_ORIGINS));
+        for origin in origins {
+            if kept.contains(&origin) {
+                continue;
+            }
+            if kept.len() >= MAX_ORIGINS {
+                return Err(SessionError::TooMany {
+                    what: "origins per session",
+                    bound: MAX_ORIGINS,
+                });
+            }
+            kept.push(origin);
+        }
+        self.origins = kept;
+        Ok(())
+    }
+
+    /// The one question every sender asks before it puts this session's
+    /// extra headers, CSRF tokens or `{{secret:...}}` / `{{session.header...}}`
+    /// values on a request to `scheme://host:port` (host as on the wire,
+    /// without the port): true only when an origin matches. Cookies do not
+    /// ask; they follow cookie matching. False for a session with no
+    /// origins; the caller reports [`ORIGIN_REFUSAL`].
+    #[must_use]
+    pub fn sends_credentials_to(&self, scheme: &str, host: &str, port: u16) -> bool {
+        self.origins.iter().any(|o| o.matches(scheme, host, port))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use time::macros::datetime;
+
+    use super::*;
+
+    #[test]
+    fn names() {
+        for good in ["alice", "Admin-2", "u_1", "a"] {
+            assert!(SessionName::new(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            "anon",
+            "ANON",
+            "default",
+            "-x",
+            "_x",
+            "a.b",
+            "a b",
+            "ü",
+            &"x".repeat(65),
+        ] {
+            assert!(SessionName::new(bad).is_err(), "{bad}");
+        }
+        assert_eq!(SessionRef::parse("anon"), Ok(SessionRef::Anon));
+        assert_eq!(SessionRef::parse("alice").expect("ok").as_str(), "alice");
+        assert!(SecretName::new("password").is_ok());
+        assert!(SecretName::new("pass.word").is_err());
+    }
+
+    #[test]
+    fn secrets_never_print() {
+        let marker = "MARKER-7f3a-secret";
+        let mut session = Session::new(
+            SessionName::new("alice").expect("name"),
+            datetime!(2026-01-01 0:00 UTC),
+        );
+        session
+            .set_header(
+                ExtraHeader::new("Authorization", Secret::new(format!("Bearer {marker}")))
+                    .expect("header"),
+            )
+            .expect("set");
+        session
+            .csrf
+            .set(
+                "csrf",
+                CsrfToken {
+                    value: Secret::new(marker),
+                    source: "form:csrf".to_owned(),
+                    seen_at: datetime!(2026-01-01 0:00 UTC),
+                },
+            )
+            .expect("csrf");
+        let request =
+            crate::cookie::CookieRequest::new("https", b"app.example", b"/").expect("request");
+        session
+            .jar
+            .set_cookie(
+                format!("sid={marker}").as_bytes(),
+                &request,
+                datetime!(2026-01-01 0:00 UTC),
+            )
+            .expect("cookie");
+        let shown = format!("{session:?} {session:#?}");
+        assert!(!shown.contains(marker), "{shown}");
+        assert!(shown.contains("Secret(<redacted>)"));
+        // A bad header value is refused without the value in the error.
+        let err =
+            ExtraHeader::new("X-Key", Secret::new(format!("{marker}\r\n"))).expect_err("CRLF");
+        assert!(!err.to_string().contains(marker));
+        assert!(!format!("{err:?}").contains(marker));
+    }
+
+    #[test]
+    fn credentials_go_only_to_the_origins() {
+        let mut s = Session::new(
+            SessionName::new("alice").expect("name"),
+            datetime!(2026-01-01 0:00 UTC),
+        );
+        // No origins: nothing but cookies goes anywhere.
+        assert!(!s.sends_credentials_to("https", "app.example.test", 443));
+        let o = |t: &str| OriginPattern::parse(t).expect(t);
+        s.set_origins(vec![
+            o("https://app.example.test"),
+            o("https://*.api.example.test"),
+            o("https://app.example.test:443"),
+        ])
+        .expect("set");
+        assert_eq!(s.origins().len(), 2, "duplicates folded");
+        assert!(s.sends_credentials_to("https", "App.Example.Test.", 443));
+        assert!(s.sends_credentials_to("https", "v1.api.example.test", 443));
+        assert!(!s.sends_credentials_to("http", "app.example.test", 80));
+        assert!(!s.sends_credentials_to("https", "evil.example", 443));
+        assert!(!s.sends_credentials_to("https", "api.example.test", 443));
+        let many: Vec<_> = (0..=MAX_ORIGINS)
+            .map(|i| o(&format!("https://h{i}.example.test")))
+            .collect();
+        assert!(s.set_origins(many).is_err());
+        assert_eq!(s.origins().len(), 2, "unchanged on error");
+    }
+
+    #[test]
+    fn header_rules_and_bounds() {
+        assert!(check_header_name("Cookie").is_err());
+        assert!(check_header_name("host").is_err());
+        assert!(check_header_name("X Y").is_err());
+        assert!(check_header_name("X-Api-Key").is_ok());
+        let mut session = Session::new(
+            SessionName::new("bob").expect("name"),
+            datetime!(2026-01-01 0:00 UTC),
+        );
+        for i in 0..MAX_EXTRA_HEADERS {
+            session
+                .set_header(ExtraHeader::new(&format!("X-{i}"), Secret::new("v")).expect("h"))
+                .expect("fits");
+        }
+        // Replacing by name (any case) is not a new header.
+        session
+            .set_header(ExtraHeader::new("x-0", Secret::new("w")).expect("h"))
+            .expect("replace");
+        assert!(
+            session
+                .set_header(ExtraHeader::new("X-new", Secret::new("v")).expect("h"))
+                .is_err()
+        );
+        assert!(session.remove_header("X-1"));
+        assert!(SessionState::paused("r", vec![FlowId(1); MAX_EVIDENCE + 1]).is_err());
+        assert!(LoggedOutRule::new("").is_err());
+        assert!(LoggedOutRule::new("status:401").is_ok());
+    }
+}

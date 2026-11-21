@@ -6,9 +6,258 @@
 //! `crate::sessions` (`project.db`). A test writes a marker value through
 //! every session path and finds it nowhere in `config.toml`.
 //!
+//! ```toml
+//! [sessions.alice]
+//! login = "login-alice"            # a macro under .teapot/macros/
+//! logged-out = "status:401 or res.header:location=*/login*"
+//! headers = ["Authorization", "X-Api-Key"]   # names only; values in project.db
+//! ```
+//!
+//! Nothing declared here sends anything by itself: a declared header is
+//! sent only with its value from `project.db`, and only to a destination
+//! inside the session's origins (`sessions.origins`, the rule in
+//! `teapot_core::session`, "Where credentials may go"), like every other
+//! header, token or secret of the session. The login macro named here is
+//! bound by the same rule when it resolves `{{secret:...}}`.
+//!
+//! The section type has no field that could hold a value: a header is a
+//! name, a login is a macro name, and an unknown key is refused. A session
+//! named here with no row in `project.db` has nothing live yet (no cookies,
+//! no header values); a row with no entry here has no login and no
+//! logged-out rule.
+//!
 //! `[sessions] default` (bn-4rt6, `sessions use`): the project default
 //! session for originated sends, visible in `config list`, the TUI header
-//! and every sending command's output; `--session` overrides it.
+//! and every sending command's output; `--session` overrides it. It is a
+//! plain field of [`Sessions`] next to the flattened map of named tables;
+//! `default` is a reserved session name (`teapot_core::session::SessionName`)
+//! so it cannot also be a table.
 //!
 //! Owner: bn-39r3; bn-4rt6 adds `default`. Registered in
 //! `super::SECTIONS` under its slot. M4, notes/m4-layout.md.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use teapot_core::session::{
+    LoggedOutRule, MAX_EXTRA_HEADERS, MAX_SESSIONS, MacroName, Session, SessionError, SessionName,
+    check_header_name,
+};
+
+use super::Applies::AtStart;
+use super::{KeyInfo, Section};
+
+/// What is declared about one session (`[sessions.<name>]`). No values.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Declared {
+    /// The login macro's name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub login: Option<String>,
+    /// The logged-out rule, in the filter language.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logged_out: Option<String>,
+    /// Names of the extra headers the session sends (values in project.db).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<String>,
+}
+
+/// The checked form of [`Declared`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Resolved {
+    /// The login macro.
+    pub login: Option<MacroName>,
+    /// The logged-out rule.
+    pub logged_out: Option<LoggedOutRule>,
+    /// Extra header names.
+    pub headers: Vec<String>,
+}
+
+impl Declared {
+    /// Checks the declaration.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError`] for a bad macro name, an empty or long rule, a bad
+    /// or forbidden header name, a header named twice, or too many.
+    pub fn resolve(&self) -> Result<Resolved, SessionError> {
+        let login = self.login.as_deref().map(MacroName::new).transpose()?;
+        let logged_out = self
+            .logged_out
+            .as_deref()
+            .map(LoggedOutRule::new)
+            .transpose()?;
+        if self.headers.len() > MAX_EXTRA_HEADERS {
+            return Err(SessionError::TooMany {
+                what: "extra header names per session",
+                bound: MAX_EXTRA_HEADERS,
+            });
+        }
+        for (i, name) in self.headers.iter().enumerate() {
+            check_header_name(name)?;
+            if self.headers[..i]
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(name))
+            {
+                return Err(SessionError::BadHeaderName {
+                    name: name.chars().take(64).collect(),
+                    why: "it is listed twice",
+                });
+            }
+        }
+        Ok(Resolved {
+            login,
+            logged_out,
+            headers: self.headers.clone(),
+        })
+    }
+}
+
+/// Section `sessions` as written in `config.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct Sessions {
+    // bn-4rt6: `default: Option<String>` goes here (and its key in KEYS).
+    /// `[sessions.<name>]` tables, by session name.
+    #[serde(flatten)]
+    pub named: BTreeMap<String, Declared>,
+}
+
+impl Section for Sessions {
+    const NAME: &'static str = "sessions";
+    const KEYS: &'static [KeyInfo] = &[
+        KeyInfo::new(
+            "sessions.<name>.login",
+            "string",
+            None,
+            AtStart,
+            "The macro (.teapot/macros/<macro>.toml) that logs the session in; no credential values",
+        ),
+        KeyInfo::new(
+            "sessions.<name>.logged-out",
+            "string",
+            None,
+            AtStart,
+            "A filter expression over the response that means the session is logged out",
+        ),
+        KeyInfo::new(
+            "sessions.<name>.headers",
+            "string-list",
+            Some("[]"),
+            AtStart,
+            "Names of extra headers the session sends; their values are kept in project.db, never here",
+        ),
+    ];
+
+    fn check_range(&self) -> Result<(), String> {
+        self.resolve()
+            .map(drop)
+            .map_err(|e| format!("sessions: {e}"))
+    }
+}
+
+impl Sessions {
+    /// Every declared session, checked.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError`] for a bad or reserved session name, too many
+    /// sessions, or a bad declaration.
+    pub fn resolve(&self) -> Result<BTreeMap<SessionName, Resolved>, SessionError> {
+        if self.named.len() > MAX_SESSIONS {
+            return Err(SessionError::TooMany {
+                what: "sessions per project",
+                bound: MAX_SESSIONS,
+            });
+        }
+        self.named
+            .iter()
+            .map(|(name, declared)| Ok((SessionName::new(name)?, declared.resolve()?)))
+            .collect()
+    }
+
+    /// The declaration of `name`, if any.
+    #[must_use]
+    pub fn get(&self, name: &SessionName) -> Option<&Declared> {
+        self.named.get(name.as_str())
+    }
+
+    /// Fills the declared fields of `session` (login, logged-out rule) from
+    /// its `[sessions.<name>]` table, or clears them when there is none.
+    /// Returns the declared extra header names.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError`] for a bad declaration.
+    pub fn apply_to(&self, session: &mut Session) -> Result<Vec<String>, SessionError> {
+        let resolved = self
+            .get(&session.name)
+            .map(Declared::resolve)
+            .transpose()?
+            .unwrap_or_default();
+        session.login = resolved.login;
+        session.logged_out = resolved.logged_out;
+        Ok(resolved.headers)
+    }
+
+    /// The declaration of `session`: its login macro, rule and extra
+    /// header names (no values), for writing back with
+    /// `Config::set_section`.
+    pub fn declare(&mut self, session: &Session) {
+        let declared = Declared {
+            login: session.login.as_ref().map(|m| m.as_str().to_owned()),
+            logged_out: session.logged_out.as_ref().map(|r| r.as_str().to_owned()),
+            headers: session
+                .headers()
+                .iter()
+                .map(|h| h.name().to_owned())
+                .collect(),
+        };
+        self.named
+            .insert(session.name.as_str().to_owned(), declared);
+    }
+
+    /// Removes the declaration of `name`; true when there was one.
+    pub fn remove(&mut self, name: &SessionName) -> bool {
+        self.named.remove(name.as_str()).is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::config::{Config, SECTIONS};
+
+    #[test]
+    fn parses_named_tables_and_refuses_unknown_keys_and_names() {
+        let text = "[sessions.alice]\nlogin = \"login-alice\"\nlogged-out = \"status:401\"\nheaders = [\"Authorization\"]\n\n[sessions.bob]\n";
+        let config = Config::parse_with(Path::new("c.toml"), text, SECTIONS).expect("valid");
+        let sessions: Sessions = config.section().expect("section");
+        assert_eq!(sessions.named.len(), 2);
+        let resolved = sessions.resolve().expect("resolve");
+        let alice = &resolved[&SessionName::new("alice").expect("name")];
+        assert_eq!(
+            alice.login.as_ref().map(MacroName::as_str),
+            Some("login-alice")
+        );
+        assert_eq!(alice.headers, ["Authorization"]);
+
+        for bad in [
+            "[sessions.alice]\nvalue = \"x\"\n",
+            "[sessions.alice]\nheaders = [\"Cookie\"]\n",
+            "[sessions.alice]\nheaders = [\"X-A\", \"x-a\"]\n",
+            "[sessions.anon]\n",
+            "[sessions.\"a.b\"]\n",
+            "[sessions.alice]\nlogin = \"../etc\"\n",
+            "[sessions.alice]\nheaders = [{ name = \"X\", value = \"secret\" }]\n",
+            "[sessions]\nalice = \"x\"\n",
+        ] {
+            assert!(
+                Config::parse_with(Path::new("c.toml"), bad, SECTIONS).is_err(),
+                "{bad}"
+            );
+        }
+    }
+}
