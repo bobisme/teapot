@@ -547,6 +547,8 @@ fn real_output_validates_against_the_published_schema() {
     seen.case(&lab, &["config", "get", "log.keep-files"], &[0]);
     seen.case(&lab, &["config", "unset", "log.keep-files"], &[0]);
     seen.case(&lab, &["config", "path"], &[0]);
+    seen.case(&lab, &["config", "keys"], &[0]);
+    seen.case(&lab, &["config", "keys", "lua"], &[0]);
     seen.case(&lab, &["config", "reload"], &[0]);
 
     seen.case(&lab, &["projects", "init", &new_project], &[0]);
@@ -1406,6 +1408,7 @@ const NO_CAPTURED: &[(&str, &str)] = &[
     ("config.set", "settings the operator wrote"),
     ("config.unset", "settings the operator wrote"),
     ("config.path", "a path"),
+    ("config.keys", "key metadata written in the code"),
     ("config.reload", "settings the operator wrote"),
     ("projects.init", "paths"),
     ("projects.list", "paths"),

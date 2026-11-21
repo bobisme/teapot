@@ -73,9 +73,10 @@ pub const TOPICS: &[Topic] = &[
             ),
             step("See it", "teapot projects show"),
             step("Every project teapot knows", "teapot projects list"),
+            step("Where the settings live", "teapot config path"),
             step(
-                "Where the settings live, and what can be set",
-                "teapot config path",
+                "Every setting that can be set, with its type, default, range and when a change takes effect (a word or a `*` pattern narrows it)",
+                "teapot config keys",
             ),
             step(
                 "The commands, with their effect and destructive level",
@@ -296,7 +297,11 @@ pub const TOPICS: &[Topic] = &[
                 "teapot flows list noise:none",
             ),
             step(
-                "Class more traffic as noise, or protect a host from it. The [noise] keys, both empty by default (the bundled list applies): `extra` (a list of {host, path, class}, class static, telemetry or browser) and `never` (hosts that are never noise). The engine reads them at start-up, for flows captured from then on",
+                "The [noise] keys, with their types, defaults and when a change takes effect",
+                "teapot config keys noise",
+            ),
+            step(
+                "Class more traffic as noise (`noise.extra`), or protect a host from it (`noise.never`). A change applies to flows captured after the engine restarts",
                 "teapot config set noise.never '[\"analytics.target.example\"]'",
             ),
             step(
@@ -509,7 +514,11 @@ pub const TOPICS: &[Topic] = &[
                 "teapot proxy status --json",
             ),
             step(
-                "The [lua] keys, read when the engine starts, with their defaults: hook-deadline-ms 100 (50 and up), hook-instructions 10000000, memory-mb 256, check-instructions 10000000, check-stuck-after-ms 10000, disable-after-failures 20 (the failures in a row that disable a script). The instruction limit is always on and has a cost: it makes loop-heavy Lua about 2.5 times slower (10 M instructions take about 23 ms, not 9 ms) and adds about 75 ns to each small hook call, and there is no per-script opt-out",
+                "The [lua] limits, with their defaults, ranges and when a change takes effect",
+                "teapot config keys lua",
+            ),
+            step(
+                "Change one (the engine reads it at start). The instruction limit is always on and has a cost: it makes loop-heavy Lua about 2.5 times slower (10 M instructions take about 23 ms, not 9 ms) and adds about 75 ns to each small hook call, and there is no per-script opt-out",
                 "teapot config set lua.disable-after-failures 50",
             ),
             step(

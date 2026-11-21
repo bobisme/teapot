@@ -33,7 +33,8 @@
 use serde::{Deserialize, Serialize};
 use teapot_core::noise::{ExtraSpec, NoiseClass, NoiseError, NoiseRules};
 
-use super::Section;
+use super::Applies::AtStart;
+use super::{KeyInfo, Section};
 
 /// One `extra` entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +62,43 @@ pub struct Noise {
 
 impl Section for Noise {
     const NAME: &'static str = "noise";
+    const KEYS: &'static [KeyInfo] = &[
+        KeyInfo::new(
+            "noise.extra",
+            "table-list",
+            Some("[]"),
+            AtStart,
+            "More traffic to class as noise; the engine reads it at start-up, for flows captured from then on",
+        ),
+        KeyInfo::new(
+            "noise.extra[].host",
+            "string",
+            None,
+            AtStart,
+            "A host (example.com: it and its subdomains) or *.example.com (subdomains only); needs a host or a path",
+        ),
+        KeyInfo::new(
+            "noise.extra[].path",
+            "string",
+            None,
+            AtStart,
+            "A path glob over the path without its query; starts with / or *",
+        ),
+        KeyInfo::new(
+            "noise.extra[].class",
+            "enum:static|telemetry|browser",
+            None,
+            AtStart,
+            "The noise class to give; required",
+        ),
+        KeyInfo::new(
+            "noise.never",
+            "string-list",
+            Some("[]"),
+            AtStart,
+            "Hosts that are never noise, whatever the bundled list or extra says",
+        ),
+    ];
 
     fn check_range(&self) -> Result<(), String> {
         self.resolve().map(drop).map_err(|e| format!("noise: {e}"))

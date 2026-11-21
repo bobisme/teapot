@@ -20,9 +20,9 @@ use std::future::{Future, ready};
 
 use serde_json::{Map, Value as Json};
 use teapot_api::commands::config::{
-    ConfigGet, ConfigGetArgs, ConfigList, ConfigLocation, ConfigPath, ConfigReload, ConfigSet,
-    ConfigSetArgs, ConfigUnset, ConfigUnsetArgs, ReloadResult, Setting, SettingChange,
-    SettingValue,
+    ConfigGet, ConfigGetArgs, ConfigKeyInfo, ConfigKeys, ConfigKeysArgs, ConfigList,
+    ConfigLocation, ConfigPath, ConfigReload, ConfigSet, ConfigSetArgs, ConfigUnset,
+    ConfigUnsetArgs, ReloadResult, Setting, SettingChange, SettingValue,
 };
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, NoArgs, Reply};
 use teapot_store::config::{Config, ConfigError, SECTIONS, SectionEntry};
@@ -62,7 +62,7 @@ const KEY_DEPTH_MAX: usize = 8;
 
 fn bad_key(key: &str, why: &str) -> CommandError {
     CommandError::usage("invalid-key", format!("`{key}` is not a valid key: {why}"))
-        .with_fix("teapot config list")
+        .with_fix("teapot config keys")
 }
 
 /// Splits `key` into its parts.
@@ -169,7 +169,7 @@ fn unknown_field(message: &str) -> Option<&str> {
 fn unknown_key(key: &str, parts: &[String], bad: &str, valid: &[String]) -> CommandError {
     let suggestion = nearest(bad, valid.iter().map(String::as_str));
     let mut message = format!("no setting named `{key}`");
-    let mut fix = "teapot config list".to_owned();
+    let mut fix = "teapot config keys".to_owned();
     if let Some(good) = suggestion {
         let fixed: Vec<&str> = parts
             .iter()
@@ -401,6 +401,66 @@ fn candidates(raw: &str) -> Vec<Value> {
 
 // ---- Commands -----------------------------------------------------------------
 
+/// Whether `text` matches `pattern`, where `*` is any run of characters
+/// (both lower case).
+fn glob(pattern: &str, text: &str) -> bool {
+    let Some((head, rest)) = pattern.split_once('*') else {
+        return pattern == text;
+    };
+    let Some(text) = text.strip_prefix(head) else {
+        return false;
+    };
+    (0..=text.len())
+        .filter(|&i| text.is_char_boundary(i))
+        .any(|i| glob(rest, &text[i..]))
+}
+
+/// `config keys`: the keys of `registry` that match the pattern (a word in
+/// the key, or a `*` glob over the whole key), with no file read.
+fn keys(registry: &[SectionEntry], args: &ConfigKeysArgs) -> Reply<Vec<ConfigKeyInfo>> {
+    let pattern = args
+        .pattern
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_ascii_lowercase);
+    let rows: Vec<ConfigKeyInfo> = registry
+        .iter()
+        .flat_map(SectionEntry::keys)
+        .filter(|info| {
+            pattern.as_deref().is_none_or(|p| {
+                let key = info.key.to_ascii_lowercase();
+                if p.contains('*') {
+                    glob(p, &key)
+                } else {
+                    key.contains(p)
+                }
+            })
+        })
+        .map(|info| ConfigKeyInfo {
+            key: info.key.to_owned(),
+            ty: info.ty.to_owned(),
+            default: info.default.map(str::to_owned),
+            min: info.min,
+            max: info.max,
+            applies: info.applies.as_str().to_owned(),
+            help: info.help.to_owned(),
+            change_with: info.change_with.map(str::to_owned),
+        })
+        .collect();
+    let none = rows.is_empty();
+    let reply = Reply::new(rows);
+    if none {
+        reply.advise(Advice::new(
+            AdviceLevel::Info,
+            "no-match",
+            "no key matches; `teapot config keys` lists every key",
+        ))
+    } else {
+        reply.next("teapot config set <key> <value>")
+    }
+}
+
 /// `config list`.
 fn list(ctx: &impl ProjectCtx) -> Result<Reply<Vec<Setting>>, CommandError> {
     let config = load(ctx, SECTIONS, false)?;
@@ -613,6 +673,14 @@ macro_rules! config_handlers {
                 ready(list(ctx))
             }
         }
+        impl Handler<$ctx> for ConfigKeys {
+            fn run(
+                _ctx: &$ctx,
+                args: ConfigKeysArgs,
+            ) -> impl Future<Output = Result<Reply<Vec<ConfigKeyInfo>>, CommandError>> + Send {
+                ready(Ok(keys(SECTIONS, &args)))
+            }
+        }
         impl Handler<$ctx> for ConfigGet {
             fn run(
                 ctx: &$ctx,
@@ -684,6 +752,72 @@ mod tests {
         value: &str,
     ) -> Result<teapot_api::registry::Envelope, teapot_api::registry::CommandError> {
         call(dir, "config.set", json!({"key": key, "value": value}))
+    }
+
+    fn keys_of(dir: &std::path::Path, args: Value) -> Vec<Value> {
+        let out = call(dir, "config.keys", args).expect("keys");
+        out.value.as_array().expect("rows").clone()
+    }
+
+    #[test]
+    fn keys_lists_every_registered_key_matching_the_pattern() {
+        let (_tmp, dir) = project();
+        let all = keys_of(&dir, json!({}));
+        assert_eq!(all.len(), teapot_store::config::all_keys().count());
+        let row = all
+            .iter()
+            .find(|r| r["key"] == "lua.hook-deadline-ms")
+            .expect("lua row");
+        assert_eq!(
+            row,
+            &json!({
+                "key": "lua.hook-deadline-ms",
+                "type": "integer",
+                "default": "100",
+                "min": 50,
+                "max": 60000,
+                "applies": "at-start",
+                "help": row["help"],
+                "change_with": null,
+            })
+        );
+        let scope = keys_of(&dir, json!({"pattern": "scope[].host"}));
+        assert_eq!(scope[0]["change_with"], "teapot scope add");
+        // A word is matched anywhere in the key, whatever its case.
+        let lua = keys_of(&dir, json!({"pattern": "LUA"}));
+        assert_eq!(lua.len(), 6);
+        assert!(
+            lua.iter()
+                .all(|r| r["key"].as_str().unwrap_or("").starts_with("lua."))
+        );
+        // `*` is a glob over the whole key.
+        let secs = keys_of(&dir, json!({"pattern": "proxy.*-secs"}));
+        assert!(secs.len() >= 7, "{secs:?}");
+        assert!(secs.iter().all(|r| {
+            let key = r["key"].as_str().unwrap_or("");
+            key.starts_with("proxy.") && key.ends_with("-secs")
+        }));
+        // A key with no default says null; a list of tables names its fields.
+        let port = keys_of(&dir, json!({"pattern": "proxy.port"}));
+        assert_eq!(port[0]["default"], Value::Null);
+        assert_eq!(keys_of(&dir, json!({"pattern": "rules[].kind"})).len(), 1);
+        // No match is an empty list with an advice, not an error.
+        let none = call(&dir, "config.keys", json!({"pattern": "zzz"})).expect("keys");
+        assert_eq!(none.value, json!([]));
+        assert!(
+            none.advice.iter().any(|a| a.kind == "no-match"),
+            "{:?}",
+            none.advice
+        );
+    }
+
+    #[test]
+    fn keys_needs_no_project_file() {
+        // Read-only and offline: no `config.toml` is read, so a project
+        // directory that was never initialised still answers.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out = call(&tmp.path().join("none"), "config.keys", json!({}));
+        assert!(out.is_ok(), "{out:?}");
     }
 
     #[test]

@@ -111,6 +111,8 @@ pub const OFFLINE: &[Register<Offline>] = &[
     Registry::register::<teapot_api::commands::config::ConfigUnset>,
     Registry::register::<teapot_api::commands::config::ConfigPath>,
     Registry::register::<teapot_api::commands::config::ConfigReload>,
+    // bn-3pxd: config keys.
+    Registry::register::<teapot_api::commands::config::ConfigKeys>,
     Registry::register::<teapot_api::commands::projects::ProjectsInit>,
     Registry::register::<teapot_api::commands::projects::ProjectsList>,
     Registry::register::<teapot_api::commands::projects::ProjectsShow>,
@@ -215,6 +217,8 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     Registry::register::<teapot_api::commands::config::ConfigUnset>,
     Registry::register::<teapot_api::commands::config::ConfigPath>,
     Registry::register::<teapot_api::commands::config::ConfigReload>,
+    // bn-3pxd: config keys.
+    Registry::register::<teapot_api::commands::config::ConfigKeys>,
     Registry::register::<teapot_api::commands::projects::ProjectsInit>,
     Registry::register::<teapot_api::commands::projects::ProjectsList>,
     Registry::register::<teapot_api::commands::projects::ProjectsShow>,

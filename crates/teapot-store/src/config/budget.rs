@@ -23,7 +23,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::Section;
+use super::Applies::AtStart;
+use super::{KeyInfo, Section};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -47,6 +48,56 @@ pub struct Budget {
 
 impl Section for Budget {
     const NAME: &'static str = "budget";
+    const KEYS: &'static [KeyInfo] = &[
+        KeyInfo::new(
+            "budget.max-store-mib",
+            "integer",
+            Some("20480"),
+            AtStart,
+            "MiB the project store may use at most: database, WAL, index, temporary files and blobs",
+        )
+        .range(MIB_MIN, MIB_MAX),
+        KeyInfo::new(
+            "budget.min-free-mib",
+            "integer",
+            Some("1024"),
+            AtStart,
+            "MiB to leave free on the store's filesystem; capture stops before it has less",
+        )
+        .range(MIB_MIN, MIB_MAX),
+        KeyInfo::new(
+            "budget.warn-percent",
+            "integer",
+            Some("90"),
+            AtStart,
+            "Warn at this percentage of max-store-mib, or at twice min-free-mib free",
+        )
+        .range(50, 99),
+        KeyInfo::new(
+            "budget.check-ms",
+            "integer",
+            Some("5000"),
+            AtStart,
+            "Milliseconds between measurements of disk use and free space",
+        )
+        .range(100, 600_000),
+        KeyInfo::new(
+            "budget.gc-rows",
+            "integer",
+            Some("512"),
+            AtStart,
+            "Unreferenced blobs one collection removes at most",
+        )
+        .range(1, 100_000),
+        KeyInfo::new(
+            "budget.gc-interval-secs",
+            "integer",
+            Some("600"),
+            AtStart,
+            "Seconds between blob collections at most, while capturing",
+        )
+        .range(1, 7 * 86_400),
+    ];
 
     fn check_range(&self) -> Result<(), String> {
         self.resolve().map(drop).map_err(|e| e.to_string())

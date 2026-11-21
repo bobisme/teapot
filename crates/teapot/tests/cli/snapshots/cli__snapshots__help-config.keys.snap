@@ -1,0 +1,59 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+List every config key with its type, default, range and when it takes effect
+
+Usage: teapot config keys [OPTIONS] [PATTERN]
+
+Arguments:
+  [PATTERN]  Only the keys that match: a word that appears in the key (`lua`,
+             `timeout`), or a pattern with `*` for any run of characters
+             (`proxy.*-secs`). Case does not matter. Omit it for every key.
+
+Options:
+  -h, --help  Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Lists what config.toml accepts, whether or not it is set: `config list` shows only what is set. Each row has the key, its type, its default as the TOML text you would write, the least and largest value of an integer, when a change made in config.toml takes effect (`applies`: today always `at-start`, restart the engine), what it does, and `change_with`: the command that changes it in a running engine at once and writes the file, such as `teapot scope add` (empty when there is none). The list is read from the same types the engine loads the file with, so it cannot drift from them. Read-only; works with no engine running.
+
+Examples:
+  # Every key
+  teapot config keys
+
+  # The Lua limits
+  teapot config keys lua
+
+  # Every timeout in seconds
+  teapot config keys 'proxy.*-secs'
+
+  # The same as JSON
+  teapot config keys lua --json
+
+Agent workflow:
+  # Find the key and its range
+  teapot config keys timeout --json
+
+  # Set it
+  teapot config set proxy.idle-timeout-secs 120
+
+  # Check what is set against the defaults
+  teapot config list
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

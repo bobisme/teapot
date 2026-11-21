@@ -26,6 +26,7 @@ Commands:
   teapot clients select          Publish an attached client's selection, for @sel
   teapot commands list           List the commands the running engine's scripts define (t.command)
   teapot config get              Show one setting
+  teapot config keys             List every config key with its type, default, range and when it takes effect
   teapot config list             List the settings in config.toml
   teapot config path             Show where config.toml is
   teapot config reload           Check config.toml after an edit

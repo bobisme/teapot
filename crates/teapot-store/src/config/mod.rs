@@ -13,7 +13,7 @@
 //!
 //! ```
 //! use serde::{Deserialize, Serialize};
-//! use teapot_store::config::Section;
+//! use teapot_store::config::{Applies, KeyInfo, Section};
 //!
 //! /// Section `example`.
 //! #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -25,6 +25,13 @@
 //!
 //! impl Section for Example {
 //!     const NAME: &'static str = "example";
+//!     // Every key, so `teapot config keys` lists it; a test holds this to
+//!     // the struct above.
+//!     const KEYS: &'static [KeyInfo] = &[
+//!         KeyInfo::new("example.listen", "string", None, Applies::AtStart, "Where to listen."),
+//!         KeyInfo::new("example.max-connections", "integer", None, Applies::AtStart, "Most connections.")
+//!             .range(1, 4096),
+//!     ];
 //!
 //!     fn check_range(&self) -> Result<(), String> {
 //!         Ok(()) // nothing here has a range
@@ -96,6 +103,13 @@ pub trait Section: Serialize + DeserializeOwned + Default {
     /// The top-level key.
     const NAME: &'static str;
 
+    /// Every key the section accepts, with type, default, range and when a
+    /// change takes effect (bn-3pxd; `teapot config keys`). It has no
+    /// default, so a section cannot be added without it, and the test
+    /// `every_section_lists_exactly_the_keys_it_accepts` holds it to the
+    /// section's deserializer and ranges.
+    const KEYS: &'static [KeyInfo];
+
     /// Checks the value is inside the ranges its keys allow, by calling the
     /// section's own `resolve()`-style step (the single source of the
     /// ranges). The message names the key and the valid range. It runs on
@@ -112,10 +126,137 @@ pub trait Section: Serialize + DeserializeOwned + Default {
     fn check_range(&self) -> Result<(), String>;
 }
 
-/// A registered section: its name and a check that a value parses as it.
+/// When a change to a key reaches a running engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Applies {
+    /// The engine reads it when it starts; restart it to apply a change.
+    AtStart,
+    /// The engine reads it again at `config reload`. No key uses this yet:
+    /// `config reload` only checks the file today.
+    OnReload,
+    /// A running engine uses the change at once. No key uses this yet: a
+    /// change in `config.toml` (`config set`, `config unset` or a hand edit)
+    /// is read at the next start for every key, and `config set` says
+    /// `restart-to-apply`. What does apply at once is a section's own
+    /// command, named in [`KeyInfo::change_with`].
+    AtOnce,
+}
+
+impl Applies {
+    /// The word in `config keys` output.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AtStart => "at-start",
+            Self::OnReload => "on-reload",
+            Self::AtOnce => "at-once",
+        }
+    }
+}
+
+/// What `config keys` says about one key of a section.
+///
+/// `ty` is one of `integer`, `boolean`, `string`, `path`, `address`,
+/// `string-list`, `table-list`, `map`, or `enum:a|b|c` (the allowed words).
+/// `default` is the TOML text a person would write for the default value, or
+/// `None` when the key has no value of its own when absent (its help says
+/// what happens). `min` and `max` bound an integer, inclusive, in the key's
+/// unit. A key of a list of tables is written `section.list[].key`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyInfo {
+    /// The dotted key.
+    pub key: &'static str,
+    /// The type, as above.
+    pub ty: &'static str,
+    /// The default as TOML text.
+    pub default: Option<&'static str>,
+    /// The least allowed value.
+    pub min: Option<u64>,
+    /// The largest allowed value.
+    pub max: Option<u64>,
+    /// When a change takes effect.
+    pub applies: Applies,
+    /// One line: what the key does, with its unit.
+    pub help: &'static str,
+    /// The command that changes this setting in a running engine at once
+    /// and writes the file, when there is one (read from its handler, which
+    /// both puts the change in force and saves it). `None`: only `config
+    /// set` or a hand edit, which `applies` describes.
+    pub change_with: Option<&'static str>,
+}
+
+impl KeyInfo {
+    /// A key with no range.
+    #[must_use]
+    pub const fn new(
+        key: &'static str,
+        ty: &'static str,
+        default: Option<&'static str>,
+        applies: Applies,
+        help: &'static str,
+    ) -> Self {
+        Self {
+            key,
+            ty,
+            default,
+            min: None,
+            max: None,
+            applies,
+            help,
+            change_with: None,
+        }
+    }
+
+    /// Names the command that changes the key in a running engine at once.
+    #[must_use]
+    pub const fn change_with(mut self, command: &'static str) -> Self {
+        self.change_with = Some(command);
+        self
+    }
+
+    /// Sets the least allowed value.
+    #[must_use]
+    pub const fn min(mut self, min: u64) -> Self {
+        self.min = Some(min);
+        self
+    }
+
+    /// Sets the largest allowed value.
+    #[must_use]
+    pub const fn max(mut self, max: u64) -> Self {
+        self.max = Some(max);
+        self
+    }
+
+    /// Sets both ends of the range.
+    #[must_use]
+    pub const fn range(self, min: u64, max: u64) -> Self {
+        self.min(min).max(max)
+    }
+}
+
+/// `keys` with `command` as `change_with` on each that has none.
+#[must_use]
+pub const fn change_all<const N: usize>(
+    mut keys: [KeyInfo; N],
+    command: &'static str,
+) -> [KeyInfo; N] {
+    let mut i = 0;
+    while i < N {
+        if keys[i].change_with.is_none() {
+            keys[i].change_with = Some(command);
+        }
+        i += 1;
+    }
+    keys
+}
+
+/// A registered section: its name, its keys and a check that a value parses
+/// as it.
 #[derive(Clone, Copy)]
 pub struct SectionEntry {
     name: &'static str,
+    keys: &'static [KeyInfo],
     check: fn(&toml::Value) -> Result<(), String>,
 }
 
@@ -125,6 +266,17 @@ impl SectionEntry {
     pub const fn name(&self) -> &'static str {
         self.name
     }
+
+    /// The section's keys ([`Section::KEYS`]).
+    #[must_use]
+    pub const fn keys(&self) -> &'static [KeyInfo] {
+        self.keys
+    }
+}
+
+/// Every key of every registered section, in registry order.
+pub fn all_keys() -> impl Iterator<Item = &'static KeyInfo> {
+    SECTIONS.iter().flat_map(|s| s.keys.iter())
 }
 
 impl std::fmt::Debug for SectionEntry {
@@ -138,6 +290,7 @@ impl std::fmt::Debug for SectionEntry {
 pub const fn entry<S: Section>() -> SectionEntry {
     SectionEntry {
         name: S::NAME,
+        keys: S::KEYS,
         check: check_value::<S>,
     }
 }
@@ -510,10 +663,30 @@ mod tests {
 
     impl Section for Example {
         const NAME: &'static str = "example";
+        const KEYS: &'static [KeyInfo] = &[
+            KeyInfo::new("example.listen", "string", None, Applies::AtStart, "Listen"),
+            KeyInfo::new(
+                "example.max-connections",
+                "integer",
+                None,
+                Applies::AtStart,
+                "Most connections",
+            )
+            .range(1, 4096),
+            KeyInfo::new(
+                "example.hosts",
+                "string-list",
+                Some("[]"),
+                Applies::AtStart,
+                "Hosts",
+            ),
+        ];
 
         fn check_range(&self) -> Result<(), String> {
             match self.max_connections {
-                Some(0) => Err("example.max-connections must be between 1 and 4096".to_owned()),
+                Some(0 | 4097..) => {
+                    Err("example.max-connections must be between 1 and 4096".to_owned())
+                }
                 _ => Ok(()),
             }
         }
@@ -526,6 +699,13 @@ mod tests {
 
     impl Section for IgnoreList {
         const NAME: &'static str = "ignore-hosts";
+        const KEYS: &'static [KeyInfo] = &[KeyInfo::new(
+            "ignore-hosts",
+            "string-list",
+            Some("[]"),
+            Applies::AtStart,
+            "Hosts",
+        )];
 
         fn check_range(&self) -> Result<(), String> {
             Ok(())
@@ -728,5 +908,352 @@ listen = \"127.0.0.1:8080\"
         // Sections whose ranges need context validate their types only.
         let text = "[pass]\npath = \"../elsewhere.toml\"\n[hosts]\n\"a.test\" = \"10.0.0.1\"\n";
         Config::parse_with(Path::new("c.toml"), text, SECTIONS).expect("valid");
+    }
+
+    // ---- The keys metadata (bn-3pxd) -------------------------------------
+
+    /// A key no section accepts: the probe that makes serde list the fields.
+    const PROBE: &str = "zz-probe-key";
+
+    /// The declared keys of one section as a tree, so a nested key
+    /// (`intercept.rules[].name`) is checked against the fields of the
+    /// nested table.
+    #[derive(Default)]
+    struct Node {
+        children: std::collections::BTreeMap<String, Self>,
+        /// The value is a list of tables.
+        list: bool,
+    }
+
+    fn tree(entry: &SectionEntry) -> Node {
+        let mut root = Node::default();
+        for info in entry.keys {
+            let rest = info.key.strip_prefix(entry.name).expect("key has prefix");
+            let mut node = &mut root;
+            for token in rest.split('.').filter(|t| !t.is_empty()) {
+                if token == "[]" {
+                    node.list = true;
+                    continue;
+                }
+                let (name, list) = token
+                    .strip_suffix("[]")
+                    .map_or((token, false), |name| (name, true));
+                node = node.children.entry(name.to_owned()).or_default();
+                node.list |= list;
+            }
+        }
+        root
+    }
+
+    /// `inner` at `steps`: a field name is a table, `[]` a one-item list.
+    fn wrap(steps: &[String], inner: toml::Value) -> toml::Value {
+        steps.iter().rev().fold(inner, |value, step| {
+            if step == "[]" {
+                toml::Value::Array(vec![value])
+            } else {
+                let mut table = toml::Table::new();
+                table.insert(step.clone(), value);
+                toml::Value::Table(table)
+            }
+        })
+    }
+
+    /// The fields the section's deserializer accepts at `steps`, read from
+    /// serde's own "unknown field, expected" message; `None` when the value
+    /// there is not a struct (a list of strings, a map).
+    fn accepted(entry: &SectionEntry, steps: &[String]) -> Option<Vec<String>> {
+        let mut probe = toml::Table::new();
+        probe.insert(PROBE.to_owned(), toml::Value::Integer(1));
+        let message = (entry.check)(&wrap(steps, toml::Value::Table(probe))).err()?;
+        if !message.contains(&format!("`{PROBE}`")) {
+            return None;
+        }
+        if message.contains("no fields") {
+            return Some(Vec::new());
+        }
+        let (_, rest) = message.split_once("expected")?;
+        Some(
+            rest.split('`')
+                .skip(1)
+                .step_by(2)
+                .map(str::to_owned)
+                .collect(),
+        )
+    }
+
+    fn verify(
+        entry: &SectionEntry,
+        node: &Node,
+        mut steps: Vec<String>,
+        path: &str,
+        out: &mut Vec<String>,
+    ) {
+        if node.list {
+            steps.push("[]".to_owned());
+        }
+        if node.children.is_empty() && !node.list {
+            return;
+        }
+        let Some(fields) = accepted(entry, &steps) else {
+            // Not a struct: the keys are placeholders (`hosts.<name>`).
+            for name in node.children.keys() {
+                if !name.starts_with('<') {
+                    out.push(format!(
+                        "{path}.{name}: the section reads no named fields there (is \
+                         deny_unknown_fields missing?), so the key cannot be checked"
+                    ));
+                }
+            }
+            return;
+        };
+        for field in &fields {
+            if !node.children.contains_key(field) {
+                out.push(format!(
+                    "{path}.{field} is accepted but KEYS does not list it"
+                ));
+            }
+        }
+        for (name, child) in &node.children {
+            if !fields.contains(name) {
+                out.push(format!(
+                    "{path}.{name} is in KEYS but the section does not accept it"
+                ));
+                continue;
+            }
+            let mut next = steps.clone();
+            next.push(name.clone());
+            verify(entry, child, next, &format!("{path}.{name}"), out);
+        }
+    }
+
+    fn toml_value(text: &str) -> toml::Value {
+        let mut table: toml::Table = format!("v = {text}").parse().expect("default is TOML");
+        table.remove("v").expect("v")
+    }
+
+    /// Everything wrong with the keys of `registry`'s sections.
+    fn problems(registry: &[SectionEntry]) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for entry in registry {
+            if entry.keys.is_empty() {
+                out.push(format!("section {} lists no keys", entry.name));
+            }
+            verify(entry, &tree(entry), Vec::new(), entry.name, &mut out);
+            for info in entry.keys {
+                let key = info.key;
+                if !seen.insert(key) {
+                    out.push(format!("{key} is listed twice"));
+                }
+                let own = key == entry.name
+                    || [".", "[]"].iter().any(|sep| {
+                        key.strip_prefix(entry.name)
+                            .is_some_and(|r| r.starts_with(sep))
+                    });
+                if !own {
+                    out.push(format!("{key} is not under section {}", entry.name));
+                }
+                if info.help.trim().is_empty() || info.help.ends_with('.') {
+                    out.push(format!("{key}: help is empty or ends with a full stop"));
+                }
+                let ty_ok = matches!(
+                    info.ty,
+                    "integer"
+                        | "boolean"
+                        | "string"
+                        | "path"
+                        | "address"
+                        | "string-list"
+                        | "table-list"
+                        | "map"
+                ) || info
+                    .ty
+                    .strip_prefix("enum:")
+                    .is_some_and(|w| w.contains('|'));
+                if !ty_ok {
+                    out.push(format!("{key}: unknown type {}", info.ty));
+                }
+                if (info.min.is_some() || info.max.is_some()) && info.ty != "integer" {
+                    out.push(format!("{key}: only an integer has a range"));
+                }
+                if let (Some(min), Some(max)) = (info.min, info.max)
+                    && min > max
+                {
+                    out.push(format!("{key}: min is over max"));
+                }
+                if let Some(default) = info.default
+                    && format!("v = {default}").parse::<toml::Table>().is_err()
+                {
+                    out.push(format!("{key}: default {default} is not TOML"));
+                }
+                check_values(entry, info, &mut out);
+            }
+        }
+        out
+    }
+
+    /// A direct field of a table section (`proxy.port`), or the whole value
+    /// of a list section (`ignore-hosts`): the keys whose default, range and
+    /// words can be tried against the section's own check.
+    fn check_values(entry: &SectionEntry, info: &KeyInfo, out: &mut Vec<String>) {
+        let key = info.key;
+        let value_at = |value: toml::Value| {
+            if key == entry.name {
+                value
+            } else {
+                let field = key
+                    .strip_prefix(entry.name)
+                    .and_then(|r| r.strip_prefix('.'));
+                wrap(&[field.unwrap_or_default().to_owned()], value)
+            }
+        };
+        let direct = key == entry.name
+            || key
+                .strip_prefix(entry.name)
+                .and_then(|r| r.strip_prefix('.'))
+                .is_some_and(|f| !f.contains(['.', '[', '<']));
+        if !direct {
+            return;
+        }
+        let mut expect = |value: toml::Value, ok: bool, what: &str| {
+            let result = (entry.check)(&value_at(value));
+            if result.is_ok() != ok {
+                out.push(format!(
+                    "{key}: {what} should be {} but the section says {result:?}",
+                    if ok { "accepted" } else { "refused" }
+                ));
+            }
+        };
+        if let Some(default) = info.default {
+            expect(toml_value(default), true, &format!("the default {default}"));
+        }
+        if info.ty == "integer" {
+            let int = |n: u64| toml::Value::Integer(i64::try_from(n).expect("fits"));
+            if let Some(min) = info.min {
+                expect(int(min), true, &format!("the minimum {min}"));
+                if min > 0 {
+                    expect(
+                        int(min - 1),
+                        false,
+                        &format!("{}, under the minimum", min - 1),
+                    );
+                }
+            }
+            if let Some(max) = info.max {
+                expect(int(max), true, &format!("the maximum {max}"));
+                expect(
+                    int(max + 1),
+                    false,
+                    &format!("{}, over the maximum", max + 1),
+                );
+            }
+        }
+        if let Some(words) = info.ty.strip_prefix("enum:") {
+            for word in words.split('|') {
+                expect(toml::Value::String(word.to_owned()), true, word);
+            }
+            expect(
+                toml::Value::String("zz-not-a-word".to_owned()),
+                false,
+                "a word that is not listed",
+            );
+        }
+        if info.ty == "boolean" {
+            expect(toml::Value::Boolean(true), true, "true");
+            expect(toml::Value::Boolean(false), true, "false");
+            expect(toml::Value::String("zz".to_owned()), false, "a string");
+        }
+    }
+
+    #[test]
+    fn every_section_lists_exactly_the_keys_it_accepts() {
+        // Walks the real registry: a section added to `SECTIONS` without its
+        // keys, with a key its deserializer does not accept, or with a key
+        // missing, fails here, as does a default, range or word that the
+        // section's own check does not agree with.
+        let found = problems(SECTIONS);
+        assert!(found.is_empty(), "{}", found.join("\n"));
+        assert!(all_keys().count() > 60, "the registry lists its keys");
+    }
+
+    #[test]
+    fn every_key_applies_at_start_while_config_set_says_restart_to_apply() {
+        // `config set`, `config unset` and `config reload` always advise
+        // `restart-to-apply` (crates/teapot-engine/src/commands/config.rs,
+        // `restart_advice`): the engine has no live-reload hook, so no key may
+        // claim more. Change this test together with the first key that the
+        // engine really reloads, and with `restart_advice`.
+        let wrong: Vec<_> = all_keys()
+            .filter(|k| k.applies != Applies::AtStart)
+            .map(|k| k.key)
+            .collect();
+        assert!(wrong.is_empty(), "not at-start: {wrong:?}");
+    }
+
+    /// A section that forgot a key.
+    #[derive(Debug, Default, Serialize, Deserialize)]
+    #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+    struct Lacking {
+        a: Option<u32>,
+        b: Option<u32>,
+    }
+
+    impl Section for Lacking {
+        const NAME: &'static str = "lacking";
+        const KEYS: &'static [KeyInfo] = &[KeyInfo::new(
+            "lacking.a",
+            "integer",
+            None,
+            Applies::AtStart,
+            "One",
+        )];
+
+        fn check_range(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// A section whose metadata lists a key it does not accept and a wrong
+    /// range.
+    #[derive(Debug, Default, Serialize, Deserialize)]
+    #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+    struct Invented {
+        a: Option<u32>,
+    }
+
+    impl Section for Invented {
+        const NAME: &'static str = "invented";
+        const KEYS: &'static [KeyInfo] = &[
+            KeyInfo::new("invented.a", "integer", Some("1"), Applies::AtStart, "One").range(1, 9),
+            KeyInfo::new("invented.c", "boolean", None, Applies::AtStart, "Two"),
+        ];
+
+        fn check_range(&self) -> Result<(), String> {
+            match self.a {
+                Some(10..) => Err("too big".to_owned()),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    #[test]
+    fn the_keys_test_catches_a_missing_a_invented_and_a_wrong_key() {
+        static BAD: &[SectionEntry] = &[entry::<Lacking>(), entry::<Invented>()];
+        let found = problems(BAD).join("\n");
+        assert!(
+            found.contains("lacking.b is accepted but KEYS does not list it"),
+            "{found}"
+        );
+        assert!(
+            found.contains("invented.c is in KEYS but the section does not accept it"),
+            "{found}"
+        );
+        // `min = 1` is wrong too: the section accepts 0, and the test says so.
+        assert!(
+            found.contains("invented.a: 0, under the minimum"),
+            "{found}"
+        );
+        // The worked example's keys are complete.
+        assert!(problems(REGISTRY).is_empty(), "{:?}", problems(REGISTRY));
     }
 }

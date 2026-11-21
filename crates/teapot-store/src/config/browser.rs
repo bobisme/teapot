@@ -32,7 +32,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::Section;
+use super::Applies::AtStart;
+use super::{KeyInfo, Section};
 
 /// Most entries in `browser.args`.
 pub const MAX_ARGS: usize = 64;
@@ -159,6 +160,29 @@ impl Browser {
 
 impl Section for Browser {
     const NAME: &'static str = "browser";
+    const KEYS: &'static [KeyInfo] = &[
+        KeyInfo::new(
+            "browser.path",
+            "path",
+            None,
+            AtStart,
+            "Absolute path of the Chromium-based browser `teapot browser` starts; needs your approval. Unset: the first stock browser found",
+        ),
+        KeyInfo::new(
+            "browser.args",
+            "string-list",
+            Some("[]"),
+            AtStart,
+            "Extra browser switches, each `--name` or `--name=value`, up to 64; sandbox-off and teapot's own switches are refused; needs your approval",
+        ),
+        KeyInfo::new(
+            "browser.refuse-own-traffic",
+            "boolean",
+            Some("true"),
+            AtStart,
+            "Answer the browser's own service calls with a 403 on a session's listener instead of sending them",
+        ),
+    ];
 
     fn check_range(&self) -> Result<(), String> {
         if let Some(path) = &self.path {

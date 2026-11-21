@@ -42,7 +42,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::Section;
+use super::Applies::AtStart;
+use super::{KeyInfo, Section, change_all};
 
 /// Section `scope`: the project's scope. The value is the core type; the
 /// newtype only gives it its place in `config.toml`.
@@ -52,6 +53,49 @@ pub struct Scope(pub teapot_core::scope::Scope);
 
 impl Section for Scope {
     const NAME: &'static str = "scope";
+    // `change_with`: `scope add|remove|clear` (engine/commands/scope.rs `add`,
+    // `remove`, `clear`) save the section and then `put_in_force` it.
+    const KEYS: &'static [KeyInfo] = &change_all(
+        [
+            KeyInfo::new(
+                "scope[].host",
+                "string",
+                None,
+                AtStart,
+                "The host, in canonical form; required",
+            ),
+            KeyInfo::new(
+                "scope[].subdomains",
+                "boolean",
+                Some("false"),
+                AtStart,
+                "Include the subdomains; only on a name of two labels or more",
+            ),
+            KeyInfo::new(
+                "scope[].scheme",
+                "enum:http|https",
+                None,
+                AtStart,
+                "Limit to one scheme; only with port. Unset: any",
+            ),
+            KeyInfo::new(
+                "scope[].port",
+                "integer",
+                None,
+                AtStart,
+                "Limit to one port. Unset: any",
+            )
+            .range(1, 65_535),
+            KeyInfo::new(
+                "scope[].path",
+                "string",
+                Some("\"/*\""),
+                AtStart,
+                "A path glob that starts with /",
+            ),
+        ],
+        "teapot scope add",
+    );
 
     fn check_range(&self) -> Result<(), String> {
         // Every entry and the list were checked when they were read.

@@ -19,11 +19,14 @@ Set up a project and check the installation
 5. Every project teapot knows
    teapot projects list
 
-6. Where the settings live, and what can be set
+6. Where the settings live
    teapot config path
 
-7. The commands, with their effect and destructive level
+7. Every setting that can be set, with its type, default, range and when a change takes effect (a word or a `*` pattern narrows it)
+   teapot config keys
+
+8. The commands, with their effect and destructive level
    teapot schema
 
-8. Any command's own help has examples and an agent workflow
+9. Any command's own help has examples and an agent workflow
    teapot flows list --help

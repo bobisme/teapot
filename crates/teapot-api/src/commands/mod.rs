@@ -83,6 +83,8 @@ pub const ALL: &[Describe] = &[
     CommandInfo::of::<config::ConfigUnset>,
     CommandInfo::of::<config::ConfigPath>,
     CommandInfo::of::<config::ConfigReload>,
+    // bn-3pxd: config keys.
+    CommandInfo::of::<config::ConfigKeys>,
     CommandInfo::of::<projects::ProjectsInit>,
     CommandInfo::of::<projects::ProjectsList>,
     CommandInfo::of::<projects::ProjectsShow>,

@@ -2,12 +2,13 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: help
 ---
-get, list, path, reload, set, unset
+get, keys, list, path, reload, set, unset
 
 Usage: teapot config [OPTIONS] <COMMAND>
 
 Commands:
   get     Show one setting
+  keys    List every config key with its type, default, range and when it takes effect
   list    List the settings in config.toml
   path    Show where config.toml is
   reload  Check config.toml after an edit

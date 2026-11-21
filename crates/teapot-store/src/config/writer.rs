@@ -22,7 +22,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::Section;
+use super::Applies::AtStart;
+use super::{KeyInfo, Section};
 
 /// Section `writer` as written in `config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +48,64 @@ pub struct Writer {
 
 impl Section for Writer {
     const NAME: &'static str = "writer";
+    const KEYS: &'static [KeyInfo] = &[
+        KeyInfo::new(
+            "writer.queue-records",
+            "integer",
+            Some("10000"),
+            AtStart,
+            "Records the writer queue holds before senders wait",
+        )
+        .min(1),
+        KeyInfo::new(
+            "writer.queue-bytes",
+            "integer",
+            Some("67108864"),
+            AtStart,
+            "Payload bytes the queued records may hold before senders wait",
+        )
+        .min(1024),
+        KeyInfo::new(
+            "writer.batch-records",
+            "integer",
+            Some("500"),
+            AtStart,
+            "Records per transaction at most",
+        )
+        .min(1),
+        KeyInfo::new(
+            "writer.batch-ms",
+            "integer",
+            Some("50"),
+            AtStart,
+            "Milliseconds a record waits at most for its commit",
+        )
+        .min(1),
+        KeyInfo::new(
+            "writer.checkpoint-ms",
+            "integer",
+            Some("1000"),
+            AtStart,
+            "Milliseconds between passive WAL checkpoints",
+        )
+        .min(10),
+        KeyInfo::new(
+            "writer.wal-checkpoint-kib",
+            "integer",
+            Some("16384"),
+            AtStart,
+            "WAL size in KiB past which the writer restarts the WAL between two transactions",
+        )
+        .min(64),
+        KeyInfo::new(
+            "writer.stall-secs",
+            "integer",
+            Some("30"),
+            AtStart,
+            "Seconds the writer may be unable to commit before it fails",
+        )
+        .min(1),
+    ];
 
     fn check_range(&self) -> Result<(), String> {
         self.resolve().map(drop).map_err(|e| e.to_string())
