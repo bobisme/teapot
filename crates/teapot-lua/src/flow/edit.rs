@@ -262,6 +262,10 @@ pub enum EditError {
         /// Its `body_state`.
         state: &'static str,
     },
+    /// A headers hook: the body has not been read, so it cannot be set
+    /// ([`crate::error::BODY_NOT_READ`], bn-s57n).
+    #[error("{0}")]
+    NotRead(String),
     /// The value is not one the message can carry.
     #[error("{api}: {why}")]
     Invalid {
@@ -285,6 +289,10 @@ pub struct View {
     received: Rc<FlowSnapshot>,
     current: Rc<FlowSnapshot>,
     access: Access,
+    /// A headers hook (`request_headers`, `response_headers`): the body has
+    /// not been read, `flow:stream()` works and `flow:intercept()` does not
+    /// (bn-s57n).
+    headers: bool,
     /// An explicit destination (host, port, scheme, URL edit).
     destination: Option<Destination>,
     log: Vec<Edit>,
@@ -302,12 +310,28 @@ impl View {
             current: Rc::clone(&received),
             received,
             access,
+            headers: false,
             destination: None,
             log: Vec::new(),
             tags: Vec::new(),
             note: None,
             action: None,
         }
+    }
+
+    /// The same view for a headers hook (bn-s57n): `flow:stream()` may be
+    /// called, `flow:intercept()` may not (the intercept queue holds whole
+    /// messages, which a headers hook does not have).
+    #[must_use]
+    pub const fn in_headers_phase(mut self) -> Self {
+        self.headers = true;
+        self
+    }
+
+    /// True for a headers hook's view ([`View::in_headers_phase`]).
+    #[must_use]
+    pub const fn headers_phase(&self) -> bool {
+        self.headers
     }
 
     /// The working copy as it stands (the received snapshot until the first
@@ -446,8 +470,21 @@ impl View {
                         hook: self.access.hook(),
                     });
                 }
-                if let FlowAction::Respond(out) = action {
-                    check_response(&api, out)?;
+                match action {
+                    FlowAction::Respond(out) => check_response(&api, out)?,
+                    FlowAction::Stream if !self.headers => {
+                        return Err(invalid(
+                            api,
+                            "only a request_headers or response_headers hook can stream a body; here the body is already read",
+                        ));
+                    }
+                    FlowAction::Intercept if self.headers => {
+                        return Err(invalid(
+                            api,
+                            "the intercept queue holds whole messages: call it from a request or response hook, not a headers hook",
+                        ));
+                    }
+                    _ => {}
                 }
             }
             Edit::SetHeader { name, value, .. } | Edit::AddHeader { name, value, .. } => {
@@ -463,6 +500,12 @@ impl View {
             Edit::Reason(reason) => check_value(&api, "reason", reason)?,
             Edit::Body { side, .. } => {
                 let state = self.body_state(*side);
+                if matches!(state, BodyState::NotRead) {
+                    return Err(EditError::NotRead(crate::error::body_not_read(
+                        &api,
+                        *side == Side::Response,
+                    )));
+                }
                 if !matches!(state, BodyState::Buffered { .. } | BodyState::None) {
                     return Err(EditError::BodyUnavailable {
                         api,
@@ -835,6 +878,31 @@ pub fn hook_flow_object(
     })
 }
 
+/// A flow object for a hook of `event`: [`Access::of`] it, and for a
+/// headers hook the headers-phase rules ([`View::in_headers_phase`]).
+///
+/// # Errors
+///
+/// Only when Lua cannot allocate the userdata (the memory limit).
+pub fn hook_flow_object_for(
+    lua: &Lua,
+    snapshot: FlowSnapshot,
+    event: HookEvent,
+) -> mlua::Result<AnyUserData> {
+    let view = View::new(snapshot, Access::of(event));
+    let view = if matches!(
+        event,
+        HookEvent::RequestHeaders | HookEvent::ResponseHeaders
+    ) {
+        view.in_headers_phase()
+    } else {
+        view
+    };
+    lua.create_userdata(FlowObject {
+        view: Rc::new(RefCell::new(view)),
+    })
+}
+
 /// What the hooks changed in `flow` so far (a value made by
 /// [`hook_flow_object`]). Read it after each hook to keep the edits of the
 /// hooks before a failing one (`HookOutcome::Failed::partial`).
@@ -904,6 +972,10 @@ pub(super) fn flow_methods<M: UserDataMethods<FlowObject>>(methods: &mut M) {
     });
     methods.add_method("intercept", |_, this, ()| {
         apply(&this.view, Edit::Action(FlowAction::Intercept))
+    });
+    // bn-s57n: in a headers hook, stream the body instead of buffering it.
+    methods.add_method("stream", |_, this, ()| {
+        apply(&this.view, Edit::Action(FlowAction::Stream))
     });
     methods.add_method("respond", |_, this, spec: Option<Table>| {
         let timing = this.view.borrow().current.flow.request.timing.clone();
@@ -1987,7 +2059,7 @@ mod tests {
 
     #[test]
     fn a_body_that_is_not_buffered_cannot_be_set() {
-        for state in [BodyState::NotRead, BodyState::Streamed, BodyState::TooLarge] {
+        for state in [BodyState::Streamed, BodyState::TooLarge] {
             let mut snap = snapshot();
             snap.request_body = state;
             let (lua, _flow) = hook(Access::Request, snap);
@@ -1998,6 +2070,19 @@ mod tests {
                 .to_string();
             assert!(e.contains("the body cannot be set: it is"), "{e}");
         }
+        // A headers hook: not read yet (bn-s57n), the documented text.
+        let mut snap = snapshot();
+        snap.request_body = BodyState::NotRead;
+        let (lua, _flow) = hook(Access::Request, snap);
+        let e = lua
+            .load("flow.request:set_body('x')")
+            .exec()
+            .expect_err("refused")
+            .to_string();
+        assert!(
+            e.contains(&crate::error::body_not_read("flow.request:set_body", false)),
+            "{e}"
+        );
         // No body section: one can be added.
         let mut snap = snapshot();
         snap.request_body = BodyState::None;
@@ -2026,6 +2111,81 @@ mod tests {
             .expect("edit");
         let out = change_of(&flow).expect("change").request.expect("change");
         assert_eq!(out.body, None, "not read: the engine keeps the body it has");
+    }
+
+    fn headers_hook(event: HookEvent, snap: FlowSnapshot) -> (Lua, AnyUserData) {
+        let lua = Lua::new();
+        let flow = hook_flow_object_for(&lua, snap, event).expect("flow");
+        lua.globals().set("flow", flow.clone()).expect("flow");
+        (lua, flow)
+    }
+
+    #[test]
+    fn stream_is_a_headers_hook_action_and_intercept_is_not() {
+        // bn-s57n: a headers hook may stream; the last action wins.
+        for event in [HookEvent::RequestHeaders, HookEvent::ResponseHeaders] {
+            let (lua, flow) = headers_hook(event, snapshot());
+            lua.load("flow:stream()").exec().expect("stream");
+            assert_eq!(
+                change_of(&flow).expect("change").action,
+                Some(FlowAction::Stream)
+            );
+            let e = lua
+                .load("flow:intercept()")
+                .exec()
+                .expect_err("refused")
+                .to_string();
+            assert!(
+                e.contains("flow:intercept: the intercept queue holds whole messages"),
+                "{e}"
+            );
+            assert_eq!(
+                change_of(&flow).expect("change").action,
+                Some(FlowAction::Stream),
+                "a refused action changes nothing"
+            );
+            lua.load("flow:drop()").exec().expect("drop");
+            assert_eq!(
+                change_of(&flow).expect("change").action,
+                Some(FlowAction::Drop)
+            );
+        }
+        for event in [HookEvent::Request, HookEvent::Response] {
+            let (lua, flow) = headers_hook(event, snapshot());
+            let e = lua
+                .load("flow:stream()")
+                .exec()
+                .expect_err("refused")
+                .to_string();
+            assert!(
+                e.contains("flow:stream: only a request_headers or response_headers hook"),
+                "{e}"
+            );
+            assert!(change_of(&flow).expect("change").is_empty());
+        }
+        // Read-only and notification flows refuse it as every action.
+        let (lua, _flow) = headers_hook(HookEvent::FlowError, snapshot());
+        let e = lua
+            .load("flow:stream()")
+            .exec()
+            .expect_err("refused")
+            .to_string();
+        assert!(e.contains("read-only"), "{e}");
+    }
+
+    #[test]
+    fn a_headers_hook_edit_is_a_change_without_a_body() {
+        let mut snap = snapshot();
+        snap.request_body = BodyState::NotRead;
+        let (lua, flow) = headers_hook(HookEvent::RequestHeaders, snap);
+        lua.load("flow.request.headers:set('X-H', '1'); flow:stream()")
+            .exec()
+            .expect("edit");
+        let change = change_of(&flow).expect("change");
+        let out = change.request.expect("request");
+        assert_eq!(out.request.headers.get(b"x-h"), Some(&b"1"[..]));
+        assert_eq!(out.body, None, "the engine keeps the body");
+        assert_eq!(change.action, Some(FlowAction::Stream));
     }
 
     #[test]
@@ -2234,9 +2394,6 @@ mod tests {
         assert!(rows.len() >= 16, "{}", rows.len());
         let (lua, _flow) = hook(Access::Request, snapshot());
         for row in rows {
-            if row.name == "flow:stream" {
-                continue; // bn-s57n
-            }
             let (object, member) = row.name.rsplit_once(':').expect("a method");
             let ok: bool = lua
                 .load(format!(

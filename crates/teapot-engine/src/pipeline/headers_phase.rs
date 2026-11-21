@@ -37,7 +37,7 @@ use teapot_core::flow::{
 };
 use teapot_core::names::canonical::{NameError, WireHost, canonicalize_authority};
 
-use super::stage::{RequestEdit, ResponseEdit, StageOutcome, Stages};
+use super::stage::{RequestEdit, ResponseEdit, SentBody, StageOutcome, Stages};
 
 /// Default buffer limit: a body declared or grown past this is streamed.
 pub const DEFAULT_BUFFER_LIMIT: u64 = 8 * 1024 * 1024;
@@ -305,62 +305,67 @@ fn parse_port(digits: &[u8]) -> Result<u16, NoDestination> {
         .ok_or(NoDestination::BadPort)
 }
 
-/// Runs the request headers hooks in order on the working request. Returns
-/// the first outcome that is not `Continue` (or `Continue`) and whether a
+/// Runs the request headers hooks in order on the working request, from the
+/// stage at `from` (0 for all; after a hook call, the one after the Lua
+/// stage, bn-s57n). Returns the first outcome that is not `Continue` and the
+/// position of the stage that gave it, or `Continue`; `stream` is set when a
 /// hook asked for streaming.
 pub(crate) fn run_request_headers(
     stages: &Stages,
+    from: usize,
     request: &mut Request,
-    destination: &mut Destination,
+    (destination, original): (&mut Destination, &Destination),
     tags: &mut Vec<String>,
+    stream: &mut bool,
     facts: &ConnectionFacts,
-) -> (StageOutcome, bool) {
-    let mut stream = false;
-    let original = destination.clone();
-    for stage in stages.request_order() {
+) -> (StageOutcome, usize) {
+    for (at, stage) in stages.request_order().enumerate().skip(from) {
         let mut edit = RequestEdit {
             request,
             body: None,
             destination,
-            original: &original,
+            original,
             tags,
-            stream: Some(&mut stream),
+            stream: Some(stream),
             facts,
         };
         let outcome = stage.request_headers(&mut edit);
         if outcome != StageOutcome::Continue {
-            return (outcome, stream);
+            return (outcome, at);
         }
     }
-    (StageOutcome::Continue, stream)
+    (StageOutcome::Continue, 0)
 }
 
-/// Runs the response headers hooks in order. As [`run_request_headers`].
+/// Runs the response headers hooks in order. As [`run_request_headers`];
+/// `request_body` is the request body as it was sent (a response headers
+/// hook reads it, bn-s57n).
 pub(crate) fn run_response_headers(
     stages: &Stages,
+    from: usize,
     request: &Request,
     response: &mut Response,
     tags: &mut Vec<String>,
-    (facts, destination): (&ConnectionFacts, Option<&Destination>),
-) -> (StageOutcome, bool) {
-    let mut stream = false;
-    for stage in stages.response_order() {
+    stream: &mut bool,
+    (facts, destination, request_body): (&ConnectionFacts, Option<&Destination>, SentBody<'_>),
+) -> (StageOutcome, usize) {
+    for (at, stage) in stages.response_order().enumerate().skip(from) {
         let mut edit = ResponseEdit {
             request,
-            request_body: super::stage::SentBody::NotHeld,
+            request_body,
             response,
             body: None,
             tags,
-            stream: Some(&mut stream),
+            stream: Some(stream),
             facts,
             destination,
         };
         let outcome = stage.response_headers(&mut edit);
         if outcome != StageOutcome::Continue {
-            return (outcome, stream);
+            return (outcome, at);
         }
     }
-    (StageOutcome::Continue, stream)
+    (StageOutcome::Continue, 0)
 }
 
 #[cfg(test)]

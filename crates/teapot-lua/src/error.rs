@@ -27,6 +27,30 @@ pub const NOT_AVAILABLE: &str = "$api is not available in this version of teapot
 /// script's top level (plan 8; bn-1qnr).
 pub const OUTSIDE_COROUTINE: &str = "$api must be called inside a command (t.command) or a job; it cannot run at a script's top level";
 
+/// The text a body reader raises in a headers hook (bn-s57n).
+///
+/// A `request_headers` or `response_headers` hook runs before the body is
+/// read, so there is nothing to read. `$api` is the reader (`flow.request.body`),
+/// `$hook` the headers hook and `$body` the body hook that sees the body.
+///
+/// Catchable with `pcall`; tests compare against [`body_not_read`].
+pub const BODY_NOT_READ: &str = "$api: body not read yet: a $hook hook runs before the body arrives; read it in a $body hook (t.on(\"$body\", ...)), or check body_state";
+
+/// [`BODY_NOT_READ`] for `api` on the request (`response == false`) or the
+/// response.
+#[must_use]
+pub fn body_not_read(api: &str, response: bool) -> String {
+    let (hook, body) = if response {
+        ("response_headers", "response")
+    } else {
+        ("request_headers", "request")
+    };
+    BODY_NOT_READ
+        .replace("$api", api)
+        .replace("$hook", hook)
+        .replace("$body", body)
+}
+
 /// [`NOT_IN_HOOK`] for `api` (`"t.http.send"`).
 #[must_use]
 pub fn not_in_hook(api: &str) -> String {

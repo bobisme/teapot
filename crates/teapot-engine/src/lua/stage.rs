@@ -12,6 +12,23 @@
 //! [`BUSY_TAG`], [`STOPPED_TAG`] with the script's name). A streamed body
 //! skips the body hooks and the flow says so ([`SKIPPED_TAG`]).
 //!
+//! # The headers phase (bn-s57n)
+//!
+//! `request_headers` and `response_headers` hooks run as soon as the head is
+//! parsed, before the body is read, through the same call, wait and reply
+//! as the body hooks: one hook thread, the same deadline, instruction and
+//! memory limits, and the same fail-open outcomes and tags. The snapshot's
+//! own body is [`BodyState::NotRead`] (every body reader raises
+//! `teapot_lua::error::BODY_NOT_READ` there; a response headers hook still
+//! reads the request body as sent). A header edit goes through the same
+//! [`RequestEdit`] handle, so the driver compares it with the request as
+//! received and the gate judges the final request exactly as for a body
+//! edit. `flow:stream()` asks the driver to stream the body
+//! ([`RequestEdit::stream_body`]): the body hooks do not run, and the flow
+//! is tagged [`STREAMED_TAG`] with the script's name, plus the driver's
+//! `body-stages-skipped` and [`SKIPPED_TAG`] when a body stage wanted the
+//! body. `flow:intercept()` raises in a headers hook.
+//!
 //! # The wait
 //!
 //! `pipeline::stage::Stage` methods are synchronous, and a hook reply is
@@ -45,8 +62,8 @@
 //! A failed call keeps the edits of the hooks before the failing one
 //! (`HookOutcome::Failed::partial`).
 //!
-//! Owner: bn-39op (body phase, this file). bn-s57n adds the headers phase
-//! (`request_headers`, `response_headers`, `flow:stream()`) here.
+//! Owner: bn-39op (body phase, this file); bn-s57n (the headers phase:
+//! `request_headers`, `response_headers`, `flow:stream()`).
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -66,7 +83,7 @@ use teapot_core::noise::NoiseSource;
 use teapot_lua::Limits;
 use teapot_lua::api::on::HookTable;
 use teapot_lua::handoff::{
-    BodyState, FlowChange, FlowSnapshot, HookEvent, HookOutcome, HookRef, HookReply,
+    BodyState, FlowAction, FlowChange, FlowSnapshot, HookEvent, HookOutcome, HookRef, HookReply,
 };
 
 use super::call::{HookCaller, HookRequest};
@@ -92,6 +109,10 @@ pub const INTERCEPT_OFF_TAG: &str = "script-intercept-off";
 /// Tag of a flow whose body was streamed although a body hook matched its
 /// head: the hook did not run (plan 6.5).
 pub const SKIPPED_TAG: &str = "script-skipped";
+
+/// Tag prefix of a flow whose headers hook asked for its body to be
+/// streamed (`flow:stream()`, bn-s57n): `script-streamed:<name>`.
+pub const STREAMED_TAG: &str = "script-streamed";
 
 /// A boxed hook-call future.
 pub type HookFuture<'a> = Pin<Box<dyn Future<Output = HookReply> + Send + 'a>>;
@@ -278,7 +299,7 @@ impl LuaStage {
         put_back: impl FnOnce(Option<Vec<u8>>),
     ) -> StageOutcome {
         self.snapshots.fetch_add(1, Ordering::Relaxed);
-        let response = event == HookEvent::Response;
+        let response = matches!(event, HookEvent::Response | HookEvent::ResponseHeaders);
         let plan = match set.table.plan_or_back(event, snapshot) {
             Ok(plan) => plan,
             Err(snapshot) => {
@@ -328,6 +349,25 @@ impl Stage for LuaStage {
 
     fn wants_response_body(&self) -> bool {
         self.scripts.current().table.wants(HookEvent::Response)
+    }
+
+    fn request_headers(&self, edit: &mut RequestEdit<'_>) -> StageOutcome {
+        let set = self.scripts.current();
+        if !set.table.wants(HookEvent::RequestHeaders) {
+            return StageOutcome::Continue;
+        }
+        let snapshot = self.request_snapshot(edit, BodyState::NotRead);
+        // No body is held in a headers phase: nothing to put back.
+        self.plan(set, HookEvent::RequestHeaders, snapshot, |_| {})
+    }
+
+    fn response_headers(&self, edit: &mut ResponseEdit<'_>) -> StageOutcome {
+        let set = self.scripts.current();
+        if !set.table.wants(HookEvent::ResponseHeaders) {
+            return StageOutcome::Continue;
+        }
+        let snapshot = self.response_snapshot(edit, BodyState::NotRead);
+        self.plan(set, HookEvent::ResponseHeaders, snapshot, |_| {})
     }
 
     fn request_body(&self, edit: &mut RequestEdit<'_>) -> StageOutcome {
@@ -551,19 +591,29 @@ pub struct Resumed {
 }
 
 impl HookResume {
-    /// Applies a `request` hook call's reply to the working request.
+    /// Applies a `request` or `request_headers` hook call's reply to the
+    /// working request.
     pub fn on_request(&self, reply: HookReply, edit: &mut RequestEdit<'_>) -> Resumed {
         let change = self.change(reply, |tag| edit.tag(tag));
         let by = self.by(&change);
+        let streams = matches!(change.action, Some(FlowAction::Stream));
         let applied = change::apply_request(change, edit, by.as_ref());
+        if streams && edit.stream_asked() {
+            edit.tag(&streamed_tag(by.as_ref()));
+        }
         self.finish(applied, by.as_ref(), |tag| edit.tag(tag))
     }
 
-    /// Applies a `response` hook call's reply to the working response.
+    /// Applies a `response` or `response_headers` hook call's reply to the
+    /// working response.
     pub fn on_response(&self, reply: HookReply, edit: &mut ResponseEdit<'_>) -> Resumed {
         let change = self.change(reply, |tag| edit.tag(tag));
         let by = self.by(&change);
+        let streams = matches!(change.action, Some(FlowAction::Stream));
         let applied = change::apply_response(change, edit, by.as_ref());
+        if streams && edit.stream_asked() {
+            edit.tag(&streamed_tag(by.as_ref()));
+        }
         self.finish(applied, by.as_ref(), |tag| edit.tag(tag))
     }
 
@@ -644,6 +694,11 @@ impl HookResume {
             note: applied.note,
         }
     }
+}
+
+/// `script-streamed:<name>` for the script that called `flow:stream()`.
+fn streamed_tag(by: Option<&ScriptRef>) -> String {
+    script_tag(STREAMED_TAG, by.map_or("script", |b| b.name.as_str()))
 }
 
 /// The name of the script `at` belongs to in `set`.

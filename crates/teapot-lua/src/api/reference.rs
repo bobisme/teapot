@@ -208,7 +208,7 @@ pub const REFERENCE: &[ApiEntry] = &[
     crate::flow::read::entry(
         "flow.request.body_state",
         "flow.request.body_state",
-        "none, buffered, not_read (a headers hook), streamed or too_large: why a body is or is not available.",
+        "none, buffered, not_read (a headers hook: there every body reader raises \"body not read yet\", naming the body hook to use), streamed or too_large: why a body is or is not available.",
     ),
     crate::flow::read::entry(
         "flow.request.body_complete",
@@ -303,7 +303,7 @@ pub const REFERENCE: &[ApiEntry] = &[
     crate::flow::read::entry(
         "flow.response.body_state",
         "flow.response.body_state",
-        "none, buffered, not_read (a headers hook), streamed or too_large: why a body is or is not available.",
+        "none, buffered, not_read (a headers hook: there every body reader raises \"body not read yet\", naming the body hook to use), streamed or too_large: why a body is or is not available.",
     ),
     crate::flow::read::entry(
         "flow.response.body_complete",
@@ -458,6 +458,12 @@ pub const REFERENCE: &[ApiEntry] = &[
         summary: "In a response hook: the body becomes a urlencoded form of { {name, value}, ... } in order, or {name = value} sorted by name.",
     },
     // bn-s57n: flow:stream.
+    ApiEntry {
+        name: "flow:stream",
+        availability: Availability::HookOnly,
+        signature: "flow:stream()",
+        summary: "In a request_headers or response_headers hook: the message's body is streamed instead of buffered, so the request or response hooks do not run on it and the flow is tagged script-streamed:<script> (and body-stages-skipped when a body stage wanted it). Header edits still apply. Raises in a body hook; flow:intercept() raises in a headers hook.",
+    },
     // bn-2430: t.on.
     crate::api::on::REFERENCE,
     // bn-2nel: the start, stop, websocket_message, flow_error and tls_connect hook arguments.
