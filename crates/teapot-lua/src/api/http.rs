@@ -38,6 +38,7 @@
 //! Owner: bn-33ca. Installed from `api/mod.rs` under its slot. The engine
 //! side is `engine/lua/ops/http.rs`.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -46,6 +47,7 @@ use mlua::{Function, Lua, MultiValue, Table, Value};
 use crate::api::Role;
 use crate::check::{current_script, yielding};
 use crate::error::{not_in_hook, outside_coroutine};
+use crate::flow::edit::{Access, View};
 use crate::flow::read::{MessageObject, Side};
 use crate::ops::{HttpSend, OpRequest, OpValue};
 
@@ -130,7 +132,7 @@ fn finish(lua: &Lua, value: OpValue) -> mlua::Result<Value> {
         out.set(
             "response",
             lua.create_userdata(MessageObject {
-                snap: Rc::new(*snapshot),
+                view: Rc::new(RefCell::new(View::new(*snapshot, Access::ReadOnly))),
                 side: Side::Response,
             })?,
         )?;

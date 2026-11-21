@@ -25,14 +25,20 @@
 //! `:form()` then return `nil` and a reason. The body is the decoded one
 //! (content-coding removed); `raw_body` is the wire bytes.
 //!
-//! The objects are views on one `Rc<FlowSnapshot>`: building them copies
-//! nothing, and a body is copied into Lua once, when a script reads it. They
-//! live on the hook (or check) thread only, like the `Lua` that owns them.
-//! The write side (bn-1plx) adds its methods to these types in `edit.rs`
-//! through a second `UserData` implementation on the same shape.
+//! The objects are views on one shared [`View`] (bn-1plx): the snapshot as
+//! received and a copy-on-write working copy. Building them copies nothing,
+//! a body is copied into Lua once, when a script reads it, and until a hook
+//! edits the flow the working copy is the received snapshot itself. Every
+//! reader reads the working copy, so a read after an edit sees the edit. A
+//! JSON `null` read by `:json()` is the same sentinel as `t.util.json.null`.
+//! The objects live on the hook (or check) thread only, like the `Lua` that
+//! owns them. The write side (bn-1plx, `edit.rs`) adds its methods to these
+//! types: mlua allows one `UserData` implementation per type, so each impl
+//! here calls into `edit.rs` with one line.
 //!
-//! Owner: bn-1px3.
+//! Owner: bn-1px3; the shared view and the edit hooks: bn-1plx.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use mlua::{
@@ -40,6 +46,7 @@ use mlua::{
 };
 use teapot_core::flow::{Headers, Request, Response, Timing};
 
+use super::edit::{self, Access, View};
 use crate::api::reference::{ApiEntry, Availability};
 use crate::handoff::{BodyState, FlowSnapshot};
 
@@ -52,16 +59,26 @@ pub enum Side {
     Response,
 }
 
-/// Turns a snapshot into the `flow` userdata. Cheap: nothing is copied until
-/// a script reads it.
+impl Side {
+    /// `request` or `response`, as a script names it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Request => "request",
+            Self::Response => "response",
+        }
+    }
+}
+
+/// Turns a snapshot into a read-only `flow` userdata (`t.flows.get`,
+/// `flow_error`). Cheap: nothing is copied until a script reads it. A hook
+/// that may edit gets [`edit::hook_flow_object`] instead.
 ///
 /// # Errors
 ///
 /// Only when Lua cannot allocate the userdata (the memory limit).
 pub fn flow_object(lua: &Lua, snapshot: FlowSnapshot) -> mlua::Result<AnyUserData> {
-    lua.create_userdata(FlowObject {
-        snap: Rc::new(snapshot),
-    })
+    edit::hook_flow_object(lua, snapshot, Access::ReadOnly)
 }
 
 /// A reference-table row for a field that works in both states. Used by
@@ -76,18 +93,29 @@ pub const fn entry(name: &'static str, signature: &'static str, summary: &'stati
     }
 }
 
+/// The shared view every object of one flow reads and edits.
+pub type SharedView = Rc<RefCell<View>>;
+
 /// `flow`.
 #[derive(Debug, Clone)]
 pub struct FlowObject {
-    /// The snapshot, shared with the message objects made from it.
-    pub snap: Rc<FlowSnapshot>,
+    /// The view, shared with the message objects made from it.
+    pub view: SharedView,
+}
+
+impl FlowObject {
+    /// The working copy as it stands.
+    #[must_use]
+    pub fn snap(&self) -> Rc<FlowSnapshot> {
+        self.view.borrow().current()
+    }
 }
 
 /// `flow.request` or `flow.response`.
 #[derive(Debug, Clone)]
 pub struct MessageObject {
-    /// The snapshot.
-    pub snap: Rc<FlowSnapshot>,
+    /// The view.
+    pub view: SharedView,
     /// Which message.
     pub side: Side,
 }
@@ -95,8 +123,8 @@ pub struct MessageObject {
 /// A header list: `headers` or `trailers` of one message.
 #[derive(Debug, Clone)]
 pub struct HeadersObject {
-    /// The snapshot.
-    pub snap: Rc<FlowSnapshot>,
+    /// The view.
+    pub view: SharedView,
     /// Which message.
     pub side: Side,
     /// Trailers instead of headers.
@@ -104,9 +132,15 @@ pub struct HeadersObject {
 }
 
 impl HeadersObject {
-    fn list(&self) -> &Headers {
+    /// The working copy as it stands.
+    #[must_use]
+    pub fn snap(&self) -> Rc<FlowSnapshot> {
+        self.view.borrow().current()
+    }
+
+    fn list<'a>(&self, snap: &'a FlowSnapshot) -> &'a Headers {
         static EMPTY: Headers = Headers::new();
-        let flow = &self.snap.flow;
+        let flow = &snap.flow;
         let found = match (self.side, self.trailers) {
             (Side::Request, false) => Some(&flow.request.headers),
             (Side::Request, true) => flow.request.trailers.as_ref(),
@@ -118,6 +152,22 @@ impl HeadersObject {
 }
 
 impl MessageObject {
+    /// The message as it stands, for reading.
+    pub(super) fn msg(&self) -> Msg {
+        Msg {
+            snap: self.view.borrow().current(),
+            side: self.side,
+        }
+    }
+}
+
+/// One message of the working copy, held for the length of one read.
+pub(super) struct Msg {
+    snap: Rc<FlowSnapshot>,
+    side: Side,
+}
+
+impl Msg {
     fn request(&self) -> &Request {
         &self.snap.flow.request
     }
@@ -140,7 +190,7 @@ impl MessageObject {
         }
     }
 
-    fn headers(&self) -> &Headers {
+    pub(super) fn headers(&self) -> &Headers {
         match self.side {
             Side::Request => &self.request().headers,
             Side::Response => self.response().map_or_else(
@@ -153,7 +203,7 @@ impl MessageObject {
         }
     }
 
-    fn target(&self) -> Option<&[u8]> {
+    pub(super) fn target(&self) -> Option<&[u8]> {
         self.request()
             .line
             .as_ref()
@@ -193,7 +243,7 @@ impl MessageObject {
 }
 
 /// The `body_state` spelling.
-const fn state_name(state: &BodyState) -> &'static str {
+pub(super) const fn state_name(state: &BodyState) -> &'static str {
     match state {
         BodyState::None => "none",
         BodyState::Buffered { .. } => "buffered",
@@ -243,7 +293,7 @@ fn split_target<'a>(target: &'a [u8], method: &[u8]) -> Option<UrlParts<'a>> {
 }
 
 /// What follows `scheme://` in an absolute-form target.
-fn absolute_rest(target: &[u8]) -> Option<&[u8]> {
+pub(super) fn absolute_rest(target: &[u8]) -> Option<&[u8]> {
     let at = target.windows(3).position(|w| w == b"://")?;
     let scheme = &target[..at];
     let valid = !scheme.is_empty()
@@ -256,7 +306,7 @@ fn absolute_rest(target: &[u8]) -> Option<&[u8]> {
 
 /// `scheme://host[:port]path[?query]`, bytes; the port is left out when it
 /// is the scheme's default. `None` without a destination or a path.
-fn full_url(msg: &MessageObject) -> Option<Vec<u8>> {
+fn full_url(msg: &Msg) -> Option<Vec<u8>> {
     let dest = msg.snap.flow.destination.as_ref()?;
     let parts = msg.url_parts()?;
     let mut url = Vec::with_capacity(32 + parts.path.len());
@@ -400,61 +450,63 @@ fn timing_table(lua: &Lua, timing: &Timing) -> mlua::Result<mlua::Table> {
 
 impl UserData for FlowObject {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
-        fields.add_field_method_get("id", |_, this| Ok(this.snap.flow.id.0));
-        fields.add_field_method_get("origin", |_, this| Ok(this.snap.flow.origin.as_str()));
-        fields.add_field_method_get("state", |_, this| Ok(this.snap.flow.state.as_str()));
-        fields.add_field_method_get("parent", |_, this| Ok(this.snap.flow.parent.map(|p| p.0)));
+        fields.add_field_method_get("id", |_, this| Ok(this.snap().flow.id.0));
+        fields.add_field_method_get("origin", |_, this| Ok(this.snap().flow.origin.as_str()));
+        fields.add_field_method_get("state", |_, this| Ok(this.snap().flow.state.as_str()));
+        fields.add_field_method_get("parent", |_, this| Ok(this.snap().flow.parent.map(|p| p.0)));
         fields.add_field_method_get("tags", |lua, this| {
-            let tags = lua.create_table_with_capacity(this.snap.flow.annotations.tags.len(), 0)?;
-            for (i, tag) in this.snap.flow.annotations.tags.iter().enumerate() {
-                tags.raw_set(i + 1, tag.as_str())?;
+            // The flow's tags and the ones hooks added (bn-1plx), sorted.
+            let tags = this.view.borrow().tags_now();
+            let table = lua.create_table_with_capacity(tags.len(), 0)?;
+            for (i, tag) in tags.iter().enumerate() {
+                table.raw_set(i + 1, tag.as_str())?;
             }
-            Ok(tags)
+            Ok(table)
         });
-        fields.add_field_method_get("note", |_, this| {
-            Ok(this.snap.flow.annotations.note.clone())
-        });
+        fields.add_field_method_get("note", |_, this| Ok(this.view.borrow().note_now()));
         fields.add_field_method_get("session", |_, this| {
-            Ok(this.snap.flow.annotations.session.clone())
+            Ok(this.snap().flow.annotations.session.clone())
         });
-        fields.add_field_method_get("in_scope", |_, this| Ok(this.snap.in_scope));
-        fields.add_field_method_get("error", |_, this| Ok(this.snap.flow.error.clone()));
+        fields.add_field_method_get("in_scope", |_, this| Ok(this.snap().in_scope));
+        fields.add_field_method_get("error", |_, this| Ok(this.snap().flow.error.clone()));
         fields.add_field_method_get("timing", |lua, this| {
+            let snap = this.snap();
             let table = lua.create_table_with_capacity(0, 2)?;
-            table.set(
-                "request",
-                timing_table(lua, &this.snap.flow.request.timing)?,
-            )?;
-            if let Some(response) = &this.snap.flow.response {
+            table.set("request", timing_table(lua, &snap.flow.request.timing)?)?;
+            if let Some(response) = &snap.flow.response {
                 table.set("response", timing_table(lua, &response.timing)?)?;
             }
             Ok(table)
         });
         fields.add_field_method_get("request", |lua, this| {
             lua.create_userdata(MessageObject {
-                snap: Rc::clone(&this.snap),
+                view: Rc::clone(&this.view),
                 side: Side::Request,
             })
         });
         fields.add_field_method_get("response", |lua, this| {
-            this.snap
+            this.snap()
                 .flow
                 .response
                 .as_ref()
                 .map(|_| {
                     lua.create_userdata(MessageObject {
-                        snap: Rc::clone(&this.snap),
+                        view: Rc::clone(&this.view),
                         side: Side::Response,
                     })
                 })
                 .transpose()
         });
+        // bn-1plx: flow.note = text.
+        edit::flow_fields(fields);
     }
 
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_meta_method(MetaMethod::ToString, |_, this, ()| {
-            Ok(format!("flow {}", this.snap.flow.id.0))
+            Ok(format!("flow {}", this.snap().flow.id.0))
         });
+        // bn-1plx: flow:tag, :drop, :respond, :intercept.
+        edit::flow_methods(methods);
     }
 }
 
@@ -462,13 +514,20 @@ impl UserData for MessageObject {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
         // Request line.
         fields.add_field_method_get("method", |lua, this| {
-            this.method().map(|m| lua.create_string(m)).transpose()
+            this.msg()
+                .method()
+                .map(|m| lua.create_string(m))
+                .transpose()
         });
         fields.add_field_method_get("target", |lua, this| {
-            this.target().map(|t| lua.create_string(t)).transpose()
+            this.msg()
+                .target()
+                .map(|t| lua.create_string(t))
+                .transpose()
         });
         fields.add_field_method_get("scheme", |_, this| {
             Ok(this
+                .msg()
                 .snap
                 .flow
                 .destination
@@ -478,6 +537,7 @@ impl UserData for MessageObject {
         });
         fields.add_field_method_get("host", |_, this| {
             Ok(this
+                .msg()
                 .snap
                 .flow
                 .destination
@@ -487,6 +547,7 @@ impl UserData for MessageObject {
         });
         fields.add_field_method_get("port", |_, this| {
             Ok(this
+                .msg()
                 .snap
                 .flow
                 .destination
@@ -495,62 +556,72 @@ impl UserData for MessageObject {
                 .map(|d| d.port))
         });
         fields.add_field_method_get("path", |lua, this| {
-            this.url_parts()
+            this.msg()
+                .url_parts()
                 .map(|p| lua.create_string(p.path))
                 .transpose()
         });
         fields.add_field_method_get("query", |lua, this| {
-            this.url_parts()
+            this.msg()
+                .url_parts()
                 .and_then(|p| p.query)
                 .map(|q| lua.create_string(q))
                 .transpose()
         });
         fields.add_field_method_get("url", |lua, this| {
-            full_url(this).map(|u| lua.create_string(u)).transpose()
+            full_url(&this.msg())
+                .map(|u| lua.create_string(u))
+                .transpose()
         });
         // Status line.
         fields.add_field_method_get("status", |_, this| {
             Ok(this
+                .msg()
                 .response()
                 .filter(|_| this.side == Side::Response)
                 .and_then(Response::status))
         });
         fields.add_field_method_get("reason", |lua, this| {
-            this.response()
+            this.msg()
+                .response()
                 .filter(|_| this.side == Side::Response)
                 .and_then(|r| r.line.as_ref())
                 .map(|l| lua.create_string(l.reason.as_bytes()))
                 .transpose()
         });
         shared_fields(fields);
+        // bn-1plx: assignable request line, URL parts and status line.
+        edit::message_fields(fields);
     }
 
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("text", |lua, this, ()| {
-            match this
-                .decoded()
-                .and_then(|b| body_text(b, this.content_type()))
-            {
+            let m = this.msg();
+            match m.decoded().and_then(|b| body_text(b, m.content_type())) {
                 Ok(text) => Ok((Value::String(lua.create_string(text)?), None)),
                 Err(reason) => Ok(failure(reason)),
             }
         });
         methods.add_method("json", |lua, this, ()| {
-            let bytes = match this.decoded() {
+            let m = this.msg();
+            let bytes = match m.decoded() {
                 Ok(b) => b,
                 Err(reason) => return Ok(failure(reason)),
             };
             match serde_json::from_slice::<serde_json::Value>(bytes) {
+                // `to_value` writes JSON null as `lua.null()`, the value
+                // `t.util.json.null` holds: one sentinel (bn-1plx test).
                 Ok(value) => Ok((lua.to_value(&value)?, None)),
                 Err(e) => Ok(failure(format!("invalid JSON: {e}"))),
             }
         });
         methods.add_method("form", |lua, this, ()| {
-            let bytes = match this.decoded() {
+            let m = this.msg();
+            let bytes = match m.decoded() {
                 Ok(b) => b,
                 Err(reason) => return Ok(failure(reason)),
             };
-            if let Some(kind) = this.content_type() {
+            if let Some(kind) = m.content_type() {
                 let kind = kind.to_ascii_lowercase();
                 if kind.starts_with(b"multipart/") {
                     return Ok(failure("multipart bodies are not supported by :form()"));
@@ -564,7 +635,8 @@ impl UserData for MessageObject {
             Ok((Value::Table(pairs_table(lua, &parse_pairs(bytes))?), None))
         });
         methods.add_method("query_pairs", |lua, this, ()| {
-            let query = this.url_parts().and_then(|p| p.query).unwrap_or_default();
+            let m = this.msg();
+            let query = m.url_parts().and_then(|p| p.query).unwrap_or_default();
             pairs_table(lua, &parse_pairs(query))
         });
         methods.add_meta_method(MetaMethod::ToString, |_, this, ()| {
@@ -573,15 +645,18 @@ impl UserData for MessageObject {
                 Side::Response => "flow.response",
             })
         });
+        // bn-1plx: set_body, set_json, set_form.
+        edit::message_methods(methods);
     }
 }
 
 /// Fields both messages have: version, headers, bodies, timing.
 fn shared_fields<F: UserDataFields<MessageObject>>(fields: &mut F) {
     fields.add_field_method_get("version", |lua, this| {
+        let m = this.msg();
         let version = match this.side {
-            Side::Request => this.request().line.as_ref().map(|l| l.version.as_bytes()),
-            Side::Response => this
+            Side::Request => m.request().line.as_ref().map(|l| l.version.as_bytes()),
+            Side::Response => m
                 .response()
                 .and_then(|r| r.line.as_ref())
                 .map(|l| l.version.as_bytes()),
@@ -590,72 +665,80 @@ fn shared_fields<F: UserDataFields<MessageObject>>(fields: &mut F) {
     });
     fields.add_field_method_get("headers", |lua, this| {
         lua.create_userdata(HeadersObject {
-            snap: Rc::clone(&this.snap),
+            view: Rc::clone(&this.view),
             side: this.side,
             trailers: false,
         })
     });
     fields.add_field_method_get("trailers", |lua, this| {
+        let m = this.msg();
         let has = match this.side {
-            Side::Request => this.request().trailers.is_some(),
-            Side::Response => this.response().is_some_and(|r| r.trailers.is_some()),
+            Side::Request => m.request().trailers.is_some(),
+            Side::Response => m.response().is_some_and(|r| r.trailers.is_some()),
         };
         has.then(|| {
             lua.create_userdata(HeadersObject {
-                snap: Rc::clone(&this.snap),
+                view: Rc::clone(&this.view),
                 side: this.side,
                 trailers: true,
             })
         })
         .transpose()
     });
-    fields.add_field_method_get("body", |lua, this| match this.state() {
+    fields.add_field_method_get("body", |lua, this| match this.msg().state() {
         BodyState::Buffered { decoded, .. } => lua.create_string(decoded).map(Some),
         _ => Ok(None),
     });
-    fields.add_field_method_get("raw_body", |lua, this| match this.state() {
+    fields.add_field_method_get("raw_body", |lua, this| match this.msg().state() {
         BodyState::Buffered { decoded, raw } => lua
             .create_string(raw.as_deref().unwrap_or(decoded))
             .map(Some),
         _ => Ok(None),
     });
-    fields.add_field_method_get("body_state", |_, this| Ok(state_name(this.state())));
+    fields.add_field_method_get("body_state", |_, this| Ok(state_name(this.msg().state())));
     fields.add_field_method_get("body_complete", |_, this| {
-        Ok(matches!(this.state(), BodyState::Buffered { .. })
-            .then(|| this.completeness().is_none_or(|c| c == "complete")))
+        let m = this.msg();
+        Ok(matches!(m.state(), BodyState::Buffered { .. })
+            .then(|| m.completeness().is_none_or(|c| c == "complete")))
     });
     fields.add_field_method_get("timing", |lua, this| {
-        this.timing().map(|t| timing_table(lua, t)).transpose()
+        this.msg()
+            .timing()
+            .map(|t| timing_table(lua, t))
+            .transpose()
     });
 }
 
 impl UserData for HeadersObject {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("get", |lua, this, name: mlua::LuaString| {
-            this.list()
+            let snap = this.snap();
+            this.list(&snap)
                 .get(&name.as_bytes())
                 .map(|v| lua.create_string(v))
                 .transpose()
         });
         methods.add_method("get_all", |lua, this, name: mlua::LuaString| {
+            let snap = this.snap();
             let list = lua.create_table()?;
-            for (i, value) in this.list().get_all(&name.as_bytes()).enumerate() {
+            for (i, value) in this.list(&snap).get_all(&name.as_bytes()).enumerate() {
                 list.raw_set(i + 1, lua.create_string(value)?)?;
             }
             Ok(list)
         });
         methods.add_method("has", |_, this, name: mlua::LuaString| {
-            Ok(this.list().contains(&name.as_bytes()))
+            Ok(this.list(&this.snap()).contains(&name.as_bytes()))
         });
         methods.add_method("count", |_, this, name: mlua::LuaString| {
-            Ok(this.list().count(&name.as_bytes()))
+            Ok(this.list(&this.snap()).count(&name.as_bytes()))
         });
         methods.add_method("names", |lua, this, ()| {
             // Distinct names (ASCII case-insensitive), first spelling, first
             // position.
+            let snap = this.snap();
             let mut seen: Vec<&[u8]> = Vec::new();
             let list = lua.create_table()?;
-            for header in this.list() {
+            for header in this.list(&snap) {
                 let name = header.name();
                 if !seen.iter().any(|s| s.eq_ignore_ascii_case(name)) {
                     seen.push(name);
@@ -668,17 +751,22 @@ impl UserData for HeadersObject {
         methods.add_meta_method(MetaMethod::Pairs, |lua, this, ()| {
             Ok((iterator(lua, this)?, Value::Nil, Value::Nil))
         });
-        methods.add_meta_method(MetaMethod::Len, |_, this, ()| Ok(this.list().len()));
+        methods.add_meta_method(MetaMethod::Len, |_, this, ()| {
+            Ok(this.list(&this.snap()).len())
+        });
+        // bn-1plx: set, add, remove.
+        edit::headers_methods(methods);
     }
 }
 
 /// `for name, value in headers:iter()`: every header, in wire order,
-/// duplicates included.
+/// duplicates included. Each step reads the list as it stands then.
 fn iterator(lua: &Lua, this: &HeadersObject) -> mlua::Result<mlua::Function> {
     let this = this.clone();
     let mut next = 0_usize;
     lua.create_function_mut(move |lua, _: mlua::MultiValue| {
-        let Some(header) = this.list().as_slice().get(next) else {
+        let snap = this.snap();
+        let Some(header) = this.list(&snap).as_slice().get(next) else {
             return Ok((Value::Nil, Value::Nil));
         };
         next += 1;
@@ -1275,18 +1363,9 @@ mod tests {
 
     #[test]
     fn reference_covers_every_flow_field() {
-        // The write side belongs to bn-1plx and is checked there.
-        const EDITS: [&str; 9] = [
-            "tag",
-            "note",
-            "drop",
-            "respond",
-            "intercept",
-            "stream",
-            "set",
-            "add",
-            "remove",
-        ];
+        // The edit verbs exist on every flow object (bn-1plx; they raise
+        // when the flow is read-only); `flow:stream` is bn-s57n's.
+        const EDITS: [&str; 1] = ["stream"];
         use crate::api::reference::REFERENCE;
         let flow_rows: Vec<_> = REFERENCE
             .iter()
@@ -1313,7 +1392,7 @@ mod tests {
                 },
                 |(object, member)| (object, member, true),
             );
-            if is_method && (EDITS.contains(&member) || member.starts_with("set_")) {
+            if is_method && EDITS.contains(&member) {
                 continue;
             }
             let code = if is_method {

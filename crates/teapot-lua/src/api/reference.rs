@@ -98,7 +98,7 @@ pub const REFERENCE: &[ApiEntry] = &[
     crate::flow::read::entry(
         "flow.note",
         "flow.note",
-        "The note so far (string), or nil.",
+        "The note so far (string), or nil. Assignable in a hook (`flow.note = text`, 64 KiB at most; the last one wins).",
     ),
     crate::flow::read::entry(
         "flow.session",
@@ -133,42 +133,42 @@ pub const REFERENCE: &[ApiEntry] = &[
     crate::flow::read::entry(
         "flow.request.method",
         "flow.request.method",
-        "The method, case kept (byte string); nil when the request line did not parse.",
+        "The method, case kept (byte string); nil when the request line did not parse. Assignable in a request hook.",
     ),
     crate::flow::read::entry(
         "flow.request.target",
         "flow.request.target",
-        "The request target exactly as sent: /a?b, an absolute URL, host:port or * (byte string).",
+        "The request target exactly as sent: /a?b, an absolute URL, host:port or * (byte string). Assignable in a request hook; an absolute URL naming another host moves the request.",
     ),
     crate::flow::read::entry(
         "flow.request.scheme",
         "flow.request.scheme",
-        "The upstream scheme, http or https; nil when never determined.",
+        "The upstream scheme, http or https; nil when never determined. Assignable in a request hook: a destination change (one pass unit).",
     ),
     crate::flow::read::entry(
         "flow.request.host",
         "flow.request.host",
-        "The upstream host (string, no brackets for IPv6); nil when never determined.",
+        "The upstream host (string, no brackets for IPv6); nil when never determined. Assignable in a request hook: a destination change (one pass unit); Host follows.",
     ),
     crate::flow::read::entry(
         "flow.request.port",
         "flow.request.port",
-        "The upstream port (integer); nil when never determined.",
+        "The upstream port (integer); nil when never determined. Assignable in a request hook: a destination change (one pass unit).",
     ),
     crate::flow::read::entry(
         "flow.request.path",
         "flow.request.path",
-        "The path of the target, without query or fragment (byte string); nil for a CONNECT.",
+        "The path of the target, without query or fragment (byte string); nil for a CONNECT. Assignable in a request hook (starts with /; the query is kept).",
     ),
     crate::flow::read::entry(
         "flow.request.query",
         "flow.request.query",
-        "The query string after the first `?`, undecoded; nil when the target has none, empty for a bare `?`.",
+        "The query string after the first `?`, undecoded; nil when the target has none, empty for a bare `?`. Assignable in a request hook; nil removes it.",
     ),
     crate::flow::read::entry(
         "flow.request.url",
         "flow.request.url",
-        "scheme://host[:port]path[?query], the default port left out (byte string).",
+        "scheme://host[:port]path[?query], the default port left out (byte string). Assignable in a request hook: path, query and a destination change at once.",
     ),
     crate::flow::read::entry(
         "flow.request:query_pairs",
@@ -263,12 +263,12 @@ pub const REFERENCE: &[ApiEntry] = &[
     crate::flow::read::entry(
         "flow.response.status",
         "flow.response.status",
-        "The status code (integer); nil when the status line did not parse.",
+        "The status code (integer); nil when the status line did not parse. Assignable in a response hook.",
     ),
     crate::flow::read::entry(
         "flow.response.reason",
         "flow.response.reason",
-        "The reason phrase as sent (byte string, may be empty).",
+        "The reason phrase as sent (byte string, may be empty). Assignable in a response hook.",
     ),
     crate::flow::read::entry(
         "flow.response.version",
@@ -356,6 +356,102 @@ pub const REFERENCE: &[ApiEntry] = &[
         "Iterator over every header, in wire order, duplicates included: `for name, value in h:iter() do`. `pairs(h)` and `#h` work too.",
     ),
     // bn-1plx: flow edits, flow:tag, flow:note, flow:drop, flow:respond, flow:intercept.
+    ApiEntry {
+        name: "flow:tag",
+        availability: Availability::HookOnly,
+        signature: "flow:tag(name)",
+        summary: "Adds a tag to the flow (1 to 64 bytes of letters, digits and _ - . : / @ + =; at most 32 per call).",
+    },
+    ApiEntry {
+        name: "flow:drop",
+        availability: Availability::HookOnly,
+        signature: "flow:drop()",
+        summary: "Drops the flow: a request gets the same local 502 as an intercept drop and nothing is sent; a response closes both connections.",
+    },
+    ApiEntry {
+        name: "flow:respond",
+        availability: Availability::HookOnly,
+        signature: "flow:respond{status, reason, headers, body}",
+        summary: "Answers from teapot: nothing is sent upstream (in a response hook, replaces the server's answer). status 200 to 599, default 200.",
+    },
+    ApiEntry {
+        name: "flow:intercept",
+        availability: Availability::HookOnly,
+        signature: "flow:intercept()",
+        summary: "Pauses the flow in the intercept queue.",
+    },
+    ApiEntry {
+        name: "flow.request.headers:set",
+        availability: Availability::HookOnly,
+        signature: "flow.request.headers:set(name, value)",
+        summary: "In a request hook: the first header `name` keeps its place and casing and takes `value`; the later ones go; appended when absent.",
+    },
+    ApiEntry {
+        name: "flow.request.headers:add",
+        availability: Availability::HookOnly,
+        signature: "flow.request.headers:add(name, value)",
+        summary: "In a request hook: appends a header; duplicates are kept.",
+    },
+    ApiEntry {
+        name: "flow.request.headers:remove",
+        availability: Availability::HookOnly,
+        signature: "flow.request.headers:remove(name)",
+        summary: "In a request hook: removes every header `name`; returns how many.",
+    },
+    ApiEntry {
+        name: "flow.request:set_body",
+        availability: Availability::HookOnly,
+        signature: "flow.request:set_body(bytes)",
+        summary: "In a request hook: replaces the body (sent as given; Content-Encoding removed, Content-Length corrected).",
+    },
+    ApiEntry {
+        name: "flow.request:set_json",
+        availability: Availability::HookOnly,
+        signature: "flow.request:set_json(value)",
+        summary: "In a request hook: the body becomes compact JSON of value (t.util.json.null is null); Content-Type added when absent.",
+    },
+    ApiEntry {
+        name: "flow.request:set_form",
+        availability: Availability::HookOnly,
+        signature: "flow.request:set_form(pairs)",
+        summary: "In a request hook: the body becomes a urlencoded form of { {name, value}, ... } in order, or {name = value} sorted by name.",
+    },
+    ApiEntry {
+        name: "flow.response.headers:set",
+        availability: Availability::HookOnly,
+        signature: "flow.response.headers:set(name, value)",
+        summary: "In a response hook: the first header `name` keeps its place and casing and takes `value`; the later ones go; appended when absent.",
+    },
+    ApiEntry {
+        name: "flow.response.headers:add",
+        availability: Availability::HookOnly,
+        signature: "flow.response.headers:add(name, value)",
+        summary: "In a response hook: appends a header; duplicates are kept.",
+    },
+    ApiEntry {
+        name: "flow.response.headers:remove",
+        availability: Availability::HookOnly,
+        signature: "flow.response.headers:remove(name)",
+        summary: "In a response hook: removes every header `name`; returns how many.",
+    },
+    ApiEntry {
+        name: "flow.response:set_body",
+        availability: Availability::HookOnly,
+        signature: "flow.response:set_body(bytes)",
+        summary: "In a response hook: replaces the body (sent as given; Content-Encoding removed, Content-Length corrected).",
+    },
+    ApiEntry {
+        name: "flow.response:set_json",
+        availability: Availability::HookOnly,
+        signature: "flow.response:set_json(value)",
+        summary: "In a response hook: the body becomes compact JSON of value (t.util.json.null is null); Content-Type added when absent.",
+    },
+    ApiEntry {
+        name: "flow.response:set_form",
+        availability: Availability::HookOnly,
+        signature: "flow.response:set_form(pairs)",
+        summary: "In a response hook: the body becomes a urlencoded form of { {name, value}, ... } in order, or {name = value} sorted by name.",
+    },
     // bn-s57n: flow:stream.
     // bn-2430: t.on.
     crate::api::on::REFERENCE,
