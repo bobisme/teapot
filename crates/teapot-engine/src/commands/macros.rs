@@ -8,7 +8,8 @@
 //!
 //! Macro files are plain files in the project, like the script files
 //! `scripts list` finds offline, and nothing here needs the engine's state
-//! (last run is recorded by `macros run`, bn-3v8u, not read here yet). So the
+//! (a macro's last run is the latest `macros run` job row naming it,
+//! bn-3v8u, read from `project.db` as `jobs list` reads it). So the
 //! same functions serve the engine and the CLI's own process, and the CLI
 //! runs them offline when no engine is up.
 //!
@@ -38,6 +39,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use super::Offline;
+use super::macros_run::{LastRun, last_run};
 use super::projects::{ProjectCtx, located};
 use crate::engine::EngineCtx;
 
@@ -129,14 +131,16 @@ const fn status(loaded: &Loaded) -> &'static str {
     }
 }
 
-fn row(name: &str, result: &Result<Loaded, MacroError>) -> MacroRow {
+fn row(name: &str, result: &Result<Loaded, MacroError>, last: Option<LastRun>) -> MacroRow {
     match result {
         Ok(loaded) => MacroRow {
             name: name.to_owned(),
             status: status(loaded).to_owned(),
             steps: Some(count(loaded.mac.steps.len())),
             state_changing: Some(count(loaded.mac.state_changing_steps().len())),
-            last_run: None, // bn-3v8u: `macros run` records runs.
+            // bn-3v8u: the latest `macros run` job of this macro.
+            last_run: last.as_ref().map(|l| l.at.clone()),
+            last_run_state: last.map(|l| l.state),
             verified_cleared: loaded.verified_cleared,
             reason: None,
             line: None,
@@ -150,7 +154,8 @@ fn row(name: &str, result: &Result<Loaded, MacroError>) -> MacroRow {
                 status: BROKEN.to_owned(),
                 steps: None,
                 state_changing: None,
-                last_run: None,
+                last_run: last.as_ref().map(|l| l.at.clone()),
+                last_run_state: last.map(|l| l.state),
                 verified_cleared: false,
                 reason: Some(broken.reason.to_owned()),
                 line: broken.line,
@@ -189,9 +194,16 @@ fn name_error(name: &str, error: &MacroError) -> CommandError {
 }
 
 fn list(ctx: &impl ProjectCtx) -> Result<Reply<Vec<MacroRow>>, CommandError> {
-    let dir = MacroDir::of(&located(ctx)?.dir);
+    let project = located(ctx)?.dir;
+    let dir = MacroDir::of(&project);
     let listed = dir.list(&Redactor::standard()).map_err(|e| dir_error(&e))?;
-    let rows: Vec<MacroRow> = listed.iter().map(|l| row(&l.name, &l.result)).collect();
+    // bn-3v8u: one read connection for every row's last run; none when the
+    // project has no database yet.
+    let conn = teapot_store::open::open_read(&project).ok();
+    let rows: Vec<MacroRow> = listed
+        .iter()
+        .map(|l| row(&l.name, &l.result, last_run(conn.as_ref(), &l.name)))
+        .collect();
     let mut reply = Reply::new(rows.clone());
     if rows.is_empty() {
         reply = reply.advise(Advice::new(
@@ -250,7 +262,7 @@ fn step_view(index: usize, step: &Step) -> StepView {
     }
 }
 
-fn shown(mac: &Macro, loaded: &Loaded, file: String) -> MacroShown {
+fn shown(mac: &Macro, loaded: &Loaded, file: String, last: Option<LastRun>) -> MacroShown {
     let mut references: Vec<String> = Vec::new();
     for (_, reference) in mac.references() {
         let text = reference.to_string();
@@ -278,7 +290,9 @@ fn shown(mac: &Macro, loaded: &Loaded, file: String) -> MacroShown {
         verified_at,
         verified_cleared: loaded.verified_cleared,
         reason,
-        last_run: None, // bn-3v8u: `macros run` records runs.
+        // bn-3v8u: the latest `macros run` job of this macro.
+        last_run: last.as_ref().map(|l| l.at.clone()),
+        last_run_state: last.map(|l| l.state),
         step_count: count(mac.steps.len()),
         state_changing: mac.state_changing_steps().into_iter().map(count).collect(),
         references,
@@ -305,31 +319,37 @@ pub(super) fn load_macro(
     ctx: &impl ProjectCtx,
     name: &str,
 ) -> Result<(MacroDir, Loaded), CommandError> {
-    let dir = MacroDir::of(&located(ctx)?.dir);
-    let loaded = match dir.load(name, &Redactor::standard()) {
-        Ok(loaded) => loaded,
-        Err(error @ (MacroError::NotFound { .. } | MacroError::BadName(_))) => {
-            return Err(name_error(name, &error));
-        }
-        Err(error) => {
-            let broken = describe(&error);
-            let at = match (broken.line, broken.column) {
-                (Some(l), Some(c)) => format!(" at line {l}, column {c}"),
-                _ => String::new(),
-            };
-            return Err(CommandError::usage(
-                "macro-broken",
-                format!(
-                    "macro `{}` cannot be used ({}{at}): {}",
-                    esc(name),
-                    broken.reason,
-                    broken.message
-                ),
-            )
-            .with_fix("teapot macros list"));
-        }
-    };
+    let project = located(ctx)?.dir;
+    let dir = MacroDir::of(&project);
+    let loaded = dir
+        .load(name, &Redactor::standard())
+        .map_err(|e| load_error(name, &e))?;
     Ok((dir, loaded))
+}
+
+/// A macro that cannot be loaded by name: no such macro or a bad name
+/// (exit 1, `teapot macros list`), or a broken file (exit 1,
+/// `macro-broken`, with the reason, line and column). bn-3v8u: `macros run`
+/// loads with it too.
+pub(super) fn load_error(name: &str, error: &MacroError) -> CommandError {
+    if matches!(error, MacroError::NotFound { .. } | MacroError::BadName(_)) {
+        return name_error(name, error);
+    }
+    let broken = describe(error);
+    let at = match (broken.line, broken.column) {
+        (Some(l), Some(c)) => format!(" at line {l}, column {c}"),
+        _ => String::new(),
+    };
+    CommandError::usage(
+        "macro-broken",
+        format!(
+            "macro `{}` cannot be used ({}{at}): {}",
+            esc(name),
+            broken.reason,
+            broken.message
+        ),
+    )
+    .with_fix("teapot macros list")
 }
 
 fn show(ctx: &impl ProjectCtx, args: &MacrosShowArgs) -> Result<Reply<MacroShown>, CommandError> {
@@ -338,7 +358,9 @@ fn show(ctx: &impl ProjectCtx, args: &MacrosShowArgs) -> Result<Reply<MacroShown
     let file = dir
         .path_of(name)
         .map_or_else(|_| String::new(), |p| esc(&p.display().to_string()));
-    let view = shown(&loaded.mac, &loaded, file);
+    // bn-3v8u: the last run.
+    let conn = teapot_store::open::open_read(&located(ctx)?.dir).ok();
+    let view = shown(&loaded.mac, &loaded, file, last_run(conn.as_ref(), name));
     let mut reply = Reply::new(view.clone());
     if view.status == UNVERIFIED {
         reply = reply.advise(Advice::new(

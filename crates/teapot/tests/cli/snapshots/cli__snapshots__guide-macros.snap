@@ -18,3 +18,6 @@ Record and replay a multi-step action
 
 5. Delete a macro file (needs --yes off a terminal)
    teapot macros remove checkout --dry-run
+
+6. What a run would send and cost, then run it as a session
+   teapot macros run checkout --session alice --dry-run

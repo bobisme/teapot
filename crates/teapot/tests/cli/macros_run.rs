@@ -1,1 +1,1068 @@
-//! CLI tests of `macros run`. Owner: bn-3v8u (M4, notes/m4-layout.md).
+//! CLI tests of `macros run` (bn-3v8u, M4, notes/m4-layout.md): the built
+//! binary, a real engine on loopback, the real testbed in this process, a
+//! private HOME and XDG directories, and a pass that lists only the loopback
+//! ports of the test (the testbed and two origin listeners of its own).
+//!
+//! The testbed's app state (counters, orders, sessions) is one per process;
+//! only the checkout test places orders and only the act-then-drop test
+//! counts `act_drop`, so the counters each test reads move only by its own
+//! runs. Every wait has a hang guard of 30 s or more; nothing asserts a
+//! wall-clock duration. Each test stops its engine through `Drop`, and sends
+//! only to `127.0.0.1`.
+
+use std::fs;
+use std::io::{Read as _, Write as _};
+use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use serde_json::Value;
+use teapot_api::commands::all;
+use teapot_api::commands::guide::command_of;
+use teapot_api::registry::error_schema;
+use teapot_store::project::ProjectDir;
+use teapot_testbed::endpoints::app::state;
+use teapot_testbed::server::Testbed;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
+use crate::exit_codes::{code, stderr, stdout};
+use crate::json_schema::check;
+
+/// Hang guard for one read of an origin listener, and for the audit writer.
+const GUARD: Duration = Duration::from_secs(30);
+
+/// A secret value that must never be printed or stored outside the
+/// secrets table and the request it is put into.
+const SECRET_MARK: &str = "MARKER-macro-secret-5d1e0c93aa";
+
+/// A value an origin answers, which the macro extracts into a variable: it
+/// must never be printed or stored either.
+const VAR_MARK: &str = "MARKER-macro-variable-8b27f4e610";
+
+/// The testbed checkout as one macro (planted.rs): sign in as alice with
+/// the login form's token, read the checkout page's tokens, add to the
+/// basket with them (a new checkout token comes back in the JSON, and a
+/// new CSRF token in the header), confirm with those.
+const CHECKOUT: &str = r#"format = 1
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "http://TB/app/login"
+
+[[steps.extract]]
+name = "login_csrf"
+from = "css_selector"
+expr = "input[name=csrf_token]"
+
+[[steps]]
+state_changing = true
+
+[steps.request]
+method = "POST"
+url = "http://TB/app/login"
+headers = [
+    ["Content-Type", "application/x-www-form-urlencoded"],
+]
+body = { text = "username=alice&password={{secret:alice.password}}&csrf_token={{login_csrf}}&next=/app/checkout" }
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "http://TB/app/checkout"
+
+[[steps.extract]]
+name = "csrf"
+from = "css_selector"
+expr = "input[name=csrf_token]"
+
+[[steps.extract]]
+name = "token"
+from = "css_selector"
+expr = "input[name=checkout_token]"
+
+[[steps]]
+state_changing = true
+
+[steps.request]
+method = "POST"
+url = "http://TB/app/api/basket"
+headers = [
+    ["Content-Type", "application/json"],
+    ["X-CSRF-Token", "{{csrf}}"],
+]
+body = { text = '{"item":"teapot","qty":1,"checkout_token":"{{token}}"}' }
+
+[[steps.extract]]
+name = "basket"
+from = "json_pointer"
+expr = "/basket_id"
+
+[[steps.extract]]
+name = "token2"
+from = "json_pointer"
+expr = "/checkout_token"
+
+[[steps.extract]]
+name = "csrf2"
+from = "header"
+expr = "X-CSRF-Token"
+
+[[steps]]
+state_changing = true
+
+[steps.request]
+method = "POST"
+url = "http://TB/app/checkout/confirm"
+headers = [
+    ["Content-Type", "application/json"],
+    ["X-CSRF-Token", "{{csrf2}}"],
+    ["X-Checkout-Token", "{{token2}}"],
+]
+body = { text = '{"basket_id":"{{basket}}"}' }
+
+[[steps.extract]]
+name = "order"
+from = "json_pointer"
+expr = "/order_id"
+"#;
+
+/// The command a compute step calls, and one that tries to send.
+const SCRIPT: &str = r#"local t = require("teapot")
+
+t.command("macro.sign", { help = "Signs a token", mutates = false, level = 1 }, function(args)
+  return { sig = "sig-" .. args.login_csrf, count = 7 }
+end)
+
+t.command("macro.leak", { help = "Tries to send", mutates = false, level = 1 }, function(args)
+  t.http.send({ url = "http://ORIGIN_A/leak?v=" .. args.login_csrf })
+  return { sig = "never" }
+end)
+"#;
+
+struct World {
+    tmp: tempfile::TempDir,
+    testbed: Testbed,
+    /// An origin of this test (alice's second origin in some tests).
+    a: TcpListener,
+    /// Another origin, never one of alice's.
+    b: TcpListener,
+}
+
+impl World {
+    /// A project, alice (origin: the testbed, or `alice_origin`; secrets
+    /// `password` for the testbed and `token` = [`SECRET_MARK`]), bob
+    /// (secret `password`), the user script, and an engine under a pass
+    /// that lists the testbed and both listeners, everything in scope.
+    fn new(alice_origins: &[&str]) -> Self {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        for dir in ["bin", "run", "config/teapot/scripts"] {
+            fs::create_dir_all(tmp.path().join(dir)).expect("dir");
+        }
+        fs::set_permissions(tmp.path().join("run"), fs::Permissions::from_mode(0o700))
+            .expect("chmod");
+        let testbed = Testbed::start().expect("testbed");
+        let a = TcpListener::bind("127.0.0.1:0").expect("bind a");
+        let b = TcpListener::bind("127.0.0.1:0").expect("bind b");
+        let world = Self { tmp, testbed, a, b };
+        let out = world.run(&["projects", "init"]);
+        assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+        fs::write(
+            world.root().join("config/teapot/scripts/macro.lua"),
+            SCRIPT.replace("ORIGIN_A", &world.authority_a()),
+        )
+        .expect("script");
+        world.secret_file("alice-password", "alice-pass-1");
+        world.secret_file("alice-token", SECRET_MARK);
+        world.secret_file("bob-password", "bob-pass-1");
+        let tb = world.tb_origin();
+        let mut create = vec!["sessions", "create", "alice"];
+        let origins: Vec<String> = if alice_origins.is_empty() {
+            vec![tb]
+        } else {
+            alice_origins.iter().map(|o| world.expand(o)).collect()
+        };
+        for o in &origins {
+            create.extend(["--origin", o.as_str()]);
+        }
+        let password = format!(
+            "password=@{}",
+            world.root().join("alice-password").display()
+        );
+        let token = format!("token=@{}", world.root().join("alice-token").display());
+        create.extend(["--secret", password.as_str(), "--secret", token.as_str()]);
+        let out = world.run(&create);
+        assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+        let bob = format!("password=@{}", world.root().join("bob-password").display());
+        let out = world.run(&[
+            "sessions",
+            "create",
+            "bob",
+            "--origin",
+            &world.tb_origin(),
+            "--secret",
+            &bob,
+        ]);
+        assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+        world.write_pass();
+        let (exit, value) = world.json(&[
+            "proxy",
+            "start",
+            "--detach",
+            "--listen",
+            "127.0.0.1:0",
+            "--pass",
+            &world.pass_path().to_string_lossy(),
+        ]);
+        assert_eq!(exit, 0, "{value:#}");
+        let (exit, value) = world.json(&["scope", "add", "127.0.0.1"]);
+        assert_eq!(exit, 0, "{value:#}");
+        world
+    }
+
+    fn root(&self) -> &Path {
+        self.tmp.path()
+    }
+
+    fn project(&self) -> PathBuf {
+        self.root().join("p")
+    }
+
+    fn secret_file(&self, name: &str, value: &str) {
+        let path = self.root().join(name);
+        fs::write(&path, value).expect("secret file");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+
+    fn tb_origin(&self) -> String {
+        format!("http://{}", self.testbed.http_addr())
+    }
+
+    fn authority_a(&self) -> String {
+        format!("127.0.0.1:{}", self.a.local_addr().expect("a").port())
+    }
+
+    fn authority_b(&self) -> String {
+        format!("127.0.0.1:{}", self.b.local_addr().expect("b").port())
+    }
+
+    /// `TB`, `ORIGIN_A` and `ORIGIN_B` replaced by the authorities.
+    fn expand(&self, text: &str) -> String {
+        text.replace("ORIGIN_A", &self.authority_a())
+            .replace("ORIGIN_B", &self.authority_b())
+            .replace("http://TB", &self.tb_origin())
+    }
+
+    fn pass_path(&self) -> PathBuf {
+        self.root().join("engagement.pass.toml")
+    }
+
+    fn write_pass(&self) {
+        let stamp = |at: OffsetDateTime| {
+            at.replace_nanosecond(0)
+                .expect("ns")
+                .format(&Rfc3339)
+                .expect("format")
+        };
+        let now = OffsetDateTime::now_utc();
+        let text = format!(
+            "format = 1\nid = \"teapot-macros-run-cli\"\nname = \"teapot macros run cli tests\"\n\n\
+             [approval]\nowner = \"teapot tests (loopback only)\"\nreference = \"bn-3v8u\"\n\
+             operator = \"teapot tests\"\nvalid_from = {}\nvalid_until = {}\nrevoked = false\n\n\
+             [[destination]]\nlabel = \"origins\"\naddress = \"127.0.0.1\"\nprotocol = \"tcp\"\nports = [{}, {}, {}]\n",
+            stamp(now - time::Duration::hours(1)),
+            stamp(now + time::Duration::days(1)),
+            self.testbed.http_addr().port(),
+            self.a.local_addr().expect("a").port(),
+            self.b.local_addr().expect("b").port(),
+        );
+        let path = self.pass_path();
+        fs::write(&path, text).expect("pass");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+
+    /// Writes `.teapot/macros/<name>.toml`, the authorities filled in.
+    fn macro_file(&self, name: &str, text: &str) {
+        let dir = self.project().join(".teapot/macros");
+        fs::create_dir_all(&dir).expect("macros dir");
+        fs::write(dir.join(format!("{name}.toml")), self.expand(text)).expect("macro");
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_teapot"));
+        cmd.args(args)
+            .arg("--project")
+            .arg(self.project())
+            .env("HOME", self.root())
+            .env("PATH", self.root().join("bin"))
+            .env("XDG_RUNTIME_DIR", self.root().join("run"))
+            .env("XDG_DATA_HOME", self.root().join("data"))
+            .env("XDG_STATE_HOME", self.root().join("state"))
+            .env("XDG_CONFIG_HOME", self.root().join("config"))
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("TEAPOT_PASS")
+            .env_remove("TEAPOT_FORMAT")
+            .env_remove("TEAPOT_PLAYPEN")
+            .env_remove("TEAPOT_ENFORCED")
+            .env_remove("TEAPOT_DETACHED")
+            .env("TERM", "xterm")
+            .env("NO_COLOR", "1")
+            .current_dir(self.root())
+            .stdin(Stdio::null());
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().expect("teapot runs")
+    }
+
+    /// Runs with `--json`: the exit code and the envelope (stdout on
+    /// success, stderr otherwise).
+    fn json(&self, args: &[&str]) -> (i32, Value) {
+        let mut all = args.to_vec();
+        all.push("--json");
+        let out = self.run(&all);
+        let text = if code(&out) == 0 {
+            stdout(&out)
+        } else {
+            stderr(&out)
+        };
+        let last = text
+            .lines()
+            .rev()
+            .find(|l| l.starts_with('{'))
+            .unwrap_or("null");
+        let value = serde_json::from_str(last).unwrap_or_else(|e| {
+            panic!(
+                "not JSON ({e}): stdout {} stderr {}",
+                stdout(&out),
+                stderr(&out)
+            )
+        });
+        (code(&out), value)
+    }
+
+    /// `macros run <name> --session <session> --yes <extra>` as JSON, checked
+    /// against the published schema (the result on exit 0, the error
+    /// otherwise).
+    fn run_macro(&self, name: &str, session: &str, extra: &[&str]) -> (i32, Value) {
+        let mut args = vec!["macros", "run", name, "--session", session, "--yes"];
+        args.extend_from_slice(extra);
+        let (exit, value) = self.json(&args);
+        let infos = all().expect("registry");
+        let line = format!("teapot {}", args.join(" "));
+        let info = command_of(&infos, &line).expect("macros run is a command");
+        let schema = if exit == 0 {
+            info.schema().result.clone()
+        } else {
+            error_schema()
+        };
+        let errors = check(&schema, &value);
+        assert!(errors.is_empty(), "{line}: {errors:#?}\n{value:#}");
+        (exit, value)
+    }
+
+    fn store(&self) -> teapot_store::annotate::Connection {
+        teapot_store::open::open_read(&ProjectDir::new(self.project())).expect("open")
+    }
+
+    /// Every job row, newest first, once no `macro-run` row is `running`
+    /// (the end row is written by the job row thread after the command
+    /// answered; hang guard).
+    fn jobs(&self) -> Vec<teapot_store::jobs::JobRow> {
+        let began = std::time::Instant::now();
+        loop {
+            let rows =
+                teapot_store::jobs::list(&self.store(), &teapot_store::jobs::JobFilter::default())
+                    .expect("jobs");
+            if rows
+                .iter()
+                .all(|j| j.kind != "macro-run" || j.state != "running")
+                || began.elapsed() > GUARD
+            {
+                return rows;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// The audit rows, once there are `at_least` of `command` (the writer
+    /// is asynchronous; hang guard).
+    fn audited(&self, command: &str, at_least: usize) -> Vec<teapot_store::audit::Event> {
+        let began = std::time::Instant::now();
+        loop {
+            let rows = teapot_store::audit::recent(&self.store(), 1000).expect("rows");
+            if rows.iter().filter(|e| e.command == command).count() >= at_least
+                || began.elapsed() > GUARD
+            {
+                return rows;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// `flows show <id>` as JSON.
+    fn flow(&self, id: u64) -> Value {
+        let (exit, value) = self.json(&["flows", "show", &id.to_string()]);
+        assert_eq!(exit, 0, "{value:#}");
+        value
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        let _ = self.command(&["proxy", "stop", "--timeout", "10"]).output();
+    }
+}
+
+/// Serves `answers.len()` connections on `listener`, one answer each, and
+/// returns the requests read (head and `Content-Length` body).
+fn serve(listener: &TcpListener, answers: Vec<String>) -> JoinHandle<Vec<String>> {
+    let listener = listener.try_clone().expect("clone");
+    std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        for answer in answers {
+            let (mut stream, _) = listener.accept().expect("accept");
+            stream.set_read_timeout(Some(GUARD)).expect("timeout");
+            let mut got = Vec::new();
+            let mut buf = [0_u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).expect("read");
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&got).into_owned();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let length = text[..end]
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if got.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            stream.write_all(answer.as_bytes()).expect("answer");
+            seen.push(String::from_utf8_lossy(&got).into_owned());
+        }
+        seen
+    })
+}
+
+/// True when no request reached `listener` (a connection that carries no
+/// request bytes is ignored, as in `requests.rs`).
+fn nothing_connected(listener: &TcpListener) -> bool {
+    listener.set_nonblocking(true).expect("nonblocking");
+    let mut none = true;
+    while let Ok((mut stream, _)) = listener.accept() {
+        stream.set_nonblocking(false).expect("blocking");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        let mut buf = [0_u8; 64];
+        if matches!(stream.read(&mut buf), Ok(n) if n > 0) {
+            none = false;
+        }
+    }
+    listener.set_nonblocking(false).expect("blocking");
+    none
+}
+
+/// The first value under `key` anywhere in `value`.
+fn find<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    match value {
+        Value::Object(map) => map
+            .get(key)
+            .or_else(|| map.values().find_map(|v| find(v, key))),
+        Value::Array(items) => items.iter().find_map(|v| find(v, key)),
+        _ => None,
+    }
+}
+
+/// The run's step rows.
+fn steps(value: &Value) -> Vec<Value> {
+    find(value, "steps")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// The `X-Checkout-Token` a flow's request carried.
+fn checkout_token(flow: &Value) -> String {
+    let head = find(flow, "request_sent_head")
+        .or_else(|| find(flow, "request_head"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    head.lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("x-checkout-token")
+                .then(|| v.trim().to_owned())
+        })
+        .unwrap_or_else(|| panic!("no X-Checkout-Token in {flow:#}"))
+}
+
+#[test]
+fn the_testbed_checkout_runs_twice_with_new_tokens_and_one_order_each() {
+    let world = World::new(&[]);
+    world.macro_file("checkout", CHECKOUT);
+    let before = state::counter("orders_placed");
+
+    let (exit, first) = world.run_macro("checkout", "alice", &[]);
+    assert_eq!(exit, 0, "{first:#}");
+    assert_eq!(state::counter("orders_placed"), before + 1, "{first:#}");
+    let (exit, second) = world.run_macro("checkout", "alice", &[]);
+    assert_eq!(exit, 0, "{second:#}");
+    assert_eq!(state::counter("orders_placed"), before + 2, "{second:#}");
+
+    for run in [&first, &second] {
+        let rows = steps(run);
+        assert_eq!(rows.len(), 5, "{run:#}");
+        for row in &rows {
+            assert_eq!(row["outcome"], "complete", "{run:#}");
+        }
+        assert_eq!(rows[1]["status"], 302, "{run:#}");
+        assert_eq!(rows[1]["class"], "3xx", "{run:#}");
+        assert_eq!(rows[4]["status"], 200, "{run:#}");
+        let set: Vec<&str> = rows[3]["set"]
+            .as_array()
+            .expect("set")
+            .iter()
+            .filter_map(|s| s["name"].as_str())
+            .collect();
+        assert_eq!(set, ["basket", "token2", "csrf2"], "{run:#}");
+        assert_eq!(find(run, "units"), Some(&Value::from(5)), "{run:#}");
+        assert_eq!(
+            find(run, "state_changing"),
+            Some(&serde_json::json!([2, 4, 5])),
+            "{run:#}"
+        );
+        // References by name, values never.
+        let refs = rows[1]["references"].to_string();
+        assert!(refs.contains("{{secret:alice.password}}"), "{refs}");
+        assert!(!run.to_string().contains("alice-pass-1"), "{run:#}");
+    }
+
+    // Each confirm carried the checkout token its own basket step minted.
+    let flow_of = |run: &Value| steps(run)[4]["flow"].as_u64().expect("flow");
+    let one = checkout_token(&world.flow(flow_of(&first)));
+    let two = checkout_token(&world.flow(flow_of(&second)));
+    assert!(one.starts_with("chk-"), "{one}");
+    assert_ne!(one, two);
+
+    // Two jobs of the macro kind, completed; `macros list` and `show` read
+    // the last one.
+    let jobs: Vec<_> = world
+        .jobs()
+        .into_iter()
+        .filter(|j| j.kind == "macro-run")
+        .collect();
+    assert_eq!(jobs.len(), 2, "{jobs:?}");
+    assert!(jobs.iter().all(|j| j.state == "completed"), "{jobs:?}");
+    assert!(jobs.iter().all(|j| j.session.as_deref() == Some("alice")));
+    assert!(jobs.iter().all(|j| j.settings["macro"] == "checkout"));
+    let (exit, listed) = world.json(&["macros", "list"]);
+    assert_eq!(exit, 0, "{listed:#}");
+    assert_eq!(
+        find(&listed, "last_run_state"),
+        Some(&Value::from("completed"))
+    );
+    assert!(
+        find(&listed, "last_run").is_some_and(Value::is_string),
+        "{listed:#}"
+    );
+    let (exit, shown) = world.json(&["macros", "show", "checkout"]);
+    assert_eq!(exit, 0, "{shown:#}");
+    assert_eq!(
+        find(&shown, "last_run_state"),
+        Some(&Value::from("completed"))
+    );
+}
+
+#[test]
+fn an_unknown_outcome_stops_the_run_and_is_not_sent_again() {
+    let world = World::new(&[]);
+    world.macro_file(
+        "drop",
+        r#"format = 1
+
+[[steps]]
+state_changing = true
+
+[steps.request]
+method = "POST"
+url = "http://TB/app/api/act-drop"
+headers = [["Content-Type", "application/x-www-form-urlencoded"]]
+body = { text = "go=1" }
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "http://TB/hello"
+"#,
+    );
+    let before = state::counter("act_drop");
+    let (exit, value) = world.run_macro("drop", "alice", &[]);
+    assert_eq!(exit, 2, "{value:#}");
+    assert_eq!(value["error"]["reason"], "outcome-unknown", "{value:#}");
+    let message = value["error"]["message"].as_str().expect("message");
+    assert!(message.contains("step 1"), "{message}");
+    // The server acted once: one try, never a retry.
+    assert_eq!(state::counter("act_drop"), before + 1);
+    let job = world
+        .jobs()
+        .into_iter()
+        .find(|j| j.kind == "macro-run")
+        .expect("job");
+    assert_eq!(job.state, "failed", "{job:?}");
+    assert_eq!(
+        job.end_reason.as_deref(),
+        Some("outcome-unknown"),
+        "{job:?}"
+    );
+    let result = job.result.expect("result");
+    let rows = steps(&result);
+    assert_eq!(rows[0]["outcome"], "unknown", "{result:#}");
+    assert_eq!(rows[1]["outcome"], "not-run", "{result:#}");
+    assert_eq!(find(&result, "units"), Some(&Value::from(1)), "{result:#}");
+}
+
+#[test]
+fn a_missing_extraction_names_the_step_and_the_rule() {
+    let world = World::new(&[]);
+    world.macro_file(
+        "missing",
+        r#"format = 1
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "http://TB/hello"
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "http://TB/hello"
+
+[[steps.extract]]
+name = "order_ref"
+from = "regex"
+expr = "ORDER-([0-9]+)"
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "http://TB/hello?ref={{order_ref}}"
+"#,
+    );
+    let (exit, value) = world.run_macro("missing", "alice", &[]);
+    assert_eq!(exit, 2, "{value:#}");
+    assert_eq!(value["error"]["reason"], "extract-missing", "{value:#}");
+    let message = value["error"]["message"].as_str().expect("message");
+    assert!(message.contains("step 2"), "{message}");
+    assert!(message.contains("order_ref"), "{message}");
+    assert!(message.contains("regex"), "{message}");
+    // The text error says the same.
+    let out = world.run(&["macros", "run", "missing", "--session", "alice", "--yes"]);
+    assert_eq!(code(&out), 2);
+    let text = stderr(&out);
+    assert!(
+        text.contains("step 2") && text.contains("order_ref"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_ten_mebibyte_answer_is_read_within_bounds() {
+    let world = World::new(&[]);
+    world.macro_file(
+        "large",
+        r#"format = 1
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "http://TB/large?bytes=10485760"
+
+[[steps.extract]]
+name = "never"
+from = "regex"
+expr = "NOT-IN-THE-PATTERN-([0-9]+)"
+"#,
+    );
+    let (exit, value) = world.run_macro("large", "alice", &[]);
+    assert_eq!(exit, 2, "{value:#}");
+    assert_eq!(value["error"]["reason"], "extract-missing", "{value:#}");
+    let message = value["error"]["message"].as_str().expect("message");
+    assert!(
+        message.contains("step 1") && message.contains("never"),
+        "{message}"
+    );
+    assert!(message.len() < 2048, "{message}");
+    // The engine is still there and answers.
+    let (exit, status) = world.json(&["proxy", "status"]);
+    assert_eq!(exit, 0, "{status:#}");
+}
+
+#[test]
+fn dry_run_lists_the_steps_and_the_units_and_sends_nothing() {
+    let world = World::new(&["http://ORIGIN_A"]);
+    world.macro_file(
+        "plan",
+        r#"format = 1
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "http://ORIGIN_A/form"
+
+[[steps.extract]]
+name = "csrf"
+from = "css_selector"
+expr = "input[name=csrf]"
+
+[[steps]]
+state_changing = true
+
+[steps.request]
+method = "POST"
+url = "http://ORIGIN_A/buy"
+headers = [["X-Token", "{{secret:alice.token}}"]]
+body = { text = "csrf={{csrf}}" }
+
+[[steps]]
+state_changing = true
+
+[steps.request]
+method = "POST"
+url = "http://ORIGIN_A/confirm"
+"#,
+    );
+    let (exit, value) = world.run_macro("plan", "alice", &["--dry-run"]);
+    assert_eq!(exit, 0, "{value:#}");
+    assert_eq!(
+        find(&value, "dry_run"),
+        Some(&Value::from(true)),
+        "{value:#}"
+    );
+    assert_eq!(
+        find(&value, "outcome"),
+        Some(&Value::from("planned")),
+        "{value:#}"
+    );
+    assert_eq!(find(&value, "units"), Some(&Value::from(3)), "{value:#}");
+    assert_eq!(
+        find(&value, "state_changing"),
+        Some(&serde_json::json!([2, 3])),
+        "{value:#}"
+    );
+    let rows = steps(&value);
+    assert_eq!(rows.len(), 3, "{value:#}");
+    assert!(rows.iter().all(|r| r["outcome"] == "planned"), "{value:#}");
+    assert_eq!(rows[0]["set"][0]["name"], "csrf", "{value:#}");
+
+    // --until 1: one step planned, one unit.
+    let (exit, value) = world.run_macro("plan", "alice", &["--dry-run", "--until", "1"]);
+    assert_eq!(exit, 0, "{value:#}");
+    assert_eq!(find(&value, "units"), Some(&Value::from(1)), "{value:#}");
+    let rows = steps(&value);
+    assert_eq!(rows[0]["outcome"], "planned", "{value:#}");
+    assert_eq!(rows[1]["outcome"], "not-run", "{value:#}");
+
+    // Text: the steps as a table, and what would be spent.
+    let out = world.run(&["macros", "run", "plan", "--session", "alice", "--dry-run"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let text = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(text.contains("/buy") && text.contains("planned"), "{text}");
+    assert!(!text.contains(SECRET_MARK), "{text}");
+
+    assert!(nothing_connected(&world.a), "a dry run sent a request");
+    assert!(
+        world.jobs().iter().all(|j| j.kind != "macro-run"),
+        "a dry run started a job"
+    );
+}
+
+#[test]
+fn until_stops_after_that_step() {
+    let world = World::new(&[]);
+    world.macro_file("checkout", CHECKOUT);
+    let (exit, value) = world.run_macro("checkout", "alice", &["--until", "2"]);
+    assert_eq!(exit, 0, "{value:#}");
+    assert_eq!(
+        find(&value, "outcome"),
+        Some(&Value::from("until")),
+        "{value:#}"
+    );
+    let rows = steps(&value);
+    assert_eq!(rows[1]["outcome"], "complete", "{value:#}");
+    assert_eq!(rows[2]["outcome"], "not-run", "{value:#}");
+    assert_eq!(find(&value, "units"), Some(&Value::from(2)), "{value:#}");
+    assert!(rows[2]["flow"].is_null(), "{value:#}");
+    let (exit, value) = world.run_macro("checkout", "alice", &["--until", "9"]);
+    assert_eq!(exit, 1, "{value:#}");
+    assert_eq!(value["error"]["reason"], "bad-until", "{value:#}");
+}
+
+#[test]
+fn compute_fills_a_value_through_a_lua_command_and_cannot_send() {
+    let world = World::new(&[]);
+    world.macro_file(
+        "signed",
+        r#"format = 1
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "http://TB/app/login"
+
+[[steps.extract]]
+name = "login_csrf"
+from = "css_selector"
+expr = "input[name=csrf_token]"
+
+[[steps]]
+state_changing = false
+
+[steps.compute]
+command = "macro.sign"
+sets = ["sig", "count"]
+
+[steps.request]
+method = "GET"
+url = "http://TB/echo"
+headers = [["X-Sig", "{{sig}}"], ["X-Count", "{{count}}"]]
+
+[[steps.extract]]
+name = "echoed"
+from = "regex"
+expr = "(?i)x-sig: (sig-csrf-[0-9]+)"
+"#,
+    );
+    let (exit, value) = world.run_macro("signed", "alice", &[]);
+    assert_eq!(exit, 0, "{value:#}");
+    let rows = steps(&value);
+    assert_eq!(rows[1]["compute"], "macro.sign", "{value:#}");
+    let set = rows[1]["set"].as_array().expect("set");
+    let sig = set.iter().find(|s| s["name"] == "sig").expect("sig");
+    assert_eq!(sig["by"], "compute", "{value:#}");
+    // `sig-` and the testbed's `csrf-NNNN`.
+    assert_eq!(sig["len"], 13, "{value:#}");
+    let echoed = set.iter().find(|s| s["name"] == "echoed").expect("echoed");
+    assert_eq!(
+        echoed["len"], 13,
+        "the echo carried the computed value: {value:#}"
+    );
+    let count = set.iter().find(|s| s["name"] == "count").expect("count");
+    assert_eq!(count["len"], 1, "{value:#}");
+
+    // A compute command that sends is refused, and nothing reaches the
+    // origin it names.
+    world.macro_file(
+        "leaky",
+        r#"format = 1
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "http://TB/app/login"
+
+[[steps.extract]]
+name = "login_csrf"
+from = "css_selector"
+expr = "input[name=csrf_token]"
+
+[[steps]]
+state_changing = false
+
+[steps.compute]
+command = "macro.leak"
+sets = ["sig"]
+
+[steps.request]
+method = "GET"
+url = "http://TB/hello?s={{sig}}"
+"#,
+    );
+    let (exit, value) = world.run_macro("leaky", "alice", &[]);
+    assert_eq!(exit, 4, "{value:#}");
+    assert_eq!(value["error"]["reason"], "compute-cannot-send", "{value:#}");
+    assert!(
+        nothing_connected(&world.a),
+        "a compute command sent a request"
+    );
+}
+
+#[test]
+fn another_sessions_secret_is_refused_before_anything_is_sent() {
+    let world = World::new(&["http://ORIGIN_A"]);
+    world.macro_file(
+        "foreign",
+        r#"format = 1
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "http://ORIGIN_A/start"
+
+[[steps]]
+state_changing = true
+
+[steps.request]
+method = "POST"
+url = "http://ORIGIN_A/login"
+body = { text = "password={{secret:bob.password}}" }
+"#,
+    );
+    for extra in [&[][..], &["--dry-run"][..]] {
+        let (exit, value) = world.run_macro("foreign", "alice", extra);
+        assert_eq!(exit, 4, "{value:#}");
+        assert_eq!(
+            value["error"]["reason"], "macro-foreign-secret",
+            "{value:#}"
+        );
+        let error = value["error"].to_string();
+        assert!(
+            error.contains("teapot macros run foreign --session bob"),
+            "{error}"
+        );
+        assert!(!error.contains("bob-pass-1"), "{error}");
+    }
+    assert!(
+        nothing_connected(&world.a),
+        "a refused macro sent a request"
+    );
+    assert!(
+        world.jobs().iter().all(|j| j.kind != "macro-run"),
+        "a refused macro started a job"
+    );
+}
+
+/// The two-origin macro: step 1 sends alice's secret to her origin (A),
+/// which answers a 307 to B with a value the macro extracts; step 2 would
+/// send the secret to B, which is not one of alice's origins.
+const OFF_ORIGIN: &str = r#"format = 1
+
+[[steps]]
+state_changing = true
+
+[steps.request]
+method = "POST"
+url = "http://ORIGIN_A/start"
+headers = [["X-Token", "{{secret:alice.token}}"], ["Content-Type", "text/plain"]]
+body = { text = "t={{secret:alice.token}}" }
+
+[[steps.extract]]
+name = "ticket"
+from = "regex"
+expr = "ticket=([A-Za-z0-9-]+)"
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "http://ORIGIN_B/next?ticket={{ticket}}"
+headers = [["X-Token", "{{secret:alice.token}}"]]
+"#;
+
+#[test]
+fn a_redirect_off_origin_is_not_followed_and_a_secret_never_goes_to_another_origin() {
+    let world = World::new(&["http://ORIGIN_A"]);
+    world.macro_file("hop", OFF_ORIGIN);
+    let answer = format!(
+        "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{}/steal\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\nticket={VAR_MARK}",
+        world.authority_b(),
+        "ticket=".len() + VAR_MARK.len(),
+    );
+    let server = serve(&world.a, vec![answer.clone(), answer]);
+
+    // JSON and text: the run stops at step 2 with session-origin.
+    let (exit, value) = world.run_macro("hop", "alice", &[]);
+    assert_eq!(exit, 4, "{value:#}");
+    assert_eq!(value["error"]["reason"], "session-origin", "{value:#}");
+    let message = value["error"]["message"].as_str().expect("message");
+    assert!(message.contains("step 2"), "{message}");
+    assert!(message.contains("{{secret:alice.token}}"), "{message}");
+    let out = world.run(&["macros", "run", "hop", "--session", "alice", "--yes"]);
+    assert_eq!(code(&out), 4);
+    let text = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(text.contains("session-origin"), "{text}");
+
+    // A got the secret twice (its origin); B got nothing (no redirect
+    // followed, no step 2).
+    let seen = server.join().expect("server");
+    assert_eq!(seen.len(), 2);
+    assert!(seen.iter().all(|r| r.contains(SECRET_MARK)), "{seen:?}");
+    assert!(
+        nothing_connected(&world.b),
+        "a request reached the other origin"
+    );
+
+    // The step table of the stored result: step 1 is the 307 itself.
+    let job = world
+        .jobs()
+        .into_iter()
+        .find(|j| j.kind == "macro-run")
+        .expect("job");
+    assert_eq!(job.state, "failed", "{job:?}");
+    assert_eq!(job.end_reason.as_deref(), Some("session-origin"));
+    let result = job.result.expect("result");
+    let rows = steps(&result);
+    assert_eq!(rows[0]["status"], 307, "{result:#}");
+    assert_eq!(rows[0]["class"], "3xx", "{result:#}");
+    assert_eq!(rows[0]["outcome"], "complete", "{result:#}");
+    assert_eq!(rows[1]["outcome"], "refused", "{result:#}");
+    assert_eq!(rows[1]["reason"], "session-origin", "{result:#}");
+
+    // Neither the secret nor the extracted value is in any output, error,
+    // audit row or job result.
+    let all = format!("{value}{text}");
+    for mark in [SECRET_MARK, VAR_MARK] {
+        assert!(!all.contains(mark), "{mark} printed: {all}");
+        for job in world.jobs() {
+            let row = format!(
+                "{:?} {} {:?} {}",
+                job.result, job.settings, job.end_reason, job.scope
+            );
+            assert!(!row.contains(mark), "{mark} in a job row: {row}");
+        }
+        for event in world.audited("macros.run", 2) {
+            let row = format!("{} {:?} {}", event.args, event.reason, event.command);
+            assert!(!row.contains(mark), "{mark} in an audit row: {row}");
+        }
+    }
+}

@@ -19,6 +19,7 @@ expression: steady
   "macro": {
     "file": "<project>/.teapot/macros/checkout.toml",
     "last_run": null,
+    "last_run_state": null,
     "name": "checkout",
     "reason": "never verified; `teapot macros verify checkout` runs it and marks it",
     "references": [

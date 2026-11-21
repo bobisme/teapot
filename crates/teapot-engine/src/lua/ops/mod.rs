@@ -44,6 +44,15 @@ pub const CANCELLED: &str = "cancelled";
 pub async fn run(cx: &Cx, engine: Option<&EngineCtx>, job: JobId, request: OpRequest) -> OpResult {
     tracing::trace!(%job, "check-state operation");
     let _ = engine;
+    // bn-3v8u: a macro step's compute command sends nothing
+    // (`crate::macros::run`).
+    if matches!(
+        request,
+        OpRequest::HttpSend(_) | OpRequest::HttpSendAll(_) | OpRequest::Cmd { .. }
+    ) && crate::macros::run::is_compute_job(job)
+    {
+        return Err(crate::macros::run::compute_send_refused(name(&request)));
+    }
     match request {
         // bn-1qnr: the fake op of the scheduler's tests.
         OpRequest::Sleep(wait) => {

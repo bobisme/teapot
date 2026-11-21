@@ -492,6 +492,29 @@ pub fn get(conn: &Connection, id: u64) -> Result<Option<JobRow>, JobsError> {
         .optional()?)
 }
 
+/// bn-3v8u: the newest job of `kind` whose settings have the string
+/// `value` at the top-level key `key` (`macros list` finds a macro's last
+/// run by `kind = 'macro-run'`, `settings.macro = <name>`).
+///
+/// # Errors
+///
+/// SQLite errors.
+pub fn latest_with_setting(
+    conn: &Connection,
+    kind: &str,
+    key: &str,
+    value: &str,
+) -> Result<Option<JobRow>, JobsError> {
+    let path = format!("$.\"{}\"", key.replace('"', ""));
+    Ok(conn
+        .prepare_cached(&format!(
+            "SELECT {COLUMNS} FROM jobs WHERE kind = ?1 AND json_extract(settings, ?2) = ?3 \
+             ORDER BY id DESC LIMIT 1"
+        ))?
+        .query_row(params![kind, path, value], row_of)
+        .optional()?)
+}
+
 /// Jobs matching `filter`, newest (largest id) first.
 ///
 /// # Errors
@@ -581,6 +604,31 @@ mod tests {
         assert_eq!(row.session.as_deref(), Some("alice"));
         let unbound = get(&conn, 8).expect("get").expect("row");
         assert_eq!(unbound.pass, None, "unbound: no pass id and no digest");
+    }
+
+    #[test]
+    fn the_latest_job_of_a_kind_with_a_setting() {
+        let conn = conn();
+        let job = |id: u64, kind: &str, name: &str| NewJob {
+            kind: kind.to_owned(),
+            settings: json!({"macro": name}),
+            ..new_job(id, false)
+        };
+        insert(&conn, &job(1, "macro-run", "checkout")).expect("insert");
+        insert(&conn, &job(2, "macro-run", "login")).expect("insert");
+        insert(&conn, &job(3, "macro-run", "checkout")).expect("insert");
+        insert(&conn, &job(4, "crawl", "checkout")).expect("insert");
+        let found = latest_with_setting(&conn, "macro-run", "macro", "checkout")
+            .expect("query")
+            .expect("a row");
+        assert_eq!(found.id, 3);
+        let login = latest_with_setting(&conn, "macro-run", "macro", "login").expect("query");
+        assert_eq!(login.map(|r| r.id), Some(2));
+        assert!(
+            latest_with_setting(&conn, "macro-run", "macro", "nothing")
+                .expect("query")
+                .is_none()
+        );
     }
 
     #[test]

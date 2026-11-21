@@ -796,6 +796,14 @@ expression: pretty(&listing)
       "name": "macros.check",
       "streaming": false,
       "summary": "Check a macro against its recorded responses, sending nothing"
+    },
+    {
+      "command": "macros run",
+      "destructive": 2,
+      "effect": "mutating",
+      "name": "macros.run",
+      "streaming": false,
+      "summary": "Run a macro's steps in order as a session"
     }
   ]
 }

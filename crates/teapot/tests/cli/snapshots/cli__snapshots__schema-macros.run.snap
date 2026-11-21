@@ -1,0 +1,428 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "MacrosRunArgs": {
+        "description": "Arguments of `teapot macros run`.",
+        "properties": {
+          "dry_run": {
+            "default": false,
+            "description": "List the steps, which change state, and the units the run needs\nagainst the units left; send nothing.",
+            "type": "boolean"
+          },
+          "name": {
+            "description": "The macro: its file name without `.toml`.",
+            "type": "string"
+          },
+          "session": {
+            "default": null,
+            "description": "The session the steps are sent as; default: the project's default\nsession (`sessions use`), else none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "until": {
+            "default": null,
+            "description": "Stop after this step (from 1): the steps after it are not sent.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/MacrosRunArgs"
+  },
+  "command": "macros run",
+  "destructive": 2,
+  "effect": "mutating",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "description": "The command that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "macros.run",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "MacroRun": {
+        "description": "What `macros run` did, or with `--dry-run` would do.",
+        "properties": {
+          "dry_run": {
+            "description": "True when nothing was sent.",
+            "type": "boolean"
+          },
+          "job": {
+            "description": "The job; null with `--dry-run`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "The macro.",
+            "type": "string"
+          },
+          "outcome": {
+            "description": "`completed` (every step), `until` (stopped after `--until`) or\n`planned` (`--dry-run`).",
+            "type": "string"
+          },
+          "session": {
+            "description": "The session the steps went as; null for none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state_changing": {
+            "description": "The steps marked state-changing that this run sends (from 1).",
+            "items": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "steps": {
+            "description": "The steps, in order.",
+            "items": {
+              "$ref": "#/$defs/StepRun"
+            },
+            "type": "array"
+          },
+          "units": {
+            "description": "Units the run spent (with `--dry-run`: would spend), one per step\nsent.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "units_left": {
+            "description": "Units of the pass's `requests` ceiling left; null when requests are\nnot metered.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "variables": {
+            "description": "Every variable bound at the end, names and lengths.",
+            "items": {
+              "$ref": "#/$defs/VariableSet"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "dry_run",
+          "outcome",
+          "state_changing",
+          "units",
+          "steps",
+          "variables"
+        ],
+        "type": "object"
+      },
+      "StepRun": {
+        "description": "One step of a run.",
+        "properties": {
+          "class": {
+            "description": "The response class: `2xx`, `3xx`, `4xx`, `5xx`, `1xx`, or `blocked`\n(a challenge); null without a response.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "compute": {
+            "description": "The compute command, or null.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "flow": {
+            "description": "The flow recorded for it; null when nothing was sent or capture is\noff.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "method": {
+            "description": "The method.",
+            "type": "string"
+          },
+          "outcome": {
+            "description": "`complete` (sent and answered), `unknown` (written, no complete\nanswer), `stopped` (a stop cut it), `refused` (not sent: a refusal or\na failure before sending), `failed` (sent, then its extraction or\ncheck failed), `planned` (`--dry-run`) or `not-run` (after the step\nthat ended the run, or past `--until`).",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why it did not complete, as a reason word; null otherwise.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "references": {
+            "description": "The references it used, by name, each once (`{{csrf}}`,\n`{{secret:alice.password}}`).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "set": {
+            "description": "The variables it set, in order.",
+            "items": {
+              "$ref": "#/$defs/VariableSet"
+            },
+            "type": "array"
+          },
+          "state_changing": {
+            "description": "The step changes state on the target.",
+            "type": "boolean"
+          },
+          "status": {
+            "description": "The response status; null without one.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "step": {
+            "description": "The step, from 1.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "url": {
+            "description": "The URL as written in the file, references by name. Text from a\nfile: escaped before it reaches a terminal.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "step",
+          "method",
+          "url",
+          "state_changing",
+          "outcome",
+          "set",
+          "references"
+        ],
+        "type": "object"
+      },
+      "VariableSet": {
+        "description": "A variable a step set: its name and the length of its value. Never the\nvalue.",
+        "properties": {
+          "by": {
+            "description": "`extract` (an extract rule of this step) or `compute` (this step's\ncompute command).",
+            "type": "string"
+          },
+          "len": {
+            "description": "Bytes in its value.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "description": "The variable.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "len",
+          "by"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "run": {
+        "$ref": "#/$defs/MacroRun"
+      }
+    },
+    "required": [
+      "run",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Run a macro's steps in order as a session"
+}

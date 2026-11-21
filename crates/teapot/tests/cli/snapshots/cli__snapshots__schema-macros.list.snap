@@ -195,7 +195,14 @@ expression: pretty(schema)
             ]
           },
           "last_run": {
-            "description": "When the macro last ran, as RFC 3339; null when it never did, or\nuntil `macros run` records runs (bn-3v8u).",
+            "description": "When the macro last ran (its latest `macros run` job ended, or\nstarted if it is still running), as RFC 3339; null when it never\ndid.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_run_state": {
+            "description": "bn-3v8u: how that run ended: the job's state (`completed`, `failed`,\n`stopped`, `budget`, `running`, ...); null when it never ran.",
             "type": [
               "string",
               "null"
