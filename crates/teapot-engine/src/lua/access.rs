@@ -120,6 +120,11 @@ impl Access {
         Self::default()
     }
 
+    /// Counts `t.log` lines per script in `health` (bn-30oe).
+    pub fn count_lines_in(&self, health: std::sync::Arc<super::health::Health>) {
+        let _ = self.log.health.set(health);
+    }
+
     /// What each state is given at its start (`teapot_lua::access::attach`).
     #[must_use]
     pub fn engine_access(&self) -> EngineAccess {
@@ -487,6 +492,8 @@ struct Bucket {
 #[derive(Debug, Default)]
 pub struct LogAccess {
     clock: OnceLock<SharedClock>,
+    /// Counts the lines and the dropped lines per script (bn-30oe).
+    health: OnceLock<std::sync::Arc<super::health::Health>>,
     buckets: Mutex<HashMap<String, Bucket>>,
 }
 
@@ -520,7 +527,6 @@ impl LogAccess {
         bucket.at = now;
         if bucket.milli < 1000 {
             bucket.dropped += 1;
-            // bn-30oe: count the dropped line in the script's health record.
             return None;
         }
         bucket.milli -= 1000;
@@ -531,14 +537,19 @@ impl LogAccess {
 impl ScriptLog for LogAccess {
     fn log(&self, script: &str, level: LogLevel, message: &[u8]) {
         let Some(dropped) = self.admit(script) else {
+            if let Some(health) = self.health.get() {
+                health.log_line(script, true);
+            }
             return;
         };
+        if let Some(health) = self.health.get() {
+            health.log_line(script, false);
+        }
         let name = mask::escaped(script.as_bytes());
         if dropped > 0 {
             tracing::warn!(target: LOG_TARGET, script = %name, dropped, "t.log: lines were dropped (more than {LOG_PER_SECOND} a second)");
         }
         let text = mask::escaped_up_to(message, LOG_SHOWN);
-        // bn-30oe: the line (its level and text) in the script's health record.
         match level {
             LogLevel::Debug => tracing::debug!(target: LOG_TARGET, script = %name, "{text}"),
             LogLevel::Info => tracing::info!(target: LOG_TARGET, script = %name, "{text}"),

@@ -71,6 +71,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use asupersync::Cx;
 use teapot_core::decode::{Limits as DecodeLimits, decode_body};
@@ -85,9 +86,11 @@ use teapot_lua::api::on::HookTable;
 use teapot_lua::handoff::{
     BodyState, FlowAction, FlowChange, FlowSnapshot, HookEvent, HookOutcome, HookRef, HookReply,
 };
+use teapot_store::config::lua::LuaConfig;
 
 use super::call::{HookCaller, HookRequest};
 use super::change::{self, ScriptRef};
+use super::health::Health;
 use super::loader::{Loader, ScriptSet};
 use crate::gate::scope::ScopeSnapshot;
 use crate::intercept::Intercept;
@@ -157,6 +160,9 @@ pub struct LuaStage {
     /// reads the flow's own (`none` for a flow in hand).
     noise: Option<Arc<dyn NoiseSource>>,
     snapshots: Arc<AtomicU64>,
+    /// Counts every call's outcome per script and withholds the calls of a
+    /// disabled script (bn-30oe).
+    health: Arc<Health>,
 }
 
 impl fmt::Debug for LuaStage {
@@ -180,6 +186,7 @@ impl super::Lua {
             intercept: None,
             noise: None,
             snapshots: Arc::new(AtomicU64::new(0)),
+            health: Arc::clone(&self.health),
         }
     }
 }
@@ -196,7 +203,16 @@ impl LuaStage {
             intercept: None,
             noise: None,
             snapshots: Arc::new(AtomicU64::new(0)),
+            health: Arc::new(Health::new(LuaConfig::default().disable_after)),
         }
+    }
+
+    /// Counts hook outcomes in `health` instead (tests; the engine's is the
+    /// host's, [`super::Lua::health`]).
+    #[must_use]
+    pub fn with_health(mut self, health: Arc<Health>) -> Self {
+        self.health = health;
+        self
     }
 
     /// Pauses a flow whose hook called `flow:intercept()` in `intercept`'s
@@ -313,7 +329,22 @@ impl LuaStage {
         self.snapshots.fetch_add(1, Ordering::Relaxed);
         let response = matches!(event, HookEvent::Response | HookEvent::ResponseHeaders);
         let plan = match set.table.plan_or_back(event, snapshot) {
-            Ok(plan) => plan,
+            Ok(mut plan) => {
+                // bn-30oe: a disabled script is sent nothing.
+                self.health.withhold(&set, &mut plan.hooks);
+                if plan.hooks.is_empty() {
+                    let own = plan.flow.map(|snap| {
+                        if response {
+                            snap.response_body
+                        } else {
+                            snap.request_body
+                        }
+                    });
+                    put_back(own.and_then(into_wire));
+                    return StageOutcome::Continue;
+                }
+                plan
+            }
             Err(snapshot) => {
                 // Nothing matched: the bytes move back, uncopied.
                 let snapshot = *snapshot;
@@ -334,6 +365,7 @@ impl LuaStage {
             };
             wire_of(own).map(<[u8]>::to_vec)
         }));
+        let scripts = script_names(&set, &plan.hooks);
         StageOutcome::Call(Box::new(HookWait {
             send: HookSend {
                 service: Arc::clone(&self.service),
@@ -343,6 +375,9 @@ impl LuaStage {
                     hooks: plan.hooks,
                     flow: plan.flow,
                 },
+                health: Arc::clone(&self.health),
+                scripts,
+                scripts_of: Arc::clone(&self.scripts),
             },
             set,
             intercept: self.intercept.clone(),
@@ -533,6 +568,13 @@ impl Eq for HookWait {}
 pub struct HookSend {
     service: Arc<dyn HookService>,
     request: HookRequest,
+    /// Where the call's outcome is counted (bn-30oe): the one place every
+    /// pipeline hook call passes through.
+    health: Arc<Health>,
+    /// The scripts the call runs hooks of, in order, each once.
+    scripts: Vec<String>,
+    /// The loaded set, to read which script the hook thread is running.
+    scripts_of: Arc<Loader>,
 }
 
 impl HookSend {
@@ -552,8 +594,24 @@ impl HookSend {
     /// Sends the call and waits for its reply, at most the deadline (never
     /// blocks a worker on the hook thread: `super::call`).
     pub async fn call(self, cx: &Cx) -> HookReply {
-        let Self { service, request } = self;
-        service.call(cx, request).await
+        let Self {
+            service,
+            request,
+            health,
+            scripts,
+            scripts_of,
+        } = self;
+        let (generation, event) = (request.generation, request.event);
+        let began = cx.now();
+        let reply = service.call(cx, request).await;
+        let round_trip = Duration::from_nanos(cx.now().duration_since(began));
+        health.observe(
+            &scripts_of,
+            (generation, event, &scripts),
+            Some(round_trip),
+            &reply.outcome,
+        );
+        reply
     }
 }
 
@@ -632,8 +690,6 @@ impl HookResume {
     /// The change to apply: the hooks' own, the edits before a failure, or
     /// none; tags the flow for every outcome but `Done`.
     fn change(&self, reply: HookReply, mut tag: impl FnMut(&str)) -> FlowChange {
-        // bn-30oe: record `reply.outcome` per script here (health counts
-        // errors, timeouts and Busy; 20 in a row disable the script).
         let mut tag_all = |prefix: &str| {
             for script in &self.scripts {
                 tag(&script_tag(prefix, script));

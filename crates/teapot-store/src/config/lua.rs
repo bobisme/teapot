@@ -6,6 +6,7 @@
 //! hook-instructions = 10000000    # instructions one hook call may run
 //! memory-mb = 256                 # memory each Lua state may use
 //! check-instructions = 10000000   # instructions a job may run between yields
+//! disable-after-failures = 20     # consecutive failed hook calls that disable a script
 //! ```
 //!
 //! The engine turns [`LuaConfig`] into `teapot_lua::Limits`; the defaults
@@ -35,6 +36,10 @@ pub struct Lua {
     pub memory_mb: Option<u64>,
     /// Instructions a check-state job may run between two yields.
     pub check_instructions: Option<u64>,
+    /// Hook calls of one script that may fail in a row (an error, a limit, a
+    /// timeout or a full queue; a success resets the count) before it is
+    /// disabled until `scripts reload` (plan 8, bn-30oe).
+    pub disable_after_failures: Option<u64>,
 }
 
 impl Section for Lua {
@@ -68,6 +73,8 @@ pub struct LuaConfig {
     pub memory_bytes: u64,
     /// Instructions a job may run between two yields.
     pub check_instructions: u64,
+    /// Consecutive failed hook calls that disable a script.
+    pub disable_after: u32,
 }
 
 impl Default for LuaConfig {
@@ -77,6 +84,7 @@ impl Default for LuaConfig {
             hook_instructions: 10_000_000,
             memory_bytes: 256 * 1024 * 1024,
             check_instructions: 10_000_000,
+            disable_after: 20,
         }
     }
 }
@@ -84,6 +92,7 @@ impl Default for LuaConfig {
 const DEADLINE_MS: (u64, u64) = (50, 60_000);
 const INSTRUCTIONS: (u64, u64) = (10_000, 10_000_000_000);
 const MEMORY_MB: (u64, u64) = (16, 16 * 1024);
+const DISABLE_AFTER: (u64, u64) = (1, 1_000_000);
 
 impl Lua {
     /// The settings, with defaults for absent keys.
@@ -128,6 +137,13 @@ impl Lua {
                 d.check_instructions,
                 INSTRUCTIONS,
             )?,
+            disable_after: u32::try_from(check(
+                "disable-after-failures",
+                self.disable_after_failures,
+                u64::from(d.disable_after),
+                DISABLE_AFTER,
+            )?)
+            .unwrap_or(u32::MAX),
         })
     }
 }
@@ -154,6 +170,14 @@ mod tests {
         assert_eq!(resolved.hook_deadline, Duration::from_millis(250));
         assert_eq!(resolved.memory_bytes, 64 * 1024 * 1024);
         assert_eq!(resolved.hook_instructions, 10_000_000);
+        assert_eq!(resolved.disable_after, 20);
+        std::fs::write(&path, "[lua]\ndisable-after-failures = 5\n").expect("write");
+        let five = Config::load_with(&path, REGISTRY).expect("load");
+        let five = five.section::<Lua>().expect("section").resolve();
+        assert_eq!(five.expect("ok").disable_after, 5);
+        std::fs::write(&path, "[lua]\ndisable-after-failures = 0\n").expect("write");
+        assert!(Config::load_with(&path, REGISTRY).is_err());
+        std::fs::write(&path, "[lua]\nhook-deadline-ms = 250\n").expect("write");
 
         // Below the floor: refused with the key and the range.
         std::fs::write(&path, "[lua]\nhook-deadline-ms = 5\n").expect("write");

@@ -357,3 +357,49 @@ fn the_rows_own_fix_is_the_command_shown() {
     sim.key(Key::char('t'));
     assert!(sim.screen(LARGE.0, LARGE.1).contains("--engine-said-so"));
 }
+
+/// A script the engine stopped calling after repeated hook failures
+/// (bn-30oe): state `disabled`, with the error, the last failure and the fix.
+fn disabled() -> Value {
+    let mut s = script("flaky", "user", "disabled");
+    s["file"] = json!("/home/u/.config/teapot/scripts/flaky.lua");
+    s["hooks"] = json!(["request (line 2)"]);
+    s["error"] = json!("/home/u/.config/teapot/scripts/flaky.lua:3: boom\u{1b}[31m");
+    s["error_line"] = json!(3);
+    s["error_kind"] = json!("error");
+    s["fix"] = json!("teapot scripts reload");
+    s["note"] = json!("disabled after 20 failed hook calls in a row");
+    s["calls"] = json!(20);
+    s["errors"] = json!(20);
+    s["last_failure"] = json!("request hook, line 3: boom");
+    s
+}
+
+#[test]
+fn a_disabled_script_shows_its_state_error_fix_and_raises_one_toast() {
+    let (mut sim, engine) = rig(vec![running()], vec![dump()]);
+    let mut now = disabled();
+    now["name"] = json!("orders");
+    engine.set(vec![now], vec![]);
+    sim.event(&Event::Tick);
+    sim.event(&Event::Tick);
+    sim.event(&Event::Tick);
+    let toasts = sim.model().shell().toasts().items().to_vec();
+    assert_eq!(toasts.len(), 1, "{toasts:?}");
+    assert!(toasts[0].text.contains("orders"), "{toasts:?}");
+    assert!(
+        toasts[0].text.contains("teapot scripts reload"),
+        "{toasts:?}"
+    );
+    sim.key(Key::char('2'));
+    let screen = sim.screen(LARGE.0, LARGE.1);
+    for needle in [
+        "disabled",
+        "flaky.lua:3: boom",
+        "teapot scripts reload",
+        "request hook, line 3: boom",
+    ] {
+        assert!(screen.contains(needle), "{needle}: {}", screen.text());
+    }
+    assert!(!screen.text().contains('\u{1b}'), "escaped");
+}

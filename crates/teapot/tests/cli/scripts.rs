@@ -457,3 +457,125 @@ fn text_and_json_of_scripts_list_and_reload() {
     );
     insta::assert_snapshot!("scripts-run-text", text);
 }
+
+/// One GET through the engine's listener to `origin`: the status line.
+fn relayed_get(listener: &str, origin: std::net::SocketAddr, path: &str) -> String {
+    use std::io::{Read as _, Write as _};
+    let mut stream = std::net::TcpStream::connect(listener).expect("connect");
+    // Only a hang guard.
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .expect("hang guard");
+    write!(
+        stream,
+        "GET http://{origin}{path} HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"
+    )
+    .expect("write");
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply).expect("read");
+    String::from_utf8_lossy(&reply)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_owned()
+}
+
+#[test]
+fn a_script_that_always_errors_is_disabled_and_visible_until_reload() {
+    let w = World::new();
+    let store = w.project().join(".teapot");
+    fs::create_dir_all(&store).expect("store dir");
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).expect("chmod");
+    fs::write(
+        store.join("config.toml"),
+        "[lua]\ndisable-after-failures = 3\n",
+    )
+    .expect("config");
+    write(
+        &w.user_dir().join("flaky.lua"),
+        "local t = require('teapot')\nt.on('request', function(flow)\n  error('boom')\nend)\n",
+    );
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let origin = testbed.http_addr();
+    w.start(&[]);
+    let (_, status) = w.json(&["proxy", "status"]);
+    let listener = status["proxy"]["engine"]["listener"]
+        .as_str()
+        .expect("listener")
+        .to_owned();
+
+    // Two failures: still running, the flow went on (the hook failed open).
+    for _ in 0..2 {
+        assert_eq!(relayed_get(&listener, origin, "/hello"), "HTTP/1.1 200 OK");
+    }
+    let (_, v) = w.json(&["scripts", "list"]);
+    assert_eq!(row(&v, "flaky")["state"], "running", "{v:#}");
+    assert_eq!(row(&v, "flaky")["consecutive_failures"], 2);
+
+    // The third crosses the setting.
+    assert_eq!(relayed_get(&listener, origin, "/hello"), "HTTP/1.1 200 OK");
+    let (exit, v) = w.json(&["scripts", "list"]);
+    assert_eq!(exit, 0, "{v:#}");
+    let flaky = row(&v, "flaky");
+    assert_eq!(flaky["state"], "disabled", "{v:#}");
+    assert_eq!(flaky["error_line"], 3);
+    assert_eq!(flaky["error_kind"], "error");
+    assert_eq!(flaky["fix"], "teapot scripts reload");
+    assert_eq!(
+        (flaky["calls"].as_u64(), flaky["errors"].as_u64()),
+        (Some(3), Some(3))
+    );
+    assert_eq!(flaky["last_failure"], "request hook, line 3: boom");
+    assert!(
+        flaky["error"]
+            .as_str()
+            .is_some_and(|e| e.ends_with("flaky.lua:3: boom")),
+        "{flaky:#}"
+    );
+    let text = redact(
+        &w,
+        &stdout(&w.run(&["scripts", "list", "--format", "text"])),
+    );
+    // The round trip varies from run to run: the number is checked above.
+    let p95 = flaky["p95_us"].as_u64().expect("a round trip");
+    let text = text.replace(&format!("  3  3  {p95}  "), "  3  3  <p95>  ");
+    assert!(text.contains("<p95>"), "{text}");
+    insta::assert_snapshot!("scripts-list-disabled-text", text);
+
+    // A disabled script is not called: a fourth flow changes no count.
+    assert_eq!(relayed_get(&listener, origin, "/hello"), "HTTP/1.1 200 OK");
+
+    // Health in `proxy status`.
+    let (_, status) = w.json(&["proxy", "status"]);
+    let scripts = &status["proxy"]["health"]["scripts"];
+    assert_eq!(
+        (
+            scripts["disable_after"].as_u64(),
+            scripts["disabled"].as_u64()
+        ),
+        (Some(3), Some(1))
+    );
+    let one = &scripts["scripts"][0];
+    assert_eq!(one["name"], "flaky");
+    assert_eq!(one["state"], "disabled");
+    assert_eq!(
+        (
+            one["calls"].as_u64(),
+            one["errors"].as_u64(),
+            one["timeouts"].as_u64(),
+            one["busy"].as_u64()
+        ),
+        (Some(3), Some(3), Some(0), Some(0)),
+        "{scripts:#}"
+    );
+    assert!(one["p95_us"].is_u64(), "{one:#}");
+    assert_eq!(one["last_failure"]["hook"], "request");
+
+    // `scripts reload` enables it again.
+    let (exit, v) = w.json(&["scripts", "reload"]);
+    assert_eq!(exit, 0, "{v:#}");
+    assert_eq!(row(&v, "flaky")["state"], "running", "{v:#}");
+    let (_, v) = w.json(&["scripts", "list"]);
+    assert_eq!(row(&v, "flaky")["state"], "running");
+    assert_eq!(row(&v, "flaky")["calls"], 0);
+}

@@ -320,7 +320,13 @@ impl Command for ProxyStatusCommand {
          spends this engine drew (blocks save a ledger write per request), `handed` \
          the units its requests took. A clean stop notes the units in hand for the \
          next engine; a kill -9 loses them. `health.gate.refusals` counts every request the gate refused, by code: \
-         proxied, replayed, sent and resumed after an intercept edit.",
+         proxied, replayed, sent and resumed after an intercept edit. \
+         `health.scripts` is the Lua hooks' health: `disable_after` (failures in a row that \
+         disable a script), `disabled` (how many are), and per script `calls`, `errors`, \
+         `limits`, `timeouts`, `busy`, `p95_us` (round trip), `consecutive_failures`, \
+         `state` (`running` or `disabled`), the same per hook event, the `last_failure` \
+         (hook, kind, line, escaped message) and the `t.log` lines kept and dropped; a \
+         reload zeroes them and enables every script.",
     )
     .examples(&[
         Example::new("Show the engine", "teapot proxy status"),
