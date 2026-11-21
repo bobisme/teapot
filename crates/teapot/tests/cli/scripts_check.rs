@@ -329,3 +329,30 @@ fn help_says_how_far_the_check_sees() {
         assert!(help.contains(needle), "{needle}: {help}");
     }
 }
+
+#[test]
+fn a_bad_command_option_and_a_bad_argument_type_fail_the_check() {
+    // bn-6keo: the check knows `t.command`'s options and argument types as
+    // the loader does, so what the load would refuse fails the gate here.
+    let fx = Fixture::new();
+    fx.script(
+        "orders",
+        r#"local t = require("teapot")
+t.command("orders.show", {
+  hepl = "Show one order",
+  args = { { name = "id", type = "flwo", required = true } },
+}, function(args) return args.id end)
+"#,
+    );
+    let v = fx.json(&["scripts", "check", "orders"], 3);
+    assert_eq!(codes(&v), ["unknown-option", "bad-arg-type"], "{v}");
+    let (option, kind) = (&findings(&v)[0], &findings(&v)[1]);
+    assert_eq!(
+        (option["line"].as_u64(), kind["line"].as_u64()),
+        (Some(3), Some(4))
+    );
+    assert_eq!(option["severity"], "error", "{v}");
+    assert_eq!(option["fix"], "{ help = ... }");
+    assert_eq!(kind["fix"], "type = \"flow\"");
+    insta::assert_snapshot!("command-text", fx.text(&["scripts", "check", "orders"], 3));
+}

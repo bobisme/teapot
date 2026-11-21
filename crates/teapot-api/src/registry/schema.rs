@@ -113,6 +113,8 @@ pub struct CommandInfo {
     args: Vec<ArgSpec>,
     schema: CommandSchema,
     streaming: bool,
+    // bn-6keo: a command a script registered (not in `commands::ALL`).
+    dynamic: bool,
 }
 
 impl CommandInfo {
@@ -161,7 +163,48 @@ impl CommandInfo {
             args,
             schema,
             streaming,
+            dynamic: false,
         })
+    }
+
+    /// bn-6keo: describes a command declared at run time (a script's
+    /// `t.command`), whose argument list and argument schema are given
+    /// rather than derived from a Rust type. The result is any JSON value
+    /// under the spec's collection key. The spec is checked as for
+    /// [`CommandInfo::of`].
+    ///
+    /// # Errors
+    ///
+    /// [`RegistryError`] when the spec breaks a rule.
+    pub fn dynamic(
+        spec: CommandSpec,
+        args: Vec<ArgSpec>,
+        arguments: Value,
+    ) -> Result<Self, RegistryError> {
+        check_spec(&spec)?;
+        let schema = CommandSchema {
+            command: spec.name,
+            summary: spec.summary,
+            effect: spec.effect,
+            destructive: spec.destructive,
+            arguments,
+            result: result_schema::<Value>(spec.collection),
+            item: None,
+        };
+        Ok(Self {
+            spec,
+            args,
+            schema,
+            streaming: false,
+            dynamic: true,
+        })
+    }
+
+    /// bn-6keo: whether the command was declared at run time
+    /// ([`CommandInfo::dynamic`]): a script command.
+    #[must_use]
+    pub const fn is_dynamic(&self) -> bool {
+        self.dynamic
     }
 
     /// The declaration.

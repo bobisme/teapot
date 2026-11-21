@@ -177,6 +177,7 @@ pub const OFFLINE: &[Register<Offline>] = &[
     // bn-1wd5: scope suggest.
     Registry::register::<teapot_api::commands::scope_suggest::ScopeSuggest>,
     // bn-6keo: script commands.
+    Registry::register::<teapot_api::commands::script_commands::CommandsList>,
 ];
 
 /// The handlers of a running engine, with [`EngineCtx`] as context. Add one
@@ -289,6 +290,7 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     // bn-1wd5: scope suggest.
     Registry::register::<teapot_api::commands::scope_suggest::ScopeSuggest>,
     // bn-6keo: script commands.
+    Registry::register::<teapot_api::commands::script_commands::CommandsList>,
 ];
 
 /// The registry a running engine serves on its control socket. Its audit rows
@@ -313,6 +315,8 @@ pub fn engine_registry(engine: &EngineCtx) -> Result<Registry<EngineCtx>, Regist
     );
     // bn-1nb: `@sel` is resolved once, when a command is accepted.
     registry.set_prepare(clients::SelectionResolver(Arc::clone(&engine.clients)));
+    // bn-6keo: the scripts' commands (`t.command`), beside the static ones.
+    registry.set_dynamic(crate::lua::commands::Layer);
     Ok(registry)
 }
 

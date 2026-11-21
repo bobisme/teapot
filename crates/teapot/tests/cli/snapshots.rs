@@ -726,6 +726,7 @@ fn real_output_validates_against_the_published_schema() {
     // bn-1wd5: scope suggest.
     seen.case(&lab, &["scope", "suggest"], &[0]);
     // bn-6keo: script commands.
+    seen.case(&lab, &["commands", "list"], &[0]);
 
     // Which commands were checked how.
     let infos = infos();
@@ -1469,6 +1470,10 @@ const NO_CAPTURED: &[(&str, &str)] = &[
     // bn-hnd4: lua eval.
     // bn-1wd5: scope suggest.
     // bn-6keo: script commands.
+    (
+        "commands.list",
+        "names, summaries and argument declarations from the user's own scripts",
+    ),
 ];
 
 #[test]

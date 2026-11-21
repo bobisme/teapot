@@ -12,7 +12,8 @@ use crate::api::reference::{ApiEntry, Availability};
 /// nothing under them is checked, so a script that uses them is never
 /// reported as wrong.
 // bn-1gbx: `store`, `log` and `scope` have their rows now.
-pub const OPAQUE_TOP: &[&str] = &["on", "command", "cmd"];
+// bn-6keo: so has `command` (its calls are checked in `calls.rs`).
+pub const OPAQUE_TOP: &[&str] = &["on", "cmd"];
 
 /// The names of `t`, as a tree.
 #[derive(Debug)]

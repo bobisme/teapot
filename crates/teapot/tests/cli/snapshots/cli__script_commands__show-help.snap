@@ -1,0 +1,48 @@
+---
+source: crates/teapot/tests/cli/script_commands.rs
+expression: "stdout(&lab.run(&[\"orders\", \"show\", \"--help\"]))"
+---
+Show one order's flow
+
+Usage: teapot orders show [OPTIONS] <ID>
+
+Arguments:
+  <ID>  The flow ID
+
+Options:
+      --verbose  Add the status
+  -h, --help     Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Defined by the script `orders` (line 7) with t.command. It exists only while an engine that loaded the script runs (`teapot commands list` lists them); the result is the value the handler returned, under `result`.
+
+Examples:
+  # Run orders.show
+  teapot orders show <ID>
+
+Agent workflow:
+  # See the commands the engine's scripts define
+  teapot commands list --json
+
+  # Run it and read its result
+  teapot orders show <ID> --yes --json
+  {"result":...,"advice":[]}
+
+Script command; changes state (audited); runs in the engine that loaded its script.
+Destructive (level 2): confirm with --yes when not at a terminal.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

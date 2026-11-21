@@ -1,0 +1,85 @@
+---
+source: crates/teapot/tests/cli/script_commands.rs
+expression: "serde_json::to_string_pretty(&listed).expect(\"json\")"
+---
+{
+  "advice": [
+    {
+      "command": "teapot orders dump --help",
+      "level": "info",
+      "message": "teapot orders dump --help",
+      "type": "next"
+    }
+  ],
+  "commands": [
+    {
+      "args": [],
+      "level": 1,
+      "line": 3,
+      "mutates": false,
+      "name": "orders.dump",
+      "script": "orders",
+      "summary": "List order IDs seen"
+    },
+    {
+      "args": [
+        {
+          "help": "The flow ID",
+          "name": "id",
+          "positional": true,
+          "required": true,
+          "type": "flow"
+        },
+        {
+          "help": "Add the status",
+          "name": "verbose",
+          "positional": false,
+          "required": false,
+          "type": "boolean"
+        }
+      ],
+      "level": 2,
+      "line": 7,
+      "mutates": true,
+      "name": "orders.show",
+      "script": "orders",
+      "summary": "Show one order's flow"
+    },
+    {
+      "args": [],
+      "level": 1,
+      "line": 20,
+      "mutates": false,
+      "name": "orders.boom",
+      "script": "orders",
+      "summary": "Always fails"
+    },
+    {
+      "args": [],
+      "level": 1,
+      "line": 25,
+      "mutates": false,
+      "name": "orders.raw",
+      "script": "orders",
+      "summary": "Echoes captured bytes"
+    },
+    {
+      "args": [],
+      "level": 1,
+      "line": 32,
+      "mutates": false,
+      "name": "orders.seen",
+      "script": "orders",
+      "summary": "Reads the store"
+    },
+    {
+      "args": [],
+      "level": 1,
+      "line": 36,
+      "mutates": true,
+      "name": "orders.bump",
+      "script": "orders",
+      "summary": "Writes the store"
+    }
+  ]
+}

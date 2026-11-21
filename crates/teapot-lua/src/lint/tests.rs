@@ -39,7 +39,7 @@ t.on("request", { filter = "in:scope method:post" }, function(flow)
 end)
 t.on("response", { filter = "type:json" }, function(flow) end)
 t.on("start", function() end)
-t.command("orders.dump", { help = "List orders", level = 0 }, function(args)
+t.command("orders.dump", { help = "List orders", level = 1 }, function(args)
   return t.flows.list("path:/v1/orders/*"):map(function(f) return f.id end)
 end)
 local ok = t.util.json.encode({})
@@ -187,7 +187,46 @@ fn level_three_cannot_be_declared_and_bad_names_are_refused() {
         codes(&report),
         ["bad-command-name", "bad-level", "unknown-option"]
     );
-    assert_eq!(report.findings[2].severity, Severity::Warning);
+    // The loader refuses an unknown option, so the check calls it an error.
+    assert_eq!(report.findings[2].severity, Severity::Error);
+    assert_eq!(report.findings[2].fix.as_deref(), Some("{ level = ... }"));
+}
+
+#[test]
+fn command_options_and_argument_declarations_match_the_loader() {
+    // bn-6keo: level 0 does not exist; argument keys and types are the loader's.
+    let report = run(&script(
+        r#"t.command("orders.show", {
+  level = 0,
+  args = {
+    { name = "id", type = "flwo", required = true },
+    { name = "all", type = "boolean", positionl = true },
+    { name = "n", type = "integer", positional = true },
+  },
+}, function(args) return args.id end)
+"#,
+    ));
+    assert_eq!(
+        codes(&report),
+        ["bad-level", "bad-arg-type", "unknown-arg-key"],
+        "{:?}",
+        report.findings
+    );
+    let lines: Vec<Option<u32>> = report.findings.iter().map(|f| f.line).collect();
+    assert_eq!(lines, [Some(3), Some(5), Some(6)]);
+    assert_eq!(report.findings[1].fix.as_deref(), Some("type = \"flow\""));
+    assert_eq!(
+        report.findings[2].fix.as_deref(),
+        Some("{ positional = ... }")
+    );
+    // What the loader accepts, the check accepts.
+    let clean = run(&script(
+        r#"t.command("orders.show", { help = "x", mutates = false, level = 1, args = {
+  { name = "id", type = "flow", required = true, positional = true, help = "The flow" },
+} }, function(args) return args.id end)
+"#,
+    ));
+    assert!(clean.findings.is_empty(), "{:?}", clean.findings);
 }
 
 #[test]

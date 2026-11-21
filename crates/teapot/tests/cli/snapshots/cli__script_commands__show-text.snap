@@ -1,0 +1,7 @@
+---
+source: crates/teapot/tests/cli/script_commands.rs
+expression: "stdout(&lab.run(&[\"orders.show\", \"1\", \"--verbose\", \"--yes\"]))"
+---
+id      1
+path    /v1/orders/1
+status  200

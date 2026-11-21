@@ -70,6 +70,39 @@ impl Catalog {
         })
     }
 
+    /// bn-6keo: this catalog with `extra` public commands added (the running
+    /// engine's script commands).
+    ///
+    /// # Errors
+    ///
+    /// [`BuildError`] as for [`Catalog::new`] (a name listed twice).
+    pub fn with(&self, extra: Vec<CommandInfo>) -> Result<Self, BuildError> {
+        let mut public = Vec::new();
+        let mut hidden = Vec::new();
+        for (info, is_hidden) in self.grammar.entries() {
+            if is_hidden {
+                hidden.push(info.clone());
+            } else {
+                public.push(info.clone());
+            }
+        }
+        public.extend(extra);
+        Self::new(public, hidden)
+    }
+
+    /// bn-6keo: whether `word` is a command or the first word of one, hidden
+    /// commands included.
+    #[must_use]
+    pub fn knows(&self, word: &str) -> bool {
+        self.grammar.entries().any(|(info, _)| {
+            info.name() == word
+                || info
+                    .name()
+                    .strip_prefix(word)
+                    .is_some_and(|rest| rest.starts_with('.'))
+        })
+    }
+
     /// The public commands, by name.
     pub fn public(&self) -> impl Iterator<Item = &CommandInfo> {
         self.grammar.public()
@@ -311,6 +344,17 @@ fn effect_line(info: &CommandInfo) -> &'static str {
     }
     if crate::route::starts_engine(info.name()) {
         return "Changes state; uses the running engine, or starts one for this command and stops it after.";
+    }
+    // bn-6keo: a script command exists only in the engine that loaded it.
+    if info.is_dynamic() {
+        return match spec.effect {
+            Effect::ReadOnly => {
+                "Script command, declared read-only; runs in the engine that loaded its script."
+            }
+            Effect::Mutating => {
+                "Script command; changes state (audited); runs in the engine that loaded its script."
+            }
+        };
     }
     match (spec.effect, spec.runs_offline()) {
         (Effect::ReadOnly, _) => "Read-only; runs without an engine when none is running.",

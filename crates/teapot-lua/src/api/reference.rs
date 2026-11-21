@@ -457,6 +457,7 @@ pub const REFERENCE: &[ApiEntry] = &[
     crate::api::on::REFERENCE,
     // bn-2nel: the start, stop, websocket_message, flow_error and tls_connect hook arguments.
     // bn-6keo: t.command.
+    crate::api::command::REFERENCE,
     // bn-125r: t.cmd.
     // bn-33ca: t.http.send.
     ApiEntry {

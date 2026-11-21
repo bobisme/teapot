@@ -239,6 +239,22 @@ impl CommandError {
         }
     }
 
+    /// bn-6keo: an error whose reason is only known at run time (a refusal a
+    /// script command passes on from an operation inside it). A reason that
+    /// is not kebab-case is replaced by `fallback`.
+    pub fn with_reason(
+        class: ErrorClass,
+        reason: String,
+        fallback: &'static str,
+        message: impl Into<String>,
+    ) -> Self {
+        let mut error = Self::new(class, fallback, message);
+        if is_kebab(&reason) {
+            error.reason = Cow::Owned(reason);
+        }
+        error
+    }
+
     /// Exit 1.
     pub fn usage(reason: &'static str, message: impl Into<String>) -> Self {
         Self::new(ErrorClass::Usage, reason, message)

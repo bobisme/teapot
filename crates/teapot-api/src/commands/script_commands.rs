@@ -1,11 +1,588 @@
-//! Script commands over the socket: how a client learns which Lua-defined
-//! commands a running engine has (plan 2, 8.2; bn-6keo).
+//! Script commands: how a client learns which Lua-defined commands a running
+//! engine has, and how it describes them (plan 2, 8.2; bn-6keo).
 //!
-//! The CLI resolves a name it does not know by asking the engine (so
-//! `teapot orders.dump --json` and `teapot orders.dump --help` work while
-//! the engine runs); with no engine it exits 2 and says to start one. The
-//! TUI palette asks the same (bn-1904). Whether this is a command (a hidden
-//! `commands.list`) or a socket request is bn-6keo's choice; if it needs no
-//! types, bn-6keo deletes this file and its `pub mod` line.
+//! A script's `t.command` exists only in an engine that loaded the script
+//! (bn-152 default 3), so script commands are not in [`super::ALL`]. The
+//! engine lists them with `commands list` ([`CommandsList`]); each row is a
+//! [`ScriptCommand`], which carries everything a client needs to describe
+//! the command without running Lua: [`ScriptCommand::info`] turns it into
+//! the same [`CommandInfo`] a built-in has, so `--help`, `schema`, the
+//! argument grammar and usage errors are the built-ins' own. The CLI asks
+//! for the list when it meets a name it does not know (or prints the root
+//! help), the TUI palette asks the same (bn-1904), and the engine's registry
+//! finds them through its dynamic layer (`registry::Dynamic`).
+//!
+//! # Static strings
+//!
+//! A [`CommandSpec`] holds `&'static str`s (built-ins are `const`). A script
+//! command's strings are made static once per distinct description and kept
+//! for the life of the process ([`ScriptCommand::info`] caches the
+//! description), so reloading an unchanged script allocates nothing new;
+//! each changed description costs its text once. The number of cached
+//! descriptions is bounded ([`MAX_CACHED`]); past it a description is
+//! refused rather than kept.
 //!
 //! Owner: bn-6keo.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::sync::{Mutex, OnceLock, PoisonError};
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::registry::{
+    ArgKind, ArgSpec, Command, CommandInfo, CommandSpec, Destructive, Example, NoArgs,
+    RegistryError, ValueHint, ValueType,
+};
+
+/// The collection key of a script command's result (`{"result": ...}`).
+pub const RESULT_KEY: &str = "result";
+
+/// The name of the listing command.
+pub const LIST: &str = "commands.list";
+
+/// The most distinct script command descriptions one process keeps.
+pub const MAX_CACHED: usize = 4096;
+
+/// Whether `name` can be a script command's name: dotted kebab-case words
+/// (each starting with a letter), at most four words and 64 bytes, as
+/// `t.command` checks at load.
+#[must_use]
+pub fn is_name(name: &str) -> bool {
+    let words: Vec<&str> = name.split('.').collect();
+    name.len() <= 64
+        && words.len() <= 4
+        && words.iter().all(|w| {
+            crate::registry::error::is_kebab(w)
+                && w.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+        })
+}
+
+/// One argument of a script command, as `t.command` declared it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub struct ScriptArg {
+    /// The name in the arguments object (`snake_case`); the flag is its
+    /// kebab case.
+    pub name: String,
+    /// `string`, `integer`, `number`, `boolean` (a switch) or `flow` (a flow
+    /// ID).
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Must be given.
+    pub required: bool,
+    /// A positional word rather than a flag.
+    pub positional: bool,
+    /// One line of help (may be empty).
+    pub help: String,
+}
+
+/// One command a script registered with `t.command`, in a running engine.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub struct ScriptCommand {
+    /// The dotted name (`orders.dump`); on the command line its words
+    /// (`teapot orders dump`), or the dotted name as one word.
+    pub name: String,
+    /// The one-line help the script gave (may be empty).
+    pub summary: String,
+    /// The script that registered it.
+    pub script: String,
+    /// The line of the `t.command` call.
+    pub line: Option<u32>,
+    /// Whether it changes state (audited; needs a running engine).
+    pub mutates: bool,
+    /// 1 (no confirmation) or 2 (`--yes` off a terminal).
+    pub level: u8,
+    /// Its arguments, in declaration order.
+    pub args: Vec<ScriptArg>,
+}
+
+/// Why a [`ScriptCommand`] cannot be described.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum DescribeError {
+    /// The description breaks a registry rule.
+    #[error(transparent)]
+    Registry(#[from] RegistryError),
+    /// An argument type that is not one of the five.
+    #[error("script command {command}: argument {arg} has unknown type {kind:?}")]
+    BadType {
+        /// The command.
+        command: String,
+        /// The argument.
+        arg: String,
+        /// The type given.
+        kind: String,
+    },
+    /// A level other than 1 or 2.
+    #[error("script command {0}: level must be 1 or 2")]
+    BadLevel(String),
+    /// [`MAX_CACHED`] descriptions are kept already.
+    #[error("too many distinct script command descriptions in this process ({MAX_CACHED})")]
+    Full,
+}
+
+impl ScriptCommand {
+    /// The words on the command line: `orders dump`.
+    #[must_use]
+    pub fn words(&self) -> String {
+        self.name.replace('.', " ")
+    }
+
+    /// The summary help shows: the script's help without a trailing period,
+    /// or a line naming the script.
+    #[must_use]
+    pub fn summary_line(&self) -> String {
+        let text = self.summary.trim().trim_end_matches('.').trim_end();
+        if text.is_empty() {
+            format!("A command of script {}", self.script)
+        } else {
+            text.to_owned()
+        }
+    }
+
+    /// The command as the registry and the CLI describe every command: the
+    /// same [`CommandInfo`] a built-in has (marked
+    /// [`CommandInfo::is_dynamic`]), so help, schema and the argument
+    /// grammar treat it alike. Cached per description (module doc).
+    ///
+    /// # Errors
+    ///
+    /// [`DescribeError`] when the description breaks a rule (a bad name,
+    /// type or level), or the cache is full.
+    pub fn info(&self) -> Result<CommandInfo, DescribeError> {
+        static CACHE: OnceLock<Mutex<HashMap<ScriptCommand, CommandInfo>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(Mutex::default);
+        let cached = cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(self)
+            .cloned();
+        if let Some(info) = cached {
+            return Ok(info);
+        }
+        let info = self.build()?;
+        let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.len() >= MAX_CACHED {
+            return Err(DescribeError::Full);
+        }
+        cache.insert(self.clone(), info.clone());
+        drop(cache);
+        Ok(info)
+    }
+
+    fn build(&self) -> Result<CommandInfo, DescribeError> {
+        let destructive = match self.level {
+            1 => Destructive::Reversible,
+            2 => Destructive::Confirm,
+            _ => return Err(DescribeError::BadLevel(self.name.clone())),
+        };
+        let name = intern(&self.name);
+        let words = self.words();
+        // The example line: the command with its required arguments.
+        let mut line = format!("teapot {words}");
+        for a in self.args.iter().filter(|a| a.required) {
+            let placeholder = a.name.to_ascii_uppercase();
+            if a.positional {
+                let _ = write!(line, " <{placeholder}>");
+            } else {
+                let _ = write!(line, " --{} <{placeholder}>", a.name.replace('_', "-"));
+            }
+        }
+        let confirm = if destructive == Destructive::Confirm {
+            " --yes"
+        } else {
+            ""
+        };
+        let examples: &'static [Example] = Box::leak(Box::new([Example::new(
+            intern(&format!("Run {}", self.name)),
+            intern(&line),
+        )]));
+        let workflow: &'static [Example] = Box::leak(Box::new([
+            Example::new(
+                "See the commands the engine's scripts define",
+                "teapot commands list --json",
+            ),
+            Example::new(
+                "Run it and read its result",
+                intern(&format!("{line}{confirm} --json")),
+            )
+            .output(r#"{"result":...,"advice":[]}"#),
+        ]));
+        let at = self
+            .line
+            .map_or_else(String::new, |l| format!(" (line {l})"));
+        let about = intern(&format!(
+            "Defined by the script `{}`{at} with t.command. It exists only while an engine that loaded the script runs (`teapot commands list` lists them); the result is the value the handler returned, under `result`.",
+            self.script
+        ));
+        let mut spec = CommandSpec::new(name, intern(&self.summary_line()), RESULT_KEY)
+            .about(about)
+            .destructive(destructive)
+            .examples(examples)
+            .workflow(workflow);
+        if self.mutates {
+            spec = spec.mutating();
+        }
+        let (args, arguments) = self.arguments()?;
+        Ok(CommandInfo::dynamic(spec, args, arguments)?)
+    }
+
+    /// The argument list and the arguments' JSON schema.
+    fn arguments(&self) -> Result<(Vec<ArgSpec>, Value), DescribeError> {
+        let mut args = Vec::with_capacity(self.args.len());
+        let mut properties = Map::new();
+        let mut required = Vec::new();
+        let mut position = 0;
+        for a in &self.args {
+            let (value, schema) = match a.kind.as_str() {
+                "string" => (ValueType::String, json!({"type": "string"})),
+                "integer" => (ValueType::Integer, json!({"type": "integer"})),
+                "number" => (ValueType::Number, json!({"type": "number"})),
+                "boolean" => (ValueType::Boolean, json!({"type": "boolean"})),
+                "flow" => (ValueType::Integer, json!({"type": "integer", "minimum": 1})),
+                other => {
+                    return Err(DescribeError::BadType {
+                        command: self.name.clone(),
+                        arg: a.name.clone(),
+                        kind: other.to_owned(),
+                    });
+                }
+            };
+            let mut schema = schema;
+            if !a.help.is_empty()
+                && let Value::Object(m) = &mut schema
+            {
+                m.insert("description".into(), Value::String(a.help.clone()));
+            }
+            properties.insert(a.name.clone(), schema);
+            if a.required {
+                required.push(Value::String(a.name.clone()));
+            }
+            let switch = value == ValueType::Boolean;
+            args.push(ArgSpec {
+                name: a.name.clone(),
+                long: a.name.replace('_', "-"),
+                help: (!a.help.is_empty()).then(|| a.help.clone()),
+                kind: if switch {
+                    ArgKind::Switch
+                } else {
+                    ArgKind::Single
+                },
+                value,
+                required: a.required,
+                default: switch.then_some(Value::Bool(false)),
+                secret: false,
+                position: (a.positional && !switch).then(|| {
+                    position += 1;
+                    position - 1
+                }),
+                trailing: false,
+                short: None,
+                value_name: a.name.to_ascii_uppercase(),
+                hint: ValueHint::Unknown,
+            });
+        }
+        // As for built-ins: positional ones first in order, then flags by name.
+        args.sort_by(|a, b| match (a.position, b.position) {
+            (Some(x), Some(y)) => x.cmp(&y),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.name.cmp(&b.name),
+        });
+        let arguments = json!({
+            "type": "object",
+            "properties": properties,
+            "required": required,
+            "additionalProperties": false,
+        });
+        Ok((args, arguments))
+    }
+}
+
+/// `s` as a `&'static str`, made once per distinct text in this process.
+fn intern(s: &str) -> &'static str {
+    static STRINGS: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let mut strings = STRINGS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(found) = strings.get(s) {
+        return found;
+    }
+    let leaked: &'static str = Box::leak(s.to_owned().into_boxed_str());
+    strings.insert(leaked);
+    leaked
+}
+
+/// The descriptions of `commands` that a client can use, in name order:
+/// one that cannot be described, or that has the name of a command in
+/// `taken` (a built-in), is left out.
+#[must_use]
+pub fn infos<'a>(
+    commands: impl IntoIterator<Item = &'a ScriptCommand>,
+    taken: &dyn Fn(&str) -> bool,
+) -> Vec<CommandInfo> {
+    let mut out: Vec<CommandInfo> = commands
+        .into_iter()
+        .filter(|c| !taken(&c.name))
+        .filter_map(|c| c.info().ok())
+        .collect();
+    out.sort_by_key(CommandInfo::name);
+    out.dedup_by_key(|i| i.name());
+    out
+}
+
+/// `teapot commands list`.
+#[derive(Debug)]
+pub struct CommandsList;
+
+impl Command for CommandsList {
+    type Args = NoArgs;
+    type Output = Vec<ScriptCommand>;
+    const SPEC: CommandSpec = CommandSpec::new(
+        LIST,
+        "List the commands the running engine's scripts define (t.command)",
+        "commands",
+    )
+    .about(
+        "Each command a loaded script registered with t.command: its name, \
+         help, script and line, whether it changes state, its confirmation \
+         level and its arguments. Run one as `teapot <its words>` (or its \
+         dotted name as one word); `teapot <its words> --help` shows its \
+         arguments. Script commands exist only while an engine that loaded \
+         the script runs: with no engine this lists nothing. The built-in \
+         commands are in `teapot --help` and `teapot schema`. Read-only.",
+    )
+    .columns(&["name", "script", "level", "mutates", "summary"])
+    .examples(&[
+        Example::new("The script commands", "teapot commands list"),
+        Example::new("As JSON, with their arguments", "teapot commands list --json"),
+    ])
+    .workflow(&[
+        Example::new("See what the scripts define", "teapot commands list --json").output(
+            r#"{"commands":[{"name":"orders.dump","summary":"List order IDs seen","script":"orders","line":12,"mutates":false,"level":1,"args":[]}],"advice":[]}"#,
+        ),
+        Example::new("Read a command's arguments and help", "teapot help"),
+    ]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dump() -> ScriptCommand {
+        ScriptCommand {
+            name: "orders.dump".into(),
+            summary: "List order IDs seen.".into(),
+            script: "orders".into(),
+            line: Some(12),
+            mutates: true,
+            level: 2,
+            args: vec![
+                ScriptArg {
+                    name: "limit".into(),
+                    kind: "integer".into(),
+                    required: false,
+                    positional: false,
+                    help: "At most this many".into(),
+                },
+                ScriptArg {
+                    name: "id".into(),
+                    kind: "flow".into(),
+                    required: true,
+                    positional: true,
+                    help: String::new(),
+                },
+                ScriptArg {
+                    name: "raw".into(),
+                    kind: "boolean".into(),
+                    required: false,
+                    positional: false,
+                    help: String::new(),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn a_script_command_is_described_like_a_built_in() {
+        let info = dump().info().expect("valid");
+        assert!(info.is_dynamic());
+        assert_eq!(info.name(), "orders.dump");
+        let spec = info.spec();
+        assert_eq!(spec.summary, "List order IDs seen");
+        assert_eq!(spec.collection, RESULT_KEY);
+        assert_eq!(spec.destructive, Destructive::Confirm);
+        assert_eq!(spec.effect, crate::registry::Effect::Mutating);
+        assert_eq!(spec.examples[0].command, "teapot orders dump <ID>");
+        let names: Vec<&str> = info.args().iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["id", "limit", "raw"]);
+        assert_eq!(info.args()[0].position, Some(0));
+        assert_eq!(info.args()[2].kind, ArgKind::Switch);
+        let schema = &info.schema().arguments;
+        assert_eq!(schema["properties"]["id"]["minimum"], 1);
+        assert_eq!(schema["required"], json!(["id"]));
+        // The same description gives the same strings, not new ones.
+        let again = dump().info().expect("valid");
+        assert!(std::ptr::eq(info.name(), again.name()));
+    }
+
+    #[test]
+    fn a_bad_description_is_refused() {
+        let mut c = dump();
+        c.level = 3;
+        assert!(matches!(c.info(), Err(DescribeError::BadLevel(_))));
+        let mut c = dump();
+        c.args[0].kind = "table".into();
+        assert!(matches!(c.info(), Err(DescribeError::BadType { .. })));
+        let mut c = dump();
+        c.name = "Orders".into();
+        assert!(matches!(c.info(), Err(DescribeError::Registry(_))));
+    }
+
+    #[test]
+    fn infos_leave_out_built_in_names_and_duplicates() {
+        let mut clash = dump();
+        clash.name = "flows.list".into();
+        let list = [dump(), dump(), clash];
+        let got = infos(&list, &|n| n == "flows.list");
+        let names: Vec<&str> = got.iter().map(CommandInfo::name).collect();
+        assert_eq!(names, ["orders.dump"]);
+    }
+
+    /// The registry's dynamic layer with one script command.
+    mod layer {
+        use std::borrow::Cow;
+        use std::future::Future;
+        use std::pin::pin;
+        use std::sync::{Arc, Mutex};
+        use std::task::{Context, Poll, Waker};
+
+        use serde_json::{Value, json};
+        use time::OffsetDateTime;
+
+        use super::dump;
+        use crate::registry::{
+            Client, ClientKind, CommandError, CommandInfo, Confirmation, Dynamic, DynamicFuture,
+            Envelope, Exit, Invocation, Middleware, NoItems, Outcome, Registry, Request, reason,
+        };
+
+        fn block_on<F: Future>(future: F) -> F::Output {
+            let mut future = pin!(future);
+            match future
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+            {
+                Poll::Ready(out) => out,
+                Poll::Pending => panic!("the layer waited"),
+            }
+        }
+
+        struct Layer;
+
+        impl Dynamic<()> for Layer {
+            fn get(&self, (): &(), name: &str) -> Option<CommandInfo> {
+                (name == "orders.dump").then(|| dump().info().expect("valid"))
+            }
+            fn names(&self, (): &()) -> Vec<String> {
+                vec!["orders.dump".into()]
+            }
+            fn run<'a>(
+                &'a self,
+                (): &'a (),
+                _: &'a CommandInfo,
+                _: &'a Request,
+                args: Value,
+            ) -> DynamicFuture<'a> {
+                Box::pin(async move {
+                    Ok(Envelope {
+                        key: Cow::Borrowed("result"),
+                        value: args,
+                        advice: Vec::new(),
+                        exit: Exit::Success,
+                    })
+                })
+            }
+        }
+
+        #[derive(Clone, Default)]
+        struct Seen(Arc<Mutex<Vec<(String, bool)>>>);
+
+        impl Middleware for Seen {
+            fn after(&self, invocation: &Invocation<'_>, _: Outcome<'_>) {
+                self.0
+                    .lock()
+                    .expect("lock")
+                    .push((invocation.name().to_owned(), invocation.is_audited()));
+            }
+        }
+
+        fn call(
+            r: &Registry<()>,
+            name: &str,
+            args: Value,
+            yes: bool,
+        ) -> Result<Envelope, CommandError> {
+            let mut request = Request::new(
+                name,
+                args,
+                Client::new(ClientKind::Socket),
+                OffsetDateTime::UNIX_EPOCH,
+            );
+            if yes {
+                request = request.confirmed(Confirmation::Yes);
+            }
+            block_on(r.invoke(&(), &request, &mut NoItems))
+        }
+
+        #[test]
+        fn a_script_command_runs_through_checks_middleware_and_confirmation() {
+            let seen = Seen::default();
+            let mut r: Registry<()> = Registry::new();
+            r.set_dynamic(Layer);
+            r.add_middleware(seen.clone());
+            // Level 2: --yes off a terminal.
+            let err = call(&r, "orders.dump", json!({"id": 3}), false).expect_err("needs --yes");
+            assert_eq!(err.reason(), reason::CONFIRMATION_REQUIRED);
+            let ok = call(&r, "orders.dump", json!({"id": 3, "limit": null}), true).expect("runs");
+            assert_eq!(ok.value, json!({"id": 3}));
+            // Arguments are checked against the declaration.
+            let err = call(&r, "orders.dump", json!({}), true).expect_err("required");
+            assert!(err.message().contains("needs --id"), "{}", err.message());
+            let err = call(&r, "orders.dump", json!({"id": "x"}), true).expect_err("type");
+            assert!(
+                err.message().contains("a whole number"),
+                "{}",
+                err.message()
+            );
+            let err =
+                call(&r, "orders.dump", json!({"id": 1, "nope": 1}), true).expect_err("unknown");
+            assert_eq!(err.reason(), reason::UNKNOWN_ARGUMENT);
+            // Middleware saw both attempts that got past the argument checks,
+            // under the registered name, audited (it mutates).
+            assert_eq!(
+                *seen.0.lock().expect("lock"),
+                [
+                    ("orders.dump".to_owned(), true),
+                    ("orders.dump".to_owned(), true)
+                ]
+            );
+        }
+
+        #[test]
+        fn an_unknown_name_suggests_the_nearest_script_command() {
+            let mut r: Registry<()> = Registry::new();
+            r.set_dynamic(Layer);
+            let err = call(&r, "orders.dumb", json!({}), true).expect_err("unknown");
+            assert_eq!(err.reason(), reason::UNKNOWN_COMMAND);
+            assert!(
+                err.message().contains("did you mean orders.dump"),
+                "{}",
+                err.message()
+            );
+            assert_eq!(err.fix(), Some("teapot orders dump --help"));
+        }
+    }
+}

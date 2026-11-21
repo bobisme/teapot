@@ -206,6 +206,8 @@ pub fn prepare(
             .collect();
     };
     let mut staged = HashMap::with_capacity(files.len());
+    // bn-6keo: a command name belongs to the first script that registers it.
+    let mut commands: HashMap<String, String> = HashMap::new();
     let answers = files
         .iter()
         .map(|file| {
@@ -215,6 +217,7 @@ pub fn prepare(
                 return Err(overran);
             }
             let instance = loaded?;
+            claim_commands(&mut commands, &file.id.name, &instance.registrations)?;
             let registrations = instance.registrations.clone();
             staged.insert(file.id.name.clone(), instance);
             Ok(registrations)
@@ -345,10 +348,55 @@ pub fn commit_on_check(
     Box::new(move |lua, _| answer(commit(lua, generation, &plan)))
 }
 
+/// bn-6keo: records `script`'s command names in `taken`, or fails its load
+/// when another script of this load registered one of them first.
+fn claim_commands(
+    taken: &mut HashMap<String, String>,
+    script: &str,
+    registrations: &Registrations,
+) -> Result<(), ScriptError> {
+    for c in &registrations.commands {
+        if let Some(owner) = taken.get(&c.name) {
+            let e = ScriptError::new(
+                script,
+                ErrorKind::Load,
+                format!(
+                    "t.command: `{}` is already a command of script `{owner}`, which loads first; choose another name",
+                    c.name
+                ),
+            );
+            return Err(match c.line {
+                Some(line) => e.at_line(line),
+                None => e,
+            });
+        }
+    }
+    for c in &registrations.commands {
+        taken.insert(c.name.clone(), script.to_owned());
+    }
+    Ok(())
+}
+
+/// bn-6keo: the handler of the script command `name` in the set this state
+/// runs now (check state only; `None` when no running script registered
+/// it, or in another state), and the script that registered it.
+#[must_use]
+pub fn command_handler(lua: &Lua, name: &str) -> Option<(String, Function)> {
+    let store = lua.app_data_ref::<Store>()?;
+    store.current.iter().find_map(|i| {
+        i.commands
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, f)| (i.id.name.clone(), f.clone()))
+    })
+}
+
 /// One loaded revision of a script in one state.
 struct Instance {
     id: ScriptId,
     hooks: ScriptHooks,
+    /// bn-6keo: its command handlers by name (check state only).
+    commands: Vec<(String, Function)>,
     registrations: Registrations,
     /// Holds the script's globals (its functions' upvalue) alive with it.
     _env: Table,
@@ -511,6 +559,7 @@ fn load_one(
         .map_err(|e| host(&e))?;
     env.raw_set("require", require).map_err(|e| host(&e))?;
     on::begin(lua, name);
+    crate::api::command::begin(lua, name);
     let ran = lua
         .load(file.text.as_slice())
         .set_name(format!("={name}"))
@@ -521,12 +570,19 @@ fn load_one(
         name: name.to_owned(),
         hooks: Vec::new(),
     });
+    // bn-6keo: the commands this script registered (`t.command`).
+    let collected = crate::api::command::finish(lua);
     ran.map_err(|e| top_level_error(name, &e))?;
-    // bn-6keo: the commands this script registered (`t.command`) join here.
-    let registrations = hooks.registrations();
+    let mut registrations = hooks.registrations();
+    registrations.commands = collected.iter().map(|c| c.reg.clone()).collect();
+    let commands = collected
+        .into_iter()
+        .filter_map(|c| c.function.map(|f| (c.reg.name, f)))
+        .collect();
     Ok(Instance {
         id: file.id.clone(),
         hooks,
+        commands,
         registrations,
         _env: env,
     })

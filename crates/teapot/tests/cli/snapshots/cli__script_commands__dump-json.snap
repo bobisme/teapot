@@ -1,0 +1,5 @@
+---
+source: crates/teapot/tests/cli/script_commands.rs
+expression: "stdout(&lab.run(&[\"orders.dump\", \"--json\"]))"
+---
+{"result":["/v1/orders/3","/v1/orders/1"],"advice":[]}

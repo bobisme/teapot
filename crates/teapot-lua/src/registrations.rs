@@ -33,43 +33,105 @@ pub struct HookReg {
     pub line: Option<u32>,
 }
 
-/// The destructive level a script command declares (`level = 1|2`; level 3
-/// cannot be declared: bn-6keo).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// The confirmation level a script command declares (`level = 1|2`; level
+/// 3 cannot be declared: bn-6keo). The levels are the registry's
+/// (`teapot_api::registry::Destructive`).
+///
+/// The default is level 2, so a command that declares nothing is never run
+/// silently by a client with no terminal (lead decision, bn-6keo).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum CommandLevel {
-    /// Read-only (the default).
-    #[default]
-    Zero,
-    /// Changes state.
+    /// Level 1: reversible; no confirmation.
     One,
-    /// Needs `--yes` off a terminal.
+    /// Level 2: needs `--yes` (or `yes = true`) off a terminal.
+    #[default]
     Two,
 }
 
+impl CommandLevel {
+    /// The level number, 1 or 2.
+    #[must_use]
+    pub const fn number(self) -> u8 {
+        match self {
+            Self::One => 1,
+            Self::Two => 2,
+        }
+    }
+}
+
+/// The type of a script command's argument (`type = "..."`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ArgKind {
+    /// Text (the default).
+    #[default]
+    String,
+    /// A whole number.
+    Integer,
+    /// A number.
+    Number,
+    /// `true` or `false`; on the command line a switch (`--name`).
+    Boolean,
+    /// A flow ID (a whole number from 1).
+    Flow,
+}
+
+impl ArgKind {
+    /// Every kind, in the order help lists them.
+    pub const ALL: [Self; 5] = [
+        Self::String,
+        Self::Integer,
+        Self::Number,
+        Self::Boolean,
+        Self::Flow,
+    ];
+
+    /// The name a script writes (`type = "integer"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::String => "string",
+            Self::Integer => "integer",
+            Self::Number => "number",
+            Self::Boolean => "boolean",
+            Self::Flow => "flow",
+        }
+    }
+
+    /// The kind called `name`.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == name)
+    }
+}
+
 /// One argument of a script command (`args = { {name=..., type=..., ...} }`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ArgSpec {
-    /// The argument's name.
+    /// The argument's name (`snake_case`; the flag is its kebab case).
     pub name: String,
-    /// `string`, `integer`, `number`, `boolean` or `flow` (bn-6keo decides
-    /// the list).
-    pub kind: String,
+    /// Its type.
+    pub kind: ArgKind,
     /// True when it must be given.
     pub required: bool,
     /// One line of help.
     pub help: String,
+    /// A positional word rather than a `--flag` (in declaration order).
+    pub positional: bool,
 }
 
-/// One `t.command(name, {help = ..., args = ..., level = ...}, fn)`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One `t.command(name, {help = ..., args = ..., mutates = ..., level = ...}, fn)`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CommandReg {
     /// The dotted name (`orders.dump`).
     pub name: String,
     /// One line of help.
     pub help: String,
-    /// The arguments.
+    /// The arguments, in declaration order.
     pub args: Vec<ArgSpec>,
-    /// The declared level.
+    /// Whether it changes state (default true: it is audited and needs a
+    /// running engine).
+    pub mutates: bool,
+    /// The declared level (default 2).
     pub level: CommandLevel,
     /// The line of the `t.command` call.
     pub line: Option<u32>,
