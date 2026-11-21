@@ -833,7 +833,29 @@ async fn replay(
         plan: None,
         flows,
     });
-    Ok(send_advice(resolved_advice(reply, sel, id), ended_by, id))
+    let reply = challenge_advice(ctx, &batch, resolved_advice(reply, sel, id));
+    Ok(send_advice(reply, ended_by, id))
+}
+
+/// bn-175c: on the first challenge from a host (per engine run), say the
+/// host is behind its vendor and what is not done about it yet.
+fn challenge_advice(
+    ctx: &EngineCtx,
+    batch: &Batch,
+    mut reply: Reply<FlowReplayed>,
+) -> Reply<FlowReplayed> {
+    for hop in batch.sent.iter().flat_map(|r| r.hops.iter()) {
+        if let Some(crate::challenge::Blocked::Challenge { vendor, .. }) = &hop.blocked
+            && ctx.challenges.first_from(&hop.destination.host)
+        {
+            reply = reply.advise(Advice::new(
+                AdviceLevel::Warn,
+                "challenge",
+                crate::challenge::first_challenge_advice(&hop.destination.host, vendor),
+            ));
+        }
+    }
+    reply
 }
 
 impl Handler<EngineCtx> for FlowsReplay {

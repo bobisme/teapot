@@ -434,6 +434,8 @@ where
         intercept: intercept.stage(),
         // bn-39op: no Lua here.
         lua: teapot_engine::lua::stage::LuaStage::off(),
+        // bn-175c: no challenge tags here.
+        challenge: teapot_engine::challenge::ChallengeStage::off(),
     });
 
     let listeners = OwnListeners::new(vec![addr(PROXY)]);

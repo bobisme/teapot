@@ -876,6 +876,11 @@ fn eval_is<C: FlowContext + ?Sized>(flag: IsFlag, view: &View<'_, C>) -> bool {
                 || flow.connection.client_tls.is_some()
                 || flow.connection.server_tls.is_some()
         }
+        IsFlag::Challenge => flow
+            .annotations
+            .tags
+            .iter()
+            .any(|t| t == crate::challenge::CHALLENGE_TAG),
     }
 }
 

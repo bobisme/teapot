@@ -385,6 +385,7 @@ pub static IS_FLAGS: &[(&str, IsFlag)] = &[
     ("refused", IsFlag::Refused),
     ("noise", IsFlag::Noise),
     ("tls", IsFlag::Tls),
+    ("challenge", IsFlag::Challenge),
 ];
 
 /// How the error text of a refused flow starts: `refused (<code>): <message>`.

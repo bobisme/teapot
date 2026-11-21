@@ -154,6 +154,22 @@ pub trait Stage: Send + Sync {
         StageOutcome::Continue
     }
 
+    /// The response prefix phase (bn-175c): asked once, on the response as
+    /// received, before the response headers phase, when the response has a
+    /// body. `Some` holds the response back until its first
+    /// [`PrefixWant::bytes`] body bytes (chunk framing removed,
+    /// content-coding kept; at most [`MAX_PREFIX_HOLD`]) have arrived, the
+    /// body ended, or [`PrefixWant::wait`] passed on the engine's clock,
+    /// whichever is first, and hands those bytes to every stage's headers
+    /// phase ([`ResponseEdit::body_prefix`]). Only the pieces already read
+    /// are held, never the whole body. The body then goes on exactly as it
+    /// would have: the held pieces are forwarded (or buffered) in order,
+    /// byte for byte. `None`, the default, holds nothing and costs nothing.
+    fn response_prefix(&self, response: &Response) -> Option<PrefixWant> {
+        let _ = response;
+        None
+    }
+
     /// Response headers phase.
     fn response_headers(&self, edit: &mut ResponseEdit<'_>) -> StageOutcome {
         let _ = edit;
@@ -239,6 +255,25 @@ impl Stages {
         self.response.iter().any(|r| r.stage.wants_response_body())
     }
 
+    /// What the stages ask of the response body before the headers phase
+    /// (bn-175c, [`Stage::response_prefix`]): the most bytes and the longest
+    /// wait any stage asked for, `None` when none asked.
+    #[must_use]
+    pub fn response_prefix(&self, response: &Response) -> Option<PrefixWant> {
+        self.response
+            .iter()
+            .filter_map(|r| r.stage.response_prefix(response))
+            .filter(|want| want.bytes > 0)
+            .reduce(|a, b| PrefixWant {
+                bytes: a.bytes.max(b.bytes),
+                wait: a.wait.max(b.wait),
+            })
+            .map(|want| PrefixWant {
+                bytes: want.bytes.min(MAX_PREFIX_HOLD),
+                wait: want.wait,
+            })
+    }
+
     /// The stages in request order.
     pub(crate) fn request_order(&self) -> impl Iterator<Item = &dyn Stage> {
         self.request.iter().map(|r| &*r.stage)
@@ -248,6 +283,22 @@ impl Stages {
     pub(crate) fn response_order(&self) -> impl Iterator<Item = &dyn Stage> {
         self.response.iter().map(|r| &*r.stage)
     }
+}
+
+/// Most response body bytes the prefix phase holds back for the stages
+/// (bn-175c): the challenge classifier's 16 KiB of decoded body plus room
+/// for a content-coding's framing.
+pub const MAX_PREFIX_HOLD: usize = 20 * 1024;
+
+/// What a stage asks of a response body before the headers phase
+/// ([`Stage::response_prefix`], bn-175c).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrefixWant {
+    /// Body bytes to hold (framing removed, content-coding kept); at most
+    /// [`MAX_PREFIX_HOLD`] are held whatever is asked.
+    pub bytes: usize,
+    /// The longest the response is held for them, on the engine's clock.
+    pub wait: std::time::Duration,
 }
 
 /// A reply teapot writes itself: a refusal, an error page, or a stage's
@@ -404,9 +455,21 @@ pub struct ResponseEdit<'a> {
     pub(crate) stream: Option<&'a mut bool>,
     pub(crate) facts: &'a ConnectionFacts,
     pub(crate) destination: Option<&'a Destination>,
+    /// bn-175c: the body prefix held for the headers phase, when one was.
+    pub(crate) prefix: Option<&'a [u8]>,
 }
 
 impl ResponseEdit<'_> {
+    /// In the response headers phase, the first body bytes held back for the
+    /// stages (chunk framing removed, content-coding kept) when some stage
+    /// asked for them ([`Stage::response_prefix`], bn-175c). Shorter than
+    /// asked when the body ended or the wait ran out first. `None` when no
+    /// prefix was held, and in the body phase.
+    #[must_use]
+    pub const fn body_prefix(&self) -> Option<&[u8]> {
+        self.prefix
+    }
+
     /// The client connection's facts (bn-g4f).
     #[must_use]
     pub const fn facts(&self) -> &ConnectionFacts {

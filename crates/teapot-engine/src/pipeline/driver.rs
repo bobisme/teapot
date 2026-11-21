@@ -19,6 +19,12 @@
 //! | `Decision` | the intercept queue's decision ([`Input::Decision`]) on the message held by the last [`Action::Hold`] (bn-1he); the client is watched meanwhile, and [`Input::ClientGone`] ends the flow `interrupted` |
 //! | `HookReply` | the reply ([`Input::HookReply`]) to the Lua hook call of the last [`Action::CallHook`] (bn-39op): `HookSend::call`, which waits at most the hook deadline |
 //!
+//! While the response prefix phase holds a response (bn-175c, a stage's
+//! `Stage::response_prefix`), `Response` also takes [`Input::PrefixDeadline`],
+//! which the loop delivers when [`Exchange::prefix_wait_left`] runs out with
+//! no server event. The held body pieces are then forwarded or buffered in
+//! the order they came, as if never held.
+//!
 //! [`Input::ClientGone`] and [`Input::Abort`] may be delivered at any time
 //! (the loop watches the client for the whole upstream wait, plan 5.4). An
 //! input that does not fit the current phase is a bug in the caller; the
@@ -74,6 +80,7 @@
 //!
 //! Owner: bn-3ad.
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::ops::Range;
 use std::sync::Arc;
@@ -104,7 +111,7 @@ use super::headers_phase::{
     run_request_headers, run_response_headers, value_is,
 };
 use super::provenance::{EditScope, FlowProvenance};
-use super::stage::{LocalReply, StageOutcome, Stages};
+use super::stage::{LocalReply, PrefixWant, StageOutcome, Stages};
 use crate::clock::SharedClock;
 use crate::intercept::queue::{Decided, Decision, Direction, Hold, Snapshot};
 use crate::lua::stage::{HookResume, HookSend, HookWait};
@@ -165,6 +172,10 @@ pub enum Input {
     Decision(Box<Decided>),
     /// The reply to the last [`Action::CallHook`] (bn-39op).
     HookReply(Box<HookReply>),
+    /// The prefix phase's wait ran out ([`Exchange::prefix_wait_left`],
+    /// bn-175c): the body bytes held so far go to the stages and the
+    /// response goes on. Ignored in any other phase.
+    PrefixDeadline,
     /// Stop now (timeout, shutdown). The reply, if any, is written only when
     /// the client has received nothing yet.
     Abort {
@@ -306,6 +317,8 @@ enum Phase {
     ReqStream(BodyWriter),
     RespHead,
     RespFraming,
+    /// bn-175c: the first body pieces held for the stages' prefix.
+    RespPrefix(PrefixHold),
     RespBuffer(BodyBuffer),
     RespStream(BodyWriter),
     /// Held by a stage (bn-1he), waiting for [`Input::Decision`].
@@ -349,6 +362,18 @@ enum HeldAt {
     Request { next: usize },
     /// In the response body phase, with the working body.
     Response { next: usize, body: Option<Vec<u8>> },
+}
+
+/// The response body pieces held for the prefix phase (bn-175c): the events
+/// as read, in order, replayed unchanged once the stages saw the prefix.
+#[derive(Debug)]
+struct PrefixHold {
+    want: PrefixWant,
+    /// The clock's monotonic reading when the hold began.
+    since: std::time::Duration,
+    events: Vec<Event>,
+    /// Body bytes in `events`.
+    held: usize,
 }
 
 /// Byte counts of one streamed body.
@@ -403,6 +428,11 @@ pub struct Exchange {
     in_interim: bool,
     /// bn-1he: the intercept queue resumed the request with an edit.
     intercept_edited: bool,
+    /// bn-175c: the body prefix held for the response headers stages.
+    response_prefix: Option<Vec<u8>>,
+    /// bn-175c: inputs held by the prefix phase, delivered in order once
+    /// the response is in its body phase again.
+    queued: VecDeque<Input>,
 }
 
 impl Exchange {
@@ -444,6 +474,8 @@ impl Exchange {
             client_written: false,
             in_interim: false,
             intercept_edited: false,
+            response_prefix: None,
+            queued: VecDeque::new(),
         }
     }
 
@@ -454,9 +486,11 @@ impl Exchange {
             Phase::ReqHead | Phase::ReqFraming | Phase::ReqBuffer(_) => Want::Request,
             Phase::AwaitConnect(_) => Want::Connection,
             Phase::ReqStream(_) => Want::RequestOrResponse,
-            Phase::RespHead | Phase::RespFraming | Phase::RespBuffer(_) | Phase::RespStream(_) => {
-                Want::Response
-            }
+            Phase::RespHead
+            | Phase::RespFraming
+            | Phase::RespPrefix(_)
+            | Phase::RespBuffer(_)
+            | Phase::RespStream(_) => Want::Response,
             Phase::Held(_) => Want::Decision,
             Phase::Hooked(_) => Want::HookReply,
             Phase::Done => Want::Nothing,
@@ -517,11 +551,50 @@ impl Exchange {
         self.originated_written = true;
     }
 
+    /// While the prefix phase holds the response (bn-175c), how much longer
+    /// it may hold it, on the engine's clock: the proxy loop delivers
+    /// [`Input::PrefixDeadline`] when this passes with no server event.
+    /// `None` in every other phase.
+    #[must_use]
+    pub fn prefix_wait_left(&self) -> Option<std::time::Duration> {
+        match &self.phase {
+            Phase::RespPrefix(hold) => {
+                let spent = self.parts.clock.monotonic().saturating_sub(hold.since);
+                Some(hold.want.wait.saturating_sub(spent))
+            }
+            _ => None,
+        }
+    }
+
     /// Delivers one input; returns the actions to perform, in order.
     pub fn handle(&mut self, input: Input) -> Vec<Action> {
+        self.dispatch(input);
+        // bn-175c: the inputs the prefix phase held go on in order once the
+        // response is back in a body phase; a wait (a hook call, a hold)
+        // keeps them for the input that ends it.
+        while matches!(self.phase, Phase::RespBuffer(_) | Phase::RespStream(_))
+            && let Some(next) = self.queued.pop_front()
+        {
+            self.dispatch(next);
+        }
+        if matches!(self.phase, Phase::Done) {
+            self.queued.clear();
+        }
+        std::mem::take(&mut self.out)
+    }
+
+    fn dispatch(&mut self, input: Input) {
         let phase = std::mem::replace(&mut self.phase, Phase::Done);
         match (phase, input) {
             (Phase::Done, _) => {}
+            (phase, Input::PrefixDeadline) => match phase {
+                Phase::RespPrefix(hold) => self.release_prefix(hold, None),
+                other => self.phase = other,
+            },
+            (Phase::RespPrefix(hold), Input::Response(event)) => self.response_prefix(hold, event),
+            (Phase::RespPrefix(hold), input @ (Input::Abort { .. } | Input::UpstreamClosed)) => {
+                self.release_prefix(hold, Some(input));
+            }
             (Phase::Held(_), Input::ClientGone) => self.client_gone_held(),
             (_, Input::ClientGone) => self.client_gone(),
             (Phase::Held(at), Input::Decision(decided)) => self.decided(at, *decided),
@@ -562,7 +635,6 @@ impl Exchange {
             ) => self.upstream_closed(),
             (phase, input) => self.misuse(&phase, &input),
         }
-        std::mem::take(&mut self.out)
     }
 
     // ----- request headers phase -------------------------------------------
@@ -991,6 +1063,7 @@ impl Exchange {
             stream: Some(&mut stream),
             facts: &self.parts.facts,
             destination: self.destination.as_ref(),
+            prefix: self.response_prefix.as_deref(),
         };
         let resumed = resume.on_response(reply, &mut edit);
         self.working_response = Some(working);
@@ -1067,6 +1140,7 @@ impl Exchange {
                     stream: None,
                     facts: &self.parts.facts,
                     destination: self.destination.as_ref(),
+                    prefix: None,
                 };
                 let resumed = resume.on_response(reply, &mut edit);
                 self.working_response = Some(working);
@@ -1685,8 +1759,69 @@ impl Exchange {
         if matches!(framing, Framing::Tunnel) {
             return self.switch_protocols(&received);
         }
+        // bn-175c: a stage that asks for the body prefix (the classifier,
+        // for a status a signature could match) gets it before the headers
+        // stages run; a response with no body bytes is never held.
+        let has_body = match framing {
+            Framing::FixedLength(n) => n > 0,
+            Framing::Chunked | Framing::UntilClose => true,
+            _ => false,
+        };
+        let want = if has_body {
+            self.parts.stages.response_prefix(&received)
+        } else {
+            None
+        };
         self.working_response = Some(received);
         self.response_framing = Some(framing);
+        match want {
+            Some(want) => {
+                self.phase = Phase::RespPrefix(PrefixHold {
+                    want,
+                    since: self.parts.clock.monotonic(),
+                    events: Vec::new(),
+                    held: 0,
+                });
+            }
+            None => self.response_headers_from(0, false),
+        }
+    }
+
+    /// One server event while the prefix is held (bn-175c): a body piece is
+    /// kept until the prefix is full or the wait ran out; the end of the
+    /// body (or anything else) ends the hold at once.
+    fn response_prefix(&mut self, mut hold: PrefixHold, event: Event) {
+        let more = match &event {
+            Event::BodyChunk(data) => {
+                hold.held = hold.held.saturating_add(data.len());
+                let spent = self.parts.clock.monotonic().saturating_sub(hold.since);
+                hold.held < hold.want.bytes && spent < hold.want.wait
+            }
+            _ => false,
+        };
+        hold.events.push(event);
+        if more {
+            self.phase = Phase::RespPrefix(hold);
+        } else {
+            self.release_prefix(hold, None);
+        }
+    }
+
+    /// Ends the hold (bn-175c): the prefix (at most the bytes asked for)
+    /// goes to the headers stages, and the held events, then `then`, are
+    /// delivered in order once the body phase is chosen, exactly as they
+    /// would have been without the hold.
+    fn release_prefix(&mut self, hold: PrefixHold, then: Option<Input>) {
+        let mut prefix = Vec::with_capacity(hold.held.min(hold.want.bytes));
+        for event in &hold.events {
+            if let Event::BodyChunk(data) = event {
+                let room = hold.want.bytes.saturating_sub(prefix.len());
+                prefix.extend_from_slice(&data[..data.len().min(room)]);
+            }
+        }
+        self.response_prefix = Some(prefix);
+        self.queued
+            .extend(hold.events.into_iter().map(Input::Response).chain(then));
         self.response_headers_from(0, false);
     }
 
@@ -1714,6 +1849,7 @@ impl Exchange {
             &mut self.tags,
             &mut stream,
             (&self.parts.facts, self.destination.as_ref(), request_body),
+            self.response_prefix.as_deref(),
         );
         self.flush_tags();
         self.working_response = Some(working);
@@ -2576,6 +2712,7 @@ const fn input_name(input: &Input) -> &'static str {
         Input::ClientGone => "a client close",
         Input::Decision(_) => "an intercept decision",
         Input::HookReply(_) => "a hook reply",
+        Input::PrefixDeadline => "the prefix deadline",
         Input::Abort { .. } => "an abort",
     }
 }
@@ -2589,6 +2726,7 @@ const fn phase_name(phase: &Phase) -> &'static str {
         Phase::ReqStream(_) => "the request stream",
         Phase::RespHead => "the response head phase",
         Phase::RespFraming => "the response framing phase",
+        Phase::RespPrefix(_) => "the response prefix phase",
         Phase::RespBuffer(_) => "the response body phase",
         Phase::RespStream(_) => "the response stream",
         Phase::Held(_) => "the intercept wait",

@@ -917,6 +917,8 @@ const EXAMPLES: &[&str] = &[
     "is:tls",
     "is:noise",
     "not is:tls",
+    "is:challenge",
+    "not is:challenge",
     "has:response",
     "has:body",
     "has:cookie",

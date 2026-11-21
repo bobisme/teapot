@@ -249,6 +249,8 @@ pub struct ReplayClient<R, D: Dial> {
     bus: EventBus,
     clock: SharedClock,
     settings: ReplaySettings,
+    /// bn-175c: the challenge matcher every response is classified with.
+    challenges: crate::challenge::Challenges,
 }
 
 impl<R, D: Dial> Clone for ReplayClient<R, D> {
@@ -263,6 +265,7 @@ impl<R, D: Dial> Clone for ReplayClient<R, D> {
             bus: self.bus.clone(),
             clock: self.clock.clone(),
             settings: self.settings,
+            challenges: self.challenges.clone(),
         }
     }
 }
@@ -320,7 +323,19 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             bus: parts.bus,
             clock: parts.clock,
             settings: parts.settings,
+            challenges: crate::challenge::Challenges::bundled(
+                teapot_store::config::challenge::ChallengeConfig::default(),
+            ),
         }
+    }
+
+    /// This client classifying with `challenges` (bn-175c: the engine's
+    /// shared matcher, so a signature change reaches sends too). A new
+    /// client classifies with the bundled signatures.
+    #[must_use]
+    pub fn with_challenges(mut self, challenges: crate::challenge::Challenges) -> Self {
+        self.challenges = challenges;
+        self
     }
 
     /// A copy of this client that waits `wait` for a response head and

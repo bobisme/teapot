@@ -469,6 +469,8 @@ where
         rules: RulesStage::new(rules, gate.scope().clone()),
         intercept: intercept.stage(),
         lua,
+        // bn-175c: no challenge tags here.
+        challenge: teapot_engine::challenge::ChallengeStage::off(),
     });
 
     let lab_net = net.clone();

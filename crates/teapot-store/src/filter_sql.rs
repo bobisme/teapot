@@ -46,6 +46,7 @@
 //! | `is:intercepted/replay/error` | `state`, `origin` (Replay only), `error`: exact | |
 //! | `is:websocket` | `websocket = 1` sure; `status 101` maybe | the `Upgrade` header is not a column |
 //! | `is:tls` | `https` sure; TLS facts in the connection JSON maybe | a hostile JSON shape is decided by the evaluator |
+//! | `is:challenge` | `flow_tags` row `challenge` (whole value, case kept): exact | |
 //! | `has:response/body` | `messages` rows: exact | |
 //! | `tag:`, `session:` | `flow_tags` / `session` with `LIKE`: exact (whole value, ASCII case folded) | |
 //! | bare word, `body:` text | FTS5 (`flow_text`, `body_text`): exact on covered flows for a 3-character needle; longer needles are a trigram superset (`detail = column` keeps no positions), so only "maybe" | not covered ([`crate::index::NOT_COVERED_SQL`]; for the URL and header half of a bare word only the backlog, [`crate::index::BACKLOG_SQL`]), needles of 1-2 characters or over 1,024 bytes, needles with a newline or U+FFFD: unknown |
@@ -837,6 +838,13 @@ impl Builder {
             }
             // The class stored at capture (bn-272e), as `noise:any`.
             IsFlag::Noise => Cond::exact(self.noise(NoiseTerm::Any)),
+            // bn-175c: the tag the classify stage puts on a challenge.
+            IsFlag::Challenge => {
+                let p = self.param(teapot_core::challenge::CHALLENGE_TAG.to_owned());
+                Cond::exact(Sql::expr(format!(
+                    "flows.id IN (SELECT flow_id FROM flow_tags WHERE tag = {p})"
+                )))
+            }
             IsFlag::Tls => {
                 let p = self.param(Scheme::Https.as_str().to_owned());
                 let sure = Sql::expr(format!("flows.scheme IS {p}"));

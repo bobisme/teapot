@@ -339,7 +339,12 @@ pub(crate) fn run_request_headers(
 
 /// Runs the response headers hooks in order. As [`run_request_headers`];
 /// `request_body` is the request body as it was sent (a response headers
-/// hook reads it, bn-s57n).
+/// hook reads it, bn-s57n); `prefix` is the body prefix held for the
+/// stages, when one was (bn-175c).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the working response and its parts are borrowed separately"
+)]
 pub(crate) fn run_response_headers(
     stages: &Stages,
     from: usize,
@@ -348,6 +353,7 @@ pub(crate) fn run_response_headers(
     tags: &mut Vec<String>,
     stream: &mut bool,
     (facts, destination, request_body): (&ConnectionFacts, Option<&Destination>, SentBody<'_>),
+    prefix: Option<&[u8]>,
 ) -> (StageOutcome, usize) {
     for (at, stage) in stages.response_order().enumerate().skip(from) {
         let mut edit = ResponseEdit {
@@ -359,6 +365,7 @@ pub(crate) fn run_response_headers(
             stream: Some(stream),
             facts,
             destination,
+            prefix,
         };
         let outcome = stage.response_headers(&mut edit);
         if outcome != StageOutcome::Continue {

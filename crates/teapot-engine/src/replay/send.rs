@@ -382,6 +382,12 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         };
         drop(stream);
         let end = self.clock.now_utc();
+        // bn-175c: classified as the classify stage does, on the decoded
+        // prefix of the body read (only the prefix is decoded).
+        let challenge = answer
+            .response
+            .as_ref()
+            .and_then(|r| self.challenges.classify(r, &answer.body));
         let mut kept_body = None;
         let mut kept_complete = Completeness::Complete;
         if let Some(response) = &answer.response {
@@ -414,6 +420,11 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 }))
             };
             rec.put(cx, event).await;
+        }
+        if let Some(challenge) = &challenge {
+            for tag in crate::challenge::tags_of(challenge) {
+                rec.tag(cx, &tag).await;
+            }
         }
         let (outcome, state) = match read {
             Read::Complete => {
@@ -461,6 +472,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             sent_bytes: written as u64,
             elapsed: Duration::from_nanos(cx.now().as_nanos().saturating_sub(started.as_nanos())),
             tags: rec.tags,
+            blocked: challenge.map(crate::challenge::Blocked::from),
             location,
             answer: kept_given.zip(kept_sent).map(|(request, request_sent)| {
                 Box::new(Answered {
