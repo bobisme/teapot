@@ -171,7 +171,7 @@ Why these splits:
 
 | Bone | Title | Owns | Reads | Edit points | Deps |
 |---|---|---|---|---|---|
-| bn-4914 | Link and form extraction from HTML | `core/html/mod.rs`, `fuzz/fuzz_targets/html.rs` | scraper, url (added by bn-1d7b) | none | none (written) |
+| bn-4914 | Link and form extraction from HTML | `core/html/mod.rs`, `fuzz/fuzz_targets/html.rs` | scraper, url (added by bn-1d7b) | none | html5ever 0.40.1, named directly in teapot-core only (the copy scraper uses; no new package), to wrap scraper's tree sink with the caps |
 | bn-1fvj | URL discovery in scripts, JSON, source maps, robots, sitemap.xml | `core/discover/mod.rs`, `fuzz/fuzz_targets/discover.rs` | url | none | none |
 | bn-3n26 | Crawl frontier | `core/crawl/mod.rs`, `store/config/crawl.rs` | bn-2s3i, bn-4914 | SECTIONS (bn-3n26) | none |
 | bn-32p3 | crawl start, status, stop in HTTP mode | `engine/crawl/http/mod.rs`, `api/commands/crawl.rs` (all arguments, both modes), `engine/commands/crawl.rs`, `lab-tests/crawl_http.rs`, `cli-tests/crawl.rs` | bn-1woy, bn-3n26, bn-1fvj, bn-4914, bn-wef0, bn-2pcb, bn-175c | ALL, OFFLINE/ENGINE, NOT_LOCKED, guide (`crawl`), snapshot tables | none |
@@ -303,6 +303,7 @@ Added by this layout:
 |---|---|---|
 | scraper 0.29.0 (`default-features = false`, `deterministic`) | workspace table, teapot-core | HTML parsing over html5ever (bn-4914) |
 | url 2.5.9 | workspace table, teapot-core | WHATWG URL joining (bn-4914, bn-1fvj, bn-3n26) |
+| html5ever 0.40.1 (added by bn-4914) | workspace table, teapot-core only | the tree sink core/html wraps for its depth, node and error caps; the same copy scraper uses, so no new package |
 
 Resolved with them (25 new packages; idna and the icu crates were already in the tree): html5ever 0.40.1, markup5ever, web_atoms, tendril, string_cache (and codegen), cssparser 0.38, cssparser-macros, selectors 0.41, servo_arc, ego-tree, dtoa, dtoa-short, precomputed-hash, new_debug_unreachable, phf 0.14 (codegen, generator, macros, shared), siphasher, form_urlencoded, percent-encoding. cssparser, cssparser-macros, dtoa-short and selectors are MPL-2.0: `deny.toml` lists each as a per-crate exception, `about.toml` accepts MPL-2.0, and `docs/licensing.md` says why (section "HTML parsing (M4)"). `just deny` passes; THIRD-PARTY-NOTICES is regenerated.
 

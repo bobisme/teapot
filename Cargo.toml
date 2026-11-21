@@ -83,6 +83,9 @@ base64 = "0.23.1"
 # in source order (stable page-state hashes and correlation); `main` (a CLI) and
 # `errors` (parse error strings kept per document) are off.
 scraper = { version = "0.29.0", default-features = false, features = ["deterministic"] }
+# bn-4914: the same html5ever scraper uses (no new package), named directly so that
+# core/html can wrap scraper's tree sink with the depth, node and freeze caps.
+html5ever = "0.40.1"
 url = "2.5.9"
 
 # Data and serialization.
