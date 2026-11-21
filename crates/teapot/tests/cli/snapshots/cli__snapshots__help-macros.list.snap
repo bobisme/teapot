@@ -38,7 +38,7 @@ Examples:
 Agent workflow:
   # List them
   teapot macros list --json
-  {"macros":[{"name":"checkout","status":"unverified","steps":3,"state_changing":1,"last_run":null,"verified_cleared":false,"reason":null,"line":null,"column":null,"error":null}],"advice":[...]}
+  {"macros":[{"name":"checkout","status":"unverified","steps":3,"state_changing":1,"last_run":null,"last_run_state":null,"verified_cleared":false,"reason":null,"line":null,"column":null,"error":null}],"advice":[...]}
 
   # Read one
   teapot macros show checkout

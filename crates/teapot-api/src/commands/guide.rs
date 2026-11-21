@@ -651,7 +651,10 @@ pub const TOPICS: &[Topic] = &[
                 "teapot macros remove checkout --dry-run",
             ),
             // bn-3v8u: macros run.
-
+            step(
+                "What a run would send and cost, then run it as a session",
+                "teapot macros run checkout --session alice --dry-run",
+            ),
             // bn-1ocx: macros verify.
 
             // bn-wyh7: flows replay --macro NAME --step N.

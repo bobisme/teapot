@@ -445,6 +445,11 @@ const STRUCTURAL_ONLY: &[(&str, &str)] = &[
     ),
     // bn-1wd5: scope suggest.
     // bn-6keo: script commands.
+    // bn-3v8u: macros run.
+    (
+        "macros.run",
+        "needs a running engine, sessions and an origin; macros_run.rs checks every run's real output against this schema",
+    ),
 ];
 
 impl Validated {
@@ -1118,6 +1123,11 @@ const NOT_RUN: &[(&str, &str)] = &[
     ),
     // bn-1wd5: scope suggest.
     // bn-6keo: script commands.
+    // bn-3v8u: macros run.
+    (
+        "macros.run",
+        "needs a running engine, a session and an origin (macros_run.rs runs it against the testbed)",
+    ),
 ];
 
 /// Examples that exit with something other than 0 in a scratch project, and
@@ -1683,6 +1693,11 @@ const NO_CAPTURED: &[(&str, &str)] = &[
     (
         "sessions.remove",
         "the session name the caller typed, and counts",
+    ),
+    // bn-3v8u: macros run.
+    (
+        "macros.run",
+        "statuses, classes, flow IDs, variable names and lengths, and the macro file's own method, URL and rule text (escaped); never a response's bytes or an extracted value",
     ),
 ];
 

@@ -420,6 +420,10 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
         "deletes a macro file in the project; changes no pass, scope or what the proxy may reach, and the audit log keeps the record",
     ),
     // bn-3v8u: macros run.
+    (
+        "macros.run",
+        "originated traffic: each step goes through the session sender, scope and the pass decide and a unit is spent per step; it changes no pass, scope or policy",
+    ),
     // bn-1ocx: macros verify.
     // bn-32p3: crawl start|stop.
 ];

@@ -192,7 +192,14 @@ expression: pretty(schema)
             "type": "string"
           },
           "last_run": {
-            "description": "When it last ran; null when never, or until `macros run` records it.",
+            "description": "When it last ran (as [`MacroRow::last_run`]); null when never.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_run_state": {
+            "description": "bn-3v8u: how that run ended (as [`MacroRow::last_run_state`]).",
             "type": [
               "string",
               "null"

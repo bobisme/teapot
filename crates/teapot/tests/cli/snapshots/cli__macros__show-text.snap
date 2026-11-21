@@ -4,6 +4,7 @@ expression: text
 ---
 file              <project>/.teapot/macros/checkout.toml
 last_run          -
+last_run_state    -
 name              checkout
 reason            never verified; `teapot macros verify checkout` runs it and marks it
 references        {{session.cookie.sid}}; {{secret:alice.password}}; {{csrf}}

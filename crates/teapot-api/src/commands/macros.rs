@@ -48,9 +48,13 @@ pub struct MacroRow {
     pub steps: Option<u32>,
     /// Steps marked state-changing; null for a broken file.
     pub state_changing: Option<u32>,
-    /// When the macro last ran, as RFC 3339; null when it never did, or
-    /// until `macros run` records runs (bn-3v8u).
+    /// When the macro last ran (its latest `macros run` job ended, or
+    /// started if it is still running), as RFC 3339; null when it never
+    /// did.
     pub last_run: Option<String>,
+    /// bn-3v8u: how that run ended: the job's state (`completed`, `failed`,
+    /// `stopped`, `budget`, `running`, ...); null when it never ran.
+    pub last_run_state: Option<String>,
     /// For an unverified macro that had `[verified]`: the file changed
     /// since, so the mark was cleared.
     pub verified_cleared: bool,
@@ -103,7 +107,7 @@ impl Command for MacrosList {
     ])
     .workflow(&[
         Example::new("List them", "teapot macros list --json").output(
-            r#"{"macros":[{"name":"checkout","status":"unverified","steps":3,"state_changing":1,"last_run":null,"verified_cleared":false,"reason":null,"line":null,"column":null,"error":null}],"advice":[...]}"#,
+            r#"{"macros":[{"name":"checkout","status":"unverified","steps":3,"state_changing":1,"last_run":null,"last_run_state":null,"verified_cleared":false,"reason":null,"line":null,"column":null,"error":null}],"advice":[...]}"#,
         ),
         Example::new("Read one", "teapot macros show checkout"),
     ]);
@@ -145,8 +149,10 @@ pub struct MacroShown {
     pub verified_cleared: bool,
     /// Why it is unverified, in words; null when verified.
     pub reason: Option<String>,
-    /// When it last ran; null when never, or until `macros run` records it.
+    /// When it last ran (as [`MacroRow::last_run`]); null when never.
     pub last_run: Option<String>,
+    /// bn-3v8u: how that run ended (as [`MacroRow::last_run_state`]).
+    pub last_run_state: Option<String>,
     /// Steps.
     pub step_count: u32,
     /// The steps (from 1) marked state-changing.
