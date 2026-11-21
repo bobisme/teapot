@@ -1,0 +1,49 @@
+---
+source: crates/teapot/tests/cli/sessions_check.rs
+expression: w.pretty(&proposed)
+---
+{
+  "advice": [
+    {
+      "level": "info",
+      "message": "proposed rule `status:3xx and res.header:location=\"/app/login\"` (not written: --save writes it)",
+      "type": "proposed"
+    },
+    {
+      "command": "teapot sessions show alice --project <root>/p",
+      "level": "info",
+      "message": "teapot sessions show alice --project <root>/p",
+      "type": "next"
+    },
+    {
+      "command": "teapot flows show 1 --project <root>/p",
+      "level": "info",
+      "message": "teapot flows show 1 --project <root>/p",
+      "type": "next"
+    }
+  ],
+  "check": {
+    "anon_flow": 2,
+    "anon_status": 302,
+    "blocked": null,
+    "body_similarity": "<similarity>",
+    "dry_run": false,
+    "last_logged_out": null,
+    "logged_out_events": 0,
+    "matched": null,
+    "name": "alice",
+    "proposed": "status:3xx and res.header:location=\"/app/login\"",
+    "proposed_basis": "redirect",
+    "reason": "no-rule",
+    "rule": null,
+    "rule_matches_anon": null,
+    "saved": false,
+    "session_flow": 1,
+    "session_status": 200,
+    "state": "unknown",
+    "units": 2,
+    "url": "http://127.0.0.1:<port>/app/account",
+    "url_from": "url",
+    "why": "as anon the URL redirects to /app/login, as the session it answers 200"
+  }
+}

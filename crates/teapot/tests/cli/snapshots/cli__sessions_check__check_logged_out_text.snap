@@ -1,0 +1,19 @@
+---
+source: crates/teapot/tests/cli/sessions_check.rs
+expression: w.steady(&out)
+---
+name          alice
+url           http://127.0.0.1:<port>/app/account
+state         logged-out
+reason        -
+matched       status:3xx and res.header:location="/app/login"
+rule          status:3xx and res.header:location="/app/login"
+proposed      -
+why           -
+units         2
+session_flow  9
+anon_flow     10
+saved         false
+Warn: session alice is logged out: its answer matched `status:3xx and res.header:location="/app/login"`; log it in again before sending as it
+Next: teapot sessions show alice --project <root>/p
+Next: teapot flows show 9 --project <root>/p

@@ -1,0 +1,64 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Check whether a session is still logged in, and propose its logged-out rule
+
+Usage: teapot sessions check [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  The session name.
+
+Options:
+      --infer      Propose a logged-out rule even when the session has one.
+      --save       Write the proposed rule to `[sessions.<name>] logged-out` (implies
+                   --infer). Without it nothing is written.
+      --url <URL>  The probe URL: a page only a logged-in session may see. Default: the
+                   last such page the session fetched while this engine runs.
+  -h, --help       Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Sends one GET of the probe URL as the session and one as anon (2 units; both are admitted before either is written, so a refusal spends nothing) and reports `logged-in`, `logged-out` (with the rule that matched) or `unknown` (no rule, a rule that cannot be used, a challenge blocked the probe, or the probe failed). With no rule, or with --infer, the two answers are diffed and a rule is PROPOSED (a 401, a redirect's location, or a sign-in phrase, never a value that looks generated) with why; --save writes it to config.toml, nothing else does. The probe URL is --url, else the last page the session fetched with a 2xx GET while this engine runs. A state report is exit 0 whatever the state: read `state`. Exit 1 for an unknown session or no probe URL, exit 4 when scope, the pass or a stop refuses the probe. No cookie or header value is printed. Needs a running engine; recorded in the audit log.
+
+Examples:
+  # Is alice still logged in?
+  teapot sessions check alice --url https://app.example.test/app/account
+
+  # See what it would send and spend
+  teapot sessions check alice --url https://app.example.test/app/account --dry-run
+
+  # Propose a logged-out rule and write it
+  teapot sessions check alice --url https://app.example.test/app/api/me --infer --save
+
+Agent workflow:
+  # Check the probe first (2 units)
+  teapot sessions check alice --url https://app.example.test/app/account --dry-run --json
+
+  # Check, and read the proposed rule
+  teapot sessions check alice --url https://app.example.test/app/account --json
+  {"check":{"name":"alice","state":"unknown","reason":"no-rule","proposed":"status:3xx and res.header:location=\"/app/login\"","proposed_basis":"redirect","units":2,...}}
+
+  # Keep it
+  teapot sessions check alice --url https://app.example.test/app/account --save
+
+  # See the rule
+  teapot sessions show alice --json
+
+Changes state; needs a running engine.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

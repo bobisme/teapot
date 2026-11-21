@@ -1,0 +1,18 @@
+---
+source: crates/teapot/tests/cli/sessions_check.rs
+expression: w.steady(&fine)
+---
+name          alice
+url           http://127.0.0.1:<port>/app/account
+state         logged-in
+reason        -
+matched       -
+rule          status:3xx and res.header:location="/app/login"
+proposed      -
+why           -
+units         2
+session_flow  5
+anon_flow     6
+saved         false
+Next: teapot sessions show alice --project <root>/p
+Next: teapot flows show 5 --project <root>/p

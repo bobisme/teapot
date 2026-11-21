@@ -456,6 +456,11 @@ const STRUCTURAL_ONLY: &[(&str, &str)] = &[
         "sessions.capture",
         "succeeds only on a login flow, and the lab has none; sessions_capture.rs checks its real output (success and error) against this schema",
     ),
+    // bn-2pcb: sessions check.
+    (
+        "sessions.check",
+        "needs a running engine and a target answering as a session and as anon; sessions_check.rs checks its real output against this schema",
+    ),
 ];
 
 impl Validated {
@@ -1134,6 +1139,11 @@ const NOT_RUN: &[(&str, &str)] = &[
         "macros.run",
         "needs a running engine, a session and an origin (macros_run.rs runs it against the testbed)",
     ),
+    // bn-2pcb: sessions check.
+    (
+        "sessions.check",
+        "needs a running engine and a target answering as a session and as anon (sessions_check.rs runs it against one)",
+    ),
 ];
 
 /// Examples that exit with something other than 0 in a scratch project, and
@@ -1715,6 +1725,11 @@ const NO_CAPTURED: &[(&str, &str)] = &[
     (
         "macros.run",
         "statuses, classes, flow IDs, variable names and lengths, and the macro file's own method, URL and rule text (escaped); never a response's bytes or an extracted value",
+    ),
+    // bn-2pcb: sessions check.
+    (
+        "sessions.check",
+        "statuses, flow ids and rule text; a literal in a proposed rule is taken from the target only when it is printable ASCII letters, digits, space and `/._~-,.!?'` (teapot_core::session::logged_out), and the text formatter escapes any string",
     ),
 ];
 

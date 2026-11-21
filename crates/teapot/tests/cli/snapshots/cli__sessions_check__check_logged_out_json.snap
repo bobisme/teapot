@@ -1,0 +1,49 @@
+---
+source: crates/teapot/tests/cli/sessions_check.rs
+expression: w.pretty(&out)
+---
+{
+  "advice": [
+    {
+      "level": "warn",
+      "message": "session alice is logged out: its answer matched `status:3xx and res.header:location=\"/app/login\"`; log it in again before sending as it",
+      "type": "logged-out"
+    },
+    {
+      "command": "teapot sessions show alice --project <root>/p",
+      "level": "info",
+      "message": "teapot sessions show alice --project <root>/p",
+      "type": "next"
+    },
+    {
+      "command": "teapot flows show 11 --project <root>/p",
+      "level": "info",
+      "message": "teapot flows show 11 --project <root>/p",
+      "type": "next"
+    }
+  ],
+  "check": {
+    "anon_flow": 12,
+    "anon_status": 302,
+    "blocked": null,
+    "body_similarity": null,
+    "dry_run": false,
+    "last_logged_out": "<time>",
+    "logged_out_events": 2,
+    "matched": "status:3xx and res.header:location=\"/app/login\"",
+    "name": "alice",
+    "proposed": null,
+    "proposed_basis": null,
+    "reason": null,
+    "rule": "status:3xx and res.header:location=\"/app/login\"",
+    "rule_matches_anon": true,
+    "saved": false,
+    "session_flow": 11,
+    "session_status": 302,
+    "state": "logged-out",
+    "units": 2,
+    "url": "http://127.0.0.1:<port>/app/account",
+    "url_from": "url",
+    "why": null
+  }
+}

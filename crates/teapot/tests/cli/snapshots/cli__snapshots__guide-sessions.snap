@@ -31,8 +31,11 @@ Test a login form
 9. Throw the session and its values away
    teapot sessions remove alice --dry-run
 
-10. Send a new request as a session (agents: always pass --session, so the result does not depend on the project default); the result names the session and any header its origins kept off
+10. Check it is still logged in; with no rule, a logged-out rule is proposed (2 units)
+   teapot sessions check alice --url https://app.example.test/app/account --dry-run
+
+11. Send a new request as a session (agents: always pass --session, so the result does not depend on the project default); the result names the session and any header its origins kept off
    teapot requests send GET https://app.example.test/account --session alice
 
-11. Replay a captured flow as a session, or as recorded with `--session anon`
+12. Replay a captured flow as a session (`--session anon`: with no credentials; `--session none`: as recorded)
    teapot flows replay 412 --session alice

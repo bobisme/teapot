@@ -226,6 +226,10 @@ mod registry_tests {
             "sessions.capture",
             "logs a session in by watching the person's own browser or running a macro: it records a session, it does not send as one (bn-17hn)",
         ),
+        (
+            "sessions.check",
+            "probes as the session its positional NAME gives and as anon beside it: the session is the argument, there is nothing for --session to choose (bn-2pcb)",
+        ),
     ];
 
     /// Senders that are not commands, with the reason each is not checked

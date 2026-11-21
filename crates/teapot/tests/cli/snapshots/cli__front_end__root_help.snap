@@ -33,7 +33,7 @@ Commands:
   schema     Print the JSON schema of a command's arguments and result
   scope      add, clear, list, remove, suggest
   scripts    approvals, check, list, new, reload, run, trust, untrust
-  sessions   capture, create, list, remove, set, show, use
+  sessions   capture, check, create, list, remove, set, show, use
   sitemap    show
   stop       Halt every job and all traffic teapot originates, now
   version    Show the version and build details for bug reports

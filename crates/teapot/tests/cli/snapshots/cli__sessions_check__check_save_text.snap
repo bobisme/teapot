@@ -1,0 +1,19 @@
+---
+source: crates/teapot/tests/cli/sessions_check.rs
+expression: w.steady(&saved)
+---
+name          alice
+url           http://127.0.0.1:<port>/app/account
+state         unknown
+reason        no-rule
+matched       -
+rule          -
+proposed      status:3xx and res.header:location="/app/login"
+why           as anon the URL redirects to /app/login, as the session it answers 200
+units         2
+session_flow  3
+anon_flow     4
+saved         true
+Note: the proposed rule `status:3xx and res.header:location="/app/login"` was written to config.toml
+Next: teapot sessions show alice --project <root>/p
+Next: teapot flows show 3 --project <root>/p

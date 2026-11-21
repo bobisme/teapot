@@ -108,6 +108,7 @@ Commands:
   teapot scripts trust           Trust project scripts at their current digest
   teapot scripts untrust         Withdraw the trust of project scripts
   teapot sessions capture        Capture a login as a session and its login macro
+  teapot sessions check          Check whether a session is still logged in, and propose its logged-out rule
   teapot sessions create         Create a session: a named identity to send requests as
   teapot sessions list           List the sessions
   teapot sessions remove         Remove a session and its secrets

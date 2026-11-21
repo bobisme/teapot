@@ -1,0 +1,17 @@
+---
+source: crates/teapot/tests/cli/sessions_check.rs
+expression: w.steady(&dry)
+---
+name          alice
+url           http://127.0.0.1:<port>/app/account
+state         -
+reason        -
+matched       -
+rule          -
+proposed      -
+why           -
+units         2
+session_flow  -
+anon_flow     -
+saved         false
+Note: nothing was sent or spent; a check sends one GET as the session and one as anon (2 units), each judged by scope and the pass

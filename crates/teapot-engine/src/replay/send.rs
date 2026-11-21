@@ -408,6 +408,21 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             .response
             .as_ref()
             .and_then(|r| self.challenges.classify(r, &answer.body));
+        // bn-2pcb: the session judges the answer (its logged-out rule) once
+        // it is read and classified; a challenged one is never logged-out.
+        if let (Some(hook), Some(response)) = (session, &answer.response)
+            && !prepared.raw
+        {
+            hook.0.judge(&super::HopAnswer {
+                request: &prepared.given,
+                response,
+                body: &answer.body,
+                has_body: !answer.no_body,
+                destination,
+                flow: rec.capture.recorder().flow(),
+                blocked: challenge.is_some(),
+            });
+        }
         let mut kept_body = None;
         let mut kept_complete = Completeness::Complete;
         if let Some(response) = &answer.response {

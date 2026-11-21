@@ -2,12 +2,13 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: help
 ---
-capture, create, list, remove, set, show, use
+capture, check, create, list, remove, set, show, use
 
 Usage: teapot sessions [OPTIONS] <COMMAND>
 
 Commands:
   capture  Capture a login as a session and its login macro
+  check    Check whether a session is still logged in, and propose its logged-out rule
   create   Create a session: a named identity to send requests as
   list     List the sessions
   remove   Remove a session and its secrets

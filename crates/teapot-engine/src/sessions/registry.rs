@@ -444,6 +444,9 @@ struct Inner {
     /// bn-1143: one turn per session for the sends that carry a CSRF token
     /// (`csrf.rs`, "One send at a time").
     csrf_turns: Mutex<BTreeMap<SessionName, Arc<asupersync::sync::Mutex<()>>>>,
+    /// bn-2pcb: compiled logged-out rules and logged-out events, per
+    /// session (`super::logged_out`).
+    logged_out: super::logged_out::Tracker,
 }
 
 /// The engine's sessions (module docs). Clones share them.
@@ -490,8 +493,14 @@ impl Sessions {
                 flusher: Mutex::new(None),
                 bound: AtomicUsize::new(0),
                 csrf_turns: Mutex::new(BTreeMap::new()),
+                logged_out: super::logged_out::Tracker::default(),
             }),
         }
+    }
+
+    /// bn-2pcb: the logged-out rules and events (`super::logged_out`).
+    pub(crate) fn logged_out(&self) -> &super::logged_out::Tracker {
+        &self.inner.logged_out
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
