@@ -38,6 +38,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde_json::{Value, json};
 
+use super::auth::AuthState;
+
 /// The most orders the state keeps; [`State::add_order`] refuses more.
 pub const MAX_ORDERS: usize = 1_000;
 
@@ -107,6 +109,14 @@ pub const KNOWN_COUNTERS: &[&str] = &[
     // bn-11nm: every request to a non-control `/app/` path.
     "app_requests",
     // bn-3gfk: login, logout and CSRF counters.
+    "login_ok",
+    "login_failed",
+    "logout",
+    "account_delete",
+    "profile_update",
+    "csrf_refused",
+    "logged_out_responses",
+    "session_expired",
     // bn-1lww: single-page section counters.
     // bn-3qy7: checkout and act-then-drop counters (how many times the action
     // really ran).
@@ -129,6 +139,8 @@ pub struct State {
     sessions: Vec<Session>,
     next_session: u64,
     counters: BTreeMap<&'static str, u64>,
+    /// Login-flow state (bn-3gfk): CSRF tokens and profile names; reset with the rest.
+    pub(super) auth: AuthState,
 }
 
 impl State {
@@ -150,6 +162,7 @@ impl State {
             sessions: Vec::new(),
             next_session: 1,
             counters: KNOWN_COUNTERS.iter().map(|n| (*n, 0)).collect(),
+            auth: AuthState::default(),
         }
     }
 
