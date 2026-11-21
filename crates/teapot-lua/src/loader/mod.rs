@@ -61,7 +61,9 @@
 //! [`crate::check::yielding`]) and [`crate::error::NOT_IN_HOOK`] in the hook
 //! state; a bare `coroutine.yield` fails the load with the same
 //! [`crate::error::OUTSIDE_COROUTINE`] text. Each top level gets a fresh
-//! instruction budget in the hook state (bn-2zqg).
+//! instruction budget in both states (bn-2zqg, bn-3tp9: the per-call and
+//! the per-resume limit); one that runs past it fails its load with
+//! [`ErrorKind::InstructionLimit`] (bn-16am).
 //!
 //! Owner: bn-3vtc (this directory: `discover.rs`, `bundled.rs`, and the
 //! bundled scripts in `crates/teapot-lua/bundled/`).
@@ -86,6 +88,7 @@ use crate::api::on::{self, Collected, HookTable, ScriptDispatch, ScriptHooks};
 use crate::error::{ErrorKind, ScriptError, outside_coroutine};
 use crate::handoff::{FlowChange, HookCall};
 use crate::hook::{Dispatch, HookFailure};
+use crate::limits::TopLevel;
 use crate::registrations::Registrations;
 use crate::script::{Generation, ScriptId};
 
@@ -179,15 +182,16 @@ pub fn check_setup(library: &'static [Bundled]) -> crate::check::Setup {
 /// Runs the top level of each of `files` in `lua`, each in its own
 /// environment, and stages what they registered.
 ///
-/// The stage is for [`commit`] of `generation`. `fresh` is called before each top level (a fresh
-/// instruction budget). Nothing that runs now changes; a second prepare
-/// replaces the first.
+/// The stage is for [`commit`] of `generation`. `top` gives each top level a
+/// fresh instruction budget and fails a file whose top level ran past it
+/// (bn-16am: also when it caught the limit error). Nothing that runs now
+/// changes; a second prepare replaces the first.
 #[must_use]
 pub fn prepare(
     lua: &Lua,
     generation: Generation,
     files: &[ScriptFile],
-    fresh: &dyn Fn(),
+    top: &dyn TopLevel,
 ) -> Prepared {
     let Some(mut store) = lua.remove_app_data::<Store>() else {
         return files
@@ -205,8 +209,12 @@ pub fn prepare(
     let answers = files
         .iter()
         .map(|file| {
-            fresh();
-            let instance = load_one(lua, store.library, file)?;
+            top.begin(lua);
+            let loaded = load_one(lua, store.library, file);
+            if let Some(overran) = top.overran(lua, &file.id.name) {
+                return Err(overran);
+            }
+            let instance = loaded?;
             let registrations = instance.registrations.clone();
             staged.insert(file.id.name.clone(), instance);
             Ok(registrations)
@@ -306,7 +314,7 @@ pub fn prepare_on_hook(
     files: Arc<Vec<ScriptFile>>,
     answer: Answer<Prepared>,
 ) -> crate::hook::Work {
-    Box::new(move |lua, fresh| answer(prepare(lua, generation, &files, fresh)))
+    Box::new(move |lua, top| answer(prepare(lua, generation, &files, top)))
 }
 
 /// [`prepare`] of `files` as check-thread work ([`crate::check::CheckHost::run`]).
@@ -316,7 +324,7 @@ pub fn prepare_on_check(
     answer: Answer<Prepared>,
 ) -> crate::check::Work {
     // bn-3tp9: a fresh per-resume budget for each top level.
-    Box::new(move |lua| answer(prepare(lua, generation, &files, &|| {})))
+    Box::new(move |lua, top| answer(prepare(lua, generation, &files, top)))
 }
 
 /// [`commit`] of `plan` as hook-thread work.
@@ -334,7 +342,7 @@ pub fn commit_on_check(
     plan: Arc<Vec<Planned>>,
     answer: Answer<Result<Committed, CommitError>>,
 ) -> crate::check::Work {
-    Box::new(move |lua| answer(commit(lua, generation, &plan)))
+    Box::new(move |lua, _| answer(commit(lua, generation, &plan)))
 }
 
 /// One loaded revision of a script in one state.

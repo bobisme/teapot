@@ -53,7 +53,7 @@ use mlua::{AnyUserData, Function, Lua, LuaSerdeExt, MultiValue, Table, Thread, U
 use crate::api::Role;
 use crate::error::{ErrorKind, ScriptError, outside_coroutine};
 use crate::handoff::OpId;
-use crate::limits::Limits;
+use crate::limits::{Limiter, Limits, TopLevel};
 use crate::ops::{Job, JobError, JobId, JobKind, OpError, OpRequest, OpResult, OpRunner, OpValue};
 
 /// How long [`CheckHost::stop`] waits for the thread to end (plan 5.4).
@@ -147,9 +147,12 @@ enum Msg {
     Stop,
 }
 
-/// Work that runs on the check thread between two messages, with the state
-/// (bn-3vtc: loading scripts). A panic in it is caught and logged.
-pub type Work = Box<dyn FnOnce(&Lua) + Send>;
+/// Work that runs on the check thread between two messages (bn-3vtc).
+///
+/// It gets the state, and a [`TopLevel`] that gives each script's top level
+/// the per-resume instruction budget and reports an overrun (bn-3tp9). A
+/// panic in it is caught and logged.
+pub type Work = Box<dyn FnOnce(&Lua, &dyn TopLevel) + Send>;
 
 /// The engine's handle on the check thread. `Send + Sync`: it holds no Lua
 /// value, only the queue.
@@ -202,6 +205,7 @@ impl CheckHost {
                     queued: thread_queued,
                     stopping: thread_stopping,
                     budget: Budget::new(limits.check_instructions),
+                    limiter: None,
                     jobs: HashMap::new(),
                     pending: HashMap::new(),
                     next_op: 1,
@@ -339,6 +343,8 @@ struct Scheduler {
     queued: Arc<AtomicUsize>,
     stopping: Arc<AtomicBool>,
     budget: Budget,
+    /// The instruction hook; `None` only when it could not be installed.
+    limiter: Option<Limiter>,
     jobs: HashMap<JobId, Running>,
     pending: HashMap<OpId, JobId>,
     next_op: u64,
@@ -352,8 +358,9 @@ impl Scheduler {
             tracing::warn!(error = %e, "the check state has no memory limit");
         }
         // bn-3tp9: before the first coroutine exists (the hook is global).
-        if let Err(e) = budget::install(&lua, self.budget.clone(), Arc::clone(&self.stopping)) {
-            tracing::warn!(error = %e, "the check state has no instruction limit");
+        match budget::install(&lua, self.budget.clone(), Arc::clone(&self.stopping)) {
+            Ok(limiter) => self.limiter = Some(limiter),
+            Err(e) => tracing::warn!(error = %e, "the check state has no instruction limit"),
         }
         if let Err(e) = setup(&lua) {
             tracing::error!(error = %e, "setting up the check state failed");
@@ -411,7 +418,13 @@ impl Scheduler {
             }
             Msg::Run(work) => {
                 // bn-3tp9: a fresh per-resume budget for each script's top level.
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(lua))).is_err() {
+                let top: &dyn TopLevel = match &self.limiter {
+                    Some(limiter) => limiter,
+                    None => &|| {},
+                };
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(lua, top)))
+                    .is_err()
+                {
                     tracing::error!("panic in work on the check thread");
                 }
             }
@@ -469,20 +482,29 @@ impl Scheduler {
     /// operation, finish, or fail.
     fn step(&mut self, lua: &Lua, job: JobId, thread: &Thread, arg: Value) {
         // bn-3tp9: the instruction budget is per resume.
-        self.budget.reset();
+        match &self.limiter {
+            Some(limiter) => limiter.fresh(lua),
+            None => self.budget.reset(),
+        }
         // bn-33ca: the job's script, for the ops it yields (`current_script`).
         let script = self.jobs.get(&job).map(|r| r.script.clone());
         lua.set_app_data(CurrentScript(script));
         let resumed = thread.resume::<MultiValue>(arg);
+        // bn-16am: the normal step back if the resume hit the limit.
+        if let Some(limiter) = &self.limiter {
+            limiter.settle(lua);
+        }
         if self.budget.exceeded() {
             // Also when the script caught the limit error and went on.
             let script = self.jobs.get(&job).map(|r| r.script.clone());
-            let error = self.budget.error(&script.unwrap_or_default(), job);
+            let error = budget::job_error(&self.budget, &script.unwrap_or_default(), job);
             self.finish(job, Err(JobError::Script(error)));
             return;
         }
-        if let Err(e) = &resumed
-            && budget::is_interrupt(e)
+        // A job the hook suspended, or one that caught the stop and ended on
+        // another error, ends as stopped too.
+        if self.stopping.load(Ordering::Acquire)
+            || matches!(&resumed, Err(e) if budget::is_interrupt(e))
         {
             let script = self.jobs.get(&job).map(|r| r.script.clone());
             let error = ScriptError::new(

@@ -16,114 +16,64 @@
 //! mlua allows one hook per state and sets it per Lua thread. A coroutine
 //! made with `lua.create_thread` takes the hook of the state's *global* hook
 //! slot, not of the thread that happens to be running, so [`install`] uses
-//! `Lua::set_global_hook` before any job coroutine exists. (`Lua::set_hook`
-//! would cover the main thread only and a job would run unbudgeted. A test
-//! runs a spinning job to prove the global hook applies inside coroutines.)
-//! The same hook also ends a running job when the host is stopping, so a
-//! spinning job cannot hold up [`crate::check::CheckHost::stop`].
+//! the shared [`crate::limits::Limiter`], a global hook, before any job
+//! coroutine exists. (`Lua::set_hook` would cover the main thread only and a
+//! job would run unbudgeted. A test runs a spinning job to prove the global
+//! hook applies inside coroutines.) The same hook also ends a running job
+//! when the host is stopping, so a spinning job cannot hold up
+//! [`crate::check::CheckHost::stop`].
+//!
+//! Each script's top level during a load (bn-3vtc) gets the same budget,
+//! fresh per top level: a runaway top level fails its script's load with
+//! [`crate::error::ErrorKind::InstructionLimit`] and the others load.
 //!
 //! Counting is in steps of [`crate::limits::INSTRUCTION_STEP`], so the limit
-//! is enforced to within one step. A script that catches the limit error
-//! with `pcall` is stopped again at its next step (the budget stays spent),
-//! and the job ends as a failure even if it then yields or returns.
+//! is enforced to within one step. A script cannot catch its way past the
+//! limit or a stop (bn-16am): after a hit the hook raises at every
+//! instruction, so the error climbs through every `pcall` and `xpcall` to
+//! the scheduler (see "The instruction limiter" in `limits.rs`), and the job
+//! ends as a failure even if it then yields or returns.
 //!
 //! # Not counted
 //!
 //! Native calls. The hook sees only Lua VM instructions, so one long call
 //! into Rust (`t.util` regular expressions, encoders, hashes, JSON) costs a
 //! single instruction however long it runs. Those calls are bounded by their
-//! own input limits, not by this budget. The wait of a yielding call
-//! (`t.http.send`, `t.cmd`) is not counted either: the coroutine is parked
-//! and runs nothing.
+//! own input limits and the memory limit, not by this budget. The wait of a
+//! yielding call (`t.http.send`, `t.cmd`) is not counted either: the
+//! coroutine is parked and runs nothing.
 //!
 //! The hook state has the same limit per call (`lua.hook-instructions`,
-//! bn-2zqg `hook/limits.rs`) with the same counting and the same wording.
+//! bn-2zqg `hook/limits.rs`) with the same counting, the same hook and its
+//! own wording.
 //!
-//! Owner: bn-3tp9.
+//! Owner: bn-3tp9; the shared limiter: bn-16am.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::AtomicBool;
 
-use mlua::{HookTriggers, Lua, VmState};
+use mlua::Lua;
 
 use crate::error::{ErrorKind, ScriptError};
-use crate::limits::INSTRUCTION_STEP;
+pub use crate::limits::Budget;
+use crate::limits::{Limiter, Raise};
 use crate::ops::JobId;
 
-/// The per-resume instruction budget, shared by the instruction hook (which
-/// spends it) and the scheduler (which resets it before each resume).
-#[derive(Debug, Clone)]
-pub struct Budget {
-    inner: Arc<Inner>,
-}
-
-#[derive(Debug)]
-struct Inner {
-    /// The limit per resume.
-    limit: u64,
-    /// Instructions run in the current resume, in steps.
-    used: AtomicU64,
-    /// The line the hook was on when the budget first ran out (0: unknown).
-    line: AtomicU32,
-}
-
-impl Budget {
-    /// A budget of `limit` instructions per resume.
-    #[must_use]
-    pub fn new(limit: u64) -> Self {
-        Self {
-            inner: Arc::new(Inner {
-                limit,
-                used: AtomicU64::new(0),
-                line: AtomicU32::new(0),
-            }),
-        }
-    }
-
-    /// Starts a new resume: the spent count goes back to zero.
-    pub fn reset(&self) {
-        self.inner.used.store(0, Ordering::Relaxed);
-        self.inner.line.store(0, Ordering::Relaxed);
-    }
-
-    /// True when the current resume has spent more than the limit.
-    #[must_use]
-    pub fn exceeded(&self) -> bool {
-        self.inner.used.load(Ordering::Relaxed) > self.inner.limit
-    }
-
-    /// Spends one hook step (at `line`, when known). True when that passes
-    /// the limit, and on every step after it until [`Budget::reset`].
-    fn step(&self, line: Option<usize>) -> bool {
-        let used = self
-            .inner
-            .used
-            .load(Ordering::Relaxed)
-            .saturating_add(u64::from(INSTRUCTION_STEP));
-        self.inner.used.store(used, Ordering::Relaxed);
-        let over = used > self.inner.limit;
-        if over && self.inner.line.load(Ordering::Relaxed) == 0 {
-            let line = line.and_then(|l| u32::try_from(l).ok()).unwrap_or(0);
-            self.inner.line.store(line, Ordering::Relaxed);
-        }
-        over
-    }
-
-    /// The error of the current resume's overrun, for `script`'s `job`.
-    #[must_use]
-    pub fn error(&self, script: &str, job: JobId) -> ScriptError {
-        let error = ScriptError::new(
-            script,
-            ErrorKind::InstructionLimit,
-            format!(
-                "job {job} ran more than {} Lua instructions between two yields (limit lua.check-instructions)",
-                self.inner.limit
-            ),
-        );
-        match self.inner.line.load(Ordering::Relaxed) {
-            0 => error,
-            line => error.at_line(line),
-        }
+/// The error of `budget`'s overrun in the current resume, for `script`'s
+/// `job`, with the line of the first overrun when Lua knew it.
+#[must_use]
+pub fn job_error(budget: &Budget, script: &str, job: JobId) -> ScriptError {
+    let error = ScriptError::new(
+        script,
+        ErrorKind::InstructionLimit,
+        format!(
+            "job {job} ran more than {} Lua instructions between two yields (limit lua.check-instructions)",
+            budget.limit()
+        ),
+    );
+    match budget.line() {
+        None => error,
+        Some(line) => error.at_line(line),
     }
 }
 
@@ -154,17 +104,19 @@ pub fn is_interrupt(error: &mlua::Error) -> bool {
 /// # Errors
 ///
 /// mlua's error if the hook cannot be set.
-pub fn install(lua: &Lua, budget: Budget, stopping: Arc<AtomicBool>) -> mlua::Result<()> {
-    lua.set_global_hook(
-        HookTriggers::new().every_nth_instruction(INSTRUCTION_STEP),
-        move |_, debug| {
-            if stopping.load(Ordering::Relaxed) {
-                return Err(mlua::Error::external(Interrupted));
-            }
-            if budget.step(debug.current_line()) {
-                return Err(mlua::Error::external(InstructionLimitHit));
-            }
-            Ok(VmState::Continue)
+pub fn install(lua: &Lua, budget: Budget, stopping: Arc<AtomicBool>) -> mlua::Result<Limiter> {
+    Limiter::install(
+        lua,
+        budget,
+        stopping,
+        Raise {
+            limit: |_| mlua::Error::external(InstructionLimitHit),
+            stop: || mlua::Error::external(Interrupted),
+            top_level: |limit| {
+                format!(
+                    "the top level ran more than {limit} Lua instructions (limit lua.check-instructions)"
+                )
+            },
         },
     )
 }
@@ -186,17 +138,17 @@ mod tests {
     const HANG: Duration = Duration::from_secs(30);
 
     #[test]
-    fn the_budget_runs_out_after_limit_over_step_hooks_and_resets() {
-        let b = Budget::new(u64::from(INSTRUCTION_STEP) * 3);
-        assert!(!b.step(Some(1)) && !b.step(Some(1)) && !b.step(Some(1)));
-        assert!(!b.exceeded());
-        assert!(b.step(Some(7)));
-        assert!(b.exceeded());
-        assert!(b.step(Some(9)), "stays spent");
-        assert_eq!(b.error("s", JobId(4)).line, Some(7), "first overrun line");
-        b.reset();
-        assert!(!b.exceeded());
-        assert!(!b.step(None));
+    fn the_job_error_names_the_job_the_limit_and_the_first_line() {
+        let b = Budget::new(u64::from(crate::limits::INSTRUCTION_STEP));
+        assert!(!b.step(|| Some(1)));
+        assert!(b.step(|| Some(7)));
+        assert!(b.step(|| Some(9)));
+        let e = job_error(&b, "s", JobId(4));
+        assert_eq!((e.line, e.kind), (Some(7), ErrorKind::InstructionLimit));
+        assert!(
+            e.message.contains("job 4") && e.message.contains("1000"),
+            "{e}"
+        );
     }
 
     /// `Sleep(0)` completes at once; any other sleep is held until released.
@@ -336,5 +288,124 @@ mod tests {
             Err(JobError::Script(e)) => assert_eq!(e.kind, ErrorKind::Stopped),
             other => panic!("{other:?}"),
         }
+    }
+    /// bn-16am: the scripts that catch the limit error (the nested-pcall
+    /// spinner, deep recursion of pcall, xpcall with a looping handler).
+    const SWALLOWERS: &[&str] = &[
+        "while true do pcall(function() while true do end end) end",
+        "while true do local function g() pcall(g) end g() end",
+        "local function g() pcall(g) g() end g()",
+        "while true do xpcall(function() while true do end end, function(e) while true do end end) end",
+        "while true do pcall(coroutine.wrap(function() while true do end end)) end",
+        // Deep: a coroutine's Lua depth is not bounded by the C stack.
+        "coroutine.wrap(function() local function g() pcall(g) g() end g() end)()",
+        "table.sort({ 3, 1, 2, 5, 4 }, function(a, b) while true do end end)",
+        "while true do pcall(table.sort, { 3, 1, 2, 5, 4 }, function(a, b) while true do pcall(function() while true do end end) end end) end",
+    ];
+
+    #[test]
+    fn a_job_cannot_swallow_the_per_resume_limit_and_the_next_job_works() {
+        let (host, _runner) = host(100_000);
+        let (tx, rx) = mpsc::channel();
+        for (n, chunk) in (1..).zip(SWALLOWERS) {
+            host.submit(eval(n * 2, chunk, &tx)).expect("queued");
+            let (id, r) = rx.recv_timeout(HANG).expect("the spinner ended");
+            assert_eq!(id, JobId(n * 2));
+            let e = limit_error(r);
+            assert!(e.message.contains("lua.check-instructions"), "{chunk}: {e}");
+            // A job of 50,000 instructions passes: the normal step is back
+            // and the budget is fresh.
+            let next = "local n = 0 for i = 1, 50000 do n = n + 1 end return n";
+            host.submit(eval(n * 2 + 1, next, &tx)).expect("queued");
+            let (_, r) = rx.recv_timeout(HANG).expect("next job");
+            assert_eq!(r, Ok(serde_json::json!(50_000)), "after {chunk}");
+        }
+        assert_eq!(host.stop(), Stopped::Joined);
+    }
+
+    #[test]
+    fn stop_joins_with_a_job_that_catches_the_stop() {
+        for chunk in SWALLOWERS {
+            let (host, _runner) = host(u64::MAX);
+            let (tx, rx) = mpsc::channel();
+            host.submit(eval(1, chunk, &tx)).expect("queued");
+            assert_eq!(host.stats().map(|s| s.jobs), None, "the thread is busy");
+            assert_eq!(host.stop(), Stopped::Joined, "{chunk}");
+            let (_, r) = rx.recv_timeout(HANG).expect("answered");
+            match r {
+                Err(JobError::Script(e)) => assert_eq!(e.kind, ErrorKind::Stopped, "{chunk}"),
+                other => panic!("{chunk}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_cancel_behind_a_swallowing_job_is_handled_once_the_limit_ends_it() {
+        // A cancel is a message: it cannot interrupt a running resume, but
+        // the limit ends the resume, and the state then takes the cancel.
+        let (host, _runner) = host(100_000);
+        let (tx, rx) = mpsc::channel();
+        host.submit(eval(1, SWALLOWERS[0], &tx)).expect("queued");
+        host.cancel(JobId(1));
+        let (_, r) = rx.recv_timeout(HANG).expect("ended");
+        limit_error(r);
+        host.submit(eval(2, "return 2", &tx)).expect("queued");
+        assert_eq!(
+            rx.recv_timeout(HANG).expect("job 2").1,
+            Ok(serde_json::json!(2))
+        );
+        assert_eq!(host.stop(), Stopped::Joined);
+    }
+
+    #[test]
+    fn a_runaway_top_level_fails_its_load_and_the_others_load() {
+        use crate::loader::{ScriptFile, check_setup, prepare_on_check};
+        use crate::script::{Generation, ScriptId, Source};
+
+        let runner: Arc<dyn OpRunner> = Arc::new(Runner::default());
+        let limits = Limits {
+            check_instructions: 100_000,
+            ..Limits::default()
+        };
+        let host = CheckHost::start(limits, runner, check_setup(&[])).expect("start");
+        let file = |name: &str, text: &str| ScriptFile {
+            id: ScriptId::new(name, Source::User, None),
+            text: text.as_bytes().to_vec(),
+        };
+        let files = Arc::new(vec![
+            file("before", "x = 1"),
+            file("spin", "local n = 0\nwhile true do n = n + 1 end"),
+            file("sly", "return pcall(function() while true do end end)"),
+            file(
+                "swallow",
+                "while true do pcall(function() while true do end end) end",
+            ),
+            file("after", "local n = 0 for i = 1, 50000 do n = n + 1 end"),
+        ]);
+        let (tx, rx) = mpsc::channel();
+        host.run(prepare_on_check(
+            Generation(1),
+            Arc::clone(&files),
+            Box::new(move |answers| {
+                let _ = tx.send(answers);
+            }),
+        ))
+        .unwrap_or_else(|_| panic!("queued"));
+        let answers = rx.recv_timeout(HANG).expect("prepared");
+        assert_eq!(answers.len(), 5);
+        assert!(answers[0].is_ok(), "{:?}", answers[0]);
+        assert!(answers[4].is_ok(), "{:?}", answers[4]);
+        for (at, name) in [(1, "spin"), (2, "sly"), (3, "swallow")] {
+            let e = answers[at].as_ref().expect_err(name);
+            assert_eq!(
+                (e.script.as_str(), e.kind),
+                (name, ErrorKind::InstructionLimit),
+                "{e}"
+            );
+            assert!(e.message.contains("100000"), "{e}");
+            assert!(e.message.contains("lua.check-instructions"), "{e}");
+        }
+        assert_eq!(answers[1].as_ref().expect_err("spin").line, Some(2));
+        assert_eq!(host.stop(), Stopped::Joined);
     }
 }
