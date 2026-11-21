@@ -1,0 +1,14 @@
+---
+source: crates/teapot/tests/cli/sessions.rs
+expression: "steady(&root, &stdout(&create_text))"
+---
+cookies     1
+headers     Authorization
+logged_out  -
+login       login-alice
+name        alice
+origins     https://app.example.test
+saved       true
+secrets     password
+sends       headers-to-origins
+Next: teapot sessions show alice

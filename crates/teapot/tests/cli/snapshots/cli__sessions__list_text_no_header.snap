@@ -1,0 +1,7 @@
+---
+source: crates/teapot/tests/cli/sessions.rs
+expression: "steady(&root, &text(&root, &[\"sessions\", \"list\", \"--no-header\"], 0))"
+---
+alice  -  active  1  headers-to-origins  https://app.example.test  login-alice  -  -
+bob    -  active  1  cookies-only        -                         -            -  -
+Next: teapot sessions show alice

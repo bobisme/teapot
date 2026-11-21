@@ -344,14 +344,6 @@ fn show(ctx: &impl ProjectCtx, args: &MacrosShowArgs) -> Result<Reply<MacroShown
 
 // ---- remove -------------------------------------------------------------------
 
-/// The sessions whose login is the macro `name`: the refusal names them.
-///
-/// bn-4rt6 (sessions) fills this from `[sessions.<name>]` of `config.toml`
-/// once that section exists; none is declared before then.
-const fn sessions_using(_name: &str) -> Vec<String> {
-    Vec::new()
-}
-
 fn remove(
     ctx: &impl ProjectCtx,
     args: &MacrosRemoveArgs,
@@ -429,7 +421,20 @@ fn remove(
             ));
         }
     }
-    let sessions = sessions_using(name);
+    // A macro some session logs in with is never removed: `--yes` confirms
+    // a removal, it does not override this, and a dry run reports it.
+    let sessions = super::sessions::using_macro(ctx, name)?;
+    if let Some(first) = sessions.first() {
+        return Err(CommandError::usage(
+            "macro-in-use",
+            format!(
+                "macro {name} is the login of session{} {}; nothing was removed",
+                if sessions.len() == 1 { "" } else { "s" },
+                sessions.join(", ")
+            ),
+        )
+        .with_fix(format!("teapot sessions set {first} --login none")));
+    }
     if !args.dry_run {
         dir.remove(name).map_err(|e| name_error(name, &e))?;
     }
@@ -438,7 +443,6 @@ fn remove(
         dry_run: args.dry_run,
         file: esc(&path.display().to_string()),
         removed: !args.dry_run,
-        sessions,
     })
     .next("teapot macros list"))
 }

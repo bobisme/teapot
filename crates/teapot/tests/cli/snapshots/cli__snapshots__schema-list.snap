@@ -686,6 +686,54 @@ expression: pretty(&listing)
       "summary": "List the commands the running engine's scripts define (t.command)"
     },
     {
+      "command": "sessions create",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "sessions.create",
+      "streaming": false,
+      "summary": "Create a session: a named identity to send requests as"
+    },
+    {
+      "command": "sessions list",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "sessions.list",
+      "streaming": false,
+      "summary": "List the sessions"
+    },
+    {
+      "command": "sessions show",
+      "destructive": 2,
+      "effect": "read-only",
+      "name": "sessions.show",
+      "streaming": false,
+      "summary": "Show one session"
+    },
+    {
+      "command": "sessions set",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "sessions.set",
+      "streaming": false,
+      "summary": "Change a session's origins, login or rule"
+    },
+    {
+      "command": "sessions use",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "sessions.use",
+      "streaming": false,
+      "summary": "Set the project's default session"
+    },
+    {
+      "command": "sessions remove",
+      "destructive": 2,
+      "effect": "mutating",
+      "name": "sessions.remove",
+      "streaming": false,
+      "summary": "Remove a session and its secrets"
+    },
+    {
       "command": "macros list",
       "destructive": 1,
       "effect": "read-only",

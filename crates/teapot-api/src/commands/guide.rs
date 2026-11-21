@@ -571,7 +571,30 @@ pub const TOPICS: &[Topic] = &[
             // bn-17hn: sessions capture.
 
             // bn-4rt6: sessions create|list|show|use|remove.
-
+            step(
+                "Store the login as a session: the value comes from a file, and its headers go only to the origin named",
+                "teapot sessions create alice --origin https://app.example.test --domain app.example.test --cookie sid=@sid.txt",
+            ),
+            step(
+                "See every session and which is the default",
+                "teapot sessions list",
+            ),
+            step(
+                "Check what is stored: names, counts and origins, never values",
+                "teapot sessions show alice",
+            ),
+            step(
+                "Let its headers go to one more origin (without it they are never sent there)",
+                "teapot sessions set alice --add-origin https://api.example.test",
+            ),
+            step(
+                "Send as it by default (agents: pass --session instead)",
+                "teapot sessions use alice",
+            ),
+            step(
+                "Throw the session and its values away",
+                "teapot sessions remove alice --dry-run",
+            ),
             // bn-2pcb: sessions check.
 
             // bn-2ife: --session on flows replay and requests send.

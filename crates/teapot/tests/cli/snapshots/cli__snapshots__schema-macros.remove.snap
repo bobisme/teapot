@@ -207,21 +207,13 @@ expression: pretty(schema)
           "removed": {
             "description": "True when the file is gone now.",
             "type": "boolean"
-          },
-          "sessions": {
-            "description": "Sessions whose login is this macro (they log in no more).",
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
           }
         },
         "required": [
           "name",
           "dry_run",
           "file",
-          "removed",
-          "sessions"
+          "removed"
         ],
         "type": "object"
       }

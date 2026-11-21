@@ -428,7 +428,6 @@ fn remove_with_yes_deletes_the_file_and_only_that_file() {
     let v = fx.json(&["macros", "remove", "checkout", "--yes"], 0);
     assert_eq!(v["removed"]["removed"], true);
     assert_eq!(v["removed"]["name"], "checkout");
-    assert_eq!(v["removed"]["sessions"], serde_json::json!([]));
     assert!(!path.exists());
     assert!(other.exists());
     let list = fx.json(&["macros", "list"], 0);

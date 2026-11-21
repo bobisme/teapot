@@ -1,0 +1,21 @@
+---
+source: crates/teapot/tests/cli/sessions.rs
+expression: "steady(&root, &text(&root, &[\"sessions\", \"show\", \"alice\"], 0))"
+---
+cookies        (domain=app.example.test, expires=-, host_only=true, http_only=false, name=sid, path=/, secure=false)
+created_at     <time>
+csrf_tokens    0
+default        false
+headers        Authorization
+last_used_at   -
+logged_out     -
+login          login-alice
+logins         0
+name           alice
+origins        https://app.example.test
+paused_reason  -
+secrets        password
+sends          headers-to-origins
+state          active
+values         -
+Next: teapot sessions list

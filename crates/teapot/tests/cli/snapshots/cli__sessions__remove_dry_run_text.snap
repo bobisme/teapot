@@ -1,0 +1,12 @@
+---
+source: crates/teapot/tests/cli/sessions.rs
+expression: "steady(&root, &text(&root, &[\"sessions\", \"remove\", \"alice\", \"--dry-run\"], 0))"
+---
+cookies              1
+declaration_removed  true
+default_cleared      true
+dry_run              true
+headers              1
+name                 alice
+secrets              1
+Next: teapot sessions remove alice --yes

@@ -1,0 +1,8 @@
+---
+source: crates/teapot/tests/cli/sessions.rs
+expression: "steady(&root, &text(&root, &[\"sessions\", \"list\"], 0))"
+---
+name   default  state   cookies  sends               origins                                             login  rule  last_used
+alice  default  active  1        headers-to-origins  https://app.example.test; https://api.example.test  -      -     -
+bob    -        active  1        cookies-only        -                                                   -      -     -
+Next: teapot sessions show alice

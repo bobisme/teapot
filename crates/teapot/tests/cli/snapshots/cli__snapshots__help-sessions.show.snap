@@ -1,0 +1,53 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Show one session
+
+Usage: teapot sessions show [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  The session name.
+
+Options:
+      --values  Also print the cookie, header and secret VALUES. They are
+                credentials: the output is marked sensitive, so do not paste it
+                into a report.
+  -h, --help    Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Prints the session's state, origins, cookie names with domain and expiry, header names, secret names, the login macro and the logged-out rule: no values. --values adds the values (marked sensitive): they are credentials, so keep the output out of reports. It is destructive level 2 (off a terminal it needs --yes) so that it is a deliberate act, and it is recorded in the audit log (command and session name, never a value); a plain show is not recorded. Read-only otherwise, so a locked project can still be inspected; works with no engine running.
+
+Examples:
+  # One session
+  teapot sessions show alice
+
+  # With the values (sensitive, audited)
+  teapot sessions show alice --values --yes
+
+Agent workflow:
+  # See which sessions exist
+  teapot sessions list
+
+  # Look at one
+  teapot sessions show alice --json
+
+Read-only; runs without an engine when none is running.
+Destructive (level 2): confirm with --yes when not at a terminal.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

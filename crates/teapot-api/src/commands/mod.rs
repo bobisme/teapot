@@ -189,6 +189,12 @@ pub const ALL: &[Describe] = &[
     // bn-ybs6: sitemap show.
     // bn-9y70: params list.
     // bn-4rt6: sessions create|list|show|use|remove.
+    CommandInfo::of::<sessions::SessionsCreate>,
+    CommandInfo::of::<sessions::SessionsList>,
+    CommandInfo::of::<sessions::SessionsShow>,
+    CommandInfo::of::<sessions::SessionsSet>,
+    CommandInfo::of::<sessions::SessionsUse>,
+    CommandInfo::of::<sessions::SessionsRemove>,
     // bn-17hn: sessions capture.
     // bn-2pcb: sessions check.
     // bn-yur1: authz compare.

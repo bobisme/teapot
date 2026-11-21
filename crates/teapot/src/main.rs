@@ -128,6 +128,14 @@ fn read_inputs(command: &str, args: &mut serde_json::Value) -> Result<(), Comman
             &cwd,
         )?;
     }
+    // bn-4rt6: `sessions create` reads `--cookie`, `--header` and `--secret`
+    // values given as `@FILE` or `-`, so they stay out of argv.
+    if command == teapot_api::commands::sessions::CREATE {
+        let cwd = std::env::current_dir().map_err(|e| {
+            CommandError::system("cwd-unreadable", format!("working directory: {e}"))
+        })?;
+        teapot_api::commands::sessions::resolve_input(args, &mut std::io::stdin().lock(), &cwd)?;
+    }
     Ok(())
 }
 

@@ -208,6 +208,12 @@ pub const OFFLINE: &[Register<Offline>] = &[
     // bn-ybs6: sitemap show.
     // bn-9y70: params list.
     // bn-4rt6: sessions create|list|show|use|remove.
+    Registry::register::<teapot_api::commands::sessions::SessionsCreate>,
+    Registry::register::<teapot_api::commands::sessions::SessionsList>,
+    Registry::register::<teapot_api::commands::sessions::SessionsShow>,
+    Registry::register::<teapot_api::commands::sessions::SessionsSet>,
+    Registry::register::<teapot_api::commands::sessions::SessionsUse>,
+    Registry::register::<teapot_api::commands::sessions::SessionsRemove>,
     // bn-17hn: sessions capture --from (if it runs offline).
     // bn-2pcb: sessions check (needs an engine: no line).
     // bn-yur1: authz compare (needs an engine: no line).
@@ -347,6 +353,12 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     // bn-ybs6: sitemap show.
     // bn-9y70: params list.
     // bn-4rt6: sessions create|list|show|use|remove.
+    Registry::register::<teapot_api::commands::sessions::SessionsCreate>,
+    Registry::register::<teapot_api::commands::sessions::SessionsList>,
+    Registry::register::<teapot_api::commands::sessions::SessionsShow>,
+    Registry::register::<teapot_api::commands::sessions::SessionsSet>,
+    Registry::register::<teapot_api::commands::sessions::SessionsUse>,
+    Registry::register::<teapot_api::commands::sessions::SessionsRemove>,
     // bn-17hn: sessions capture.
     // bn-2pcb: sessions check.
     // bn-yur1: authz compare.

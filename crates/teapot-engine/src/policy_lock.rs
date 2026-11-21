@@ -369,6 +369,22 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
     // M4 (notes/m4-layout.md): each bone adds its lines directly under its own slot.
     // bn-19mi: jobs stop ("halts originated traffic").
     // bn-4rt6: sessions create|use|remove.
+    (
+        "sessions.create",
+        "stores an identity's values and the origins they may go to; changes no pass, scope or what may be sent anywhere",
+    ),
+    (
+        "sessions.set",
+        "changes a session's origins, login macro and logged-out rule; the pass and scope still decide what may be sent",
+    ),
+    (
+        "sessions.use",
+        "chooses which session originated traffic is sent as; the pass and scope still decide what may be sent",
+    ),
+    (
+        "sessions.remove",
+        "deletes a session and its values; changes no pass or scope, and the audit log keeps the record",
+    ),
     // bn-17hn: sessions capture.
     // bn-2pcb: sessions check.
     // bn-yur1: authz compare.

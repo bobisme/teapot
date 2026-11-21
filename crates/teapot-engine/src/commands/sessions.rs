@@ -1,8 +1,918 @@
-//! Handlers of `sessions create|list|show|use|remove`.
-//!
-//! Through `teapot_store::sessions`
-//! for values, `teapot_store::config::sessions` for the declared part and
-//! `[sessions] default`); audit rows record references, never values.
+//! Handlers of `sessions create|list|show|set|use|remove`.
 //!
 //! Owner: bn-4rt6 (M4, notes/m4-layout.md). Types:
 //! `teapot_api::commands::sessions`.
+//!
+//! # Where the parts of a session live
+//!
+//! The live part (cookies, header values, secrets, origins) is in
+//! `project.db` through `teapot_store::sessions`. The declared part (the
+//! login macro, the logged-out rule, the header NAMES and `[sessions]
+//! default`) is in `config.toml` through `teapot_store::config::sessions`.
+//! No value ever reaches the file: a test in the CLI suite writes a marker
+//! through every path and finds it in neither `config.toml`, output, error
+//! nor audit row.
+//!
+//! # With or without an engine
+//!
+//! Reading (`list`, `show`, the checks before a write) opens `project.db`
+//! read-only in both contexts. Writing the database follows the rule every
+//! command that writes it follows (`flows delete`, `flows tag`):
+//!
+//! - with an engine running, the command runs in the engine and the write
+//!   is a job for the store writer thread (`CaptureHandle::run_on_writer`),
+//!   so there is one writer;
+//! - with no engine, the process takes the engine lock, opens a write
+//!   connection, writes and lets go.
+//!
+//! `config.toml` is written by the same handler in both contexts, with the
+//! atomic rewrite every config command uses.
+//!
+//! A running engine keeps sessions in memory (bn-wef0). After each write
+//! the handler calls [`SessionHost::changed`]: `// bn-wef0: session
+//! changed` is the one seam where the engine drops or reloads its copy of
+//! the session (and rereads `[sessions] default`). Until bn-wef0 fills it,
+//! an engine reads the store when it needs a session.
+//!
+//! # `show --values`
+//!
+//! It prints credentials on purpose, so it leaves a trace: with `--values`
+//! the command is destructive level 2 (the registry confirms it, and the
+//! audit middleware therefore records it in both paths, the same way as a
+//! mutating command: command, session name and `values: true`, never a
+//! value). A plain `show` is not recorded. It stays a read for the policy
+//! lock: it is not in the lock table, so a locked project can still be
+//! inspected.
+//!
+//! # Credentials never print
+//!
+//! A value enters as a `Secret` argument and goes straight into the store.
+//! Errors say what is wrong (a name, a bound, a reason word) and never
+//! quote the text the person gave for a cookie, header or secret: a line
+//! without its separator may be the value itself.
+
+use std::collections::BTreeMap;
+use std::future::{Future, ready};
+
+use teapot_api::commands::sessions::{
+    CookieInfo, CookieValue, DefaultChange, NamedValue, SessionInfo, SessionRemoved, SessionRow,
+    SessionValues, SessionWritten, SessionsCreate, SessionsCreateArgs, SessionsList,
+    SessionsRemove, SessionsRemoveArgs, SessionsSet, SessionsSetArgs, SessionsShow,
+    SessionsShowArgs, SessionsUse, SessionsUseArgs,
+};
+use teapot_api::registry::{CommandError, Handler, NoArgs, Reply};
+use teapot_core::cookie::CookieRequest;
+use teapot_core::session::{
+    ExtraHeader, LoggedOutRule, MAX_SECRETS, MacroName, OriginPattern, Secret as Credential,
+    SecretName, Session, SessionError, SessionName, SessionRef, SessionState,
+};
+use teapot_store::annotate::Connection;
+use teapot_store::budget::GcError;
+use teapot_store::config::sessions::{Declared, Sessions};
+use teapot_store::config::{Config, ConfigError, SECTIONS};
+use teapot_store::lock::{EngineLock, LockError};
+use teapot_store::open::{self, OpenError};
+use teapot_store::sessions::{self as store, SessionStoreError};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
+use super::Offline;
+use super::projects::{ProjectCtx, existing};
+use crate::clock::{SharedClock, SystemClock};
+use crate::engine::EngineCtx;
+
+/// What `cookies-only` and the origin-bound sending are called in results.
+const COOKIES_ONLY: &str = "cookies-only";
+const TO_ORIGINS: &str = "headers-to-origins";
+
+/// The word a `--login` or `--logged-out` of `set` takes to clear the field.
+const NONE_WORD: &str = "none";
+
+// ---- Context --------------------------------------------------------------------
+
+/// A context that can write sessions: through the engine's store writer, or
+/// directly under the engine lock.
+trait SessionHost: ProjectCtx {
+    /// "Now", for the times a session carries.
+    fn clock(&self) -> SharedClock {
+        SystemClock::shared()
+    }
+
+    /// Runs `job` where writes to `project.db` happen in this context.
+    fn write<R: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut Connection) -> R + Send + 'static,
+    ) -> Result<R, CommandError>;
+
+    /// A session was created, changed or removed (`None`: the default
+    /// session changed). A running engine learns of it here.
+    fn changed(&self, _session: Option<&SessionName>) {
+        // bn-wef0: session changed. The engine drops its in-memory copy of
+        // the session (and rereads `[sessions] default`) here.
+    }
+}
+
+impl SessionHost for Offline {
+    fn write<R: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut Connection) -> R + Send + 'static,
+    ) -> Result<R, CommandError> {
+        let dir = existing(self)?;
+        let lock = EngineLock::acquire(
+            &dir.lock_path(),
+            &format!("sessions-{}", std::process::id()),
+        )
+        .map_err(|e| lock_error(&e))?;
+        let mut conn = open::open_write(&dir, &lock).map_err(|e| open_error(&e))?;
+        Ok(job(&mut conn))
+    }
+}
+
+impl SessionHost for EngineCtx {
+    fn clock(&self) -> SharedClock {
+        self.clock.clone()
+    }
+
+    fn write<R: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut Connection) -> R + Send + 'static,
+    ) -> Result<R, CommandError> {
+        self.capture
+            .run_on_writer(move |conn, _blobs, _gate, _rows| job(conn))
+            .map_err(|e| match e {
+                GcError::WriterGone => CommandError::system(
+                    "capture-not-running",
+                    "the store writer is not running, so the engine cannot change sessions",
+                )
+                .with_fix("teapot proxy capture resume"),
+                GcError::Busy | GcError::Timeout => CommandError::system(
+                    "writer-busy",
+                    "the store writer did not take the change in time; try again",
+                ),
+                GcError::Blob(e) => CommandError::system("store-error", e.to_string()),
+            })
+    }
+}
+
+// ---- Errors ---------------------------------------------------------------------
+
+fn lock_error(error: &LockError) -> CommandError {
+    match error {
+        LockError::Held { .. } => {
+            CommandError::system("engine-running", error.to_string()).with_fix("teapot proxy stop")
+        }
+        other => CommandError::system("engine-lock", other.to_string()),
+    }
+}
+
+fn open_error(error: &OpenError) -> CommandError {
+    CommandError::system("project-unreadable", error.to_string()).with_fix("teapot projects verify")
+}
+
+fn config_error(error: &ConfigError) -> CommandError {
+    match error {
+        ConfigError::Io { .. } => CommandError::system("config-unreadable", error.to_string()),
+        _ => {
+            CommandError::usage("config-invalid", error.to_string()).with_fix("teapot config path")
+        }
+    }
+}
+
+fn session_error(error: &SessionError) -> CommandError {
+    CommandError::usage("invalid-session", error.to_string())
+}
+
+fn store_error(error: &SessionStoreError) -> CommandError {
+    match error {
+        SessionStoreError::Exists(name) => {
+            CommandError::usage("session-exists", format!("session {name} exists already"))
+                .with_fix(format!("teapot sessions show {name}"))
+        }
+        SessionStoreError::NotFound(name) => no_such_session(name),
+        SessionStoreError::TooManySessions | SessionStoreError::TooManySecrets => {
+            CommandError::usage("session-bound", error.to_string()).with_fix("teapot sessions list")
+        }
+        SessionStoreError::SecretTooLong | SessionStoreError::Session(_) => {
+            CommandError::usage("invalid-session", error.to_string())
+        }
+        _ => CommandError::system("session-store", error.to_string())
+            .with_fix("teapot projects verify"),
+    }
+}
+
+fn no_such_session(name: &str) -> CommandError {
+    CommandError::usage(
+        "no-such-session",
+        format!("there is no session named {name}"),
+    )
+    .with_fix("teapot sessions list")
+}
+
+/// The refusal of the origin rule (exit 1): `what` values with no origin to
+/// send them to. The fix is the one flag to add; the caller says to which
+/// command.
+fn no_origin_for_values(name: &str, what: &str, fix: String) -> CommandError {
+    CommandError::usage(
+        "session-no-origin",
+        format!(
+            "session {name} would hold {what} and no origin: its headers and secrets go only to \
+             the origins it names, so they could never be sent. Name where they may go, such as \
+             `--origin https://app.example.test`, or leave them out for a session that sends \
+             cookies only"
+        ),
+    )
+    .with_fix(fix)
+}
+
+// ---- Reading and writing the project ------------------------------------------------
+
+fn load_config(ctx: &impl ProjectCtx) -> Result<Config, CommandError> {
+    let path = existing(ctx)?.config_path();
+    Config::load_with(&path, SECTIONS).map_err(|e| config_error(&e))
+}
+
+fn declared(config: &Config) -> Result<Sessions, CommandError> {
+    config.section::<Sessions>().map_err(|e| config_error(&e))
+}
+
+fn save_config(config: &mut Config, sessions: &Sessions) -> Result<(), CommandError> {
+    config.set_section(sessions).map_err(|e| config_error(&e))?;
+    config.validate().map_err(|e| config_error(&e))?;
+    config.save().map_err(|e| config_error(&e))
+}
+
+fn reader(ctx: &impl ProjectCtx) -> Result<Connection, CommandError> {
+    let dir = existing(ctx)?;
+    open::open_read(&dir).map_err(|e| open_error(&e))
+}
+
+fn session_name(raw: &str) -> Result<SessionName, CommandError> {
+    SessionName::new(raw).map_err(|e| {
+        CommandError::usage("bad-session-name", e.to_string()).with_fix("teapot sessions list")
+    })
+}
+
+fn time_text(at: OffsetDateTime) -> String {
+    at.format(&Rfc3339).unwrap_or_default()
+}
+
+/// The sessions whose login macro is `macro_name`, by name: what
+/// `macros remove` refuses to leave without a login (bn-2mm2, reason
+/// `macro-in-use`).
+///
+/// # Errors
+///
+/// A [`CommandError`] when the project or its `config.toml` cannot be read.
+pub(crate) fn using_macro(
+    ctx: &impl ProjectCtx,
+    macro_name: &str,
+) -> Result<Vec<String>, CommandError> {
+    // It reads the `[sessions.<name>] login` keys only: no database, and a
+    // missing config.toml is an empty one.
+    let path = super::projects::located(ctx)?.dir.config_path();
+    let config = Config::load_with(&path, SECTIONS).map_err(|e| config_error(&e))?;
+    let sessions = declared(&config)?;
+    Ok(sessions
+        .named
+        .iter()
+        .filter(|(_, d)| d.login.as_deref() == Some(macro_name))
+        .map(|(name, _)| name.clone())
+        .collect())
+}
+
+/// A session with its declared fields filled in from `config.toml`.
+fn with_declared(mut session: Session, sessions: &Sessions) -> Result<Session, CommandError> {
+    sessions
+        .apply_to(&mut session)
+        .map_err(|e| session_error(&e))?;
+    Ok(session)
+}
+
+fn load_session(
+    conn: &Connection,
+    name: &SessionName,
+    sessions: &Sessions,
+) -> Result<Session, CommandError> {
+    let session = store::load(conn, name)
+        .map_err(|e| store_error(&e))?
+        .ok_or_else(|| no_such_session(name.as_str()))?;
+    with_declared(session, sessions)
+}
+
+fn sends(session: &Session) -> &'static str {
+    if session.origins().is_empty() {
+        COOKIES_ONLY
+    } else {
+        TO_ORIGINS
+    }
+}
+
+fn origin_texts(session: &Session) -> Vec<String> {
+    session.origins().iter().map(ToString::to_string).collect()
+}
+
+fn written(session: &Session, secrets: &[SecretName], saved: bool) -> SessionWritten {
+    SessionWritten {
+        name: session.name.to_string(),
+        saved,
+        sends: sends(session).to_owned(),
+        origins: origin_texts(session),
+        cookies: session.jar.len() as u64,
+        headers: session
+            .headers()
+            .iter()
+            .map(|h| h.name().to_owned())
+            .collect(),
+        secrets: secrets.iter().map(ToString::to_string).collect(),
+        login: session.login.as_ref().map(ToString::to_string),
+        logged_out: session.logged_out.as_ref().map(|r| r.as_str().to_owned()),
+    }
+}
+
+// ---- Arguments ------------------------------------------------------------------------
+
+fn parse_origins(texts: &[String]) -> Result<Vec<OriginPattern>, CommandError> {
+    texts
+        .iter()
+        .map(|t| {
+            OriginPattern::parse(t).map_err(|e| {
+                CommandError::usage("bad-origin", e.to_string())
+                    .with_fix("teapot sessions create --help")
+            })
+        })
+        .collect()
+}
+
+/// Splits `NAME<sep>VALUE`. The error names the flag and the form, never the
+/// text: a line without its separator may be the value itself.
+fn split<'a>(
+    text: &'a str,
+    sep: char,
+    flag: &str,
+    form: &str,
+) -> Result<(&'a str, &'a str), CommandError> {
+    text.split_once(sep).ok_or_else(|| {
+        CommandError::usage(
+            "bad-value-argument",
+            format!("--{flag} takes {form}; the value is `@FILE` or `-`, not the text itself"),
+        )
+        .with_fix("teapot sessions create --help")
+    })
+}
+
+fn bad_cookie(why: &str) -> CommandError {
+    CommandError::usage("bad-cookie", format!("a cookie is refused: {why}"))
+}
+
+/// The cookies of `--cookie` as the jar of a session: each one host-only,
+/// path `/`, for every `--domain`.
+fn fill_jar(
+    session: &mut Session,
+    cookies: &[String],
+    domains: &[String],
+    now: OffsetDateTime,
+) -> Result<(), CommandError> {
+    if cookies.is_empty() {
+        return Ok(());
+    }
+    if domains.is_empty() {
+        return Err(CommandError::usage(
+            "cookie-needs-domain",
+            "a cookie belongs to a host: name it with --domain (repeatable)",
+        )
+        .with_fix("teapot sessions create --help"));
+    }
+    let requests: Vec<CookieRequest> = domains
+        .iter()
+        .map(|d| {
+            CookieRequest::new("https", d.as_bytes(), b"/").map_err(|_| {
+                CommandError::usage("bad-domain", format!("--domain {d:?} is not a host name"))
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    for text in cookies {
+        let (name, value) = split(text, '=', "cookie", "NAME=VALUE")?;
+        let token = !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !b"()<>@,;:\\\"/[]?={}".contains(&b));
+        if !token {
+            return Err(bad_cookie("its name is empty or not a cookie name"));
+        }
+        if value.bytes().any(|b| b == b';' || b.is_ascii_control()) {
+            return Err(bad_cookie("its value has a `;` or a control character"));
+        }
+        let line = format!("{name}={value}; Path=/");
+        for request in &requests {
+            session
+                .jar
+                .set_cookie(line.as_bytes(), request, now)
+                .map_err(|why| bad_cookie(why.as_str()))?;
+        }
+    }
+    Ok(())
+}
+
+// ---- create ---------------------------------------------------------------------------
+
+fn create(
+    ctx: &impl SessionHost,
+    args: &SessionsCreateArgs,
+) -> Result<Reply<SessionWritten>, CommandError> {
+    let name = session_name(&args.name)?;
+    let now = ctx.clock().now_utc();
+    let mut session = Session::new(name.clone(), now);
+    session
+        .set_origins(parse_origins(&args.origin)?)
+        .map_err(|e| session_error(&e))?;
+
+    for entry in &args.header {
+        let (header, value) = split(entry.expose(), ':', "header", "'NAME: VALUE'")?;
+        let header = ExtraHeader::new(header.trim(), Credential::new(value.trim_start()))
+            .map_err(|e| session_error(&e))?;
+        session.set_header(header).map_err(|e| session_error(&e))?;
+    }
+    let cookies: Vec<String> = args.cookie.iter().map(|c| c.expose().clone()).collect();
+    fill_jar(&mut session, &cookies, &args.domain, now)?;
+
+    let mut secrets: BTreeMap<SecretName, Credential> = BTreeMap::new();
+    for entry in &args.secret {
+        let (secret, value) = split(entry.expose(), '=', "secret", "NAME=VALUE")?;
+        let secret = SecretName::new(secret).map_err(|e| session_error(&e))?;
+        secrets.insert(secret, Credential::new(value));
+    }
+    if secrets.len() > MAX_SECRETS {
+        return Err(session_error(&SessionError::TooMany {
+            what: "secrets per session",
+            bound: MAX_SECRETS,
+        }));
+    }
+
+    if let Some(login) = &args.login {
+        session.login = Some(MacroName::new(login).map_err(|e| session_error(&e))?);
+    }
+    if let Some(rule) = &args.logged_out {
+        session.logged_out = Some(LoggedOutRule::new(rule).map_err(|e| session_error(&e))?);
+    }
+
+    // The origin rule: values that could never be sent are refused now.
+    let holds = match (session.headers().is_empty(), secrets.is_empty()) {
+        (false, false) => "headers and secrets",
+        (false, true) => "headers",
+        (true, false) => "secrets",
+        (true, true) => "",
+    };
+    if !holds.is_empty() && session.origins().is_empty() {
+        return Err(no_origin_for_values(
+            name.as_str(),
+            holds,
+            format!("teapot sessions create {name} --origin https://app.example.test"),
+        ));
+    }
+
+    let mut config = load_config(ctx)?;
+    let mut sessions = declared(&config)?;
+    let has_declaration =
+        session.login.is_some() || session.logged_out.is_some() || !session.headers().is_empty();
+    if has_declaration {
+        sessions.declare(&session);
+        sessions.resolve().map_err(|e| session_error(&e))?;
+    }
+    let secret_names: Vec<SecretName> = secrets.keys().cloned().collect();
+
+    if !args.dry_run {
+        let stored = session.clone();
+        ctx.write(move |conn| {
+            store::create(conn, &stored)?;
+            for (secret, value) in &secrets {
+                if let Err(e) = store::set_secret(conn, &stored.name, secret, value, now) {
+                    // Whole or not at all: no session with half its secrets.
+                    let _ = store::remove(conn, &stored.name);
+                    return Err(e);
+                }
+            }
+            Ok(())
+        })?
+        .map_err(|e| store_error(&e))?;
+        if has_declaration && let Err(e) = save_config(&mut config, &sessions) {
+            // The row is rolled back so a retry starts clean.
+            let gone = session.name.clone();
+            let _ = ctx.write(move |conn| store::remove(conn, &gone));
+            return Err(e);
+        }
+        ctx.changed(Some(&name));
+    }
+    Ok(Reply::new(written(&session, &secret_names, !args.dry_run))
+        .next(format!("teapot sessions show {name}")))
+}
+
+// ---- list and show ----------------------------------------------------------------
+
+fn list(ctx: &impl ProjectCtx) -> Result<Reply<Vec<SessionRow>>, CommandError> {
+    let sessions = declared(&load_config(ctx)?)?;
+    let conn = reader(ctx)?;
+    let rows = store::list(&conn)
+        .map_err(|e| store_error(&e))?
+        .into_iter()
+        .map(|s| {
+            let declared = sessions.get(&s.name);
+            SessionRow {
+                default: sessions.default.as_deref() == Some(s.name.as_str()),
+                name: s.name.to_string(),
+                state: s.state.as_str().to_owned(),
+                cookies: s.cookies as u64,
+                sends: if s.origins.is_empty() {
+                    COOKIES_ONLY
+                } else {
+                    TO_ORIGINS
+                }
+                .to_owned(),
+                origins: s.origins.iter().map(ToString::to_string).collect(),
+                headers: s.headers.len() as u64,
+                secrets: s.secrets.len() as u64,
+                login: declared.and_then(|d| d.login.clone()),
+                rule: declared.and_then(|d| d.logged_out.clone()),
+                last_used: s.last_used_at.map(time_text),
+            }
+        })
+        .collect::<Vec<_>>();
+    // A runnable next step: the first session, or how to make one.
+    let next = rows.first().map_or_else(
+        || "teapot sessions create --help".to_owned(),
+        |row| format!("teapot sessions show {}", row.name),
+    );
+    Ok(Reply::new(rows).next(next))
+}
+
+fn show(
+    ctx: &impl ProjectCtx,
+    args: &SessionsShowArgs,
+) -> Result<Reply<SessionInfo>, CommandError> {
+    let name = session_name(&args.name)?;
+    let sessions = declared(&load_config(ctx)?)?;
+    let conn = reader(ctx)?;
+    let session = load_session(&conn, &name, &sessions)?;
+    let secret_names = store::secret_names(&conn, &name).map_err(|e| store_error(&e))?;
+    let values = if args.values {
+        let mut secrets = Vec::new();
+        for secret in &secret_names {
+            if let Some(value) = store::secret(&conn, &name, secret).map_err(|e| store_error(&e))? {
+                secrets.push(NamedValue {
+                    name: secret.to_string(),
+                    value: value.expose_secret().to_owned(),
+                });
+            }
+        }
+        Some(SessionValues {
+            sensitive: true,
+            cookies: session
+                .jar
+                .iter()
+                .map(|c| CookieValue {
+                    name: c.name.clone(),
+                    domain: c.domain.clone(),
+                    value: c.value.expose_secret().to_owned(),
+                })
+                .collect(),
+            headers: session
+                .headers()
+                .iter()
+                .map(|h| NamedValue {
+                    name: h.name().to_owned(),
+                    value: h.value().expose_secret().to_owned(),
+                })
+                .collect(),
+            secrets,
+        })
+    } else {
+        None
+    };
+    let (state, paused_reason) = match &session.state {
+        SessionState::Active => ("active", None),
+        SessionState::Paused { reason, .. } => ("paused", Some(reason.clone())),
+    };
+    let info = SessionInfo {
+        name: name.to_string(),
+        default: sessions.default.as_deref() == Some(name.as_str()),
+        state: state.to_owned(),
+        paused_reason,
+        sends: sends(&session).to_owned(),
+        origins: origin_texts(&session),
+        cookies: session
+            .jar
+            .iter()
+            .map(|c| CookieInfo {
+                name: c.name.clone(),
+                domain: c.domain.clone(),
+                host_only: c.host_only,
+                path: c.path.clone(),
+                expires: c.expires.map(time_text),
+                secure: c.secure,
+                http_only: c.http_only,
+            })
+            .collect(),
+        headers: session
+            .headers()
+            .iter()
+            .map(|h| h.name().to_owned())
+            .collect(),
+        secrets: secret_names.iter().map(ToString::to_string).collect(),
+        csrf_tokens: session.csrf.len() as u64,
+        login: session.login.as_ref().map(ToString::to_string),
+        logged_out: session.logged_out.as_ref().map(|r| r.as_str().to_owned()),
+        logins: session.login_generation,
+        created_at: time_text(session.created_at),
+        last_used_at: session.last_used_at.map(time_text),
+        values,
+    };
+    let mut reply = Reply::new(info);
+    if args.values {
+        reply = reply.advise(teapot_api::registry::Advice::new(
+            teapot_api::registry::AdviceLevel::Warn,
+            "sensitive-output",
+            "this output holds credential values: keep it out of reports, tickets and chats",
+        ));
+    }
+    Ok(reply.next("teapot sessions list"))
+}
+
+// ---- set ------------------------------------------------------------------------------
+
+fn set(
+    ctx: &impl SessionHost,
+    args: &SessionsSetArgs,
+) -> Result<Reply<SessionWritten>, CommandError> {
+    let name = session_name(&args.name)?;
+    let replace = parse_origins(&args.origin)?;
+    let add = parse_origins(&args.add_origin)?;
+    let remove = parse_origins(&args.remove_origin)?;
+    let edits_origins = !(replace.is_empty() && add.is_empty() && remove.is_empty());
+    if !edits_origins && args.login.is_none() && args.logged_out.is_none() {
+        return Err(CommandError::usage(
+            "nothing-to-change",
+            "name what to change: --origin, --add-origin, --remove-origin, --login or --logged-out",
+        )
+        .with_fix("teapot sessions set --help"));
+    }
+    let mut config = load_config(ctx)?;
+    let mut sessions = declared(&config)?;
+    let conn = reader(ctx)?;
+    let mut session = load_session(&conn, &name, &sessions)?;
+    let secret_names = store::secret_names(&conn, &name).map_err(|e| store_error(&e))?;
+    drop(conn);
+
+    let mut origins: Vec<OriginPattern> = if replace.is_empty() {
+        session.origins().to_vec()
+    } else {
+        replace
+    };
+    origins.extend(add);
+    for gone in &remove {
+        let before = origins.len();
+        origins.retain(|o| o != gone);
+        if origins.len() == before {
+            return Err(CommandError::usage(
+                "no-such-origin",
+                format!("session {name} has no origin {gone}"),
+            )
+            .with_fix(format!("teapot sessions show {name}")));
+        }
+    }
+    session
+        .set_origins(origins)
+        .map_err(|e| session_error(&e))?;
+    let holds_values = !session.headers().is_empty() || !secret_names.is_empty();
+    if edits_origins && holds_values && session.origins().is_empty() {
+        return Err(no_origin_for_values(
+            name.as_str(),
+            if session.headers().is_empty() {
+                "secrets"
+            } else {
+                "headers"
+            },
+            format!("teapot sessions set {name} --add-origin https://app.example.test"),
+        ));
+    }
+    if let Some(login) = &args.login {
+        session.login = if login == NONE_WORD {
+            None
+        } else {
+            Some(MacroName::new(login).map_err(|e| session_error(&e))?)
+        };
+    }
+    if let Some(rule) = &args.logged_out {
+        session.logged_out = if rule == NONE_WORD {
+            None
+        } else {
+            Some(LoggedOutRule::new(rule).map_err(|e| session_error(&e))?)
+        };
+    }
+
+    if !args.dry_run {
+        if edits_origins {
+            let (gone, to) = (name.clone(), session.origins().to_vec());
+            ctx.write(move |conn| {
+                let mut stored = store::load(conn, &gone)?
+                    .ok_or_else(|| SessionStoreError::NotFound(gone.to_string()))?;
+                stored.set_origins(to)?;
+                store::save(conn, &stored)
+            })?
+            .map_err(|e| store_error(&e))?;
+        }
+        if args.login.is_some() || args.logged_out.is_some() {
+            let mut table: Declared = sessions.get(&name).cloned().unwrap_or_default();
+            table.login = session.login.as_ref().map(ToString::to_string);
+            table.logged_out = session.logged_out.as_ref().map(|r| r.as_str().to_owned());
+            if table == Declared::default() {
+                sessions.remove(&name);
+            } else {
+                sessions.named.insert(name.to_string(), table);
+            }
+            save_config(&mut config, &sessions)?;
+        }
+        ctx.changed(Some(&name));
+    }
+    Ok(Reply::new(written(&session, &secret_names, !args.dry_run))
+        .next(format!("teapot sessions show {name}")))
+}
+
+// ---- use ------------------------------------------------------------------------------
+
+fn use_session(
+    ctx: &impl SessionHost,
+    args: &SessionsUseArgs,
+) -> Result<Reply<DefaultChange>, CommandError> {
+    let chosen = match (&args.name, args.none) {
+        (Some(_), true) => {
+            return Err(CommandError::usage(
+                "conflicting-arguments",
+                "name a session or pass --none, not both",
+            )
+            .with_fix("teapot sessions use --help"));
+        }
+        (None, false) => {
+            return Err(CommandError::usage(
+                "session-needed",
+                "name the session to use, or pass --none (or `anon`) for no default",
+            )
+            .with_fix("teapot sessions list"));
+        }
+        (None, true) => None,
+        (Some(text), false) => match SessionRef::parse(text).map_err(|e| {
+            CommandError::usage("bad-session-name", e.to_string()).with_fix("teapot sessions list")
+        })? {
+            SessionRef::Anon => None,
+            SessionRef::Named(name) => Some(name),
+        },
+    };
+    if let Some(name) = &chosen {
+        let conn = reader(ctx)?;
+        if !store::exists(&conn, name).map_err(|e| store_error(&e))? {
+            return Err(no_such_session(name.as_str()));
+        }
+    }
+    let mut config = load_config(ctx)?;
+    let mut sessions = declared(&config)?;
+    let previous = sessions.default.clone();
+    let now_default = chosen.as_ref().map(ToString::to_string);
+    let changed = previous != now_default;
+    if changed && !args.dry_run {
+        sessions.default.clone_from(&now_default);
+        save_config(&mut config, &sessions)?;
+        ctx.changed(None);
+    }
+    let reply = Reply::new(DefaultChange {
+        default: now_default,
+        previous,
+        saved: changed && !args.dry_run,
+        config: config.path().display().to_string(),
+    });
+    Ok(reply.next("teapot sessions list"))
+}
+
+// ---- remove ---------------------------------------------------------------------------
+
+fn remove(
+    ctx: &impl SessionHost,
+    args: &SessionsRemoveArgs,
+) -> Result<Reply<SessionRemoved>, CommandError> {
+    let name = session_name(&args.name)?;
+    let mut config = load_config(ctx)?;
+    let mut sessions = declared(&config)?;
+    let conn = reader(ctx)?;
+    let session = load_session(&conn, &name, &sessions)?;
+    let secrets = store::secret_names(&conn, &name).map_err(|e| store_error(&e))?;
+    drop(conn);
+
+    let declaration = sessions.get(&name).is_some();
+    let default_cleared = sessions.default.as_deref() == Some(name.as_str());
+    let result = SessionRemoved {
+        name: name.to_string(),
+        dry_run: args.dry_run,
+        cookies: session.jar.len() as u64,
+        headers: session.headers().len() as u64,
+        secrets: secrets.len() as u64,
+        declaration_removed: declaration,
+        default_cleared,
+    };
+    if args.dry_run {
+        return Ok(Reply::new(result).next(format!("teapot sessions remove {name} --yes")));
+    }
+    let gone = name.clone();
+    ctx.write(move |conn| store::remove(conn, &gone))?
+        .map_err(|e| store_error(&e))?;
+    if declaration || default_cleared {
+        sessions.remove(&name);
+        if default_cleared {
+            sessions.default = None;
+        }
+        save_config(&mut config, &sessions)?;
+    }
+    ctx.changed(Some(&name));
+    Ok(Reply::new(result).next("teapot sessions list"))
+}
+
+// ---- Handlers ---------------------------------------------------------------------------
+
+macro_rules! session_handlers {
+    ($ctx:ty) => {
+        impl Handler<$ctx> for SessionsCreate {
+            fn run(
+                ctx: &$ctx,
+                args: SessionsCreateArgs,
+            ) -> impl Future<Output = Result<Reply<SessionWritten>, CommandError>> + Send {
+                ready(create(ctx, &args))
+            }
+        }
+        impl Handler<$ctx> for SessionsList {
+            fn run(
+                ctx: &$ctx,
+                _args: NoArgs,
+            ) -> impl Future<Output = Result<Reply<Vec<SessionRow>>, CommandError>> + Send {
+                ready(list(ctx))
+            }
+        }
+        impl Handler<$ctx> for SessionsShow {
+            fn run(
+                ctx: &$ctx,
+                args: SessionsShowArgs,
+            ) -> impl Future<Output = Result<Reply<SessionInfo>, CommandError>> + Send {
+                ready(show(ctx, &args))
+            }
+        }
+        impl Handler<$ctx> for SessionsSet {
+            fn run(
+                ctx: &$ctx,
+                args: SessionsSetArgs,
+            ) -> impl Future<Output = Result<Reply<SessionWritten>, CommandError>> + Send {
+                ready(set(ctx, &args))
+            }
+        }
+        impl Handler<$ctx> for SessionsUse {
+            fn run(
+                ctx: &$ctx,
+                args: SessionsUseArgs,
+            ) -> impl Future<Output = Result<Reply<DefaultChange>, CommandError>> + Send {
+                ready(use_session(ctx, &args))
+            }
+        }
+        impl Handler<$ctx> for SessionsRemove {
+            fn run(
+                ctx: &$ctx,
+                args: SessionsRemoveArgs,
+            ) -> impl Future<Output = Result<Reply<SessionRemoved>, CommandError>> + Send {
+                ready(remove(ctx, &args))
+            }
+        }
+    };
+}
+
+session_handlers!(Offline);
+session_handlers!(EngineCtx);
+
+#[cfg(test)]
+mod tests {
+    use teapot_store::project::ProjectDir;
+
+    use super::*;
+
+    #[test]
+    fn the_sessions_that_log_in_with_a_macro_are_named_in_order() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("p");
+        drop(ProjectDir::new(&root).acquire("test").expect("project"));
+        std::fs::write(
+            root.join(".teapot/config.toml"),
+            "[sessions.bob]\nlogin = \"login\"\n\n[sessions.alice]\nlogin = \"login\"\n\n\
+             [sessions.carol]\nlogin = \"other\"\n\n[sessions.dave]\n",
+        )
+        .expect("config");
+        let ctx = Offline::new(Some(root));
+        assert_eq!(using_macro(&ctx, "login").expect("read"), ["alice", "bob"]);
+        assert_eq!(using_macro(&ctx, "other").expect("read"), ["carol"]);
+        assert_eq!(
+            using_macro(&ctx, "none").expect("read"),
+            Vec::<String>::new()
+        );
+    }
+}

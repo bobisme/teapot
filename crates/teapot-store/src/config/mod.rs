@@ -933,6 +933,10 @@ listen = \"127.0.0.1:8080\"
     /// A key no section accepts: the probe that makes serde list the fields.
     const PROBE: &str = "zz-probe-key";
 
+    /// Keys that sit beside a flattened map of named tables, which the probe
+    /// below cannot see (each is tested by its section).
+    const FLATTENED_BESIDE_MAP: &[&str] = &["sessions.default"];
+
     /// The declared keys of one section as a tree, so a nested key
     /// (`intercept.rules[].name`) is checked against the fields of the
     /// nested table.
@@ -1015,7 +1019,13 @@ listen = \"127.0.0.1:8080\"
         let Some(fields) = accepted(entry, &steps) else {
             // Not a struct: the keys are placeholders (`hosts.<name>`).
             for name in node.children.keys() {
-                if !name.starts_with('<') {
+                // bn-4rt6: `sessions.default` sits beside a flattened map of
+                // named tables, so serde cannot list it; the section's own
+                // test (`the_default_session_is_a_key_beside_the_tables_and_is_checked`)
+                // holds it to the deserializer.
+                if !name.starts_with('<')
+                    && !FLATTENED_BESIDE_MAP.contains(&format!("{path}.{name}").as_str())
+                {
                     out.push(format!(
                         "{path}.{name}: the section reads no named fields there (is \
                          deny_unknown_fields missing?), so the key cannot be checked"

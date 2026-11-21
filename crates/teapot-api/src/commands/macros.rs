@@ -241,8 +241,6 @@ pub struct MacroRemoved {
     pub file: String,
     /// True when the file is gone now.
     pub removed: bool,
-    /// Sessions whose login is this macro (they log in no more).
-    pub sessions: Vec<String>,
 }
 
 /// `teapot macros remove`.
@@ -264,7 +262,10 @@ impl Command for MacrosRemove {
          back from teapot: keep a copy first (`projects backup`). \
          Destructive level 2: off a terminal it needs --yes, and without it \
          exits 1 and removes nothing. --dry-run says what would go. A broken \
-         file can be removed too. Recorded in the audit log. Works with or \
+         file can be removed too. A macro that a session logs in with is \
+         refused, with `--yes` and with `--dry-run` too (exit 1, reason \
+         `macro-in-use`, naming the sessions): `sessions set <name> --login \
+         none` first. Recorded in the audit log. Works with or \
          without a running engine.",
     )
     .mutating()
@@ -278,7 +279,7 @@ impl Command for MacrosRemove {
     .workflow(&[
         Example::new("Keep a copy", "teapot projects backup ~/backups/acme"),
         Example::new("See what goes", "teapot macros remove checkout --dry-run --json").output(
-            r#"{"removed":{"name":"checkout","dry_run":true,"file":"...","removed":false,"sessions":[]},"advice":[...]}"#,
+            r#"{"removed":{"name":"checkout","dry_run":true,"file":"...","removed":false},"advice":[...]}"#,
         ),
         Example::new("Remove it", "teapot macros remove checkout --yes"),
         Example::new("Look again", "teapot macros list"),
