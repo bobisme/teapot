@@ -303,8 +303,10 @@ impl Command for ProxyStatusCommand {
     .about(
         "Shows the engine running for the project (instance, listener, control socket, \
          whether it is enforced and its policy locked) and its health: connections, flows \
-         by outcome, upstream and TLS counters, capture state and the store writer's queue, \
-         the disk budget, the full-text index backlog, the pass state, the policy lock, \
+         by outcome, upstream and TLS counters, capture state and the store writer's queue \
+         and WAL (`wal_bytes` against `wal_cap_bytes`, which is not a hard bound: a reader \
+         that holds an old snapshot keeps the WAL growing until it ends, and then \
+         `wal_warning` and the `wal-over-cap` advice say so), the disk budget, the full-text index backlog, the pass state, the policy lock, \
          the `ignore-hosts` pass-through report (hosts switched, findings), the \
          `teapot browser` sessions' own listeners with the browser's own requests they \
          refused, and the process. With no engine running it says so and succeeds; \

@@ -170,7 +170,9 @@ pub(crate) struct Counters {
     pub(crate) checkpoints: AtomicU64,
     pub(crate) wal_restarts: AtomicU64,
     pub(crate) wal_restart_busy: AtomicU64,
+    pub(crate) wal_restart_expired: AtomicU64,
     pub(crate) wal_bytes: AtomicU64,
+    pub(crate) wal_cap: AtomicU64,
     pub(crate) last_commit_us: AtomicU64,
     pub(crate) max_commit_us: AtomicU64,
 }

@@ -224,6 +224,41 @@ pub struct WriterSnapshot {
     pub last_commit_ms: u64,
     /// The longest commit, milliseconds.
     pub max_commit_ms: u64,
+    /// The `-wal` file's size when the writer last looked, in bytes.
+    pub wal_bytes: u64,
+    /// The stated WAL cap, in bytes (four times the restart threshold). Not
+    /// a hard bound: a reader that holds one snapshot keeps the WAL growing
+    /// until it ends (teapot-store `writer`, "Checkpoints", bn-1ppn).
+    pub wal_cap_bytes: u64,
+    /// `wal-over-cap` while `wal_bytes` is past the cap: some reader holds an
+    /// old snapshot.
+    pub wal_warning: Option<&'static str>,
+    /// Restart checkpoints done.
+    pub wal_restarts: u64,
+    /// Restart checkpoints that were busy (tried again at the next batch).
+    pub wal_restart_busy: u64,
+    /// Of those, the ones that waited the whole bounded wait for a reader.
+    pub wal_restart_expired: u64,
+}
+
+/// The warning code of a WAL past its cap.
+pub const WAL_OVER_CAP: &str = "wal-over-cap";
+
+/// [`WAL_OVER_CAP`] when `bytes` is past a known `cap`.
+const fn wal_warning(bytes: u64, cap: u64) -> Option<&'static str> {
+    if cap > 0 && bytes > cap {
+        Some(WAL_OVER_CAP)
+    } else {
+        None
+    }
+}
+
+impl WriterSnapshot {
+    /// True while the WAL is past its stated cap.
+    #[must_use]
+    pub const fn wal_over_cap(&self) -> bool {
+        self.wal_warning.is_some()
+    }
 }
 
 fn millis(d: std::time::Duration) -> u64 {
@@ -271,6 +306,12 @@ impl From<&CaptureStatus> for CaptureSnapshot {
                 busy_retries: w.busy_retries,
                 last_commit_ms: millis(w.last_commit),
                 max_commit_ms: millis(w.max_commit),
+                wal_bytes: w.wal_bytes,
+                wal_cap_bytes: w.wal_cap,
+                wal_warning: wal_warning(w.wal_bytes, w.wal_cap),
+                wal_restarts: w.wal_restarts,
+                wal_restart_busy: w.wal_restart_busy,
+                wal_restart_expired: w.wal_restart_expired,
             }),
             flows_not_captured: status.flows_not_captured,
             gc_runs: status.gc.runs,
@@ -343,5 +384,12 @@ mod tests {
         // in a process of their own (`tests/obs.rs`), since other tests open
         // files in parallel threads here.
         assert!(open_fds().expect("linux") >= 3);
+    }
+
+    #[test]
+    fn a_wal_past_its_cap_is_warned_about() {
+        assert_eq!(wal_warning(4 << 20, 4 << 20), None, "at the cap");
+        assert_eq!(wal_warning((4 << 20) + 1, 4 << 20), Some(WAL_OVER_CAP));
+        assert_eq!(wal_warning(1 << 30, 0), None, "no cap known");
     }
 }
