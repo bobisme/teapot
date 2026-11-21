@@ -83,6 +83,10 @@ pub struct HealthSnapshot {
     /// bn-1s43): each saved change is trusted and loaded until it stops.
     /// Empty when it follows none, and in a bare snapshot.
     pub scripts_following: Vec<String>,
+    /// Per-script hook health (bn-30oe): calls, errors, limit hits,
+    /// timeouts, busy, p95 round trip, and which scripts are disabled; set
+    /// by the engine, `None` in a bare snapshot.
+    pub scripts: Option<crate::lua::health::HealthReport>,
 }
 
 /// Numbers whose source is not built yet; each is `null` until its bone
@@ -96,7 +100,8 @@ pub struct Pending {
     pub pass: Option<String>,
     /// The last playpen drop count (bn-wzw).
     pub playpen_last_drops: Option<u64>,
-    /// Hook latency p95 in microseconds (M3).
+    /// Hook latency p95 in microseconds (M3): the largest p95 of any
+    /// script, from `scripts` (bn-30oe).
     pub hook_latency_p95_us: Option<u64>,
     /// Active jobs (M4).
     pub active_jobs: Option<u64>,
@@ -323,6 +328,7 @@ impl HealthSnapshot {
             requests: None,
             gate: None,
             scripts_following: Vec::new(),
+            scripts: None,
         }
     }
 }

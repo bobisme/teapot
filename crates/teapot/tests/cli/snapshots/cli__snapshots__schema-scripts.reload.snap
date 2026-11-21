@@ -239,12 +239,33 @@ expression: pretty(schema)
       "ScriptRow": {
         "description": "One script, as `scripts list` and `scripts reload` show it.",
         "properties": {
+          "busy": {
+            "default": 0,
+            "description": "Hook calls that found the hook queue full.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "calls": {
+            "default": 0,
+            "description": "Hook calls that included the script since the last load (0 offline).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "commands": {
             "description": "The commands it registered (dotted names).",
             "items": {
               "type": "string"
             },
             "type": "array"
+          },
+          "consecutive_failures": {
+            "default": 0,
+            "description": "Hook calls that failed in a row now; the script is disabled when\nthis reaches the limit (`[lua] disable-after-failures`, default 20).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
           "error": {
             "description": "Why it is not running, or why its last load failed, as\n`file:line: message` (`name:line:` for a bundled script). It may\nquote data, so it is escaped like captured text.",
@@ -269,6 +290,13 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "errors": {
+            "default": 0,
+            "description": "Hook calls that raised an error.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "file": {
             "description": "The file; null for a bundled script.",
             "type": [
@@ -277,7 +305,7 @@ expression: pretty(schema)
             ]
           },
           "fix": {
-            "description": "The command that makes it run, when one does: `teapot scripts trust\n<name>` for an `untrusted` project script (bn-2o5i).",
+            "description": "The command that makes it run, when one does: `teapot scripts trust\n<name>` for an `untrusted` project script (bn-2o5i), `teapot\nscripts reload` for a `disabled` one (bn-30oe).",
             "type": [
               "string",
               "null"
@@ -299,6 +327,21 @@ expression: pretty(schema)
             },
             "type": "array"
           },
+          "last_failure": {
+            "default": null,
+            "description": "The last failed hook call since the load, as `<hook> hook, line N:\nmessage` (escaped, bounded); null when none failed. For a `disabled`\nscript it is the failure that disabled it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit_hits": {
+            "default": 0,
+            "description": "Hook calls stopped by the instruction or memory limit.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "name": {
             "description": "The file stem; unique among the scripts that run.",
             "type": "string"
@@ -317,6 +360,16 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "p95_us": {
+            "default": null,
+            "description": "Round trip p95 of the last answered hook calls, in microseconds;\nnull before any.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "previous_running": {
             "description": "After a failed reload: the previous revision of the script goes on\nrunning (its hooks and commands are the ones listed).",
             "type": "boolean"
@@ -326,8 +379,15 @@ expression: pretty(schema)
             "type": "string"
           },
           "state": {
-            "description": "`running`, `error`, `untrusted`, `overridden` or `not-loaded`.",
+            "description": "`running`, `disabled`, `error`, `untrusted`, `overridden` or\n`not-loaded`.",
             "type": "string"
+          },
+          "timeouts": {
+            "default": 0,
+            "description": "Hook calls that ran past the deadline.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [

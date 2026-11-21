@@ -1,8 +1,811 @@
 //! Per-script health (plan 8; bn-30oe).
 //!
-//! Counts every hook outcome per script (calls, errors, timeouts, busy,
-//! limit hits, p95 round trip) for `proxy status --json` and `scripts
-//! list`. A script with 20 consecutive failures is disabled until reload,
-//! with one log line and one `EngineEvent::ScriptDisabled`.
+//! Every hook call that crosses to the hook thread ends in one
+//! [`Health::record`] (called by `stage::HookSend::call`, the one place all
+//! hook calls of the pipeline pass through; the hooks that are not flow
+//! stages use the same method). It counts, per script and per hook event:
+//! calls, errors, limit hits (instruction or memory), timeouts and calls
+//! that found the queue full (busy), and keeps the round trips of the last
+//! [`SAMPLES`] answered calls for the p95.
+//!
+//! # Disabling
+//!
+//! A script whose hook calls fail `disable_after` times in a row (default
+//! 20, `[lua] disable-after-failures`) is disabled: the stage no longer
+//! sends it calls ([`Health::is_disabled`]), so a script that fails or
+//! stalls on every flow stops costing each matching flow a deadline on the
+//! one hook thread. A failure is an error, a limit, a timeout or a full
+//! queue (plan 8); any call that ran without error resets the run.
+//!
+//! # Who is blamed
+//!
+//! An error or an instruction limit is charged to the script that raised
+//! it. A timeout or a full queue is charged to the script the hook thread
+//! is RUNNING when it is seen (`HookTable::running_script`: the one holding
+//! the thread, whatever call it belongs to), never to the other scripts in
+//! the call that waited behind it, so one stalled script cannot disable its
+//! healthy neighbours, nor a script be disabled for a queue another filled.
+//! If no hook is running at that moment the timeout or busy is counted in
+//! [`HealthReport::unattributed`] and advances no script's run. The scripts
+//! in a timed-out call still count a call. The
+//! disable logs one line and publishes one `EngineEvent::ScriptDisabled`.
+//! It lasts until `scripts reload` (the load calls [`Health::reset`]), which
+//! also zeroes the counters. Only the script's hooks are disabled: its
+//! commands and jobs in the check state are not counted and keep running.
+//! (`Lua::disable_scripts` of bn-2o5i swaps a new generation without the
+//! script and marks it `untrusted`, which is the wrong state and fix for a
+//! script that failed; this is a filter in the stage instead, and
+//! `disable_scripts` calls [`Health::carry`] so the others keep their counts.)
+//!
+//! # Cost and bounds
+//!
+//! One mutex, held for a few field updates, per answered call (the hook
+//! thread already serializes calls at 10 µs or more each); the stage's
+//! check before a call is one relaxed atomic load while nothing is
+//! disabled. Memory is fixed by the number of scripts ([`MAX_SCRIPTS`]) times
+//! [`SAMPLES`] samples and one bounded failure message each, whatever a
+//! script does. The failure message is Lua's text, which may quote captured
+//! data: it is escaped and cut to [`MAX_MESSAGE`] bytes (before escaping) when it is stored,
+//! so no printer has to remember to.
 //!
 //! Owner: bn-30oe.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::Duration;
+
+use serde::Serialize;
+use teapot_lua::error::ErrorKind;
+use teapot_lua::handoff::{HookEvent, HookOutcome, HookRef};
+use teapot_lua::script::Generation;
+
+use super::loader::{Loader, ScriptSet};
+use crate::capture::bus::{EngineEvent, EventBus};
+use crate::obs::mask;
+
+/// Round trips kept per script for the p95.
+pub const SAMPLES: usize = 256;
+/// The longest failure message kept, in bytes of the script's text; the
+/// escaped form is at most four times as long, and ends in a marker when cut.
+pub const MAX_MESSAGE: usize = 240;
+/// The most scripts tracked; a set with more is a mistake and the rest are
+/// not counted.
+pub const MAX_SCRIPTS: usize = 256;
+
+/// `scripts list` state of a disabled script.
+pub const DISABLED: &str = "disabled";
+
+/// What went wrong, as the last failure of a script.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Failure {
+    /// The hook event it failed in (`request`, `response`, ...).
+    pub hook: String,
+    /// `error`, `timeout`, `busy`, `instruction-limit`, `memory-limit` or
+    /// `bad-result`.
+    pub kind: String,
+    /// The line in the script, when Lua gave one.
+    pub line: Option<u32>,
+    /// What went wrong: escaped, from at most [`MAX_MESSAGE`] bytes.
+    pub message: String,
+}
+
+/// Calls and failures of one script in one hook event, or in all.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Counts {
+    /// Hook calls that included the script.
+    pub calls: u64,
+    /// Calls that raised an error (or returned something unusable).
+    pub errors: u64,
+    /// Calls stopped by the instruction or memory limit.
+    pub limits: u64,
+    /// Calls that ran past the deadline.
+    pub timeouts: u64,
+    /// Calls that found the hook queue full.
+    pub busy: u64,
+}
+
+impl Counts {
+    const fn add(&mut self, other: Self) {
+        self.calls += other.calls;
+        self.errors += other.errors;
+        self.limits += other.limits;
+        self.timeouts += other.timeouts;
+        self.busy += other.busy;
+    }
+}
+
+/// One hook event's counts in a [`ScriptHealth`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HookHealth {
+    /// The event.
+    pub hook: String,
+    /// Its counts.
+    #[serde(flatten)]
+    pub counts: Counts,
+}
+
+/// One script's health, as `proxy status` and `scripts list` show it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ScriptHealth {
+    /// The script's name.
+    pub name: String,
+    /// `running` or `disabled`.
+    pub state: String,
+    /// All hooks together.
+    #[serde(flatten)]
+    pub total: Counts,
+    /// Round trip p95 in microseconds over the last answered calls; `null`
+    /// before any.
+    pub p95_us: Option<u64>,
+    /// Failed calls in a row now.
+    pub consecutive_failures: u32,
+    /// `t.log` lines the script wrote that went out.
+    pub log_lines: u64,
+    /// `t.log` lines dropped by the rate limit.
+    pub log_dropped: u64,
+    /// Counts per hook event, events with a call only.
+    pub hooks: Vec<HookHealth>,
+    /// The last failure since the load; for a disabled script, the one that
+    /// disabled it.
+    pub last_failure: Option<Failure>,
+}
+
+/// What `proxy status --json` carries under `health.scripts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HealthReport {
+    /// Failures in a row that disable a script.
+    pub disable_after: u32,
+    /// The generation of the set the counters belong to.
+    pub generation: u64,
+    /// Scripts disabled now.
+    pub disabled: u64,
+    /// Timeouts and full queues that no script was holding the hook thread
+    /// for (it was between hooks or idle): visible, charged to nobody.
+    pub unattributed: Counts,
+    /// Every script of the set that runs, in load order.
+    pub scripts: Vec<ScriptHealth>,
+}
+
+#[derive(Debug, Default)]
+struct Entry {
+    total: Counts,
+    events: Vec<(HookEvent, Counts)>,
+    samples: Vec<u32>,
+    next_sample: usize,
+    consecutive: u32,
+    log_lines: u64,
+    log_dropped: u64,
+    last: Option<Failure>,
+    disabled: bool,
+}
+
+impl Entry {
+    fn counts_for(&mut self, event: HookEvent) -> &mut Counts {
+        let at = self
+            .events
+            .iter()
+            .position(|(e, _)| *e == event)
+            .unwrap_or_else(|| {
+                self.events.push((event, Counts::default()));
+                self.events.len() - 1
+            });
+        &mut self.events[at].1
+    }
+
+    /// One failure: counted, in the run, and remembered.
+    fn fail(&mut self, event: HookEvent, which: Which, failure: Failure) {
+        let mut counts = Counts::default();
+        match which {
+            Which::Error => counts.errors = 1,
+            Which::Limit => counts.limits = 1,
+            Which::Timeout => counts.timeouts = 1,
+            Which::Busy => counts.busy = 1,
+        }
+        self.total.add(counts);
+        self.counts_for(event).add(counts);
+        self.consecutive = self.consecutive.saturating_add(1);
+        self.last = Some(failure);
+    }
+
+    fn sample(&mut self, round_trip: Duration) {
+        let micros = u32::try_from(round_trip.as_micros()).unwrap_or(u32::MAX);
+        if self.samples.len() < SAMPLES {
+            self.samples.push(micros);
+        } else {
+            self.samples[self.next_sample] = micros;
+        }
+        self.next_sample = (self.next_sample + 1) % SAMPLES;
+    }
+
+    fn p95(&self) -> Option<u64> {
+        if self.samples.is_empty() {
+            return None;
+        }
+        let mut sorted = self.samples.clone();
+        sorted.sort_unstable();
+        let rank = (sorted.len() * 95).div_ceil(100).max(1) - 1;
+        Some(u64::from(sorted[rank]))
+    }
+
+    fn report(&self, name: &str) -> ScriptHealth {
+        ScriptHealth {
+            name: name.to_owned(),
+            state: if self.disabled { DISABLED } else { "running" }.to_owned(),
+            total: self.total,
+            p95_us: self.p95(),
+            consecutive_failures: self.consecutive,
+            log_lines: self.log_lines,
+            log_dropped: self.log_dropped,
+            hooks: self
+                .events
+                .iter()
+                .map(|(event, counts)| HookHealth {
+                    hook: event.as_str().to_owned(),
+                    counts: *counts,
+                })
+                .collect(),
+            last_failure: self.last.clone(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Inner {
+    generation: Generation,
+    /// In load order.
+    entries: Vec<(String, Entry)>,
+    /// Timeouts and full queues no script held the hook thread for.
+    unattributed: Counts,
+}
+
+/// Which counter a failure goes in.
+#[derive(Clone, Copy)]
+enum Which {
+    Error,
+    Limit,
+    Timeout,
+    Busy,
+}
+
+/// The callback run for a script just disabled.
+struct StopFn(Box<dyn Fn(&str) + Send + Sync>);
+
+impl std::fmt::Debug for StopFn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StopFn")
+    }
+}
+
+/// The engine's per-script health record (module docs).
+#[derive(Debug)]
+pub struct Health {
+    disable_after: u32,
+    any_disabled: AtomicBool,
+    inner: Mutex<Inner>,
+    bus: OnceLock<EventBus>,
+    /// Called once with the name of each script just disabled (the engine
+    /// runs its `stop` hook).
+    on_disable: OnceLock<StopFn>,
+}
+
+impl Health {
+    /// A record that disables a script after `disable_after` failures in a
+    /// row; no scripts until [`Self::reset`].
+    #[must_use]
+    pub const fn new(disable_after: u32) -> Self {
+        Self {
+            disable_after,
+            any_disabled: AtomicBool::new(false),
+            inner: Mutex::new(Inner {
+                generation: Generation(0),
+                entries: Vec::new(),
+                unattributed: Counts {
+                    calls: 0,
+                    errors: 0,
+                    limits: 0,
+                    timeouts: 0,
+                    busy: 0,
+                },
+            }),
+            bus: OnceLock::new(),
+            on_disable: OnceLock::new(),
+        }
+    }
+
+    /// Publishes `ScriptDisabled` on `bus` from now on (the engine's, at
+    /// `attach`).
+    pub fn bind_bus(&self, bus: EventBus) {
+        let _ = self.bus.set(bus);
+    }
+
+    /// Calls `f` with the name of each script from now on when it is
+    /// disabled, once per disable, after the lock is released.
+    pub fn on_disable(&self, f: impl Fn(&str) + Send + Sync + 'static) {
+        let _ = self.on_disable.set(StopFn(Box::new(f)));
+    }
+
+    /// Takes the hooks of disabled scripts out of `hooks` (the one filter
+    /// the stage and the non-stage hooks share): a disabled script is sent
+    /// nothing. One atomic load while no script is disabled.
+    pub fn withhold(&self, set: &ScriptSet, hooks: &mut Vec<HookRef>) {
+        if !self.any_disabled.load(Ordering::Acquire) {
+            return;
+        }
+        hooks.retain(|&at| {
+            usize::try_from(at.script)
+                .ok()
+                .and_then(|i| set.running.get(i))
+                .is_none_or(|id| !self.is_disabled(&id.name))
+        });
+    }
+
+    /// [`Self::record`] for a call that was made against `loader`'s set:
+    /// the blame for a timeout or a full queue is read here, as the call
+    /// ends (the one place all hook calls, stage or not, are counted).
+    pub fn observe(
+        &self,
+        loader: &Loader,
+        call: (Generation, HookEvent, &[String]),
+        round_trip: Option<Duration>,
+        outcome: &HookOutcome,
+    ) {
+        let (generation, event, scripts) = call;
+        let blame = matches!(outcome, HookOutcome::TimedOut | HookOutcome::Busy)
+            .then(|| running_script(loader))
+            .flatten();
+        self.record(
+            generation,
+            event,
+            scripts,
+            round_trip,
+            (outcome, blame.as_deref()),
+        );
+    }
+
+    /// Failures in a row that disable a script.
+    #[must_use]
+    pub const fn disable_after(&self) -> u32 {
+        self.disable_after
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Starts the counters of a new generation for `names` (the scripts that
+    /// run, in load order): zero counts, nothing disabled. A reload calls
+    /// it, which is what re-enables a disabled script.
+    pub fn reset<'a>(&self, generation: Generation, names: impl IntoIterator<Item = &'a str>) {
+        let mut inner = self.lock();
+        inner.generation = generation;
+        inner.unattributed = Counts::default();
+        inner.entries = names
+            .into_iter()
+            .take(MAX_SCRIPTS)
+            .map(|n| (n.to_owned(), Entry::default()))
+            .collect();
+        self.any_disabled.store(false, Ordering::Release);
+        drop(inner);
+    }
+
+    /// A new generation with the scripts in `names` only (the trust
+    /// watcher stopped some, `Lua::disable_scripts`): what is still running
+    /// keeps its counters and its disabled state; the others are dropped.
+    pub fn carry<'a>(&self, generation: Generation, names: impl IntoIterator<Item = &'a str>) {
+        let mut inner = self.lock();
+        inner.generation = generation;
+        let keep: Vec<&str> = names.into_iter().collect();
+        inner.entries.retain(|(n, _)| keep.contains(&n.as_str()));
+        let any = inner.entries.iter().any(|(_, e)| e.disabled);
+        self.any_disabled.store(any, Ordering::Release);
+        drop(inner);
+    }
+
+    /// True when `name` is disabled. One relaxed atomic load while no script
+    /// is.
+    #[must_use]
+    pub fn is_disabled(&self, name: &str) -> bool {
+        self.any_disabled.load(Ordering::Acquire)
+            && self
+                .lock()
+                .entries
+                .iter()
+                .any(|(n, e)| n == name && e.disabled)
+    }
+
+    /// Counts one hook call of `event` that ran `scripts` (in order, each
+    /// once) of set `generation`, and how it ended. `round_trip` is the
+    /// time from sending to the reply. A call of another generation is not
+    /// counted (a reload zeroed the counters it belongs to). A stopped hook
+    /// thread is not the script's failure and is not counted.
+    ///
+    /// `blame` is the script the hook thread was running when a timeout or a
+    /// full queue was seen (`HookTable::running_script`), `None` when it
+    /// was between hooks or idle; it matters only for those two outcomes.
+    pub fn record(
+        &self,
+        generation: Generation,
+        event: HookEvent,
+        scripts: &[String],
+        round_trip: Option<Duration>,
+        (outcome, blame): (&HookOutcome, Option<&str>),
+    ) {
+        for (name, last) in self.count(generation, event, scripts, round_trip, (outcome, blame)) {
+            self.announce(&name, &last);
+        }
+    }
+
+    /// The counting of [`Self::record`], under the lock; the scripts it
+    /// disabled, to announce after the lock is released.
+    fn count(
+        &self,
+        generation: Generation,
+        event: HookEvent,
+        scripts: &[String],
+        round_trip: Option<Duration>,
+        (outcome, blame): (&HookOutcome, Option<&str>),
+    ) -> Vec<(String, Failure)> {
+        let mut disabled: Vec<(String, Failure)> = Vec::new();
+        let mut inner = self.lock();
+        if inner.generation != generation || matches!(outcome, HookOutcome::Stopped) {
+            return disabled;
+        }
+        let answered = matches!(outcome, HookOutcome::Done(_) | HookOutcome::Failed { .. });
+        // Errors and limits are the failing script's; the scripts before it
+        // ran fine and those after it did not run. A timeout or a full queue
+        // is nobody's in the call: see the module docs.
+        let failing = match outcome {
+            HookOutcome::Failed { error, .. } => scripts.iter().position(|s| *s == error.script),
+            _ => None,
+        };
+        let call_level = matches!(outcome, HookOutcome::TimedOut | HookOutcome::Busy);
+        let reached = failing.map_or(scripts.len(), |i| i + 1);
+        for (at, name) in scripts.iter().take(reached).enumerate() {
+            let Some((_, entry)) = inner.entries.iter_mut().find(|(n, _)| n == name) else {
+                continue;
+            };
+            let call = Counts {
+                calls: 1,
+                ..Counts::default()
+            };
+            entry.total.add(call);
+            entry.counts_for(event).add(call);
+            if let (true, Some(round_trip)) = (answered, round_trip) {
+                entry.sample(round_trip);
+            }
+            if call_level {
+                continue;
+            }
+            if failing == Some(at) || (failing.is_none() && !is_ok(outcome)) {
+                entry.fail(event, which_of(outcome), failure_of(event, outcome));
+            } else {
+                entry.consecutive = 0;
+            }
+            self.note_disabled(entry, name, &mut disabled);
+        }
+        if call_level {
+            let which = which_of(outcome);
+            let held = blame.and_then(|b| inner.entries.iter_mut().find(|(n, _)| n == b));
+            if let Some((name, entry)) = held {
+                entry.fail(event, which, failure_of(event, outcome));
+                self.note_disabled(entry, name, &mut disabled);
+            } else {
+                let mut counts = Counts::default();
+                match which {
+                    Which::Busy => counts.busy = 1,
+                    _ => counts.timeouts = 1,
+                }
+                inner.unattributed.add(counts);
+            }
+        }
+        drop(inner);
+        disabled
+    }
+
+    /// Marks `entry` disabled when its run reached the threshold, and queues
+    /// the announcement.
+    fn note_disabled(&self, entry: &mut Entry, name: &str, out: &mut Vec<(String, Failure)>) {
+        if !entry.disabled && entry.consecutive >= self.disable_after {
+            entry.disabled = true;
+            self.any_disabled.store(true, Ordering::Release);
+            if let Some(last) = entry.last.clone() {
+                out.push((name.to_owned(), last));
+            }
+        }
+    }
+
+    /// One log line and one bus event for a script just disabled.
+    fn announce(&self, raw: &str, last: &Failure) {
+        let name = mask::escaped(raw.as_bytes());
+        let reason = format!(
+            "{} failures in a row, the last in its {} hook{}: {}; `teapot scripts reload` enables it again",
+            self.disable_after,
+            last.hook,
+            last.line
+                .map_or_else(String::new, |l| format!(" at line {l}")),
+            last.message,
+        );
+        tracing::warn!(script = %name, hook = %last.hook, kind = %last.kind, "script disabled: {reason}");
+        if let Some(bus) = self.bus.get() {
+            bus.publish_engine(EngineEvent::ScriptDisabled {
+                script: name.to_string(),
+                reason,
+            });
+        }
+        // Its `stop` hook runs once (the engine's callback).
+        if let Some(stop) = self.on_disable.get() {
+            (stop.0)(raw);
+        }
+    }
+
+    /// Counts a `t.log` line of `script` (`dropped`: the rate limit refused
+    /// it).
+    pub fn log_line(&self, script: &str, dropped: bool) {
+        let mut inner = self.lock();
+        if let Some((_, entry)) = inner.entries.iter_mut().find(|(n, _)| n == script) {
+            if dropped {
+                entry.log_dropped += 1;
+            } else {
+                entry.log_lines += 1;
+            }
+        }
+    }
+
+    /// The counters now: `proxy status` and `scripts list`.
+    #[must_use]
+    pub fn report(&self) -> HealthReport {
+        let inner = self.lock();
+        let scripts: Vec<ScriptHealth> = inner.entries.iter().map(|(n, e)| e.report(n)).collect();
+        HealthReport {
+            disable_after: self.disable_after,
+            generation: inner.generation.0,
+            unattributed: inner.unattributed,
+            disabled: scripts.iter().filter(|s| s.state == DISABLED).count() as u64,
+            scripts,
+        }
+    }
+}
+
+/// The script the hook thread is running now, in the set loaded now.
+fn running_script(loader: &Loader) -> Option<String> {
+    let set = loader.current();
+    let at = usize::try_from(set.table.running_script()?).ok()?;
+    set.running.get(at).map(|id| id.name.clone())
+}
+
+const fn is_ok(outcome: &HookOutcome) -> bool {
+    matches!(outcome, HookOutcome::Done(_))
+}
+
+const fn which_of(outcome: &HookOutcome) -> Which {
+    match outcome {
+        HookOutcome::Failed { error, .. } => match error.kind {
+            ErrorKind::InstructionLimit | ErrorKind::MemoryLimit => Which::Limit,
+            ErrorKind::Timeout => Which::Timeout,
+            ErrorKind::Busy => Which::Busy,
+            _ => Which::Error,
+        },
+        HookOutcome::TimedOut => Which::Timeout,
+        HookOutcome::Busy => Which::Busy,
+        _ => Which::Error,
+    }
+}
+
+fn failure_of(event: HookEvent, outcome: &HookOutcome) -> Failure {
+    let (kind, line, message) = match outcome {
+        HookOutcome::Failed { error, .. } => (
+            error.kind.as_str(),
+            error.line,
+            mask::escaped_up_to(error.message.as_bytes(), MAX_MESSAGE).to_string(),
+        ),
+        HookOutcome::TimedOut => (
+            "timeout",
+            None,
+            "no reply within the hook deadline".to_owned(),
+        ),
+        HookOutcome::Busy => ("busy", None, "the hook queue was full".to_owned()),
+        _ => ("error", None, "the hook call failed".to_owned()),
+    };
+    Failure {
+        hook: event.as_str().to_owned(),
+        kind: kind.to_owned(),
+        line,
+        message,
+    }
+}
+
+impl super::Lua {
+    /// The per-script health record (bn-30oe).
+    #[must_use]
+    pub const fn health(&self) -> &std::sync::Arc<Health> {
+        &self.health
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use teapot_lua::error::ScriptError;
+    use teapot_lua::handoff::FlowChange;
+
+    const G: Generation = Generation(1);
+
+    fn health(after: u32) -> Health {
+        let h = Health::new(after);
+        h.reset(G, ["a", "b"]);
+        h
+    }
+
+    fn names(n: &[&str]) -> Vec<String> {
+        n.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn done() -> HookOutcome {
+        HookOutcome::Done(FlowChange::default())
+    }
+
+    fn failed(script: &str) -> HookOutcome {
+        HookOutcome::Failed {
+            error: ScriptError::new(script, ErrorKind::Runtime, "boom\u{1b}[31m").at_line(7),
+            partial: FlowChange::default(),
+        }
+    }
+
+    fn rec(h: &Health, scripts: &[&str], outcome: &HookOutcome) {
+        rec_held(h, scripts, outcome, scripts.first().copied());
+    }
+
+    fn rec_held(h: &Health, scripts: &[&str], outcome: &HookOutcome, held: Option<&str>) {
+        h.record(
+            G,
+            HookEvent::Request,
+            &names(scripts),
+            Some(Duration::from_micros(10)),
+            (outcome, held),
+        );
+    }
+
+    #[test]
+    fn the_nth_failure_in_a_row_disables_and_a_success_resets() {
+        let h = health(3);
+        rec(&h, &["a"], &failed("a"));
+        rec(&h, &["a"], &failed("a"));
+        rec(&h, &["a"], &done());
+        rec(&h, &["a"], &failed("a"));
+        rec(&h, &["a"], &HookOutcome::TimedOut);
+        assert!(!h.is_disabled("a"));
+        rec(&h, &["a"], &HookOutcome::Busy);
+        assert!(h.is_disabled("a"));
+        assert!(!h.is_disabled("b"));
+        let report = h.report();
+        assert_eq!(report.disabled, 1);
+        let a = &report.scripts[0];
+        assert_eq!(a.state, DISABLED);
+        assert_eq!(a.total.calls, 6);
+        assert_eq!((a.total.errors, a.total.timeouts, a.total.busy), (3, 1, 1));
+        assert_eq!(a.consecutive_failures, 3);
+        assert_eq!(a.hooks.len(), 1);
+        let last = a.last_failure.as_ref().expect("a failure");
+        assert_eq!(
+            (last.kind.as_str(), last.hook.as_str()),
+            ("busy", "request")
+        );
+    }
+
+    #[test]
+    fn reset_re_enables_and_zeroes() {
+        let h = health(1);
+        rec(&h, &["a"], &failed("a"));
+        assert!(h.is_disabled("a"));
+        h.reset(Generation(2), ["a"]);
+        assert!(!h.is_disabled("a"));
+        assert_eq!(h.report().scripts[0].total, Counts::default());
+        // A call of the old set is not counted in the new one.
+        rec(&h, &["a"], &failed("a"));
+        assert_eq!(h.report().scripts[0].total.calls, 0);
+    }
+
+    #[test]
+    fn a_timeout_is_the_running_scripts_and_not_its_neighbours() {
+        let h = health(2);
+        // The call ran [a, b]; the thread is stuck in b.
+        rec_held(&h, &["a", "b"], &HookOutcome::TimedOut, Some("b"));
+        rec_held(&h, &["a", "b"], &HookOutcome::Busy, Some("b"));
+        assert!(h.is_disabled("b"));
+        assert!(!h.is_disabled("a"));
+        let report = h.report();
+        assert_eq!(report.scripts[0].consecutive_failures, 0);
+        assert_eq!(report.scripts[0].total.calls, 2);
+        assert_eq!(report.scripts[1].total.timeouts, 1);
+        assert_eq!(report.scripts[1].total.busy, 1);
+        // Nothing running: counted for visibility, charged to no one.
+        let h = health(1);
+        rec_held(&h, &["a"], &HookOutcome::TimedOut, None);
+        rec_held(&h, &["a"], &HookOutcome::Busy, None);
+        assert!(!h.is_disabled("a"));
+        let report = h.report();
+        assert_eq!(
+            (report.unattributed.timeouts, report.unattributed.busy),
+            (1, 1)
+        );
+        assert_eq!(report.scripts[0].consecutive_failures, 0);
+    }
+
+    #[test]
+    fn carry_keeps_the_survivors_and_their_state() {
+        let h = health(1);
+        rec(&h, &["b"], &failed("b"));
+        h.carry(Generation(2), ["b"]);
+        assert!(h.is_disabled("b"));
+        assert_eq!(h.report().scripts.len(), 1);
+        h.carry(Generation(3), ["a"]);
+        assert!(!h.is_disabled("b"));
+    }
+
+    #[test]
+    fn a_failing_script_blames_itself_and_those_before_it_succeeded() {
+        let h = health(2);
+        rec(&h, &["a", "b"], &failed("b"));
+        rec(&h, &["a", "b"], &failed("b"));
+        let report = h.report();
+        assert_eq!(report.scripts[0].consecutive_failures, 0);
+        assert_eq!(report.scripts[0].total.calls, 2);
+        assert_eq!(report.scripts[1].state, DISABLED);
+        // A stopped thread is nobody's failure.
+        rec(&h, &["a"], &HookOutcome::Stopped);
+        assert_eq!(h.report().scripts[0].total.calls, 2);
+    }
+
+    #[test]
+    fn a_failure_message_is_escaped_and_bounded() {
+        let h = health(5);
+        let long = HookOutcome::Failed {
+            error: ScriptError::new("a", ErrorKind::Runtime, "x".repeat(10_000)),
+            partial: FlowChange::default(),
+        };
+        rec(&h, &["a"], &long);
+        let message = h.report().scripts[0]
+            .last_failure
+            .clone()
+            .expect("f")
+            .message;
+        assert!(message.len() <= MAX_MESSAGE + 32, "{}", message.len());
+        assert!(message.ends_with("bytes)"), "{message}");
+        rec(&h, &["a"], &failed("a"));
+        let message = h.report().scripts[0]
+            .last_failure
+            .as_ref()
+            .expect("f")
+            .message
+            .clone();
+        assert!(!message.contains('\u{1b}'), "{message}");
+        assert!(message.contains("boom"));
+    }
+
+    #[test]
+    fn samples_are_bounded_and_p95_is_a_rank() {
+        let h = health(u32::MAX);
+        for i in 1..=1000u64 {
+            h.record(
+                G,
+                HookEvent::Request,
+                &names(&["a"]),
+                Some(Duration::from_micros(i)),
+                (&done(), None),
+            );
+        }
+        let inner = h.lock();
+        assert_eq!(inner.entries[0].1.samples.len(), SAMPLES);
+        drop(inner);
+        // The last 256 are 745..=1000: the 95th percentile is the 244th of them.
+        assert_eq!(h.report().scripts[0].p95_us, Some(745 + 243));
+    }
+
+    #[test]
+    fn unknown_scripts_are_not_tracked() {
+        let h = health(1);
+        rec(&h, &["zzz"], &failed("zzz"));
+        h.log_line("zzz", false);
+        assert_eq!(h.report().scripts.len(), 2);
+    }
+}

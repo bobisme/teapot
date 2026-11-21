@@ -79,6 +79,8 @@ pub struct Lua {
     /// --follow`), in memory only (bn-1s43).
     follow: Arc<follow::Follow>,
     // bn-30oe: per-script health (`health.rs`).
+    /// Per-script counters and the disable after repeated failure (bn-30oe).
+    health: Arc<health::Health>,
     // bn-1gbx: `t.store` and `t.scope` (`access.rs`).
     /// `t.store`, `t.scope` and `t.log`, shared by both states (bn-1gbx).
     access: access::Access,
@@ -106,6 +108,9 @@ impl Lua {
         // M3 (notes/m3-layout.md): one step per bone, under its own slot.
         // bn-1gbx: the services both states are given (bound in `attach`).
         let access = access::Access::new();
+        // bn-30oe: the health record; `t.log` lines are counted in it.
+        let health = Arc::new(health::Health::new(config.disable_after));
+        access.count_lines_in(Arc::clone(&health));
         // bn-2zkj: start the hook thread.
         let hook = call::HookCaller::start(
             &limits,
@@ -147,6 +152,7 @@ impl Lua {
             // bn-1s43.
             follow: Arc::new(follow::Follow::new()),
             // bn-30oe.
+            health,
             // bn-1gbx.
             access,
             // bn-6keo.
@@ -202,6 +208,15 @@ impl Lua {
         self.runner.attach(engine, &engine.tasks.0);
         // bn-pba0: jobs register with the engine's stop path from now on.
         let _ = self.stop.set(engine.stop.clone());
+        // bn-30oe: `ScriptDisabled` goes out on the engine's bus.
+        self.health.bind_bus(engine.bus.clone());
+        // bn-30oe: a script health disabled has its `stop` hook run, once.
+        let weak = Arc::downgrade(engine);
+        self.health.on_disable(move |name| {
+            if let Some(engine) = weak.upgrade() {
+                engine.lua.stop_script(name);
+            }
+        });
         // bn-1gbx: `t.store` (read from the project), `t.scope`, `t.log`'s clock.
         self.access.bind(access::Binding {
             clock: engine.clock.clone(),

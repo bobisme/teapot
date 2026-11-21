@@ -28,6 +28,9 @@ pub mod state {
     pub const UNTRUSTED: &str = "untrusted";
     /// A script of a later place has the same name and runs instead.
     pub const OVERRIDDEN: &str = "overridden";
+    /// Its hooks failed too often in a row and the engine stopped calling
+    /// them until `scripts reload` (bn-30oe); `error` says why.
+    pub const DISABLED: &str = "disabled";
     /// Found in a file, not loaded: no engine runs (offline `scripts list`).
     pub const NOT_LOADED: &str = "not-loaded";
 }
@@ -40,7 +43,8 @@ pub struct ScriptRow {
     /// Where it was found: `bundled`, `user` (`~/.config/teapot/scripts/`)
     /// or `project` (`.teapot/scripts/`).
     pub source: String,
-    /// `running`, `error`, `untrusted`, `overridden` or `not-loaded`.
+    /// `running`, `disabled`, `error`, `untrusted`, `overridden` or
+    /// `not-loaded`.
     pub state: String,
     /// The file; null for a bundled script.
     pub file: Option<String>,
@@ -70,8 +74,37 @@ pub struct ScriptRow {
     /// user once trusted`).
     pub note: Option<String>,
     /// The command that makes it run, when one does: `teapot scripts trust
-    /// <name>` for an `untrusted` project script (bn-2o5i).
+    /// <name>` for an `untrusted` project script (bn-2o5i), `teapot
+    /// scripts reload` for a `disabled` one (bn-30oe).
     pub fix: Option<String>,
+    /// Hook calls that included the script since the last load (0 offline).
+    #[serde(default)]
+    pub calls: u64,
+    /// Hook calls that raised an error.
+    #[serde(default)]
+    pub errors: u64,
+    /// Hook calls stopped by the instruction or memory limit.
+    #[serde(default)]
+    pub limit_hits: u64,
+    /// Hook calls that ran past the deadline.
+    #[serde(default)]
+    pub timeouts: u64,
+    /// Hook calls that found the hook queue full.
+    #[serde(default)]
+    pub busy: u64,
+    /// Round trip p95 of the last answered hook calls, in microseconds;
+    /// null before any.
+    #[serde(default)]
+    pub p95_us: Option<u64>,
+    /// Hook calls that failed in a row now; the script is disabled when
+    /// this reaches the limit (`[lua] disable-after-failures`, default 20).
+    #[serde(default)]
+    pub consecutive_failures: u64,
+    /// The last failed hook call since the load, as `<hook> hook, line N:
+    /// message` (escaped, bounded); null when none failed. For a `disabled`
+    /// script it is the failure that disabled it.
+    #[serde(default)]
+    pub last_failure: Option<String>,
 }
 
 /// Arguments of `teapot scripts list`: none.
@@ -99,12 +132,23 @@ impl Command for ScriptsList {
          revision goes on running, and the row says so), `untrusted` for a \
          project script whose digest is not approved (nothing of it runs), \
          or `overridden` when a script of a later place has the same name. \
+         `calls`, `errors`, `limit_hits`, `timeouts`, `busy` and `p95_us` count the \
+         script's hook calls since the last load. A script whose hook calls fail \
+         20 times in a row (`[lua] disable-after-failures`) is `disabled`: its \
+         hooks are no longer called, `error` and `last_failure` say what failed \
+         (hook, line, message) and `note` says how to enable it (fix it, then \
+         `scripts reload`, which also zeroes the counters). An error or an \
+         instruction limit counts against the script that raised it; a timeout \
+         or a full hook queue counts against the script the hook thread is \
+         running at that moment (never its neighbours in the same call), and \
+         when none is running it is counted under `health.scripts.unattributed` \
+         of `proxy status` and charged to no script. \
          With no engine, the files are listed from disk and each is \
          `not-loaded`: nothing was run, and the hooks and commands are not \
          known. Read-only; it is not audited.",
     )
     .offline()
-    .columns(&["name", "source", "state", "hooks", "commands", "note"])
+    .columns(&["name", "source", "state", "hooks", "calls", "errors", "p95_us", "note"])
     .examples(&[
         Example::new("What scripts are there", "teapot scripts list"),
         Example::new("As JSON for an agent", "teapot scripts list --json"),

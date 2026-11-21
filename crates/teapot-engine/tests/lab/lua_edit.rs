@@ -69,7 +69,7 @@ Content-Length: 11\r\n\
 {\"a\":[1,2]}";
 
 /// The server's answer: repeated `Set-Cookie`, odd casing, a body.
-const RESPONSE: &[u8] = b"HTTP/1.1 200 Fine\r\n\
+pub const RESPONSE: &[u8] = b"HTTP/1.1 200 Fine\r\n\
 Set-Cookie: a=1\r\n\
 set-cookie: b=2\r\n\
 CONTENT-type: application/json\r\n\
@@ -388,9 +388,43 @@ fn exchange_scripts(
     decide: fn(&HoldRequest) -> Decision,
 ) -> Run {
     let host = (!scripts.is_empty()).then(|| ScriptHost::load(scripts));
+    let run = exchange_on(host.as_ref(), setup, (request, response), decide);
+    drop(host);
+    run
+}
+
+/// What one exchange through a host's stage did, for `lua_health.rs`
+/// (bn-30oe): the tags the flow got, the bytes sent upstream and to the
+/// client, the hook calls made.
+pub struct Flowed {
+    pub tags: Vec<String>,
+    pub upstream: Vec<u8>,
+    pub client: Vec<u8>,
+    pub calls: usize,
+}
+
+/// One buffered exchange (`REQUEST`, answered by `RESPONSE`) through
+/// `host`'s own stage: the host, and so its health record, outlives it.
+pub fn flow_through(host: &ScriptHost) -> Flowed {
+    let run = exchange_on(Some(host), Setup::buffering(), (REQUEST, RESPONSE), forward);
+    Flowed {
+        tags: run.tags(),
+        upstream: run.upstream(),
+        client: run.client(),
+        calls: run.calls,
+    }
+}
+
+/// The exchange of [`exchange_scripts`], on a host that is already loaded.
+fn exchange_on(
+    host: Option<&ScriptHost>,
+    setup: Setup,
+    (request, response): (&'static [u8], &'static [u8]),
+    decide: fn(&HoldRequest) -> Decision,
+) -> Run {
     let clock = LabClock::default();
     let mut stages: Vec<(StageSlot, Arc<dyn Stage>)> = Vec::new();
-    if let Some(host) = &host {
+    if let Some(host) = host {
         let mut stage = host.lua.stage(scope_snapshot());
         if let Some(enabled) = setup.lua_intercept {
             let section = InterceptSection {
@@ -473,7 +507,6 @@ fn exchange_scripts(
             }
         }
     });
-    drop(host);
     let judged = spy.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
     Run {
         actions,

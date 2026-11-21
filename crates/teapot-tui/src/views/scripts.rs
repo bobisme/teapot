@@ -361,7 +361,9 @@ fn catalog_of(commands: &[ScriptCommand]) -> Option<Arc<Catalog>> {
 /// on?
 fn was_disabled(before: &ScriptRow, row: &ScriptRow) -> bool {
     before.state == state::RUNNING
-        && (row.state == state::UNTRUSTED || (row.state == state::ERROR && !row.previous_running))
+        && (row.state == state::UNTRUSTED
+            || row.state == state::DISABLED
+            || (row.state == state::ERROR && !row.previous_running))
 }
 
 fn disabled_text(row: &ScriptRow) -> String {
@@ -373,6 +375,13 @@ fn disabled_text(row: &ScriptRow) -> String {
     let mut text = format!("script {} was disabled: {why}", row.name);
     if row.state == state::UNTRUSTED {
         let _ = write!(text, " - run: {}", trust_command(row));
+    } else if row.state == state::DISABLED {
+        // After repeated hook failures (bn-30oe): fix the script, then reload.
+        let _ = write!(
+            text,
+            " - run: {}",
+            row.fix.as_deref().unwrap_or("teapot scripts reload")
+        );
     }
     text
 }
@@ -570,7 +579,7 @@ fn role_of(state: &str) -> Role {
     match state {
         state::RUNNING => Role::Success,
         state::ERROR => Role::Error,
-        state::UNTRUSTED => Role::Warning,
+        state::UNTRUSTED | state::DISABLED => Role::Warning,
         _ => Role::Muted,
     }
 }
@@ -757,6 +766,19 @@ fn draw_detail(surface: &mut Surface<'_, '_>, area: Rect, row: &ScriptRow) {
     }
     if row.previous_running && row.note.is_none() {
         lines.push(muted(" the previous revision goes on running".to_owned()));
+    }
+    if let Some(failure) = &row.last_failure {
+        lines.push(plain("last failure", escape(failure)));
+    }
+    if row.state == state::DISABLED {
+        lines.push(Line::from_spans([
+            Span::role(" fix: ", Role::Muted),
+            Span::role(
+                escape(row.fix.as_deref().unwrap_or("teapot scripts reload")),
+                Role::Accent,
+            ),
+            Span::role("  (after fixing the script)", Role::Muted),
+        ]));
     }
     if row.state == state::UNTRUSTED {
         lines.push(Line::from_spans([

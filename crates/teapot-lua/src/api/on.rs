@@ -35,7 +35,7 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 
 use mlua::{AnyUserData, Function, Lua, MultiValue, Table, Value};
@@ -367,6 +367,9 @@ pub struct HookTable {
     handoffs: AtomicU64,
     /// Calls the hook thread ran, shared with the [`ScriptDispatch`].
     runs: Arc<AtomicU64>,
+    /// The script whose hook the hook thread is running now, plus one; 0
+    /// when none. Written by the [`ScriptDispatch`] around each hook.
+    running: Arc<AtomicU32>,
 }
 
 /// A hook call the engine should send: the fields of the engine's
@@ -392,7 +395,17 @@ impl HookTable {
             hooks: Vec::new(),
             handoffs: AtomicU64::new(0),
             runs: Arc::new(AtomicU64::new(0)),
+            running: Arc::new(AtomicU32::new(0)),
         }
+    }
+
+    /// The index (`HookRef::script`) of the script whose hook the hook
+    /// thread is running at this moment, `None` between hooks and when
+    /// idle. Readable from any thread, one atomic load: the engine charges
+    /// a timeout or a full queue to the script that holds the thread.
+    #[must_use]
+    pub fn running_script(&self) -> Option<u32> {
+        self.running.load(Ordering::Acquire).checked_sub(1)
     }
 
     /// The set this table was built from.
@@ -557,6 +570,17 @@ pub struct ScriptDispatch {
     /// Functions, by `HookRef::script` then `HookRef::hook`.
     functions: Vec<Vec<Option<Function>>>,
     runs: Arc<AtomicU64>,
+    /// Shared with the [`HookTable`] ([`HookTable::running_script`]).
+    running: Arc<AtomicU32>,
+}
+
+/// Clears the running marker when a call ends, however it ends.
+struct Running<'a>(&'a AtomicU32);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::Release);
+    }
 }
 
 impl fmt::Debug for ScriptDispatch {
@@ -609,6 +633,8 @@ impl Dispatch for ScriptDispatch {
         // What the hooks so far changed: kept for a failure after them, and
         // compared to name the hook that set the action (bn-39op).
         let mut so_far = FlowChange::default();
+        let running = Arc::clone(&self.running);
+        let _marker = Running(&running);
         for &at in &hooks {
             let Some((script, function)) = self.function(at) else {
                 tracing::warn!(%op, ?at, "a hook call names a hook this set does not have");
@@ -616,6 +642,7 @@ impl Dispatch for ScriptDispatch {
             };
             // bn-1gbx: `t.store` and `t.log` act for this hook's script.
             crate::api::store::running_hook(lua, script);
+            running.store(at.script.saturating_add(1), Ordering::Release);
             // bn-2nel: what `start`, `stop`, `flow_error` and `tls_connect`
             // hooks are passed besides (or instead of) the flow.
             let ran = flow.as_ref().map_or_else(
@@ -652,6 +679,7 @@ impl Dispatch for ScriptDispatch {
 #[must_use]
 pub fn assemble(generation: Generation, scripts: Vec<ScriptHooks>) -> (HookTable, ScriptDispatch) {
     let runs = Arc::new(AtomicU64::new(0));
+    let running = Arc::new(AtomicU32::new(0));
     let mut table = Vec::new();
     let mut names = Vec::with_capacity(scripts.len());
     let mut functions = Vec::with_capacity(scripts.len());
@@ -675,12 +703,14 @@ pub fn assemble(generation: Generation, scripts: Vec<ScriptHooks>) -> (HookTable
             hooks: table,
             handoffs: AtomicU64::new(0),
             runs: Arc::clone(&runs),
+            running: Arc::clone(&running),
         },
         ScriptDispatch {
             generation,
             scripts: names,
             functions,
             runs,
+            running,
         },
     )
 }

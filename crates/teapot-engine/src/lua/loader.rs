@@ -465,6 +465,9 @@ impl super::Lua {
             digests,
         });
         self.scripts.swap(Arc::clone(&set));
+        // bn-30oe: new counters for the new set; a disabled script runs again.
+        self.health
+            .reset(generation, set.running.iter().map(|id| id.name.as_str()));
         log_set(&set);
         if let Some(bus) = bus {
             bus.publish_engine(EngineEvent::ScriptsChanged {
@@ -625,6 +628,9 @@ impl super::Lua {
                 .collect(),
         });
         self.scripts.swap(Arc::clone(&set));
+        // bn-30oe: the other scripts keep their counters in the new generation.
+        self.health
+            .carry(generation, set.running.iter().map(|id| id.name.as_str()));
         for (name, changed) in names {
             let reason = super::trust::untrusted_message(name, *changed);
             tracing::warn!(script = %name.escape_debug(), "a running project script was disabled: {reason}");

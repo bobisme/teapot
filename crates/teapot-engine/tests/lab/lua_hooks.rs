@@ -665,6 +665,99 @@ fn a_failing_websocket_hook_changes_nothing_and_is_counted() {
     assert_eq!(stats.ws_edited, 0);
 }
 
+/// Fails on every message; counts its own `start` and `stop`.
+const BROKEN_WS: &str = "local t = require('teapot')
+local function bump(key) t.store.set(key, (t.store.get(key) or 0) + 1) end
+t.on('start', function(info) bump('start:' .. info.role) end)
+t.on('stop', function(info) bump('stop:' .. info.role) end)
+t.on('websocket_message', function(flow)
+  flow.message.text = 'X'
+  error('boom')
+end)
+";
+
+#[test]
+fn a_websocket_hook_that_always_errors_is_disabled_frames_pass_and_stop_runs_once() {
+    let host = ScriptHost::load_with(
+        &[("broken", BROKEN_WS)],
+        LuaConfig {
+            hook_deadline: HANG_GUARD,
+            disable_after: 3,
+            ..LuaConfig::default()
+        },
+    );
+    // What `Lua::attach` does in the engine: a disabled script's `stop` hook runs.
+    let lua = Arc::clone(&host.lua);
+    host.lua
+        .health()
+        .on_disable(move |name| lua.stop_script(name));
+    assert_eq!(
+        counts(&host.lua, "broken")[..2],
+        [1, 1],
+        "started in both states"
+    );
+
+    let net = VirtualNet::new();
+    net.peer(addr(ORIGIN), Peer::handler(|_cx, conn| origin(conn.stream)));
+    let store = Store::start();
+    let opts = Opts {
+        capture: store.handle(),
+        lua: events(&host, scope(&["192.0.2.10"])),
+        tls: None,
+    };
+    run(29, &net, opts, |_cx, net| async move {
+        let mut c = client(&net);
+        exchange(&mut c, &upgrade(false), &switching(ACCEPT)).await;
+        for word in ["one", "two", "three", "four", "five", "six"] {
+            exchange(
+                &mut c,
+                &masked(true, 1, word.as_bytes()),
+                &encode_frame(true, 1, word.as_bytes()),
+            )
+            .await;
+        }
+        exchange(&mut c, &masked(true, 8, &[]), &encode_frame(true, 8, &[])).await;
+        let _ = c.shutdown().await;
+        let _ = c.read_to_end(&mut Vec::new()).await;
+    });
+    // Every frame went on byte for byte, before and after the disable.
+    let origin = net.handle(addr(ORIGIN));
+    let received = &origin.connections()[0].far.received;
+    let mut want = Vec::new();
+    for word in ["one", "two", "three", "four", "five", "six"] {
+        want.extend(masked(true, 1, word.as_bytes()));
+    }
+    want.extend(masked(true, 8, &[]));
+    assert!(received.ends_with(&want), "{}", text(received));
+
+    // Three calls failed; the rest were not sent to the hook.
+    let stats = host.lua.event_stats();
+    assert_eq!(stats.websocket_message.calls, 3, "{stats:?}");
+    assert_eq!(stats.websocket_message.failed, 3, "{stats:?}");
+    let health = host.lua.health().report();
+    assert_eq!(health.disabled, 1);
+    assert_eq!(health.scripts[0].state, "disabled");
+    assert_eq!(health.scripts[0].hooks[0].hook, "websocket_message");
+    assert_eq!(health.scripts[0].total.errors, 3);
+
+    // Its `stop` hook ran once in each state (queued: wait for it).
+    let began = std::time::Instant::now();
+    while counts(&host.lua, "broken")[2..] != [1, 1] {
+        assert!(began.elapsed() < HANG_GUARD, "the stop hook never ran");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // `scripts reload` runs `start` again and the script is enabled; the
+    // stopped revision is not stopped twice.
+    on_runtime(async |cx| host.lua.reload_scripts(cx, None).await.expect("reload"));
+    assert_eq!(counts(&host.lua, "broken"), [2, 2, 1, 1]);
+    assert_eq!(host.lua.health().report().disabled, 0);
+    assert_eq!(host.lua.health().report().scripts[0].state, "running");
+    // At engine stop the new revision stops, once.
+    host.lua.stop();
+    assert_eq!(counts(&host.lua, "broken"), [2, 2, 2, 2]);
+}
+
 // ---- tls_connect -----------------------------------------------------------------------
 
 #[test]

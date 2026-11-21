@@ -61,6 +61,7 @@ use teapot_lua::handoff::{
 use teapot_lua::loader::{self, Stopped};
 
 use super::call::{HookCaller, HookRequest};
+use super::health::Health;
 use super::loader::{Loader, ScriptSet};
 use super::stage::{BUSY_TAG, ERROR_TAG, HookService, STOPPED_TAG, TIMEOUT_TAG, script_tag};
 use crate::gate::scope::ScopeSnapshot;
@@ -233,6 +234,8 @@ pub struct LuaEvents {
     scope: ScopeSnapshot,
     noise: Option<Arc<dyn NoiseSource>>,
     counters: Arc<EventCounters>,
+    /// Counts each call per script and withholds disabled scripts (bn-30oe).
+    health: Arc<Health>,
 }
 
 impl fmt::Debug for LuaEvents {
@@ -260,6 +263,7 @@ impl super::Lua {
             scope,
             noise: None,
             counters: Arc::clone(&self.events),
+            health: Arc::clone(&self.health),
         }
     }
 
@@ -272,6 +276,36 @@ impl super::Lua {
     /// The counters, for the loader's `start` and `stop` failures.
     pub(super) fn event_counters(&self) -> &EventCounters {
         &self.events
+    }
+
+    /// Runs the `stop` hook of the script called `name` in both states,
+    /// without waiting (bn-30oe: health disabled it). Each revision stops at
+    /// most once, so the engine stop later does not run it again; a refusal
+    /// (a queue full, a state gone) is logged.
+    pub fn stop_script(&self, name: &str) {
+        let names = vec![name.to_owned()];
+        let counters = Arc::clone(&self.events);
+        let note = move |stopped: Stopped| {
+            counters.lifecycle(HookEvent::Stop, stopped.ran, &stopped.failed);
+        };
+        let on_hook = {
+            let note = note.clone();
+            Box::new(note) as loader::Answer<Stopped>
+        };
+        if self
+            .hook
+            .try_run(loader::stop_on_hook(Some(names.clone()), on_hook))
+            .is_err()
+        {
+            tracing::warn!(script = %name.escape_debug(), "the hook state did not take the stop hook of a disabled script");
+        }
+        if let Some(host) = &self.check
+            && host
+                .run(loader::stop_on_check(Some(names), Box::new(note)))
+                .is_err()
+        {
+            tracing::warn!(script = %name.escape_debug(), "the check state did not take the stop hook of a disabled script");
+        }
     }
 
     /// bn-2nel's step of [`super::Lua::stop`]: the `stop` hooks of every
@@ -424,6 +458,7 @@ impl LuaEvents {
             scope: ScopeSnapshot::new(teapot_core::scope::Scope::default()),
             noise: None,
             counters: Arc::default(),
+            health: Arc::new(Health::new(u32::MAX)),
         }
     }
 
@@ -452,6 +487,25 @@ impl LuaEvents {
     #[must_use]
     pub fn stats(&self) -> EventStats {
         self.counters.stats()
+    }
+
+    /// Counts a finished call of `event`: per event ([`EventCounters`]) and
+    /// per script ([`Health`], which also decides the disabling). One call
+    /// site for both, so the two never disagree.
+    fn observe(
+        &self,
+        event: HookEvent,
+        (generation, names): (teapot_lua::script::Generation, &[String]),
+        round_trip: Option<Duration>,
+        outcome: &HookOutcome,
+    ) {
+        self.counters.outcome(event, outcome);
+        self.health.observe(
+            &self.scripts,
+            (generation, event, names),
+            round_trip,
+            outcome,
+        );
     }
 
     fn snapshot(&self, mut flow: Flow) -> FlowSnapshot {
@@ -512,13 +566,19 @@ impl LuaEvents {
             facts.clone(),
             &[],
         );
-        let Ok(plan) = set
+        let Ok(mut plan) = set
             .table
             .plan_or_back(HookEvent::TlsConnect, self.snapshot(flow))
         else {
             return Vec::new();
         };
+        self.health.withhold(&set, &mut plan.hooks);
+        if plan.hooks.is_empty() {
+            return Vec::new();
+        }
         let names = script_names(&set, &plan.hooks);
+        let began = cx.now();
+        let generation = plan.generation;
         let reply = self
             .service
             .call(
@@ -531,7 +591,13 @@ impl LuaEvents {
                 },
             )
             .await;
-        self.counters.outcome(HookEvent::TlsConnect, &reply.outcome);
+        let took = Duration::from_nanos(cx.now().duration_since(began));
+        self.observe(
+            HookEvent::TlsConnect,
+            (generation, &names),
+            Some(took),
+            &reply.outcome,
+        );
         let (change, mut tags) = outcome_tags(reply.outcome, &names);
         tags.extend(change.tags);
         tags
@@ -544,13 +610,19 @@ impl LuaEvents {
             return;
         }
         let set = self.scripts.current();
-        let Ok(plan) = set
+        let Ok(mut plan) = set
             .table
             .plan_or_back(HookEvent::FlowError, self.snapshot(flow))
         else {
             return;
         };
-        let counters = Arc::clone(&self.counters);
+        self.health.withhold(&set, &mut plan.hooks);
+        if plan.hooks.is_empty() {
+            return;
+        }
+        let names = script_names(&set, &plan.hooks);
+        let generation = plan.generation;
+        let me = self.clone();
         self.service.notify(
             HookRequest {
                 generation: plan.generation,
@@ -562,7 +634,8 @@ impl LuaEvents {
                 if let HookOutcome::Failed { error, .. } = &outcome {
                     tracing::warn!(script = %error.script, %error, "a flow_error hook failed");
                 }
-                counters.outcome(HookEvent::FlowError, &outcome);
+                // No round trip: a notification is not waited for.
+                me.observe(HookEvent::FlowError, (generation, &names), None, &outcome);
             }),
         );
     }
@@ -613,10 +686,17 @@ impl WsHooks {
             response_body: BodyState::None,
             in_scope: self.in_scope,
         };
-        let Ok(plan) = set.table.plan_or_back(HookEvent::WebsocketMessage, snap) else {
+        let Ok(mut plan) = set.table.plan_or_back(HookEvent::WebsocketMessage, snap) else {
             return WsVerdict::forward(Vec::new());
         };
+        // A disabled script is sent nothing: frames pass byte for byte.
+        events.health.withhold(&set, &mut plan.hooks);
+        if plan.hooks.is_empty() {
+            return WsVerdict::forward(Vec::new());
+        }
         let names = script_names(&set, &plan.hooks);
+        let began = cx.now();
+        let generation = plan.generation;
         let reply = events
             .service
             .call(
@@ -629,9 +709,13 @@ impl WsHooks {
                 },
             )
             .await;
-        events
-            .counters
-            .outcome(HookEvent::WebsocketMessage, &reply.outcome);
+        let took = Duration::from_nanos(cx.now().duration_since(began));
+        events.observe(
+            HookEvent::WebsocketMessage,
+            (generation, &names),
+            Some(took),
+            &reply.outcome,
+        );
         let (change, mut tags) = outcome_tags(reply.outcome, &names);
         let by = change
             .action_by
