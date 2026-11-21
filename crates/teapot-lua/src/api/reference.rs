@@ -686,6 +686,7 @@ pub const REFERENCE: &[ApiEntry] = &[
     // bn-1vwh: t.sessions (and the M3 "later" row of t.sessions above goes).
 
     // bn-1jao: t.challenge.signature.
+    crate::api::challenge::REFERENCE,
 ];
 
 /// The entry named `name`.

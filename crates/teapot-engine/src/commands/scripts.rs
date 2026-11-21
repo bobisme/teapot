@@ -98,6 +98,7 @@ fn blank(id: &ScriptId, state: &str, generation: Option<u64>) -> ScriptRow {
         generation,
         hooks: Vec::new(),
         commands: Vec::new(),
+        signatures: Vec::new(),
         error: None,
         error_line: None,
         error_kind: None,
@@ -234,6 +235,13 @@ fn engine_row(entry: &ScriptEntry, generation: u64, health: &HealthReport) -> Sc
         .commands
         .iter()
         .map(|c| c.name.clone())
+        .collect();
+    // bn-1jao: the challenge signature ids it declared.
+    row.signatures = entry
+        .registrations
+        .signatures
+        .iter()
+        .map(|s| s.signature.id.clone())
         .collect();
     match &entry.status {
         ScriptStatus::Loaded => {}

@@ -713,6 +713,10 @@ pub enum EngineError {
     /// Section `challenge` is unusable (bn-175c).
     #[error(transparent)]
     ChallengeConfig(#[from] teapot_store::config::challenge::BadChallengeConfig),
+    /// `[challenge] signatures` cannot be built into a matcher (bn-1jao;
+    /// the config check refuses these first).
+    #[error("challenge signatures: {0}")]
+    ChallengeSignatures(String),
 }
 
 /// A resolver that knows no name, for tests that must not resolve. The
@@ -1225,6 +1229,18 @@ pub fn run(
 
     // bn-1jao: the scripts' challenge signatures reach the matcher after
     // each load (`crate::challenge::signatures`).
+    {
+        let config_signatures = config
+            .section::<teapot_store::config::challenge::Challenge>()
+            .map_or_else(|_| Vec::new(), |section| section.core_signatures());
+        if let Err(e) = engine_ctx
+            .lua
+            .bind_challenges(engine_ctx.challenges.clone(), config_signatures)
+        {
+            engine_ctx.lua.stop();
+            return Err(EngineError::ChallengeSignatures(e.to_string()));
+        }
+    }
 
     // bn-6keo: the script commands join the registry's dynamic layer (`crate::lua::commands`).
     // bn-3vtc: the first load of the scripts, once the above are in place (`crate::lua::loader`).

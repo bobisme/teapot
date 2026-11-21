@@ -266,6 +266,8 @@ pub fn prepare(
     let mut staged = HashMap::with_capacity(files.len());
     // bn-6keo: a command name belongs to the first script that registers it.
     let mut commands: HashMap<String, String> = HashMap::new();
+    // bn-1jao: so is a challenge signature id.
+    let mut signatures: HashMap<String, String> = HashMap::new();
     let answers = files
         .iter()
         .map(|file| {
@@ -280,6 +282,7 @@ pub fn prepare(
             }
             let instance = loaded?;
             claim_commands(&mut commands, &file.id.name, &instance.registrations)?;
+            claim_signatures(&mut signatures, &file.id.name, &instance.registrations)?;
             let registrations = instance.registrations.clone();
             staged.insert(file.id.name.clone(), instance);
             Ok(registrations)
@@ -454,6 +457,8 @@ pub fn decide(
                 outcomes.push(FileOutcome::Loaded(Registrations {
                     hooks: hooks.hooks,
                     commands: commands.commands,
+                    // bn-1jao: both states run the same top level.
+                    signatures: hooks.signatures,
                 }));
             }
             (Err(error), _) | (Ok(_), Err(error)) => {
@@ -538,6 +543,36 @@ fn claim_commands(
     }
     for c in &registrations.commands {
         taken.insert(c.name.clone(), script.to_owned());
+    }
+    Ok(())
+}
+
+/// bn-1jao: records `script`'s challenge signature ids in `taken`, or fails
+/// its load when another script of this load declared one of them first
+/// (a signature id is unique: no script shadows another's).
+fn claim_signatures(
+    taken: &mut HashMap<String, String>,
+    script: &str,
+    registrations: &Registrations,
+) -> Result<(), ScriptError> {
+    for s in &registrations.signatures {
+        if let Some(owner) = taken.get(&s.signature.id) {
+            let e = ScriptError::new(
+                script,
+                ErrorKind::Load,
+                format!(
+                    "t.challenge.signature: id `{}` is already a signature of script `{owner}`, which loads first; choose another id",
+                    s.signature.id
+                ),
+            );
+            return Err(match s.line {
+                Some(line) => e.at_line(line),
+                None => e,
+            });
+        }
+    }
+    for s in &registrations.signatures {
+        taken.insert(s.signature.id.clone(), script.to_owned());
     }
     Ok(())
 }
@@ -778,6 +813,7 @@ fn load_one(
     env.raw_set("require", require).map_err(|e| host(&e))?;
     on::begin(lua, name);
     crate::api::command::begin(lua, name);
+    crate::api::challenge::begin(lua, name);
     let ran = lua
         .load(file.text.as_slice())
         .set_name(format!("={name}"))
@@ -790,8 +826,11 @@ fn load_one(
     });
     // bn-6keo: the commands this script registered (`t.command`).
     let collected = crate::api::command::finish(lua);
+    // bn-1jao: and the challenge signatures (`t.challenge.signature`).
+    let signatures = crate::api::challenge::finish(lua);
     ran.map_err(|e| top_level_error(name, &e))?;
     let mut registrations = hooks.registrations();
+    registrations.signatures = signatures;
     registrations.commands = collected.iter().map(|c| c.reg.clone()).collect();
     let commands = collected
         .into_iter()

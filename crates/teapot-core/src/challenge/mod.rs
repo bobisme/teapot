@@ -615,9 +615,131 @@ pub fn bundled_signatures() -> Vec<Signature> {
     ]
 }
 
+/// The most signatures one source (the config file, or one script) adds
+/// (bn-1jao).
+pub const MAX_USER_PER_SOURCE: usize = 64;
+/// The longest id or vendor a user signature may have, in bytes: the vendor
+/// becomes the tag text `challenge:<vendor>` (bn-1jao).
+pub const MAX_USER_NAME: usize = 32;
+
+/// How many signatures all user sources together may add: what a
+/// [`Matcher`] holds beside the bundled table.
+#[must_use]
+pub fn max_user_total() -> usize {
+    MAX_SIGNATURES.saturating_sub(bundled_signatures().len())
+}
+
+/// Whether `id` is the id of a bundled signature.
+#[must_use]
+pub fn is_bundled_id(id: &str) -> bool {
+    bundled_signatures().iter().any(|s| s.id == id)
+}
+
+/// Why a signature from the config file or a script is refused. These are
+/// stricter than [`SignatureError`], because such signatures come from files
+/// people share (bn-1jao).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum UserSignatureError {
+    /// An id or vendor that is empty, over [`MAX_USER_NAME`] bytes, or has a
+    /// character outside lower-case letters, digits and `-`.
+    #[error(
+        "challenge signature {field} `{value}` must be 1 to {MAX_USER_NAME} bytes of a-z, 0-9 and `-` (it becomes the tag text `challenge:<vendor>`)"
+    )]
+    BadName {
+        /// `id` or `vendor`.
+        field: &'static str,
+        /// The offending text, escaped.
+        value: String,
+    },
+    /// A body pattern without a status set: every response of every status
+    /// would be held to read its body.
+    #[error(
+        "challenge signature `{0}` reads the body, so it needs `status`: without one every response would wait for its body, whatever its status"
+    )]
+    BodyNeedsStatus(String),
+    /// The core matcher refuses it (bad regex, size limit, header name,
+    /// `prefix_bytes`, a signature that matches everything...).
+    #[error(transparent)]
+    Core(#[from] SignatureError),
+}
+
+impl Signature {
+    /// The checks for a signature from a config file or a script, on top of
+    /// what [`Matcher::compile`] checks: names in the tag alphabet, a status
+    /// set for a body pattern, and the pattern compiled with the size limit.
+    ///
+    /// # Errors
+    ///
+    /// The first [`UserSignatureError`].
+    pub fn check_user(&self) -> Result<(), UserSignatureError> {
+        for (field, value) in [("id", &self.id), ("vendor", &self.vendor)] {
+            let ok = !value.is_empty()
+                && value.len() <= MAX_USER_NAME
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+            if !ok {
+                return Err(UserSignatureError::BadName {
+                    field,
+                    value: value.escape_default().take(80).collect(),
+                });
+            }
+        }
+        if self.body_prefix.is_some() && self.status.is_none() {
+            return Err(UserSignatureError::BodyNeedsStatus(self.id.clone()));
+        }
+        Matcher::compile(std::slice::from_ref(self))?;
+        Ok(())
+    }
+
+    /// True when this signature reads the body of every `200` response: it
+    /// is legal, but each such response is held up to `prefix-wait-ms`.
+    #[must_use]
+    pub fn holds_every_200(&self) -> bool {
+        self.body_prefix.is_some() && self.status.as_ref().is_some_and(|s| s.contains(&200))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_signatures_are_checked_harder_than_core_ones() {
+        let mut s = Signature {
+            id: "mine".into(),
+            vendor: "acme".into(),
+            status: Some([403].into()),
+            header: None,
+            body_prefix: Some("needle".into()),
+            prefix_bytes: 64,
+        };
+        assert_eq!(s.check_user(), Ok(()));
+        assert!(!s.holds_every_200());
+        s.status = Some([200, 403].into());
+        assert!(s.holds_every_200());
+        s.status = None;
+        assert!(matches!(
+            s.check_user(),
+            Err(UserSignatureError::BodyNeedsStatus(_))
+        ));
+        s.status = Some([403].into());
+        for bad in ["", "Upper", "a_b", "a.b", &"x".repeat(33)] {
+            s.vendor = bad.into();
+            assert!(
+                matches!(s.check_user(), Err(UserSignatureError::BadName { .. })),
+                "{bad}"
+            );
+        }
+        s.vendor = "acme".into();
+        s.body_prefix = Some("(".into());
+        assert!(matches!(s.check_user(), Err(UserSignatureError::Core(_))));
+        s.body_prefix = Some("a{1000}{1000}".into());
+        assert!(matches!(s.check_user(), Err(UserSignatureError::Core(_))));
+        assert!(is_bundled_id("cloudflare-mitigated"));
+        assert!(!is_bundled_id("mine"));
+        assert!(max_user_total() > MAX_USER_PER_SOURCE);
+    }
 
     fn base() -> Signature {
         Signature {

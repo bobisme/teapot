@@ -62,6 +62,7 @@ use teapot_store::project::ProjectDir;
 
 use super::trust::Verdict;
 use crate::capture::bus::{EngineEvent, EventBus};
+use crate::challenge::signatures;
 
 /// The longest one step of a load may take on a Lua thread (a hang guard:
 /// a top level that never returns; WORKER rule 11).
@@ -446,8 +447,10 @@ impl super::Lua {
         );
         let hook = self.answer(cx, hook).await;
         let check = self.answer(cx, check).await;
-        let hook = hook.unwrap_or_else(|| no_answer(&files, "hook"));
-        let check = check.unwrap_or_else(|| no_answer(&files, "check"));
+        let mut hook = hook.unwrap_or_else(|| no_answer(&files, "hook"));
+        let mut check = check.unwrap_or_else(|| no_answer(&files, "check"));
+        // bn-1jao: signature clashes fail the script's load (both states).
+        self.refuse_signature_clashes([&mut hook, &mut check], &files);
 
         // 3. Decide.
         // bn-240q: after a replacement no previous revision is kept.
@@ -493,6 +496,8 @@ impl super::Lua {
             digests,
         });
         self.scripts.swap(Arc::clone(&set));
+        // bn-1jao: the matcher without what the scripts that left declared.
+        self.sync_challenges(&set);
         // bn-30oe: new counters for the new set; a disabled script runs again
         // (bn-240q: not after a replacement, which keeps every record).
         self.count_anew(&set, keep_previous);
@@ -600,6 +605,44 @@ impl super::Lua {
 }
 
 impl super::Lua {
+    /// bn-1jao: binds the challenge matcher and the config's signatures, and
+    /// puts the bundled-plus-config matcher in force. Called once, before
+    /// the first load; every later change of the script set rebuilds the
+    /// matcher ([`Self::sync_challenges`]).
+    ///
+    /// # Errors
+    ///
+    /// [`signatures::BuildError`] when the config's signatures do not build.
+    pub fn bind_challenges(
+        &self,
+        challenges: crate::challenge::Challenges,
+        config: Vec<teapot_core::challenge::Signature>,
+    ) -> Result<(), signatures::BuildError> {
+        let binding = signatures::Binding::new(challenges, config)?;
+        let _ = self.challenge_signatures.set(binding);
+        Ok(())
+    }
+
+    /// bn-1jao: rebuilds the challenge matcher from the config and the
+    /// signatures of the scripts that run in `set`. A failure leaves the
+    /// previous matcher in force (logged). Nothing before `bind_challenges`.
+    fn sync_challenges(&self, set: &ScriptSet) {
+        if let Some(binding) = self.challenge_signatures.get() {
+            let _ = binding.rebuild(set);
+        }
+    }
+
+    /// bn-1jao: fails the scripts whose signatures clash with the config or
+    /// the total limit, in a state's answer.
+    fn refuse_signature_clashes(&self, answers: [&mut Prepared; 2], files: &[ScriptFile]) {
+        if let Some(binding) = self.challenge_signatures.get() {
+            let names: Vec<String> = files.iter().map(|f| f.id.name.clone()).collect();
+            for prepared in answers {
+                signatures::refuse_clashes(prepared, &names, binding.config());
+            }
+        }
+    }
+
     /// Stops the project scripts called `names` at once, without loading
     /// anything: a new generation of the running set without them, swapped
     /// in both states as a load is (the trust watcher, bn-2o5i: a running
@@ -693,6 +736,8 @@ impl super::Lua {
                 .collect(),
         });
         self.scripts.swap(Arc::clone(&set));
+        // bn-1jao: a disabled script's signatures leave the matcher.
+        self.sync_challenges(&set);
         // bn-30oe: the other scripts keep their counters in the new generation.
         self.health
             .carry(generation, set.running.iter().map(|id| id.name.as_str()));

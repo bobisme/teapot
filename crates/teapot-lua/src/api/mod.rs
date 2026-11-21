@@ -95,6 +95,7 @@ pub fn module(lua: &Lua, role: Role) -> mlua::Result<Table> {
     // bn-1vwh: t.sessions (and drop "sessions" from NOT_YET).
 
     // bn-1jao: t.challenge.signature (data only).
+    challenge::install(lua, &t, role)?;
     Ok(t)
 }
 
