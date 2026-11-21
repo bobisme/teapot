@@ -47,7 +47,7 @@ use crate::engine::EngineCtx;
 const CLIP: usize = 300;
 
 /// `text` fit for a message: control characters escaped, clipped.
-pub(super) fn esc(text: &str) -> String {
+pub(crate) fn esc(text: &str) -> String {
     let mut out = String::new();
     for c in text.chars().take(CLIP) {
         if c.is_control() {

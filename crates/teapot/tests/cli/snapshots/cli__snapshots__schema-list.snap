@@ -844,6 +844,14 @@ expression: pretty(&listing)
       "name": "macros.run",
       "streaming": false,
       "summary": "Run a macro's steps in order as a session"
+    },
+    {
+      "command": "macros verify",
+      "destructive": 2,
+      "effect": "mutating",
+      "name": "macros.verify",
+      "streaming": false,
+      "summary": "Run a macro twice and confirm it still works the second time"
     }
   ]
 }

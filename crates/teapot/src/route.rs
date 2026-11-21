@@ -577,6 +577,16 @@ pub fn invoke(
             look(backend, &mut call, preview, p)?;
         }
         if needs_yes {
+            // bn-1ocx: a command's own words about what it will do.
+            let will: Vec<String> = err
+                .advice()
+                .iter()
+                .filter(|a| a.kind == "will-do")
+                .map(|a| a.message.clone())
+                .collect();
+            if !will.is_empty() {
+                p.show(&will);
+            }
             if !p.yes_no(&format!("teapot {words} is destructive. Run it? [y/N] ")) {
                 return Err(err);
             }

@@ -21,7 +21,7 @@ Commands:
   intercept  off, on, queue, rules, status
   jobs       list, stop
   lua        eval
-  macros     check, create, list, record, remove, run, show, stop
+  macros     check, create, list, record, remove, run, show, stop, verify
   params     list
   pass       attach, check, detach, show
   projects   backup, init, list, remove, show, verify

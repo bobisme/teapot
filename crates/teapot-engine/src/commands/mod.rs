@@ -390,6 +390,7 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     // bn-3v8u: macros run.
     Registry::register::<teapot_api::commands::macros_run::MacrosRun>,
     // bn-1ocx: macros verify.
+    Registry::register::<teapot_api::commands::macros_verify::MacrosVerify>,
     // bn-32p3: crawl start|status|stop.
 ];
 

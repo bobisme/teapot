@@ -685,7 +685,10 @@ pub const TOPICS: &[Topic] = &[
                 "teapot macros run checkout --session alice --dry-run",
             ),
             // bn-1ocx: macros verify.
-
+            step(
+                "Run it twice and compare: what would break tomorrow, state-changing steps sent twice (needs --yes off a terminal); success writes the verified marker",
+                "teapot macros verify checkout --session alice --yes",
+            ),
             // bn-wyh7: flows replay --macro NAME --step N.
         ],
     },

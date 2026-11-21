@@ -113,6 +113,18 @@ pub trait Handler<C>: Command {
         ctx: &C,
         args: Self::Args,
     ) -> impl Future<Output = Result<Reply<Self::Output>, CommandError>> + Send;
+
+    /// What the confirmation of these arguments should tell the person
+    /// besides the command's name (bn-1ocx: `macros verify` names the
+    /// state-changing steps and says the macro "will run 2 times"). Asked
+    /// only when a level-2 call arrives without `--yes`; the text goes in
+    /// the `confirmation-required` error's message and in a `will-do` advice
+    /// that a prompt shows before the question. Reads, never changes
+    /// anything, never holds a credential value.
+    fn confirm_detail(ctx: &C, args: &Self::Args) -> Option<String> {
+        let _ = (ctx, args);
+        None
+    }
 }
 
 /// The handler of a [`Streaming`] command for a context type `C`.

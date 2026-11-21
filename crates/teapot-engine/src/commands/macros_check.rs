@@ -112,17 +112,17 @@ fn parse_flows(args: &MacrosCheckArgs) -> Result<Vec<FlowId>, CommandError> {
 
 /// One recorded flow, read: its request and response with bodies decoded
 /// and bounded.
-struct Loaded {
-    flow: Flow,
-    destination: Destination,
-    request_body: Vec<u8>,
-    response_body: Option<Vec<u8>>,
+pub(crate) struct Loaded {
+    pub(crate) flow: Flow,
+    pub(crate) destination: Destination,
+    pub(crate) request_body: Vec<u8>,
+    pub(crate) response_body: Option<Vec<u8>>,
     /// A body was longer than the read limit.
-    cut: bool,
+    pub(crate) cut: bool,
 }
 
 /// What reading one flow gave.
-enum Read {
+pub(crate) enum Read {
     Ok(Box<Loaded>),
     /// Not in the store, or not usable; why.
     Gone(String),
@@ -147,7 +147,8 @@ fn read_body(
     }
 }
 
-fn read_flow(reader: &FlowReader, id: FlowId) -> Result<Read, CommandError> {
+/// Also what `macros verify` (bn-1ocx) reads its runs' flows with.
+pub(crate) fn read_flow(reader: &FlowReader, id: FlowId) -> Result<Read, CommandError> {
     let Some(flow) = reader.get(id).map_err(query_error)? else {
         return Ok(Read::Gone(format!(
             "flow {} is not in the store (deleted or never there)",
@@ -261,19 +262,23 @@ fn plain_name(name: &str) -> &str {
 
 /// Whether the step's file already fills `u`'s location with a
 /// substitution.
-fn substituted(step: &Step, u: &Unexplained) -> bool {
+pub(crate) fn substituted(step: &Step, u: &Unexplained) -> bool {
+    substituted_at(step, u.location.as_str(), &u.name)
+}
+
+/// [`substituted`] for a location word (`json`) and a parameter name.
+pub(crate) fn substituted_at(step: &Step, location: &str, name: &str) -> bool {
     step.substitute.iter().any(|s| {
         let at = s.at.location().name();
-        let same_kind =
-            at == u.location.as_str() || (at == "json+" && u.location.as_str() == "json");
-        same_kind && s.at.path().eq_ignore_ascii_case(plain_name(&u.name))
+        let same_kind = at == location || (at == "json+" && location == "json");
+        same_kind && s.at.path().eq_ignore_ascii_case(plain_name(name))
     })
 }
 
 /// Whether the file still writes the value itself in the step's request: a
 /// value a reference or a substitution replaced is dealt with; one left
 /// literal is sent as recorded and goes stale.
-fn written_literally(step: &Step, value: &str) -> bool {
+pub(crate) fn written_literally(step: &Step, value: &str) -> bool {
     let text = literal_text(step);
     contains(&text, value.as_bytes()) || contains(&text, percent_encode(value).as_bytes())
 }
