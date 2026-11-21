@@ -9,4 +9,1163 @@
 //! refused on load. `verified.digest` is over the canonical TOML. Files are
 //! read and written by `teapot_store::macros` (core touches no files).
 //!
+//! # Hostile input
+//!
+//! A macro file can come from someone else (a cloned repository's
+//! `.teapot/macros/`). Core never panics on any [`Macro`] that deserialised,
+//! and [`Macro::validate`] bounds every count and size:
+//!
+//! | Bound | Value |
+//! |---|---|
+//! | bytes in one file (checked by the store before parsing) | [`MAX_FILE_BYTES`] (1 MiB) |
+//! | steps | [`MAX_STEPS`] (64) |
+//! | headers per step | [`MAX_HEADERS`] (128) |
+//! | bytes of a URL | [`MAX_URL_BYTES`] (16 KiB) |
+//! | bytes of a header value | [`MAX_HEADER_VALUE_BYTES`] (16 KiB) |
+//! | bytes of a body (text, or base64 decoded) | [`MAX_BODY_BYTES`] (512 KiB) |
+//! | extract rules per step | [`MAX_EXTRACTS`] (32) |
+//! | substitutions per step | [`MAX_SUBSTITUTES`] (64) |
+//! | variables one `compute` sets | [`MAX_SETS`] (16) |
+//! | bytes of an extract expression | [`MAX_EXPR_BYTES`] (1 KiB) |
+//! | bracket depth of a CSS selector | [`MAX_SELECTOR_DEPTH`] (16) |
+//! | compiled size of a regular expression | [`MAX_REGEX_SIZE`] (1 MiB) |
+//! | references per template, bytes per reference, template depth | [`template::MAX_REFERENCES`] (256), [`template::MAX_REFERENCE_BYTES`] (256), 1 (references never nest) |
+//! | bytes of a rendered template | [`template::MAX_RENDERED_BYTES`] (4 MiB) |
+//!
+//! References are defined in one place, [`template`]. A variable reference
+//! to a variable no earlier step defines is refused by [`Macro::validate`];
+//! a secret reference is checked against `project.db` by `macros check`
+//! ([`Macro::secret_references`]); nothing ever renders as an empty string
+//! because it is missing ([`template::RenderError::Missing`]).
+//!
+//! # The file
+//!
+//! ```toml
+//! format = 1
+//!
+//! [[steps]]
+//! state_changing = true
+//!
+//! [steps.request]
+//! method = "POST"
+//! url = "https://shop.test/login"
+//! headers = [
+//!     ["Content-Type", "application/x-www-form-urlencoded"],
+//! ]
+//! body = { text = "user=alice&password={{secret:alice.password}}" }
+//!
+//! [[steps.extract]]
+//! name = "csrf"
+//! from = "css_selector"
+//! expr = "input[name=csrf]"
+//!
+//! [[steps]]
+//! state_changing = true
+//!
+//! [steps.request]
+//! method = "POST"
+//! url = "https://shop.test/cart"
+//! headers = [
+//!     ["Cookie", "sid={{session.cookie.sid}}"],
+//! ]
+//! body = { text = "item=7&qty=1" }
+//!
+//! [[steps.substitute]]
+//! at = "form:csrf"
+//! value = "{{csrf}}"
+//! ```
+//!
+//! The macro's name is its file's name (`checkout.toml` is `checkout`), so
+//! [`Macro::name`] is not in the file. `[verified]` (`digest`, `at`) is
+//! written by `macros verify`; the store clears it when the digest does not
+//! match the macro as loaded. The digest is a check that the macro did not
+//! change, not a signature: a file from someone else can claim it.
+//!
+//! # Run-time contract (for the runner and correlation)
+//!
+//! Per step, in order: `compute` runs (its command gets the variables so
+//! far and must return a value for every name in `sets`); the request's URL,
+//! header values and text body are rendered ([`StepRequest::render`]); each
+//! substitution is rendered and applied as an edit ([`Sub::to_edit`]); the
+//! request is sent; each extract rule reads the response and sets its
+//! variable. An extract that finds nothing is an error that stops the run.
+//! What each [`ExtractFrom`] reads is documented on it.
+//!
 //! Owner: bn-3k9g (M4, notes/m4-layout.md).
+
+pub mod template;
+
+use std::collections::BTreeSet;
+use std::fmt;
+
+use base64::Engine as _;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+
+use crate::edit::json_path::{self, JsonPath};
+use crate::edit::parse::{check_cookie, check_header_value, check_path, parse_set};
+use crate::edit::{Edit, Location, NoSources};
+pub use template::{
+    Piece, Reference, RenderError, Resolve, Template, TemplateError, TemplateErrorKind, escape,
+};
+
+/// The file format version this code reads and writes.
+pub const FORMAT: u32 = 1;
+
+/// Most bytes in one macro file.
+pub const MAX_FILE_BYTES: usize = 1024 * 1024;
+
+/// Most steps in one macro.
+pub const MAX_STEPS: usize = 64;
+
+/// Most headers in one step's request.
+pub const MAX_HEADERS: usize = 128;
+
+/// Most bytes in a URL template.
+pub const MAX_URL_BYTES: usize = 16 * 1024;
+
+/// Most bytes in one header value template.
+pub const MAX_HEADER_VALUE_BYTES: usize = 16 * 1024;
+
+/// Most bytes in a body (the text, or the decoded base64).
+pub const MAX_BODY_BYTES: usize = 512 * 1024;
+
+/// Most extract rules in one step.
+pub const MAX_EXTRACTS: usize = 32;
+
+/// Most substitutions in one step.
+pub const MAX_SUBSTITUTES: usize = 64;
+
+/// Most variables one `compute` sets.
+pub const MAX_SETS: usize = 16;
+
+/// Most bytes in an extract expression.
+pub const MAX_EXPR_BYTES: usize = 1024;
+
+/// Deepest nesting of `(` and `[` in a CSS selector.
+pub const MAX_SELECTOR_DEPTH: usize = 16;
+
+/// Largest compiled regular expression.
+pub const MAX_REGEX_SIZE: usize = 1024 * 1024;
+
+/// Longest method.
+pub const MAX_METHOD_BYTES: usize = 32;
+
+/// Longest macro name.
+pub const MAX_MACRO_NAME: usize = 64;
+
+/// Longest compute command name (as `t.command`).
+pub const MAX_COMMAND_NAME: usize = 64;
+
+/// The digest algorithm prefix of [`Verified::digest`].
+pub const DIGEST_PREFIX: &str = "blake3:";
+
+/// A macro.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Macro {
+    /// The name: the file's name without `.toml`; not written in the file.
+    #[serde(skip)]
+    pub name: String,
+    /// The file format version: [`FORMAT`].
+    pub format: u32,
+    /// The steps, in order.
+    pub steps: Vec<Step>,
+    /// Set by `macros verify`; cleared when the macro changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified: Option<Verified>,
+}
+
+/// When and over what a macro was verified.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Verified {
+    /// `blake3:` and 64 lowercase hex digits: the digest of the canonical
+    /// TOML of the macro without `[verified]`.
+    pub digest: String,
+    /// When.
+    #[serde(with = "time::serde::rfc3339")]
+    #[schemars(with = "String", extend("format" = "date-time"))]
+    pub at: OffsetDateTime,
+}
+
+/// One step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Step {
+    /// True when sending this step changes state on the target (an order,
+    /// a message). Required: a hand-written step says so either way.
+    pub state_changing: bool,
+    /// A Lua-defined command that computes values the rules cannot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute: Option<Compute>,
+    /// The request.
+    pub request: StepRequest,
+    /// Values read from this step's response.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extract: Vec<Extract>,
+    /// Values put into this step's request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub substitute: Vec<Sub>,
+}
+
+/// A step's request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StepRequest {
+    /// The method.
+    pub method: String,
+    /// The absolute URL; its scheme and authority are literal.
+    pub url: Template,
+    /// The headers, in order, duplicates kept: `[name, value]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<HeaderLine>,
+    /// The body; absent is empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<Body>,
+}
+
+/// One header: `[name, value]`; the value is a template.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HeaderLine(pub String, pub Template);
+
+/// A body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Body {
+    /// UTF-8 text, a template.
+    Text(Template),
+    /// Bytes, standard base64 with padding; no references.
+    Base64(String),
+}
+
+/// A value read from a step's response into a variable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Extract {
+    /// The variable it sets.
+    pub name: String,
+    /// Where it reads.
+    pub from: ExtractFrom,
+    /// What it reads there (see [`ExtractFrom`]).
+    pub expr: String,
+}
+
+/// Where an extract rule reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtractFrom {
+    /// `expr` is a cookie name: the value of the last `Set-Cookie` of that
+    /// name in the response.
+    SetCookie,
+    /// `expr` is a header name: the value of the first response header of
+    /// that name.
+    Header,
+    /// `expr` is an RFC 6901 JSON pointer into the decoded body: a string
+    /// as its text, anything else as its JSON text.
+    JsonPointer,
+    /// `expr` is a CSS selector over the HTML body (through `crate::html`):
+    /// the first match's `value` attribute, else its `content` attribute,
+    /// else its text.
+    CssSelector,
+    /// `expr` is a regular expression over the decoded body text: capture
+    /// group 1 of the first match if the pattern has a group, else the
+    /// whole match.
+    Regex,
+}
+
+impl ExtractFrom {
+    /// The name in the file.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::SetCookie => "set_cookie",
+            Self::Header => "header",
+            Self::JsonPointer => "json_pointer",
+            Self::CssSelector => "css_selector",
+            Self::Regex => "regex",
+        }
+    }
+}
+
+/// A value put into a step's request before it is sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Sub {
+    /// Where, in the edit language without `=value`: `json:a.b`, `json+:a`,
+    /// `form:name`, `query:name`, `cookie:name`, `header:Name`, `path:`.
+    pub at: SubAt,
+    /// The value, a template (usually `{{var}}`).
+    pub value: Template,
+}
+
+/// A substitution's location, checked against the edit language.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubAt {
+    text: String,
+    location: Location,
+}
+
+/// A Lua-defined command that computes variables (plan 9.8, M4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Compute {
+    /// The command, as `t.command` names it (`orders.sign`).
+    pub command: String,
+    /// The variables it sets; each must be returned by the command.
+    pub sets: Vec<String>,
+}
+
+/// Where in a macro something is: a step (1-based) and a field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Site {
+    /// The step, from 1; `None` for the macro as a whole.
+    pub step: Option<usize>,
+    /// The field (`url`, `header Authorization`, `body`, ...), escaped.
+    pub field: String,
+}
+
+impl Site {
+    fn new(step: usize, field: impl Into<String>) -> Self {
+        Self {
+            step: Some(step + 1),
+            field: field.into(),
+        }
+    }
+
+    fn whole(field: &str) -> Self {
+        Self {
+            step: None,
+            field: field.to_owned(),
+        }
+    }
+
+    /// `header <name>`, the name escaped and clipped.
+    #[must_use]
+    pub fn header(step: usize, name: &str) -> Self {
+        Self::new(step, format!("header {}", template::clip(name)))
+    }
+}
+
+impl fmt::Display for Site {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.step {
+            Some(step) => write!(f, "step {step}, {}", self.field),
+            None => f.write_str(&self.field),
+        }
+    }
+}
+
+/// A macro that breaks a rule of the model.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{site}: {kind}")]
+pub struct Problem {
+    /// Where.
+    pub site: Site,
+    /// What.
+    pub kind: ProblemKind,
+}
+
+/// What rule a macro breaks.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ProblemKind {
+    /// A format this code does not read.
+    #[error("format {0} is not known; this teapot reads format {FORMAT}")]
+    Format(u32),
+    /// No steps.
+    #[error("a macro needs at least one step ([[steps]])")]
+    NoSteps,
+    /// Over a count bound.
+    #[error("more than {limit} {what}")]
+    TooMany {
+        /// What is counted.
+        what: &'static str,
+        /// The bound.
+        limit: usize,
+    },
+    /// Over a size bound.
+    #[error("longer than {limit} bytes")]
+    TooLong {
+        /// The bound.
+        limit: usize,
+    },
+    /// A name breaks its rule.
+    #[error("bad name `{name}`: {rule}")]
+    BadName {
+        /// The name, clipped and escaped.
+        name: String,
+        /// The rule.
+        rule: &'static str,
+    },
+    /// A byte that the field may not hold (a control byte, a space).
+    #[error("byte 0x{byte:02x} is not allowed here")]
+    BadByte {
+        /// The byte.
+        byte: u8,
+    },
+    /// The URL is not an absolute http(s) URL with a literal authority.
+    #[error(
+        "the URL must be absolute (`http://` or `https://`) and its scheme and host must be written out, not referenced (references may follow the first `/`, `?` or `#`)"
+    )]
+    Url,
+    /// The base64 body does not decode.
+    #[error("the base64 body does not decode: {0}")]
+    Base64(String),
+    /// A variable used before any step defines it.
+    #[error("{reference} is not defined before this step; {hint}")]
+    Undefined {
+        /// The reference.
+        reference: String,
+        /// Where it could come from.
+        hint: &'static str,
+    },
+    /// An extract expression that does not fit its kind.
+    #[error("bad {from} expression: {why}")]
+    Expr {
+        /// The kind.
+        from: &'static str,
+        /// Why.
+        why: String,
+    },
+    /// `verified.digest` is malformed.
+    #[error("the digest must be `blake3:` and 64 lowercase hex digits")]
+    Digest,
+}
+
+/// Why a substitution could not become an edit at run time. Never holds
+/// the value.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SubError {
+    /// The value is not UTF-8 and the location needs text.
+    #[error("the value for {at} is not UTF-8")]
+    NotText {
+        /// The location.
+        at: String,
+    },
+    /// The value has a byte the location cannot hold.
+    #[error("the value for {at} cannot be written there: {what}")]
+    Unwritable {
+        /// The location.
+        at: String,
+        /// The rule it breaks.
+        what: &'static str,
+    },
+}
+
+impl Macro {
+    /// A macro of `steps`, unverified.
+    #[must_use]
+    pub fn new(name: impl Into<String>, steps: Vec<Step>) -> Self {
+        Self {
+            name: name.into(),
+            format: FORMAT,
+            steps,
+            verified: None,
+        }
+    }
+
+    /// Checks every rule of the model that needs no other data: format,
+    /// bounds, names, URLs, extract expressions, and that each variable is
+    /// defined before the step that uses it. Never panics.
+    ///
+    /// # Errors
+    ///
+    /// The first [`Problem`], with its step and field.
+    pub fn validate(&self) -> Result<(), Problem> {
+        if self.format != FORMAT {
+            return Err(Problem {
+                site: Site::whole("format"),
+                kind: ProblemKind::Format(self.format),
+            });
+        }
+        if self.steps.is_empty() {
+            return Err(Problem {
+                site: Site::whole("steps"),
+                kind: ProblemKind::NoSteps,
+            });
+        }
+        if self.steps.len() > MAX_STEPS {
+            return Err(Problem {
+                site: Site::whole("steps"),
+                kind: ProblemKind::TooMany {
+                    what: "steps",
+                    limit: MAX_STEPS,
+                },
+            });
+        }
+        if let Some(v) = &self.verified
+            && !is_digest(&v.digest)
+        {
+            return Err(Problem {
+                site: Site::whole("verified.digest"),
+                kind: ProblemKind::Digest,
+            });
+        }
+        let mut defined: BTreeSet<&str> = BTreeSet::new();
+        for (i, step) in self.steps.iter().enumerate() {
+            validate_step(i, step, &mut defined)?;
+        }
+        Ok(())
+    }
+
+    /// Every reference in the macro, with where it is.
+    #[must_use]
+    pub fn references(&self) -> Vec<(Site, &Reference)> {
+        let mut out = Vec::new();
+        for (i, step) in self.steps.iter().enumerate() {
+            for (site, t) in step.templates(i) {
+                for r in t.references() {
+                    out.push((site.clone(), r));
+                }
+            }
+        }
+        out
+    }
+
+    /// The distinct `(session, name)` pairs of `{{secret:...}}` references:
+    /// what `macros check` looks up in `session_secrets`.
+    #[must_use]
+    pub fn secret_references(&self) -> BTreeSet<(&str, &str)> {
+        self.references()
+            .into_iter()
+            .filter_map(|(_, r)| match r {
+                Reference::Secret { session, name } => Some((session.as_str(), name.as_str())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The steps (from 1) marked `state_changing`.
+    #[must_use]
+    pub fn state_changing_steps(&self) -> Vec<usize> {
+        self.steps
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.state_changing)
+            .map(|(i, _)| i + 1)
+            .collect()
+    }
+}
+
+impl Step {
+    /// Every template of the step with its site, in file order.
+    #[must_use]
+    pub fn templates(&self, index: usize) -> Vec<(Site, &Template)> {
+        let mut out = vec![(Site::new(index, "url"), &self.request.url)];
+        for HeaderLine(name, value) in &self.request.headers {
+            out.push((Site::header(index, name), value));
+        }
+        if let Some(Body::Text(t)) = &self.request.body {
+            out.push((Site::new(index, "body"), t));
+        }
+        for sub in &self.substitute {
+            out.push((
+                Site::new(
+                    index,
+                    format!("substitute {}", template::clip(sub.at.as_str())),
+                ),
+                &sub.value,
+            ));
+        }
+        out
+    }
+}
+
+fn validate_step<'a>(
+    i: usize,
+    step: &'a Step,
+    defined: &mut BTreeSet<&'a str>,
+) -> Result<(), Problem> {
+    let at = |field: &str, kind| Problem {
+        site: Site::new(i, field),
+        kind,
+    };
+    validate_request(i, &step.request)?;
+    // Compute: its variables are defined for this step on.
+    if let Some(c) = &step.compute {
+        if !is_command_name(&c.command) {
+            return Err(at(
+                "compute.command",
+                ProblemKind::BadName {
+                    name: template::clip(&c.command),
+                    rule: "dotted lowercase words such as `orders.sign` (letters, digits and `-`, each word starting with a letter; at most 4 words and 64 characters)",
+                },
+            ));
+        }
+        if c.sets.is_empty() || c.sets.len() > MAX_SETS {
+            return Err(at(
+                "compute.sets",
+                ProblemKind::TooMany {
+                    what: "variables (and at least one)",
+                    limit: MAX_SETS,
+                },
+            ));
+        }
+        for name in &c.sets {
+            template::check_var(name).map_err(|k| at("compute.sets", var_problem(k)))?;
+            defined.insert(name);
+        }
+    }
+    // Substitutions.
+    if step.substitute.len() > MAX_SUBSTITUTES {
+        return Err(at(
+            "substitute",
+            ProblemKind::TooMany {
+                what: "substitutions",
+                limit: MAX_SUBSTITUTES,
+            },
+        ));
+    }
+    // Every variable reference is defined by now.
+    for (site, t) in step.templates(i) {
+        for r in t.references() {
+            if let Reference::Var(name) = r
+                && !defined.contains(name.as_str())
+            {
+                return Err(Problem {
+                    site,
+                    kind: ProblemKind::Undefined {
+                        reference: r.to_string(),
+                        hint: "a variable is set by an earlier step's [[steps.extract]] or by this or an earlier step's compute.sets",
+                    },
+                });
+            }
+        }
+    }
+    // Extract: defined for the steps after this one.
+    if step.extract.len() > MAX_EXTRACTS {
+        return Err(at(
+            "extract",
+            ProblemKind::TooMany {
+                what: "extract rules",
+                limit: MAX_EXTRACTS,
+            },
+        ));
+    }
+    for e in &step.extract {
+        let site = || Site::new(i, format!("extract {}", template::clip(&e.name)));
+        template::check_var(&e.name).map_err(|k| Problem {
+            site: site(),
+            kind: var_problem(k),
+        })?;
+        check_expr(e.from, &e.expr).map_err(|why| Problem {
+            site: site(),
+            kind: ProblemKind::Expr {
+                from: e.from.name(),
+                why,
+            },
+        })?;
+    }
+    for e in &step.extract {
+        defined.insert(&e.name);
+    }
+    Ok(())
+}
+
+/// The method, URL, headers and body of step `i`.
+fn validate_request(i: usize, req: &StepRequest) -> Result<(), Problem> {
+    let at = |field: &str, kind| Problem {
+        site: Site::new(i, field),
+        kind,
+    };
+    // Method.
+    if req.method.is_empty()
+        || req.method.len() > MAX_METHOD_BYTES
+        || !req.method.bytes().all(template::is_tchar)
+    {
+        return Err(at(
+            "method",
+            ProblemKind::BadName {
+                name: template::clip(&req.method),
+                rule: "an HTTP token of 1 to 32 bytes",
+            },
+        ));
+    }
+    // URL.
+    if req.url.as_str().len() > MAX_URL_BYTES {
+        return Err(at(
+            "url",
+            ProblemKind::TooLong {
+                limit: MAX_URL_BYTES,
+            },
+        ));
+    }
+    if let Some(byte) = first_bad_byte(&req.url.literal_text(), true) {
+        return Err(at("url", ProblemKind::BadByte { byte }));
+    }
+    if !literal_authority(&req.url) {
+        return Err(at("url", ProblemKind::Url));
+    }
+    // Headers.
+    if req.headers.len() > MAX_HEADERS {
+        return Err(at(
+            "headers",
+            ProblemKind::TooMany {
+                what: "headers",
+                limit: MAX_HEADERS,
+            },
+        ));
+    }
+    for HeaderLine(name, value) in &req.headers {
+        let site = || Site::header(i, name);
+        if name.is_empty() || name.len() > 128 || !name.bytes().all(template::is_tchar) {
+            return Err(Problem {
+                site: site(),
+                kind: ProblemKind::BadName {
+                    name: template::clip(name),
+                    rule: "an HTTP token of 1 to 128 bytes",
+                },
+            });
+        }
+        if value.as_str().len() > MAX_HEADER_VALUE_BYTES {
+            return Err(Problem {
+                site: site(),
+                kind: ProblemKind::TooLong {
+                    limit: MAX_HEADER_VALUE_BYTES,
+                },
+            });
+        }
+        if let Some(byte) = first_bad_byte(&value.literal_text(), false) {
+            return Err(Problem {
+                site: site(),
+                kind: ProblemKind::BadByte { byte },
+            });
+        }
+    }
+    // Body.
+    match &req.body {
+        Some(Body::Text(t)) if t.as_str().len() > MAX_BODY_BYTES => {
+            return Err(at(
+                "body",
+                ProblemKind::TooLong {
+                    limit: MAX_BODY_BYTES,
+                },
+            ));
+        }
+        Some(Body::Base64(b)) => {
+            decode_base64(b).map_err(|kind| at("body", kind))?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn var_problem(kind: TemplateErrorKind) -> ProblemKind {
+    match kind {
+        TemplateErrorKind::BadName { name, rule, .. } => ProblemKind::BadName { name, rule },
+        other => ProblemKind::Expr {
+            from: "name",
+            why: other.to_string(),
+        },
+    }
+}
+
+/// The first byte not allowed in a literal part: control bytes (but tab in
+/// a header value), and in a URL also space.
+fn first_bad_byte(text: &str, url: bool) -> Option<u8> {
+    text.bytes()
+        .find(|&b| (b < 0x20 && (url || b != b'\t')) || b == 0x7f || (url && b == b' '))
+}
+
+/// The URL's scheme and authority are literal: the first piece is literal,
+/// starts with `http://` or `https://` and holds the whole authority.
+fn literal_authority(url: &Template) -> bool {
+    let first = match url.pieces().first() {
+        Some(Piece::Literal(s)) => s.as_str(),
+        _ => return false,
+    };
+    let rest = if let Some(r) = first.strip_prefix("https://") {
+        r
+    } else if let Some(r) = first.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    let only_piece = url.pieces().len() == 1;
+    match rest.find(['/', '?', '#']) {
+        Some(0) => false,
+        Some(_) => true,
+        None => only_piece && !rest.is_empty(),
+    }
+}
+
+fn is_digest(d: &str) -> bool {
+    d.strip_prefix(DIGEST_PREFIX).is_some_and(|hex| {
+        hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// A compute command name, by the rule of `t.command`
+/// (`teapot_lua::api::command::bad_name`): dotted kebab words.
+fn is_command_name(name: &str) -> bool {
+    let word = |s: &str| {
+        !s.is_empty()
+            && !s.ends_with('-')
+            && !s.contains("--")
+            && s.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    name.len() <= MAX_COMMAND_NAME && name.split('.').count() <= 4 && name.split('.').all(word)
+}
+
+/// Decodes a base64 body, bounded.
+///
+/// # Errors
+///
+/// [`ProblemKind::TooLong`] or [`ProblemKind::Base64`].
+pub fn decode_base64(text: &str) -> Result<Vec<u8>, ProblemKind> {
+    if text.len() > MAX_BODY_BYTES.div_ceil(3) * 4 {
+        return Err(ProblemKind::TooLong {
+            limit: MAX_BODY_BYTES,
+        });
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(text)
+        .map_err(|e| ProblemKind::Base64(e.to_string()))
+}
+
+/// Checks an extract expression for its kind.
+fn check_expr(from: ExtractFrom, expr: &str) -> Result<(), String> {
+    if expr.len() > MAX_EXPR_BYTES {
+        return Err(format!("longer than {MAX_EXPR_BYTES} bytes"));
+    }
+    match from {
+        ExtractFrom::SetCookie | ExtractFrom::Header => {
+            if expr.is_empty() || expr.len() > 128 || !expr.bytes().all(template::is_tchar) {
+                return Err("must be a cookie or header name (an HTTP token)".to_owned());
+            }
+        }
+        ExtractFrom::JsonPointer => {
+            if !(expr.is_empty() || expr.starts_with('/')) {
+                return Err("a JSON pointer is empty or starts with `/` (RFC 6901)".to_owned());
+            }
+            let b = expr.as_bytes();
+            for (n, &c) in b.iter().enumerate() {
+                if c == b'~' && !matches!(b.get(n + 1), Some(b'0' | b'1')) {
+                    return Err("`~` must be followed by `0` or `1` (RFC 6901)".to_owned());
+                }
+            }
+        }
+        ExtractFrom::CssSelector => {
+            let mut depth = 0_usize;
+            for c in expr.bytes() {
+                match c {
+                    b'(' | b'[' => {
+                        depth += 1;
+                        if depth > MAX_SELECTOR_DEPTH {
+                            return Err(format!(
+                                "nested deeper than {MAX_SELECTOR_DEPTH} brackets"
+                            ));
+                        }
+                    }
+                    b')' | b']' => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            scraper::Selector::parse(expr)
+                .map_err(|e| format!("not a CSS selector: {}", template::clip(&e.to_string())))?;
+        }
+        ExtractFrom::Regex => {
+            regex::RegexBuilder::new(expr)
+                .size_limit(MAX_REGEX_SIZE)
+                .dfa_size_limit(MAX_REGEX_SIZE)
+                .build()
+                .map_err(|e| match e {
+                    regex::Error::CompiledTooBig(_) => {
+                        format!("compiles to more than {MAX_REGEX_SIZE} bytes")
+                    }
+                    other => format!("not a regular expression: {}", first_line(&other)),
+                })?;
+        }
+    }
+    Ok(())
+}
+
+fn first_line(e: &regex::Error) -> String {
+    let text = e.to_string();
+    template::clip(text.lines().last().unwrap_or_default().trim())
+}
+
+impl SubAt {
+    /// Parses a location: `<location>:<path>` of the edit language, one of
+    /// `json`, `json+`, `form`, `query`, `cookie`, `header` (with a path or
+    /// name), or `path:` (the whole path).
+    ///
+    /// # Errors
+    ///
+    /// Why it is refused.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let refuse = |why: &str| {
+            Err(format!(
+                "bad substitution location `{}`: {why}",
+                template::clip(text)
+            ))
+        };
+        let Some((name, rest)) = text.split_once(':') else {
+            return refuse(
+                "write `json:<path>`, `json+:<path>`, `form:<name>`, `query:<name>`, `cookie:<name>`, `header:<Name>` or `path:`",
+            );
+        };
+        let Some(location) = Location::from_name(name) else {
+            return refuse("unknown location");
+        };
+        let probe = match location {
+            Location::Path if rest.is_empty() => "path:=/x".to_owned(),
+            Location::Path => return refuse("`path:` takes no path (it sets the whole path)"),
+            Location::Json
+            | Location::JsonAdd
+            | Location::Form
+            | Location::Query
+            | Location::Cookie
+            | Location::Header => {
+                let json = matches!(location, Location::Json | Location::JsonAdd);
+                if rest.is_empty() || (!json && rest.contains('=')) {
+                    return refuse("needs a name or path after the colon, with no `=`");
+                }
+                format!("{text}=x")
+            }
+            _ => return refuse("a substitution sets a value; it cannot remove or set the method"),
+        };
+        parse_set(&probe, &mut NoSources).map_err(|e| {
+            format!(
+                "bad substitution location `{}`: {}",
+                template::clip(text),
+                e.kind
+            )
+        })?;
+        Ok(Self {
+            text: text.to_owned(),
+            location,
+        })
+    }
+
+    /// The text as written.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// The edit-language location.
+    #[must_use]
+    pub const fn location(&self) -> Location {
+        self.location
+    }
+
+    /// The name or path after the colon.
+    #[must_use]
+    pub fn path(&self) -> &str {
+        self.text.split_once(':').map_or("", |(_, p)| p)
+    }
+}
+
+impl Serialize for SubAt {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.text)
+    }
+}
+
+impl<'de> Deserialize<'de> for SubAt {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(d)?;
+        Self::parse(&text).map_err(serde::de::Error::custom)
+    }
+}
+
+impl JsonSchema for SubAt {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "SubAt".into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        String::json_schema(generator)
+    }
+}
+
+impl Sub {
+    /// The edit that puts the rendered `value` at this location.
+    ///
+    /// For `json:` and `json+:` the value is a JSON string, unless `body`
+    /// (the request body the edit applies to) has a number or boolean at
+    /// that path and the value is one too: then the type is kept.
+    ///
+    /// # Errors
+    ///
+    /// [`SubError`] when the value cannot be written there; it never holds
+    /// the value.
+    pub fn to_edit(&self, value: &[u8], body: Option<&[u8]>) -> Result<Edit, SubError> {
+        let at = || template::clip(self.at.as_str());
+        let text = || std::str::from_utf8(value).map_err(|_| SubError::NotText { at: at() });
+        let unwritable = |what| SubError::Unwritable { at: at(), what };
+        let name = self.at.path().to_owned();
+        Ok(match self.at.location {
+            Location::Json | Location::JsonAdd => {
+                let path =
+                    JsonPath::parse(self.at.path()).map_err(|_| unwritable("a JSON path"))?;
+                let text = text()?;
+                let keep_type = body.and_then(|doc| {
+                    let span = json_path::locate(doc, &path).ok()?;
+                    let old: serde_json::Value =
+                        serde_json::from_slice(doc.get(span.start..span.end)?).ok()?;
+                    let new: serde_json::Value = serde_json::from_str(text).ok()?;
+                    let same = (old.is_number() && new.is_number())
+                        || (old.is_boolean() && new.is_boolean());
+                    same.then_some(new)
+                });
+                let value = keep_type.unwrap_or_else(|| serde_json::Value::String(text.to_owned()));
+                if self.at.location == Location::Json {
+                    Edit::Json { path, value }
+                } else {
+                    Edit::JsonAdd { path, value }
+                }
+            }
+            Location::Form => Edit::Form {
+                name,
+                value: text()?.to_owned(),
+            },
+            Location::Query => Edit::Query {
+                name,
+                value: text()?.to_owned(),
+            },
+            Location::Cookie => {
+                let value = text()?;
+                check_cookie(&name, value).map_err(|_| unwritable("a cookie value"))?;
+                Edit::Cookie {
+                    name,
+                    value: value.to_owned(),
+                }
+            }
+            Location::Path => {
+                let value = text()?;
+                check_path(value).map_err(|_| unwritable("a path"))?;
+                Edit::Path {
+                    value: value.to_owned(),
+                }
+            }
+            _ => {
+                let value = text()?;
+                check_header_value(value).map_err(|_| unwritable("a header value"))?;
+                Edit::Header {
+                    name,
+                    value: Some(value.to_owned()),
+                }
+            }
+        })
+    }
+}
+
+/// A step's request with every reference resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedRequest {
+    /// The method.
+    pub method: String,
+    /// The absolute URL.
+    pub url: Vec<u8>,
+    /// The headers, in order.
+    pub headers: Vec<(String, Vec<u8>)>,
+    /// The body.
+    pub body: Vec<u8>,
+}
+
+/// Why a step's request could not be rendered. Never holds a value.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{site}: {kind}")]
+pub struct StepRenderError {
+    /// Where.
+    pub site: Site,
+    /// What.
+    pub kind: StepRenderKind,
+}
+
+/// What went wrong rendering a step.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum StepRenderKind {
+    /// A reference could not be resolved, or the result is too large.
+    #[error(transparent)]
+    Render(#[from] RenderError),
+    /// A resolved value put a byte where it cannot go (a line break in a
+    /// header value, a space in the URL).
+    #[error("a resolved value puts byte 0x{0:02x} where it is not allowed")]
+    BadByte(u8),
+    /// The base64 body does not decode.
+    #[error(transparent)]
+    Body(ProblemKind),
+}
+
+impl StepRequest {
+    /// Renders the URL, the header values and the body with `resolver`.
+    /// A resolved value may not add a control byte to a header value or a
+    /// control byte or space to the URL (no header or request splitting).
+    ///
+    /// # Errors
+    ///
+    /// The first [`StepRenderError`], with step `index` (0-based) named.
+    pub fn render(
+        &self,
+        index: usize,
+        resolver: &dyn Resolve,
+    ) -> Result<RenderedRequest, StepRenderError> {
+        let fail = |site: Site, kind| StepRenderError { site, kind };
+        let url = self
+            .url
+            .render(resolver)
+            .map_err(|e| fail(Site::new(index, "url"), e.into()))?;
+        if let Some(&b) = url.iter().find(|&&b| b <= b' ' || b == 0x7f) {
+            return Err(fail(Site::new(index, "url"), StepRenderKind::BadByte(b)));
+        }
+        let mut headers = Vec::with_capacity(self.headers.len());
+        for HeaderLine(name, value) in &self.headers {
+            let v = value
+                .render(resolver)
+                .map_err(|e| fail(Site::header(index, name), e.into()))?;
+            if let Some(&b) = v.iter().find(|&&b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+                return Err(fail(Site::header(index, name), StepRenderKind::BadByte(b)));
+            }
+            headers.push((name.clone(), v));
+        }
+        let body = match &self.body {
+            None => Vec::new(),
+            Some(Body::Text(t)) => t
+                .render(resolver)
+                .map_err(|e| fail(Site::new(index, "body"), e.into()))?,
+            Some(Body::Base64(b)) => decode_base64(b)
+                .map_err(|k| fail(Site::new(index, "body"), StepRenderKind::Body(k)))?,
+        };
+        Ok(RenderedRequest {
+            method: self.method.clone(),
+            url,
+            headers,
+            body,
+        })
+    }
+}
+
+/// Checks a macro name: 1 to 64 ASCII letters, digits, `-` and `_`,
+/// starting with a letter or digit. It is the file's name without `.toml`.
+///
+/// # Errors
+///
+/// The rule, for people.
+pub fn check_name(name: &str) -> Result<(), String> {
+    let b = name.as_bytes();
+    let ok = !b.is_empty()
+        && b.len() <= MAX_MACRO_NAME
+        && b[0].is_ascii_alphanumeric()
+        && b.iter()
+            .all(|&c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_');
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "bad macro name `{}`: use 1 to {MAX_MACRO_NAME} ASCII letters, digits, `-` and `_`, starting with a letter or digit",
+            template::clip(name)
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests;
