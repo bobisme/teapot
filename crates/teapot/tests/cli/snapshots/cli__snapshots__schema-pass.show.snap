@@ -324,8 +324,13 @@ expression: pretty(schema)
         "description": "Whether playpen enforces the pass for the engine, and why not.",
         "properties": {
           "code": {
-            "description": "A stable code: `on`, `no-pass`, `not-linux`, `playpen-unavailable`\n(`playpen doctor` did not pass), or `not-enforced` (everything needed\nis there, but this engine was started without it: `--no-enforce`).",
+            "description": "A stable code: `on`, `no-pass`, `not-enforceable` (playpen cannot\nenforce this pass: see `not_enforceable`), `not-linux`,\n`playpen-unavailable` (`playpen doctor` did not pass), `not-enforced`\n(everything needed is there, but this engine was started without it:\n`--no-enforce`) or `default-on` (no engine runs; the next start is\nenforced).",
             "type": "string"
+          },
+          "enforceable": {
+            "default": true,
+            "description": "Whether playpen can enforce this pass at all. False when a destination\nincludes a loopback address, which playpen refuses: with enforcement\non, the engine does not start (`pass-not-enforceable`, exit 4) and\n`--no-enforce` runs it on teapot's own gate. True with no pass.",
+            "type": "boolean"
           },
           "last_drop_list": {
             "anyOf": [
@@ -337,6 +342,14 @@ expression: pretty(schema)
               }
             ],
             "description": "The last drop list playpen reported, or null when there is none."
+          },
+          "not_enforceable": {
+            "default": [],
+            "description": "Why not, one line per destination playpen refuses (its label and\naddress); empty when `enforceable`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "on": {
             "description": "Whether the engine runs under playpen.",

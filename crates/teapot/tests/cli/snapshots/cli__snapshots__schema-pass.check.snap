@@ -233,9 +233,22 @@ expression: pretty(schema)
             },
             "type": "array"
           },
+          "enforceable": {
+            "default": true,
+            "description": "Whether playpen can enforce the pass at all (as in `pass show`'s\n`enforcement.enforceable`): false when a destination includes a\nloopback address. True with no pass.",
+            "type": "boolean"
+          },
           "host": {
             "description": "The host in the canonical form the gate asks with: lower case, no\ntrailing dot, internationalized names in `xn--` form.",
             "type": "string"
+          },
+          "not_enforceable": {
+            "default": [],
+            "description": "Why not, one line per destination playpen refuses; empty when\n`enforceable`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "port": {
             "description": "The port.",

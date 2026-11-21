@@ -810,6 +810,7 @@ pub fn start(
         .dir;
     let detached_child = env.get(DETACHED_ENV).is_some();
     if args.detach && !detached_child {
+        refuse_unenforceable(&dir, &here, request)?;
         return detach(&dir, argv, env).and_then(envelope);
     }
     let result = start_in(&dir, &here, listen, request, emit);
@@ -876,6 +877,63 @@ fn start_in(
             run_here(dir, args, listen, policy, None, env, emit).and_then(envelope)
         }
     }
+}
+
+/// bn-2803: before `--detach` starts the background process, refuses a start
+/// that would run under playpen with a pass playpen cannot enforce, so the
+/// refusal is this command's (exit 4, `pass-not-enforceable`, the fix), not
+/// an engine that "exited before it answered". The background start would
+/// refuse the same way in [`Launch::prepare`]. Anything this check cannot
+/// read (config, pass) is left to the start itself to report.
+///
+/// # Errors
+///
+/// [`launcher::EnforceError::NotEnforceable`], or the launcher's error when
+/// `--enforce` was given and enforcement cannot be established.
+fn refuse_unenforceable(
+    dir: &ProjectDir,
+    here: &Path,
+    request: &StartRequest,
+) -> Result<(), CommandError> {
+    let StartRequest {
+        args, argv, env, ..
+    } = request;
+    let Some(pass_config) = Config::load(&dir.config_path())
+        .ok()
+        .and_then(|c| c.section::<PassConfig>().ok())
+    else {
+        return Ok(());
+    };
+    let pass_flag = args.pass.as_deref().map(|p| here.join(p));
+    let Some(location) =
+        crate::gate::load::locate(pass_flag.as_deref(), env, &pass_config, dir.root())
+    else {
+        return Ok(());
+    };
+    let Ok(loaded) = hallpass::load(&here.join(&location.path)) else {
+        return Ok(());
+    };
+    let destinations = launcher::not_enforceable(&loaded.pass, &[]);
+    if destinations.is_empty() {
+        return Ok(());
+    }
+    let decision = launcher::decide(
+        Choice {
+            flag: args.enforce,
+            config: pass_config.enforce,
+        },
+        true,
+        env,
+        &SystemProbe::new(env.clone()),
+    )?;
+    if matches!(decision, Decision::Enforce(_)) {
+        return Err(launcher::EnforceError::NotEnforceable {
+            destinations,
+            fix: launcher::no_enforce_command(argv, dir.root()),
+        }
+        .into());
+    }
+    Ok(())
 }
 
 fn config_error(e: impl std::fmt::Display) -> CommandError {

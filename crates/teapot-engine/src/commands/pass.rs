@@ -75,7 +75,7 @@ use super::Offline;
 use super::hosts::{Lookup, system_lookup};
 use super::projects::{ProjectCtx, existing, located};
 use crate::clock::{SharedClock, SystemClock};
-use crate::enforce::report;
+use crate::enforce::{launcher, report};
 use crate::engine::EngineCtx;
 use crate::gate::GateSettings;
 use crate::gate::decide::Gate;
@@ -501,6 +501,7 @@ fn enforcement(
     facts: Facts,
     doctor: &dyn Fn() -> Doctor,
     last_drop_list: Option<DropList>,
+    not_enforceable: Vec<String>,
 ) -> EnforcementInfo {
     let Facts {
         on,
@@ -518,6 +519,8 @@ fn enforcement(
             "no-pass",
             "enforcement needs a pass and none is attached".to_owned(),
         )
+    } else if !not_enforceable.is_empty() {
+        ("not-enforceable", not_enforceable_why(&not_enforceable))
     } else if !linux {
         (
             "not-linux",
@@ -549,9 +552,46 @@ fn enforcement(
         on,
         code: code.to_owned(),
         why,
+        enforceable: not_enforceable.is_empty(),
+        not_enforceable,
         playpen_enforces_names: false,
         last_drop_list,
     }
+}
+
+/// bn-2803: why playpen cannot enforce `pass`, one line per destination it
+/// refuses (the launcher's own rule, [`launcher::not_enforceable`]); empty
+/// when it can, or with no pass.
+fn not_enforceable_reasons(pass: Option<&hallpass::Pass>) -> Vec<String> {
+    pass.map_or_else(Vec::new, |pass| {
+        launcher::not_enforceable(pass, &[])
+            .iter()
+            .map(|d| safe(&d.describe()))
+            .collect()
+    })
+}
+
+/// The sentence for a pass playpen cannot enforce.
+fn not_enforceable_why(reasons: &[String]) -> String {
+    format!(
+        "playpen cannot enforce this pass: {}. With enforcement on (the default once playpen \
+         is found, or --enforce) the engine does not start; --no-enforce runs it on teapot's \
+         own gate, and a pass without such a destination can be enforced",
+        reasons.join("; ")
+    )
+}
+
+/// The advice that leads `pass show` and `pass check` when playpen cannot
+/// enforce the pass.
+fn not_enforceable_advice(reasons: &[String]) -> Option<Advice> {
+    (!reasons.is_empty()).then(|| {
+        Advice::new(
+            AdviceLevel::Warn,
+            launcher::PASS_NOT_ENFORCEABLE,
+            not_enforceable_why(reasons),
+        )
+        .with_command("teapot proxy start --no-enforce")
+    })
 }
 
 /// playpen's last finished enforced run, from the launcher's report
@@ -701,6 +741,7 @@ fn show<C: PassCtx>(
         },
         doctor,
         read_drop_list(&dir),
+        not_enforceable_reasons(start.as_deref().map(|l| &l.pass)),
     );
     let (destinations, ceilings, newer) = start.as_deref().map_or_else(
         || (Vec::new(), Vec::new(), None),
@@ -766,7 +807,10 @@ fn show<C: PassCtx>(
 
 /// What `pass show` tells the person beyond the report's fields.
 fn show_advice(status: &GateStatus, report: &PassReport) -> Vec<Advice> {
-    let mut out = Vec::new();
+    // bn-2803: first, since every enforced start is refused until it is acted on.
+    let mut out: Vec<Advice> = not_enforceable_advice(&report.enforcement.not_enforceable)
+        .into_iter()
+        .collect();
     match status.state {
         GateState::Unbound => out.push(Advice::new(
             AdviceLevel::Info,
@@ -800,7 +844,7 @@ fn show_advice(status: &GateStatus, report: &PassReport) -> Vec<Advice> {
         ));
     }
     let enforcement = &report.enforcement;
-    if status.state != GateState::Unbound && !enforcement.on {
+    if status.state != GateState::Unbound && !enforcement.on && enforcement.enforceable {
         out.push(Advice::new(
             AdviceLevel::Info,
             "not-enforced",
@@ -989,6 +1033,30 @@ fn resolve_target(
     })
 }
 
+/// The refusal of `pass check` when every address is refused: each
+/// address's message, and the first refusal's code and fix.
+fn refused_everywhere(
+    verdicts: &[AddressVerdict],
+    first_refusal: Option<&Refusal>,
+    by: &str,
+    target: &str,
+) -> CommandError {
+    let lines: Vec<String> = verdicts.iter().filter_map(|v| v.message.clone()).collect();
+    let text = lines.join("; ");
+    let error = CommandError::refused(
+        first_refusal.map_or("pass-invalid", Refusal::code),
+        if by == "literal" {
+            text
+        } else {
+            format!("{} resolved by {by}: {text}", safe(target.trim()))
+        },
+    );
+    match first_refusal.and_then(|r| r.fix.clone()) {
+        Some(fix) => error.with_fix(fix),
+        None => error,
+    }
+}
+
 /// The answer for `args.target` from `gate`, with `pins` and `lookup` as the
 /// connector's resolver (pins first). The gate is asked with
 /// [`Gate::probe_address`]: the live decision, both passes and any latched
@@ -1006,6 +1074,7 @@ pub(crate) fn check_with(
         by,
         port,
     } = resolve_target(pins, lookup, args)?;
+    let not_enforceable = not_enforceable_reasons(gate.start_pass().as_deref().map(|l| &l.pass));
     let mut verdicts = Vec::new();
     let mut first_refusal: Option<Refusal> = None;
     let mut unbound = true;
@@ -1036,20 +1105,10 @@ pub(crate) fn check_with(
     }
     let allowed = verdicts.iter().filter(|v| v.allowed).count();
     if allowed == 0 {
-        let lines: Vec<String> = verdicts.iter().filter_map(|v| v.message.clone()).collect();
-        let text = lines.join("; ");
-        let mut error = CommandError::refused(
-            first_refusal.as_ref().map_or("pass-invalid", Refusal::code),
-            if by == "literal" {
-                text
-            } else {
-                format!("{} resolved by {by}: {text}", safe(args.target.trim()))
-            },
-        );
-        if let Some(fix) = first_refusal.as_ref().and_then(|r| r.fix.clone()) {
-            error = error.with_fix(fix);
-        }
-        return Err(error);
+        let error = refused_everywhere(&verdicts, first_refusal.as_ref(), by, &args.target);
+        return Err(not_enforceable_advice(&not_enforceable)
+            .into_iter()
+            .fold(error, CommandError::with_advice));
     }
     let shown_host = name.as_ref().map_or_else(
         || addrs.first().map_or_else(String::new, ToString::to_string),
@@ -1067,7 +1126,12 @@ pub(crate) fn check_with(
         resolved_by: by.to_owned(),
         verdict: if unbound { "unbound" } else { "allowed" }.to_owned(),
         addresses: verdicts,
+        enforceable: not_enforceable.is_empty(),
+        not_enforceable: not_enforceable.clone(),
     });
+    reply = not_enforceable_advice(&not_enforceable)
+        .into_iter()
+        .fold(reply, Reply::advise);
     if unbound {
         reply = reply.advise(Advice::new(
             AdviceLevel::Info,

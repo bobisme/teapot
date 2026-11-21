@@ -564,7 +564,7 @@ fn attach_pass(world: &World) {
         "format = 1\nid = \"teapot-interop\"\nname = \"teapot interop tests\"\n\n[approval]\n\
          owner = \"teapot tests\"\nreference = \"bn-3mn\"\noperator = \"teapot tests\"\n\
          valid_from = {}\nvalid_until = {}\nrevoked = false\n\n\
-         [[destination]]\nlabel = \"local\"\naddress = \"127.0.0.1\"\nprotocol = \"tcp\"\nports = 8080\n",
+         [[destination]]\nlabel = \"doc\"\naddress = \"192.0.2.20\"\nprotocol = \"tcp\"\nports = 8080\n",
         stamp(now - time::Duration::hours(1)),
         stamp(now + time::Duration::days(1)),
     );

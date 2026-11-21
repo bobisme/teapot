@@ -25,7 +25,23 @@
 //! 5. Otherwise: on.
 //!
 //! Fail closed: when `--enforce` was asked for and enforcement cannot be
-//! established, nothing starts. Once playpen runs, every failure of its own
+//! established, nothing starts.
+//!
+//! # A pass playpen cannot enforce (bn-2803)
+//!
+//! playpen refuses a destination that includes a loopback address (inside
+//! the sandbox loopback is the sandbox's own, and the host's cannot be
+//! approved), and hallpass accepts one. teapot never drops enforcement on
+//! its own, so when enforcement is on (by default or by `--enforce`) and a
+//! destination in use includes loopback, [`Launch::prepare`] refuses before
+//! playpen is started: exit 4, [`PASS_NOT_ENFORCEABLE`], the destinations,
+//! and the same command with `--no-enforce` as the fix
+//! ([`no_enforce_command`]). The rule is [`includes_loopback`], a copy of
+//! playpen's (`approval::Net::check_approvable`, playpen `38bd74a`): playpen
+//! offers it neither as a library teapot links nor as a subcommand. Every
+//! other address class playpen refuses, hallpass refuses in the pass already.
+//!
+//! Once playpen runs, every failure of its own
 //! (it refused, the sandbox could not be built, it failed) is an
 //! [`EnforceError`]; there is no fallback to an engine without the sandbox.
 //!
@@ -64,7 +80,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::future::poll_fn;
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
@@ -75,6 +91,7 @@ use std::time::Duration;
 use asupersync::Cx;
 use asupersync::signal::{Signal, SignalKind, signal};
 use serde::Deserialize;
+use teapot_api::registry::argv::shell_quote;
 use teapot_api::registry::{ErrorClass, Exit, Failure};
 use teapot_api::socket::dir::{BadProjectKey, ProjectKey, SocketDirError, SocketPaths};
 use teapot_core::dirs::{self, DirsError, Env};
@@ -119,6 +136,10 @@ pub const PASS_WINDOW_ENDED: &str = shutdown::PASS_WINDOW_ENDED;
 /// The reason code of a run playpen stopped because the pass no longer
 /// permits it (revoked, or narrowed past the run; exit 4).
 pub const PASS_STOPPED_RUN: &str = "pass-stopped-run";
+
+/// The reason code of a start refused because playpen cannot enforce the
+/// pass: a destination in use includes loopback (exit 4, bn-2803).
+pub const PASS_NOT_ENFORCEABLE: &str = "pass-not-enforceable";
 
 /// Slack for reading the engine's self-stop: the launcher reads the clock
 /// after the engine did, so this only covers clock steps between the two.
@@ -479,15 +500,25 @@ pub enum EnforceError {
         "the engine runs under playpen, and a command started from here would run outside the sandbox"
     )]
     RunOutside,
+    /// Enforcement is on and playpen cannot enforce the pass: a destination
+    /// in use includes loopback. Refused before playpen starts (exit 4).
+    #[error("{}", not_enforceable_message(.destinations))]
+    NotEnforceable {
+        /// The destinations playpen refuses.
+        destinations: Vec<NotEnforceable>,
+        /// The same command with `--no-enforce` ([`no_enforce_command`]).
+        fix: String,
+    },
 }
 
 impl Failure for EnforceError {
     fn class(&self) -> ErrorClass {
         match self {
             Self::NoPass => ErrorClass::Usage,
-            Self::Refused(_) | Self::RunOutside | Self::NoReport { code: Some(2), .. } => {
-                ErrorClass::Refused
-            }
+            Self::Refused(_)
+            | Self::RunOutside
+            | Self::NotEnforceable { .. }
+            | Self::NoReport { code: Some(2), .. } => ErrorClass::Refused,
             Self::SocketDir(e) => e.class(),
             _ => ErrorClass::System,
         }
@@ -509,6 +540,7 @@ impl Failure for EnforceError {
             Self::Refused(_) => "playpen-refused",
             Self::Failed(_) | Self::NoReport { .. } => "playpen-failed",
             Self::RunOutside => "run-outside-sandbox",
+            Self::NotEnforceable { .. } => PASS_NOT_ENFORCEABLE,
         }
     }
 
@@ -533,6 +565,7 @@ impl Failure for EnforceError {
                 "start the command from a shell inside the sandbox: teapot run -- sh, from the enforced engine's terminal"
                     .to_owned(),
             ),
+            Self::NotEnforceable { fix, .. } => Some(fix.clone()),
             _ => None,
         }
     }
@@ -644,6 +677,110 @@ pub fn check_run_from_outside(engine_enforced: bool, env: &Env) -> Result<(), En
     } else {
         Ok(())
     }
+}
+
+/// A destination of the pass that playpen refuses to enforce.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotEnforceable {
+    /// The destination's label.
+    pub label: String,
+    /// Its address or network, as the pass writes it.
+    pub network: String,
+}
+
+impl NotEnforceable {
+    /// Why playpen refuses it, naming the label and the address.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        format!(
+            "destination '{}' ({}) includes loopback addresses, which playpen refuses: inside the \
+             sandbox loopback is the sandbox's own, and the host's cannot be approved",
+            hallpass::display_safe(&self.label),
+            self.network
+        )
+    }
+}
+
+fn not_enforceable_message(destinations: &[NotEnforceable]) -> String {
+    let each: Vec<String> = destinations.iter().map(NotEnforceable::describe).collect();
+    let which = if destinations.len() == 1 {
+        "that destination"
+    } else {
+        "those destinations"
+    };
+    format!(
+        "playpen cannot enforce this pass, so nothing was started: {}. Start with --no-enforce \
+         to run on teapot's own gate; a pass without {which} can be enforced",
+        each.join("; ")
+    )
+}
+
+/// Whether `network` includes a loopback address (`127.0.0.0/8`, `::1`).
+///
+/// A copy of playpen's rule (`approval::Net::check_approvable`, playpen
+/// `38bd74a`), which refuses a destination that overlaps either: playpen
+/// offers it neither as a library teapot links nor as a subcommand. Two
+/// prefixes overlap when one contains the other's network address. An
+/// IPv4-mapped form never gets here: hallpass refuses it in the pass.
+#[must_use]
+pub fn includes_loopback(network: &hallpass::Network) -> bool {
+    match network.addr() {
+        IpAddr::V4(addr) => {
+            addr.octets()[0] == 127 || network.contains(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)))
+        }
+        IpAddr::V6(_) => network.contains(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+    }
+}
+
+/// The destinations in use (`only`'s labels, or every one) that playpen
+/// cannot enforce; empty when it can enforce the pass.
+#[must_use]
+pub fn not_enforceable(pass: &hallpass::Pass, only: &[String]) -> Vec<NotEnforceable> {
+    pass.destinations
+        .iter()
+        .filter(|d| only.is_empty() || only.contains(&d.label))
+        .filter(|d| includes_loopback(&d.network))
+        .map(|d| NotEnforceable {
+            label: d.label.clone(),
+            network: d.network.to_string(),
+        })
+        .collect()
+}
+
+/// `command` (its program first) as a `teapot` command run without enforcement.
+///
+/// `--enforce` and `--no-enforce` are removed; `--no-enforce` and, when it
+/// has none, `--project project` are added before a `--` that ends the
+/// options.
+#[must_use]
+pub fn no_enforce_command(command: &[OsString], project: &Path) -> String {
+    let args: Vec<String> = command
+        .iter()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let (head, tail) = args.split_at(end);
+    let has_project = head
+        .iter()
+        .any(|a| a == "--project" || a.starts_with("--project="));
+    let mut words = vec!["teapot".to_owned()];
+    words.extend(
+        head.iter()
+            .filter(|a| *a != "--enforce" && *a != "--no-enforce")
+            .cloned(),
+    );
+    words.push("--no-enforce".to_owned());
+    if !has_project {
+        words.push("--project".to_owned());
+        words.push(project.to_string_lossy().into_owned());
+    }
+    words.extend(tail.iter().cloned());
+    words
+        .iter()
+        .map(|w| shell_quote(w))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// A pinned name and address passed to playpen as `--host NAME=ADDR`.
@@ -772,12 +909,21 @@ impl Launch {
     /// # Errors
     ///
     /// [`EnforceError::Project`] (another engine holds the project, among
-    /// others), the socket directory's errors, and an unreadable pass.
+    /// others), the socket directory's errors, an unreadable pass, and
+    /// [`EnforceError::NotEnforceable`] for a pass playpen would refuse
+    /// (checked first, so nothing is created and playpen never starts).
     pub fn prepare(playpen: &Playpen, spec: &LaunchSpec<'_>) -> Result<Self, EnforceError> {
         let loaded = hallpass::load(spec.pass).map_err(|source| EnforceError::Pass {
             path: spec.pass.to_owned(),
             source,
         })?;
+        let refused = not_enforceable(&loaded.pass, spec.only);
+        if !refused.is_empty() {
+            return Err(EnforceError::NotEnforceable {
+                destinations: refused,
+                fix: no_enforce_command(spec.command, spec.project.root()),
+            });
+        }
         let id = spec.project.acquire(CLEANUP_INSTANCE)?.id;
         let key = ProjectKey::parse(&id.to_string())?;
         let paths = SocketPaths::new(&dirs::runtime_dir(spec.env)?, &key)?;
@@ -1377,6 +1523,172 @@ mod tests {
         assert_eq!(find_program(OsStr::new("playpen"), Some(&path)), Some(exe));
         assert_eq!(find_program(OsStr::new("playpen"), None), None);
         assert_eq!(find_program(OsStr::new("nope"), Some(&path)), None);
+    }
+
+    /// Pins the copy of playpen's loopback rule (playpen `38bd74a`,
+    /// `approval::Net::check_approvable`): `127.0.0.0/8` and `::1`, a network
+    /// that contains either, and what hallpass refuses before it matters.
+    #[test]
+    fn the_loopback_rule_is_playpens() {
+        let net = |text: &str| hallpass::parse_network(text).expect(text);
+        for loopback in [
+            "127.0.0.1",
+            "127.0.0.2",
+            "127.255.255.254",
+            "127.0.0.0/8",
+            "127.1.0.0/16",
+            "126.0.0.0/7",
+            "64.0.0.0/2",
+            "::1",
+        ] {
+            assert!(includes_loopback(&net(loopback)), "{loopback}");
+        }
+        for not in [
+            "192.0.2.20",
+            "10.0.0.0/8",
+            "126.0.0.0/8",
+            "128.0.0.0/3",
+            "2001:db8::1",
+            "2001:db8::/32",
+        ] {
+            assert!(!includes_loopback(&net(not)), "{not}");
+        }
+        // The unspecified address, the IPv4-mapped and the IPv4-compatible
+        // forms of loopback (playpen refuses them too) never reach the
+        // rule: a pass cannot name them.
+        for refused in [
+            "0.0.0.0",
+            "0.0.0.0/0",
+            "::",
+            "::ffff:127.0.0.1",
+            "::2",
+            "::/127",
+        ] {
+            assert!(hallpass::parse_network(refused).is_err(), "{refused}");
+        }
+    }
+
+    fn pass_with(destinations: &str) -> hallpass::Pass {
+        hallpass::Pass::parse(&format!(
+            "format = 1\nid = \"t\"\nname = \"t\"\n\n[approval]\nowner = \"o\"\nreference = \"r\"\noperator = \"p\"\nvalid_from = 2020-01-01T00:00:00Z\nvalid_until = 2099-01-01T00:00:00Z\nrevoked = false\n{destinations}"
+        ))
+        .expect("pass")
+    }
+
+    #[test]
+    fn a_pass_is_not_enforceable_when_a_destination_in_use_includes_loopback() {
+        let pass = pass_with(
+            "\n[[destination]]\nlabel = \"web\"\naddress = \"192.0.2.20\"\nprotocol = \"tcp\"\nports = 80\nnames = [\"localhost\"]\n\
+             \n[[destination]]\nlabel = \"testbed\"\naddress = \"127.0.0.1\"\nprotocol = \"tcp\"\nports = 8080\n\
+             \n[[destination]]\nlabel = \"lo-net\"\nnetwork = \"127.0.0.0/8\"\nprotocol = \"tcp\"\nports = 80\nwhole_network_approved = true\n\
+             \n[[destination]]\nlabel = \"v6\"\naddress = \"::1\"\nprotocol = \"tcp\"\nports = 443\n",
+        );
+        let found = not_enforceable(&pass, &[]);
+        let labels: Vec<&str> = found.iter().map(|d| d.label.as_str()).collect();
+        // A destination whose names include `localhost` is judged by its
+        // address alone, as playpen does: names never reach the kernel.
+        assert_eq!(labels, ["testbed", "lo-net", "v6"]);
+        assert_eq!(found[0].network, "127.0.0.1");
+        assert_eq!(found[1].network, "127.0.0.0/8");
+        assert!(
+            found[0]
+                .describe()
+                .contains("destination 'testbed' (127.0.0.1)"),
+            "{}",
+            found[0].describe()
+        );
+        // `--only` leaves them out.
+        assert_eq!(not_enforceable(&pass, &["web".to_owned()]), Vec::new());
+        // A name is never an address in a pass.
+        let named = hallpass::Pass::parse(
+            "format = 1\nid = \"t\"\nname = \"t\"\n\n[approval]\nowner = \"o\"\nreference = \"r\"\noperator = \"p\"\nvalid_from = 2020-01-01T00:00:00Z\nvalid_until = 2099-01-01T00:00:00Z\nrevoked = false\n\n[[destination]]\nlabel = \"x\"\naddress = \"localhost\"\nprotocol = \"tcp\"\nports = 80\n",
+        );
+        assert!(named.is_err());
+    }
+
+    #[test]
+    fn the_refusal_is_exit_4_with_the_same_command_and_no_enforce_as_the_fix() {
+        let argv = |words: &[&str]| words.iter().map(OsString::from).collect::<Vec<_>>();
+        let project = Path::new("/w/my project");
+        assert_eq!(
+            no_enforce_command(
+                &argv(&["/usr/bin/teapot", "proxy", "start", "--detach", "--enforce"]),
+                project
+            ),
+            "teapot proxy start --detach --no-enforce --project '/w/my project'"
+        );
+        assert_eq!(
+            no_enforce_command(
+                &argv(&["teapot", "--project", "/p", "run", "--", "sh", "--enforce"]),
+                project
+            ),
+            "teapot --project /p run --no-enforce -- sh --enforce"
+        );
+        assert_eq!(
+            no_enforce_command(
+                &argv(&["teapot", "browser", "--project=/p", "--no-enforce"]),
+                project
+            ),
+            "teapot browser --project=/p --no-enforce"
+        );
+        let err = EnforceError::NotEnforceable {
+            destinations: vec![NotEnforceable {
+                label: "testbed".into(),
+                network: "127.0.0.1".into(),
+            }],
+            fix: "teapot proxy start --no-enforce --project /p".into(),
+        };
+        assert_eq!(err.class(), ErrorClass::Refused);
+        assert_eq!(err.class().exit(), Exit::Refused);
+        assert_eq!(err.reason(), PASS_NOT_ENFORCEABLE);
+        assert_eq!(
+            err.fix().as_deref(),
+            Some("teapot proxy start --no-enforce --project /p")
+        );
+        let text = err.to_string();
+        assert!(
+            text.contains("destination 'testbed' (127.0.0.1)")
+                && text.contains("a pass without that destination can be enforced"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn prepare_refuses_a_loopback_pass_before_anything_is_created() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let pass = tmp.path().join("lo.pass.toml");
+        std::fs::write(
+            &pass,
+            "format = 1\nid = \"t\"\nname = \"t\"\n\n[approval]\nowner = \"o\"\nreference = \"r\"\noperator = \"p\"\nvalid_from = 2020-01-01T00:00:00Z\nvalid_until = 2099-01-01T00:00:00Z\nrevoked = false\n\n[[destination]]\nlabel = \"testbed\"\naddress = \"127.0.0.1\"\nprotocol = \"tcp\"\nports = 8080\n",
+        )
+        .expect("write");
+        std::fs::set_permissions(&pass, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        let project = ProjectDir::new(tmp.path().join("p"));
+        let env = Env::new().with("XDG_RUNTIME_DIR", tmp.path().join("run"));
+        let command: Vec<OsString> = vec!["/bin/teapot".into(), "proxy".into(), "start".into()];
+        let spec = LaunchSpec {
+            project: &project,
+            pass: &pass,
+            only: &[],
+            hosts: &Hosts::default(),
+            display: false,
+            command: &command,
+            env: &env,
+        };
+        let playpen = Playpen {
+            program: PathBuf::from("/nonexistent/playpen"),
+            version: MIN_VERSION,
+        };
+        let err = Launch::prepare(&playpen, &spec).expect_err("refused");
+        assert_eq!(err.reason(), PASS_NOT_ENFORCEABLE);
+        let fix = err.fix().expect("fix");
+        assert!(
+            fix.starts_with("teapot proxy start --no-enforce --project "),
+            "{fix}"
+        );
+        // Nothing was made: no project, no socket directory.
+        assert!(!tmp.path().join("p").exists());
+        assert!(!tmp.path().join("run").exists());
     }
 
     fn lab_pass(dir: &Path) -> PathBuf {

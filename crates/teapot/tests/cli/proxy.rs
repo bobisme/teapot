@@ -118,10 +118,15 @@ impl World {
     /// test's own `bin` (nothing but a fake playpen, when a test puts one
     /// there) and the project given.
     fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = self.bare_command(args);
+        cmd.arg("--project").arg(self.project());
+        cmd
+    }
+
+    /// [`World::command`] without the `--project` it adds.
+    fn bare_command<S: AsRef<std::ffi::OsStr>>(&self, args: &[S]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_teapot"));
         cmd.args(args)
-            .arg("--project")
-            .arg(self.project())
             .env("HOME", self.root())
             .env("PATH", self.root().join("bin"))
             .env("XDG_RUNTIME_DIR", self.root().join("run"))
@@ -295,6 +300,45 @@ exit 1
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
     }
 
+    /// A fake playpen whose doctor passes and whose `run` refuses as the
+    /// real one does for a loopback destination (exit 2, a `refused`
+    /// report), leaving a mark in `playpen-ran` that it was run at all.
+    fn fake_playpen_refusing_loopback(&self) {
+        let script = format!(
+            r#"#!/bin/sh
+case "$1" in
+--version) echo "playpen 0.1.0"; exit 0 ;;
+doctor) echo '{{"ok":true,"checks":[{{"name":"namespaces","ok":true,"detail":"fine"}}]}}'; exit 0 ;;
+run)
+  if [ "$2" = "--help" ]; then echo "Usage: playpen run --pass P --only L --host H --expose D --report R --display -- CMD"; exit 0; fi
+  echo run >> "{mark}"
+  shift
+  report=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --report) report="$2"; shift 2 ;;
+      --display) shift ;;
+      --) shift; break ;;
+      *) shift 2 ;;
+    esac
+  done
+  printf '{{"outcome":"refused","message":"refused: --pass: destination testbed (127.0.0.1): 127.0.0.1 includes loopback addresses, which cannot be approved","playpen_exit_status":2}}' > "$report"
+  exit 2 ;;
+esac
+exit 1
+"#,
+            mark = self.playpen_mark().display(),
+        );
+        let path = self.root().join("bin/playpen");
+        fs::write(&path, script).expect("fake playpen");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    /// Where [`World::fake_playpen_refusing_loopback`] notes each `run`.
+    fn playpen_mark(&self) -> PathBuf {
+        self.root().join("playpen-ran")
+    }
+
     /// A pass valid for a day, attached in `config.toml` with `extra` lines
     /// in `[pass]`.
     fn attach_pass(&self, extra: &str) -> PathBuf {
@@ -302,6 +346,32 @@ exit 1
     }
 
     fn attach_pass_until(&self, extra: &str, valid_until: OffsetDateTime) -> PathBuf {
+        // A documentation address, never contacted: playpen refuses a
+        // loopback destination (bn-2803).
+        self.attach_pass_with(
+            extra,
+            valid_until,
+            "[[destination]]\nlabel = \"doc\"\naddress = \"192.0.2.20\"\nprotocol = \"tcp\"\nports = 8080\n",
+        )
+    }
+
+    /// A pass as a local testbed has it: a loopback destination, and one
+    /// playpen could enforce.
+    fn attach_loopback_pass(&self) -> PathBuf {
+        self.attach_pass_with(
+            "",
+            OffsetDateTime::now_utc() + time::Duration::days(1),
+            "[[destination]]\nlabel = \"testbed\"\naddress = \"127.0.0.1\"\nprotocol = \"tcp\"\nports = 8080\n\n\
+             [[destination]]\nlabel = \"doc\"\naddress = \"192.0.2.20\"\nprotocol = \"tcp\"\nports = 80\n",
+        )
+    }
+
+    fn attach_pass_with(
+        &self,
+        extra: &str,
+        valid_until: OffsetDateTime,
+        destinations: &str,
+    ) -> PathBuf {
         let now = OffsetDateTime::now_utc();
         let stamp = |at: OffsetDateTime| {
             at.replace_nanosecond(0)
@@ -312,8 +382,7 @@ exit 1
         let text = format!(
             "format = 1\nid = \"teapot-proxy-cli\"\nname = \"teapot proxy cli tests\"\n\n[approval]\n\
              owner = \"teapot tests\"\nreference = \"bn-6vy\"\noperator = \"teapot tests\"\n\
-             valid_from = {}\nvalid_until = {}\nrevoked = false\n\n\
-             [[destination]]\nlabel = \"local\"\naddress = \"127.0.0.1\"\nprotocol = \"tcp\"\nports = 8080\n",
+             valid_from = {}\nvalid_until = {}\nrevoked = false\n\n{destinations}",
             stamp(now - time::Duration::hours(1)),
             stamp(valid_until),
         );
@@ -734,6 +803,204 @@ fn a_failing_playpen_doctor_runs_without_and_says_so_unless_enforce_was_asked() 
     assert_eq!(exit, 2, "{refused:#}");
     assert_eq!(refused["error"]["reason"], "playpen-doctor-failed");
     assert_eq!(refused["error"]["fix"], "playpen doctor");
+    assert_eq!(world.status()["running"], false);
+    world.assert_no_leftovers();
+}
+
+/// The fix's words (it is printed for a shell).
+fn fix_words(refused: &Value) -> Vec<String> {
+    let fix = refused["error"]["fix"].as_str().expect("fix");
+    teapot_api::registry::argv::split(fix)
+        .expect("one shell line")
+        .into_iter()
+        .map(|w| w.text)
+        .collect()
+}
+
+/// bn-2803: with playpen found, a pass whose destination includes loopback
+/// is refused before playpen is run (in the foreground, with `--detach`,
+/// with `--enforce`, and for `teapot run`), exit 4 with the destination and
+/// a fix that works; `pass show` and `pass check` say so first.
+#[test]
+fn a_loopback_pass_is_refused_before_playpen_runs_with_a_fix_that_works() {
+    let world = World::new();
+    world.fake_playpen_refusing_loopback();
+    world.attach_loopback_pass();
+    let project = world.project().display().to_string();
+    for extra in [
+        &["--detach"][..],
+        &[],
+        &["--enforce"],
+        &["--detach", "--enforce"],
+    ] {
+        let mut args = vec!["proxy", "start", "--listen", "127.0.0.1:0"];
+        args.extend_from_slice(extra);
+        let (exit, refused) = world.json(&args);
+        assert_eq!(exit, 4, "{extra:?}: {refused:#}");
+        assert_eq!(
+            refused["error"]["reason"], "pass-not-enforceable",
+            "{refused:#}"
+        );
+        let message = refused["error"]["message"].as_str().expect("message");
+        assert!(
+            message.contains("destination 'testbed' (127.0.0.1) includes loopback addresses")
+                && message.contains("a pass without that destination can be enforced")
+                && !message.contains("'doc'"),
+            "{message}"
+        );
+        let words = fix_words(&refused);
+        assert_eq!(&words[..3], ["teapot", "proxy", "start"], "{words:?}");
+        assert!(words.iter().any(|w| w == "--no-enforce"), "{words:?}");
+        assert!(!words.iter().any(|w| w == "--enforce"), "{words:?}");
+        assert!(
+            words
+                .windows(2)
+                .any(|p| p == ["--project", project.as_str()]),
+            "{words:?}"
+        );
+        assert_eq!(
+            words.iter().any(|w| w == "--detach"),
+            extra.contains(&"--detach"),
+            "{words:?}"
+        );
+        assert!(!world.playpen_mark().exists(), "playpen was run");
+        assert_eq!(world.status()["running"], false);
+    }
+
+    // In text: the reason, the destination and the fix.
+    let out = world.run(&["proxy", "start", "--detach", "--listen", "127.0.0.1:0"]);
+    assert_eq!(code(&out), 4, "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("Error: playpen cannot enforce this pass")
+            && err.contains("(pass-not-enforceable)")
+            && err.contains("--no-enforce"),
+        "{err}"
+    );
+    assert!(
+        err.lines()
+            .any(|l| l.starts_with("Fix: teapot proxy start") && l.contains("--no-enforce")),
+        "{err}"
+    );
+
+    // The fix works: the engine runs on teapot's own gate.
+    let (_, refused) = world.json(&["proxy", "start", "--detach", "--listen", "127.0.0.1:0"]);
+    let words = fix_words(&refused);
+    let out = world.bare_command(&words[1..]).output().expect("start");
+    assert_eq!(code(&out), 0, "{}\n{}", stdout(&out), stderr(&out));
+    let started: Value = serde_json::from_str(
+        stdout(&out)
+            .lines()
+            .rev()
+            .find(|l| l.starts_with('{'))
+            .expect("envelope"),
+    )
+    .expect("JSON");
+    let engine = started["proxy"]["engine"].clone();
+    assert_eq!(engine["enforced"], false, "{started:#}");
+    assert!(!world.playpen_mark().exists(), "playpen was run");
+    world.stop();
+    world.assert_gone(&engine);
+    world.assert_no_leftovers();
+}
+
+/// bn-2803: `pass show` and `pass check` say first that playpen cannot
+/// enforce a loopback pass, and why.
+#[test]
+fn pass_show_and_check_say_first_that_a_loopback_pass_cannot_be_enforced() {
+    let world = World::new();
+    world.fake_playpen_refusing_loopback();
+    world.attach_loopback_pass();
+    let (exit, show) = world.json(&["pass", "show"]);
+    assert_eq!(exit, 0, "{show:#}");
+    assert_eq!(
+        show["pass"]["enforcement"]["enforceable"], false,
+        "{show:#}"
+    );
+    assert_eq!(
+        show["pass"]["enforcement"]["code"], "not-enforceable",
+        "{show:#}"
+    );
+    assert!(
+        show["pass"]["enforcement"]["not_enforceable"][0]
+            .as_str()
+            .is_some_and(|r| r.contains("'testbed' (127.0.0.1)")),
+        "{show:#}"
+    );
+    assert_eq!(
+        show["advice"][0]["type"], "pass-not-enforceable",
+        "{show:#}"
+    );
+    let out = world.run(&["pass", "show"]);
+    assert!(
+        stdout(&out).contains("playpen cannot enforce this pass"),
+        "{}",
+        stdout(&out)
+    );
+    let (exit, check) = world.json(&["pass", "check", "192.0.2.20:80"]);
+    assert_eq!(exit, 0, "{check:#}");
+    assert_eq!(check["check"]["enforceable"], false, "{check:#}");
+    assert_eq!(
+        check["advice"][0]["type"], "pass-not-enforceable",
+        "{check:#}"
+    );
+    assert!(!world.playpen_mark().exists(), "playpen was run");
+}
+
+/// bn-2803: `teapot run` starts its engine through `proxy start --detach`;
+/// refused for a loopback pass, its fix is the `run` command itself with
+/// `--no-enforce` among the options before `--`, and it works.
+#[test]
+fn run_with_a_loopback_pass_is_refused_with_its_own_command_as_the_fix() {
+    let world = World::new();
+    world.fake_playpen_refusing_loopback();
+    world.attach_loopback_pass();
+    let project = world.project().display().to_string();
+    let run = [
+        "run",
+        "--project",
+        project.as_str(),
+        "--json",
+        "--",
+        "/bin/sh",
+        "-c",
+        "exit 0",
+    ];
+    let out = world.bare_command(&run[..]).output().expect("run");
+    assert_eq!(code(&out), 4, "{}", stderr(&out));
+    let refused: Value = serde_json::from_str(
+        stderr(&out)
+            .lines()
+            .rev()
+            .find(|l| l.starts_with('{'))
+            .expect("envelope"),
+    )
+    .expect("JSON");
+    assert_eq!(
+        refused["error"]["reason"], "pass-not-enforceable",
+        "{refused:#}"
+    );
+    let words = fix_words(&refused);
+    assert_eq!(
+        words,
+        [
+            "teapot",
+            "run",
+            "--project",
+            project.as_str(),
+            "--json",
+            "--no-enforce",
+            "--",
+            "/bin/sh",
+            "-c",
+            "exit 0"
+        ]
+    );
+    assert!(!world.playpen_mark().exists(), "playpen was run");
+    // The fix works: the command runs on teapot's own gate.
+    let out = world.bare_command(&words[1..]).output().expect("run");
+    assert_eq!(code(&out), 0, "{}\n{}", stdout(&out), stderr(&out));
+    assert!(!world.playpen_mark().exists(), "playpen was run");
     assert_eq!(world.status()["running"], false);
     world.assert_no_leftovers();
 }
