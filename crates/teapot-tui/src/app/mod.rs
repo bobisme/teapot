@@ -112,7 +112,7 @@ pub struct App {
     pub(crate) offer: crate::shell::scope_offer::OfferHandle,
     // M4 (notes/m4-layout.md): one field per bone, under its own slot.
     // bn-1ygk: the Sitemap view.
-
+    pub(crate) sitemap: crate::views::sitemap::SitemapView,
     // bn-1upj: the Sessions view.
 
     // bn-31vi: the default session and the running jobs count for the header.
@@ -171,7 +171,7 @@ impl App {
             offer: crate::shell::scope_offer::OfferHandle::default(),
             // M4 (notes/m4-layout.md), as in the struct.
             // bn-1ygk.
-
+            sitemap: crate::views::sitemap::SitemapView::default(),
             // bn-1upj.
 
             // bn-31vi.
@@ -394,6 +394,10 @@ impl App {
                 if self.shell.view() == crate::views::View::Scripts {
                     return crate::views::scripts::on_mouse(self, &mouse);
                 }
+                // bn-1ygk: the Sitemap view's tree and flows pane.
+                if self.shell.view() == crate::views::View::Sitemap {
+                    return crate::views::sitemap::on_mouse(self, &mouse);
+                }
                 return crate::views::flows::on_mouse(self, &mouse);
             }
 
@@ -424,11 +428,12 @@ impl App {
                 // M4 (notes/m4-layout.md): each bone adds its tick under its
                 // slot and its `Cmd` to the batch below.
                 // bn-1ygk: the Sitemap view (refreshed on Dirty, if not here).
+                let sitemap = crate::views::sitemap::on_tick(self, dt);
 
                 // bn-1upj: the Sessions view.
 
                 // bn-31vi: the default session and running jobs, now and then.
-                return Cmd::Batch(vec![shell, intercept, noise, offer, scripts]);
+                return Cmd::Batch(vec![shell, intercept, noise, offer, scripts, sitemap]);
             }
 
             Event::Dirty => {
@@ -445,7 +450,9 @@ impl App {
 
                 // bn-317: a flow paused or let go: read the queue again.
                 let intercept = crate::overlays::intercept::on_dirty(self);
-                return Cmd::Batch(vec![flows, intercept]);
+                // bn-1ygk: the site map is stale; a flow Enter asked for is selected.
+                let sitemap = crate::views::sitemap::on_dirty(self);
+                return Cmd::Batch(vec![flows, intercept, sitemap]);
             }
 
             Event::Resize { .. } | Event::Paste(_) | Event::Focus(_) => {}
@@ -536,7 +543,7 @@ impl Model for App {
             crate::views::View::Scripts => self.draw_scripts(surface, areas.body),
             // M4 (notes/m4-layout.md): one arm per bone, under its own slot.
             // bn-1ygk: the Sitemap view.
-
+            crate::views::View::Sitemap => self.draw_sitemap(surface, areas.body),
             // bn-1upj: the Sessions view.
         }
         self.shell.draw_toasts(surface, areas.body);

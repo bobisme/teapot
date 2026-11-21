@@ -1,0 +1,24 @@
+ teapot  proxy offline  intercept on  session -
+ Flows │ Sitemap │ Scripts
+ 2 hosts, 33 endpoints · hidden: 1 host, 1 endpoint (o) · up to date
+Site map ▸ keys here     Method   Flows Blk/Ref│ 12 flows of GET /api/orders/{i…
+▾ http://new.test:8080 …                       │             # Host Path      St
+    /health              GET          1        │           101 shop /api/ord 200
+▾ https://shop.test (32)                       │           102 shop /api/ord 200
+    /                    GET          1        │           103 shop /api/ord 200
+  ▾ /api (4)                                   │           104 shop /api/ord 200
+      /cart              GET          1        │           105 shop /api/ord 200
+    ▾ /orders            GET          1        │           106 shop /api/ord 200
+        /{id}            DELETE       1        │           107 shop /api/ord 200
+        /{id}            GET         12 1/2    │           108 shop /api/ord 200
+    /login               GET          1        │           109 shop /api/ord 200
+    /login               POST         1        │           110 shop /api/ord 200
+  ▸ /users (25)                                │           111 shop /api/ord 200
+                                               │           112 shop /api/ord 200
+                                               │
+                                               │
+                                               │
+                                               │
+
+
+ q quit  Ctrl+c quit  Ctrl+x stop  : command  Ctrl+p palette  ? help  ↑↓ move

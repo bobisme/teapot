@@ -180,6 +180,13 @@ pub(crate) fn on_mouse(app: &mut App, mouse: &Mouse) -> Cmd<Msg> {
     Cmd::None
 }
 
+/// Selects the flow `id` when the flow table holds it; the message pane
+/// follows. `None` when the table does not hold it (bn-1ygk: Enter on a flow
+/// in the Sitemap view).
+pub(crate) fn select_flow(app: &mut App, id: u64) -> Option<Cmd<Msg>> {
+    with_table(app, |t, s| t.select_id(s, id)).then(|| message::follow(app))
+}
+
 // The actions of `app/actions.rs` (context `flows`).
 
 /// `j`, Down: the next flow.

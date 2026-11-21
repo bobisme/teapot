@@ -491,8 +491,9 @@ fn put(surface: &mut Surface<'_, '_>, rect: Rect, text: &str, mark: Option<char>
 }
 
 /// `text` shown in exactly `width` display columns: escaped, cut with `…` if
-/// too long, padded with blanks if short. `mark` goes first.
-fn fit(text: &str, width: usize, mark: Option<char>) -> String {
+/// too long, padded with blanks if short. `mark` goes first. The tree
+/// adapter (bn-1ygk) draws its labels with it too.
+pub(in crate::render_backend) fn fit(text: &str, width: usize, mark: Option<char>) -> String {
     if width == 0 {
         return String::new();
     }

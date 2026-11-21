@@ -30,7 +30,8 @@ pub enum View {
     Scripts,
     // M4 (notes/m4-layout.md): one variant per bone, under its own slot.
     // bn-1ygk: Sitemap.
-
+    /// The site map: hosts, paths and endpoints, with an endpoint's flows.
+    Sitemap,
     // bn-1upj: Sessions.
 }
 
@@ -41,7 +42,7 @@ impl View {
         // M4 (notes/m4-layout.md): the tab order is Flows, Sitemap, Sessions,
         // Scripts; each bone adds its line under its own slot.
         // bn-1ygk: Sitemap.
-
+        Self::Sitemap,
         // bn-1upj: Sessions.
         Self::Scripts,
     ];
@@ -54,7 +55,7 @@ impl View {
             Self::Scripts => "Scripts",
             // M4 (notes/m4-layout.md): one arm per bone, under its own slot.
             // bn-1ygk: Sitemap.
-
+            Self::Sitemap => "Sitemap",
             // bn-1upj: Sessions.
         }
     }
@@ -67,7 +68,7 @@ impl View {
             Self::Scripts => actions::SCRIPTS,
             // M4 (notes/m4-layout.md): one arm per bone, under its own slot.
             // bn-1ygk: actions::SITEMAP.
-
+            Self::Sitemap => actions::SITEMAP,
             // bn-1upj: actions::SESSIONS.
         }
     }
