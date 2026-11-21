@@ -13,9 +13,14 @@ workspace = true
 # teapot-api, no teapot-store, no teapot-engine. The engine reaches in through
 # the types in `handoff`, `ops` and `access`, and implements their traits.
 [dependencies]
+hmac = "0.13.0"
+md-5 = "0.11.0"
 mlua.workspace = true
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha1 = "0.11.0"
+sha2.workspace = true
 teapot-core.workspace = true
 thiserror.workspace = true
 # bn-1gbx: `t.log` lines go to the engine's log through tracing.
