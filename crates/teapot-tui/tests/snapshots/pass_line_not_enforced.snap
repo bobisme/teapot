@@ -1,0 +1,24 @@
+ teapot shop  proxy :8080  intercept -  session -
+ pass example-2026-11 (not enforced)  7 h left  412 of 500 requests left
+ Flows │ Scripts
+             # Host       Path               St│ Request   Response   Timing   N
+                                               │No flow selected
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+
+                                                     0 hidden (noise) · n shows
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move

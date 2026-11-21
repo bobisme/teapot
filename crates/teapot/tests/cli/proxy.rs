@@ -1192,3 +1192,65 @@ fn a_stop_the_engine_accepts_but_never_finishes_is_exit_2_with_the_fix() {
     assert_eq!(world.status()["running"], false);
     world.assert_no_leftovers();
 }
+
+/// bn-2lnm: `pass show` finds playpen as the launcher does: `TEAPOT_PLAYPEN`
+/// first, then `PATH`. The stand-in is outside `PATH`, so only the variable
+/// can lead to it; it only answers `doctor` (a real playpen is never run).
+#[test]
+fn pass_show_finds_playpen_through_teapot_playpen() {
+    let world = World::new();
+    world.attach_pass("");
+    let code_of = |extra: Option<&Path>| {
+        let mut cmd = world.command(&["pass", "show", "--json"]);
+        if let Some(program) = extra {
+            cmd.env("TEAPOT_PLAYPEN", program);
+        }
+        let out = cmd.output().expect("teapot runs");
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+        let value: Value = serde_json::from_str(
+            stdout(&out)
+                .lines()
+                .rev()
+                .find(|l| l.starts_with('{'))
+                .expect("envelope"),
+        )
+        .expect("JSON");
+        (
+            value["pass"]["enforcement"]["code"]
+                .as_str()
+                .expect("code")
+                .to_owned(),
+            value["pass"]["enforcement"]["why"]
+                .as_str()
+                .expect("why")
+                .to_owned(),
+        )
+    };
+
+    // Neither set nor on PATH: unavailable, and it says where it looked.
+    let (code, why) = code_of(None);
+    assert_eq!(code, "playpen-unavailable", "{why}");
+    assert!(why.contains("TEAPOT_PLAYPEN"), "{why}");
+
+    let elsewhere = world.root().join("elsewhere");
+    fs::create_dir_all(&elsewhere).expect("dir");
+    let stand_in = elsewhere.join("my-playpen");
+    fs::write(
+        &stand_in,
+        "#!/bin/sh\ncase \"$1\" in doctor) echo '{\"ok\":true,\"checks\":[]}'; exit 0 ;; esac\nexit 1\n",
+    )
+    .expect("stand-in");
+    fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755)).expect("chmod");
+    let (code, why) = code_of(Some(&stand_in));
+    assert_eq!(code, "default-on", "{why}");
+
+    // A stand-in whose doctor fails is reported with its reason, not as missing.
+    fs::write(
+        &stand_in,
+        "#!/bin/sh\necho 'nft is not installed' >&2\nexit 1\n",
+    )
+    .expect("stand-in");
+    let (code, why) = code_of(Some(&stand_in));
+    assert_eq!(code, "playpen-unavailable", "{why}");
+    assert!(why.contains("nft is not installed"), "{why}");
+}

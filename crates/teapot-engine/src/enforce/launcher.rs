@@ -292,6 +292,20 @@ pub fn find_program(name: &OsStr, path: Option<&OsStr>) -> Option<PathBuf> {
         .find(|p| is_executable(p))
 }
 
+/// Finds playpen: the one place that does (bn-2lnm).
+///
+/// The program [`PLAYPEN_ENV`] names (a path, or a name looked up in `PATH`),
+/// else `playpen` in `PATH`. The launcher and `pass show` / `pass check` both use it, so they never
+/// disagree about whether playpen is there.
+#[must_use]
+pub fn find_playpen(env: &Env) -> Option<PathBuf> {
+    let name = env
+        .get(PLAYPEN_ENV)
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| OsStr::new("playpen"));
+    find_program(name, env.get("PATH"))
+}
+
 fn output_of(program: &Path, args: &[&str]) -> Result<String, String> {
     let out = crate::spawn_retry::output(
         Command::new(program)
@@ -308,12 +322,7 @@ impl Probe for SystemProbe {
     }
 
     fn find(&self) -> Option<PathBuf> {
-        let name = self
-            .env
-            .get(PLAYPEN_ENV)
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| OsStr::new("playpen"));
-        find_program(name, self.env.get("PATH"))
+        find_playpen(&self.env)
     }
 
     fn version(&self, program: &Path) -> Result<String, String> {
