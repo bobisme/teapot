@@ -438,6 +438,19 @@ impl Handler<EngineCtx> for ProxyStatusCommand {
                 serde_json::json!({ "unavailable": error.to_string() })
             })),
         });
+        if let Some(w) = health.capture.writer.as_ref().filter(|w| w.wal_over_cap()) {
+            // bn-1ppn: only a reader holding an old snapshot keeps it there.
+            reply = reply.advise(Advice::new(
+                AdviceLevel::Warn,
+                crate::obs::status::WAL_OVER_CAP,
+                format!(
+                    "the store's WAL is {} bytes, past its cap of {}: a reader of the \
+                     project holds an old snapshot; it shrinks at the first commit after \
+                     that reader ends",
+                    w.wal_bytes, w.wal_cap_bytes
+                ),
+            ));
+        }
         if let Some(failure) = ctx.capture.state().failure() {
             reply = reply
                 .advise(Advice::new(

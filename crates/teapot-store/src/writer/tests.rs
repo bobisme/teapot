@@ -1255,16 +1255,174 @@ fn the_wal_stays_under_its_cap_under_sustained_capture_with_a_reader() {
     assert!(reads > 0, "the reader ran");
     // How many restarts fit in the run depends on machine load; the cap
     // below is the property.
-    assert!(stats.wal_restarts >= 1, "the WAL restarted: {stats:?}");
+    // The WAL restarted: its file shrank (only a restarted log is cut back
+    // to journal_size_limit). Not `wal_restarts`: a restart checkpoint can
+    // copy every frame and still report busy because a reader was on an old
+    // mark, and when that reader moves to the new end (mark 0) before the
+    // next BEGIN, the log restarts all the same (bn-1ppn: 39 shrinks with
+    // `wal_restarts: 0` in one run of 304).
+    assert!(
+        sampler.shrinks.load(AtomicOrdering::Relaxed) >= 1,
+        "the WAL restarted: {stats:?}"
+    );
     assert!(
         sampler.samples.load(AtomicOrdering::Relaxed) >= 100,
         "sampled per batch"
     );
+    // bn-1ppn: past twice the threshold the WAL grows only when a restart
+    // waited the whole CHECKPOINT_WAIT for a reader. This reader's
+    // transactions are microseconds long, but a thread descheduled inside one
+    // holds its snapshot for as long: that is allowed, and counted.
     assert!(
-        max <= 4 * THRESHOLD,
-        "WAL reached {max} bytes, over the cap of {}",
+        max <= 4 * THRESHOLD || stats.wal_restart_expired > 0,
+        "WAL reached {max} bytes, over the cap of {}, with no reader in the way",
         4 * THRESHOLD
     );
+    assert_eq!(stats.wal_cap, 4 * THRESHOLD);
+    writer.shutdown().expect("shutdown");
+}
+
+/// bn-1ppn, the cause: SQLite lets one connection checkpoint at a time, and a
+/// checkpoint that finds the checkpoint lock taken returns busy at once,
+/// without asking its busy handler. So the writer's bounded wait for readers
+/// never covered the passive thread's checkpoint: while that one ran (a sync
+/// on a slow disk), every restart failed with no reader in the way. Here a
+/// checkpoint on another connection holds the lock (waiting for a reader).
+#[test]
+fn a_restart_checkpoint_does_not_wait_for_another_checkpoint() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let path = tmp.path().join("db.sqlite");
+    let open = || {
+        let conn = Connection::open(&path).expect("open");
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;")
+            .expect("wal");
+        conn
+    };
+    let writer = open();
+    writer
+        .execute_batch("CREATE TABLE t (x); INSERT INTO t VALUES (1);")
+        .expect("create");
+    // A reader on an old snapshot, then more frames after it.
+    let reader = open();
+    reader.execute_batch("BEGIN").expect("begin");
+    assert_eq!(count(&reader, "SELECT count(*) FROM t"), 1);
+    writer
+        .execute_batch("INSERT INTO t VALUES (2)")
+        .expect("insert");
+
+    let (holding, held) = std::sync::mpsc::channel::<()>();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let other = std::thread::spawn({
+        let path = path.clone();
+        move || {
+            let mut conn = Connection::open(&path).expect("open");
+            let mut first = true;
+            conn.busy_handler(Some(move |_| {
+                // Called while waiting for the reader, with the checkpoint
+                // lock held: say so once, then wait to be let go.
+                if first {
+                    first = false;
+                    holding.send(()).expect("holding");
+                    released.recv().expect("released");
+                }
+                false
+            }))
+            .expect("handler");
+            conn.query_row("PRAGMA wal_checkpoint(RESTART)", [], |r| r.get::<_, i64>(0))
+                .expect("checkpoint")
+        }
+    });
+    held.recv().expect("the other checkpoint holds the lock");
+
+    let calls = Arc::new(AtomicU32::new(0));
+    let asked = Arc::clone(&calls);
+    let mut mine = open();
+    mine.busy_handler(Some(move |_| {
+        asked.fetch_add(1, AtomicOrdering::Relaxed);
+        std::thread::sleep(Duration::from_millis(1));
+        true
+    }))
+    .expect("handler");
+    let busy: i64 = mine
+        .query_row("PRAGMA wal_checkpoint(RESTART)", [], |r| r.get(0))
+        .expect("checkpoint");
+    assert_eq!(busy, 1, "busy");
+    assert_eq!(
+        calls.load(AtomicOrdering::Relaxed),
+        0,
+        "the busy handler was never asked"
+    );
+
+    release.send(()).expect("release");
+    assert_eq!(other.join().expect("other"), 1, "it gave up on the reader");
+    reader.execute_batch("COMMIT").expect("commit");
+}
+
+fn wal_len(wal: &std::path::Path) -> u64 {
+    std::fs::metadata(wal).map_or(0, |m| m.len())
+}
+
+/// bn-1ppn, the guarantee, both halves, forced. A reader holds one snapshot
+/// across many commits: the WAL cannot restart (SQLite keeps the frames that
+/// reader may still need) and grows past the cap, while capture goes on; each
+/// restart past twice the threshold waits its bounded time and gives up. The
+/// reader ends: the next batch restarts the WAL, and its commit brings the
+/// file back under the threshold. The passive thread runs every 20 ms
+/// throughout and never gets in the way.
+#[test]
+fn a_held_reader_grows_the_wal_and_the_next_commit_after_it_ends_shrinks_it() {
+    const THRESHOLD: u64 = 128 * 1024;
+    let (_tmp, dir, acquired) = project();
+    let wal = crate::open::side_files(&dir.db_path())[0].clone();
+    let writer = Writer::start(
+        &dir,
+        &acquired.lock,
+        WriterConfig {
+            wal_checkpoint_bytes: THRESHOLD,
+            ..config()
+        },
+        BlobConfig::default(),
+    )
+    .expect("start");
+    let tx = writer.sender();
+    let mut records = 0;
+    let mut commit_flow = || {
+        send_flow(&tx);
+        records += 5;
+        wait_until("the flow committed", || {
+            writer.stats().committed_records == records
+        });
+    };
+    commit_flow();
+
+    let reader = open_read(&dir).expect("reader");
+    reader.execute_batch("BEGIN").expect("begin");
+    let seen = count(&reader, "SELECT count(*) FROM flows");
+    let restarts = writer.stats().wal_restarts;
+    let mut flows = 0;
+    while wal_len(&wal) <= 4 * THRESHOLD {
+        commit_flow();
+        flows += 1;
+        assert!(flows < 1000, "the WAL grows while the reader holds on");
+    }
+    let held = writer.stats();
+    assert_eq!(held.wal_restarts, restarts, "no restart under the reader");
+    assert!(
+        held.wal_restart_expired >= 1,
+        "waited and gave up: {held:?}"
+    );
+    assert_eq!(
+        count(&reader, "SELECT count(*) FROM flows"),
+        seen,
+        "the reader still reads its snapshot"
+    );
+
+    reader.execute_batch("COMMIT").expect("end the read");
+    commit_flow();
+    let after = writer.stats();
+    assert_eq!(after.wal_restarts, restarts + 1, "{after:?}");
+    let len = wal_len(&wal);
+    assert!(len < THRESHOLD, "WAL {len} bytes after the restart");
     writer.shutdown().expect("shutdown");
 }
 

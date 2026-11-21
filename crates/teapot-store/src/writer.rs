@@ -71,22 +71,39 @@
 //!   every control call), when the `-wal` file has reached
 //!   [`WriterConfig::wal_checkpoint_bytes`] (16 MiB), the writer runs
 //!   `wal_checkpoint(RESTART)` on its own connection with no transaction
-//!   open. There is no other writer to wait for. Readers still on the WAL
-//!   make it busy: under twice the threshold it does not wait for them (a
-//!   restart is tried again before every batch, and readers come and go);
-//!   past twice the threshold it waits for them, at most [`CHECKPOINT_WAIT`]
-//!   (100 ms; readers keep their transactions short, plan 5.4). Waiting
-//!   costs the queued records that long, so it is kept for a WAL that the
-//!   readers have kept from restarting. When it completes, the `BEGIN IMMEDIATE`
-//!   that follows starts on read mark 0 and the transaction's frames go to
-//!   the start of the WAL. When it is busy (a reader held on, or the passive
-//!   thread held the checkpoint lock), nothing is lost: the writer tries again
-//!   before its next batch. `journal_size_limit` is half the threshold, so
-//!   the file shrinks back on the first commit after a restart. Sizes are
-//!   counted from the file, which is what the disk budget sees. The stated
-//!   cap is four times the threshold (64 MiB): twice the threshold plus
-//!   what is committed while readers make waits fail, measured in
-//!   `notes/m1-storage-benchmark.md`.
+//!   open. There is no other writer to wait for, and from the threshold on
+//!   no other checkpoint either: SQLite runs one checkpoint at a time, and a
+//!   checkpoint that finds another one running is busy at once, without
+//!   asking its busy handler, so the passive thread starts none while the
+//!   WAL is at or past the threshold (bn-1ppn: on a slow disk its syncs held
+//!   the checkpoint lock most of the time, and the WAL passed its cap with no
+//!   reader in the way). Readers still on the WAL make it busy: under twice
+//!   the threshold the writer waits for nobody (a restart is tried again
+//!   before every batch, and readers come and go); past twice the threshold
+//!   it waits for a passive checkpoint already running to end (one copy and
+//!   sync, once) and for the readers, at most [`CHECKPOINT_WAIT`] (100 ms;
+//!   readers keep their transactions short, plan 5.4). Waiting costs the
+//!   queued records that long, so it is kept for a WAL that the readers have
+//!   kept from restarting. When it completes, the `BEGIN IMMEDIATE` that
+//!   follows starts on read mark 0 and the transaction's frames go to the
+//!   start of the WAL. When it is busy, nothing is lost: the writer tries
+//!   again before its next batch. `journal_size_limit` is half the
+//!   threshold, so the file shrinks back on the first commit after a
+//!   restart. Sizes are counted from the file, which is what the disk budget
+//!   sees.
+//!
+//!   **What is promised.** The cap is four times the threshold (64 MiB;
+//!   [`WriterStats::wal_cap`]), and it is not a hard bound: SQLite cannot
+//!   restart a WAL that a reader's snapshot still needs, and a writer that
+//!   waited for readers without bound would stall capture (plan 5.4). So:
+//!   past twice the threshold the WAL grows only by batches whose restart
+//!   waited the whole [`CHECKPOINT_WAIT`] for a reader
+//!   ([`WriterStats::wal_restart_expired`]); with readers that come and go
+//!   it stays under the cap; a reader that holds one snapshot keeps it
+//!   growing for as long as it holds it; and the first batch after no
+//!   reader holds a snapshot in the WAL any more restarts it, and that
+//!   batch's commit brings the file back under the threshold. `proxy status` shows the size, the cap and a warning
+//!   past it.
 //!
 //! On a clean shutdown the writer runs `wal_checkpoint(TRUNCATE)` after its
 //! last commit. The indexer's connection (bn-2r0) also sets
@@ -182,7 +199,7 @@ mod tests;
 
 use std::collections::BTreeMap;
 use std::io;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -340,9 +357,17 @@ pub struct WriterStats {
     pub wal_restarts: u64,
     /// Restart checkpoints that were busy and are retried at a later batch.
     pub wal_restart_busy: u64,
+    /// Of those, the ones that waited the whole [`CHECKPOINT_WAIT`] for
+    /// readers (bn-1ppn): a reader held a snapshot that long. Past twice the
+    /// threshold the WAL grows only by these (module docs, "Checkpoints").
+    pub wal_restart_expired: u64,
     /// The `-wal` file's size when the writer last looked (before each
     /// batch), in bytes.
     pub wal_bytes: u64,
+    /// The stated WAL cap: four times [`WriterConfig::wal_checkpoint_bytes`].
+    /// Only a reader that holds a snapshot keeps the WAL past it, and a
+    /// health view warns then.
+    pub wal_cap: u64,
     /// Duration of the last commit (blob durability and rows, and `COMMIT`).
     pub last_commit: Duration,
     /// The longest commit so far.
@@ -393,7 +418,9 @@ impl Shared {
             checkpoints: get(&c.checkpoints),
             wal_restarts: get(&c.wal_restarts),
             wal_restart_busy: get(&c.wal_restart_busy),
+            wal_restart_expired: get(&c.wal_restart_expired),
             wal_bytes: get(&c.wal_bytes),
+            wal_cap: get(&c.wal_cap),
             last_commit: Duration::from_micros(get(&c.last_commit_us)),
             max_commit: Duration::from_micros(get(&c.max_commit_us)),
             last_flow_id: self.last_flow(),
@@ -506,7 +533,13 @@ impl Writer {
             config.queue_bytes,
             last_flow,
         ));
-        let checkpointer = Checkpointer::start(checkpoint, Arc::clone(&shared), &config)?;
+        shared.counters.wal_cap.store(
+            config.wal_checkpoint_bytes.saturating_mul(4),
+            Ordering::Relaxed,
+        );
+        let turn = Arc::new(CheckpointTurn::default());
+        let checkpointer =
+            Checkpointer::start(checkpoint, Arc::clone(&shared), Arc::clone(&turn), &config)?;
         let wal = conn
             .path()
             .map(|db| open::side_files(std::path::Path::new(db))[0].clone());
@@ -515,6 +548,7 @@ impl Writer {
             conn,
             wal,
             wal_seen: 0,
+            turn,
             sink,
             shared: Arc::clone(&shared),
             config,
@@ -804,6 +838,9 @@ struct Run<S> {
     wal: Option<std::path::PathBuf>,
     /// Its size when last looked at.
     wal_seen: u64,
+    /// Who may checkpoint: the passive thread, or (past the threshold) only
+    /// this thread.
+    turn: Arc<CheckpointTurn>,
     sink: S,
     shared: Arc<Shared>,
     config: WriterConfig,
@@ -892,6 +929,8 @@ impl<S: BlobSink> Run<S> {
     /// Before a transaction, with none open: when the WAL file has reached
     /// the threshold, a bounded `wal_checkpoint(RESTART)`, so the transaction
     /// that follows restarts the log (see "Checkpoints" in the module docs).
+    /// From the threshold on it owns checkpoints ([`CheckpointTurn`]) and
+    /// hands them back once the WAL is under it again.
     /// Busy is not an error: the next batch tries again. Any other error is
     /// logged and retried the same way; it leaves nothing half-done (a
     /// checkpoint only copies committed pages) and a database that cannot
@@ -903,16 +942,25 @@ impl<S: BlobSink> Run<S> {
         let len = std::fs::symlink_metadata(wal).map_or(0, |m| m.len());
         self.note_wal(len);
         if len < self.config.wal_checkpoint_bytes {
+            self.turn.release();
             return;
         }
         let c = &self.shared.counters;
         // Under twice the threshold, only a restart that needs no waiting;
-        // past it, wait for the readers, boundedly.
-        let wait = if len >= self.config.wal_checkpoint_bytes.saturating_mul(2) {
+        // past it, wait for the passive checkpoint already running (if one
+        // is) and for the readers, boundedly.
+        let past_twice = len >= self.config.wal_checkpoint_bytes.saturating_mul(2);
+        if !self.turn.take(past_twice) {
+            c.wal_restart_busy.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let wait = if past_twice {
             CHECKPOINT_WAIT
         } else {
             Duration::ZERO
         };
+        let expired = Arc::new(AtomicBool::new(false));
+        let gave_up = Arc::clone(&expired);
         let busy_handler = move |tries: i32| {
             #[cfg(test)]
             if std::env::var_os(ABORT_IN_CHECKPOINT).is_some() {
@@ -920,6 +968,7 @@ impl<S: BlobSink> Run<S> {
             }
             let waited = CHECKPOINT_POLL.saturating_mul(u32::try_from(tries).unwrap_or(u32::MAX));
             if waited >= wait {
+                gave_up.store(!wait.is_zero(), Ordering::Relaxed);
                 return false;
             }
             std::thread::sleep(CHECKPOINT_POLL);
@@ -932,17 +981,19 @@ impl<S: BlobSink> Run<S> {
         if let Err(err) = self.conn.busy_timeout(WRITER_BUSY_TIMEOUT) {
             tracing::warn!(error = %err, "store writer: cannot reset its busy timeout");
         }
+        let busy = || {
+            c.wal_restart_busy.fetch_add(1, Ordering::Relaxed);
+            if expired.load(Ordering::Relaxed) {
+                c.wal_restart_expired.fetch_add(1, Ordering::Relaxed);
+            }
+        };
         match result {
             Ok(0) => {
                 c.wal_restarts.fetch_add(1, Ordering::Relaxed);
             }
-            Ok(_) => {
-                c.wal_restart_busy.fetch_add(1, Ordering::Relaxed);
-            }
+            Ok(_) => busy(),
             Err(err) => match Fault::from(err) {
-                Fault::Busy(_) => {
-                    c.wal_restart_busy.fetch_add(1, Ordering::Relaxed);
-                }
+                Fault::Busy(_) => busy(),
                 fault => {
                     c.wal_restart_busy.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(error = %fault.fatal(), "store writer: WAL restart checkpoint failed");
@@ -1144,6 +1195,69 @@ impl<S: BlobSink> Run<S> {
 }
 
 /// The passive-checkpoint thread.
+/// Keeps the passive checkpoint thread and the writer's restart checkpoint
+/// apart (bn-1ppn). SQLite lets one connection checkpoint at a time, and a
+/// checkpoint that finds another running returns busy at once without asking
+/// its busy handler, so the restart's wait for readers did not cover the
+/// passive thread: on a machine with slow syncs the passive thread held the
+/// checkpoint lock most of the time and the WAL grew past its cap with no
+/// reader in the way. Now, once the WAL has reached the threshold, the writer
+/// takes the turn: the passive thread starts no checkpoint until the writer
+/// gives it back (a WAL under the threshold again).
+#[derive(Debug, Default)]
+struct CheckpointTurn {
+    state: Mutex<TurnState>,
+    /// Signalled when a passive checkpoint ends.
+    ended: Condvar,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct TurnState {
+    /// A passive checkpoint is running.
+    passive: bool,
+    /// The writer owns checkpoints (the WAL is at or past the threshold).
+    writer: bool,
+}
+
+impl CheckpointTurn {
+    fn lock(&self) -> std::sync::MutexGuard<'_, TurnState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Passive thread: starts a checkpoint unless the writer owns them.
+    fn begin_passive(&self) -> bool {
+        let mut s = self.lock();
+        if s.writer {
+            return false;
+        }
+        s.passive = true;
+        true
+    }
+
+    fn end_passive(&self) {
+        self.lock().passive = false;
+        self.ended.notify_all();
+    }
+
+    /// Writer: gives checkpoints back to the passive thread.
+    fn release(&self) {
+        self.lock().writer = false;
+    }
+
+    /// Writer: takes checkpoints over. With `wait`, waits for a passive
+    /// checkpoint already running to end (one checkpoint: it copies and
+    /// syncs, and waits for nobody); without, says whether one is running.
+    /// No passive checkpoint starts after this.
+    fn take(&self, wait: bool) -> bool {
+        let mut s = self.lock();
+        s.writer = true;
+        while wait && s.passive {
+            s = self.ended.wait(s).unwrap_or_else(PoisonError::into_inner);
+        }
+        !s.passive
+    }
+}
+
 struct Checkpointer {
     stop: Arc<(Mutex<bool>, Condvar)>,
     thread: Option<JoinHandle<()>>,
@@ -1153,6 +1267,7 @@ impl Checkpointer {
     fn start(
         conn: Connection,
         shared: Arc<Shared>,
+        turn: Arc<CheckpointTurn>,
         config: &WriterConfig,
     ) -> Result<Self, StartError> {
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
@@ -1160,7 +1275,7 @@ impl Checkpointer {
         let flag = Arc::clone(&stop);
         let thread = std::thread::Builder::new()
             .name("teapot-checkpoint".to_owned())
-            .spawn(move || checkpoint_loop(&conn, &shared, &flag, interval))
+            .spawn(move || checkpoint_loop(&conn, &shared, &turn, &flag, interval))
             .map_err(StartError::Spawn)?;
         Ok(Self {
             stop,
@@ -1189,6 +1304,7 @@ impl Drop for Checkpointer {
 fn checkpoint_loop(
     conn: &Connection,
     shared: &Shared,
+    turn: &CheckpointTurn,
     stop: &(Mutex<bool>, Condvar),
     interval: Duration,
 ) {
@@ -1207,15 +1323,20 @@ fn checkpoint_loop(
         if batches == seen {
             continue;
         }
-        seen = batches;
         drop(stopped);
-        match conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
-            Ok((r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
-        }) {
-            Ok(_) => {
-                shared.counters.checkpoints.fetch_add(1, Ordering::Relaxed);
+        // Past the threshold the writer's restart does the copying.
+        if turn.begin_passive() {
+            seen = batches;
+            let result = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+                Ok((r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+            });
+            turn.end_passive();
+            match result {
+                Ok(_) => {
+                    shared.counters.checkpoints.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(err) => tracing::warn!(error = %err, "passive WAL checkpoint failed"),
             }
-            Err(err) => tracing::warn!(error = %err, "passive WAL checkpoint failed"),
         }
         stopped = lock.lock().unwrap_or_else(PoisonError::into_inner);
     }
