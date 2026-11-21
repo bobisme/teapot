@@ -14,9 +14,9 @@ Lua-defined command appears in the CLI and the palette; a hook that calls a
 command gets the documented error and other flows keep moving". **All three
 are met** (section 1). Session two (the lead, the same day, section 11)
 closed the rest: the agent trial, the quiet-machine benchmark ("non-matching
-hooks under 2 %": met) and the plan's "M3 done" mark. One step in this
-record was not done by a person and says so: the typed trust in the agent
-trial (section 2). The real-terminal checks found one M3 defect, fixed here
+hooks under 2 %": met) and the plan's "M3 done" mark. The one step an agent
+may not do, the typed trust in the agent trial, was done by the user later
+the same day (section 11). The real-terminal checks found one M3 defect, fixed here
 (the TUI never showed the hidden-noise count); the watch items found one
 more, fixed here (`flows show` could give a live body and its `captured`
 from two commits); 8 parallel copies of the cli tests found a third (script
@@ -49,7 +49,7 @@ now says it; the script is unchanged.
 |---|---|---|
 | The 8.1 script, unmodified, is a test fixture and passes end to end (hook on request, tag on response, command from CLI and palette) | yes | section 1. The CLI half is the test; the palette half is the real-terminal run (screens 24 to 29) and bn-1904's simulator tests, not a test against the real binary (a pty test of the palette is not written) |
 | The hook-calls-command case is shown with 50 concurrent flows | yes | section 1, row 4 |
-| An agent trial from `teapot --help` alone | **yes, except the person's step** | section 11: a fresh agent wrote, checked, loaded and proved a user script in 24 tool calls, and took a project script as far as an agent may (the trust dry run). The typed confirmation was not done by a person: the lead is an agent and may not type it; it waits for the user. The tests `m3_exit` and `trust_suite` drive the same prompt through a pty and run the script after it. Sticking points: fixed in bn-339l (`043c4ee6`) or filed (bn-20av) |
+| An agent trial from `teapot --help` alone | yes | section 11: a fresh agent wrote, checked, loaded and proved a user script in 24 tool calls, and took a project script as far as an agent may (the trust dry run). The typed confirmation is a person's act: the lead is an agent and may not type it. The user typed it later the same day, and the script then ran (section 11). The tests `m3_exit` and `trust_suite` drive the same prompt through a pty and run the script after it. Sticking points: fixed in bn-339l (`043c4ee6`) or filed (bn-20av) |
 | Plan section 11 M3 marked done with the date; follow-ups filed; the planning bones of M4 and M5 carry the findings | yes | plan 11, M3, "Done 2026-11-21". Follow-ups: the bones listed at the end of section 10. Findings: comments on bn-1d7b (M4 layout) and bn-22b (Plan M5) |
 
 ## 3. Real-terminal checks (vessel)
@@ -470,11 +470,22 @@ TUI losing a key typed while it starts.
   has to type. The look a person gets before the phrase was captured from a
   real pty and showed the same digest as the dry run.
 
-  **Not done: the person's step.** Typing `scripts trust` at the prompt is a
-  person's act; the lead is an agent and may not type it (the attempt was
-  refused, rightly). It waits for the user. What stands in for it in this
-  record: `m3_exit` (section 1) and `trust_suite` drive the same prompt
-  through a pty in tests and the script runs after it.
+  **The person's step, done by the user.** Typing `scripts trust` at the
+  prompt is a person's act; the lead is an agent and may not type it (the
+  attempt was refused, rightly). The user typed it on 2026-11-21, after the
+  rest of this record was written. What the lead checked afterwards, in the
+  trial's environment and with the trial's build (from before bn-339l):
+
+  | Check | Result |
+  |---|---|
+  | `scripts approvals` | `trial2`, state `current`, digest `90318df6…f968278`: the digest the agent's dry run printed |
+  | `scripts list`, no engine | "no engine is running; it is trusted, so it runs when one starts" |
+  | `proxy start --detach`, then `scripts list` | `trial2`, project, `running`, both hooks, the command `trial2.count` |
+  | Three requests through the proxy (200, 404, 404) | `request_sent_head` of a 404 flow has `X-Trial2: 1`; both 404 flows carry `trial2-error`; 6 calls, 0 errors |
+  | `teapot trial2.count --json` | `{"count":2}` |
+
+  The tests say the same of every build: `m3_exit` (section 1) and
+  `trust_suite` drive the prompt through a pty and the script runs after it.
 
   Sticking points, and where each went:
 
@@ -494,8 +505,8 @@ TUI losing a key typed while it starts.
 
 - **Plan section 11, M3 marked done on 2026-11-21** (bn-35lx criterion 4):
   the plan's three exit criteria are met, the benchmark criterion is closed
-  above, and B7 is fixed (bn-mn8z). One thing in this record was not done by
-  a person and says so: the typed trust in the agent trial.
+  above, and B7 is fixed (bn-mn8z). When the mark was made the typed trust
+  in the agent trial was still open; the user did it later that day (above).
 
 - **B7 after its fix** (bn-mn8z, `main` at `5146e908`): the whole cli test
   binary, `m3_exit` included, 8 copies in parallel, 6 rounds:
