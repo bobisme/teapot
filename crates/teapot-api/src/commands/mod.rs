@@ -22,6 +22,7 @@ pub mod flows_values;
 pub mod guide;
 pub mod hosts;
 pub mod intercept;
+pub mod lua_eval;
 pub mod pass;
 pub mod projects;
 pub mod proxy;
@@ -30,6 +31,12 @@ pub mod rules;
 pub mod run;
 pub mod schema;
 pub mod scope;
+pub mod scope_suggest;
+pub mod script_commands;
+pub mod scripts;
+pub mod scripts_check;
+pub mod scripts_new;
+pub mod scripts_trust;
 pub mod stop;
 pub mod version;
 
@@ -138,6 +145,14 @@ pub const ALL: &[Describe] = &[
     CommandInfo::of_streaming::<clients::ClientsAttach>,
     CommandInfo::of::<clients::ClientsSelect>,
     CommandInfo::of::<clients::ClientsList>,
+    // M3 (notes/m3-layout.md): each bone adds its lines directly under its own slot.
+    // bn-3j1u: scripts list|reload|run.
+    // bn-26nu: scripts check.
+    // bn-2wv9: scripts new.
+    // bn-1s43: scripts trust|untrust.
+    // bn-hnd4: lua eval.
+    // bn-1wd5: scope suggest.
+    // bn-6keo: script commands (Lua-defined commands are not here: they live in the engine).
 ];
 
 /// The descriptions of every public command.

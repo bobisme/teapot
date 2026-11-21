@@ -167,6 +167,10 @@ pub const LOCKED: &[Locked] = &[
     // M2 (notes/m2-layout.md): each bone adds its lines directly under its own slot.
     // bn-2us: rules approve (bn-1f9: refused while locked).
     Locked::new("rules.approve", Rule::Always, "rules approve"),
+    // M3 (notes/m3-layout.md): each bone adds its lines directly under its own slot.
+    // (`scripts.trust` and `lua.eval` are above since M1.)
+    // bn-1s43: scripts trust --follow (refused while locked; a flag of scripts.trust).
+    // bn-3j1u: scripts run of a file outside the script directories (refused while locked).
 ];
 
 /// Mutating commands in the policy nouns that the lock deliberately lets
@@ -312,6 +316,11 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
         "removes captured flows; changes no pass or scope, and the audit log keeps the record",
     ),
     // bn-1nb: clients (provisional).
+    // M3 (notes/m3-layout.md): each bone adds its lines directly under its own slot.
+    // bn-3j1u: scripts reload|run.
+    // bn-2wv9: scripts new.
+    // bn-1s43: scripts untrust (it only narrows).
+    // bn-6keo: script commands (how a dynamic command is classified).
 ];
 
 /// The [`LOCKED`] entry for `command`.

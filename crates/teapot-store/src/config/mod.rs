@@ -66,6 +66,8 @@ pub mod hosts;
 pub mod ignore;
 pub mod intercept;
 pub mod log;
+pub mod lua;
+pub mod noise;
 pub mod pass;
 pub mod proxy;
 pub mod rules;
@@ -160,6 +162,10 @@ pub static SECTIONS: &[SectionEntry] = &[
     entry::<rules::Rules>(), // bn-g4f
     // bn-1he: intercept::Intercept.
     entry::<intercept::Intercept>(),
+    // M3 (notes/m3-layout.md): each bone adds its line directly under its own slot.
+    // bn-3pqx: lua::Lua (read by bn-2zkj, bn-2zqg, bn-3tp9).
+    entry::<lua::Lua>(),
+    // bn-272e: noise::Noise.
     entry::<proxy::Proxy>(),        // bn-1kw
     entry::<hosts::Hosts>(),        // bn-3as
     entry::<pass::Pass>(),          // bn-3e1

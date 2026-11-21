@@ -33,6 +33,8 @@
 
 pub mod entry;
 pub mod matcher;
+// bn-1wd5 (M3, notes/m3-layout.md): the scope suggestion.
+pub mod suggest;
 
 use serde::{Deserialize, Serialize};
 

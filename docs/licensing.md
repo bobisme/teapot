@@ -20,6 +20,17 @@ package, and listing it is the safe choice. The snapshot has no licence file of
 its own, so the notices use the standard MIT text for it. Ask the hallpass
 project to add `LICENSE-MIT` and `LICENSE-APACHE` before it is published.
 
+## Lua (M3)
+
+teapot embeds Lua 5.4.9 through `mlua` 0.12 (`lua54`, `vendored`,
+`serialize`; plan 8). `mlua`, `mlua-sys` and `lua-src` are MIT, already on the
+allow-list, so `deny.toml` needs no entry. The vendored C sources are Lua's
+own, MIT, "Copyright (C) 1994-2026 Lua.org, PUC-Rio" (the end of
+`lua-5.4.9/lua.h` in `lua-src`). The `lua-src` package's `LICENSE` carries an
+older copy of that notice (1994-2017) after its own, so `about.hbs` prints the
+Lua 5.4.9 notice itself in section 3. On a bump of `mlua` or `lua-src`, check
+the Lua version that `lua54` selects and update section 3 to its `lua.h`.
+
 ## Checks
 
 `cargo deny check` (config: `deny.toml`) fails if any crate has a licence that is

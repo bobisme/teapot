@@ -53,6 +53,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 3,
         sql: &[include_str!("../sql/v3_live_bodies.sql")],
     },
+    // M3 (notes/m3-layout.md): two bones add a migration. Whichever merges
+    // first takes version 4; the other takes 5 after syncing (rename its
+    // file and its `version`). Add yours under your own slot.
+    // bn-272e: the flows noise column, filled for old flows (`vN_noise.sql`).
+    // bn-1gbx: the script_store table (`vN_script_store.sql`).
 ];
 
 /// The schema version this build writes and reads.

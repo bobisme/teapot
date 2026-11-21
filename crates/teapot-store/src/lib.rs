@@ -25,6 +25,7 @@ pub mod queue;
 pub mod record;
 pub mod recovery;
 pub mod schema;
+pub mod script_store;
 pub mod selector;
 pub mod verify;
 pub mod writer;

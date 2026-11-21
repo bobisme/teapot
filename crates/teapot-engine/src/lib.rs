@@ -23,6 +23,10 @@ pub mod engine;
 pub mod gate;
 pub mod intercept;
 pub mod listener;
+// M3 (notes/m3-layout.md): the Lua host (bn-3pqx; files owned per its table).
+pub mod lua;
+// bn-272e: noise classification at capture.
+pub mod noise;
 pub mod obs;
 pub mod passthrough;
 pub mod pipeline;
@@ -32,6 +36,8 @@ pub mod relay;
 pub mod replay;
 pub mod rules;
 pub mod runtime;
+// bn-1wd5: the scope suggestion.
+pub mod scope_suggest;
 pub mod setup_page;
 mod spawn_retry;
 pub mod stop;

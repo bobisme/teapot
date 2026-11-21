@@ -8,3 +8,23 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+# Light on purpose (notes/m3-layout.md, "teapot-lua"): no asupersync, no
+# teapot-api, no teapot-store, no teapot-engine. The engine reaches in through
+# the types in `handoff`, `ops` and `access`, and implements their traits.
+[dependencies]
+mlua.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+teapot-core.workspace = true
+thiserror.workspace = true
+# bn-1gbx: `t.log` lines go to the engine's log through tracing.
+tracing.workspace = true
+# bn-4z0j adds here, when its code uses them (an unused dependency warns):
+# `regex.workspace = true` for `t.util.re` and `sha2.workspace = true` for
+# `t.util.sha256` (both already workspace dependencies); sha1, md5 and hmac
+# are new and need the licence notices. bn-2o5i needs sha2 for `Digest` too,
+# in teapot-engine (it already depends on sha2) or here.
+
+[dev-dependencies]
+proptest.workspace = true

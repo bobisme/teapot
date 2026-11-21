@@ -29,6 +29,8 @@ pub mod copy;
 pub mod hex;
 pub mod large_body;
 pub mod message;
+// bn-2dne (M3, notes/m3-layout.md): noise hidden by default.
+pub mod noise;
 pub mod table;
 pub mod tokenize;
 

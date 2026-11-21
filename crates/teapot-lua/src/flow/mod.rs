@@ -1,0 +1,11 @@
+//! Flow objects in Lua (plan 8.2): `flow`, `flow.request`, `flow.response`.
+//!
+//! A hook gets a [`crate::handoff::FlowSnapshot`] (owned) turned into
+//! userdata. `read` is read access (bn-1px3); `edit` records writes as an
+//! ordered edit list and turns it into a [`crate::handoff::FlowChange`]
+//! (bn-1plx).
+//!
+//! Owner: bn-1px3 (this file and `read.rs`); bn-1plx (`edit.rs`).
+
+pub mod edit;
+pub mod read;
