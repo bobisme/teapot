@@ -1,0 +1,100 @@
+---
+source: crates/teapot/tests/cli/macros_record.rs
+expression: steady
+---
+{
+  "advice": [
+    {
+      "command": "teapot macros create again --from 1,2,3,4,5 --project <project>",
+      "level": "info",
+      "message": "teapot macros create again --from 1,2,3,4,5 --project <project>",
+      "type": "next"
+    }
+  ],
+  "recorded": {
+    "compute_needed": [],
+    "cookies": [],
+    "cut": null,
+    "cut_left_out": 0,
+    "discarded": false,
+    "dropped": [
+      {
+        "count": 1,
+        "flows": [
+          2
+        ],
+        "reason": "static"
+      },
+      {
+        "count": 1,
+        "flows": [
+          4
+        ],
+        "reason": "telemetry"
+      }
+    ],
+    "dry_run": true,
+    "file": "<project>/.teapot/macros/again.toml",
+    "flows": 5,
+    "name": "again",
+    "origins_set": [],
+    "replaced": false,
+    "rules": [
+      "nonce: step 1 css_selector -> step 2 form nonce",
+      "cart: step 2 json_pointer -> step 3 json $.cart"
+    ],
+    "secrets": [],
+    "session": null,
+    "state_changing": [
+      2,
+      3
+    ],
+    "steps": [
+      {
+        "extracts": [
+          "nonce <- css_selector input[name=\"nonce\"]"
+        ],
+        "flow": 1,
+        "method": "GET",
+        "references": [],
+        "state_changing": false,
+        "step": 1,
+        "substitutes": [],
+        "url": "https://shop.example.test/checkout"
+      },
+      {
+        "extracts": [
+          "cart <- json_pointer /cart"
+        ],
+        "flow": 3,
+        "method": "POST",
+        "references": [
+          "{{nonce}}"
+        ],
+        "state_changing": true,
+        "step": 2,
+        "substitutes": [
+          "form:nonce = {{nonce}}"
+        ],
+        "url": "https://shop.example.test/cart"
+      },
+      {
+        "extracts": [],
+        "flow": 5,
+        "method": "POST",
+        "references": [
+          "{{cart}}"
+        ],
+        "state_changing": true,
+        "step": 3,
+        "substitutes": [
+          "json:cart = {{cart}}"
+        ],
+        "url": "https://shop.example.test/confirm"
+      }
+    ],
+    "unexplained": [],
+    "was_verified": false,
+    "written": false
+  }
+}

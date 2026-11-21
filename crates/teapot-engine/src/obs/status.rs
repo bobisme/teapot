@@ -95,6 +95,10 @@ pub struct HealthSnapshot {
     /// and in-flight requests, and the jobs started and ended; set by the
     /// engine, `None` in a bare snapshot.
     pub jobs: Option<crate::jobs::JobsStatus>,
+    /// The macro being recorded (`macros record`, bn-1752): its name, when
+    /// it started, the last flow before the mark and the session; `None`
+    /// when nothing records, and in a bare snapshot.
+    pub macro_recording: Option<crate::macros::record::RecordingStatus>,
 }
 
 /// Numbers whose source is not built yet; each is `null` until its bone
@@ -387,6 +391,7 @@ impl HealthSnapshot {
             scripts: None,
             script_refusals: None,
             jobs: None,
+            macro_recording: None,
         }
     }
 }

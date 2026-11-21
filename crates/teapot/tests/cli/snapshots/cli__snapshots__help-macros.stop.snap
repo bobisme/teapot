@@ -1,0 +1,59 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Stop recording and write the macro
+
+Usage: teapot macros stop [OPTIONS]
+
+Options:
+      --discard            End the recording and write nothing.
+      --keep-literals      Write values that look like no credential as they are.
+      --replace            Replace a macro of that name (destructive level 2).
+      --session <SESSION>  The session whose secrets hold the credentials; overrides the one
+                           given to `record`.
+  -h, --help               Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Ends the recording `macros record` started and writes the macro file. The steps are the browser's document and API requests since the mark, in order; noise (static assets, telemetry, the browser's own calls, by the class stored at capture), fonts, images, styles and scripts, requests the gate refused, and requests with no response are left out and counted in `dropped`. Correlation then explains each value a later request sends from an earlier response, as an extract rule and a substitution. No credential value is written: a cookie the session's jar carries is left out, and every value correlation could not explain, every cookie and every field or header with a sensitive name is stored as a secret of --session (default: the one given to `record`) and written as {{secret:<session>.<name>}}. Without a session such a macro is not written: it exits 1 (credentials-need-session) with the locations, never the values, and the recording goes on, so `teapot macros stop --session NAME` can follow. A session with no origin gets the recorded origins (said in `origins_set`); one whose origins do not cover them is refused (session-origin). --keep-literals writes values that look like no credential as they are. A step changes state unless its method is GET, HEAD or OPTIONS. An existing macro is replaced only with --replace (level 2: --yes off a terminal); --dry-run writes nothing and keeps recording; --discard ends it and writes nothing. With no recording (none was started, or the engine restarted since) it exits 1. Needs a running engine.
+
+Examples:
+  # Write the macro
+  teapot macros stop
+
+  # Keep its credentials as secrets of alice
+  teapot macros stop --session alice --json
+
+  # See what it would write
+  teapot macros stop --dry-run
+
+Agent workflow:
+  # Start
+  teapot macros record checkout --session alice
+
+  # Do the steps in the browser, then
+  teapot macros stop --json
+  {"recorded":{"name":"checkout","file":"...","written":true,"session":"alice","flows":7,"dropped":[{"reason":"asset","count":2,"flows":[414,415]}],"steps":[{"step":1,"flow":413,"method":"GET","url":"https://shop.test/checkout",...}],"state_changing":[2,3],"rules":["csrf_token: step 1 css_selector -> step 2 form csrf_token"],"secrets":["alice.sid"],...},"advice":[...]}
+
+  # Read it
+  teapot macros show checkout
+
+Changes state; needs a running engine.
+Destructive (level 2): confirm with --yes when not at a terminal.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

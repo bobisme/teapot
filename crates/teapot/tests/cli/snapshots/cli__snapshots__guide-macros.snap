@@ -7,17 +7,26 @@ Record and replay a multi-step action
 1. The requests of the action, as captured
    teapot flows list 'host:app.example.test'
 
-2. Check a macro against its recorded flows: what no response explains, what is broken; nothing is sent (exit 3 when anything is)
+2. Start recording, keeping credentials in a session
+   teapot macros record checkout --session alice
+
+3. Do the action in the browser, then write the macro
+   teapot macros stop
+
+4. Or write one from flows already captured
+   teapot macros create checkout --from 401,405,412 --session alice --dry-run
+
+5. Check a macro against its recorded flows: what no response explains, what is broken; nothing is sent (exit 3 when anything is)
    teapot macros check checkout --flows 401,405,412
 
-3. The project's macros, and which are verified
+6. The project's macros, and which are verified
    teapot macros list
 
-4. One macro: steps, what each reads and substitutes, references
+7. One macro: steps, what each reads and substitutes, references
    teapot macros show checkout
 
-5. Delete a macro file (needs --yes off a terminal)
+8. Delete a macro file (needs --yes off a terminal)
    teapot macros remove checkout --dry-run
 
-6. What a run would send and cost, then run it as a session
+9. What a run would send and cost, then run it as a session
    teapot macros run checkout --session alice --dry-run

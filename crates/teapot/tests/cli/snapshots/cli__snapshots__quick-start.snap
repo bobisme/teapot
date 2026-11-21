@@ -65,10 +65,13 @@ Commands:
   teapot jobs stop               Stop one job, or every job, and wait for it to end
   teapot lua eval                Run a Lua chunk once in the running engine and print what it returns
   teapot macros check            Check a macro against its recorded responses, sending nothing
+  teapot macros create           Write a macro from captured flows
   teapot macros list             List the project's macros and whether each is verified
+  teapot macros record           Start recording a macro from the browser's requests
   teapot macros remove           Delete a macro file
   teapot macros run              Run a macro's steps in order as a session
   teapot macros show             Show a macro: its steps, what each reads and substitutes, and its references
+  teapot macros stop             Stop recording and write the macro
   teapot params list             List every parameter seen, with where it appears and sample values
   teapot pass attach             Attach a hallpass pass to this project
   teapot pass check              Ask whether the pass would allow a destination

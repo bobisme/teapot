@@ -422,6 +422,18 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
     ),
     // bn-yur1: authz compare.
     // bn-1752: macros record|stop|create.
+    (
+        "macros.record",
+        "marks the engine as recording a macro; sends nothing and changes no pass, scope or what the proxy may reach",
+    ),
+    (
+        "macros.stop",
+        "writes a macro file and session secrets from captured flows; sends nothing and changes no pass, scope or what the proxy may reach",
+    ),
+    (
+        "macros.create",
+        "writes a macro file and session secrets from captured flows; sends nothing and changes no pass, scope or what the proxy may reach",
+    ),
     // bn-2mm2: macros remove.
     (
         "macros.remove",

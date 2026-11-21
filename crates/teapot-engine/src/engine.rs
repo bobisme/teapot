@@ -472,6 +472,9 @@ pub struct EngineCtx {
     /// with [`crate::challenge::Challenges::replace`].
     pub challenges: crate::challenge::Challenges,
     // bn-1752: the macro recording mark (`crate::macros::record`).
+    /// The macro being recorded (`macros record`, bn-1752): one at a time,
+    /// lost when the engine stops.
+    pub macro_recorder: crate::macros::record::Recorder,
 
     // bn-ouw4: the listener mode (`crate::modes`).
     /// The listener mode the engine runs in, from `--mode` or `proxy.mode`.
@@ -575,6 +578,7 @@ impl EngineCtx {
         health.pending.sitemap_backlog = self.discovery.backlog();
 
         // bn-1752: the macro being recorded, if any.
+        health.macro_recording = self.macro_recorder.status();
         health
     }
 }
@@ -1223,6 +1227,7 @@ pub fn run(
         // bn-175c: the challenge matcher.
         challenges,
         // bn-1752: the macro recording mark.
+        macro_recorder: crate::macros::record::Recorder::default(),
 
         // bn-ouw4: the listener mode.
         mode: listener_mode,

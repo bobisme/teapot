@@ -210,6 +210,9 @@ pub const ALL: &[Describe] = &[
     CommandInfo::of::<macros::MacrosShow>,
     CommandInfo::of::<macros::MacrosRemove>,
     // bn-1752: macros record|stop|create.
+    CommandInfo::of::<macros_record::MacrosRecord>,
+    CommandInfo::of::<macros_record::MacrosStop>,
+    CommandInfo::of::<macros_record::MacrosCreate>,
     // bn-211n: macros check.
     CommandInfo::of::<macros_check::MacrosCheck>,
     // bn-3v8u: macros run.
