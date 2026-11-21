@@ -756,8 +756,21 @@ fn a_full_hook_queue_is_busy_at_once_unedited_tagged_and_charged_to_nobody() {
         (0, 0),
         "nobody held the thread for a hook: {fine:?}"
     );
-    // Released, the queue drains and the hook edits again.
+    // Released, the queue drains and the hook edits again. The queue runs in
+    // order, so a job queued now runs after the 1,024 before it: its signal
+    // says the hook thread is free. Without the wait the next flow can meet
+    // a queue that is still full, or miss its deadline behind those jobs,
+    // and pass unedited, as it should.
     blocker.release();
+    let (drained, wait) = mpsc::channel();
+    wait_until("a free place in the queue", || {
+        let drained = drained.clone();
+        let work: Work = Box::new(move |_, _| {
+            let _ = drained.send(());
+        });
+        host.lua.hook().try_run(work).is_ok()
+    });
+    wait.recv_timeout(HANG_GUARD).expect("the queue drained");
     let after = host.flow();
     assert!(
         text(&after.upstream).contains("X-Fine: 1"),
