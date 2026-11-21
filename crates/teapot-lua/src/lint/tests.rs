@@ -543,3 +543,52 @@ fn a_registration_through_an_alias_is_listed_for_scripts_trust() {
     ));
     assert_eq!(report.registered, ["line 3: on request"]);
 }
+
+/// bn-240q: `__gc` and `__close` keys and `<close>` locals are warnings
+/// (the run-time refusal is the gate); a mere mention is not.
+#[test]
+fn finalizers_and_close_handlers_are_warned_about_where_they_are_set() {
+    let report = run(&script(
+        r#"
+local mt = { __gc = function() end }
+local mt2 = { ["__close"] = function() end }
+mt.__close = function() end
+mt2["__gc"] = function() end
+t.on("request", function(flow)
+  local x <close> = setmetatable({}, mt)
+  local y <const> = 1
+  if mt.__gc == nil then end
+  local name = "__close"
+end)
+"#,
+    ));
+    let warned: Vec<(&str, Option<u32>)> =
+        report.findings.iter().map(|f| (f.code, f.line)).collect();
+    assert_eq!(
+        warned,
+        [
+            ("gc-refused", Some(3)),
+            ("close-handler", Some(4)),
+            ("close-handler", Some(5)),
+            ("gc-refused", Some(6)),
+            ("close-handler", Some(8)),
+        ],
+        "{:?}",
+        report.findings
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|f| f.severity == Severity::Warning)
+    );
+    assert_eq!(report.errors(), 0);
+    assert!(
+        report.findings[1]
+            .message
+            .contains("replaces it and disables this script"),
+        "{}",
+        report.findings[1].message
+    );
+    assert!(report.findings[0].message.contains("refused"));
+}

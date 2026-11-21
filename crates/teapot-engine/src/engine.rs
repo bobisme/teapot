@@ -513,7 +513,9 @@ impl EngineCtx {
         health.scripts_following = self.lua.followed_names();
         health.requests = self.allocator.status();
         // bn-30oe: per-script hook health.
-        let scripts = self.lua.health().report();
+        let mut scripts = self.lua.health().report();
+        // bn-240q: a stuck state was replaced, or Lua is off.
+        scripts.host = self.lua.host_problem();
         health.pending.hook_latency_p95_us = scripts.scripts.iter().filter_map(|s| s.p95_us).max();
         health.scripts = Some(scripts);
         health.pending.index_backlog = self

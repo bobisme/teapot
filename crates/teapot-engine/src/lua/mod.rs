@@ -31,6 +31,7 @@
 //! | `health.rs` | per-script counters, disable after 20 failures | bn-30oe |
 //! | `access.rs` | `t.store` (map + write-through), `t.scope` | bn-1gbx |
 //! | `commands.rs` | script commands in the registry, socket and CLI | bn-6keo |
+//! | `watchdog.rs` | a stuck state is abandoned and replaced; the cap | bn-240q |
 
 pub mod access;
 pub mod call;
@@ -44,6 +45,7 @@ pub mod ops;
 pub mod runner;
 pub mod stage;
 pub mod trust;
+pub mod watchdog;
 
 use std::sync::Arc;
 
@@ -63,8 +65,9 @@ pub struct Lua {
     /// the pipeline stage (bn-39op, `stage.rs`).
     hook: Arc<call::HookCaller>,
     // bn-1qnr: the check state's handle (`teapot_lua::check`) and the runner (`runner.rs`).
-    /// The check thread (bn-1qnr); `None` when the OS refused the thread.
-    check: Option<CheckHost>,
+    /// The check thread (bn-1qnr); empty when the OS refused the thread
+    /// (bn-240q: replaceable, `watchdog.rs`).
+    check: watchdog::CheckSlot,
     /// What the check state's coroutines wait on (bn-1qnr).
     runner: Arc<runner::Runner>,
     // bn-3vtc: the loaded set and its generation (`loader.rs`).
@@ -97,6 +100,9 @@ pub struct Lua {
     /// Counts of `websocket_message`, `flow_error`, `tls_connect`, `start`
     /// and `stop` calls and failures (bn-2nel).
     events: Arc<events::EventCounters>,
+    // bn-240q: the watchdog (`watchdog.rs`).
+    /// Finds a stuck state; the replacement count; why Lua is off (bn-240q).
+    watch: watchdog::Supervisor,
 }
 
 impl Lua {
@@ -137,13 +143,13 @@ impl Lua {
         // `attach`, in `engine.rs` (`Lua::load_scripts`); the set starts empty.
         // bn-2o5i: start the trust watcher: in `attach`, once the engine's
         // approval store and runtime are there (`trust::watch`).
-        Self {
+        let lua = Self {
             limits,
             // M3: the fields above, in the same order.
             // bn-2zkj.
             hook: Arc::new(hook),
             // bn-1qnr.
-            check,
+            check: watchdog::CheckSlot::new(check),
             runner,
             // bn-3vtc.
             scripts: Arc::new(loader::Loader::new()),
@@ -163,7 +169,12 @@ impl Lua {
             cmd: ops::cmd::CmdRegistry::default(),
             // bn-2nel.
             events: Arc::default(),
-        }
+            // bn-240q.
+            watch: watchdog::Supervisor::start(&limits, config.check_stuck_after),
+        };
+        // bn-240q: watch both states from now on.
+        lua.watch_states();
+        lua
     }
 
     /// The limits in force.
@@ -181,6 +192,9 @@ impl Lua {
             "stopping the Lua states"
         );
         // M3 (notes/m3-layout.md): one step per bone, under its own slot.
+        // bn-240q: no replacement from here on; abandoned threads are never
+        // waited on.
+        self.watch.stop();
         // bn-2nel: run the `stop` hooks in both states.
         let report = self.run_stop_hooks();
         tracing::debug!(?report, "the scripts' stop hooks");
@@ -189,9 +203,7 @@ impl Lua {
         // bn-1s43: following ends with the engine.
         self.follow.clear();
         // bn-1qnr: cancel the jobs, stop and join the check thread.
-        if let Some(check) = &self.check {
-            check.stop();
-        }
+        self.check.stop();
         self.runner.shutdown();
         // bn-2zkj: stop and join the hook thread.
         let stopped = self.hook.stop();
@@ -227,6 +239,8 @@ impl Lua {
         // bn-2o5i: project scripts are judged by the engine's approval
         // store from the first load on; the trust watcher starts.
         self.attach_trust(engine);
+        // bn-240q: stuck states are replaced on the engine's runtime.
+        self.spawn_recovery(engine);
     }
 
     /// The services both states are given (bn-1gbx): tests read the store.
@@ -254,14 +268,23 @@ impl Lua {
     /// pass stop is latched; [`JobError::Unavailable`] when the check
     /// state refuses it.
     pub fn submit(&self, job: Job) -> Result<(), JobError> {
-        if let Some(check) = &self.check {
+        // bn-240q: Lua is off after too many stuck states.
+        if let Some(why) = self.lua_off() {
+            let error = JobError::Unavailable(why);
+            (job.done)(Err(error.clone()));
+            return Err(error);
+        }
+        if let Some(check) = self.check.current() {
             // bn-pba0: on the stop path once attached.
             if let Some(stop) = self.stop.get() {
-                return runner::submit(stop, check, job);
+                return runner::submit(stop, &check, job);
             }
             return check.submit(job);
         }
-        let error = JobError::Unavailable("the check state did not start".to_owned());
+        let error = JobError::Unavailable(
+            "the check state is not running (it did not start, or a fresh one is starting after a stuck one)"
+                .to_owned(),
+        );
         (job.done)(Err(error.clone()));
         Err(error)
     }
@@ -270,7 +293,7 @@ impl Lua {
     /// operations' region is cancelled, its `done` gets
     /// [`JobError::Cancelled`].
     pub fn cancel_job(&self, job: JobId) {
-        if let Some(check) = &self.check {
+        if let Some(check) = self.check.current() {
             check.cancel(job);
         }
     }

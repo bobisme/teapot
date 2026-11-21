@@ -29,6 +29,12 @@
 //! The deadline is the engine's (`engine/lua/call.rs`): it awaits the reply
 //! with [`crate::Limits::hook_deadline`], and a late reply goes nowhere.
 //!
+//! A thread stuck where no limit reaches (a `__close` handler, a native
+//! call: see `limits.rs`) is found by the engine's watchdog through
+//! [`HookHost::gauge`] and given up with [`HookHost::abandon`]: calls are
+//! refused at once from then on, and the thread is left to end by itself
+//! (bn-240q).
+//!
 //! Owner: bn-2zkj. `limits` (instruction and memory limits) is bn-2zqg's;
 //! its seams are the `bn-2zqg` comments below.
 
@@ -49,7 +55,7 @@ use mlua::Lua;
 use crate::Limits;
 use crate::error::{ErrorKind, ScriptError};
 use crate::handoff::{FlowChange, HookCall, HookOutcome, HookReply};
-use crate::limits::{Limiter, TopLevel};
+use crate::limits::{Gauge, Limiter, TopLevel};
 use limits::InstructionLimitHit;
 
 /// How long [`HookHost::stop`] waits for the thread to end (bn-2zkj: "joined
@@ -175,6 +181,8 @@ pub struct HookHost {
     /// The thread and the channel that closes when it ends; `None` once
     /// stopped.
     thread: Mutex<Option<(JoinHandle<()>, Receiver<Infallible>)>>,
+    /// What the watchdog reads of the state (bn-240q).
+    gauge: Gauge,
 }
 
 impl fmt::Debug for HookHost {
@@ -195,7 +203,7 @@ impl HookHost {
     /// no thread is left running.
     pub fn start(limits: &Limits, setup: Setup) -> Result<Self, StartError> {
         let (queue, calls) = mpsc::sync_channel::<Msg>(limits.hook_queue.max(1));
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<Gauge, String>>();
         let (exit_tx, exit_rx) = mpsc::channel::<Infallible>();
         let stopping = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stopping);
@@ -214,10 +222,11 @@ impl HookHost {
             })
             .map_err(StartError::Spawn)?;
         match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Self {
+            Ok(Ok(gauge)) => Ok(Self {
                 queue,
                 stopping,
                 thread: Mutex::new(Some((join, exit_rx))),
+                gauge,
             }),
             Ok(Err(message)) => {
                 let _ = join.join();
@@ -274,6 +283,33 @@ impl HookHost {
         self.stopping.load(Ordering::Acquire)
     }
 
+    /// What the watchdog reads of the state: the call running, whether its
+    /// limiter tripped (bn-240q).
+    #[must_use]
+    pub const fn gauge(&self) -> &Gauge {
+        &self.gauge
+    }
+
+    /// Gives the thread up without waiting for it (bn-240q: it is stuck
+    /// where no limit reaches): the stop flag is set, so every later call
+    /// and work is refused at once ([`Refused::Stopped`]) and the running
+    /// call ends at its next instruction hook if it ever gets back to Lua;
+    /// the stop message is sent; the thread is detached, never joined.
+    /// Calls still queued are dropped unanswered when it ends, if it ends.
+    /// Never blocks. True when the thread was still held (not stopped or
+    /// abandoned before).
+    pub fn abandon(&self) -> bool {
+        self.stopping.store(true, Ordering::Release);
+        let _ = self.queue.try_send(Msg::Stop);
+        let taken = self
+            .thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        // Dropping the handle detaches the thread.
+        taken.is_some()
+    }
+
     /// Stops the thread: sets the stop flag (a running call ends at its next
     /// instruction hook), sends the stop message, and joins the thread
     /// within [`STOP_BOUND`]. Calls still queued are dropped unanswered.
@@ -321,7 +357,7 @@ fn set_up(
     limits: &Limits,
     stopping: &Arc<AtomicBool>,
     setup: Setup,
-    ready: &mpsc::Sender<Result<(), String>>,
+    ready: &mpsc::Sender<Result<Gauge, String>>,
 ) -> Option<(Lua, Box<dyn Dispatch>, Limiter)> {
     // The state is created here and never leaves this thread.
     let lua = Lua::new();
@@ -341,7 +377,7 @@ fn set_up(
         });
     match built {
         Ok((dispatch, limiter)) => {
-            let _ = ready.send(Ok(()));
+            let _ = ready.send(Ok(limiter.gauge().clone()));
             Some((lua, dispatch, limiter))
         }
         Err(e) => {
@@ -372,6 +408,10 @@ fn serve(
                 }
             }
         }
+        // bn-240q: idle between messages, also after a panic left a top
+        // level unsettled (the watchdog would see it as stuck).
+        limiter.gauge().end();
+        limiter.running(None);
     }
     tracing::debug!("the Lua hook thread stopped");
 }
@@ -937,6 +977,45 @@ mod tests {
             micros[micros.len() * 95 / 100],
             micros[micros.len() * 99 / 100]
         );
+    }
+
+    #[test]
+    fn the_hook_state_refuses_gc_and_has_no_debug_library() {
+        let source = "return function()\n  local ok, e = pcall(setmetatable, {}, { __gc = function() end })\n  return { tostring(ok), type(debug), tostring(e):match('__gc field is refused') and 'refused' or tostring(e) }\nend";
+        let host = HookHost::start(&Limits::default(), chunk("gc", source)).expect("start");
+        let HookOutcome::Done(change) = ask(&host, 1, HookEvent::Request).outcome else {
+            panic!("expected a change");
+        };
+        assert_eq!(change.tags, ["false", "nil", "refused"]);
+    }
+
+    #[test]
+    fn an_abandoned_host_refuses_calls_at_once_and_never_waits() {
+        let limits = Limits {
+            hook_instructions: u64::MAX,
+            ..Limits::default()
+        };
+        let source = "return function(event) if event == 'request' then while true do end end end";
+        let host = HookHost::start(&limits, chunk("spin", source)).expect("start");
+        let (spin, rx) = call(1, HookEvent::Request);
+        host.try_call(spin).expect("queued");
+        // The spinning call shows on the gauge.
+        let mut waited = 0;
+        while host.gauge().running().is_none() {
+            assert!(waited < 30_000, "the call never started");
+            std::thread::sleep(Duration::from_millis(1));
+            waited += 1;
+        }
+        assert!(host.abandon());
+        assert!(!host.abandon(), "once");
+        let (late, _) = call(2, HookEvent::Request);
+        assert_eq!(host.try_call(late), Err(Refused::Stopped));
+        // This thread was not stuck: the stop flag ended its call.
+        assert_eq!(
+            rx.recv_timeout(HANG_GUARD).expect("answered").outcome,
+            HookOutcome::Stopped
+        );
+        assert_eq!(host.stop(), StopOutcome::AlreadyStopped);
     }
 
     #[test]

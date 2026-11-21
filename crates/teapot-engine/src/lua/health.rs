@@ -37,6 +37,21 @@
 //! script that failed; this is a filter in the stage instead, and
 //! `disable_scripts` calls [`Health::carry`] so the others keep their counts.)
 //!
+//! # One answer to "is it disabled, and why" (bn-240q)
+//!
+//! [`Health::disabled`] is the one question every reader asks: the stage
+//! and the other hooks ([`Health::withhold`]), `scripts list`, `proxy
+//! status` (the report) and, through `scripts list`, the TUI. A script is
+//! disabled here by its failures (above) or by the watchdog
+//! ([`Health::disable_stuck`]: it held a Lua thread past its limits and the
+//! state was replaced without it); both read the same (state `disabled`,
+//! the reason, `fix: teapot scripts reload`) and both count in
+//! [`HealthReport::disabled`]. A replacement keeps every disabled script
+//! out of the fresh state and keeps its record ([`Health::replace`]); only
+//! a person's `scripts reload` ([`Health::reset`]) enables one again. Once
+//! Lua is off ([`Health::turn_off`]) every script answers so, with the
+//! engine restart as the fix.
+//!
 //! # Cost and bounds
 //!
 //! One mutex, held for a few field updates, per answered call (the hook
@@ -74,6 +89,25 @@ pub const MAX_SCRIPTS: usize = 256;
 
 /// `scripts list` state of a disabled script.
 pub const DISABLED: &str = "disabled";
+
+/// The fix of a disabled script.
+pub const FIX_RELOAD: &str = "teapot scripts reload";
+
+/// The fix of every script once Lua is off.
+pub const FIX_RESTART: &str = "teapot proxy stop, then teapot proxy start";
+
+/// Why a script is disabled ([`Health::disabled`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Disabled {
+    /// One line: why.
+    pub reason: String,
+    /// The failure that disabled it, when there was one.
+    pub failure: Option<Failure>,
+    /// What fixes it: [`FIX_RELOAD`], or [`FIX_RESTART`] once Lua is off.
+    pub fix: &'static str,
+    /// Lua is off: no script runs.
+    pub lua_off: bool,
+}
 
 /// What went wrong, as the last failure of a script.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -148,6 +182,9 @@ pub struct ScriptHealth {
     /// The last failure since the load; for a disabled script, the one that
     /// disabled it.
     pub last_failure: Option<Failure>,
+    /// Why it is disabled (bn-240q); absent while it runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// What `proxy status --json` carries under `health.scripts`.
@@ -162,8 +199,17 @@ pub struct HealthReport {
     /// Timeouts and full queues that no script was holding the hook thread
     /// for (it was between hooks or idle): visible, charged to nobody.
     pub unattributed: Counts,
-    /// Every script of the set that runs, in load order.
+    /// Every script of the set that runs, in load order, then the scripts
+    /// disabled and left out of the load (bn-240q).
     pub scripts: Vec<ScriptHealth>,
+    /// Lua is off, and why (bn-240q: a state got stuck more often than it
+    /// may be replaced); absent while Lua runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lua_off: Option<String>,
+    /// What is wrong with the Lua host (a state was replaced, or Lua is
+    /// off); set by the engine, absent while nothing happened.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -177,6 +223,8 @@ struct Entry {
     log_dropped: u64,
     last: Option<Failure>,
     disabled: bool,
+    /// Why it is disabled (bn-240q).
+    reason: Option<String>,
 }
 
 impl Entry {
@@ -227,10 +275,16 @@ impl Entry {
         Some(u64::from(sorted[rank]))
     }
 
-    fn report(&self, name: &str) -> ScriptHealth {
+    fn report(&self, name: &str, off: Option<&str>) -> ScriptHealth {
+        let answer = answer(Some(self), off);
         ScriptHealth {
             name: name.to_owned(),
-            state: if self.disabled { DISABLED } else { "running" }.to_owned(),
+            state: if answer.is_some() {
+                DISABLED
+            } else {
+                "running"
+            }
+            .to_owned(),
             total: self.total,
             p95_us: self.p95(),
             consecutive_failures: self.consecutive,
@@ -245,6 +299,7 @@ impl Entry {
                 })
                 .collect(),
             last_failure: self.last.clone(),
+            reason: answer.map(|d| d.reason),
         }
     }
 }
@@ -286,6 +341,8 @@ pub struct Health {
     /// Called once with the name of each script just disabled (the engine
     /// runs its `stop` hook).
     on_disable: OnceLock<StopFn>,
+    /// Why Lua is off, once it is (bn-240q).
+    off: Mutex<Option<String>>,
 }
 
 impl Health {
@@ -309,6 +366,7 @@ impl Health {
             }),
             bus: OnceLock::new(),
             on_disable: OnceLock::new(),
+            off: Mutex::new(None),
         }
     }
 
@@ -384,8 +442,98 @@ impl Health {
             .take(MAX_SCRIPTS)
             .map(|n| (n.to_owned(), Entry::default()))
             .collect();
-        self.any_disabled.store(false, Ordering::Release);
+        self.any_disabled
+            .store(self.off_now().is_some(), Ordering::Release);
         drop(inner);
+    }
+
+    /// A new generation after a stuck state was replaced (bn-240q): the
+    /// scripts in `names` run (in load order) and keep their counters; every
+    /// disabled script keeps its record (state, reason, last failure) after
+    /// them, as the load left it out ([`Self::disabled_names`]); the others
+    /// are dropped. Only [`Self::reset`] enables a script again.
+    pub fn replace<'a>(&self, generation: Generation, names: impl IntoIterator<Item = &'a str>) {
+        let mut inner = self.lock();
+        inner.generation = generation;
+        let mut old = std::mem::take(&mut inner.entries);
+        let mut entries: Vec<(String, Entry)> = Vec::new();
+        for name in names.into_iter().take(MAX_SCRIPTS) {
+            let entry = old
+                .iter()
+                .position(|(n, _)| n == name)
+                .map_or_else(Entry::default, |at| old.swap_remove(at).1);
+            entries.push((name.to_owned(), entry));
+        }
+        entries.extend(old.into_iter().filter(|(_, e)| e.disabled));
+        entries.truncate(MAX_SCRIPTS);
+        let any = entries.iter().any(|(_, e)| e.disabled) || self.off_now().is_some();
+        inner.entries = entries;
+        self.any_disabled.store(any, Ordering::Release);
+        drop(inner);
+    }
+
+    /// The scripts disabled now, which a load after a replacement leaves
+    /// out (bn-240q).
+    #[must_use]
+    pub fn disabled_names(&self) -> Vec<String> {
+        self.lock()
+            .entries
+            .iter()
+            .filter(|(_, e)| e.disabled)
+            .map(|(n, _)| n.clone())
+            .collect()
+    }
+
+    /// Disables `name` because it held a Lua thread past its limits and
+    /// the state was replaced without it (bn-240q; the watchdog logs and
+    /// publishes). Its record is made when it had none (a script with no
+    /// hooks, stuck in a check job).
+    pub fn disable_stuck(&self, name: &str, failure: Failure, reason: String) {
+        let mut inner = self.lock();
+        let at = inner.entries.iter().position(|(n, _)| n == name);
+        let at = at.unwrap_or_else(|| {
+            inner.entries.push((name.to_owned(), Entry::default()));
+            inner.entries.len() - 1
+        });
+        let entry = &mut inner.entries[at].1;
+        entry.disabled = true;
+        entry.last = Some(failure);
+        entry.reason = Some(reason);
+        self.any_disabled.store(true, Ordering::Release);
+        drop(inner);
+    }
+
+    /// Lua is off for the rest of the engine run (bn-240q): every script
+    /// answers [`Self::disabled`] with `why`.
+    pub fn turn_off(&self, why: String) {
+        *self.off.lock().unwrap_or_else(PoisonError::into_inner) = Some(why);
+        self.any_disabled.store(true, Ordering::Release);
+    }
+
+    fn off_now(&self) -> Option<String> {
+        self.off
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Whether `name` is disabled, and why: the one answer (module docs).
+    /// One relaxed atomic load while no script is disabled and Lua runs.
+    #[must_use]
+    pub fn disabled(&self, name: &str) -> Option<Disabled> {
+        if !self.any_disabled.load(Ordering::Acquire) {
+            return None;
+        }
+        let off = self.off_now();
+        let inner = self.lock();
+        let entry = inner
+            .entries
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, e)| e);
+        let answer = answer(entry, off.as_deref());
+        drop(inner);
+        answer
     }
 
     /// A new generation with the scripts in `names` only (the trust
@@ -395,22 +543,21 @@ impl Health {
         let mut inner = self.lock();
         inner.generation = generation;
         let keep: Vec<&str> = names.into_iter().collect();
-        inner.entries.retain(|(n, _)| keep.contains(&n.as_str()));
-        let any = inner.entries.iter().any(|(_, e)| e.disabled);
+        // bn-240q: a disabled script keeps its record (a replacement left
+        // it out; only a reload enables it).
+        inner
+            .entries
+            .retain(|(n, e)| keep.contains(&n.as_str()) || e.disabled);
+        let any = inner.entries.iter().any(|(_, e)| e.disabled) || self.off_now().is_some();
         self.any_disabled.store(any, Ordering::Release);
         drop(inner);
     }
 
-    /// True when `name` is disabled. One relaxed atomic load while no script
-    /// is.
+    /// True when `name` is disabled ([`Self::disabled`]). One relaxed
+    /// atomic load while no script is.
     #[must_use]
     pub fn is_disabled(&self, name: &str) -> bool {
-        self.any_disabled.load(Ordering::Acquire)
-            && self
-                .lock()
-                .entries
-                .iter()
-                .any(|(n, e)| n == name && e.disabled)
+        self.disabled(name).is_some()
     }
 
     /// Counts one hook call of `event` that ran `scripts` (in order, each
@@ -509,21 +656,30 @@ impl Health {
             entry.disabled = true;
             self.any_disabled.store(true, Ordering::Release);
             if let Some(last) = entry.last.clone() {
+                entry.reason = Some(self.failures_reason(&last));
                 out.push((name.to_owned(), last));
             }
         }
+    }
+
+    /// Why a script its failures disabled is disabled.
+    fn failures_reason(&self, last: &Failure) -> String {
+        format!(
+            "{} failures in a row, the last in its {} hook{}: {}",
+            self.disable_after,
+            last.hook,
+            last.line
+                .map_or_else(String::new, |l| format!(" at line {l}")),
+            last.message,
+        )
     }
 
     /// One log line and one bus event for a script just disabled.
     fn announce(&self, raw: &str, last: &Failure) {
         let name = mask::escaped(raw.as_bytes());
         let reason = format!(
-            "{} failures in a row, the last in its {} hook{}: {}; `teapot scripts reload` enables it again",
-            self.disable_after,
-            last.hook,
-            last.line
-                .map_or_else(String::new, |l| format!(" at line {l}")),
-            last.message,
+            "{}; `teapot scripts reload` enables it again",
+            self.failures_reason(last)
         );
         tracing::warn!(script = %name, hook = %last.hook, kind = %last.kind, "script disabled: {reason}");
         if let Some(bus) = self.bus.get() {
@@ -554,16 +710,51 @@ impl Health {
     /// The counters now: `proxy status` and `scripts list`.
     #[must_use]
     pub fn report(&self) -> HealthReport {
+        let lua_off = self.off_now();
         let inner = self.lock();
-        let scripts: Vec<ScriptHealth> = inner.entries.iter().map(|(n, e)| e.report(n)).collect();
+        let scripts: Vec<ScriptHealth> = inner
+            .entries
+            .iter()
+            .map(|(n, e)| e.report(n, lua_off.as_deref()))
+            .collect();
+        let generation = inner.generation.0;
+        let unattributed = inner.unattributed;
+        drop(inner);
         HealthReport {
             disable_after: self.disable_after,
-            generation: inner.generation.0,
-            unattributed: inner.unattributed,
+            generation,
+            unattributed,
             disabled: scripts.iter().filter(|s| s.state == DISABLED).count() as u64,
             scripts,
+            lua_off,
+            host: None,
         }
     }
+}
+
+/// Whether a script is disabled and why, from its record (`None`: no record)
+/// and whether Lua is off: the one decision behind [`Health::disabled`] and
+/// the report's `state` and `reason`.
+fn answer(entry: Option<&Entry>, off: Option<&str>) -> Option<Disabled> {
+    let failure = entry.filter(|e| e.disabled).and_then(|e| e.last.clone());
+    if let Some(why) = off {
+        return Some(Disabled {
+            reason: why.to_owned(),
+            failure,
+            fix: FIX_RESTART,
+            lua_off: true,
+        });
+    }
+    let entry = entry.filter(|e| e.disabled)?;
+    Some(Disabled {
+        reason: entry
+            .reason
+            .clone()
+            .unwrap_or_else(|| "disabled".to_owned()),
+        failure,
+        fix: FIX_RELOAD,
+        lua_off: false,
+    })
 }
 
 /// The script the hook thread is running now, in the set loaded now.
@@ -738,7 +929,10 @@ mod tests {
         h.carry(Generation(2), ["b"]);
         assert!(h.is_disabled("b"));
         assert_eq!(h.report().scripts.len(), 1);
+        // bn-240q: a disabled script keeps its record until a reload.
         h.carry(Generation(3), ["a"]);
+        assert!(h.is_disabled("b"));
+        h.reset(Generation(4), ["a"]);
         assert!(!h.is_disabled("b"));
     }
 
@@ -799,6 +993,68 @@ mod tests {
         drop(inner);
         // The last 256 are 745..=1000: the 95th percentile is the 244th of them.
         assert_eq!(h.report().scripts[0].p95_us, Some(745 + 243));
+    }
+
+    fn stuck(message: &str) -> Failure {
+        Failure {
+            hook: String::new(),
+            kind: "stuck".to_owned(),
+            line: None,
+            message: message.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_replacement_keeps_every_disabled_script_and_only_reset_enables() {
+        let h = Health::new(1);
+        h.reset(G, ["a", "b", "c"]);
+        rec(&h, &["a"], &failed("a"));
+        rec(&h, &["c"], &done());
+        assert!(h.is_disabled("a"));
+        h.disable_stuck(
+            "b",
+            stuck("held"),
+            "held the hook thread past its limits; state replaced (1 of 3)".to_owned(),
+        );
+        assert_eq!(h.disabled_names(), ["a", "b"]);
+        // The fresh state loads c only.
+        h.replace(Generation(2), ["c"]);
+        let a = h.disabled("a").expect("a still disabled");
+        assert!(a.reason.contains("1 failures in a row"), "{}", a.reason);
+        assert_eq!(a.fix, FIX_RELOAD);
+        assert!(a.failure.expect("why").message.contains("boom"));
+        let b = h.disabled("b").expect("b disabled");
+        assert_eq!(
+            b.reason,
+            "held the hook thread past its limits; state replaced (1 of 3)"
+        );
+        assert!(h.disabled("c").is_none());
+        let report = h.report();
+        assert_eq!(report.disabled, 2);
+        let names: Vec<&str> = report.scripts.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["c", "a", "b"]);
+        assert_eq!(report.scripts[0].total.calls, 1, "c keeps its counters");
+        assert!(report.scripts[1].reason.is_some());
+        // A person's reload enables them again.
+        h.reset(Generation(3), ["a", "b", "c"]);
+        assert!(h.disabled("a").is_none() && h.disabled("b").is_none());
+    }
+
+    #[test]
+    fn once_lua_is_off_every_script_says_so_with_the_restart_fix() {
+        let h = health(5);
+        assert!(h.disabled("a").is_none());
+        h.turn_off("Lua is off: stuck".to_owned());
+        let a = h.disabled("a").expect("off");
+        assert!(a.lua_off);
+        assert_eq!(
+            (a.reason.as_str(), a.fix),
+            ("Lua is off: stuck", FIX_RESTART)
+        );
+        assert!(h.disabled("never-loaded").is_some());
+        h.reset(Generation(2), ["a"]);
+        assert!(h.disabled("a").is_some(), "a reload does not turn Lua on");
+        assert_eq!(h.report().lua_off.as_deref(), Some("Lua is off: stuck"));
     }
 
     #[test]

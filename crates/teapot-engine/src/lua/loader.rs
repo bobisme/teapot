@@ -350,7 +350,8 @@ impl super::Lua {
 
     /// Finds the scripts again, loads them into both states and swaps the
     /// new set in at once (the module doc has the steps). Publishes
-    /// `EngineEvent::ScriptsChanged` on `bus` when it swapped.
+    /// `EngineEvent::ScriptsChanged` on `bus` when it swapped. Every
+    /// disabled script (by its failures or by the watchdog) loads again.
     ///
     /// # Errors
     ///
@@ -363,7 +364,32 @@ impl super::Lua {
         cx: &Cx,
         bus: Option<&EventBus>,
     ) -> Result<Arc<ScriptSet>, LoadError> {
-        let _guard = self.scripts.begin().ok_or(LoadError::Busy)?;
+        let guard = self.scripts.begin().ok_or(LoadError::Busy)?;
+        self.reload_inner(cx, bus, guard, true).await
+    }
+
+    /// A reload after a stuck state was replaced (bn-240q): every disabled
+    /// script ([`super::health::Health::disabled_names`]: by its failures or
+    /// by the watchdog) stays out and keeps its health record, and a script
+    /// that fails to load is left out of both states (the fresh state has
+    /// no previous revision to keep).
+    pub(super) async fn reload_without_disabled(
+        &self,
+        cx: &Cx,
+        bus: Option<&EventBus>,
+    ) -> Result<Arc<ScriptSet>, LoadError> {
+        let guard = self.scripts.begin().ok_or(LoadError::Busy)?;
+        self.reload_inner(cx, bus, guard, false).await
+    }
+
+    async fn reload_inner(
+        &self,
+        cx: &Cx,
+        bus: Option<&EventBus>,
+        _guard: Loading<'_>,
+        // false after a replacement (bn-240q).
+        keep_previous: bool,
+    ) -> Result<Arc<ScriptSet>, LoadError> {
         let dirs = self
             .scripts
             .dirs
@@ -409,7 +435,9 @@ impl super::Lua {
                 (u.id, status)
             })
             .collect();
-        let files = Arc::new(found.scripts);
+        // bn-240q: after a replacement every disabled script stays out.
+        let (scripts, left_out) = self.leave_out(found.scripts, keep_previous);
+        let files = Arc::new(scripts);
 
         // 2. Prepare in both states.
         let (hook, check) = self.both(
@@ -422,7 +450,11 @@ impl super::Lua {
         let check = check.unwrap_or_else(|| no_answer(&files, "check"));
 
         // 3. Decide.
-        let running: Vec<String> = previous.running.iter().map(|id| id.name.clone()).collect();
+        // bn-240q: after a replacement no previous revision is kept.
+        let running: Vec<String> = (previous.running.iter())
+            .filter(|_| keep_previous)
+            .map(|id| id.name.clone())
+            .collect();
         let (plan, outcomes) = loader::decide(&files, &hook, &check, &running);
         let plan = Arc::new(plan);
 
@@ -448,26 +480,22 @@ impl super::Lua {
 
         // 5. Swap and tell.
         let digests = running_digests(&files, &plan, &previous);
+        let found = (untrusted, found.overridden, found.problems);
+        // bn-240q: and each disabled script's entry, which says why.
+        let scripts = [entries(&files, outcomes, &previous, found), left_out].concat();
         let set = Arc::new(ScriptSet {
             generation,
             table: hook
                 .table
                 .unwrap_or_else(|| Arc::new(HookTable::empty(generation))),
-            scripts: entries(
-                &files,
-                outcomes,
-                &previous,
-                untrusted,
-                found.overridden,
-                found.problems,
-            ),
+            scripts,
             running: hook.scripts,
             digests,
         });
         self.scripts.swap(Arc::clone(&set));
-        // bn-30oe: new counters for the new set; a disabled script runs again.
-        self.health
-            .reset(generation, set.running.iter().map(|id| id.name.as_str()));
+        // bn-30oe: new counters for the new set; a disabled script runs again
+        // (bn-240q: not after a replacement, which keeps every record).
+        self.count_anew(&set, keep_previous);
         log_set(&set);
         if let Some(bus) = bus {
             bus.publish_engine(EngineEvent::ScriptsChanged {
@@ -475,6 +503,32 @@ impl super::Lua {
             });
         }
         Ok(set)
+    }
+
+    /// The files to load, and the entries of those left out: none for a
+    /// reload, every disabled script after a replacement (bn-240q).
+    fn leave_out(
+        &self,
+        found: Vec<ScriptFile>,
+        keep_previous: bool,
+    ) -> (Vec<ScriptFile>, Vec<ScriptEntry>) {
+        let disabled = if keep_previous {
+            Vec::new()
+        } else {
+            self.health.disabled_names()
+        };
+        leave_out(found, &disabled, &self.health)
+    }
+
+    /// The health counters of `set`: new after a reload, kept (with every
+    /// disabled script's record) after a replacement (bn-240q).
+    fn count_anew(&self, set: &ScriptSet, keep_previous: bool) {
+        let names = set.running.iter().map(|id| id.name.as_str());
+        if keep_previous {
+            self.health.reset(set.generation, names);
+        } else {
+            self.health.replace(set.generation, names);
+        }
     }
 
     /// Queues one step on both threads; the receivers of their answers
@@ -495,7 +549,7 @@ impl super::Lua {
         let work = on_check(Box::new(move |v| {
             let _ = ctx.send_blocking(v);
         }));
-        let check = match &self.check {
+        let check = match self.check.current() {
             Some(host) if host.run(work).is_ok() => Pending::Queued(crx),
             _ => Pending::Refused,
         };
@@ -693,6 +747,36 @@ fn running_digests(
         .collect()
 }
 
+/// `found` without the `disabled` scripts (bn-240q: a load after a
+/// replacement), and their entries: kind `disabled`, with the reason
+/// `health` gives (`scripts list` shows them as state `disabled`).
+fn leave_out(
+    found: Vec<ScriptFile>,
+    disabled: &[String],
+    health: &super::health::Health,
+) -> (Vec<ScriptFile>, Vec<ScriptEntry>) {
+    let (scripts, left_out): (Vec<ScriptFile>, Vec<ScriptFile>) = found
+        .into_iter()
+        .partition(|f| !disabled.contains(&f.id.name));
+    let entries = left_out
+        .into_iter()
+        .map(|file| {
+            let reason = health
+                .disabled(&file.id.name)
+                .map_or_else(|| "disabled".to_owned(), |d| d.reason);
+            ScriptEntry {
+                status: ScriptStatus::Failed {
+                    error: ScriptError::new(file.id.name.clone(), ErrorKind::Disabled, reason),
+                    previous_running: false,
+                },
+                id: file.id,
+                registrations: Registrations::default(),
+            }
+        })
+        .collect();
+    (scripts, entries)
+}
+
 /// A queued (or not yet queued) load step.
 enum Pending<T> {
     /// For the hook thread, queued when awaited (its queue is bounded).
@@ -734,15 +818,21 @@ fn committed(
     }
 }
 
+/// The scripts a discovery found that do not load: the untrusted, the
+/// overridden and the unreadable.
+type Others = (
+    Vec<(ScriptId, ScriptStatus)>,
+    Vec<ScriptId>,
+    Vec<(ScriptId, ScriptError)>,
+);
+
 /// The entries of a new set: each loaded file, then the untrusted, the
 /// unreadable and the overridden.
 fn entries(
     files: &[ScriptFile],
     outcomes: Vec<FileOutcome>,
     previous: &ScriptSet,
-    untrusted: Vec<(ScriptId, ScriptStatus)>,
-    overridden: Vec<ScriptId>,
-    problems: Vec<(ScriptId, ScriptError)>,
+    (untrusted, overridden, problems): Others,
 ) -> Vec<ScriptEntry> {
     let mut out = Vec::with_capacity(files.len() + untrusted.len() + overridden.len());
     for (file, outcome) in files.iter().zip(outcomes) {

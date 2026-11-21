@@ -217,9 +217,7 @@ impl super::Lua {
     /// when it is not running.
     #[must_use]
     pub fn check_stats(&self) -> Option<teapot_lua::check::CheckStats> {
-        self.check
-            .as_ref()
-            .and_then(teapot_lua::check::CheckHost::stats)
+        self.check.current().and_then(|c| c.stats())
     }
 }
 

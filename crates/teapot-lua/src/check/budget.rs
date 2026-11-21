@@ -56,7 +56,7 @@ use mlua::Lua;
 
 use crate::error::{ErrorKind, ScriptError};
 pub use crate::limits::Budget;
-use crate::limits::{Limiter, Raise};
+use crate::limits::{Gauge, Limiter, Raise};
 use crate::ops::JobId;
 
 /// The error of `budget`'s overrun in the current resume, for `script`'s
@@ -105,10 +105,19 @@ pub fn is_interrupt(error: &mlua::Error) -> bool {
 ///
 /// mlua's error if the hook cannot be set.
 pub fn install(lua: &Lua, budget: Budget, stopping: Arc<AtomicBool>) -> mlua::Result<Limiter> {
-    Limiter::install(
+    install_gauged(lua, Gauge::new(budget, stopping))
+}
+
+/// [`install`] with a [`Gauge`] the host keeps (bn-240q: the watchdog
+/// reads it; bn-pba0: its halt flag ends the running job).
+///
+/// # Errors
+///
+/// mlua's error if the hook cannot be set.
+pub fn install_gauged(lua: &Lua, gauge: Gauge) -> mlua::Result<Limiter> {
+    Limiter::install_gauged(
         lua,
-        budget,
-        stopping,
+        gauge,
         Raise {
             limit: |_| mlua::Error::external(InstructionLimitHit),
             stop: || mlua::Error::external(Interrupted),
@@ -341,14 +350,17 @@ mod tests {
 
     #[test]
     fn a_cancel_behind_a_swallowing_job_is_handled_once_the_limit_ends_it() {
-        // A cancel is a message: it cannot interrupt a running resume, but
-        // the limit ends the resume, and the state then takes the cancel.
+        // bn-240q: a cancel now halts the running resume at once (it used
+        // to wait for the limit to end it); whichever comes first ends the
+        // job, and the state goes on.
         let (host, _runner) = host(100_000);
         let (tx, rx) = mpsc::channel();
         host.submit(eval(1, SWALLOWERS[0], &tx)).expect("queued");
         host.cancel(JobId(1));
         let (_, r) = rx.recv_timeout(HANG).expect("ended");
-        limit_error(r);
+        if r != Err(JobError::Cancelled) {
+            limit_error(r);
+        }
         host.submit(eval(2, "return 2", &tx)).expect("queued");
         assert_eq!(
             rx.recv_timeout(HANG).expect("job 2").1,

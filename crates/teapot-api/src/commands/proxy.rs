@@ -325,8 +325,11 @@ impl Command for ProxyStatusCommand {
          disable a script), `disabled` (how many are), and per script `calls`, `errors`, \
          `limits`, `timeouts`, `busy`, `p95_us` (round trip), `consecutive_failures`, \
          `state` (`running` or `disabled`), the same per hook event, the `last_failure` \
-         (hook, kind, line, escaped message) and the `t.log` lines kept and dropped; a \
-         reload zeroes them and enables every script.",
+         (hook, kind, line, escaped message) and the `t.log` lines kept and dropped, and \
+         while disabled the `reason` (its failures, or the watchdog: it held a Lua thread \
+         past its limits and the state was replaced without it); `lua_off` once Lua is off \
+         and `host` while a stuck Lua state was replaced or Lua is off. A reload zeroes them \
+         and enables every script; once Lua is off only an engine restart turns it on.",
     )
     .examples(&[
         Example::new("Show the engine", "teapot proxy status"),

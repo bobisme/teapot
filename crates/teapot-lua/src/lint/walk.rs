@@ -5,6 +5,13 @@
 //! It checks the use of `t.` names (unknown names, waiting calls in hooks
 //! and at load, hook-only methods in commands, APIs of later versions) and
 //! records which shared names each role writes and reads.
+//!
+//! bn-240q: it warns on `__gc` and `__close` keys (in a table constructor,
+//! or assigned as a field) and on `<close>` locals. Warnings only: the
+//! run-time check is the gate (`setmetatable` refuses a table with either
+//! field; a `__close` that never ends gets its Lua state replaced and the
+//! script disabled), and a static read cannot tell a metatable from any
+//! other table.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -191,8 +198,74 @@ impl Walker<'_, '_> {
         }
     }
 
-    // bn-240q: the watchdog may refuse `__gc`, `__close` and `debug.sethook`
-    // at run time; the lint for them goes here once that is on main.
+    fn push_warning(&mut self, line: u32, code: &'static str, message: String, fix: String) {
+        self.out.push(Finding {
+            line: Some(line),
+            severity: Severity::Warning,
+            code,
+            message,
+            detail: None,
+            fix: Some(fix),
+        });
+    }
+
+    /// bn-240q: a `__gc` or `__close` key at `at` (a name or a string)
+    /// that is given a value: `{ __gc = f }`, `mt.__close = f`,
+    /// `mt["__gc"] = f`, `{ ["__close"] = f }`.
+    fn finalizer_key(&mut self, at: usize) {
+        let tok = &self.toks[at];
+        let key = tok.text.as_str();
+        if key != "__gc" && key != "__close" {
+            return;
+        }
+        let set = match tok.kind {
+            // `{ __gc = ` or `.__gc =`.
+            Kind::Name => {
+                self.is_at(at + 1, "=")
+                    && !self.is_at(at + 2, "=")
+                    && (matches!(self.stack.last(), Some(Frame::Brace))
+                        || (at > 0 && self.toks[at - 1].is(".")))
+            }
+            // `["__gc"] =`.
+            Kind::Str => {
+                at > 0
+                    && self.toks[at - 1].is("[")
+                    && self.is_at(at + 1, "]")
+                    && self.is_at(at + 2, "=")
+                    && !self.is_at(at + 3, "=")
+            }
+            _ => false,
+        };
+        if !set {
+            return;
+        }
+        let line = tok.line;
+        if key == "__gc" {
+            self.push_warning(
+                line,
+                "gc-refused",
+                "`__gc` finalizers are refused: `setmetatable` raises for a table with a `__gc` field, as a finalizer would run where no instruction limit reaches".to_owned(),
+                "drop the finalizer and release what you hold explicitly".to_owned(),
+            );
+        } else {
+            self.push_warning(
+                line,
+                "close-handler",
+                "`__close` handlers are refused: `setmetatable` raises for a table with a `__close` field, and one set later runs with no instruction limit; if it does not end, the host gives up the Lua state, replaces it and disables this script".to_owned(),
+                "close what you hold explicitly instead of in a __close handler".to_owned(),
+            );
+        }
+    }
+
+    /// bn-240q: `local x <close> = ...`.
+    fn close_local(&mut self, line: u32) {
+        self.push_warning(
+            line,
+            "close-handler",
+            "a `<close>` variable runs its value's `__close` with no instruction limit (and `setmetatable` refuses a table with one); if it does not end, the host gives up the Lua state, replaces it and disables this script".to_owned(),
+            "drop `<close>` and close what you hold explicitly".to_owned(),
+        );
+    }
 
     fn run(&mut self) {
         let mut at = 0;
@@ -222,8 +295,15 @@ impl Walker<'_, '_> {
                 }
                 at + 1
             }
-            Kind::Name => self.name(at),
-            _ => at + 1,
+            Kind::Name => {
+                self.finalizer_key(at);
+                self.name(at)
+            }
+            Kind::Str => {
+                self.finalizer_key(at);
+                at + 1
+            }
+            Kind::Number => at + 1,
         }
     }
 
@@ -292,6 +372,9 @@ impl Walker<'_, '_> {
             self.declare(&name);
             next += 1;
             if self.is_at(next, "<") && self.is_at(next + 2, ">") {
+                if self.tok(next + 1).is_some_and(|t| t.text == "close") {
+                    self.close_local(self.toks[next + 1].line);
+                }
                 next += 3;
             }
             if self.is_at(next, ",") {

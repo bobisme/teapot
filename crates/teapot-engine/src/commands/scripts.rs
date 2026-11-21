@@ -26,7 +26,7 @@ use teapot_api::commands::scripts::{
 };
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply};
 use teapot_core::dirs::Env;
-use teapot_lua::error::ScriptError;
+use teapot_lua::error::{ErrorKind, ScriptError};
 use teapot_lua::loader::{Places, bundled, discover_opened};
 use teapot_lua::ops::{Caller, JobError, JobKind, OpError};
 use teapot_lua::registrations::Registrations;
@@ -133,8 +133,11 @@ fn mark_untrusted(row: &mut ScriptRow, changed: bool, would_override: Option<Sou
 }
 
 /// Puts a script's health in its row: the counters, the last failure and,
-/// for a disabled script, the state, the error and the fix (bn-30oe).
-fn with_health(row: &mut ScriptRow, health: &ScriptHealth, disable_after: u32) {
+/// for a disabled script, the state, the reason and the fix (bn-30oe). The
+/// report's `state` and `reason` are `Health::disabled`'s answer (bn-240q):
+/// disabled by failures, by the watchdog, or because Lua is off, all read
+/// the same.
+fn with_health(row: &mut ScriptRow, health: &ScriptHealth, lua_off: bool) {
     row.calls = health.total.calls;
     row.errors = health.total.errors;
     row.limit_hits = health.total.limits;
@@ -142,26 +145,47 @@ fn with_health(row: &mut ScriptRow, health: &ScriptHealth, disable_after: u32) {
     row.busy = health.total.busy;
     row.p95_us = health.p95_us;
     row.consecutive_failures = u64::from(health.consecutive_failures);
-    let Some(failure) = &health.last_failure else {
+    if let Some(failure) = &health.last_failure {
+        row.last_failure = Some(failure_text(failure));
+    }
+    // A loaded script, or one a replacement left out (bn-240q).
+    let left_out = row.error_kind.as_deref() == Some(ErrorKind::Disabled.as_str());
+    if health.state != health::DISABLED || !(row.state == state::RUNNING || left_out) {
         return;
-    };
-    let line = failure
-        .line
-        .map_or_else(String::new, |l| format!(", line {l}"));
-    let what = format!("{} hook{line}: {}", failure.hook, failure.message);
-    row.last_failure = Some(what);
-    if health.state == health::DISABLED && row.state == state::RUNNING {
-        state::DISABLED.clone_into(&mut row.state);
+    }
+    state::DISABLED.clone_into(&mut row.state);
+    if let Some(failure) = &health.last_failure {
         let at = row.file.clone().unwrap_or_else(|| row.name.clone());
         row.error = Some(at_line(&at, failure.line, &failure.message));
         row.error_line = failure.line;
         row.error_kind = Some(failure.kind.clone());
-        row.fix = Some("teapot scripts reload".to_owned());
-        row.note = Some(format!(
-            "disabled after {disable_after} failed hook calls in a row (last: {} hook); its hooks are not called. Fix the script, then run `teapot scripts reload` (a reload enables it again)",
-            failure.hook
-        ));
     }
+    let fix = if lua_off {
+        health::FIX_RESTART
+    } else {
+        health::FIX_RELOAD
+    };
+    row.fix = Some(fix.to_owned());
+    let reason = health.reason.as_deref().unwrap_or("disabled");
+    row.note = Some(if lua_off {
+        format!("{reason}. Fix the script, then restart the engine (`{fix}`)")
+    } else {
+        format!(
+            "disabled: {reason}; its hooks are not called. Fix the script, then run `{fix}` (a reload enables it again)"
+        )
+    });
+}
+
+/// `request hook, line 12: boom`; a failure of no hook (the watchdog's) is
+/// its message alone.
+fn failure_text(failure: &health::Failure) -> String {
+    if failure.hook.is_empty() {
+        return failure.message.clone();
+    }
+    let line = failure
+        .line
+        .map_or_else(String::new, |l| format!(", line {l}"));
+    format!("{} hook{line}: {}", failure.hook, failure.message)
 }
 
 /// One row of what the engine loaded.
@@ -206,7 +230,7 @@ fn engine_row(entry: &ScriptEntry, generation: u64, health: &HealthReport) -> Sc
     if let Some(h) = health.scripts.iter().find(|h| h.name == entry.id.name)
         && !matches!(entry.status, ScriptStatus::Overridden { .. })
     {
-        with_health(&mut row, h, health.disable_after);
+        with_health(&mut row, h, health.lua_off.is_some());
     }
     row
 }
@@ -329,7 +353,8 @@ fn list_offline(ctx: &Offline) -> Result<Reply<Vec<ScriptRow>>, CommandError> {
 
 fn list_engine(ctx: &EngineCtx) -> Reply<Vec<ScriptRow>> {
     let set = ctx.lua.scripts();
-    let mut rows = rows_of(&set, &ctx.lua.health().report());
+    let report = ctx.lua.health().report();
+    let mut rows = rows_of(&set, &report);
     // bn-1s43: the scripts the engine follows (`scripts trust --follow`).
     super::scripts_trust::mark_followed(ctx, &mut rows);
     let mut reply = Reply::new(rows.clone());
@@ -349,16 +374,20 @@ fn list_engine(ctx: &EngineCtx) -> Reply<Vec<ScriptRow>> {
     for row in rows.iter().filter(|r| r.state == state::DISABLED) {
         reply = reply.advise(disabled_advice(row));
     }
-    reply.next(
-        if rows
-            .iter()
-            .any(|r| r.state == state::ERROR || r.state == state::DISABLED)
-        {
-            "teapot scripts reload"
-        } else {
-            "teapot scripts run <file>"
-        },
-    )
+    // bn-240q: a stuck Lua state was replaced, or Lua is off.
+    if let Some(problem) = ctx.lua.host_problem() {
+        reply = reply.advise(Advice::new(AdviceLevel::Warn, "lua-host", problem));
+    }
+    reply.next(if report.lua_off.is_some() {
+        "teapot proxy stop"
+    } else if rows
+        .iter()
+        .any(|r| r.state == state::ERROR || r.state == state::DISABLED)
+    {
+        "teapot scripts reload"
+    } else {
+        "teapot scripts run <file>"
+    })
 }
 
 fn script_error_advice(row: &ScriptRow) -> Advice {
@@ -383,9 +412,11 @@ fn disabled_advice(row: &ScriptRow) -> Advice {
         AdviceLevel::Warn,
         "script-disabled",
         format!(
-            "{}: disabled after repeated hook failures ({}); fix it, then `teapot scripts reload`",
+            "{}: {}",
             row.name,
-            row.last_failure.as_deref().unwrap_or("no detail"),
+            row.note
+                .as_deref()
+                .unwrap_or("disabled; fix it, then `teapot scripts reload`"),
         ),
     )
 }
@@ -808,7 +839,12 @@ mod health_tests {
                     line: Some(12),
                     message: "boom".to_owned(),
                 }),
+                reason: (state == health::DISABLED).then(|| {
+                    "20 failures in a row, the last in its request hook at line 12: boom".to_owned()
+                }),
             }],
+            lua_off: None,
+            host: None,
         }
     }
 
@@ -824,12 +860,59 @@ mod health_tests {
         );
         assert_eq!(row.error_line, Some(12));
         let note = row.note.as_deref().expect("note");
-        assert!(note.contains("20 failed hook calls") && note.contains("scripts reload"));
+        assert!(note.contains("20 failures in a row") && note.contains("scripts reload"));
+        assert_eq!(row.fix.as_deref(), Some("teapot scripts reload"));
         assert_eq!(
             row.last_failure.as_deref(),
             Some("request hook, line 12: boom")
         );
         assert!(disabled_advice(&row).message.contains("scripts reload"));
+    }
+
+    #[test]
+    fn a_script_the_watchdog_left_out_reads_like_one_health_disabled() {
+        let mut left = entry();
+        left.status = ScriptStatus::Failed {
+            error: ScriptError::new("noisy", ErrorKind::Disabled, "held"),
+            previous_running: false,
+        };
+        let mut report = health(health::DISABLED);
+        report.scripts[0].reason =
+            Some("held the hook thread past its limits; state replaced (1 of 3)".to_owned());
+        report.scripts[0].last_failure = Some(Failure {
+            hook: String::new(),
+            kind: "stuck".to_owned(),
+            line: None,
+            message: "held the hook thread for more than 1200 ms".to_owned(),
+        });
+        let row = engine_row(&left, 2, &report);
+        assert_eq!(row.state, state::DISABLED);
+        assert_eq!(row.fix.as_deref(), Some("teapot scripts reload"));
+        assert!(
+            row.note
+                .as_deref()
+                .expect("note")
+                .contains("state replaced (1 of 3)"),
+            "{row:?}"
+        );
+        assert_eq!(
+            row.last_failure.as_deref(),
+            Some("held the hook thread for more than 1200 ms")
+        );
+        // Lua off: every script row says so, the fix is a restart.
+        let mut off = health("running");
+        off.lua_off = Some("Lua is off: x".to_owned());
+        off.scripts[0].state = health::DISABLED.to_owned();
+        off.scripts[0].reason = Some("Lua is off: x".to_owned());
+        let row = engine_row(&entry(), 3, &off);
+        assert_eq!(row.state, state::DISABLED);
+        assert_eq!(row.fix.as_deref(), Some(health::FIX_RESTART));
+        assert!(
+            row.note
+                .as_deref()
+                .expect("note")
+                .contains("restart the engine")
+        );
     }
 
     #[test]

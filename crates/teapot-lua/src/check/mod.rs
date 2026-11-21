@@ -31,6 +31,27 @@
 //! [`OpError`] is raised as a table `{code, reason, message, fix}` whose
 //! `tostring` is the message, so `pcall` catches it.
 //!
+//! # A stop or cancel ends a running job at once (bn-240q, from bn-pba0)
+//!
+//! [`Canceller::cancel_with`] and [`CheckHost::cancel`] record the job's
+//! error and, when that job is the one resuming now, set the limiter's halt
+//! flag ([`crate::limits::Gauge::halt_flag`]): its instruction hook trips as
+//! on a stop, so a job spinning in pure Lua ends within one hook step, not
+//! at the end of its resume. The flag is set and cleared under the same
+//! lock that names the job resuming, so it never halts another job.
+//!
+//! # A stuck state (bn-240q)
+//!
+//! A resume stuck where the limiter does not reach (a `__close` handler, a
+//! long native call) is found by the engine's watchdog through
+//! [`CheckHost::gauge`] and given up with [`CheckHost::abandon`]: every job
+//! not yet ended (queued, parked, or the stuck one) gets its `done` from
+//! the host side, with the error the engine chose, because the stuck thread
+//! will never call it. So every job's `done` is held in a table on the host
+//! side from submit on, and whoever takes it first calls it. A job's compile
+//! (`resolve`: `load` of an eval chunk or a file, which runs no hook) is a
+//! run of the gauge of its own, so the watchdog's fixed bound covers it too.
+//!
 //! Owner: bn-1qnr. `budget` (the per-resume instruction limit) is bn-3tp9's.
 
 pub mod budget;
@@ -53,8 +74,10 @@ use mlua::{AnyUserData, Function, Lua, LuaSerdeExt, MultiValue, Table, Thread, U
 use crate::api::Role;
 use crate::error::{ErrorKind, ScriptError, outside_coroutine};
 use crate::handoff::OpId;
-use crate::limits::{Limiter, Limits, TopLevel};
-use crate::ops::{Job, JobError, JobId, JobKind, OpError, OpRequest, OpResult, OpRunner, OpValue};
+use crate::limits::{Gauge, Limiter, Limits, TopLevel};
+use crate::ops::{
+    Job, JobDoneFn, JobError, JobId, JobKind, OpError, OpRequest, OpResult, OpRunner, OpValue,
+};
 
 /// How long [`CheckHost::stop`] waits for the thread to end (plan 5.4).
 pub const STOP_WITHIN: Duration = Duration::from_secs(1);
@@ -155,12 +178,72 @@ enum Msg {
 pub type Work = Box<dyn FnOnce(&Lua, &dyn TopLevel) + Send>;
 
 /// Jobs a [`Canceller`] ended with their own error, not yet acted on by the
-/// check thread (bn-pba0).
-type Halts = Arc<Mutex<HashMap<JobId, JobError>>>;
+/// check thread (bn-pba0), and the job resuming now, whose end is asked of
+/// the instruction hook through `flag` (bn-240q).
+type Halts = Arc<HaltTable>;
 
-fn halts_of(halts: &Halts) -> std::sync::MutexGuard<'_, HashMap<JobId, JobError>> {
-    halts.lock().unwrap_or_else(PoisonError::into_inner)
+struct HaltTable {
+    inner: Mutex<HaltInner>,
+    /// The limiter's halt flag ([`Gauge::halt_flag`]).
+    flag: Arc<AtomicBool>,
 }
+
+#[derive(Default)]
+struct HaltInner {
+    errors: HashMap<JobId, JobError>,
+    /// The job resuming now.
+    resuming: Option<JobId>,
+}
+
+impl HaltTable {
+    fn new(flag: Arc<AtomicBool>) -> Self {
+        Self {
+            inner: Mutex::new(HaltInner::default()),
+            flag,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HaltInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records `job`'s error; halts it at once when it is resuming.
+    fn halt(&self, job: JobId, error: JobError) {
+        let mut inner = self.lock();
+        inner.errors.insert(job, error);
+        if inner.resuming == Some(job) {
+            self.flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn take(&self, job: JobId) -> Option<JobError> {
+        self.lock().errors.remove(&job)
+    }
+
+    /// `job` resumes now: halted at once if it was ended before.
+    fn enter(&self, job: JobId) {
+        let mut inner = self.lock();
+        inner.resuming = Some(job);
+        self.flag
+            .store(inner.errors.contains_key(&job), Ordering::Relaxed);
+    }
+
+    /// The resume ended.
+    fn leave(&self) {
+        let mut inner = self.lock();
+        inner.resuming = None;
+        self.flag.store(false, Ordering::Relaxed);
+        drop(inner);
+    }
+
+    fn resuming(&self) -> Option<JobId> {
+        self.lock().resuming
+    }
+}
+
+/// Every job's `done`, held on the host side from submit until whoever
+/// ends the job first takes it (bn-240q: an abandoned thread never will).
+type Outstanding = Arc<Mutex<HashMap<JobId, JobDoneFn>>>;
 
 /// Ends jobs of the check state with an error of the caller's choosing.
 ///
@@ -189,10 +272,10 @@ impl Canceller {
     /// Ends `job` with `error` (type docs). Unknown or finished jobs are
     /// ignored.
     pub fn cancel_with(&self, job: JobId, error: JobError) {
-        halts_of(&self.halts).insert(job, error);
+        self.halts.halt(job, error);
         if self.tx.send(Msg::Cancel(job)).is_err() {
             // The thread has ended: nothing is left to end.
-            halts_of(&self.halts).remove(&job);
+            self.halts.take(job);
         }
     }
 }
@@ -207,6 +290,12 @@ pub struct CheckHost {
     stopping: Arc<AtomicBool>,
     limit: usize,
     thread: Mutex<Option<(JoinHandle<()>, Receiver<()>)>>,
+    /// bn-240q: every job's `done` until it is called.
+    outstanding: Outstanding,
+    /// bn-240q: what the watchdog reads.
+    gauge: Gauge,
+    /// bn-240q: to cancel the ops of the jobs an abandon ends.
+    runner: Arc<dyn OpRunner>,
 }
 
 impl fmt::Debug for CheckHost {
@@ -239,8 +328,14 @@ impl CheckHost {
         let self_tx = tx.clone();
         let thread_queued = Arc::clone(&queued);
         let thread_stopping = Arc::clone(&stopping);
-        let halts: Halts = Arc::default();
+        // bn-240q: the gauge (budget, stop and halt flags) is made here, so
+        // the engine's watchdog and the Canceller share it with the thread.
+        let budget = Budget::new(limits.check_instructions);
+        let gauge = Gauge::new(budget.clone(), Arc::clone(&stopping));
+        let thread_gauge = gauge.clone();
+        let halts: Halts = Arc::new(HaltTable::new(Arc::clone(gauge.halt_flag())));
         let thread_halts = Arc::clone(&halts);
+        let host_runner = Arc::clone(&runner);
         let join = std::thread::Builder::new()
             .name("lua-check".into())
             .spawn(move || {
@@ -251,7 +346,8 @@ impl CheckHost {
                     self_tx,
                     queued: thread_queued,
                     stopping: thread_stopping,
-                    budget: Budget::new(limits.check_instructions),
+                    budget,
+                    gauge: thread_gauge,
                     limiter: None,
                     jobs: HashMap::new(),
                     halts: thread_halts,
@@ -269,6 +365,9 @@ impl CheckHost {
             stopping,
             limit: limits.check_queue,
             thread: Mutex::new(Some((join, exit_rx))),
+            outstanding: Outstanding::default(),
+            gauge,
+            runner: host_runner,
         })
     }
 
@@ -300,6 +399,38 @@ impl CheckHost {
             self.queued.fetch_sub(1, Ordering::AcqRel);
             return refuse(job, "the check queue is full");
         }
+        // bn-240q: the `done` waits on the host side; the thread's call
+        // takes it from there.
+        let id = job.id;
+        let mut outstanding = self
+            .outstanding
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if outstanding.contains_key(&id) {
+            drop(outstanding);
+            self.queued.fetch_sub(1, Ordering::AcqRel);
+            let error = JobError::Unavailable(format!("job {id} is already running"));
+            (job.done)(Err(error.clone()));
+            return Err(error);
+        }
+        let table = Arc::clone(&self.outstanding);
+        let (done, job) = (
+            job.done,
+            Job {
+                done: Box::new(move |result| {
+                    let done = table
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(&id);
+                    if let Some(done) = done {
+                        done(result);
+                    }
+                }),
+                ..job
+            },
+        );
+        outstanding.insert(id, done);
+        drop(outstanding);
         match self.send(Msg::Job(job)) {
             Err(Msg::Job(job)) => {
                 self.queued.fetch_sub(1, Ordering::AcqRel);
@@ -314,7 +445,11 @@ impl CheckHost {
     /// completion that comes later is ignored. Unknown or finished jobs are
     /// ignored.
     pub fn cancel(&self, job: JobId) {
-        let _ = self.send(Msg::Cancel(job));
+        // bn-240q: through the halt table, so a running job ends at once.
+        self.halts.halt(job, JobError::Cancelled);
+        if self.send(Msg::Cancel(job)).is_err() {
+            self.halts.take(job);
+        }
     }
 
     /// A [`Canceller`] for this state's jobs (bn-pba0).
@@ -354,6 +489,55 @@ impl CheckHost {
         let (tx, rx) = mpsc::sync_channel(1);
         self.send(Msg::Stats(tx)).ok()?;
         rx.recv_timeout(STOP_WITHIN).ok()
+    }
+
+    /// What the watchdog reads of the state: the resume running, whether its
+    /// limiter tripped, the script of the job resuming (bn-240q).
+    #[must_use]
+    pub const fn gauge(&self) -> &Gauge {
+        &self.gauge
+    }
+
+    /// The job resuming now, if any (bn-240q: the one a stuck state is
+    /// stuck in).
+    #[must_use]
+    pub fn resuming(&self) -> Option<JobId> {
+        self.halts.resuming()
+    }
+
+    /// Gives the thread up without waiting for it (bn-240q: it is stuck
+    /// where no limit reaches).
+    ///
+    /// New jobs and work are refused from now on; the stop message is
+    /// sent; the thread is detached, never joined. Every job not yet ended
+    /// (queued, parked on an operation, or the stuck one) gets its `done`
+    /// now: the error a stop or cancel already chose for it, else
+    /// `error(job)`; its operations are cancelled. A `done` is called once
+    /// whoever gets there first (the thread, if it ever comes back, finds
+    /// it taken). Never blocks. Returns how many jobs it ended.
+    pub fn abandon(&self, error: impl Fn(JobId) -> JobError) -> usize {
+        self.stopping.store(true, Ordering::Release);
+        let _ = self.send(Msg::Stop);
+        // Dropping the handle detaches the thread.
+        drop(
+            self.thread
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
+        let ended: Vec<(JobId, JobDoneFn)> = self
+            .outstanding
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain()
+            .collect();
+        let n = ended.len();
+        for (job, done) in ended {
+            self.runner.cancel(job);
+            let why = self.halts.take(job).unwrap_or_else(|| error(job));
+            done(Err(why));
+        }
+        n
     }
 
     /// Stops the thread: jobs in flight are cancelled (their `done` gets
@@ -407,6 +591,8 @@ struct Scheduler {
     queued: Arc<AtomicUsize>,
     stopping: Arc<AtomicBool>,
     budget: Budget,
+    /// bn-240q: shared with the host and the instruction hook.
+    gauge: Gauge,
     /// The instruction hook; `None` only when it could not be installed.
     limiter: Option<Limiter>,
     jobs: HashMap<JobId, Running>,
@@ -424,7 +610,7 @@ impl Scheduler {
             tracing::warn!(error = %e, "the check state has no memory limit");
         }
         // bn-3tp9: before the first coroutine exists (the hook is global).
-        match budget::install(&lua, self.budget.clone(), Arc::clone(&self.stopping)) {
+        match budget::install_gauged(&lua, self.gauge.clone()) {
             Ok(limiter) => self.limiter = Some(limiter),
             Err(e) => tracing::warn!(error = %e, "the check state has no instruction limit"),
         }
@@ -470,7 +656,7 @@ impl Scheduler {
             }
             Msg::Cancel(job) => {
                 // bn-pba0: a Canceller's error, else plain cancelled.
-                let error = halts_of(&self.halts).remove(&job);
+                let error = self.halts.take(job);
                 if let Some(mut running) = self.end(job) {
                     self.stats.cancelled += 1;
                     if let Some(done) = running.done.take() {
@@ -495,6 +681,9 @@ impl Scheduler {
                 {
                     tracing::error!("panic in work on the check thread");
                 }
+                // bn-240q: idle after the work, also after a panic.
+                self.gauge.end();
+                self.gauge.set_label(None);
             }
             Msg::Stop => {}
         }
@@ -514,7 +703,7 @@ impl Scheduler {
             return;
         }
         // bn-pba0: ended (a stop) before it began: it never runs.
-        let halted = halts_of(&self.halts).remove(&id);
+        let halted = self.halts.take(id);
         if let Some(error) = halted {
             self.stats.cancelled += 1;
             self.runner.cancel(id);
@@ -523,7 +712,16 @@ impl Scheduler {
         }
         let script = caller.script.unwrap_or_else(|| EVAL_NAME.to_owned());
         let depth = caller.depth;
-        let body = match resolve(lua, &kind) {
+        // bn-240q: the compile runs no hook (a long `load` is native work):
+        // the watchdog watches it as a run of its own, under the job.
+        self.gauge.begin();
+        self.gauge.set_label(Some(&script));
+        self.halts.enter(id);
+        let resolved = resolve(lua, &kind);
+        self.halts.leave();
+        self.gauge.end();
+        self.gauge.set_label(None);
+        let body = match resolved {
             Ok(body) => body,
             Err(Resolve::Lua(e)) => {
                 self.stats.failed += 1;
@@ -566,17 +764,24 @@ impl Scheduler {
         }
         // bn-33ca: the job's script, for the ops it yields (`current_script`).
         let script = self.jobs.get(&job).map(|r| r.script.clone());
+        // bn-240q: the watchdog names the job's script if it gets stuck.
+        self.gauge.set_label(script.as_deref());
         lua.set_app_data(CurrentScript(script));
         // bn-125r: and its call depth (`current_depth`).
         lua.set_app_data(CurrentDepth(self.jobs.get(&job).map_or(0, |r| r.depth)));
+        // bn-240q: a stop or cancel of this job reaches the hook from now
+        // until the resume ends.
+        self.halts.enter(job);
         let resumed = thread.resume::<MultiValue>(arg);
+        self.halts.leave();
         // bn-16am: the normal step back if the resume hit the limit.
         if let Some(limiter) = &self.limiter {
             limiter.settle(lua);
         }
+        self.gauge.set_label(None);
         // bn-pba0: a Canceller ended the job while it ran: its error wins
         // over whatever the resume did.
-        let halted = halts_of(&self.halts).remove(&job);
+        let halted = self.halts.take(job);
         if let Some(error) = halted {
             if let Some(mut running) = self.end(job) {
                 self.stats.cancelled += 1;

@@ -516,6 +516,7 @@ fn engine_check_with_no_project_no_engine_and_inside_an_engine() {
     cx.engine = Some(EngineSelf {
         pid: 4242,
         instance: "abc".to_owned(),
+        lua: None,
     });
     let inside = run(&EngineState, &cx);
     assert_status(&inside, CheckStatus::Ok);

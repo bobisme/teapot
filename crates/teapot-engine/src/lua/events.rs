@@ -299,7 +299,7 @@ impl super::Lua {
         {
             tracing::warn!(script = %name.escape_debug(), "the hook state did not take the stop hook of a disabled script");
         }
-        if let Some(host) = &self.check
+        if let Some(host) = self.check.current()
             && host
                 .run(loader::stop_on_check(Some(names), Box::new(note)))
                 .is_err()
@@ -349,7 +349,7 @@ impl super::Lua {
             not_run(&pending);
         }
         let check = loader::stop_on_check(None, answer(true));
-        match &self.check {
+        match self.check.current() {
             Some(host) if host.run(check).is_ok() => {}
             _ => not_run(&pending),
         }

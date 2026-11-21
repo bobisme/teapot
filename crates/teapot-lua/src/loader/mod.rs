@@ -256,9 +256,13 @@ pub fn prepare(
     let answers = files
         .iter()
         .map(|file| {
+            // bn-240q: the watchdog names the script whose top level runs.
+            top.running(Some(&file.id.name));
             top.begin(lua);
             let loaded = load_one(lua, store.library, file);
-            if let Some(overran) = top.overran(lua, &file.id.name) {
+            let overran = top.overran(lua, &file.id.name);
+            top.running(None);
+            if let Some(overran) = overran {
                 return Err(overran);
             }
             let instance = loaded?;
