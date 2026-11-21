@@ -932,7 +932,7 @@ One gate covers every backend. Through an upstream proxy, teapot resolves the na
 **Under playpen.** playpen runs a command in a network namespace whose firewall admits only the pass's destinations, and kills it when the pass is revoked or expires. `teapot --enforce …` replaces itself with:
 
 ```
-playpen run --pass <attached pass> [--only <labels>]
+playpen run --pass <attached pass>
             --host <each pinned name>=<addr>
             --expose <control socket directory> [--display]
             --report .teapot/playpen-report.json
@@ -940,6 +940,10 @@ playpen run --pass <attached pass> [--only <labels>]
 ```
 
 This launch is the default when a pass is attached, `playpen doctor` passes and the platform is Linux (1.5 point 4, approved by the owner on 2026-11-19); `--no-enforce` opts out. playpen's exit code 2 ("refused") is reported as teapot's 4 (section 7). The launcher creates the control socket directory on the host first, since it cannot be created from inside. After the engine exits it reads the report, prints the drop list, and treats exit 137 with `stopped_by_pass` or `stopped_by_until` as a stop by the owner, with the reason.
+
+teapot finds playpen the same way everywhere (the launcher, `pass show`, `pass check`): the program `TEAPOT_PLAYPEN` names, else `playpen` in `PATH`.
+
+**The TUI (bn-2lnm).** A TUI that finds no engine starts one in its own process, which is never under playpen; with `--enforce` it refuses (`tui-enforce-not-built`) and says to start the engine in the background and attach. An enforced in-process TUI engine is not built (M6). So the pass line of the TUI says which it is, in words, from the engine's own `proxy status`: `pass <id> (not enforced)` in the warning role, or `pass <id> (enforced)`.
 
 What each tool does for the other:
 
@@ -958,7 +962,7 @@ What changes inside the sandbox, and how teapot handles each:
 | The runtime directory is replaced with a private one, and host Unix sockets are denied unless exposed | A CLI or agent in another terminal cannot see the control socket | The engine puts its socket in a directory the launcher created on the host, under the user's runtime directory, and passed with `--expose`. Clients find it by project ID, and the handshake of 5.1 confirms which engine answered; no path stored inside the project is trusted for this. Confirmed in spike 5: a host client connects to the socket the sandboxed engine bound there. Landlock limits only connects from inside outwards, so `--expose DIR` also lets the sandbox connect to any host socket in DIR. Therefore the directory is a fresh one per engine, mode 0700, and holds nothing but teapot's own socket, mode 0600; teapot sets both modes itself |
 | Clients outside only send commands | `teapot run -- cmd` typed outside would run `cmd` outside the sandbox | Under enforcement, `teapot run` from outside is refused and says to start it from a shell inside. `teapot browser` is unaffected because the engine starts it |
 | A headed browser needs the display socket | `teapot browser` shows nothing | The launcher adds `--display`. Headless crawling needs nothing |
-| Loopback destinations in a pass are refused by playpen, and the host's own LAN address is the sandbox's own address inside (pasta copies it) | A local practice target cannot be enforced, on loopback or on the host's LAN address | `--only` leaves the label out, or run without enforcement. `teapot demo` needs no pass and no playpen |
+| Loopback destinations in a pass are refused by playpen, and the host's own LAN address is the sandbox's own address inside (pasta copies it) | A local practice target cannot be enforced, on loopback or on the host's LAN address | teapot never passes `--only`. Before it runs playpen it sees the loopback destination and refuses with reason `pass-not-enforceable` (exit 4), naming the destination; the way out is `--no-enforce` (the fix it prints), or a pass without that destination. `pass show` and `pass check` say so first. `teapot demo` needs no pass and no playpen |
 | Rules and end time are fixed at start | A widened pass does not apply to the running engine | Same rule in teapot (above). They differ on narrowing: teapot applies it on the next request without stopping, while playpen stops the engine when a destination in use changes. teapot's SIGTERM path handles that stop |
 | Revocation, and the end of the window, bring SIGTERM, then SIGKILL after 3 seconds | The engine may be killed mid-write | Measured: SIGTERM 1.0 s after a revoking edit (up to about 2 s, playpen's poll) and 38 ms after `valid_until`; SIGKILL exactly 3 s later; playpen exits 137. teapot stops itself before `valid_until` (above). On SIGTERM: stop traffic, flush the store, exit, well inside 3 seconds. SQLite's WAL keeps the project consistent even if killed |
 | playpen does not enforce a destination's `names` | Under enforcement, a wrong `Host` to an allowed address still leaves the sandbox | playpen says so at start. The name checks above stay teapot's alone |

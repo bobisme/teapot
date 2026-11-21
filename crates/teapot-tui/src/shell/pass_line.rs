@@ -13,6 +13,16 @@
 //! unbound                       (in the header; no row)
 //! ```
 //!
+//! bn-2lnm: when the engine's `proxy status` says whether it runs under
+//! playpen (`engine.enforced`), the line says so in words right after the
+//! pass id: `(not enforced)` in the warning role (the TUI's own in-process
+//! engine is never enforced), or `(enforced)`. A reply that does not say
+//! adds nothing.
+//!
+//! ```text
+//! pass example-2026-11 (not enforced)  7 h left  412 of 500 requests left
+//! ```
+//!
 //! It turns to the warning colour in the last [`WARN_WINDOW`] of the window
 //! or when a ceiling has a tenth or less left. A pass stop shows its reason
 //! until `teapot resume` lifts it (bn-1ih): the reason comes from the gate's
@@ -95,6 +105,9 @@ pub struct PassLine {
     stop: Option<Stop>,
     // bn-1s43: the project scripts the engine follows (`scripts trust --follow`).
     following: Vec<String>,
+    // bn-2lnm: whether the engine runs under playpen (`engine.enforced` of
+    // `proxy status`); `None` when the reply does not say.
+    enforced: Option<bool>,
 }
 
 fn s<'a>(value: &'a Value, path: &str) -> Option<&'a str> {
@@ -184,6 +197,7 @@ impl PassLine {
                     .map(ToOwned::to_owned)
                     .collect()
             });
+        self.enforced = status.pointer("/engine/enforced").and_then(Value::as_bool);
         self.state = match s(gate, "/state") {
             Some("unbound") => PassState::Unbound,
             Some("invalid") => PassState::Invalid,
@@ -252,32 +266,48 @@ impl PassLine {
         spans
     }
 
+    /// bn-2lnm: `(not enforced)` in the warning role, or `(enforced)`, right
+    /// after the pass id so a narrow screen never clips it. Words, not
+    /// colour alone. Nothing when the engine's reply does not say.
+    fn enforcement_span(&self) -> Option<Span<'static>> {
+        Some(if self.enforced? {
+            Span::role(" (enforced)", Role::Text)
+        } else {
+            Span::role(" (not enforced)", Role::Warning)
+        })
+    }
+
     fn pass_spans(&self) -> Vec<Span<'static>> {
         let id = escape(&self.id);
         if let Some(stop) = &self.stop {
             let head = if self.state == PassState::Invalid {
                 " pass ".to_owned()
             } else {
-                format!(" pass {id}  ")
+                format!(" pass {id}")
             };
-            return vec![
-                Span::role(head, Role::Muted),
-                Span::role(
-                    format!(
-                        "STOPPED {} - run: {}",
-                        escape(&stop.reason),
-                        escape(&stop.fix)
-                    ),
-                    Role::Error,
+            let mut spans = vec![Span::role(head, Role::Muted)];
+            if self.state != PassState::Invalid {
+                spans.extend(self.enforcement_span());
+                spans.push(Span::role("  ", Role::Muted));
+            }
+            spans.push(Span::role(
+                format!(
+                    "STOPPED {} - run: {}",
+                    escape(&stop.reason),
+                    escape(&stop.fix)
                 ),
-            ];
+                Role::Error,
+            ));
+            return spans;
         }
         let role = if self.warning() {
             Role::Warning
         } else {
             Role::Text
         };
-        let mut text = format!(" pass {id}");
+        let mut spans = vec![Span::role(format!(" pass {id}"), role)];
+        spans.extend(self.enforcement_span());
+        let mut text = String::new();
         if let Some(left) = self.left {
             let _ = write!(text, "  {} left", span_of(left));
         }
@@ -293,7 +323,8 @@ impl PassLine {
             }
             None => {}
         }
-        vec![Span::role(text, role)]
+        spans.push(Span::role(text, role));
+        spans
     }
 
     /// Draws the line in `area`.

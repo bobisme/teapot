@@ -216,3 +216,70 @@ fn text_from_the_pass_file_cannot_draw_escapes() {
     let mut sim = with(&client, status(gate, Value::Null, Value::Null));
     assert!(!small(&mut sim).text().contains('\u{1b}'));
 }
+
+/// `status` with the engine saying whether it runs under playpen (bn-2lnm).
+fn status_enforced(enforced: bool, latched: Value) -> Envelope {
+    let stop_reason = latched.get("reason").cloned().unwrap_or(Value::Null);
+    let mut reply = status(bound(LATER, stop_reason), requests(412), latched);
+    reply.value["engine"]["enforced"] = json!(enforced);
+    reply
+}
+
+#[test]
+fn a_pass_on_an_engine_without_playpen_says_not_enforced_in_words_in_the_warning_role() {
+    // bn-2lnm (plan 1.5: teapot never silently drops enforcement). This is
+    // the TUI's own in-process engine, or an attached one started with
+    // --no-enforce.
+    let client = FakeClient::new();
+    let mut sim = with(&client, status_enforced(false, Value::Null));
+    let screen = small(&mut sim);
+    assert_eq!(
+        screen.row(1).trim_end(),
+        " pass example-2026-11 (not enforced)  7 h left  412 of 500 requests left"
+    );
+    assert_snapshot("pass_line_not_enforced", &screen);
+    // Colour is not the only signal, but the words are in the warning role.
+    let (x, y) = screen.find("(not enforced)").expect("the notice");
+    assert_eq!(
+        screen.style_at(x, y).expect("cell").fg,
+        Role::Warning.style().fg
+    );
+}
+
+#[test]
+fn a_pass_on_an_enforced_engine_says_enforced() {
+    let client = FakeClient::new();
+    let mut sim = with(&client, status_enforced(true, Value::Null));
+    let screen = small(&mut sim);
+    assert_eq!(
+        screen.row(1).trim_end(),
+        " pass example-2026-11 (enforced)  7 h left  412 of 500 requests left"
+    );
+    assert!(!screen.contains("not enforced"), "{}", screen.text());
+    assert_snapshot("pass_line_enforced", &screen);
+}
+
+#[test]
+fn the_not_enforced_notice_stays_beside_a_stop() {
+    let latched = json!({"reason": "pass-revoked", "fix": "teapot resume"});
+    let client = FakeClient::new();
+    let mut sim = with(&client, status_enforced(false, latched));
+    let screen = small(&mut sim);
+    assert!(
+        screen
+            .row(1)
+            .contains("(not enforced)  STOPPED pass-revoked - run: teapot resume"),
+        "{}",
+        screen.text()
+    );
+}
+
+#[test]
+fn a_status_that_does_not_say_adds_no_enforcement_words() {
+    let client = FakeClient::new();
+    let mut sim = with(
+        &client,
+        status(bound(LATER, Value::Null), requests(412), Value::Null),
+    );
+    assert!(!small(&mut sim).row(1).contains("enforced"));
+}

@@ -436,13 +436,22 @@ pub(crate) enum Doctor {
 }
 
 /// Runs `playpen doctor` (on a helper thread, with a hang guard).
+///
+/// The program is found as the launcher finds it (bn-2lnm): `TEAPOT_PLAYPEN`,
+/// then `PATH`.
 pub(crate) fn playpen_doctor() -> Doctor {
+    let Some(program) = launcher::find_playpen(&process_env()) else {
+        return Doctor::Failed(format!(
+            "playpen was not found ({} unset or wrong, and not in PATH)",
+            launcher::PLAYPEN_ENV
+        ));
+    };
     let (tx, rx) = mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("teapot-doctor".to_owned())
         .spawn(move || {
             let output = crate::spawn_retry::output(
-                std::process::Command::new("playpen")
+                std::process::Command::new(program)
                     .args(["doctor", "--format", "json"])
                     .stdin(std::process::Stdio::null()),
             );
