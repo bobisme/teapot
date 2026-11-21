@@ -35,6 +35,8 @@
 
 pub mod budget;
 
+use budget::Budget;
+
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -188,6 +190,7 @@ impl CheckHost {
                     self_tx,
                     queued: thread_queued,
                     stopping: thread_stopping,
+                    budget: Budget::new(limits.check_instructions),
                     jobs: HashMap::new(),
                     pending: HashMap::new(),
                     next_op: 1,
@@ -307,6 +310,7 @@ struct Scheduler {
     self_tx: Sender<Msg>,
     queued: Arc<AtomicUsize>,
     stopping: Arc<AtomicBool>,
+    budget: Budget,
     jobs: HashMap<JobId, Running>,
     pending: HashMap<OpId, JobId>,
     next_op: u64,
@@ -318,6 +322,10 @@ impl Scheduler {
         let lua = Lua::new();
         if let Err(e) = lua.set_memory_limit(self.limits.memory) {
             tracing::warn!(error = %e, "the check state has no memory limit");
+        }
+        // bn-3tp9: before the first coroutine exists (the hook is global).
+        if let Err(e) = budget::install(&lua, self.budget.clone(), Arc::clone(&self.stopping)) {
+            tracing::warn!(error = %e, "the check state has no instruction limit");
         }
         if let Err(e) = setup(&lua) {
             tracing::error!(error = %e, "setting up the check state failed");
@@ -426,8 +434,28 @@ impl Scheduler {
     /// Resumes `thread` with `arg` and handles what it does next: wait on an
     /// operation, finish, or fail.
     fn step(&mut self, lua: &Lua, job: JobId, thread: &Thread, arg: Value) {
-        // bn-3tp9: reset the per-resume instruction budget here (`budget`).
+        // bn-3tp9: the instruction budget is per resume.
+        self.budget.reset();
         let resumed = thread.resume::<MultiValue>(arg);
+        if self.budget.exceeded() {
+            // Also when the script caught the limit error and went on.
+            let script = self.jobs.get(&job).map(|r| r.script.clone());
+            let error = self.budget.error(&script.unwrap_or_default(), job);
+            self.finish(job, Err(JobError::Script(error)));
+            return;
+        }
+        if let Err(e) = &resumed
+            && budget::is_interrupt(e)
+        {
+            let script = self.jobs.get(&job).map(|r| r.script.clone());
+            let error = ScriptError::new(
+                script.unwrap_or_default(),
+                ErrorKind::Stopped,
+                "the check state stopped",
+            );
+            self.finish(job, Err(JobError::Script(error)));
+            return;
+        }
         match (resumed, thread.status()) {
             (Ok(values), ThreadStatus::Resumable) => {
                 let request = values.front().and_then(|v| match v {
