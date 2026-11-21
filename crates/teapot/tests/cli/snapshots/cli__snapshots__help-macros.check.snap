@@ -1,0 +1,65 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Check a macro against its recorded responses, sending nothing
+
+Usage: teapot macros check [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  The macro: its file name without `.toml`.
+
+Options:
+      --flows <ID,...>     The flows the macro's steps were recorded from, one per step in step
+                           order: ids, repeatable or separated by commas (the ids
+                           `macros create --from` takes). Without them the recorded responses
+                           are not checked.
+      --no-responses       Check only what the file alone can tell (sessions, secrets, origins,
+                           state-changing steps). Without this and without `--flows`, the check
+                           fails: it looked at no response.
+      --session <SESSION>  The session the macro runs in: `{{session.header.<name>}}`
+                           references are checked against its headers and origins.
+  -h, --help               Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Re-runs correlation on the macro's recorded requests and responses and reports, by step and location and never by value: each value a request sends that no earlier response explains (`not-found` is usually a value made by script in the browser; `encoded` means a response holds it only encoded, so a `compute` step is needed; `no-rule`, `no-substitution`, `limit`); each rule of the file that reads nothing from its recorded response any more; each `{{secret:<session>.<name>}}` whose session or secret is not in the project; each secret or `{{session.header.<name>}}` that would go to an origin its session does not send credentials to (fix: `teapot sessions set <name> --add-origin <origin>`, or take the reference out); and the steps that change state. A macro file does not record which flows it came from: name them with --flows, one per step in step order (the ids `macros create --from` takes). Without --flows the check looked at no response, so it fails (exit 3, `incomplete`, `responses-not-checked`). --no-responses says you want only what the file alone can tell (sessions, secrets, origins, state-changing steps): exit 0 when those are clean, `responses_checked` false, and an advice says what was not checked. A recorded flow that is gone from the store is reported for its step: the check cannot vouch for it. Nothing is sent: no connection is made, and it works with or without a running engine. Exit 0 when nothing is wrong; exit 3 (a failed gate) when anything is unexplained, broken, unchecked or incomplete (a bound was reached), with every finding still printed. A macro that cannot be read is exit 1.
+
+Examples:
+  # Check only what the file shows
+  teapot macros check checkout --no-responses
+
+  # Compare with the recorded flows
+  teapot macros check checkout --flows 401,405,412
+
+  # As JSON for an agent
+  teapot macros check checkout --flows 401,405,412 --json
+
+Agent workflow:
+  # See the macro
+  teapot macros show checkout
+
+  # Check it against its flows
+  teapot macros check checkout --flows 401,405,412 --json
+  {"checked":{"name":"checkout","step_count":3,"responses_checked":true,"complete":true,"ok":false,"findings":[{"step":3,"kind":"unexplained","location":"form","name":"nonce","why":"not-found","size":"<16 bytes>","detail":"step 3 sends form `nonce` (<16 bytes>), which appeared in no earlier response: a value made by script","fix":"..."}],"state_changing":[{"step":3,"method":"POST","url":"https://shop.test/order"}]},"advice":[...]}
+
+  # Read the steps it names
+  teapot macros show checkout
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

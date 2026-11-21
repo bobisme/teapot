@@ -1,0 +1,367 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "MacrosCheckArgs": {
+        "description": "Arguments of `teapot macros check`.",
+        "properties": {
+          "flows": {
+            "default": [],
+            "description": "The flows the macro's steps were recorded from, one per step in step\norder: ids, repeatable or separated by commas (the ids\n`macros create --from` takes). Without them the recorded responses\nare not checked.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "name": {
+            "description": "The macro: its file name without `.toml`.",
+            "type": "string"
+          },
+          "no_responses": {
+            "default": false,
+            "description": "Check only what the file alone can tell (sessions, secrets, origins,\nstate-changing steps). Without this and without `--flows`, the check\nfails: it looked at no response.",
+            "type": "boolean"
+          },
+          "session": {
+            "default": null,
+            "description": "The session the macro runs in: `{{session.header.<name>}}`\nreferences are checked against its headers and origins.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/MacrosCheckArgs"
+  },
+  "command": "macros check",
+  "destructive": 1,
+  "effect": "read-only",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "description": "The command that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "macros.check",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "CheckFinding": {
+        "description": "One thing the check found wrong or could not check.",
+        "properties": {
+          "detail": {
+            "description": "What is wrong, in one line. Never a credential value.",
+            "type": "string"
+          },
+          "fix": {
+            "description": "What to do about it, when teapot knows.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "description": "`unexplained`, `broken-rule`, `flow-gone`, `no-such-session`,\n`no-such-secret`, `session-origin`, `no-such-header` or\n`incomplete`.",
+            "type": "string"
+          },
+          "location": {
+            "description": "Where: `form`, `query`, `json`, `cookie`, `header`, `path` for a\nvalue; the extract kind for a rule; the field for a reference. Null\nwhen there is none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "The parameter, rule, secret or header name. A name, never a value.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "size": {
+            "description": "For `unexplained`: the size of the value (`<16 bytes>`). Never a\nbyte of it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "step": {
+            "description": "The step, from 1; null for a finding about the whole macro.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "why": {
+            "description": "For `unexplained`: `not-found`, `encoded`, `no-rule`,\n`no-substitution` or `limit`. Null otherwise.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "detail"
+        ],
+        "type": "object"
+      },
+      "MacroChecked": {
+        "description": "What `macros check` found.",
+        "properties": {
+          "complete": {
+            "description": "True when nothing cut the check short (a bound of correlation, a\nbody cut at its read limit, a flow that is gone). False means the\ncheck is incomplete and fails.",
+            "type": "boolean"
+          },
+          "findings": {
+            "description": "Everything wrong or unchecked, by step.",
+            "items": {
+              "$ref": "#/$defs/CheckFinding"
+            },
+            "type": "array"
+          },
+          "name": {
+            "description": "The macro's name.",
+            "type": "string"
+          },
+          "ok": {
+            "description": "True when nothing is wrong: no findings, and complete.",
+            "type": "boolean"
+          },
+          "responses_checked": {
+            "description": "True when recorded flows were given and read, so the responses were\ncompared with the rules.",
+            "type": "boolean"
+          },
+          "state_changing": {
+            "description": "The steps that change state, from the file's `state_changing`.",
+            "items": {
+              "$ref": "#/$defs/StateChangingStep"
+            },
+            "type": "array"
+          },
+          "step_count": {
+            "description": "Steps in the file.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "step_count",
+          "responses_checked",
+          "complete",
+          "ok",
+          "findings",
+          "state_changing"
+        ],
+        "type": "object"
+      },
+      "StateChangingStep": {
+        "description": "A step that changes state on the target.",
+        "properties": {
+          "method": {
+            "description": "Its method.",
+            "type": "string"
+          },
+          "step": {
+            "description": "The step, from 1.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "url": {
+            "description": "Its URL, as the file has it (references unexpanded).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "step",
+          "method",
+          "url"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "checked": {
+        "$ref": "#/$defs/MacroChecked"
+      }
+    },
+    "required": [
+      "checked",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Check a macro against its recorded responses, sending nothing"
+}

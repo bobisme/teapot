@@ -7,11 +7,14 @@ Record and replay a multi-step action
 1. The requests of the action, as captured
    teapot flows list 'host:app.example.test'
 
-2. The project's macros, and which are verified
+2. Check a macro against its recorded flows: what no response explains, what is broken; nothing is sent (exit 3 when anything is)
+   teapot macros check checkout --flows 401,405,412
+
+3. The project's macros, and which are verified
    teapot macros list
 
-3. One macro: steps, what each reads and substitutes, references
+4. One macro: steps, what each reads and substitutes, references
    teapot macros show checkout
 
-4. Delete a macro file (needs --yes off a terminal)
+5. Delete a macro file (needs --yes off a terminal)
    teapot macros remove checkout --dry-run

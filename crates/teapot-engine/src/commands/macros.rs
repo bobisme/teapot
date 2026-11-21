@@ -45,7 +45,7 @@ use crate::engine::EngineCtx;
 const CLIP: usize = 300;
 
 /// `text` fit for a message: control characters escaped, clipped.
-fn esc(text: &str) -> String {
+pub(super) fn esc(text: &str) -> String {
     let mut out = String::new();
     for c in text.chars().take(CLIP) {
         if c.is_control() {
@@ -297,9 +297,15 @@ fn shown(mac: &Macro, loaded: &Loaded, file: String) -> MacroShown {
     }
 }
 
-fn show(ctx: &impl ProjectCtx, args: &MacrosShowArgs) -> Result<Reply<MacroShown>, CommandError> {
+/// Loads the macro `name` the way every verb of the group does (bn-211n
+/// shares it): a name that is not one or a macro that is not there is a
+/// usage error with the fix `macros list`, and a file that cannot be read
+/// is a usage error naming the reason, line and column, never a value.
+pub(super) fn load_macro(
+    ctx: &impl ProjectCtx,
+    name: &str,
+) -> Result<(MacroDir, Loaded), CommandError> {
     let dir = MacroDir::of(&located(ctx)?.dir);
-    let name = args.name.as_str();
     let loaded = match dir.load(name, &Redactor::standard()) {
         Ok(loaded) => loaded,
         Err(error @ (MacroError::NotFound { .. } | MacroError::BadName(_))) => {
@@ -323,6 +329,12 @@ fn show(ctx: &impl ProjectCtx, args: &MacrosShowArgs) -> Result<Reply<MacroShown
             .with_fix("teapot macros list"));
         }
     };
+    Ok((dir, loaded))
+}
+
+fn show(ctx: &impl ProjectCtx, args: &MacrosShowArgs) -> Result<Reply<MacroShown>, CommandError> {
+    let name = args.name.as_str();
+    let (dir, loaded) = load_macro(ctx, name)?;
     let file = dir
         .path_of(name)
         .map_or_else(|_| String::new(), |p| esc(&p.display().to_string()));

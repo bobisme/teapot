@@ -629,7 +629,10 @@ pub const TOPICS: &[Topic] = &[
             // bn-1752: macros record|stop|create.
 
             // bn-211n: macros check.
-
+            step(
+                "Check a macro against its recorded flows: what no response explains, what is broken; nothing is sent (exit 3 when anything is)",
+                "teapot macros check checkout --flows 401,405,412",
+            ),
             // bn-2mm2: macros list|show|remove.
             step(
                 "The project's macros, and which are verified",

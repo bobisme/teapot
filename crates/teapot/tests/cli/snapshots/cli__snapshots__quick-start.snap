@@ -64,6 +64,7 @@ Commands:
   teapot jobs list               List jobs: what is running, what ended and how
   teapot jobs stop               Stop one job, or every job, and wait for it to end
   teapot lua eval                Run a Lua chunk once in the running engine and print what it returns
+  teapot macros check            Check a macro against its recorded responses, sending nothing
   teapot macros list             List the project's macros and whether each is verified
   teapot macros remove           Delete a macro file
   teapot macros show             Show a macro: its steps, what each reads and substitutes, and its references

@@ -780,6 +780,14 @@ expression: pretty(&listing)
       "name": "macros.remove",
       "streaming": false,
       "summary": "Delete a macro file"
+    },
+    {
+      "command": "macros check",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "macros.check",
+      "streaming": false,
+      "summary": "Check a macro against its recorded responses, sending nothing"
     }
   ]
 }

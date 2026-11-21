@@ -822,6 +822,16 @@ fn real_output_validates_against_the_published_schema() {
     seen.case(&lab, &["sessions", "remove", "alice", "--yes"], &[0]);
     seen.case(&lab, &["sessions", "show", "alice"], &[1]);
 
+    // bn-211n: macros check (a macro with a state-changing step; no flows named).
+    std::fs::write(
+        lab.project.join(".teapot/macros/order.toml"),
+        "format = 1\n\n[[steps]]\nstate_changing = true\n\n[steps.request]\nmethod = \"POST\"\nurl = \"https://shop.test/order\"\n",
+    )
+    .expect("macro");
+    seen.case(&lab, &["macros", "check", "order", "--no-responses"], &[0]);
+    seen.case(&lab, &["macros", "check", "order"], &[3]);
+    seen.case(&lab, &["macros", "check", "nothing"], &[1]);
+
     // Which commands were checked how.
     let infos = infos();
     let structural: BTreeSet<&str> = STRUCTURAL_ONLY.iter().map(|(n, _)| *n).collect();
@@ -1229,6 +1239,10 @@ const EXAMPLE_EXITS: &[(&str, i32)] = &[
     ("teapot macros show checkout --json", 1),
     ("teapot macros remove checkout --dry-run", 1),
     ("teapot macros remove checkout --yes", 1),
+    // bn-211n: macros check (the scratch project has no macro `checkout`).
+    ("teapot macros check checkout --no-responses", 1),
+    ("teapot macros check checkout --flows 401,405,412", 1),
+    ("teapot macros check checkout --flows 401,405,412 --json", 1),
 ];
 
 /// What a command's examples need to exist before they run: `ca` (a CA),
@@ -1485,6 +1499,9 @@ const SHOWS_CAPTURED: &[&str] = &[
     // bn-9y70: params list (parameter names and sample values come from the
     // target and from clients; params.rs tests the escaping).
     "params.list",
+    // bn-211n: macros check (names from a file and from recorded flows are
+    // escaped; macros_check.rs tests no value is printed).
+    "macros.check",
 ];
 
 /// Every other command, and why it prints no captured bytes. A new command is
@@ -1786,6 +1803,11 @@ const ESCAPE_TESTED_IN: &[(&str, &str)] = &[
     (
         "params.list",
         "params.rs: hostile_names_and_values_are_escaped_in_text_and_intact_in_json",
+    ),
+    // bn-211n: macros check.
+    (
+        "macros.check",
+        "macros_check.rs: no_credential_value_reaches_text_json_or_errors",
     ),
 ];
 
