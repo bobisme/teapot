@@ -283,7 +283,9 @@ fn list_offline(ctx: &Offline) -> Result<Reply<Vec<ScriptRow>>, CommandError> {
 
 fn list_engine(ctx: &EngineCtx) -> Reply<Vec<ScriptRow>> {
     let set = ctx.lua.scripts();
-    let rows = rows_of(&set);
+    let mut rows = rows_of(&set);
+    // bn-1s43: the scripts the engine follows (`scripts trust --follow`).
+    super::scripts_trust::mark_followed(ctx, &mut rows);
     let mut reply = Reply::new(rows.clone());
     if rows.is_empty() {
         reply = reply.advise(Advice::new(

@@ -47,8 +47,8 @@ use time::OffsetDateTime;
 pub use audit::{AuditError, AuditLog, AuditRecord, AuditSink, MemorySink, PassInForce};
 pub use command::{
     ArgHint, CollectItems, Command, CommandSpec, Confirmation, Destructive, Effect, Example,
-    Handler, ItemSink, Items, NoArgs, NoItems, Secret, StreamClosed, StreamHandler, Streaming,
-    ValueHint,
+    Handler, ItemSink, Items, NoArgs, NoItems, Preview, Secret, StreamClosed, StreamHandler,
+    Streaming, ValueHint,
 };
 pub use envelope::{Advice, AdviceLevel, Envelope, EnvelopeError, GateFailed, Reply};
 pub use error::{CommandError, ErrorBody, ErrorClass, Exit, Failure, RegistryError, reason};

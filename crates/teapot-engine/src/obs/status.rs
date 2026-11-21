@@ -79,6 +79,10 @@ pub struct HealthSnapshot {
     /// reason, for the TUI's pass line; set by the engine, `None` in a bare
     /// snapshot.
     pub gate: Option<crate::gate::status::GateStatus>,
+    /// The project scripts this engine follows (`scripts trust --follow`,
+    /// bn-1s43): each saved change is trusted and loaded until it stops.
+    /// Empty when it follows none, and in a bare snapshot.
+    pub scripts_following: Vec<String>,
 }
 
 /// Numbers whose source is not built yet; each is `null` until its bone
@@ -318,6 +322,7 @@ impl HealthSnapshot {
             pass_watch: None,
             requests: None,
             gate: None,
+            scripts_following: Vec::new(),
         }
     }
 }

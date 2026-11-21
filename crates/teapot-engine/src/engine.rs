@@ -509,6 +509,8 @@ impl EngineCtx {
         let gate = self.gate.status();
         health.pass_watch.clone_from(&gate.watch);
         health.gate = Some(gate);
+        // bn-1s43: `scripts trust --follow`, for the TUI's pass line.
+        health.scripts_following = self.lua.followed_names();
         health.requests = self.allocator.status();
         health.pending.index_backlog = self
             .control

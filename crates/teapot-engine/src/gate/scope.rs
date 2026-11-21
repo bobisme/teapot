@@ -1,7 +1,3 @@
-// base blob: 26eac00b4dd636ccc4a26008be36d907c5eea7fa
-// side epoch blob: 2a4614ee03014f31e501663115291da752e09608
-// side bn-19hu blob: ec2dcbe1690cab3f05e378ccfececd4be3082e5e
-
 //! The scope gate for originated traffic (plan 6.5, 9.5).
 //!
 //! An originated request (teapot's own: replay, `requests send`, crawl, scan,

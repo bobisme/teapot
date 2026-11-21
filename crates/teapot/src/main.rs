@@ -353,10 +353,10 @@ fn run(
             Confirmation::None
         },
     };
-    let words = info.spec().words();
+    let (words, look) = (info.spec().words(), info.spec().preview);
     let result = {
         let mut items = PrintItems::new(stdout, &style);
-        route::invoke(&mut *backend, call, &words, prompt, &mut items)
+        route::invoke(&mut *backend, call, &words, look, prompt, &mut items)
     };
     match result {
         // The engine under playpen: its launcher prints the result.

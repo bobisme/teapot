@@ -1,7 +1,3 @@
-// base blob: 46e66a5beef5b276df63c35ff32bd259c18fdf96
-// side epoch blob: 02d5c2d38cc6b933146bbe79d346831ec49d7726
-// side bn-11e7 blob: f9201672e9a137664fd5c7abf3ca8407252105f5
-
 //! The application model: messages, `init`, `update`, `view`, `subscriptions`,
 //! and the overlay stack.
 //!

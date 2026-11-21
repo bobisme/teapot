@@ -358,3 +358,23 @@ fn every_installed_t_field_is_known_to_the_check() {
         }
     }
 }
+
+#[test]
+fn registrations_are_listed_by_line_escaped_and_bounded() {
+    // bn-1s43: `scripts trust` shows what a script registers, from this read.
+    let report = run(&script(
+        "t.on(\"request\", function() end)\nlocal ev = 'response'\nt.on(ev, function() end)\nt.command(\"orders.\u{202e}dump\", function() end)\n",
+    ));
+    assert_eq!(
+        report.registered,
+        [
+            "line 2: on request",
+            "line 4: on ?",
+            "line 5: command orders.\\u{202e}dump",
+        ]
+    );
+    let many: String = (0..100)
+        .map(|_| "t.on(\"request\", function() end)\n")
+        .collect();
+    assert_eq!(run(&script(&many)).registered.len(), calls::REGISTERED_MAX);
+}

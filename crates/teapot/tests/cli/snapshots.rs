@@ -1122,6 +1122,12 @@ const EXAMPLE_EXITS: &[(&str, i32)] = &[
     ("teapot scripts trust add-debug-header --dry-run", 1),
     ("teapot scripts trust add-debug-header --digest 3f1c...", 4),
     ("teapot scripts trust add-debug-header --dry-run --json", 1),
+    // bn-1s43: `3f1c...` is not a digest (exit 1); --follow is level 3 off a terminal.
+    (
+        "teapot scripts trust add-debug-header --changed --digest 3f1c... --yes",
+        1,
+    ),
+    ("teapot scripts trust add-debug-header --follow", 4),
     // bn-hnd4: lua eval.
     // bn-1wd5: scope suggest.
     // bn-6keo: script commands.

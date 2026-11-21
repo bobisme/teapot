@@ -437,12 +437,21 @@ pub const TOPICS: &[Topic] = &[
             // bn-1s43: scripts trust|untrust.
             // (bn-2o5i: the first form.)
             step(
-                "See what a project script would run: file, digest, first lines (nothing runs until trusted)",
+                "See what a project script would run: file, digest, first lines, what it registers, and the diff since it was trusted (nothing runs until trusted)",
                 "teapot scripts trust add-debug-header --dry-run",
             ),
             step(
-                "A person trusts exactly that digest at a terminal (an agent cannot)",
+                "A person trusts exactly that digest at a terminal (an agent cannot trust a script the first time)",
                 "teapot scripts trust add-debug-header --digest 3f1c...",
+            ),
+            // bn-1s43: re-trust at level 2, and --follow.
+            step(
+                "After it changed: re-trust exactly the diff you read (level 2, --yes off a terminal)",
+                "teapot scripts trust add-debug-header --changed --digest 3f1c... --yes",
+            ),
+            step(
+                "While writing it, a person lets the engine load each saved change until it stops",
+                "teapot scripts trust add-debug-header --follow",
             ),
             step("See what is trusted", "teapot scripts approvals"),
             step(

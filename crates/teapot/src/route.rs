@@ -36,8 +36,8 @@ use teapot_api::commands::browser as browser_api;
 use teapot_api::commands::proxy::{self as proxy_api, ProxyStartArgs};
 use teapot_api::commands::run as run_api;
 use teapot_api::registry::{
-    Client, ClientKind, CommandError, CommandInfo, Confirmation, Envelope, ItemSink, Registry,
-    Request, reason,
+    Client, ClientKind, CommandError, CommandInfo, Confirmation, Envelope, ItemSink, Preview,
+    Registry, Request, reason,
 };
 use teapot_api::socket::discovery::DiscoveryConfig;
 use teapot_engine::commands::proxy::{self, FoundEngine, StartRequest};
@@ -424,6 +424,8 @@ pub trait Prompt {
     fn yes_no(&mut self, question: &str) -> bool;
     /// Asks for a phrase and returns what was typed.
     fn typed(&mut self, question: &str) -> Option<String>;
+    /// bn-1s43: shows `lines` before a question (a command's look).
+    fn show(&mut self, _lines: &[String]) {}
 }
 
 /// A prompt on a terminal: the question on `output` (stderr), the answer from
@@ -458,6 +460,13 @@ impl<R: BufRead, W: Write> Prompt for TerminalPrompt<R, W> {
     fn typed(&mut self, question: &str) -> Option<String> {
         self.ask(question)
     }
+
+    fn show(&mut self, lines: &[String]) {
+        for line in lines {
+            let _ = writeln!(self.output, "{line}");
+        }
+        let _ = self.output.flush();
+    }
 }
 
 /// Runs `call`, asking for confirmation when the registry says the invocation
@@ -467,6 +476,10 @@ impl<R: BufRead, W: Write> Prompt for TerminalPrompt<R, W> {
 /// person to type the command's words; `--yes` does not skip it, and with no
 /// terminal it is refused (exit 4).
 ///
+/// bn-1s43: when the command declares a [`Preview`], the look is run and
+/// shown before the first question, and the confirmed call is pinned to
+/// what it showed (unless the caller pinned it).
+///
 /// # Errors
 ///
 /// The command's error; the registry's confirmation error when there is no
@@ -475,9 +488,11 @@ pub fn invoke(
     backend: &mut dyn Backend,
     mut call: Call,
     words: &str,
+    preview: Option<Preview>,
     mut prompt: Option<&mut dyn Prompt>,
     items: &mut (dyn ItemSink + Send),
 ) -> Result<Envelope, CommandError> {
+    let mut previewed = false;
     loop {
         let err = match backend.invoke(&call, items) {
             Err(err) => err,
@@ -490,6 +505,13 @@ pub fn invoke(
             && call.confirmation == Confirmation::None;
         let needs_typed = err.reason() == reason::HUMAN_CONFIRMATION_REQUIRED
             && call.confirmation != Confirmation::Typed;
+        if (needs_yes || needs_typed)
+            && !previewed
+            && let Some(preview) = preview
+        {
+            previewed = true;
+            look(backend, &mut call, preview, p)?;
+        }
         if needs_yes {
             if !p.yes_no(&format!("teapot {words} is destructive. Run it? [y/N] ")) {
                 return Err(err);
@@ -510,6 +532,54 @@ pub fn invoke(
             return Err(err);
         }
     }
+}
+
+/// bn-1s43: runs the command's look, shows it, and pins `call` to it.
+fn look(
+    backend: &mut dyn Backend,
+    call: &mut Call,
+    preview: Preview,
+    prompt: &mut dyn Prompt,
+) -> Result<(), CommandError> {
+    let Value::Object(args) = &call.args else {
+        return Ok(());
+    };
+    if args.get(preview.flag).and_then(Value::as_bool) == Some(true) {
+        return Ok(());
+    }
+    let mut look_args = args.clone();
+    look_args.insert(preview.flag.to_owned(), Value::Bool(true));
+    let look_call = Call {
+        command: call.command.clone(),
+        args: Value::Object(look_args),
+        confirmation: Confirmation::None,
+    };
+    let envelope = backend.invoke(&look_call, &mut teapot_api::registry::NoItems)?;
+    let rows = envelope.value.as_array().cloned().unwrap_or_default();
+    let mut lines = Vec::new();
+    let mut pins = Vec::new();
+    for row in &rows {
+        lines.extend(
+            row[preview.text]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned),
+        );
+        if let Some(pin) = row[preview.pin_field].as_str() {
+            pins.push(Value::String(pin.to_owned()));
+        }
+    }
+    prompt.show(&lines);
+    let given = args
+        .get(preview.pin_arg)
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    if !given && let Value::Object(args) = &mut call.args {
+        args.insert(preview.pin_arg.to_owned(), Value::Array(pins));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -654,14 +724,22 @@ mod tests {
             call(json!({"level": 2})),
             "debug echo",
             None,
+            None,
             &mut items,
         )
         .expect_err("needs --yes");
         assert_eq!(err.exit(), Exit::Usage);
         let mut yes = call(json!({"level": 3}));
         yes.confirmation = Confirmation::Yes;
-        let err = invoke(&mut *backend, yes.clone(), "debug echo", None, &mut items)
-            .expect_err("needs a person");
+        let err = invoke(
+            &mut *backend,
+            yes.clone(),
+            "debug echo",
+            None,
+            None,
+            &mut items,
+        )
+        .expect_err("needs a person");
         assert_eq!(err.exit(), Exit::Refused);
         // At a terminal.
         let mut p = Answers(vec!["y"]);
@@ -669,6 +747,7 @@ mod tests {
             &mut *backend,
             call(json!({"level": 2})),
             "debug echo",
+            None,
             Some(&mut p),
             &mut items,
         )
@@ -678,6 +757,7 @@ mod tests {
             &mut *backend,
             call(json!({"level": 2})),
             "debug echo",
+            None,
             Some(&mut p),
             &mut items,
         )
@@ -687,13 +767,21 @@ mod tests {
             &mut *backend,
             yes.clone(),
             "debug echo",
+            None,
             Some(&mut p),
             &mut items,
         )
         .expect("typed");
         let mut p = Answers(vec!["y"]);
-        let err = invoke(&mut *backend, yes, "debug echo", Some(&mut p), &mut items)
-            .expect_err("wrong phrase");
+        let err = invoke(
+            &mut *backend,
+            yes,
+            "debug echo",
+            None,
+            Some(&mut p),
+            &mut items,
+        )
+        .expect_err("wrong phrase");
         assert_eq!(err.exit(), Exit::Refused);
     }
 

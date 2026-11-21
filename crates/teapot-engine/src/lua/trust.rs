@@ -36,7 +36,8 @@
 //! its approval is disabled at once ([`super::Lua::disable_scripts`]:
 //! `EngineEvent::ScriptDisabled`, a log line). The watcher never trusts and
 //! never loads anything: a changed script runs again only after `teapot
-//! scripts trust` and a reload.
+//! scripts trust` and a reload (or, for a file the engine follows, after
+//! the follow look before it: `super::follow`, bn-1s43).
 //!
 //! Owner: bn-2o5i.
 
@@ -152,12 +153,47 @@ impl ScriptTrust {
         path.to_str().map(ToOwned::to_owned)
     }
 
+    /// The approval key of `file`: a project script whose own directory
+    /// resolves to this project's scripts directory (bn-1s43: strict, so a
+    /// file of the same name anywhere else is never judged, trusted or
+    /// followed as this project's, whatever a caller passes in).
     fn key_of(&self, file: &ScriptFile) -> Option<String> {
         if file.id.source != Source::Project {
             return None;
         }
-        let name = file.id.path.as_deref()?.file_name()?.to_str()?;
-        self.key(name)
+        let path = file.id.path.as_deref()?;
+        let dir = path.parent()?;
+        let real = std::fs::canonicalize(dir.parent()?)
+            .ok()?
+            .join(dir.file_name()?);
+        if Some(&real) != self.key_dir.as_ref() {
+            return None;
+        }
+        self.key(path.file_name()?.to_str()?)
+    }
+
+    /// bn-1s43: the approval key of `file`, a project script in this
+    /// project's scripts directory; `None` for any other file (see
+    /// `key_of`).
+    #[must_use]
+    pub fn key_for(&self, file: &ScriptFile) -> Option<String> {
+        self.key_of(file)
+    }
+
+    /// bn-1s43: the project these approvals are of.
+    #[must_use]
+    pub fn project_id(&self) -> &str {
+        &self.project_id
+    }
+
+    /// bn-1s43: the state directory the approval store is in (where the
+    /// kept texts of trusted revisions go too).
+    #[must_use]
+    pub fn state_dir(&self) -> PathBuf {
+        self.store
+            .path()
+            .parent()
+            .map_or_else(PathBuf::new, Path::to_path_buf)
     }
 
     /// What trust says of `file` as read. Fails closed: a damaged store, a
@@ -298,7 +334,9 @@ impl super::Lua {
             engine.project_id.to_string(),
             &engine.project.scripts_dir(),
         );
-        self.set_script_trust(trust.check());
+        // bn-1s43: a file followed with `scripts trust --follow` is trusted
+        // at any digest, by this engine only.
+        self.set_script_trust(super::follow::wrap(Arc::clone(&self.follow), trust));
         if self.trust.started.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -402,6 +440,9 @@ pub async fn watch(cx: &Cx, engine: Weak<EngineCtx>) {
             return;
         };
         let bus = engine.bus.clone();
+        // bn-1s43: a followed file's saved change is loaded first, so the
+        // look below does not disable it.
+        engine.lua.follow_tick(cx, &engine).await;
         engine.lua.trust_tick(cx, Some(&bus)).await;
     }
 }
@@ -409,6 +450,42 @@ pub async fn watch(cx: &Cx, engine: Weak<EngineCtx>) {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::sync::Arc;
+
+    use teapot_lua::loader::ScriptFile;
+    use teapot_lua::script::{ScriptId, Source};
+
+    use super::{ScriptTrust, Verdict};
+    use crate::approval::ApprovalStore;
+    use crate::policy_lock::PolicyLock;
+
+    #[test]
+    fn a_same_named_file_from_elsewhere_is_never_judged_as_this_projects() {
+        // bn-1s43: the key is strict, not the file name joined to this
+        // project's directory.
+        let tmp = tempfile::tempdir().expect("tmp");
+        let here = tmp.path().join("p/.teapot/scripts");
+        let there = tmp.path().join("q/.teapot/scripts");
+        fs::create_dir_all(&here).expect("dir");
+        fs::create_dir_all(&there).expect("dir");
+        let trust = ScriptTrust::new(ApprovalStore::new(tmp.path().join("state")), "p1", &here);
+        let file = |dir: &std::path::Path| ScriptFile {
+            id: ScriptId::new("hook", Source::Project, Some(dir.join("hook.lua"))),
+            text: b"return 1".to_vec(),
+            modules: Some(Arc::default()),
+        };
+        trust
+            .trust(&PolicyLock::unlocked(), &file(&here))
+            .expect("trusted here");
+        assert_eq!(trust.verdict(&file(&here)), Verdict::Trusted);
+        // The same bytes and name in another directory: not this project's.
+        assert_eq!(trust.verdict(&file(&there)), Verdict::Untrusted);
+        assert!(trust.key_for(&file(&there)).is_none());
+        assert!(trust.trust(&PolicyLock::unlocked(), &file(&there)).is_err());
+        // A path that does not resolve at all.
+        let nowhere = std::path::PathBuf::from("/nonexistent/.teapot/scripts");
+        assert_eq!(trust.verdict(&file(&nowhere)), Verdict::Untrusted);
+    }
 
     use rustix::fs::{CWD, FileType, Mode};
 
