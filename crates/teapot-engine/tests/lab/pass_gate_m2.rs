@@ -534,14 +534,11 @@ where
             approvals: &approvals,
         },
     );
-    let stages = installed::stages(&Installed {
-        rules: RulesStage::new(rules, gate.scope().clone()),
-        intercept: intercept.stage(),
-        // bn-39op: no Lua here.
-        lua: teapot_engine::lua::stage::LuaStage::off(),
-        // bn-175c: no challenge tags here.
-        challenge: teapot_engine::challenge::ChallengeStage::off(),
-    });
+    // No Lua, no challenge tags and no other optional stage here.
+    let stages = installed::stages(&Installed::new(
+        RulesStage::new(rules, gate.scope().clone()),
+        intercept.stage(),
+    ));
     let minter = Arc::new(MinterSlot::new(pki.teapot.minter()));
     let origin_root = pki.origin.root().cert_der().to_vec();
     let tls = pki.teapot.client_config().expect("client config");

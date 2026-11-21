@@ -455,6 +455,10 @@ pub struct EngineCtx {
     /// here ([`crate::jobs::Jobs::start`]); `proxy status` lists them.
     pub jobs: crate::jobs::Jobs,
     // bn-wef0: the sessions (`crate::sessions`): `SessionSend` and the loaded sessions.
+    /// The send path for every sender that can name a session (bn-wef0):
+    /// the replay client with the engine's sessions
+    /// ([`crate::sessions::SessionSend::sessions`]).
+    pub sessions: crate::sessions::EngineSessionSend,
 
     // bn-17hn: a waiting `sessions capture` (`crate::sessions::capture`).
 
@@ -1055,6 +1059,10 @@ pub fn run(
             .with_noise(noise_source.clone()),
         // M4 (notes/m4-layout.md), as in `Installed`.
         // bn-wef0: the session stage.
+        // Its sessions are read in below (start-up, bn-wef0).
+        session: crate::sessions::stage::SessionStage::new(crate::sessions::Sessions::new(
+            clock.clone(),
+        )),
 
         // bn-175c: the challenge tag stage.
         challenge: crate::challenge::ChallengeStage::new(crate::challenge::Challenges::load(
@@ -1099,6 +1107,17 @@ pub fn run(
     });
 
     // bn-wef0: load the sessions (`teapot_store::sessions`, `config::sessions`).
+    let sessions = installed
+        .session
+        .sessions()
+        .cloned()
+        .unwrap_or_else(|| crate::sessions::Sessions::new(clock.clone()));
+    crate::sessions::start(
+        &sessions,
+        &project,
+        &config.section::<teapot_store::config::sessions::Sessions>()?,
+        &capture,
+    );
 
     // bn-2de1: start the site-map follower behind the writer (`crate::discovery`).
     let discovery = Arc::new(crate::discovery::Discovery::start(
@@ -1152,7 +1171,8 @@ pub fn run(
         // bn-33l: the window self-stop (`gate::window`).
         window,
         // bn-2gv: the replay client (`crate::replay`).
-        replay,
+        // bn-wef0: cloned, `SessionSend` below sends through the same client.
+        replay: replay.clone(),
         // bn-1he: the intercept queue (`crate::intercept`).
         intercept,
         // bn-g4f: the rules and the installed stages (`crate::rules`, `pipeline::installed`).
@@ -1171,6 +1191,7 @@ pub fn run(
         // bn-1woy: the jobs.
         jobs,
         // bn-wef0: the sessions.
+        sessions: crate::sessions::SessionSend::new(replay, sessions),
 
         // bn-17hn: a waiting `sessions capture`.
 
@@ -1470,6 +1491,10 @@ pub fn run(
         if let Some(linger) = linger {
             asupersync::time::sleep(cx.now(), linger).await;
         }
+
+        // bn-wef0: the sessions' last changes are written while the writer
+        // still runs (`crate::sessions::Sessions::stop`; nothing sends now).
+        lua_ctx.sessions.sessions().stop();
         // Connections are gone: drain the store writer before the socket goes,
         // so a client that asks for status until the end sees capture stop.
         capture_stop.request();

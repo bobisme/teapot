@@ -108,7 +108,10 @@ pub struct Hop {
 
 /// One hop's messages as recorded, kept for a caller that hands them on
 /// without reading the store (`t.http.send`, bn-33ca).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// It is the captured flow in memory, so it holds what a session put on
+/// the request (bn-wef0): `Debug` shows sizes only.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Answered {
     /// The request as given (the flow's `request`).
     pub request: Request,
@@ -123,6 +126,18 @@ pub struct Answered {
     pub response_body: Option<Vec<u8>>,
     /// Whether `response_body` is the whole body.
     pub response_complete: Completeness,
+}
+
+impl std::fmt::Debug for Answered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Answered")
+            .field("request_headers", &self.request.headers.len())
+            .field("request_sent_head", &self.request_sent.raw_head.0.len())
+            .field("status", &self.response.as_ref().and_then(Response::status))
+            .field("response_body", &self.response_body.as_ref().map(Vec::len))
+            .field("response_complete", &self.response_complete)
+            .finish_non_exhaustive()
+    }
 }
 
 #[allow(

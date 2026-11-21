@@ -436,22 +436,18 @@ where
     );
     let disabled = rules.current().disabled().to_vec();
     let files = Arc::new(Counting::default());
-    let installed_stages = installed::stages(&Installed {
-        rules: RulesStage::new(rules.clone(), gate.scope().clone())
+    // No intercept rules, no Lua and no other optional stage here.
+    let installed_stages = installed::stages(&Installed::new(
+        RulesStage::new(rules.clone(), gate.scope().clone())
             .with_files(Arc::clone(&files) as Arc<dyn LocalFiles>),
-        // bn-1he: no intercept rules here.
-        intercept: teapot_engine::intercept::Intercept::new(
+        teapot_engine::intercept::Intercept::new(
             teapot_engine::intercept::InterceptSet::default(),
             gate.scope().clone(),
             clock.clone(),
             None,
         )
         .stage(),
-        // bn-39op: no Lua here.
-        lua: teapot_engine::lua::stage::LuaStage::off(),
-        // bn-175c: no challenge tags here.
-        challenge: teapot_engine::challenge::ChallengeStage::off(),
-    });
+    ));
     let ctl = Ctl {
         net: net.clone(),
         rules,

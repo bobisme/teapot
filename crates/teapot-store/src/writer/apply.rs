@@ -694,6 +694,12 @@ impl<S: BlobSink> Run<S> {
                 .conn
                 .prepare_cached("UPDATE flows SET session = ?2 WHERE id = ?1")?
                 .execute((flow, name))?,
+            // bn-wef0: `flows.job` (CHECK job > 0): a zero id is not stored.
+            AnnotationChange::Job(0) => 1,
+            AnnotationChange::Job(job) => self
+                .conn
+                .prepare_cached("UPDATE flows SET job = ?2 WHERE id = ?1")?
+                .execute((flow, int(*job)?))?,
         };
         if changed == 0 {
             return Err(RecordError::UnknownFlow(note.flow).into());

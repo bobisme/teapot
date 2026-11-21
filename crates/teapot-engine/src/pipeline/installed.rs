@@ -8,6 +8,7 @@
 //! (StageSlot::Classify, challenge tags) bn-175c (M4)
 //! ```
 //!
+//! [`Installed::new`] has every optional stage off (tests build on it);
 //! [`stages`] builds them from [`Installed`]; the engine passes the result
 //! into its connection context (`engine.rs`, `ConnContext::streaming`), and
 //! every listener of the engine (the browser's too) shares it. bn-1he adds
@@ -35,11 +36,37 @@ pub struct Installed {
     pub lua: crate::lua::stage::LuaStage,
     // M4 (notes/m4-layout.md): one field per bone, under its own slot.
     // bn-wef0: the session stage (`crate::sessions::stage`, `StageSlot::Session`).
+    /// Sessions on job listeners (`crate::sessions::stage`);
+    /// `SessionStage::off()` where no session applies.
+    pub session: crate::sessions::stage::SessionStage,
 
     // bn-175c: the challenge tag stage (`crate::challenge`, `StageSlot::Classify`).
     /// Challenge tags (`crate::challenge`); `ChallengeStage::off()` where
     /// nothing is classified.
     pub challenge: crate::challenge::ChallengeStage,
+}
+
+impl Installed {
+    /// `rules` and `intercept` with every optional stage off (no Lua, no
+    /// sessions, and each later stage's own off state): what a test or a
+    /// listener without those features installs. A caller that needs one
+    /// on sets it with struct update syntax (`Installed { lua,
+    /// ..Installed::new(rules, intercept) }`), so a new stage's field
+    /// touches only this constructor.
+    #[must_use]
+    pub fn new(rules: RulesStage, intercept: crate::intercept::stage::InterceptStage) -> Self {
+        Self {
+            rules,
+            intercept,
+            lua: crate::lua::stage::LuaStage::off(),
+            // M4: one line per bone, under its own slot.
+            // bn-wef0: the session stage.
+            session: crate::sessions::stage::SessionStage::off(),
+
+            // bn-175c: the challenge tag stage.
+            challenge: crate::challenge::ChallengeStage::off(),
+        }
+    }
 }
 
 /// The listener's stages, in slot order (`Stages::new` sorts them).
@@ -63,7 +90,10 @@ pub fn stages(installed: &Installed) -> Stages {
         ),
         // M4 (notes/m4-layout.md): one line per bone, under its own slot.
         // bn-wef0: the session stage.
-
+        (
+            StageSlot::Session,
+            Arc::new(installed.session.clone()) as Arc<dyn Stage>,
+        ),
         // bn-175c: the challenge tag stage.
         (
             StageSlot::Classify,

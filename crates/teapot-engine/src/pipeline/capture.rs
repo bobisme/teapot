@@ -89,6 +89,11 @@ pub enum CaptureEvent {
     /// The flow's note, set by a stage (bn-39op: `flow.note = ...` in a
     /// hook).
     Note(String),
+    /// bn-wef0: the session the flow was sent as (`flows.session`; `anon`
+    /// for the pseudo-session), set by `crate::sessions`.
+    Session(String),
+    /// bn-wef0: the job the flow was sent for (`flows.job`).
+    Job(u64),
     /// The flow ended.
     End(FlowFinal),
     /// A WebSocket message relayed after the `101` (bn-qap); may come after
@@ -185,6 +190,14 @@ impl CaptureEvent {
             Self::Note(note) => Record::Annotate(Annotation {
                 flow,
                 change: AnnotationChange::Note(Some(note)),
+            }),
+            Self::Session(name) => Record::Annotate(Annotation {
+                flow,
+                change: AnnotationChange::Session(Some(name)),
+            }),
+            Self::Job(job) => Record::Annotate(Annotation {
+                flow,
+                change: AnnotationChange::Job(job),
             }),
             Self::End(end) => Record::FlowEnd(FlowEnd {
                 flow,

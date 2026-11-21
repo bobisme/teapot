@@ -1,26 +1,165 @@
 //! Sessions in the engine (plan 6.5, 9.3).
 //!
-//! The contract every sender uses is `SessionSend` (bn-wef0): a send that
-//! names a session gets its cookies (the jar for the final URL, replacing
-//! the flow's own `Cookie` header), its extra headers, and on the response
-//! its `Set-Cookie`s are learned into the jar; the flow's `session` column
-//! is set. `anon` strips `Cookie`, `Authorization` and the extra header
-//! names. A paused session refuses with `session-paused` and the evidence.
-//! Replay, `requests send`, the crawl, `authz compare`, macro steps and
-//! script sends all go through it; the retry rules (bn-k64x, `sender.rs`)
-//! wrap the same call later without changing its signature, so the
-//! consumers do not wait for them.
+//! The contract every sender uses is [`SessionSend`] (bn-wef0): a send that
+//! names a session gets its cookies (the jar for each request's own URL,
+//! replacing the request's own `Cookie` header), its extra headers (only
+//! where the session's origins allow), and on every response its
+//! `Set-Cookie`s are learned into the jar; each flow's `session` column is
+//! set. `anon` strips `Cookie`, `Authorization` and every session's extra
+//! header names. A paused session refuses with `session-paused` and the
+//! evidence. Replay, `requests send`, the crawl, `authz compare`, macro
+//! steps and script sends all go through it; the retry rules (bn-k64x,
+//! `sender.rs`) wrap the same call later without changing its signature
+//! (they add to [`SendOptions`]), so the consumers do not wait for them.
 //!
 //! A session applies only to traffic teapot originates and to job-listener
-//! traffic; relayed traffic is never edited by a session (lead decision).
-//! Session cookies reach the crawl browser through CDP `Network.setCookie`
-//! (bn-11yf), not by editing its requests.
+//! traffic; relayed traffic is never edited by a session (lead decision,
+//! plan 6.5). The session stage (`stage.rs`) touches only the flows of a
+//! job listener bound with [`Sessions::bind_listener`]; the main listener
+//! is never bound. Session cookies reach the crawl browser through CDP
+//! `Network.setCookie` (bn-11yf), not by editing its requests: its job
+//! listener is bound [`ListenerUse::LearnOnly`].
 //!
-//! Owner: bn-wef0 (this file and `stage.rs`). The files beside it:
+//! # What a send gets
+//!
+//! For each request a send writes, the first and every redirect hop, each
+//! asked again for that hop's own destination (the replay client calls
+//! the session through `replay::HopSession` immediately before it builds
+//! the request's bytes, so the scope and pass checks, the window and the
+//! unit all come after the edit and judge the request as written):
+//!
+//! - **Cookies** by cookie matching alone (`teapot_core::cookie`, RFC
+//!   6265bis): the request's own `Cookie` headers are removed and the jar's
+//!   `Cookie` for this URL put in their place (none when nothing matches).
+//!   A redirect to another origin gets the jar's cookies for that origin,
+//!   if any, and nothing else of the session.
+//! - **Extra headers** only when `Session::sends_credentials_to(scheme,
+//!   host, port)` is true for this request's destination (the SESSION
+//!   ORIGIN RULE, `teapot_core::session`). Each of the session's header
+//!   names is removed from the request first, so a header the parent flow
+//!   carried under that name never goes to a destination the session's
+//!   origins leave out either. What was left out is reported once per send
+//!   as names only: [`Withheld`] `{ names, reason: "session-origin" }`.
+//! - (bn-1143 adds CSRF tokens here, under the same origin rule.)
+//!
+//! On every response head that arrives (any hop, whatever happened to the
+//! body) the `Set-Cookie`s are learned into the jar with the cookie
+//! module's rules. `anon` learns nothing.
+//!
+//! # Secret values
+//!
+//! A cookie or extra header value is a `Secret` and is exposed in one
+//! place: `registry.rs` (`Sessions::apply`), where it is put into the header
+//! list the request's bytes are built from immediately after. Nothing built
+//! from it reaches a `Debug`, a log, an error, an audit row or a flow tag:
+//! the results here carry names and counts only, the replay client's
+//! `Prepared` and `Answered` print sizes only, and [`Withheld`] holds names.
+//! The one place the value legitimately is, is the captured request in the
+//! store (the flow's request as given and as written, plan 6.6: the store
+//! is complete) and its in-memory copy `replay::Answered` for `t.http.send`.
+//!
+//! # Concurrency and persistence
+//!
+//! One [`Sessions`] per engine holds every session in memory behind one
+//! lock. The lock is held only for pure, bounded operations (the jar's
+//! lookup for one request, learning one response's `Set-Cookie`s, copying
+//! a header list, an edit by a command), never across an await, a write or
+//! any I/O, so concurrent sends on one session are serialized only for
+//! those steps and none of them can lose another's update: every learned
+//! cookie is applied to the one jar in memory, in the order the responses
+//! were read. Learning also notes each cookie it set or removed (a
+//! [`JarChange`], by name, domain and path) and bumps the session's
+//! version. A flusher thread (`sessions`) wakes on each change, takes the
+//! waiting changes, releases the lock, and merges them into the stored row
+//! through the store writer (`CaptureHandle::run_on_writer`,
+//! [`WriterPersist`], as `t.store` does) in one transaction
+//! (`teapot_store::sessions::update`): only the cookies learned are
+//! written, so a command's write to the same row (its headers, origins,
+//! state, or other cookies) is never overwritten. Only the version it took
+//! is marked written; a change made during the write is written next. A
+//! row found gone is never written again (`update` adds no row), and the
+//! session leaves memory. The send path never waits on the database.
+//!
+//! Commands write the row themselves (bn-4rt6) and then call
+//! [`Sessions::invalidate`] (`SessionHost::changed`): the session is read
+//! back, and the cookies learned and not written yet are put back on top,
+//! so the next send uses what the command wrote and loses nothing that
+//! was learned. A second lock, the I/O gate, keeps a round of writes and an
+//! invalidation's read-and-swap from interleaving. [`Sessions::insert`]
+//! and [`Sessions::update`] are for changes the engine makes itself.
+//!
+//! What a stop or a crash keeps. [`Sessions::stop`] (engine teardown,
+//! after the connections close and before capture drains) waits for the
+//! write in flight, then writes everything left, `last_used_at` included:
+//! every cookie learned before it is in `project.db` when it returns. Each
+//! write waits at most about 30 s for the store writer; the first that
+//! fails ends the round, is logged and counted in
+//! [`SessionsStatus::failures`], and what it carried stays in memory. A
+//! failed write is tried again with the next change. A crash loses only
+//! what had not been written: the flusher writes on every change with no
+//! interval, so that is the cookies learned while one write was in flight
+//! (about one store-writer round trip, a few milliseconds), or, after a
+//! failed write, everything learned since that failure until a write
+//! succeeds. `last_used_at` alone is written with the next change or at
+//! stop, so a crash can lose it.
+//!
+//! # Two steps
+//!
+//! [`SessionSend::prepare`] applies the session to the first request and
+//! admits it (stop, window, scope and pass, one unit reserved): nothing is
+//! dialled or written. [`SessionSend::send_prepared`] writes it and
+//! follows its redirects. [`SessionSend::send`] is both in one call, for
+//! ordinary callers. A refusal at any step spends no unit; an unknown
+//! outcome is never retried here (bn-k64x adds a job's one retry of a GET
+//! or HEAD, as an option).
+//!
+//! # A send for a job
+//!
+//! ```no_run
+//! use teapot_core::flow::{Destination, Origin, Scheme};
+//! use teapot_core::session::SessionRef;
+//! use teapot_engine::replay::{Message, Send};
+//! use teapot_engine::sessions::{EngineSessionSend, SessionRequest};
+//! use teapot_engine::stop::{JobId, WorkKind};
+//! # async fn example(
+//! #     cx: &asupersync::Cx,
+//! #     sender: &EngineSessionSend,
+//! #     request: teapot_core::flow::Request,
+//! #     job: JobId,
+//! # ) -> Result<(), teapot_engine::sessions::SessionSendError> {
+//! let destination = Destination {
+//!     scheme: Scheme::Https,
+//!     host: "app.example.test".to_owned(),
+//!     port: 443,
+//! };
+//! let mut send = Send::replay(
+//!     Message::Request { request: Box::new(request), body: None },
+//!     destination,
+//!     None,
+//! );
+//! send.origin = Origin::Crawl;
+//! send.kind = WorkKind::Job;
+//! send.label = "crawl https://app.example.test/".to_owned();
+//! // The job's id: its stop path, its units, and `flows.job` on each flow.
+//! send.job = Some(job);
+//! let alice = SessionRef::parse("alice").expect("a session name");
+//! let sent = sender.send(cx, SessionRequest::new(send, Some(alice))).await?;
+//! for hop in &sent.replayed.hops {
+//!     println!("{:?} {:?}", hop.flow, hop.status);
+//! }
+//! if let Some(withheld) = &sent.withheld {
+//!     println!("left off: {} ({})", withheld.names.join(", "), withheld.reason);
+//! }
+//! # Ok(()) }
+//! ```
+//!
+//! Owner: bn-wef0 (this file, `registry.rs` and `stage.rs`). The files
+//! beside it:
 //!
 //! | File | What | Bone |
 //! |---|---|---|
-//! | `stage.rs` | the `StageSlot::Session` stage: apply on requests, learn on responses | bn-wef0 |
+//! | `registry.rs` | the sessions in memory, their write-behind, the listener bindings | bn-wef0 |
+//! | `stage.rs` | the `StageSlot::Session` stage: apply on requests, learn on responses, job listeners only | bn-wef0 |
 //! | `logged_out.rs` | evaluate the rule on every response sent with a session; the logged-out event; the `sessions check` probe | bn-2pcb |
 //! | `sender.rs` | one login and one retry on a clear logged-out response; pause on repeat; a job's GET/HEAD with an unknown outcome retried once | bn-k64x |
 //! | `login.rs` | one login at a time per session (generation counter) through the macro runner | bn-k64x |
@@ -33,5 +172,588 @@ pub mod capture;
 pub mod csrf;
 pub mod logged_out;
 pub mod login;
+mod registry;
 pub mod sender;
 pub mod stage;
+
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use asupersync::Cx;
+use serde::Serialize;
+use teapot_api::registry::{Advice, CommandError};
+use teapot_core::flow::{Destination, FlowId, Request, Response};
+use teapot_core::session::{ANON, ORIGIN_REFUSAL, SessionName, SessionRef};
+
+pub use registry::{
+    JarChange, ListenerUse, Persist, Sessions, SessionsStatus, WriterPersist, merge_jar,
+};
+
+use crate::replay::{
+    Batch, HopSession, Message, Ready, ReplayClient, Replayed, Send, SendError, SessionHook,
+};
+use crate::stop::JobId;
+use crate::upstream::dial::{Dial, TcpDialer};
+use crate::upstream::resolve::Resolve;
+use crate::upstream::system_resolver::ProductionResolver;
+
+/// The engine's [`SessionSend`]: the production resolver and TCP.
+pub type EngineSessionSend = SessionSend<ProductionResolver, TcpDialer>;
+
+/// Options of one send. Empty in bn-wef0; bn-k64x adds "retry an
+/// unknown-outcome GET or HEAD of a job once" here, so no signature
+/// changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SendOptions {}
+
+/// One send through a session.
+#[derive(Debug, Clone)]
+pub struct SessionRequest {
+    /// The send as the caller builds it: its `job` is the job's id (the
+    /// stop path, the unit and `flows.job`); its `session` field is set
+    /// here and anything the caller put there is replaced.
+    pub send: Send,
+    /// `None`: the request goes as given. `anon`: no cookies, no
+    /// `Authorization`, none of any session's extra headers.
+    pub session: Option<SessionRef>,
+    /// Per-send options.
+    pub options: SendOptions,
+}
+
+impl SessionRequest {
+    /// `send` as `session`, with the default options.
+    #[must_use]
+    pub fn new(send: Send, session: Option<SessionRef>) -> Self {
+        Self {
+            send,
+            session,
+            options: SendOptions::default(),
+        }
+    }
+
+    /// With `options`.
+    #[must_use]
+    pub const fn with_options(mut self, options: SendOptions) -> Self {
+        self.options = options;
+        self
+    }
+}
+
+/// What the origin rule left off, once per send: header names only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Withheld {
+    /// The names left off at least one request of the send, in order.
+    pub names: Vec<String>,
+    /// Always [`ORIGIN_REFUSAL`] (`session-origin`).
+    pub reason: &'static str,
+}
+
+/// What the session learned from the send's responses.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Learned {
+    /// Cookies added or replaced.
+    pub stored: usize,
+    /// Cookies deleted (an expiry in the past).
+    pub deleted: usize,
+    /// `Set-Cookie` lines ignored (bad, over a bound, or not allowed for
+    /// the origin).
+    pub ignored: usize,
+}
+
+/// One send's result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSent {
+    /// Each hop (the request and every redirect followed), its flow,
+    /// outcome and status. bn-175c: each hop carries its challenge verdict
+    /// (`Hop::blocked`) as the replay client set it; [`Self::blocked`]
+    /// gives the first.
+    pub replayed: Replayed,
+    /// The session it was sent as (`anon` for the pseudo-session).
+    pub session: Option<String>,
+    /// What the origin rule left off, if anything.
+    pub withheld: Option<Withheld>,
+    /// The job it was sent for.
+    pub job: Option<JobId>,
+    /// What the session learned.
+    pub learned: Learned,
+}
+
+/// `--times N` through a session: each send gets the jar as it is then.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionBatch {
+    /// The sends, as the replay client's [`Batch`].
+    pub batch: Batch,
+    /// As [`SessionSent::session`].
+    pub session: Option<String>,
+    /// As [`SessionSent::withheld`], over every send.
+    pub withheld: Option<Withheld>,
+    /// As [`SessionSent::job`].
+    pub job: Option<JobId>,
+    /// As [`SessionSent::learned`], over every send.
+    pub learned: Learned,
+}
+
+/// A send that cannot go: nothing was written and no unit was spent.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SessionSendError {
+    /// A check of the replay client refused, or the connection failed.
+    /// bn-175c: [`SessionSendError::blocked`] gives the verdict of an
+    /// `egress-blocked` connect.
+    #[error(transparent)]
+    Send(#[from] SendError),
+    /// The session is paused (logged out again straight after a login).
+    #[error("session {name} is paused ({reason}){}; nothing was sent", evidence_text(.evidence))]
+    Paused {
+        /// The session.
+        name: String,
+        /// Why it was paused.
+        reason: String,
+        /// The flows that showed it.
+        evidence: Vec<FlowId>,
+    },
+    /// No session has this name.
+    #[error("there is no session named {0}; nothing was sent")]
+    Unknown(String),
+    /// Raw bytes are written exactly, so no session can be applied.
+    #[error(
+        "a raw request is written byte for byte, so a session cannot be applied to it; nothing was sent"
+    )]
+    Raw,
+}
+
+impl SessionSent {
+    /// bn-175c: the first blocked verdict among the hops (a challenge on
+    /// any hop means the send did not reach the page). Each hop's own
+    /// verdict is `replayed.hops[i].blocked`.
+    #[must_use]
+    pub fn blocked(&self) -> Option<&crate::challenge::Blocked> {
+        self.replayed.hops.iter().find_map(|h| h.blocked.as_ref())
+    }
+}
+
+impl SessionSendError {
+    /// bn-175c: the blocked verdict of a send that wrote nothing
+    /// ([`SendError::blocked`]); `None` for a session refusal.
+    #[must_use]
+    pub fn blocked(&self) -> Option<crate::challenge::Blocked> {
+        match self {
+            Self::Send(error) => error.blocked(),
+            Self::Paused { .. } | Self::Unknown(_) | Self::Raw => None,
+        }
+    }
+}
+
+fn evidence_text(evidence: &[FlowId]) -> String {
+    if evidence.is_empty() {
+        return String::new();
+    }
+    let ids: Vec<String> = evidence.iter().map(|id| id.0.to_string()).collect();
+    format!(", evidence: flows {}", ids.join(", "))
+}
+
+impl From<&SessionSendError> for CommandError {
+    /// Exit 4 for a refusal and a paused session (`session-paused`, the fix
+    /// names how to look at it); exit 1 for an unknown session (the fix
+    /// creates it) and a raw request.
+    fn from(error: &SessionSendError) -> Self {
+        match error {
+            SessionSendError::Send(e) => Self::from(e),
+            SessionSendError::Paused { name, .. } => {
+                Self::refused("session-paused", error.to_string())
+                    .with_fix(format!("teapot sessions show {name}"))
+                    .with_advice(Advice::next(format!(
+                        "log the session in again (teapot sessions capture {name}), or send as another session with --session"
+                    )))
+            }
+            SessionSendError::Unknown(name) => Self::usage("session-unknown", error.to_string())
+                .with_fix(format!("teapot sessions create {name}"))
+                .with_advice(Advice::next("teapot sessions list")),
+            SessionSendError::Raw => Self::usage("session-raw", error.to_string())
+                .with_advice(Advice::next("send the parsed request (without --raw)")),
+        }
+    }
+}
+
+impl From<SessionSendError> for CommandError {
+    fn from(error: SessionSendError) -> Self {
+        Self::from(&error)
+    }
+}
+
+/// The session of one send, as the replay client calls it for each hop.
+struct Applied {
+    sessions: Sessions,
+    who: Who,
+    name: String,
+    /// Names left off by the origin rule, over every hop.
+    withheld: Mutex<BTreeSet<String>>,
+    learned: Mutex<Learned>,
+}
+
+enum Who {
+    Anon { strip: Vec<String> },
+    Named(SessionName),
+}
+
+impl Applied {
+    fn withheld(&self) -> Option<Withheld> {
+        let names = self.withheld.lock().unwrap_or_else(PoisonError::into_inner);
+        (!names.is_empty()).then(|| Withheld {
+            names: names.iter().cloned().collect(),
+            reason: ORIGIN_REFUSAL,
+        })
+    }
+
+    fn learned(&self) -> Learned {
+        *self.learned.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl HopSession for Applied {
+    fn apply(&self, request: &mut Request, destination: &Destination) {
+        match &self.who {
+            Who::Anon { strip } => {
+                for name in strip {
+                    request.headers.remove_all(name.as_bytes());
+                }
+            }
+            Who::Named(name) => {
+                let target = registry::target_of(request).to_vec();
+                let withheld =
+                    self.sessions
+                        .apply(name, &mut request.headers, &target, destination);
+                match withheld {
+                    Some(names) if !names.is_empty() => self
+                        .withheld
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .extend(names),
+                    Some(_) => {}
+                    // Removed while the send ran: nothing of it goes.
+                    None => {
+                        request.headers.remove_all(b"cookie");
+                    }
+                }
+            }
+        }
+    }
+
+    fn learn(&self, request: &Request, response: &Response, destination: &Destination) {
+        let Who::Named(name) = &self.who else {
+            return;
+        };
+        let report = self
+            .sessions
+            .learn(name, registry::target_of(request), response, destination);
+        let mut learned = self.learned.lock().unwrap_or_else(PoisonError::into_inner);
+        learned.stored += report.stored;
+        learned.deleted += report.deleted;
+        learned.ignored += report.ignored.len() + report.skipped;
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// A send admitted through its session ([`SessionSend::prepare`]), ready
+/// to write with [`SessionSend::send_prepared`]. Dropping it sends nothing
+/// and gives its unit back.
+#[derive(Debug)]
+pub struct PreparedSend {
+    ready: Ready,
+    applied: Option<Arc<Applied>>,
+    session: Option<String>,
+    options: SendOptions,
+}
+
+impl std::fmt::Debug for Applied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Applied")
+            .field("session", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PreparedSend {
+    /// The session it goes as.
+    #[must_use]
+    pub fn session(&self) -> Option<&str> {
+        self.session.as_deref()
+    }
+
+    /// The options it was prepared with.
+    #[must_use]
+    pub const fn options(&self) -> &SendOptions {
+        &self.options
+    }
+}
+
+/// A request with its session hook ([`SessionSend::attach`]).
+struct Attached {
+    send: Send,
+    applied: Option<Arc<Applied>>,
+    session: Option<String>,
+    options: SendOptions,
+}
+
+/// The one send path for a sender that can name a session (module docs).
+pub struct SessionSend<R, D: Dial> {
+    replay: ReplayClient<R, D>,
+    sessions: Sessions,
+}
+
+impl<R, D: Dial> Clone for SessionSend<R, D> {
+    fn clone(&self) -> Self {
+        Self {
+            replay: self.replay.clone(),
+            sessions: self.sessions.clone(),
+        }
+    }
+}
+
+impl<R, D: Dial> std::fmt::Debug for SessionSend<R, D> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionSend")
+            .field("sessions", &self.sessions)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
+    /// Sends through `replay` with the sessions of `sessions`.
+    #[must_use]
+    pub const fn new(replay: ReplayClient<R, D>, sessions: Sessions) -> Self {
+        Self { replay, sessions }
+    }
+
+    /// The sessions.
+    #[must_use]
+    pub const fn sessions(&self) -> &Sessions {
+        &self.sessions
+    }
+
+    /// The replay client it sends through.
+    #[must_use]
+    pub const fn replay(&self) -> &ReplayClient<R, D> {
+        &self.replay
+    }
+
+    /// A copy that waits `wait` for a response head and between body reads
+    /// (`requests send --timeout`).
+    #[must_use]
+    pub fn with_response_timeout(&self, wait: Duration) -> Self {
+        Self {
+            replay: self.replay.with_response_timeout(wait),
+            sessions: self.sessions.clone(),
+        }
+    }
+
+    /// Waits until the store has committed every flow recorded so far
+    /// (`ReplayClient::committed`).
+    pub async fn committed(&self) {
+        self.replay.committed().await;
+    }
+
+    /// The send with its session hook, refused when the session cannot
+    /// send.
+    fn attach(&self, request: SessionRequest) -> Result<Attached, SessionSendError> {
+        let SessionRequest {
+            mut send,
+            session,
+            options,
+        } = request;
+        send.session = None;
+        let Some(session) = session else {
+            return Ok(Attached {
+                send,
+                applied: None,
+                session: None,
+                options,
+            });
+        };
+        if matches!(send.message, Message::Raw(_)) {
+            return Err(SessionSendError::Raw);
+        }
+        let who = match self.sessions.check(&session) {
+            Ok(None) => Who::Anon {
+                strip: self.sessions.anon_strips(),
+            },
+            Ok(Some(name)) => Who::Named(name),
+            Err(registry::Refusal::Unknown) => {
+                return Err(SessionSendError::Unknown(session.as_str().to_owned()));
+            }
+            Err(registry::Refusal::Paused { reason, evidence }) => {
+                return Err(SessionSendError::Paused {
+                    name: session.as_str().to_owned(),
+                    reason,
+                    evidence,
+                });
+            }
+        };
+        let name = match &who {
+            Who::Anon { .. } => ANON.to_owned(),
+            Who::Named(name) => name.as_str().to_owned(),
+        };
+        let applied = Arc::new(Applied {
+            sessions: self.sessions.clone(),
+            who,
+            name: name.clone(),
+            withheld: Mutex::default(),
+            learned: Mutex::default(),
+        });
+        send.session = Some(SessionHook(Arc::clone(&applied) as Arc<dyn HopSession>));
+        Ok(Attached {
+            send,
+            applied: Some(applied),
+            session: Some(name),
+            options,
+        })
+    }
+
+    /// Step one (module docs, "Two steps"): the session applied to the
+    /// first request, then the stop, the window, the scope and the pass,
+    /// and one unit reserved. Nothing is dialled or written.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionSendError`]: an unknown or paused session, a raw request
+    /// with a session, or a refused check. Nothing is spent.
+    pub async fn prepare(
+        &self,
+        cx: &Cx,
+        request: SessionRequest,
+    ) -> Result<PreparedSend, SessionSendError> {
+        let Attached {
+            send,
+            applied,
+            session,
+            options,
+        } = self.attach(request)?;
+        let ready = self.replay.ready(cx, send).await?;
+        Ok(PreparedSend {
+            ready,
+            applied,
+            session,
+            options,
+        })
+    }
+
+    /// Step two: writes a prepared send and follows its redirects (each hop
+    /// asked again: the session for its destination, then every check).
+    ///
+    /// # Errors
+    ///
+    /// [`SessionSendError::Send`] when nothing was written (a stop came, or
+    /// the connection failed). Once a byte is written the result is a
+    /// [`SessionSent`] whatever happened.
+    pub async fn send_prepared(
+        &self,
+        cx: &Cx,
+        prepared: PreparedSend,
+    ) -> Result<SessionSent, SessionSendError> {
+        let PreparedSend {
+            ready,
+            applied,
+            session,
+            options: _,
+        } = prepared;
+        let job = ready.send().job;
+        let replayed = self.replay.send_ready(cx, ready).await?;
+        Ok(SessionSent {
+            replayed,
+            session,
+            withheld: applied.as_ref().and_then(|a| a.withheld()),
+            job,
+            learned: applied.as_ref().map_or_default(|a| a.learned()),
+        })
+    }
+
+    /// Both steps in one call: what an ordinary sender uses.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::prepare`] and [`Self::send_prepared`].
+    pub async fn send(
+        &self,
+        cx: &Cx,
+        request: SessionRequest,
+    ) -> Result<SessionSent, SessionSendError> {
+        let prepared = self.prepare(cx, request).await?;
+        self.send_prepared(cx, prepared).await
+    }
+
+    /// `--times N` (`ReplayClient::send_times`): the window checked once for
+    /// all, all units reserved first, each send with the session applied
+    /// again (so a cookie learned from one is sent with the next).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::send`] for the first send.
+    pub async fn send_times(
+        &self,
+        cx: &Cx,
+        request: SessionRequest,
+        times: u32,
+    ) -> Result<SessionBatch, SessionSendError> {
+        let Attached {
+            send,
+            applied,
+            session,
+            ..
+        } = self.attach(request)?;
+        let batch = self.replay.send_times(cx, &send, times).await?;
+        Ok(SessionBatch {
+            batch,
+            session,
+            withheld: applied.as_ref().and_then(|a| a.withheld()),
+            job: send.job,
+            learned: applied.as_ref().map_or_default(|a| a.learned()),
+        })
+    }
+}
+
+/// The engine's start-up step for sessions (`engine.rs`).
+///
+/// Reads every session row and the `[sessions]` declarations into
+/// `sessions`, writes changes through
+/// the store writer from now on, and starts the flusher thread. A row that
+/// cannot be read is left out, and the log says which.
+pub fn start(
+    sessions: &Sessions,
+    project: &teapot_store::project::ProjectDir,
+    declared: &teapot_store::config::sessions::Sessions,
+    capture: &teapot_store::budget::CaptureHandle,
+) {
+    let read = teapot_store::open::open_read(project)
+        .map_err(|e| e.to_string())
+        .and_then(|conn| {
+            let names = teapot_store::sessions::list(&conn).map_err(|e| e.to_string())?;
+            let mut loaded = Vec::with_capacity(names.len());
+            for summary in names {
+                match teapot_store::sessions::load(&conn, &summary.name) {
+                    Ok(Some(session)) => loaded.push(session),
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::error!(session = %summary.name, error = %e, "sessions: a stored session could not be read and is left out");
+                    }
+                }
+            }
+            Ok(loaded)
+        });
+    match read {
+        Ok(loaded) => sessions.load(loaded),
+        Err(error) => {
+            tracing::error!(%error, "sessions: the stored sessions could not be read; the engine starts with none");
+        }
+    }
+    sessions.declare(declared);
+    // bn-4rt6: `[sessions] default` goes to `Sessions::set_default` here.
+    sessions.persist_with(Arc::new(WriterPersist::new(
+        capture.clone(),
+        project.config_path(),
+    )));
+    sessions.start_flusher();
+}

@@ -466,11 +466,12 @@ where
     .with_intercept(intercept.clone());
     let stage_counter = lua.clone();
     let installed_stages = installed::stages(&Installed {
-        rules: RulesStage::new(rules, gate.scope().clone()),
-        intercept: intercept.stage(),
         lua,
-        // bn-175c: no challenge tags here.
-        challenge: teapot_engine::challenge::ChallengeStage::off(),
+        // No challenge tags here (`Installed::new` leaves them off).
+        ..Installed::new(
+            RulesStage::new(rules, gate.scope().clone()),
+            intercept.stage(),
+        )
     });
 
     let lab_net = net.clone();

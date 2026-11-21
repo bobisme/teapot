@@ -56,6 +56,18 @@
 //! the refusal is in [`Replayed::follow_refused`]. See `send` for how the
 //! next request is built.
 //!
+//! # Sessions (bn-wef0)
+//!
+//! A send that carries a [`SessionHook`] (`crate::sessions::SessionSend`
+//! sets it) has the session applied to each request it writes, the first
+//! and every redirect hop, each for that hop's own destination,
+//! immediately before the request's bytes are built and before step 2, so
+//! steps 2 to 6 judge the request as it will be written. Every response
+//! head that arrives is handed to the hook to learn from. Each flow gets
+//! the session's name (`flows.session`) and, for a job's send, the job
+//! (`flows.job`). [`ReplayClient::ready`] and [`ReplayClient::send_ready`]
+//! are [`ReplayClient::send`] in two halves: admitted, then written.
+//!
 //! # Unknown outcomes
 //!
 //! Once a byte was written, a timeout or a lost connection makes the
@@ -158,9 +170,58 @@ pub struct Send {
     pub keep_answer: bool,
     /// The job it belongs to on the stop path (bn-pba0: `t.http.send` gives
     /// its Lua job's id), so a job-scoped stop (`ceiling-reached`) cuts
-    /// just that job's sends. `None` for the commands.
+    /// just that job's sends. `None` for the commands. bn-wef0: every flow
+    /// the send records gets it as `flows.job`.
     pub job: Option<JobId>,
+    /// bn-wef0: the session applied to each request this send writes, the
+    /// first and every redirect hop ([`SessionHook`]); set by
+    /// `crate::sessions::SessionSend`, never by a caller directly. `None`:
+    /// the request goes as given. Not applied to [`Message::Raw`].
+    pub session: Option<SessionHook>,
 }
+
+/// What a session does to each request a send writes (bn-wef0,
+/// `crate::sessions`).
+///
+/// The replay client calls [`HopSession::apply`] on the request of every
+/// hop (the first and each redirect, with that hop's own destination)
+/// immediately before its bytes are built, so the scope and pass checks
+/// judge the request as the session left it, and [`HopSession::learn`] on
+/// every response head that arrives. Both are synchronous and short: they
+/// never wait on I/O.
+pub trait HopSession: std::marker::Send + Sync {
+    /// Edits `request` for `destination`: its cookies and extra headers.
+    fn apply(&self, request: &mut Request, destination: &Destination);
+    /// Reads the response head to `request` (as given) at `destination`.
+    fn learn(
+        &self,
+        request: &Request,
+        response: &teapot_core::flow::Response,
+        destination: &Destination,
+    );
+    /// The session's name, for the flow's `session` column (`anon` for
+    /// the pseudo-session).
+    fn name(&self) -> &str;
+}
+
+/// A shared [`HopSession`] on a [`Send`]. Equal only to itself (the same
+/// allocation); `Debug` shows the session's name and nothing else.
+#[derive(Clone)]
+pub struct SessionHook(pub Arc<dyn HopSession>);
+
+impl std::fmt::Debug for SessionHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SessionHook").field(&self.0.name()).finish()
+    }
+}
+
+impl PartialEq for SessionHook {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::addr_eq(Arc::as_ptr(&self.0), Arc::as_ptr(&other.0))
+    }
+}
+
+impl Eq for SessionHook {}
 
 impl Send {
     /// A replay of `parent`'s request: origin `replay`, work `replay`, no
@@ -180,6 +241,7 @@ impl Send {
             tags: Vec::new(),
             keep_answer: false,
             job: None,
+            session: None,
         }
     }
 }
@@ -288,10 +350,15 @@ pub(crate) struct Leg<'a> {
     pub(crate) tags: &'a [String],
     /// [`Send::keep_answer`].
     pub(crate) keep: bool,
+    /// [`Send::job`] (bn-wef0: `flows.job`).
+    pub(crate) job: Option<JobId>,
+    /// [`Send::session`] (bn-wef0).
+    pub(crate) session: Option<&'a SessionHook>,
 }
 
-/// A send ready to go: its bytes, and the request records.
-#[derive(Debug, Clone)]
+/// A send ready to go: its bytes, and the request records. `Debug` shows
+/// lengths only: the bytes may carry a session's cookies and headers.
+#[derive(Clone)]
 pub(crate) struct Prepared {
     /// The request as given (the flow's `request`).
     given: Request,
@@ -307,6 +374,51 @@ pub(crate) struct Prepared {
     method: Vec<u8>,
     /// Raw bytes (checked with `permit_raw`, never followed).
     raw: bool,
+}
+
+impl std::fmt::Debug for Prepared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Prepared")
+            .field("bytes", &self.bytes.len())
+            .field("head_len", &self.head_len)
+            .field("raw", &self.raw)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A send admitted and ready to write ([`ReplayClient::ready`]).
+///
+/// The session is applied to its first request, the window, the scope and
+/// the pass checked, its unit reserved. [`ReplayClient::send_ready`] writes it;
+/// dropping it sends nothing and gives the unit back. A caller that must
+/// hold several requests until all are ready (M5's race) prepares them all
+/// first. Redirect hops are checked when they are reached.
+pub struct Ready {
+    send: Send,
+    /// The request as the caller gave it (redirect hops start from it).
+    base: Prepared,
+    /// The first request as it will be written.
+    prepared: Prepared,
+    ticket: Ticket,
+    permit: Permit,
+    units: Option<Units>,
+}
+
+impl std::fmt::Debug for Ready {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ready")
+            .field("label", &self.send.label)
+            .field("destination", &self.send.destination)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Ready {
+    /// The send it was admitted for.
+    #[must_use]
+    pub const fn send(&self) -> &Send {
+        &self.send
+    }
 }
 
 impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
@@ -375,6 +487,95 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         let prepared = self.prepare(send)?;
         let mut units = None;
         self.one(cx, send, &prepared, &mut units, 1).await
+    }
+
+    /// The first half of [`Self::send`] (bn-wef0): completeness, the
+    /// session applied to the first request, the stop and the window, the
+    /// scope and the pass, one unit reserved. Nothing is resolved, dialled
+    /// or written; [`Self::send_ready`] does that.
+    ///
+    /// # Errors
+    ///
+    /// [`SendError`] when a check refused (nothing spent).
+    pub async fn ready(&self, cx: &Cx, send: Send) -> Result<Ready, SendError> {
+        let base = self.prepare(&send)?;
+        let prepared = self.applied(send.session.as_ref(), &base, &send.destination)?;
+        let provenance = FlowProvenance::originated(send.origin, send.parent);
+        let mut units = None;
+        let (ticket, permit) = {
+            let leg = Leg {
+                prepared: &prepared,
+                destination: &send.destination,
+                provenance: &provenance,
+                tags: &send.tags,
+                keep: send.keep_answer,
+                job: send.job,
+                session: send.session.as_ref(),
+            };
+            self.admit(cx, &send, &leg, &mut units, 1).await?
+        };
+        Ok(Ready {
+            send,
+            base,
+            prepared,
+            ticket,
+            permit,
+            units,
+        })
+    }
+
+    /// The second half of [`Self::send`]: writes a [`Ready`] send and
+    /// follows its redirects (each hop checked again, the session applied
+    /// again for the hop's own destination).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::send`].
+    pub async fn send_ready(&self, cx: &Cx, ready: Ready) -> Result<Replayed, SendError> {
+        let Ready {
+            send,
+            base,
+            prepared,
+            ticket,
+            permit,
+            mut units,
+        } = ready;
+        let provenance = FlowProvenance::originated(send.origin, send.parent);
+        let leg = Leg {
+            prepared: &prepared,
+            destination: &send.destination,
+            provenance: &provenance,
+            tags: &send.tags,
+            keep: send.keep_answer,
+            job: send.job,
+            session: send.session.as_ref(),
+        };
+        let hop = Box::pin(self.exchange(cx, &leg, &ticket, &mut units, &permit)).await?;
+        drop(ticket);
+        Ok(self.follow(cx, &send, &base, hop).await)
+    }
+
+    /// `prepared` with the session applied for `destination` (bn-wef0):
+    /// the bytes are built again from the edited request. Raw bytes and a
+    /// send with no session are returned as they are.
+    fn applied(
+        &self,
+        session: Option<&SessionHook>,
+        prepared: &Prepared,
+        destination: &Destination,
+    ) -> Result<Prepared, SendError> {
+        match session {
+            Some(hook) if !prepared.raw => {
+                let mut request = prepared.given.clone();
+                hook.0.apply(&mut request, destination);
+                prepare_request(
+                    &request,
+                    prepared.given_body.as_deref(),
+                    self.clock.now_utc(),
+                )
+            }
+            _ => Ok(prepared.clone()),
+        }
     }
 
     /// Waits until every record the store writer has accepted so far is
@@ -535,10 +736,17 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         units: &mut Option<Units>,
         reserve: u32,
     ) -> Result<Hop, SendError> {
-        let (ticket, permit) = self.admit(cx, send, leg, units, reserve).await?;
+        // bn-wef0: the session goes on before any check, so the scope and
+        // the pass judge the request as it will be written.
+        let applied = self.applied(leg.session, leg.prepared, leg.destination)?;
+        let leg = Leg {
+            prepared: &applied,
+            ..*leg
+        };
+        let (ticket, permit) = self.admit(cx, send, &leg, units, reserve).await?;
         // Boxed: the exchange holds its buffers and the codec state across
         // awaits, too large to inline into every caller's future.
-        Box::pin(self.exchange(cx, leg, &ticket, units, &permit)).await
+        Box::pin(self.exchange(cx, &leg, &ticket, units, &permit)).await
     }
 
     /// One send and the redirects it follows.
@@ -557,14 +765,22 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             provenance: &provenance,
             tags: &send.tags,
             keep: send.keep_answer,
+            job: send.job,
+            session: send.session.as_ref(),
         };
         let hop = self.leg(cx, send, &first, units, reserve).await?;
+        Ok(self.follow(cx, send, prepared, hop).await)
+    }
+
+    /// The redirects `hop` leads to, followed as [`Send::follow`] asks
+    /// (module docs, "Redirects"); `prepared` is the request as given.
+    async fn follow(&self, cx: &Cx, send: &Send, prepared: &Prepared, hop: Hop) -> Replayed {
         let mut replayed = Replayed {
             hops: vec![hop],
             follow_refused: None,
         };
         if prepared.raw {
-            return Ok(replayed);
+            return replayed;
         }
         let mut current = prepared.clone();
         let mut destination = send.destination.clone();
@@ -591,6 +807,8 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 provenance: &provenance,
                 tags: &send.tags,
                 keep: send.keep_answer,
+                job: send.job,
+                session: send.session.as_ref(),
             };
             let hop = self.leg(cx, send, &leg, &mut None, 1).await;
             match hop {
@@ -603,7 +821,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             current = next.prepared;
             destination = next.destination;
         }
-        Ok(replayed)
+        replayed
     }
 }
 
