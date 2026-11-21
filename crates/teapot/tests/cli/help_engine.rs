@@ -44,6 +44,9 @@ enum Fake {
     WrongShape,
     /// Answers the hello with bytes that are no frame.
     NotAFrame,
+    /// A loaded engine: answers `commands.list` after 1 s, with a script
+    /// command `orders.dump`, and runs that command.
+    Slow,
 }
 
 struct World {
@@ -181,7 +184,21 @@ fn talk(mut stream: std::os::unix::net::UnixStream, fake: Fake, welcome: &Welcom
                     welcomed = true;
                 }
                 ClientFrame::Request(request) if welcomed => {
-                    let (exit, body) = if fake == Fake::UnknownCommand {
+                    let (exit, body) = if fake == Fake::Slow {
+                        // bn-mn8z: a busy engine answers the listing late.
+                        let list = request.command == "commands.list";
+                        if list {
+                            std::thread::sleep(std::time::Duration::from_secs(1));
+                        }
+                        let body = if list {
+                            json!({"commands": [{"name": "orders.dump", "summary": "List orders",
+                                "script": "orders", "line": 1, "mutates": false, "level": 1,
+                                "args": []}], "advice": []})
+                        } else {
+                            json!({"result": ["/v1/orders/1"], "advice": []})
+                        };
+                        (teapot_api::registry::Exit::Success, body)
+                    } else if fake == Fake::UnknownCommand {
                         (
                             teapot_api::registry::Exit::Usage,
                             json!({"error": {"code": 1, "reason": "unknown-command",
@@ -269,19 +286,41 @@ fn built_in_help_never_depends_on_the_engine() {
 }
 
 #[test]
-fn an_unknown_word_falls_back_to_the_catalog_with_one_note() {
-    for fake in FAKES {
+fn a_word_that_is_no_built_in_is_never_called_unknown_because_the_engine_was_slow() {
+    // bn-mn8z: the engine could not be asked: the error says so (exit 2,
+    // engine-unreachable), in text and in JSON, and is never unknown-command.
+    for fake in [Fake::Stale, Fake::Silent, Fake::WrongShape, Fake::NotAFrame] {
         let world = World::new(fake);
         let out = world.run(&["orders", "dump"]);
-        // Not a built-in and no script command to be found: a usage error,
-        // not an engine failure, and one note that says why.
-        assert_eq!(code(&out), 1, "{fake:?}: {}", stderr(&out));
-        assert_eq!(notes(&out).len(), 1, "{fake:?}: {}", stderr(&out));
-        // In JSON the error on standard error stays one parseable document.
+        assert_eq!(code(&out), 2, "{fake:?}: {}", stderr(&out));
+        assert!(stderr(&out).contains("engine-unreachable"), "{fake:?}");
+        assert!(notes(&out).is_empty(), "{fake:?}");
         let out = world.run(&["orders", "dump", "--json"]);
-        assert_eq!(code(&out), 1, "{fake:?}");
+        assert_eq!(code(&out), 2, "{fake:?}");
         let error: serde_json::Value =
             serde_json::from_str(stderr(&out).trim()).unwrap_or_else(|e| panic!("{fake:?}: {e}"));
-        assert!(error["error"]["reason"].is_string(), "{fake:?}: {error}");
+        assert_eq!(error["error"]["reason"], "engine-unreachable", "{error}");
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("is not a built-in command")),
+            "{error}"
+        );
+        assert_eq!(error["error"]["fix"], "teapot proxy status", "{error}");
     }
+    // An engine that answers "no such command" has answered: unknown.
+    let world = World::new(Fake::UnknownCommand);
+    let out = world.run(&["orders", "dump", "--json"]);
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    let error: serde_json::Value = serde_json::from_str(stderr(&out).trim()).expect("JSON");
+    assert_ne!(error["error"]["reason"], "engine-unreachable", "{error}");
+}
+
+#[test]
+fn a_slow_engine_still_runs_the_script_command() {
+    let world = World::new(Fake::Slow);
+    let out = world.run(&["orders", "dump", "--json"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    let value: serde_json::Value = serde_json::from_str(stdout(&out).trim()).expect("JSON");
+    assert_eq!(value["result"][0], "/v1/orders/1", "{value}");
 }

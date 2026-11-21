@@ -174,13 +174,21 @@ fn project_arg(args: &[OsString]) -> Option<std::path::PathBuf> {
 }
 
 /// bn-6keo: the running engine's script commands, as the CLI describes
-/// commands; `None` when no engine runs.
+/// commands; `None` when no engine runs. `quick` (a listing for help, which
+/// is an extra section) waits at most [`route::LISTING_WAIT`] per step; a
+/// word that must be resolved (bn-mn8z) waits as any routed command does.
 fn engine_script_commands(
     project: Option<&std::path::Path>,
     engines: &dyn Engines,
+    quick: bool,
 ) -> Result<Option<Vec<teapot_api::commands::script_commands::ScriptCommand>>, CommandError> {
     use teapot_api::commands::script_commands::LIST;
-    let Some(mut engine) = engines.connect_for_listing(project)? else {
+    let connected = if quick {
+        engines.connect_for_listing(project)?
+    } else {
+        engines.connect(project)?
+    };
+    let Some(mut engine) = connected else {
         return Ok(None);
     };
     let call = Call {
@@ -245,9 +253,33 @@ fn script_commands(
     }
     let project = project_arg(&args);
     let mut note = None;
-    let listed = match engine_script_commands(project.as_deref(), engines) {
+    let mut answered = false;
+    let listed = match engine_script_commands(project.as_deref(), engines, root_help) {
         Ok(listed) => listed,
-        // Neither the help nor a typo needs the engine: the built-in catalog
+        // bn-mn8z: only the engine knows whether a script defines these
+        // words, so a word that is no built-in is never called unknown
+        // because the engine could not be asked: the error says so. An
+        // engine that answers "no such command" (an older one) has answered.
+        Err(e) if !root_help && e.reason() != "unknown-command" => {
+            let words = first
+                .as_ref()
+                .map_or_else(String::new, |(_, w)| w.replace('.', " "));
+            return Err(CommandError::system(
+                "engine-unreachable",
+                format!(
+                    "teapot {} is not a built-in command, and the engine could not be asked whether a script defines it: {} ({})",
+                    words.escape_default(),
+                    e.message().chars().take(200).collect::<String>().escape_default(),
+                    e.reason()
+                ),
+            )
+            .with_fix("teapot proxy status"));
+        }
+        Err(_) if !root_help => {
+            answered = true;
+            None
+        }
+        // The help listing is an extra section: the built-in catalog
         // stands, and one note says why the script commands are missing.
         Err(e) => {
             note = Some(format!(
@@ -263,7 +295,7 @@ fn script_commands(
         }
     };
     let Some(listed) = listed else {
-        if let Some((_, word)) = first.filter(|_| unknown && note.is_none())
+        if let Some((_, word)) = first.filter(|_| unknown && note.is_none() && !answered)
             && teapot_api::commands::script_commands::is_name(&word)
             && catalog.suggest(&cli::words(&args)).is_empty()
         {
