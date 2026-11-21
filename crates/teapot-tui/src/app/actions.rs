@@ -591,8 +591,20 @@ pub const ACTIONS: &[ActionDef] = &[
     )
     .hint("noise")
     .help("Take in the hidden-noise count a worker read"),
-    // bn-11e7: accept or dismiss the scope offer.
-
+    // bn-11e7: accept (`S`, above) or dismiss the scope offer.
+    ActionDef::ui(
+        crate::shell::scope_offer::DISMISS,
+        crate::shell::scope_offer::dismiss,
+    )
+    .keys(&[(FLOWS, "X")])
+    .hint("dismiss offer")
+    .help("Dismiss the scope offer for its host (S opens it)"),
+    ActionDef::ui(
+        crate::shell::scope_offer::REFRESHED,
+        crate::shell::scope_offer::refreshed,
+    )
+    .hint("offer")
+    .help("Take in the scope suggestions a worker read"),
     // bn-1cq: quit behaviour.
     // bn-s1oc: a paused flow is a row of the table; Enter edits it. Last, so
     // a narrow footer drops it first.

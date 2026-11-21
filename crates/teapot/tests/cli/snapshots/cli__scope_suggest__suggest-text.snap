@@ -2,8 +2,8 @@
 source: crates/teapot/tests/cli/scope_suggest.rs
 expression: "text(&root, &[\"scope\", \"suggest\"], 0)"
 ---
-teapot scope add https://app.example.test   teapot scope add app.example.test --subdomains   https://app.example.test   2  app.example.test   1  -  ["first-site","traffic"]
-teapot scope add https://api.example.test   teapot scope add api.example.test --subdomains   https://api.example.test   3  api.example.test   2  -  ["traffic"]
-teapot scope add https://libs.example.test  teapot scope add libs.example.test --subdomains  https://libs.example.test  1  libs.example.test  3  -  ["traffic"]
+1  app.example.test   ["first-site","traffic"]  2  teapot scope add https://app.example.test   teapot scope add app.example.test --subdomains   https://app.example.test   -
+2  api.example.test   ["traffic"]               3  teapot scope add https://api.example.test   teapot scope add api.example.test --subdomains   https://api.example.test   -
+3  libs.example.test  ["traffic"]               1  teapot scope add https://libs.example.test  teapot scope add libs.example.test --subdomains  https://libs.example.test  -
 Note: nothing was added: a suggestion is not scope, and a send to a host that is only suggested is still refused
 Next: teapot scope add https://app.example.test

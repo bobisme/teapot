@@ -1,3 +1,7 @@
+// base blob: 46e66a5beef5b276df63c35ff32bd259c18fdf96
+// side epoch blob: 02d5c2d38cc6b933146bbe79d346831ec49d7726
+// side bn-11e7 blob: f9201672e9a137664fd5c7abf3ca8407252105f5
+
 //! The application model: messages, `init`, `update`, `view`, `subscriptions`,
 //! and the overlay stack.
 //!
@@ -19,7 +23,7 @@ pub mod quit;
 pub mod tick;
 
 use crate::render_backend::{
-    Cmd, Confirm, Event, LogBuffer, Modal, ModalStack, Model, MouseButton, MouseKind, Routed,
+    Cmd, Confirm, Event, LogBuffer, Modal, ModalStack, Model, MouseButton, MouseKind, Rect, Routed,
     Surface,
 };
 
@@ -108,6 +112,7 @@ pub struct App {
     // bn-2dne: noise shown or hidden (kept per project) and how many are hidden.
     pub(crate) noise: crate::views::flows::noise::NoiseHandle,
     // bn-11e7: the scope offer and the hosts dismissed.
+    pub(crate) offer: crate::shell::scope_offer::OfferHandle,
 }
 
 impl App {
@@ -159,6 +164,7 @@ impl App {
             // bn-2dne.
             noise: crate::views::flows::noise::NoiseHandle::default(),
             // bn-11e7.
+            offer: crate::shell::scope_offer::OfferHandle::default(),
         }
     }
 
@@ -264,6 +270,12 @@ impl App {
         self.last_command.take()
     }
 
+    /// The scope offer and the suggestions behind it (bn-11e7).
+    #[must_use]
+    pub const fn scope_offer(&self) -> &crate::shell::scope_offer::OfferHandle {
+        &self.offer
+    }
+
     /// Opens an overlay on top of the stack.
     pub fn open(&mut self, overlay: impl Modal<Msg> + 'static) {
         self.overlays.push(overlay);
@@ -360,7 +372,9 @@ impl App {
                 let intercept = crate::overlays::intercept::on_tick(self, dt);
                 // bn-2dne: the hidden-noise count follows flows that stream in.
                 let noise = crate::views::flows::noise::on_tick(self, dt);
-                return Cmd::Batch(vec![shell, intercept, noise]);
+                // bn-11e7: read the scope suggestions on attach and now and then.
+                let offer = crate::shell::scope_offer::on_tick(self, dt);
+                return Cmd::Batch(vec![shell, intercept, noise, offer]);
             }
 
             Event::Dirty => {
@@ -431,11 +445,20 @@ impl Model for App {
     fn view(&self, surface: &mut Surface<'_, '_>) {
         // bn-2kd: shell — header, tabs, view, footer, toasts.
         // bn-1i1: the pass line has a row once a pass is attached.
-        let areas = crate::shell::Areas::of(surface.area(), self.shell.pass().has_row());
+        let mut areas = crate::shell::Areas::of(surface.area(), self.shell.pass().has_row());
+        // bn-11e7: the scope offer has its own row, the last of the body, so
+        // the status line and the noise count stay readable.
+        let offer_row = (self.offer.current().is_some() && areas.body.height > 3).then(|| {
+            areas.body.height -= 1;
+            Rect::new(areas.body.x, areas.body.bottom(), areas.body.width, 1)
+        });
         let keys = self.keymap.footer(&[self.shell.context()]);
         self.shell.draw_frame(surface, &areas, &keys);
         // bn-2dne: "N hidden (noise)" and its key, right of the status line.
         crate::views::flows::noise::draw(self, surface, areas.status);
+        if let Some(row) = offer_row {
+            crate::shell::scope_offer::draw(&self.offer, surface, row);
+        }
 
         // bn-13v: the filter line (the open bar draws itself as an overlay).
         self.filter.draw(surface, areas.filter);

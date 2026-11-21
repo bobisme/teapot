@@ -88,6 +88,17 @@ impl Command for ScopeSuggest {
          scope covers already are not offered again.",
     )
     .offline()
+    // Text columns: rank, host, why and how many first; the rest in name order.
+    .columns(&[
+        "rank",
+        "host",
+        "sources",
+        "flows",
+        "add",
+        "add_subdomains",
+        "entry",
+        "refused",
+    ])
     .args(&[ArgHint::flag("limit").value_name("N")])
     .examples(&[
         Example::new("What to put in scope", "teapot scope suggest"),
