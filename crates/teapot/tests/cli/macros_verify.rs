@@ -37,6 +37,71 @@ fn verify(world: &World, name: &str) -> (i32, Value) {
     world.checked(&["macros", "verify", name, "--session", "alice", "--yes"])
 }
 
+/// A macro of `n` steps that each answer exactly 1 MiB (bn-2pgl).
+fn large_steps(n: usize) -> String {
+    let step = "\n[[steps]]\nstate_changing = false\n\n[steps.request]\nmethod = \"GET\"\nurl = \"http://TB/large?bytes=1048576\"\n";
+    format!("format = 1\n{}", step.repeat(n))
+}
+
+fn findings_of(value: &Value) -> Vec<Value> {
+    find(value, "findings")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+#[test]
+fn check_reads_at_most_the_body_budget_and_says_where_it_ended() {
+    let world = World::new(&[]);
+    world.macro_file("big", &large_steps(34));
+    let (exit, run) = world.checked(&["macros", "run", "big", "--session", "alice", "--yes"]);
+    assert_eq!(exit, 0, "{run:#}");
+    let ids: Vec<String> = steps(&run)
+        .iter()
+        .map(|s| s["flow"].as_u64().expect("flow").to_string())
+        .collect();
+    let flows = ids.join(",");
+    let (exit, value) = world.checked(&["macros", "check", "big", "--flows", &flows]);
+    assert_eq!(exit, 3, "{value:#}");
+    let details: Vec<String> = findings_of(&value)
+        .iter()
+        .filter(|f| f["kind"] == "incomplete")
+        .filter_map(|f| f["detail"].as_str().map(str::to_owned))
+        .collect();
+    // 32 MiB read (counted), and the budget ended at step 33.
+    assert!(
+        details
+            .iter()
+            .any(|d| d.contains("(33554432 read)") && d.contains("ended at step 33")),
+        "{details:?}"
+    );
+    assert!(
+        details.iter().all(|d| !d.contains("(33554433")),
+        "{details:?}"
+    );
+}
+
+#[test]
+fn verify_shares_one_body_budget_across_both_runs_and_writes_no_marker() {
+    let world = World::new(&[]);
+    world.macro_file("big", &large_steps(17));
+    let (exit, value) = verify(&world, "big");
+    assert_eq!(exit, 3, "{value:#}");
+    assert_eq!(find(&value, "verified"), Some(&Value::from(false)));
+    let details: Vec<String> = findings_of(&value)
+        .iter()
+        .filter(|f| f["kind"] == "incomplete")
+        .filter_map(|f| f["detail"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        details
+            .iter()
+            .any(|d| d.contains("(33554432 read)") && d.contains("ended at step 16")),
+        "{details:?}"
+    );
+    assert!(!macro_text(&world, "big").contains("[verified]"));
+}
+
 fn macro_text(world: &World, name: &str) -> String {
     fs::read_to_string(world.project().join(format!(".teapot/macros/{name}.toml"))).expect("file")
 }

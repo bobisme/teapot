@@ -928,7 +928,9 @@ fn big_macro(steps: usize) -> String {
 
 #[test]
 fn the_largest_macro_finishes_within_the_budgets_and_a_cut_body_is_incomplete() {
-    let steps = teapot_core::macros::MAX_STEPS;
+    // 32 steps of 1 MiB is exactly the call's body budget (bn-2pgl: 32 MiB
+    // in all; `macros_verify.rs` tests what happens past it).
+    let steps = teapot_api::commands::macros_check::BODY_BUDGET / teapot_core::correlate::MAX_BODY;
     let page = format!(
         "<html><body>{}</body></html>",
         "<p class=\"a1\">lorem ipsum dolor sit amet</p>".repeat(24_000)
