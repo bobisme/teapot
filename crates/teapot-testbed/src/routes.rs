@@ -51,6 +51,8 @@
 //! | `/interop/poll` | A page that fetches `/hello` again and again and never finishes | `interval_ms` (250) |
 //! | `/interop/idle` | A page that does nothing and holds its load event for the given time: a browser left idle | `ms` (60000, at most 300000) |
 //! | `/interop/hold` | Answers after a delay; the interop pages hold their load event with it | `ms` (15000, at most 30000) |
+//! | `/robots.txt` | `Disallow: /app/admin` and the sitemap's address (bn-3gfk, the `/app/` part) | none |
+//! | `/sitemap.xml` | The `/app/` public pages (`home`, `about`, `login`) as a sitemap (bn-3gfk) | none |
 
 use std::fmt::Write as _;
 use std::io;
@@ -122,6 +124,8 @@ pub enum Kind {
     NoFraming,
     /// [`interop::serve`]: the pages a real browser loads (bn-3mn).
     Interop,
+    /// [`app::auth::serve_public`]: `/robots.txt` and `/sitemap.xml` (bn-3gfk).
+    AppPublic,
 }
 
 /// One row of the path table.
@@ -372,6 +376,18 @@ pub const ROUTES: &[Route] = &[
         "answers after a delay; the interop pages hold their load event with it",
         "ms=15000 (max 30000)",
     ),
+    route(
+        "/robots.txt",
+        Kind::AppPublic,
+        "Disallow /app/admin and the sitemap's address",
+        "",
+    ),
+    route(
+        "/sitemap.xml",
+        Kind::AppPublic,
+        "the /app/ public pages as a sitemap",
+        "",
+    ),
 ];
 
 /// Look up the endpoint for an exact path.
@@ -447,6 +463,7 @@ where
         Kind::ObsFold => malformed::obs_fold(conn, req).await,
         Kind::NoFraming => malformed::no_framing(conn, req).await,
         Kind::Interop => interop::serve(conn, req).await,
+        Kind::AppPublic => app::auth::serve_public(conn, req).await,
     }
 }
 

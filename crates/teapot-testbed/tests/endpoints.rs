@@ -506,6 +506,19 @@ fn catalogue() -> Vec<Case> {
             get_keep("/malformed/no-framing"),
             malformed::NO_FRAMING.to_vec(),
         ),
+        // bn-3gfk: the two root files of the `/app/` part (its own tests are in auth.rs).
+        with(
+            "/robots.txt",
+            get("/robots.txt"),
+            ReadMode::ToEof,
+            |got| check_orders(got, 200, "Disallow: /app/admin"),
+        ),
+        with(
+            "/sitemap.xml",
+            get("/sitemap.xml"),
+            ReadMode::ToEof,
+            |got| check_orders(got, 200, "<loc>http://testbed/app/home</loc>"),
+        ),
         // The interop pages (bn-3mn): the same bytes `interop::render` makes.
         exact("/interop/page", get("/interop/page"), interop_bytes("/interop/page", "")),
         exact("/interop/ws", get("/interop/ws"), interop_bytes("/interop/ws", "")),
