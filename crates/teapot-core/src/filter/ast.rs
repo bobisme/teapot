@@ -374,6 +374,9 @@ pub enum IsFlag {
     Noise,
     /// The flow used TLS.
     Tls,
+    /// The response was classed as a bot-protection challenge: the flow
+    /// carries the tag `challenge` (bn-175c, plan 9.4).
+    Challenge,
 }
 
 /// `has:` flags: things a flow carries.

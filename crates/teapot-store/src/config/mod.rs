@@ -334,7 +334,7 @@ pub static SECTIONS: &[SectionEntry] = &[
     // bn-3n26: crawl::Crawl (bn-1gy3 adds `quiet-max` inside it).
 
     // bn-175c: challenge::Challenge (bn-1jao adds `signatures` inside it).
-
+    entry::<challenge::Challenge>(),
     // bn-yur1: authz::Authz.
 
     // (bn-ouw4: `mode` is a key of proxy::Proxy, below; no new section.)

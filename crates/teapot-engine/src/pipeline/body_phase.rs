@@ -154,6 +154,7 @@ pub(crate) fn run_response_body(
             stream: None,
             facts,
             destination,
+            prefix: None,
         };
         let outcome = stage.response_body(&mut edit);
         if outcome != StageOutcome::Continue {
@@ -207,6 +208,7 @@ pub(crate) fn response_streamed_tags(
             stream: None,
             facts,
             destination,
+            prefix: None,
         };
         tags.extend(stage.response_streamed(&edit));
     }

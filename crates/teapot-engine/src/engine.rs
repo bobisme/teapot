@@ -451,7 +451,10 @@ pub struct EngineCtx {
     // bn-2de1: the site-map follower's handle and backlog (`crate::discovery`).
 
     // bn-175c: the challenge matcher in force (`crate::challenge`).
-
+    /// The challenge matcher and `[challenge]` settings (bn-175c), shared by
+    /// the classify stage and the replay client; bn-1jao swaps signatures in
+    /// with [`crate::challenge::Challenges::replace`].
+    pub challenges: crate::challenge::Challenges,
     // bn-1752: the macro recording mark (`crate::macros::record`).
 
     // bn-ouw4: the listener mode (`crate::modes`).
@@ -683,6 +686,9 @@ pub enum EngineError {
     /// up (bn-wzw).
     #[error(transparent)]
     Enforce(#[from] InsideError),
+    /// Section `challenge` is unusable (bn-175c).
+    #[error(transparent)]
+    ChallengeConfig(#[from] teapot_store::config::challenge::BadChallengeConfig),
 }
 
 /// A resolver that knows no name, for tests that must not resolve. The
@@ -1010,6 +1016,9 @@ pub fn run(
         // bn-wef0: the session stage.
 
         // bn-175c: the challenge tag stage.
+        challenge: crate::challenge::ChallengeStage::new(crate::challenge::Challenges::load(
+            &config.section::<teapot_store::config::challenge::Challenge>()?,
+        )?),
     };
     // bn-2nel: the same classifier for the non-stage hooks' flows.
     let noise_events = noise_source;
@@ -1029,6 +1038,9 @@ pub fn run(
     // bn-2de1: start the site-map follower behind the writer (`crate::discovery`).
 
     // bn-175c: build the challenge matcher from the bundled table and `[challenge]`.
+    // Built with the classify stage above; the replay client shares it.
+    let challenges = installed.challenge.challenges().clone();
+    let replay = replay.with_challenges(challenges.clone());
 
     // bn-ouw4: the listener mode from `--mode` or `proxy.mode` (`crate::modes`).
     let listener_mode = proxy.mode.clone();
@@ -1094,7 +1106,7 @@ pub fn run(
         // bn-2de1: the site-map follower.
 
         // bn-175c: the challenge matcher.
-
+        challenges,
         // bn-1752: the macro recording mark.
 
         // bn-ouw4: the listener mode.

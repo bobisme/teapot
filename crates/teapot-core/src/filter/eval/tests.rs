@@ -556,6 +556,13 @@ fn tag_and_session() {
     f.annotations.session = None;
     assert!(!run("session:admin", &f));
     assert!(!run("session:*", &f));
+    // bn-175c: `is:challenge` is the classify stage's tag, whole value.
+    assert!(!run("is:challenge", &f));
+    f.annotations.tags.insert("challenge:akamai".to_owned());
+    assert!(!run("is:challenge", &f));
+    f.annotations.tags.insert("challenge".to_owned());
+    assert!(run("is:challenge", &f));
+    assert!(!run("not is:challenge", &f));
 }
 
 #[test]

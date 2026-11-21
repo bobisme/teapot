@@ -1,0 +1,775 @@
+//! Tests of the classify stage and the prefix phase (bn-175c), sans-I/O: a
+//! small loop stands in for the proxy loop and feeds the driver the events
+//! of `MessageReader`s cut at a chosen read size, on a clock the test moves.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use proptest::prelude::*;
+use teapot_core::codec::event::Event;
+use teapot_core::codec::limits::Limits;
+use teapot_core::codec::reader::{MessageReader, Step};
+use teapot_core::codec::serialize::NextHop;
+use teapot_core::flow::{ConnectionFacts, Headers, Response};
+use teapot_store::config::challenge::ChallengeConfig;
+use time::OffsetDateTime;
+use time::macros::datetime;
+
+use super::*;
+use crate::clock::{Clock, SharedClock};
+use crate::pipeline::capture::CaptureEvent;
+use crate::pipeline::driver::{Action, Exchange, ExchangeParts, Input, Upstream, Want};
+use crate::pipeline::gate::UnboundGate;
+use crate::pipeline::headers_phase::BodyLimits;
+use crate::pipeline::provenance::{FlowProvenance, ListenerRole};
+use crate::pipeline::stage::{Stage, StageSlot, Stages};
+
+// ----- data -----------------------------------------------------------------------
+
+const DATADOME: &[u8] =
+    include_bytes!("../../../teapot-core/tests/challenge/positive/datadome_block.html");
+const CLOUDFLARE: &[u8] =
+    include_bytes!("../../../teapot-core/tests/challenge/positive/cloudflare_interstitial.html");
+const ORDINARY_403: &[u8] =
+    include_bytes!("../../../teapot-core/tests/challenge/clean/ordinary_403.html");
+
+/// CRC-32 (IEEE), for the gzip trailer.
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = !0_u32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+/// `data` as gzip with stored (uncompressed) deflate blocks of `block`
+/// bytes: content-coded, and larger than the plain body, the worst case for
+/// the prefix's room.
+fn gzip_stored(data: &[u8], block: usize) -> Vec<u8> {
+    let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+    let blocks: Vec<&[u8]> = if data.is_empty() {
+        vec![&[][..]]
+    } else {
+        data.chunks(block.clamp(1, 0xffff)).collect()
+    };
+    for (i, piece) in blocks.iter().enumerate() {
+        out.push(u8::from(i + 1 == blocks.len()));
+        let len = u16::try_from(piece.len()).expect("block");
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(piece);
+    }
+    out.extend_from_slice(&crc32(data).to_le_bytes());
+    out.extend_from_slice(&u32::try_from(data.len()).expect("len").to_le_bytes());
+    out
+}
+
+fn response(status: u16, headers: &[(&str, &str)]) -> Response {
+    let mut text = format!("HTTP/1.1 {status} X\r\n");
+    for (n, v) in headers {
+        text.push_str(n);
+        text.push_str(": ");
+        text.push_str(v);
+        text.push_str("\r\n");
+    }
+    text.push_str("\r\n");
+    let mut reader = MessageReader::responses(b"GET", Limits::default());
+    match reader.feed(text.as_bytes()) {
+        Step::Event {
+            event: Event::Head(head),
+            ..
+        } => head.into_response(teapot_core::flow::Timing::starting(NOW)),
+        other => panic!("{other:?}"),
+    }
+}
+
+const NOW: OffsetDateTime = datetime!(2026-11-21 12:00 UTC);
+
+/// The whole response: `status`, `extra` headers, the body framed by
+/// content length or chunks of `chunk` bytes.
+fn wire(status: u16, extra: &[(&str, &str)], body: &[u8], chunked: Option<usize>) -> Vec<u8> {
+    let mut out = format!("HTTP/1.1 {status} X\r\n").into_bytes();
+    for (n, v) in extra {
+        out.extend_from_slice(format!("{n}: {v}\r\n").as_bytes());
+    }
+    match chunked {
+        None => {
+            out.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
+            out.extend_from_slice(body);
+        }
+        Some(size) => {
+            out.extend_from_slice(b"Transfer-Encoding: chunked\r\n\r\n");
+            for piece in body.chunks(size.max(1)) {
+                out.extend_from_slice(format!("{:x}\r\n", piece.len()).as_bytes());
+                out.extend_from_slice(piece);
+                out.extend_from_slice(b"\r\n");
+            }
+            out.extend_from_slice(b"0\r\n\r\n");
+        }
+    }
+    out
+}
+
+// ----- the loop ---------------------------------------------------------------------
+
+/// A clock the test moves.
+#[derive(Debug, Default)]
+struct StepClock(AtomicU64);
+
+impl StepClock {
+    fn advance(&self, by: Duration) {
+        let nanos = u64::try_from(by.as_nanos()).unwrap_or(u64::MAX);
+        self.0.fetch_add(nanos, Ordering::Relaxed);
+    }
+}
+
+impl Clock for StepClock {
+    fn now_utc(&self) -> OffsetDateTime {
+        NOW
+    }
+
+    fn monotonic(&self) -> Duration {
+        Duration::from_nanos(self.0.load(Ordering::Relaxed))
+    }
+}
+
+/// How the server's bytes arrive.
+#[derive(Debug, Clone, Copy)]
+struct Pace {
+    /// Bytes per read.
+    step: usize,
+    /// Clock time per read.
+    tick: Duration,
+}
+
+const FAST: Pace = Pace {
+    step: usize::MAX,
+    tick: Duration::ZERO,
+};
+
+#[derive(Debug, Default)]
+struct Run {
+    actions: Vec<Action>,
+    /// For each input delivered, the client bytes written so far and the
+    /// server bytes read so far.
+    trace: Vec<(usize, usize)>,
+}
+
+impl Run {
+    fn client(&self) -> Vec<u8> {
+        self.actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::WriteClient(b) => Some(b.as_slice()),
+                _ => None,
+            })
+            .flatten()
+            .copied()
+            .collect()
+    }
+
+    fn tags(&self) -> Vec<String> {
+        self.actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Capture(CaptureEvent::Tag(t)) => Some(t.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn challenged(&self) -> bool {
+        self.tags().iter().any(|t| t == CHALLENGE_TAG)
+    }
+}
+
+fn stages(challenges: &Challenges, wants_body: bool) -> Stages {
+    let mut list: Vec<(StageSlot, Arc<dyn Stage>)> = vec![(
+        StageSlot::Classify,
+        Arc::new(ChallengeStage::new(challenges.clone())),
+    )];
+    if wants_body {
+        list.push((StageSlot::Rules, Arc::new(WantsBody)));
+    }
+    Stages::new(list)
+}
+
+/// A stage that wants the whole response body (so it is buffered).
+struct WantsBody;
+
+impl Stage for WantsBody {
+    fn name(&self) -> &'static str {
+        "wants-body"
+    }
+
+    fn wants_response_body(&self) -> bool {
+        true
+    }
+}
+
+/// Runs one `GET` through an exchange of `stages`; the server answers
+/// `response` at `pace`, then closes.
+fn run(stages: Stages, response: &[u8], pace: Pace, clock: &Arc<StepClock>) -> Run {
+    let shared: SharedClock = clock.clone();
+    let mut ex = Exchange::new(ExchangeParts {
+        clock: shared,
+        facts: ConnectionFacts::default(),
+        provenance: FlowProvenance::from_listener(ListenerRole::Main),
+        stages,
+        gate: Arc::new(UnboundGate),
+        limits: BodyLimits::default(),
+        next_hop: NextHop::Origin,
+        started_at: NOW,
+    });
+    let request = b"GET /x HTTP/1.1\r\nHost: app.example.test\r\n\r\n";
+    let mut client = MessageReader::requests(Limits::default());
+    let mut client_pos = 0;
+    let mut server: Option<MessageReader> = None;
+    let mut server_pos = 0_usize;
+    let mut out = Run::default();
+    let mut written = 0;
+    for _ in 0..200_000 {
+        let input = match ex.wants() {
+            Want::Nothing => break,
+            Want::Request => match client.feed(&request[client_pos..]) {
+                Step::Event {
+                    event, consumed, ..
+                } => {
+                    client_pos += consumed;
+                    Input::Request(event)
+                }
+                _ => client.close().map_or(Input::ClientGone, Input::Request),
+            },
+            Want::Connection => Input::Connected(Upstream {
+                server_addr: "192.0.2.10:80".parse().expect("addr"),
+                server_tls: None,
+                off_pass: false,
+            }),
+            Want::Response | Want::RequestOrResponse => {
+                let reader = server.as_mut().expect("dialled");
+                let mut got = None;
+                while got.is_none() {
+                    let end = server_pos.saturating_add(pace.step).min(response.len());
+                    if server_pos == response.len() {
+                        got = Some(
+                            reader
+                                .close()
+                                .map_or(Input::UpstreamClosed, Input::Response),
+                        );
+                        break;
+                    }
+                    match reader.feed(&response[server_pos..end]) {
+                        Step::Event {
+                            event, consumed, ..
+                        } => {
+                            server_pos += consumed;
+                            got = Some(Input::Response(event));
+                        }
+                        Step::NeedMore => server_pos = end,
+                        Step::Paused { .. } | Step::Stopped { .. } => {
+                            got = Some(Input::UpstreamClosed);
+                        }
+                    }
+                }
+                // Each server event costs `tick` on the clock.
+                clock.advance(pace.tick);
+                got.unwrap_or(Input::UpstreamClosed)
+            }
+            other => panic!("unexpected want {other:?}"),
+        };
+        let actions = ex.handle(input);
+        for action in &actions {
+            if let Action::Dial(dial) = action {
+                server = Some(MessageReader::responses(&dial.method, Limits::default()));
+            }
+            if let Action::WriteClient(b) = action {
+                written += b.len();
+            }
+        }
+        out.trace.push((written, server_pos));
+        out.actions.extend(actions);
+    }
+    out
+}
+
+fn bundled() -> Challenges {
+    Challenges::bundled(ChallengeConfig::default())
+}
+
+/// The client bytes with no stage at all: the reference for byte-exactness.
+fn plain(response: &[u8], pace: Pace, wants_body: bool) -> Vec<u8> {
+    let stages = if wants_body {
+        Stages::new(vec![(
+            StageSlot::Rules,
+            Arc::new(WantsBody) as Arc<dyn Stage>,
+        )])
+    } else {
+        Stages::default()
+    };
+    run(stages, response, pace, &Arc::default()).client()
+}
+
+// ----- the stage ----------------------------------------------------------------------
+
+#[test]
+fn only_a_status_a_signature_can_match_is_held_and_headers_decide_when_they_can() {
+    let c = bundled();
+    for ordinary in [200, 204, 302, 404, 500] {
+        assert_eq!(c.prefix_want(&response(ordinary, &[])), None, "{ordinary}");
+    }
+    assert_eq!(c.held(), 0);
+    let want = c.prefix_want(&response(403, &[])).expect("held");
+    assert_eq!(want.bytes, 4096);
+    assert_eq!(want.wait, Duration::from_millis(200));
+    let coded = c
+        .prefix_want(&response(403, &[("Content-Encoding", "gzip")]))
+        .expect("held");
+    assert_eq!(coded.bytes, 4096 + CODED_SLACK);
+    // `cf-mitigated: challenge` decides on the head: nothing is held.
+    let mitigated = response(403, &[("cf-mitigated", "challenge")]);
+    assert_eq!(c.prefix_want(&mitigated), None);
+    assert_eq!(c.held(), 2);
+    let found = c.classify(&mitigated, b"").expect("challenge");
+    assert_eq!(found.vendor, "cloudflare");
+    assert_eq!(Challenges::off().prefix_want(&response(403, &[])), None);
+}
+
+#[test]
+fn decode_prefix_is_bounded_and_borrows_a_plain_body() {
+    let plain = vec![b'a'; 64 * 1024];
+    let got = decode_prefix(&Headers::default(), &plain);
+    assert!(matches!(got, Cow::Borrowed(_)));
+    assert_eq!(got.len(), MAX_BODY_PREFIX);
+
+    // A gzip bomb (64 MiB of zeros in about 64 KiB) gives 16 KiB, no more.
+    let bomb = teapot_testbed::endpoints::bomb::bomb_bytes(64, true).expect("bomb");
+    let gz: Headers = std::iter::once(("Content-Encoding", "gzip")).collect();
+    let got = decode_prefix(&gz, &bomb);
+    assert_eq!(got.len(), MAX_BODY_PREFIX);
+    assert!(got.iter().all(|b| *b == 0));
+
+    // A cut gzip stream gives what decoded before the cut.
+    let coded = gzip_stored(DATADOME, 64);
+    let got = decode_prefix(&gz, &coded[..coded.len() / 2]);
+    assert!(!got.is_empty() && DATADOME.starts_with(&got), "{got:?}");
+
+    // Garbage and an unknown coding never panic.
+    let br: Headers = std::iter::once(("Content-Encoding", "br")).collect();
+    let _ = decode_prefix(&br, b"\xff\xfe garbage");
+    let odd: Headers = std::iter::once(("Content-Encoding", "x-unknown")).collect();
+    assert_eq!(&*decode_prefix(&odd, b"abc"), b"abc");
+}
+
+#[test]
+fn replace_reaches_every_clone() {
+    let c = bundled();
+    let other = c.clone();
+    assert!(!other.matcher().is_empty());
+    c.replace(teapot_core::challenge::Matcher::default());
+    assert!(other.matcher().is_empty());
+}
+
+#[test]
+fn the_first_challenge_from_a_host_is_advised_once() {
+    let c = bundled();
+    assert!(c.first_from("App.Example.Test"));
+    assert!(!c.first_from("app.example.test"));
+    assert!(c.first_from("other.example.test"));
+    let line = first_challenge_advice("app.example.test", "cloudflare");
+    assert!(line.contains("behind cloudflare") && line.contains("later version"));
+}
+
+// ----- the prefix phase ------------------------------------------------------------
+
+#[test]
+fn an_ordinary_200_is_never_held_or_classified() {
+    let c = bundled();
+    let body = vec![b'x'; 100_000];
+    let response = wire(200, &[], &body, Some(1000));
+    let ran = run(
+        stages(&c, false),
+        &response,
+        Pace {
+            step: 1500,
+            tick: Duration::ZERO,
+        },
+        &Arc::default(),
+    );
+    assert_eq!(c.held(), 0, "a 200 was held");
+    assert_eq!(c.challenged(), 0);
+    // Streamed as it came: every server read that completed a piece is
+    // written to the client before the next server read.
+    let first_body_write = ran
+        .trace
+        .iter()
+        .position(|(written, _)| *written > 200)
+        .expect("written");
+    let (_, read) = ran.trace[first_body_write];
+    assert!(read < 3000, "the first body bytes waited for {read} bytes");
+    assert_eq!(
+        ran.client(),
+        plain(
+            &response,
+            Pace {
+                step: 1500,
+                tick: Duration::ZERO
+            },
+            false
+        )
+    );
+    assert!(!ran.challenged());
+}
+
+#[test]
+fn a_challenge_is_tagged_whatever_the_framing_coding_or_read_size() {
+    for status_body in [(403, DATADOME), (503, CLOUDFLARE)] {
+        let (status, body) = status_body;
+        for coded in [false, true] {
+            let (payload, headers): (Vec<u8>, Vec<(&str, &str)>) = if coded {
+                (
+                    gzip_stored(body, 17),
+                    vec![("Content-Encoding", "gzip"), ("Content-Type", "text/html")],
+                )
+            } else {
+                (body.to_vec(), vec![("Content-Type", "text/html")])
+            };
+            for chunked in [None, Some(1), Some(33)] {
+                for step in [1, 5, 4096, usize::MAX] {
+                    for wants_body in [false, true] {
+                        let c = bundled();
+                        let response = wire(status, &headers, &payload, chunked);
+                        let pace = Pace {
+                            step,
+                            tick: Duration::ZERO,
+                        };
+                        let ran = run(stages(&c, wants_body), &response, pace, &Arc::default());
+                        let case = format!(
+                            "{status} coded={coded} chunked={chunked:?} step={step} buffered={wants_body}"
+                        );
+                        assert!(ran.challenged(), "{case}: {:?}", ran.tags());
+                        assert_eq!(c.held(), 1, "{case}");
+                        // Byte for byte what the client gets with no stage.
+                        assert_eq!(ran.client(), plain(&response, pace, wants_body), "{case}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_vendor_tag_goes_with_the_challenge_tag() {
+    let c = bundled();
+    let ran = run(
+        stages(&c, false),
+        &wire(403, &[], DATADOME, None),
+        FAST,
+        &Arc::default(),
+    );
+    let tags = ran.tags();
+    assert!(tags.contains(&"challenge".to_owned()), "{tags:?}");
+    assert!(tags.contains(&"challenge:datadome".to_owned()), "{tags:?}");
+}
+
+#[test]
+fn an_ordinary_403_is_held_and_not_tagged() {
+    let c = bundled();
+    let response = wire(403, &[], ORDINARY_403, Some(7));
+    let pace = Pace {
+        step: 3,
+        tick: Duration::ZERO,
+    };
+    let ran = run(stages(&c, false), &response, pace, &Arc::default());
+    assert!(!ran.challenged());
+    assert_eq!(c.held(), 1);
+    assert_eq!(ran.client(), plain(&response, pace, false));
+}
+
+#[test]
+fn a_marker_past_the_prefix_is_not_matched_however_the_body_streams() {
+    // DataDome's signature reads the first 4 KiB: its marker starting at
+    // byte 4090 crosses the boundary and must not match, also when the body
+    // comes one byte per read (the hold sees exactly the prefix).
+    let mut body = vec![b' '; 4090];
+    body.extend_from_slice(b"captcha-delivery.com and var dd={");
+    body.extend(std::iter::repeat_n(b' ', 20_000));
+    for step in [1, 2, 4096, usize::MAX] {
+        for chunked in [None, Some(1), Some(4091)] {
+            let c = bundled();
+            let response = wire(403, &[], &body, chunked);
+            let pace = Pace {
+                step,
+                tick: Duration::ZERO,
+            };
+            let ran = run(stages(&c, false), &response, pace, &Arc::default());
+            assert!(!ran.challenged(), "step={step} chunked={chunked:?}");
+            assert_eq!(ran.client(), plain(&response, pace, false));
+        }
+    }
+    // The same marker inside the prefix matches, also after a 1-byte first
+    // piece.
+    let mut body = b"<".to_vec();
+    body.extend_from_slice(&vec![b' '; 3000]);
+    body.extend_from_slice(b"captcha-delivery.com");
+    for chunked in [Some(1), None] {
+        let c = bundled();
+        let ran = run(
+            stages(&c, false),
+            &wire(403, &[], &body, chunked),
+            Pace {
+                step: 1,
+                tick: Duration::ZERO,
+            },
+            &Arc::default(),
+        );
+        assert!(ran.challenged(), "chunked={chunked:?}");
+    }
+}
+
+#[test]
+fn the_hold_ends_at_the_prefix_and_the_rest_streams_untouched() {
+    let c = bundled();
+    let mut body = DATADOME.to_vec();
+    body.extend(std::iter::repeat_n(b'z', 200_000));
+    let response = wire(403, &[], &body, Some(512));
+    let pace = Pace {
+        step: 512,
+        tick: Duration::ZERO,
+    };
+    let ran = run(stages(&c, false), &response, pace, &Arc::default());
+    assert!(ran.challenged());
+    // Bytes reach the client once about 4 KiB of body was read, long before
+    // the 200 KB body ended: the response was not buffered whole.
+    let first = ran
+        .trace
+        .iter()
+        .find(|(written, _)| *written > 0)
+        .expect("written");
+    assert!(
+        first.1 < 8 * 1024,
+        "first client write after {} bytes",
+        first.1
+    );
+    assert_eq!(ran.client(), plain(&response, pace, false));
+}
+
+#[test]
+fn a_slow_body_is_held_at_most_the_wait() {
+    // One byte every 60 ms: the 200 ms wait ends the hold after a few bytes,
+    // with no marker seen, and the rest streams on.
+    let c = bundled();
+    let clock = Arc::new(StepClock::default());
+    let response = wire(403, &[], DATADOME, None);
+    let pace = Pace {
+        step: 1,
+        tick: Duration::from_millis(60),
+    };
+    let ran = run(stages(&c, false), &response, pace, &clock);
+    assert!(!ran.challenged(), "the marker came after the wait");
+    let first = ran
+        .trace
+        .iter()
+        .find(|(written, _)| *written > 0)
+        .expect("written");
+    let head_len = response.len() - DATADOME.len();
+    assert!(
+        first.1 <= head_len + 5,
+        "held for {} body bytes",
+        first.1 - head_len
+    );
+    assert_eq!(ran.client(), plain(&response, pace, false));
+}
+
+#[test]
+fn the_deadline_input_releases_a_stalled_hold() {
+    let c = bundled();
+    let clock = Arc::new(StepClock::default());
+    let shared: SharedClock = clock.clone();
+    let mut ex = Exchange::new(ExchangeParts {
+        clock: shared,
+        facts: ConnectionFacts::default(),
+        provenance: FlowProvenance::from_listener(ListenerRole::Main),
+        stages: stages(&c, false),
+        gate: Arc::new(UnboundGate),
+        limits: BodyLimits::default(),
+        next_hop: NextHop::Origin,
+        started_at: NOW,
+    });
+    let mut client = MessageReader::requests(Limits::default());
+    let mut request: &[u8] = b"GET / HTTP/1.1\r\nHost: a.example.test\r\n\r\n";
+    while ex.wants() == Want::Request {
+        match client.feed(request) {
+            Step::Event {
+                event, leftover, ..
+            } => {
+                ex.handle(Input::Request(event));
+                request = leftover;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    let _ = ex.handle(Input::Connected(Upstream {
+        server_addr: "192.0.2.10:80".parse().expect("addr"),
+        server_tls: None,
+        off_pass: false,
+    }));
+    let mut server = MessageReader::responses(b"GET", Limits::default());
+    let mut bytes: &[u8] = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 100\r\n\r\nfirst";
+    let mut client_bytes = Vec::new();
+    while !bytes.is_empty() {
+        match server.feed(bytes) {
+            Step::Event {
+                event, leftover, ..
+            } => {
+                for a in ex.handle(Input::Response(event)) {
+                    if let Action::WriteClient(b) = a {
+                        client_bytes.extend(b);
+                    }
+                }
+                bytes = leftover;
+            }
+            _ => break,
+        }
+    }
+    assert!(client_bytes.is_empty(), "nothing goes out while held");
+    assert_eq!(ex.prefix_wait_left(), Some(Duration::from_millis(200)));
+    clock.advance(Duration::from_millis(150));
+    assert_eq!(ex.prefix_wait_left(), Some(Duration::from_millis(50)));
+    // The loop's timer fired: the hold ends and the first piece goes out.
+    for a in ex.handle(Input::PrefixDeadline) {
+        if let Action::WriteClient(b) = a {
+            client_bytes.extend(b);
+        }
+    }
+    let text = String::from_utf8_lossy(&client_bytes).into_owned();
+    assert!(text.starts_with("HTTP/1.1 403"), "{text}");
+    assert!(text.ends_with("first"), "{text}");
+    assert_eq!(ex.prefix_wait_left(), None);
+    assert_eq!(ex.wants(), Want::Response);
+    // A late deadline is ignored.
+    let late = ex.handle(Input::PrefixDeadline);
+    assert!(late.is_empty(), "{late:?}");
+}
+
+#[test]
+fn a_server_that_closes_inside_the_hold_ends_the_flow_as_without_it() {
+    let response = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 100\r\n\r\npartial".to_vec();
+    let c = bundled();
+    let ran = run(stages(&c, false), &response, FAST, &Arc::default());
+    assert_eq!(ran.client(), plain(&response, FAST, false));
+    let ends: Vec<_> = ran
+        .actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Capture(CaptureEvent::End(end)) => Some(end.state),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ends.len(), 1, "{ends:?}");
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
+
+    /// Whatever the body, framing, coding and read size, the client gets
+    /// exactly the bytes it gets with no classify stage.
+    #[test]
+    fn the_client_gets_the_same_bytes_with_and_without_the_hold(
+        body in proptest::collection::vec(any::<u8>(), 0..12_000),
+        status in prop_oneof![Just(200_u16), Just(403), Just(429), Just(503)],
+        chunk in prop_oneof![Just(None), (1_usize..5000).prop_map(Some)],
+        coded in any::<bool>(),
+        step in prop_oneof![Just(1_usize), 2_usize..64, 64_usize..9000],
+        wants_body in any::<bool>(),
+    ) {
+        let (payload, headers) = if coded {
+            (gzip_stored(&body, 1000), vec![("Content-Encoding", "gzip")])
+        } else {
+            (body, Vec::new())
+        };
+        let response = wire(status, &headers, &payload, chunk);
+        let pace = Pace { step, tick: Duration::ZERO };
+        let c = bundled();
+        let ran = run(stages(&c, wants_body), &response, pace, &Arc::default());
+        prop_assert_eq!(ran.client(), plain(&response, pace, wants_body));
+        if status == 200 {
+            prop_assert_eq!(c.held(), 0);
+        }
+    }
+}
+
+// ----- host blocks -----------------------------------------------------------------
+
+fn challenge() -> Blocked {
+    Blocked::Challenge {
+        vendor: "cloudflare".into(),
+        signature: "cloudflare-interstitial".into(),
+    }
+}
+
+#[test]
+fn three_blocked_in_a_row_stop_a_host_and_an_answer_resets_the_count() {
+    let mut blocks = HostBlocks::new(3);
+    let c = challenge();
+    assert_eq!(
+        blocks.record("a.example", Some(&c)),
+        HostVerdict::Blocked { consecutive: 1 }
+    );
+    assert_eq!(
+        blocks.record("a.example", Some(&c)),
+        HostVerdict::Blocked { consecutive: 2 }
+    );
+    assert_eq!(blocks.record("a.example", None), HostVerdict::Answered);
+    assert_eq!(
+        blocks.record("A.example", Some(&Blocked::EgressBlocked)),
+        HostVerdict::Blocked { consecutive: 1 }
+    );
+    assert_eq!(
+        blocks.record("b.example", Some(&c)),
+        HostVerdict::Blocked { consecutive: 1 }
+    );
+    blocks.record("a.example", Some(&c));
+    let HostVerdict::Stopped(stop) = blocks.record("a.example", Some(&c)) else {
+        panic!("not stopped");
+    };
+    assert_eq!(stop.host, "a.example");
+    assert_eq!(stop.consecutive, 3);
+    assert!(stop.describe().contains("3 blocked responses in a row"));
+    assert!(blocks.is_stopped("A.EXAMPLE"));
+    assert!(!blocks.is_stopped("b.example"));
+    assert_eq!(
+        blocks.record("a.example", None),
+        HostVerdict::AlreadyStopped
+    );
+    assert_eq!(blocks.stopped().len(), 1);
+}
+
+#[test]
+fn host_blocks_are_bounded() {
+    let mut blocks = HostBlocks::new(5);
+    let c = challenge();
+    for i in 0..MAX_TRACKED_HOSTS + 10 {
+        blocks.record(&format!("h{i}.example"), Some(&c));
+    }
+    assert_eq!(blocks.untracked(), 10);
+    let mut one = HostBlocks::new(0);
+    assert!(matches!(one.record("x", Some(&c)), HostVerdict::Stopped(_)));
+}
+
+#[test]
+fn blocked_serializes_with_its_reason() {
+    let json = serde_json::to_value(challenge()).expect("json");
+    assert_eq!(json["reason"], "challenge");
+    assert_eq!(json["vendor"], "cloudflare");
+    let json = serde_json::to_value(Blocked::EgressBlocked).expect("json");
+    assert_eq!(json["reason"], "egress-blocked");
+    assert_eq!(Blocked::EgressBlocked.reason(), EGRESS_BLOCKED);
+}

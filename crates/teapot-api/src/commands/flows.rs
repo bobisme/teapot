@@ -319,7 +319,8 @@ impl Command for FlowsList {
              `path:/api/*` is a glob over the whole path. `status:` is the HTTP status \
              (`404`, `5xx`, `>=400`), never the flow's state: use `state:` (live, \
              intercepted, complete, error, passthrough, malformed, interrupted). \
-             `is:` takes intercepted, replay, websocket, error, refused, noise, tls; \
+             `is:` takes intercepted, replay, websocket, error, refused, noise, tls, \
+             challenge (a bot-protection challenge, tagged `challenge`); \
              `has:` takes finding, response, body, cookie. `tag:` takes a tag name or glob: \
              the browser's own service calls that teapot refused carry `tag:browser-own`; \
              every refused flow, with its code in the `refused` field, matches \

@@ -25,6 +25,7 @@ use teapot_core::codec::serialize::ForwardError;
 use teapot_core::flow::{Completeness, Destination, FlowId, FlowState, Request, Response};
 
 use crate::allocator::AllocError;
+use crate::challenge::Blocked;
 use crate::gate::refusal::Refusal;
 use crate::gate::window::Refused;
 use crate::relay::loop_guard::LOOP_DETECTED;
@@ -88,6 +89,14 @@ pub struct Hop {
     pub elapsed: Duration,
     /// The tags put on the flow.
     pub tags: Vec<String>,
+    /// bn-175c: the response was a challenge, not an answer to compare
+    /// (`crate::challenge`); the flow is tagged `challenge` too. A job counts
+    /// it per host (`challenge::HostBlocks`). An `egress-blocked` connect
+    /// writes nothing, so it has no hop: [`SendError::blocked`] gives its
+    /// verdict.
+    // bn-wef0: `SessionSend` returns this hop as it is, verdict included.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<Blocked>,
     /// The `Location` of a redirect response, as sent (lossy UTF-8, at most
     /// [`super::send::MAX_LOCATION`] bytes).
     pub location: Option<String>,
@@ -230,6 +239,20 @@ impl SendError {
                 message,
             },
             _ => Self::Connect(message),
+        }
+    }
+
+    /// bn-175c: the blocked verdict of a send that wrote nothing: a connect
+    /// the sandbox refused after the gate allowed the address
+    /// (`egress-blocked`) is blocked like a challenge, not a result. `None`
+    /// for every other error.
+    #[must_use]
+    pub fn blocked(&self) -> Option<Blocked> {
+        match self {
+            Self::AddressRefused { code, .. } if *code == EGRESS_BLOCKED => {
+                Some(Blocked::EgressBlocked)
+            }
+            _ => None,
         }
     }
 

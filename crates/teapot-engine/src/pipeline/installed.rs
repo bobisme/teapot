@@ -37,6 +37,9 @@ pub struct Installed {
     // bn-wef0: the session stage (`crate::sessions::stage`, `StageSlot::Session`).
 
     // bn-175c: the challenge tag stage (`crate::challenge`, `StageSlot::Classify`).
+    /// Challenge tags (`crate::challenge`); `ChallengeStage::off()` where
+    /// nothing is classified.
+    pub challenge: crate::challenge::ChallengeStage,
 }
 
 /// The listener's stages, in slot order (`Stages::new` sorts them).
@@ -62,5 +65,9 @@ pub fn stages(installed: &Installed) -> Stages {
         // bn-wef0: the session stage.
 
         // bn-175c: the challenge tag stage.
+        (
+            StageSlot::Classify,
+            Arc::new(installed.challenge.clone()) as Arc<dyn Stage>,
+        ),
     ])
 }

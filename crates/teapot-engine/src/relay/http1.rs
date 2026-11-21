@@ -1251,6 +1251,13 @@ where
             } else {
                 (limit, true)
             };
+            // bn-175c: a response held for its body prefix waits at most the
+            // prefix wait, then goes on with what it has.
+            let prefix_left = fl.ex.prefix_wait_left();
+            let (limit, prefix_timer) = match prefix_left {
+                Some(left) if limit.is_none_or(|l| left < l) => (Some(left), true),
+                _ => (limit, false),
+            };
             let watch = Watch {
                 client: &mut self.client,
                 pending: &mut self.pending,
@@ -1281,6 +1288,7 @@ where
                     fl.cause = Cause::ClientGone;
                     return Got::Input(Input::ClientGone);
                 }
+                Watched::TimedOut if prefix_timer => return Got::Input(Input::PrefixDeadline),
                 Watched::TimedOut if upstream_timer => {
                     return Got::Input(self.upstream_timeout(fl));
                 }

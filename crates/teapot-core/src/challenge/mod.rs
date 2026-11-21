@@ -336,24 +336,26 @@ impl Compiled {
         })
     }
 
-    fn matches(&self, status: u16, headers: &Headers, body: &[u8]) -> bool {
-        if let Some(set) = &self.status
-            && !set.contains(&status)
-        {
-            return false;
-        }
-        if let Some((name, glob)) = &self.header {
-            let hit = headers
+    fn status_holds(&self, status: u16) -> bool {
+        self.status.as_ref().is_none_or(|set| set.contains(&status))
+    }
+
+    fn header_holds(&self, headers: &Headers) -> bool {
+        self.header.as_ref().is_none_or(|(name, glob)| {
+            headers
                 .iter()
                 .take(MAX_HEADERS)
                 .filter(|h| h.name().eq_ignore_ascii_case(name))
                 .any(|h| {
                     let v = h.value();
                     glob.is_match(v.get(..MAX_HEADER_VALUE).unwrap_or(v).trim_ascii())
-                });
-            if !hit {
-                return false;
-            }
+                })
+        })
+    }
+
+    fn matches(&self, status: u16, headers: &Headers, body: &[u8]) -> bool {
+        if !self.status_holds(status) || !self.header_holds(headers) {
+            return false;
         }
         if let Some((re, n)) = &self.body {
             let window = body_window(body, *n);
@@ -443,6 +445,31 @@ impl Matcher {
         self.sigs.iter().map(|s| s.id.as_str())
     }
 
+    /// True when some signature could match a response with `status`
+    /// (bn-175c): a response with any other status is never a challenge, so
+    /// the engine neither holds nor reads its body.
+    #[must_use]
+    pub fn may_match_status(&self, status: u16) -> bool {
+        self.sigs.iter().any(|s| s.status_holds(status))
+    }
+
+    /// How many bytes of the decoded body [`Matcher::classify`] could read
+    /// for a response with `status` and `headers` (bn-175c): the largest
+    /// `prefix_bytes` of a signature with a body pattern whose status and
+    /// header conditions hold, at most [`MAX_BODY_PREFIX`]. 0 when no body
+    /// pattern could match, so status and headers alone decide. Costs what a
+    /// classify without a body does.
+    #[must_use]
+    pub fn body_prefix_wanted(&self, status: u16, headers: &Headers) -> usize {
+        self.sigs
+            .iter()
+            .filter_map(|s| s.body.as_ref().map(|(_, n)| (s, *n)))
+            .filter(|(s, _)| s.status_holds(status) && s.header_holds(headers))
+            .map(|(_, n)| n.min(MAX_BODY_PREFIX))
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Classifies a response. `body_prefix` is the start of the decoded body:
     /// pass at most the first [`MAX_BODY_PREFIX`] bytes (more is allowed and
     /// ignored, at no cost). Returns the first matching signature.
@@ -462,6 +489,16 @@ impl Matcher {
                 signature_id: s.id.clone(),
             })
     }
+}
+
+/// The tag on a flow classed as a challenge (plan 9.4, bn-175c); the filter
+/// term `is:challenge` matches it.
+pub const CHALLENGE_TAG: &str = "challenge";
+
+/// The vendor tag of a challenge: `challenge:<vendor>` (bn-175c).
+#[must_use]
+pub fn vendor_tag(vendor: &str) -> String {
+    format!("{CHALLENGE_TAG}:{vendor}")
 }
 
 /// Classifies a response with the bundled signatures only. See
@@ -717,6 +754,44 @@ mod tests {
         assert_eq!(body_window(&big, usize::MAX).len(), MAX_BODY_PREFIX);
         assert_eq!(body_window(&big, 10).len(), 10);
         assert_eq!(body_window(b"abc", 10).len(), 3);
+    }
+
+    #[test]
+    fn statuses_and_prefix_wanted_follow_the_signatures() {
+        let m = Matcher::bundled();
+        assert!(m.may_match_status(403));
+        assert!(m.may_match_status(503));
+        assert!(m.may_match_status(429));
+        for ordinary in [200, 204, 301, 304, 404, 500] {
+            assert!(!m.may_match_status(ordinary), "{ordinary}");
+            assert_eq!(m.body_prefix_wanted(ordinary, &Headers::default()), 0);
+        }
+        // DataDome and PerimeterX read 4 KiB on a 403.
+        assert_eq!(m.body_prefix_wanted(403, &Headers::default()), 4096);
+        assert_eq!(m.body_prefix_wanted(503, &Headers::default()), 2048);
+
+        let mut header_only = base();
+        header_only.body_prefix = None;
+        header_only.header = Some(HeaderMatch {
+            name: "x-block".into(),
+            value: "*".into(),
+        });
+        let mut both = base();
+        both.id = "y".into();
+        both.status = Some([418].into());
+        both.header = Some(HeaderMatch {
+            name: "x-gate".into(),
+            value: "on".into(),
+        });
+        both.prefix_bytes = 100;
+        let m = Matcher::compile(&[header_only, both]).expect("compiles");
+        assert!(m.may_match_status(200));
+        assert_eq!(m.body_prefix_wanted(418, &Headers::default()), 0);
+        let gated: Headers = std::iter::once(("X-Gate", "on")).collect();
+        assert_eq!(m.body_prefix_wanted(418, &gated), 100);
+        assert!(Matcher::default().is_empty());
+        assert!(!Matcher::default().may_match_status(403));
+        assert_eq!(vendor_tag("akamai"), "challenge:akamai");
     }
 
     #[test]
