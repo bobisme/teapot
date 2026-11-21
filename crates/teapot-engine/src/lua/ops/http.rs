@@ -44,6 +44,15 @@
 //! a bounded audit record with the script, job, destination (scheme, host
 //! and port only) and reason.
 //!
+//! bn-1vwh: the engine's arm sends through `ctx.sessions` (`SessionSend`,
+//! [`send_with_sessions_recorded`]), the one path a CLI send takes, so
+//! `session = "<name>"` gets the session's cookies, its headers only where
+//! its origins allow (asked again on every hop), the flow's `session`
+//! column, and the unknown / paused refusals with the sender's own reason
+//! words. The answer then is [`OpValue::Sent`]: the flow, the session used
+//! and the withheld header NAMES. The forms taking a bare `ReplayClient`
+//! stay for tests; they refuse a `session`.
+//!
 //! Owner: bn-33ca; [`send_all`]: bn-3adi; the record of refusals: bn-17me.
 
 use std::collections::BTreeSet;
@@ -56,13 +65,16 @@ use teapot_core::decode::{Limits as DecodeLimits, decode_body};
 use teapot_core::flow::{
     Annotations, Completeness, ConnectionFacts, Flow, FlowId, Origin, Provenance,
 };
+use teapot_core::session::SessionRef;
 use teapot_lua::handoff::{BodyState, FlowSnapshot};
-use teapot_lua::ops::{HttpSend, HttpSendAll, JobId, OpError, OpResult, OpValue};
+use teapot_lua::ops::{HttpSend, HttpSendAll, JobId, OpError, OpResult, OpValue, SentFlow};
 
 use crate::clock::SharedClock;
 use crate::commands::requests::{base_request, parse_url};
+use crate::gate::window::Window;
 use crate::lua::refusals::{Refusals, Refused};
 use crate::replay::{Hop, Message, Outcome, ReplayClient, Replayed, Send, SendError};
+use crate::sessions::{SessionRequest, SessionSend, SessionSendError};
 use crate::stop::WorkKind;
 use crate::upstream::dial::Dial;
 use crate::upstream::resolve::Resolve;
@@ -88,7 +100,85 @@ pub async fn send<R: Resolve + 'static, D: Dial>(
     job: JobId,
     request: HttpSend,
 ) -> OpResult {
-    send_with(cx, client, clock, (job, None), request).await
+    send_with(cx, Via::Plain(client), clock, (job, None), request).await
+}
+
+/// What sends a script's request: the replay client alone (no session can
+/// be named), or the engine's session sender (bn-1vwh), the one path every
+/// CLI send also takes.
+enum Via<'a, R, D: Dial> {
+    /// The replay client; `session = ...` is refused.
+    Plain(&'a ReplayClient<R, D>),
+    /// `ctx.sessions`.
+    Sessions(&'a SessionSend<R, D>),
+}
+
+impl<R, D: Dial> Clone for Via<'_, R, D> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<R, D: Dial> Copy for Via<'_, R, D> {}
+
+impl<R: Resolve + 'static, D: Dial> Via<'_, R, D> {
+    const fn window(&self) -> &Window {
+        match self {
+            Self::Plain(client) => client.window(),
+            Self::Sessions(sender) => sender.replay().window(),
+        }
+    }
+}
+
+/// [`send_recorded`] through the engine's session sender (bn-1vwh).
+///
+/// `engine.sessions` applies `session = "<name>"` exactly as a CLI send
+/// does (origin rule, scope, pass, units, the job). A send with no session
+/// goes through it too, as the session-less send it is.
+///
+/// # Errors
+///
+/// As [`send`], and the session's own refusals (`session-unknown`,
+/// `session-paused`) with their reason words.
+pub async fn send_with_sessions_recorded<R: Resolve + 'static, D: Dial>(
+    cx: &Cx,
+    sender: &SessionSend<R, D>,
+    clock: &SharedClock,
+    job: JobId,
+    request: HttpSend,
+    refusals: &Refusals,
+) -> OpResult {
+    send_with(
+        cx,
+        Via::Sessions(sender),
+        clock,
+        (job, Some(refusals)),
+        request,
+    )
+    .await
+}
+
+/// [`send_all_recorded`] through the engine's session sender (bn-1vwh).
+///
+/// # Errors
+///
+/// As [`send_all`].
+pub async fn send_all_with_sessions_recorded<R: Resolve + 'static, D: Dial>(
+    cx: &Cx,
+    sender: &SessionSend<R, D>,
+    clock: &SharedClock,
+    job: JobId,
+    batch: HttpSendAll,
+    refusals: &Refusals,
+) -> OpResult {
+    send_all_with(
+        cx,
+        Via::Sessions(sender),
+        clock,
+        (job, Some(refusals)),
+        batch,
+    )
+    .await
 }
 
 /// [`send`], and a send the scope or the pass refuses is counted in
@@ -105,7 +195,14 @@ pub async fn send_recorded<R: Resolve + 'static, D: Dial>(
     request: HttpSend,
     refusals: &Refusals,
 ) -> OpResult {
-    send_with(cx, client, clock, (job, Some(refusals)), request).await
+    send_with(
+        cx,
+        Via::Plain(client),
+        clock,
+        (job, Some(refusals)),
+        request,
+    )
+    .await
 }
 
 /// Whether `error` is the engagement's refusal (the scope or the pass, at
@@ -117,7 +214,7 @@ const fn refused_by_gate(error: &SendError) -> bool {
 
 async fn send_with<R: Resolve + 'static, D: Dial>(
     cx: &Cx,
-    client: &ReplayClient<R, D>,
+    via: Via<'_, R, D>,
     clock: &SharedClock,
     (job, refusals): (JobId, Option<&Refusals>),
     request: HttpSend,
@@ -161,15 +258,26 @@ async fn send_with<R: Resolve + 'static, D: Dial>(
     send.keep_answer = true;
     // bn-pba0: the send is the job's work on the stop path.
     send.job = Some(crate::lua::runner::stop_job(job));
-    let client = request
-        .timeout
-        .map_or_else(|| client.clone(), |wait| client.with_response_timeout(wait));
-    let replayed = match client.send(cx, &send).await {
-        Ok(replayed) => replayed,
+    // bn-1vwh: `session = "<name>"` (or `"anon"`), checked again here.
+    let session = request
+        .session
+        .as_deref()
+        .map(SessionRef::parse)
+        .transpose()
+        .map_err(|e| {
+            plain_error(
+                2,
+                "invalid-arguments",
+                format!("t.http.send: `session`: {e}"),
+            )
+        })?;
+    let result = dispatch(cx, via, send, session, request.timeout).await?;
+    let (replayed, used) = match result {
+        Ok(done) => done,
         Err(e) => {
             let error = CommandError::from(&e);
             if let (Some(refusals), Some(destination)) = (refusals, &destination)
-                && refused_by_gate(&e)
+                && matches!(&e, SessionSendError::Send(inner) if refused_by_gate(inner))
             {
                 refusals.record(&Refused {
                     script,
@@ -183,7 +291,70 @@ async fn send_with<R: Resolve + 'static, D: Dial>(
             return Err(op_error(&error));
         }
     };
-    answer(&replayed)
+    // bn-1vwh: sent as a session, the answer says which and what was left off.
+    match (answer(&replayed)?, used) {
+        (OpValue::Flow(flow), Some((session, withheld))) => Ok(OpValue::Sent(Box::new(SentFlow {
+            flow: *flow,
+            session,
+            withheld,
+        }))),
+        (value, _) => Ok(value),
+    }
+}
+
+/// The session a send went as, and the header names it left off.
+type Used = Option<(String, Vec<String>)>;
+
+/// Sends `send` through `via` (as `session` when named): the replayed hops,
+/// and which session was used with what the origin rule withheld.
+async fn dispatch<R: Resolve + 'static, D: Dial>(
+    cx: &Cx,
+    via: Via<'_, R, D>,
+    send: Send,
+    session: Option<SessionRef>,
+    timeout: Option<std::time::Duration>,
+) -> Result<Result<(Replayed, Used), SessionSendError>, OpError> {
+    Ok(match (via, session) {
+        (Via::Plain(client), None) => {
+            let client =
+                timeout.map_or_else(|| client.clone(), |wait| client.with_response_timeout(wait));
+            client
+                .send(cx, &send)
+                .await
+                .map(|replayed| (replayed, None))
+                .map_err(SessionSendError::from)
+        }
+        (Via::Plain(_), Some(_)) => {
+            return Err(plain_error(
+                1,
+                "not-available",
+                "t.http.send: this engine has no sessions to send as",
+            ));
+        }
+        (Via::Sessions(sender), session) => {
+            let sender =
+                timeout.map_or_else(|| sender.clone(), |wait| sender.with_response_timeout(wait));
+            sender
+                .send(cx, SessionRequest::new(send, session))
+                .await
+                .map(|sent| {
+                    let used = sent
+                        .session
+                        .map(|name| (name, sent.withheld.map_or_else(Vec::new, |w| w.names)));
+                    (sent.replayed, used)
+                })
+        }
+    })
+}
+
+/// The error of a send that cannot be made, as a script's table.
+fn plain_error(code: i32, reason: &str, message: impl Into<String>) -> OpError {
+    OpError {
+        code,
+        reason: reason.to_owned(),
+        message: message.into(),
+        fix: None,
+    }
 }
 
 /// Sends every request of `batch` with [`send`], at most
@@ -202,7 +373,7 @@ pub async fn send_all<R: Resolve + 'static, D: Dial>(
     job: JobId,
     batch: HttpSendAll,
 ) -> OpResult {
-    send_all_with(cx, client, clock, (job, None), batch).await
+    send_all_with(cx, Via::Plain(client), clock, (job, None), batch).await
 }
 
 /// [`send_all`], each refused send counted in `refusals` as
@@ -219,12 +390,12 @@ pub async fn send_all_recorded<R: Resolve + 'static, D: Dial>(
     batch: HttpSendAll,
     refusals: &Refusals,
 ) -> OpResult {
-    send_all_with(cx, client, clock, (job, Some(refusals)), batch).await
+    send_all_with(cx, Via::Plain(client), clock, (job, Some(refusals)), batch).await
 }
 
 async fn send_all_with<R: Resolve + 'static, D: Dial>(
     cx: &Cx,
-    client: &ReplayClient<R, D>,
+    via: Via<'_, R, D>,
     clock: &SharedClock,
     (job, refusals): (JobId, Option<&Refusals>),
     batch: HttpSendAll,
@@ -235,7 +406,7 @@ async fn send_all_with<R: Resolve + 'static, D: Dial>(
     } = batch;
     let total = requests.len();
     let workers = usize::from(concurrency.clamp(1, HttpSendAll::MAX_CONCURRENCY)).min(total);
-    let window = client.window();
+    let window = via.window();
     let generation = window.generation();
     // The requests not yet started, taken in order by whichever worker is
     // free; none once the job is cancelled or a stop came.
@@ -255,7 +426,7 @@ async fn send_all_with<R: Resolve + 'static, D: Dial>(
                     while let Some((at, request)) = next() {
                         out.push((
                             at,
-                            send_with(cx, client, clock, (job, refusals), request).await,
+                            send_with(cx, via, clock, (job, refusals), request).await,
                         ));
                     }
                     out

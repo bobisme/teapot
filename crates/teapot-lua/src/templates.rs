@@ -351,6 +351,7 @@ mod tests {
                 store: store.clone(),
                 scope: Arc::new(NoScope),
                 log: lines.clone(),
+                sessions: None,
             },
         );
         let text = render(Kind::Hook, "demo").expect("render");

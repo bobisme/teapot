@@ -17,9 +17,25 @@
 //!   body = '{"a":1}',                      -- bytes; default none
 //!   follow = true,                         -- or a number of redirects; default 0
 //!   timeout = 10,                          -- seconds for the response; default the pass's
+//!   session = "alice",                     -- bn-1vwh: send as this session; "anon": as none
 //! }
 //! print(response.status, response.body, id)
 //! ```
+//!
+//! `session` (bn-1vwh) sends through the engine's session sender exactly as
+//! `teapot requests send --session` does: the session's cookies (cookie
+//! matching, every redirect hop), its extra headers only to its origins
+//! (the origin rule, asked again on every hop), the flow's `session` is the
+//! session, and the scope, pass, units and the job apply as for any send.
+//! `"anon"` sends no `Cookie`, no `Authorization` and none of any session's
+//! headers. An unknown session raises `session-unknown`, a paused one
+//! `session-paused` (the same reason words as the CLI). A send with a
+//! session returns a third value, `{session = "alice", withheld = {names}}`:
+//! the session used and the header NAMES the origin rule left off (no
+//! values); it is `nil` without `session`. In `send_all` each entry has the
+//! same `session` and `withheld` fields. A script cannot set a session's
+//! cookies or headers through this API: `t.sessions` reads, and `session =`
+//! sends.
 //!
 //! The response is the read-only `flow.response` object of `flow/read.rs`
 //! (status, reason, ordered headers, body, `:text()`, `:json()`); `id` is
@@ -64,6 +80,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use mlua::{Function, Lua, MultiValue, Table, Value};
+use teapot_core::session::SessionRef;
 
 use crate::api::Role;
 use crate::check::{current_script, error_table, yielding};
@@ -97,7 +114,9 @@ pub const MAX_TIMEOUT_SECS: f64 = 600.0;
 const MAX_METHOD: usize = 32;
 
 /// The fields `t.http.send{...}` reads.
-const FIELDS: &[&str] = &["method", "url", "headers", "body", "follow", "timeout"];
+const FIELDS: &[&str] = &[
+    "method", "url", "headers", "body", "follow", "timeout", "session",
+];
 
 /// Installs `t.http` with `send` for `role`.
 ///
@@ -129,7 +148,9 @@ local inner, isyieldable, message = ...
 return function(...)
   if not isyieldable() then error(message, 2) end
   local r = inner(...)
-  return r.response, r.id
+  local sent
+  if r.session then sent = { session = r.session, withheld = r.withheld } end
+  return r.response, r.id, sent
 end
 ";
 
@@ -188,12 +209,26 @@ fn finish_all(lua: &Lua, value: OpValue) -> mlua::Result<Value> {
 }
 
 fn response_table(lua: &Lua, value: OpValue, api: &str) -> mlua::Result<Table> {
-    let OpValue::Flow(snapshot) = value else {
-        return Err(mlua::Error::runtime(format!(
-            "{api}: the engine answered with something that is not a flow"
-        )));
-    };
     let out = lua.create_table()?;
+    let snapshot = match value {
+        OpValue::Flow(snapshot) => snapshot,
+        // bn-1vwh: sent as a session: which one, and what was left off.
+        OpValue::Sent(sent) => {
+            let sent = *sent;
+            out.set("session", sent.session)?;
+            let withheld = lua.create_table_with_capacity(sent.withheld.len(), 0)?;
+            for name in sent.withheld {
+                withheld.push(name)?;
+            }
+            out.set("withheld", withheld)?;
+            Box::new(sent.flow)
+        }
+        _ => {
+            return Err(mlua::Error::runtime(format!(
+                "{api}: the engine answered with something that is not a flow"
+            )));
+        }
+    };
     let id = snapshot.flow.id.0;
     if id != 0 {
         out.set("id", id)?;
@@ -388,6 +423,21 @@ fn send_spec(lua: &Lua, spec: &Table, what: &str) -> mlua::Result<HttpSend> {
         Value::Number(n) => Some(seconds(n, what)?),
         _ => return Err(bad("timeout", "must be a number of seconds")),
     };
+    // bn-1vwh: `session = "<name>"` or `"anon"`; the name is checked here,
+    // whether a session of that name exists is the engine's answer.
+    let session = match spec.get::<Value>("session")? {
+        Value::Nil => None,
+        Value::String(s) => {
+            let text = s
+                .to_str()
+                .map_err(|_| bad("session", "is not UTF-8"))?
+                .to_owned();
+            SessionRef::parse(&text)
+                .map_err(|_| bad("session", "must be a session name (or \"anon\")"))?;
+            Some(text)
+        }
+        _ => return Err(bad("session", "must be a session name (a string)")),
+    };
     Ok(HttpSend {
         method,
         url,
@@ -396,6 +446,7 @@ fn send_spec(lua: &Lua, spec: &Table, what: &str) -> mlua::Result<HttpSend> {
         follow,
         timeout,
         script: current_script(lua),
+        session,
     })
 }
 
@@ -593,6 +644,27 @@ mod tests {
             ]
         );
         assert_eq!((send.follow, send.body, send.timeout), (3, None, None));
+    }
+
+    #[test]
+    fn session_names_a_session_or_anon_and_nothing_else() {
+        let lua = Lua::new();
+        for (chunk, want) in [
+            (r#"return { url = "u" }"#, None),
+            (r#"return { url = "u", session = "alice" }"#, Some("alice")),
+            (r#"return { url = "u", session = "anon" }"#, Some("anon")),
+        ] {
+            let send = parse(&lua, chunk).expect(chunk);
+            assert_eq!(send.session.as_deref(), want, "{chunk}");
+        }
+        for chunk in [
+            r#"return { url = "u", session = 1 }"#,
+            r#"return { url = "u", session = "a b" }"#,
+            r#"return { url = "u", session = "" }"#,
+        ] {
+            let error = parse(&lua, chunk).expect_err(chunk).to_string();
+            assert!(error.contains("`session`"), "{chunk}: {error}");
+        }
     }
 
     #[test]
