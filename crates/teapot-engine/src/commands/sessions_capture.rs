@@ -1,5 +1,710 @@
-//! Handler of `sessions capture` (`crate::sessions::capture` for the waiting
-//! form; `--from` works on a stored flow).
+//! Handler of `sessions capture` (`crate::sessions::capture` builds the
+//! macro; `--from` works on a stored flow with or without an engine,
+//! `--wait` needs one).
 //!
 //! Owner: bn-17hn (M4, notes/m4-layout.md). Types:
 //! `teapot_api::commands::sessions_capture`.
+//!
+//! # Order of writes
+//!
+//! Everything is checked first (the session and macro names, an existing
+//! session or macro, the origin rule, the macro's text for any value the
+//! capture saw). Then: the session row and its secrets in one writer job
+//! (a new session is removed again if a secret fails), the macro file, and
+//! `config.toml` (`Sessions::declare`: the login macro and the header
+//! names). A failure after the row rolls a new session back; a `--replace`
+//! that fails half way says what was written.
+//!
+//! # `--wait`
+//!
+//! It reads the store from the highest flow ID when the command started:
+//! each finished flow after it that was captured through the proxy on the
+//! main listener (`EngineCtx::listener`) is recognised, oldest first, and
+//! the first login is captured. A tick of [`WAIT_TICK`] on the engine
+//! clock; at most [`WAIT_FLOWS_PER_TICK`] flows a tick; `--timeout` on the
+//! engine's monotonic clock.
+
+use std::future::Future;
+use std::time::Duration;
+
+use asupersync::Cx;
+use teapot_api::commands::flows::FlowDetail;
+use teapot_api::commands::sessions_capture::{
+    MAX_EARLIER_FLOWS, REPLAYS_LIKELY, REPLAYS_UNLIKELY, SessionCaptured, SessionsCapture,
+    SessionsCaptureArgs, TIMED_OUT, WAIT_DEFAULT_SECS, WAIT_MAX_SECS,
+};
+use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply};
+use teapot_core::flow::FlowId;
+use teapot_core::session::login::Flag;
+use teapot_core::session::{
+    ExtraHeader, MacroName, OriginPattern, SecretName, Session, SessionName,
+};
+use teapot_store::export::redact::Redactor;
+use teapot_store::macros::{MacroDir, MacroError, SecretValue, WriteMode, canonical_toml};
+use teapot_store::query::{BodyRead, Decoding, FlowReader};
+use teapot_store::record::MessageKind;
+use teapot_store::selector::{self, Selector, SelectorError};
+use teapot_store::sessions::{self as store, SessionStoreError};
+
+use super::Offline;
+use super::flows::{open_reader, query_error, selector_error};
+use super::projects::existing;
+use super::sessions::{
+    SessionHost, declared, load_config, load_session, origin_texts, reader, save_config, sends,
+    session_error, session_name, store_error,
+};
+use crate::engine::EngineCtx;
+use crate::sessions::capture::{
+    self, CaptureError, Loaded, MAX_BODY, MAX_SCAN, Options, StoredSecret,
+};
+
+/// How often `--wait` looks for new flows.
+pub const WAIT_TICK: Duration = Duration::from_millis(200);
+
+/// Most new flows `--wait` reads in one tick.
+pub const WAIT_FLOWS_PER_TICK: u64 = 256;
+
+/// The login macro's name for a session.
+fn macro_name(session: &SessionName) -> String {
+    format!("login-{session}")
+}
+
+fn capture_error(error: &CaptureError, flow: FlowId) -> CommandError {
+    match error {
+        CaptureError::NotALogin(_) => CommandError::usage("not-a-login", error.to_string())
+            .with_fix(format!("teapot flows show {flow}")),
+        CaptureError::Unparsed(_)
+        | CaptureError::Unwritable { .. }
+        | CaptureError::TooLong { .. }
+        | CaptureError::Invalid(_) => {
+            CommandError::usage("login-not-capturable", error.to_string())
+                .with_fix(format!("teapot flows show {flow}"))
+        }
+    }
+}
+
+fn macro_error(error: &MacroError) -> CommandError {
+    // A macro error names a path and a site, never a value.
+    CommandError::system("macro-write", error.to_string()).with_fix("teapot macros list")
+}
+
+/// A flow and its bodies, decoded, at most [`MAX_BODY`] bytes each.
+fn load(reader: &FlowReader, id: FlowId) -> Result<Option<Loaded>, CommandError> {
+    let Some(flow) = reader.get(id).map_err(query_error)? else {
+        return Ok(None);
+    };
+    with_bodies(reader, flow).map(Some)
+}
+
+/// For `flows show` (and through it the TUI flow detail): when the flow
+/// looks like a login, sets `detail.login` to a dry run of its capture, by
+/// flow ID only, and returns the `login-seen` advice that offers it (the
+/// start of the advice list). Empty when it is not one, or its bodies
+/// cannot be read.
+pub(crate) fn login_seen(
+    reader: &FlowReader,
+    flow: &teapot_core::flow::Flow,
+    detail: &mut FlowDetail,
+) -> Vec<Advice> {
+    let mut advice = Vec::new();
+    if flow.request.line.is_none() {
+        return advice;
+    }
+    let Ok(loaded) = with_bodies(reader, flow.clone()) else {
+        return advice;
+    };
+    if capture::recognise_flow(&loaded).is_none() {
+        return advice;
+    }
+    let id = flow.id;
+    let command = format!("teapot sessions capture flow-{id} --from {id} --dry-run");
+    advice.push(
+        Advice::new(
+            AdviceLevel::Info,
+            "login-seen",
+            format!(
+                "flow {id} looks like a login: `sessions capture` can make it a session and its login macro"
+            ),
+        )
+        .with_command(command.clone()),
+    );
+    detail.login = Some(command);
+    advice
+}
+
+fn with_bodies(reader: &FlowReader, flow: teapot_core::flow::Flow) -> Result<Loaded, CommandError> {
+    let id = flow.id;
+    let read = BodyRead {
+        decode: true,
+        max_bytes: MAX_BODY,
+    };
+    let (request_body, request_decoded) = match reader
+        .read_body(id, MessageKind::Request, read)
+        .map_err(query_error)?
+    {
+        Some(b) if b.cut => {
+            return Err(CommandError::usage(
+                    "login-not-capturable",
+                    format!(
+                        "flow {id}: its request body is larger than {MAX_BODY} bytes, more than a login macro holds"
+                    ),
+                )
+                .with_fix(format!("teapot flows show {id}")));
+        }
+        Some(b) => (b.bytes, matches!(b.decoding, Decoding::Decoded { .. })),
+        None => (Vec::new(), false),
+    };
+    let response_body = reader
+        .read_body(id, MessageKind::Response, read)
+        .map_err(query_error)?
+        .map_or_else(Vec::new, |b| b.bytes);
+    Ok(Loaded {
+        flow,
+        request_body,
+        request_decoded,
+        response_body,
+    })
+}
+
+/// The candidates before `login`, oldest first (`capture::is_candidate`).
+fn earlier(reader: &FlowReader, login: &Loaded) -> Result<Vec<Loaded>, CommandError> {
+    let mut out = Vec::new();
+    let top = login.id().0;
+    let floor = top.saturating_sub(MAX_SCAN).max(1);
+    let mut id = top;
+    while id > floor && out.len() < MAX_EARLIER_FLOWS {
+        id -= 1;
+        let Some(flow) = reader.get(FlowId(id)).map_err(query_error)? else {
+            continue;
+        };
+        if capture::is_candidate(&login.flow, &flow) {
+            out.push(with_bodies(reader, flow)?);
+        }
+    }
+    out.reverse();
+    Ok(out)
+}
+
+fn timeout_of(args: &SessionsCaptureArgs) -> Result<Duration, CommandError> {
+    let secs = args.timeout.unwrap_or(WAIT_DEFAULT_SECS);
+    if secs == 0 || secs > WAIT_MAX_SECS {
+        return Err(CommandError::usage(
+            "invalid-timeout",
+            format!("--timeout is a number of seconds from 1 to {WAIT_MAX_SECS}"),
+        )
+        .with_fix(format!(
+            "teapot sessions capture {} --wait --timeout {WAIT_DEFAULT_SECS}",
+            args.name
+        )));
+    }
+    Ok(Duration::from_secs(secs))
+}
+
+/// Checks the arguments that do not need the project.
+fn check_args(args: &SessionsCaptureArgs) -> Result<SessionName, CommandError> {
+    let name = session_name(&args.name)?;
+    if MacroName::new(&macro_name(&name)).is_err() {
+        return Err(CommandError::usage(
+            "bad-session-name",
+            format!(
+                "session {name} is too long for its login macro `login-{name}`: a session name for capture is at most 58 bytes"
+            ),
+        )
+        .with_fix("teapot sessions list"));
+    }
+    match (&args.from, args.wait) {
+        (Some(_), true) => Err(CommandError::usage(
+            "invalid-arguments",
+            "give --from FLOW or --wait, not both",
+        )
+        .with_fix(format!(
+            "teapot sessions capture {name} --from @last --dry-run"
+        ))),
+        (None, false) => Err(CommandError::usage(
+            "invalid-arguments",
+            "say which login: --from FLOW (a stored flow) or --wait (the next one seen)",
+        )
+        .with_fix(format!(
+            "teapot sessions capture {name} --from @last --dry-run"
+        ))),
+        (None, true) if args.timeout.is_some() => timeout_of(args).map(|_| name),
+        (Some(_), false) if args.timeout.is_some() => {
+            Err(
+                CommandError::usage("invalid-arguments", "--timeout goes with --wait").with_fix(
+                    format!("teapot sessions capture {name} --wait --timeout 60"),
+                ),
+            )
+        }
+        _ => Ok(name),
+    }
+}
+
+fn resolve_from(reader: &FlowReader, from: &str) -> Result<FlowId, CommandError> {
+    let selector: Selector = from.parse().map_err(|e| selector_error(&e, "show"))?;
+    selector::resolve(reader.connection(), selector).map_err(|e| selector_error(&e, "show"))
+}
+
+/// The fix of a refusal: the same capture with `--replace`.
+fn replace_fix(name: &SessionName, flow: FlowId) -> String {
+    format!("teapot sessions capture {name} --from {flow} --replace")
+}
+
+#[allow(clippy::too_many_lines)]
+fn capture_flow(
+    ctx: &impl SessionHost,
+    args: &SessionsCaptureArgs,
+    name: &SessionName,
+    flow: FlowId,
+    waited: bool,
+) -> Result<Reply<SessionCaptured>, CommandError> {
+    let flows = open_reader(ctx)?;
+    let login = load(&flows, flow)?
+        .ok_or_else(|| selector_error(&SelectorError::NoSuchFlow(flow), "show"))?;
+    let before = earlier(&flows, &login)?;
+    let mac_name = macro_name(name);
+    let built = capture::build(
+        &login,
+        &before,
+        Options {
+            session: name.as_str(),
+            macro_name: &mac_name,
+            secret_fields: &args.hide_field,
+        },
+    )
+    .map_err(|e| capture_error(&e, flow))?;
+    let origin = built.origin();
+
+    // What exists.
+    let dir = existing(ctx)?;
+    let macros = MacroDir::of(&dir);
+    let file = macros.path_of(&mac_name).map_err(|e| macro_error(&e))?;
+    let macro_exists = std::fs::symlink_metadata(&file).is_ok();
+    let mut config = load_config(ctx)?;
+    let mut sessions = declared(&config)?;
+    let conn = reader(ctx)?;
+    let found = store::exists(&conn, name).map_err(|e| store_error(&e))?;
+    if found && !args.replace {
+        return Err(CommandError::usage(
+            "session-exists",
+            format!(
+                "session {name} exists already; --replace updates it and replaces its login macro"
+            ),
+        )
+        .with_fix(replace_fix(name, flow)));
+    }
+    if macro_exists && !args.replace {
+        return Err(CommandError::usage(
+            "macro-exists",
+            format!("the macro {mac_name} exists already; --replace replaces it"),
+        )
+        .with_fix(replace_fix(name, flow)));
+    }
+    let now = ctx.clock().now_utc();
+    let mut session = if found {
+        load_session(&conn, name, &sessions)?
+    } else {
+        Session::new(name.clone(), now)
+    };
+    let old_secrets = if found {
+        store::secret_names(&conn, name).map_err(|e| store_error(&e))?
+    } else {
+        Vec::new()
+    };
+    drop(conn);
+
+    // The origin rule: set when there is none, never widened.
+    let origin_set = session.origins().is_empty();
+    if origin_set {
+        let pattern = OriginPattern::parse(&origin).map_err(|e| {
+            CommandError::usage("invalid-session", format!("the login's origin: {e}"))
+        })?;
+        session
+            .set_origins(vec![pattern])
+            .map_err(|e| session_error(&e))?;
+    } else if !session
+        .origins()
+        .iter()
+        .any(|o| o.matches(&built.scheme, &built.host, built.port))
+    {
+        return Err(CommandError::usage(
+            "session-origin-mismatch",
+            format!(
+                "session {name} sends its headers and secrets only to {}, and the login is to {origin}; capture does not widen a session's origins",
+                origin_texts(&session).join(", ")
+            ),
+        )
+        .with_fix(format!("teapot sessions set {name} --add-origin {origin}")));
+    }
+
+    let cookies_before = session.jar.len();
+    built.learn_into(&mut session.jar, now);
+    if let Some(bearer) = &built.bearer {
+        let header =
+            ExtraHeader::new("Authorization", bearer.clone()).map_err(|e| session_error(&e))?;
+        session.set_header(header).map_err(|e| session_error(&e))?;
+    }
+    let login_name = MacroName::new(&mac_name).map_err(|e| session_error(&e))?;
+    session.login = Some(login_name);
+    sessions.declare(&session);
+    sessions.resolve().map_err(|e| session_error(&e))?;
+
+    let secret_names: Vec<SecretName> = built
+        .secrets
+        .iter()
+        .map(|s| SecretName::new(&s.name).map_err(|e| session_error(&e)))
+        .collect::<Result<_, _>>()?;
+    let total = old_secrets
+        .iter()
+        .filter(|s| !secret_names.contains(s))
+        .count()
+        + secret_names.len();
+    if total > teapot_core::session::MAX_SECRETS {
+        return Err(store_error(&SessionStoreError::TooManySecrets));
+    }
+
+    // The macro, checked for any value before anything is written.
+    let mut mac = built.mac.clone();
+    // `write` drops it when the macro changed: a changed login macro is no
+    // longer verified.
+    if macro_exists && let Ok(old) = macros.load(&mac_name, &Redactor::standard()) {
+        mac.verified = old.mac.verified;
+    }
+    let text = canonical_toml(&mac).map_err(|e| macro_error(&e))?;
+    if built.leaks(text.as_bytes()) {
+        return Err(CommandError::system(
+            "capture-leak",
+            "the login macro would hold a value the capture saw (a credential, a cookie or a token); nothing was written",
+        )
+        .with_fix(format!("teapot flows show {flow}")));
+    }
+    let values: Vec<SecretValue> = built
+        .secrets
+        .iter()
+        .map(|s| SecretValue {
+            session: name.to_string(),
+            name: s.name.clone(),
+            value: s.value.expose_secret().as_bytes().to_vec(),
+        })
+        .collect();
+
+    let verified_kept;
+    if args.dry_run {
+        verified_kept = false;
+    } else {
+        let stored = session.clone();
+        let pairs: Vec<(SecretName, StoredSecret)> = secret_names
+            .iter()
+            .cloned()
+            .zip(built.secrets.iter().cloned())
+            .collect();
+        ctx.write(move |conn| {
+            if found {
+                store::save(conn, &stored)?;
+            } else {
+                store::create(conn, &stored)?;
+            }
+            for (secret, value) in &pairs {
+                if let Err(e) = store::set_secret(conn, &stored.name, secret, &value.value, now) {
+                    if !found {
+                        let _ = store::remove(conn, &stored.name);
+                    }
+                    return Err(e);
+                }
+            }
+            Ok(())
+        })?
+        .map_err(|e| store_error(&e))?;
+        // A new session's row goes again when a later write fails, so a
+        // retry starts clean.
+        let rollback = || {
+            if !found {
+                let gone = name.clone();
+                let _ = ctx.write(move |conn| store::remove(conn, &gone));
+            }
+        };
+        let mode = if args.replace {
+            WriteMode::Replace
+        } else {
+            WriteMode::Create
+        };
+        let written = macros.write(&mac, mode, &Redactor::standard(), &values);
+        let written = match written {
+            Ok(m) => m,
+            Err(e) => {
+                rollback();
+                return Err(macro_error(&e));
+            }
+        };
+        verified_kept = written.verified.is_some();
+        if let Err(e) = save_config(&mut config, &sessions) {
+            rollback();
+            if !found {
+                let _ = macros.remove(&mac_name);
+            }
+            return Err(e);
+        }
+        ctx.changed(Some(name));
+    }
+
+    let result = SessionCaptured {
+        name: name.to_string(),
+        saved: !args.dry_run,
+        replaced: found,
+        flow: flow.0,
+        waited,
+        recognised: built
+            .login
+            .signals
+            .iter()
+            .map(|s| s.as_str().to_owned())
+            .collect(),
+        flags: built
+            .login
+            .flags
+            .iter()
+            .map(|f| f.as_str().to_owned())
+            .collect(),
+        origin: origin.clone(),
+        origin_set,
+        sends: sends(&session).to_owned(),
+        origins: origin_texts(&session),
+        cookies: session.jar.iter().map(|c| c.name.clone()).collect(),
+        headers: session
+            .headers()
+            .iter()
+            .map(|h| h.name().to_owned())
+            .collect(),
+        secrets: built.secrets.iter().map(|s| s.info.clone()).collect(),
+        login: mac_name.clone(),
+        file: file.display().to_string(),
+        replays: if built.gaps.is_empty() {
+            REPLAYS_LIKELY
+        } else {
+            REPLAYS_UNLIKELY
+        }
+        .to_owned(),
+        gaps: built.gaps.clone(),
+        steps: built.steps.clone(),
+    };
+
+    let mut reply = Reply::new(result);
+    if waited {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Info,
+            "login-taken",
+            format!("took flow {flow}, the first login seen on the main listener"),
+        ));
+    }
+    if origin_set {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Info,
+            "origin-set",
+            format!(
+                "session {name} had no origin: it now sends its headers and secrets to {origin}, the login's origin"
+            ),
+        ));
+    }
+    if session.jar.len() == cookies_before && built.bearer.is_none() {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Warn,
+            "no-session-value",
+            format!(
+                "flow {flow}'s response set no cookie and returned no token, so the session holds nothing it did not hold before; the login may have failed"
+            ),
+        ));
+    }
+    for gap in &built.gaps {
+        let advice = Advice::new(
+            AdviceLevel::Warn,
+            "will-not-replay",
+            format!(
+                "the login macro will probably not replay: step {} sends the {} value `{}` ({} bytes) that no earlier response explains ({}); record the page that hands it out before the login and capture again, or edit the step in {} by hand",
+                gap.step,
+                gap.location,
+                gap.name,
+                gap.size,
+                gap.why,
+                file.display()
+            ),
+        );
+        // `macros check` reads the written file; a dry run writes none.
+        reply = reply.advise(if args.dry_run {
+            advice
+        } else {
+            advice.with_command(format!("teapot macros check {mac_name}"))
+        });
+    }
+    for flag in &built.login.flags {
+        let (level, text) = match flag {
+            Flag::CredentialInUrl => (
+                AdviceLevel::Warn,
+                format!(
+                    "flow {flow} sends a credential in its URL, where logs and history keep it"
+                ),
+            ),
+            Flag::DuplicatePassword => (
+                AdviceLevel::Info,
+                format!(
+                    "flow {flow} sends its password field more than once; the macro sends the first value once"
+                ),
+            ),
+            Flag::Truncated => (
+                AdviceLevel::Warn,
+                format!(
+                    "flow {flow} has more parameters than recognition reads; fields past the bound are sent as recorded"
+                ),
+            ),
+            Flag::Refused => (
+                AdviceLevel::Warn,
+                format!(
+                    "flow {flow}'s response is an error: the login probably failed, and the session may not be logged in"
+                ),
+            ),
+            Flag::NoResponse => (
+                AdviceLevel::Warn,
+                format!("flow {flow} has no response, so no cookie or token was learned"),
+            ),
+        };
+        reply = reply.advise(Advice::new(level, flag.as_str(), text));
+    }
+    for note in &built.notes {
+        reply = reply.advise(Advice::new(AdviceLevel::Info, "check-step", note.clone()));
+    }
+    if verified_kept {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Info,
+            "verified-kept",
+            format!("{mac_name} did not change, so it stays verified"),
+        ));
+    }
+    if args.dry_run {
+        let mut command = format!("teapot sessions capture {name} --from {flow}");
+        for field in &args.hide_field {
+            command.push_str(" --hide-field ");
+            command.push_str(field);
+        }
+        if args.replace {
+            command.push_str(" --replace");
+        }
+        Ok(reply.next(command))
+    } else {
+        Ok(reply
+            .next(format!("teapot sessions show {name}"))
+            .next(format!("teapot macros show {mac_name}")))
+    }
+}
+
+fn from_flow(
+    ctx: &impl SessionHost,
+    args: &SessionsCaptureArgs,
+) -> Result<Reply<SessionCaptured>, CommandError> {
+    let name = check_args(args)?;
+    let from = args.from.as_deref().unwrap_or("@last");
+    let flow = resolve_from(&open_reader(ctx)?, from)?;
+    capture_flow(ctx, args, &name, flow, false)
+}
+
+fn offline(
+    ctx: &Offline,
+    args: &SessionsCaptureArgs,
+) -> Result<Reply<SessionCaptured>, CommandError> {
+    if args.wait {
+        check_args(args)?;
+        return Err(CommandError::system(
+            "engine-not-running",
+            "--wait watches the running engine's main listener, and no engine is running",
+        )
+        .with_fix("teapot proxy start --detach"));
+    }
+    from_flow(ctx, args)
+}
+
+/// The highest flow ID now (0 when there is none).
+fn highest(reader: &FlowReader) -> Result<u64, CommandError> {
+    match selector::resolve(reader.connection(), Selector::Back(1)) {
+        Ok(id) => Ok(id.0),
+        Err(SelectorError::NoSuchFlow(_) | SelectorError::NotEnoughFlows { .. }) => Ok(0),
+        Err(e) => Err(selector_error(&e, "show")),
+    }
+}
+
+async fn wait(
+    ctx: &EngineCtx,
+    args: SessionsCaptureArgs,
+) -> Result<Reply<SessionCaptured>, CommandError> {
+    let name = check_args(&args)?;
+    if !args.wait {
+        return from_flow(ctx, &args);
+    }
+    let timeout = timeout_of(&args)?;
+    let cx = Cx::current().ok_or_else(|| {
+        CommandError::system("internal", "sessions capture --wait has no runtime context")
+    })?;
+    let flows = open_reader(ctx)?;
+    let mut next = highest(&flows)? + 1;
+    let deadline = ctx.clock.monotonic().saturating_add(timeout);
+    loop {
+        if ctx.shutdown.is_requested() || cx.is_cancel_requested() {
+            return Err(CommandError::system(
+                "engine-stopping",
+                "the engine is stopping; no login was captured",
+            ));
+        }
+        let top = highest(&flows)?;
+        let mut read = 0;
+        while next <= top && read < WAIT_FLOWS_PER_TICK {
+            let id = FlowId(next);
+            read += 1;
+            let Some(flow) = flows.get(id).map_err(query_error)? else {
+                next += 1;
+                continue;
+            };
+            if !flow.state.is_final() {
+                // Wait for it: later flows are read after it ends.
+                break;
+            }
+            next += 1;
+            if !capture::on_listener(&flow, Some(ctx.listener)) {
+                continue;
+            }
+            // A body too large to read is not a login this can capture.
+            if let Ok(loaded) = with_bodies(&flows, flow)
+                && capture::recognise_flow(&loaded).is_some()
+            {
+                return capture_flow(ctx, &args, &name, id, true);
+            }
+        }
+        if ctx.clock.monotonic() >= deadline {
+            return Err(CommandError::system(
+                TIMED_OUT,
+                format!(
+                    "no login was seen on the main listener within {} seconds",
+                    timeout.as_secs()
+                ),
+            )
+            .with_fix(format!(
+                "teapot sessions capture {name} --wait --timeout {}",
+                (timeout.as_secs() * 2).min(WAIT_MAX_SECS)
+            )));
+        }
+        asupersync::time::sleep(cx.now(), WAIT_TICK).await;
+    }
+}
+
+impl Handler<Offline> for SessionsCapture {
+    fn run(
+        ctx: &Offline,
+        args: SessionsCaptureArgs,
+    ) -> impl Future<Output = Result<Reply<SessionCaptured>, CommandError>> + Send {
+        std::future::ready(offline(ctx, &args))
+    }
+}
+
+impl Handler<EngineCtx> for SessionsCapture {
+    fn run(
+        ctx: &EngineCtx,
+        args: SessionsCaptureArgs,
+    ) -> impl Future<Output = Result<Reply<SessionCaptured>, CommandError>> + Send {
+        wait(ctx, args)
+    }
+}

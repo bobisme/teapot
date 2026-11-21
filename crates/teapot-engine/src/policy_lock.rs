@@ -411,6 +411,10 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
         "deletes a session and its values; changes no pass or scope, and the audit log keeps the record",
     ),
     // bn-17hn: sessions capture.
+    (
+        "sessions.capture",
+        "reads captured flows and stores a session and its login macro; it sends nothing, changes no pass or scope, and never widens an existing session's origins",
+    ),
     // bn-2pcb: sessions check.
     // bn-yur1: authz compare.
     // bn-1752: macros record|stop|create.

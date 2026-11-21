@@ -898,7 +898,8 @@ pub fn start(
         }
     }
     sessions.declare(declared);
-    // bn-4rt6: `[sessions] default` goes to `Sessions::set_default` here.
+    // bn-17hn: `[sessions] default` goes to `Sessions::set_default` here.
+    sessions.set_default(registry::declared_default(declared));
     sessions.persist_with(Arc::new(WriterPersist::new(
         capture.clone(),
         project.config_path(),

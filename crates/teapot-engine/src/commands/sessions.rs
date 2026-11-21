@@ -92,7 +92,7 @@ const NONE_WORD: &str = "none";
 
 /// A context that can write sessions: through the engine's store writer, or
 /// directly under the engine lock.
-trait SessionHost: ProjectCtx {
+pub(super) trait SessionHost: ProjectCtx {
     /// "Now", for the times a session carries.
     fn clock(&self) -> SharedClock {
         SystemClock::shared()
@@ -186,11 +186,11 @@ fn config_error(error: &ConfigError) -> CommandError {
     }
 }
 
-fn session_error(error: &SessionError) -> CommandError {
+pub(super) fn session_error(error: &SessionError) -> CommandError {
     CommandError::usage("invalid-session", error.to_string())
 }
 
-fn store_error(error: &SessionStoreError) -> CommandError {
+pub(super) fn store_error(error: &SessionStoreError) -> CommandError {
     match error {
         SessionStoreError::Exists(name) => {
             CommandError::usage("session-exists", format!("session {name} exists already"))
@@ -208,7 +208,7 @@ fn store_error(error: &SessionStoreError) -> CommandError {
     }
 }
 
-fn no_such_session(name: &str) -> CommandError {
+pub(super) fn no_such_session(name: &str) -> CommandError {
     CommandError::usage(
         "no-such-session",
         format!("there is no session named {name}"),
@@ -234,27 +234,27 @@ fn no_origin_for_values(name: &str, what: &str, fix: String) -> CommandError {
 
 // ---- Reading and writing the project ------------------------------------------------
 
-fn load_config(ctx: &impl ProjectCtx) -> Result<Config, CommandError> {
+pub(super) fn load_config(ctx: &impl ProjectCtx) -> Result<Config, CommandError> {
     let path = existing(ctx)?.config_path();
     Config::load_with(&path, SECTIONS).map_err(|e| config_error(&e))
 }
 
-fn declared(config: &Config) -> Result<Sessions, CommandError> {
+pub(super) fn declared(config: &Config) -> Result<Sessions, CommandError> {
     config.section::<Sessions>().map_err(|e| config_error(&e))
 }
 
-fn save_config(config: &mut Config, sessions: &Sessions) -> Result<(), CommandError> {
+pub(super) fn save_config(config: &mut Config, sessions: &Sessions) -> Result<(), CommandError> {
     config.set_section(sessions).map_err(|e| config_error(&e))?;
     config.validate().map_err(|e| config_error(&e))?;
     config.save().map_err(|e| config_error(&e))
 }
 
-fn reader(ctx: &impl ProjectCtx) -> Result<Connection, CommandError> {
+pub(super) fn reader(ctx: &impl ProjectCtx) -> Result<Connection, CommandError> {
     let dir = existing(ctx)?;
     open::open_read(&dir).map_err(|e| open_error(&e))
 }
 
-fn session_name(raw: &str) -> Result<SessionName, CommandError> {
+pub(super) fn session_name(raw: &str) -> Result<SessionName, CommandError> {
     SessionName::new(raw).map_err(|e| {
         CommandError::usage("bad-session-name", e.to_string()).with_fix("teapot sessions list")
     })
@@ -296,7 +296,7 @@ fn with_declared(mut session: Session, sessions: &Sessions) -> Result<Session, C
     Ok(session)
 }
 
-fn load_session(
+pub(super) fn load_session(
     conn: &Connection,
     name: &SessionName,
     sessions: &Sessions,
@@ -307,7 +307,7 @@ fn load_session(
     with_declared(session, sessions)
 }
 
-fn sends(session: &Session) -> &'static str {
+pub(super) fn sends(session: &Session) -> &'static str {
     if session.origins().is_empty() {
         COOKIES_ONLY
     } else {
@@ -315,7 +315,7 @@ fn sends(session: &Session) -> &'static str {
     }
 }
 
-fn origin_texts(session: &Session) -> Vec<String> {
+pub(super) fn origin_texts(session: &Session) -> Vec<String> {
     session.origins().iter().map(ToString::to_string).collect()
 }
 

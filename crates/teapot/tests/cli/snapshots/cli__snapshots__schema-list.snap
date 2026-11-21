@@ -766,6 +766,14 @@ expression: pretty(&listing)
       "summary": "Remove a session and its secrets"
     },
     {
+      "command": "sessions capture",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "sessions.capture",
+      "streaming": false,
+      "summary": "Capture a login as a session and its login macro"
+    },
+    {
       "command": "macros list",
       "destructive": 1,
       "effect": "read-only",

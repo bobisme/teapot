@@ -576,7 +576,14 @@ pub const TOPICS: &[Topic] = &[
                 "teapot flows list 'method:post'",
             ),
             // bn-17hn: sessions capture.
-
+            step(
+                "See what capturing that login would store: the cookies it set, its password as a session secret, a login macro of references",
+                "teapot sessions capture alice --from @last --dry-run",
+            ),
+            step(
+                "Or capture the next login you make through the proxy (needs a running engine)",
+                "teapot sessions capture alice --wait --timeout 300",
+            ),
             // bn-4rt6: sessions create|list|show|use|remove.
             step(
                 "Store the login as a session: the value comes from a file, and its headers go only to the origin named",

@@ -2,18 +2,19 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: help
 ---
-create, list, remove, set, show, use
+capture, create, list, remove, set, show, use
 
 Usage: teapot sessions [OPTIONS] <COMMAND>
 
 Commands:
-  create  Create a session: a named identity to send requests as
-  list    List the sessions
-  remove  Remove a session and its secrets
-  set     Change a session's origins, login or rule
-  show    Show one session
-  use     Set the project's default session
-  help    Print this message or the help of the given subcommand(s)
+  capture  Capture a login as a session and its login macro
+  create   Create a session: a named identity to send requests as
+  list     List the sessions
+  remove   Remove a session and its secrets
+  set      Change a session's origins, login or rule
+  show     Show one session
+  use      Set the project's default session
+  help     Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help

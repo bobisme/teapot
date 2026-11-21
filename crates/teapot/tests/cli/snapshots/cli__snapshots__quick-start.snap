@@ -107,6 +107,7 @@ Commands:
   teapot scripts run             Run a Lua file once in the running engine and print what it returns
   teapot scripts trust           Trust project scripts at their current digest
   teapot scripts untrust         Withdraw the trust of project scripts
+  teapot sessions capture        Capture a login as a session and its login macro
   teapot sessions create         Create a session: a named identity to send requests as
   teapot sessions list           List the sessions
   teapot sessions remove         Remove a session and its secrets

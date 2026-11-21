@@ -1,1 +1,874 @@
 //! CLI tests of `sessions capture`. Owner: bn-17hn (M4, notes/m4-layout.md).
+//!
+//! A real engine relays the testbed's two-step login (a page with a
+//! single-use `csrf_token`, then the POST); `capture --from` turns it into
+//! a session and a two-step login macro with no engine running, and
+//! `capture --wait` takes the next login an engine sees. The marker test
+//! looks for the password, the session cookie, the CSRF tokens and a user
+//! name stored as a secret in every output and every file the command
+//! writes. The replay criterion goes through the real engine: the session
+//! captured offline, used as the project default, opens the account page
+//! on a `flows replay` of the anonymous request.
+
+use std::fmt::Write as _;
+use std::fs;
+use std::io::{Read as _, Write as _};
+use std::net::{SocketAddr, TcpStream};
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use teapot_core::cookie::CookieRequest;
+use teapot_core::session::SessionName;
+use teapot_store::project::ProjectDir;
+
+use crate::exit_codes::{code, stderr, stdout};
+
+/// A hang guard, not a performance bound.
+const GUARD: Duration = Duration::from_secs(45);
+
+const PASSWORD: &str = "alice-pass-1";
+
+struct World {
+    tmp: tempfile::TempDir,
+}
+
+impl World {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        for dir in ["bin", "run", "p"] {
+            fs::create_dir(tmp.path().join(dir)).expect("dir");
+        }
+        fs::set_permissions(tmp.path().join("run"), fs::Permissions::from_mode(0o700))
+            .expect("chmod");
+        let store = tmp.path().join("p/.teapot");
+        fs::create_dir_all(&store).expect("store dir");
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).expect("chmod");
+        fs::write(store.join("config.toml"), "").expect("config");
+        Self { tmp }
+    }
+
+    fn project(&self) -> PathBuf {
+        self.tmp.path().join("p")
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let root = self.tmp.path();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_teapot"));
+        cmd.args(args)
+            .arg("--project")
+            .arg(self.project())
+            .env("HOME", root)
+            .env("PATH", root.join("bin"))
+            .env("XDG_RUNTIME_DIR", root.join("run"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("TEAPOT_PASS")
+            .env_remove("TEAPOT_FORMAT")
+            .env_remove("TEAPOT_PLAYPEN")
+            .env_remove("TEAPOT_ENFORCED")
+            .env_remove("TEAPOT_DETACHED")
+            .env("NO_COLOR", "1")
+            .current_dir(root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().expect("teapot runs")
+    }
+
+    /// `args --json` with exit `want`: the envelope (on stdout or stderr).
+    fn json(&self, args: &[&str], want: i32) -> (Value, String) {
+        let mut all = args.to_vec();
+        all.push("--json");
+        let out = self.run(&all);
+        assert_eq!(
+            code(&out),
+            want,
+            "{args:?}: {}{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let text = if want == 0 {
+            stdout(&out)
+        } else {
+            stderr(&out)
+        };
+        let last = text
+            .lines()
+            .rev()
+            .find(|l| l.starts_with('{'))
+            .unwrap_or_else(|| panic!("no json: {text}"));
+        let value: Value = serde_json::from_str(last).unwrap_or_else(|e| panic!("{e}: {text}"));
+        if args.first() == Some(&"sessions") && args.get(1) == Some(&"capture") {
+            check_schema(want, &value);
+        }
+        (value, format!("{}{}", stdout(&out), stderr(&out)))
+    }
+
+    /// `args` as text with exit `want`: everything printed.
+    fn text(&self, args: &[&str], want: i32) -> String {
+        let out = self.run(args);
+        assert_eq!(
+            code(&out),
+            want,
+            "{args:?}: {}{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        format!("{}{}", stdout(&out), stderr(&out))
+    }
+
+    fn start(&self) -> Value {
+        let (v, _) = self.json(
+            &["proxy", "start", "--detach", "--listen", "127.0.0.1:0"],
+            0,
+        );
+        assert_eq!(v["proxy"]["state"], "running", "{v:#}");
+        v["proxy"]["engine"].clone()
+    }
+
+    fn stop(&self, engine: &Value) {
+        self.json(&["proxy", "stop"], 0);
+        let pid = engine["pid"].as_u64().expect("pid");
+        wait_for("the engine to exit", || {
+            !Path::new(&format!("/proc/{pid}")).exists()
+        });
+    }
+
+    fn flow_count(&self) -> usize {
+        let (v, _) = self.json(&["flows", "list"], 0);
+        let rows = v["flows"].as_array().expect("rows");
+        if rows.iter().any(|r| r["state"] == "live") {
+            0
+        } else {
+            rows.len()
+        }
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        // After a failed assertion: do not leave an engine behind.
+        let _ = self.command(&["proxy", "stop", "--timeout", "10"]).output();
+    }
+}
+
+/// The real output of `sessions capture` against its published schema (the
+/// snapshot lab has no login flow: snapshots.rs lists it in
+/// `STRUCTURAL_ONLY` and points here).
+fn check_schema(exit: i32, value: &Value) {
+    let infos = teapot_api::commands::all().expect("declarations");
+    let info = infos
+        .iter()
+        .find(|i| i.name() == "sessions.capture")
+        .expect("sessions.capture");
+    let schema = if exit == 0 {
+        info.schema().result.clone()
+    } else {
+        teapot_api::registry::error_schema()
+    };
+    let errors = crate::json_schema::check(&schema, value);
+    assert!(errors.is_empty(), "{errors:#?}\n{value}");
+}
+
+/// A printed command without the `--project <dir>` the CLI adds to it.
+fn bare(value: &Value) -> String {
+    let text = value.as_str().unwrap_or_default();
+    text.split(" --project ").next().unwrap_or(text).to_owned()
+}
+
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let began = Instant::now();
+    while !done() {
+        assert!(began.elapsed() < GUARD, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// One request to `to` (through the proxy when `proxy` is given); the
+/// whole answer.
+fn send(
+    proxy: Option<&str>,
+    to: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> String {
+    let (connect, target) = proxy.map_or_else(
+        || (to.to_string(), path.to_owned()),
+        |listener| (listener.to_owned(), format!("http://{to}{path}")),
+    );
+    let mut stream = TcpStream::connect(connect).expect("connect");
+    stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+    let mut head = format!("{method} {target} HTTP/1.1\r\nhost: {to}\r\nconnection: close\r\n");
+    for (n, v) in headers {
+        let _ = write!(head, "{n}: {v}\r\n");
+    }
+    if !body.is_empty() || method == "POST" {
+        let _ = write!(head, "content-length: {}\r\n", body.len());
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).expect("write");
+    stream.write_all(body.as_bytes()).expect("write body");
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply).expect("read");
+    String::from_utf8_lossy(&reply).into_owned()
+}
+
+/// The text after `start` up to `end`.
+fn between<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
+    let at = text
+        .find(start)
+        .unwrap_or_else(|| panic!("{start} in {text}"))
+        + start.len();
+    let rest = &text[at..];
+    &rest[..rest.find(end).unwrap_or(rest.len())]
+}
+
+/// The testbed's login through the proxy: the page, then the POST. The
+/// CSRF token and the session cookie's value.
+fn log_in(listener: &str, testbed: SocketAddr, user: &str, password: &str) -> (String, String) {
+    let page = send(
+        Some(listener),
+        testbed,
+        "GET",
+        "/app/login?next=/app/account",
+        &[],
+        "",
+    );
+    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    let csrf = between(&page, "name=\"csrf_token\" value=\"", "\"").to_owned();
+    let form =
+        format!("csrf_token={csrf}&next=%2Fapp%2Faccount&username={user}&password={password}");
+    let answer = send(
+        Some(listener),
+        testbed,
+        "POST",
+        "/app/login",
+        &[("content-type", "application/x-www-form-urlencoded")],
+        &form,
+    );
+    assert!(answer.starts_with("HTTP/1.1 302"), "{answer}");
+    let sid = between(&answer.to_ascii_lowercase(), "set-cookie: sid=", ";").to_owned();
+    (csrf, sid)
+}
+
+/// The session's `Cookie` header for `http://<to><path>`, from its stored
+/// jar.
+fn jar_cookie(root: &Path, session: &str, to: SocketAddr, path: &str) -> Option<String> {
+    let conn = teapot_store::open::open_read(&ProjectDir::new(root)).expect("open");
+    let name = SessionName::new(session).expect("name");
+    let mut stored = teapot_store::sessions::load(&conn, &name)
+        .expect("load")
+        .expect("the session");
+    let request =
+        CookieRequest::new("http", to.to_string().as_bytes(), path.as_bytes()).expect("request");
+    stored
+        .jar
+        .cookie_header_for(&request, time::OffsetDateTime::now_utc())
+        .map(|s| s.expose_secret().to_owned())
+}
+
+/// Every file under `dir`, as text.
+fn files(dir: &Path) -> Vec<(PathBuf, String)> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir).expect("dir").flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            out.extend(files(&path));
+        } else if let Ok(bytes) = fs::read(&path) {
+            out.push((path, String::from_utf8_lossy(&bytes).into_owned()));
+        }
+    }
+    out
+}
+
+fn assert_none_in(what: &str, text: &str, markers: &[&str]) {
+    for m in markers {
+        assert!(!text.contains(m), "{what} holds `{m}`:\n{text}");
+    }
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one login through a real engine, then every check of what the capture wrote"
+)]
+fn capture_from_the_testbed_login_makes_a_session_whose_jar_opens_the_account_page() {
+    let world = World::new();
+    let root = world.project();
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let origin = testbed.http_addr();
+    let engine = world.start();
+    let listener = engine["listener"].as_str().expect("listener").to_owned();
+
+    // Some unrelated traffic first, then the login.
+    let other = send(Some(&listener), origin, "GET", "/hello", &[], "");
+    assert!(other.starts_with("HTTP/1.1 200"), "{other}");
+    let (csrf, sid) = log_in(&listener, origin, "alice", PASSWORD);
+    wait_for("three flows in the store", || world.flow_count() == 3);
+
+    // `flows show` says the login is one, by flow ID; the page is not.
+    let (shown, _) = world.json(&["flows", "show", "3"], 0);
+    let command = shown["flow"]["login"]
+        .as_str()
+        .expect("login seen")
+        .to_owned();
+    assert_eq!(command, "teapot sessions capture flow-3 --from 3 --dry-run");
+    assert!(
+        shown["advice"]
+            .as_array()
+            .expect("advice")
+            .iter()
+            .any(|a| a["type"] == "login-seen" && bare(&a["command"]) == command),
+        "{shown}"
+    );
+    let (page, _) = world.json(&["flows", "show", "2"], 0);
+    assert!(page["flow"].get("login").is_none(), "{page}");
+
+    // `--from` works with no engine.
+    world.stop(&engine);
+    // The command flows show offers runs as printed.
+    let args: Vec<&str> = command.split(' ').skip(1).collect();
+    let (dry, _) = world.json(&args, 0);
+    assert_eq!(dry["capture"]["saved"], false, "{dry}");
+
+    let mut printed = Vec::new();
+    let (made, all) = world.json(&["sessions", "capture", "alice", "--from", "@last"], 0);
+    printed.push(all);
+    let c = &made["capture"];
+    assert_eq!(c["saved"], true, "{made}");
+    assert_eq!(c["flow"], 3);
+    assert_eq!(c["waited"], false);
+    assert_eq!(c["origin"], format!("http://{origin}"));
+    assert_eq!(c["origin_set"], true);
+    assert_eq!(c["sends"], "headers-to-origins");
+    assert_eq!(c["cookies"], serde_json::json!(["sid"]));
+    assert_eq!(c["login"], "login-alice");
+    assert_eq!(c["replays"], "likely", "{made}");
+    assert_eq!(c["gaps"], serde_json::json!([]));
+    assert_eq!(
+        c["recognised"],
+        serde_json::json!(["password-field", "user-and-password", "session-cookie"])
+    );
+    let secrets: Vec<&str> = c["secrets"]
+        .as_array()
+        .expect("secrets")
+        .iter()
+        .map(|s| s["name"].as_str().expect("name"))
+        .collect();
+    assert_eq!(secrets, ["password"]);
+    // The page that handed out the token is an earlier step; /hello is not.
+    let steps: Vec<(u64, &str, &str, bool)> = c["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .map(|s| {
+            (
+                s["flow"].as_u64().expect("flow"),
+                s["method"].as_str().expect("method"),
+                s["path"].as_str().expect("path"),
+                s["state_changing"].as_bool().expect("bool"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            (2, "GET", "/app/login", false),
+            (3, "POST", "/app/login", true)
+        ]
+    );
+    // The output says the origin was set, in JSON and text.
+    assert!(
+        made["advice"]
+            .as_array()
+            .expect("advice")
+            .iter()
+            .any(|a| a["type"] == "origin-set"),
+        "{made}"
+    );
+
+    // The macro reads back through `macros show`, and the login is declared.
+    let (mac, all) = world.json(&["macros", "show", "login-alice"], 0);
+    printed.push(all);
+    assert_eq!(mac["macro"]["step_count"], 2, "{mac}");
+    let file = fs::read_to_string(root.join(".teapot/macros/login-alice.toml")).expect("macro");
+    assert!(file.contains("{{secret:alice.password}}"), "{file}");
+    assert!(file.contains("{{csrf_token}}"), "{file}");
+    assert!(file.contains("css_selector"), "{file}");
+    let config = fs::read_to_string(root.join(".teapot/config.toml")).expect("config");
+    assert!(config.contains("login = \"login-alice\""), "{config}");
+
+    // An existing session is refused with the fix; --replace updates it.
+    let (refused, all) = world.json(&["sessions", "capture", "alice", "--from", "3"], 1);
+    printed.push(all);
+    assert_eq!(refused["error"]["reason"], "session-exists", "{refused}");
+    assert_eq!(
+        bare(&refused["error"]["fix"]),
+        "teapot sessions capture alice --from 3 --replace"
+    );
+    let again = world.text(
+        &["sessions", "capture", "alice", "--from", "3", "--replace"],
+        0,
+    );
+    assert!(again.contains("replaced"), "{again}");
+    printed.push(again);
+
+    // The user name, when named a secret, is kept out too.
+    let (named, all) = world.json(
+        &[
+            "sessions",
+            "capture",
+            "named",
+            "--from",
+            "3",
+            "--hide-field",
+            "username",
+        ],
+        0,
+    );
+    printed.push(all);
+    assert!(
+        named["capture"]["secrets"]
+            .as_array()
+            .expect("secrets")
+            .iter()
+            .any(|s| s["name"] == "username" && s["why"] == "user"),
+        "{named}"
+    );
+    let named_file =
+        fs::read_to_string(root.join(".teapot/macros/login-named.toml")).expect("macro");
+    assert!(!named_file.contains("username=alice"), "{named_file}");
+    assert!(
+        named_file.contains("{{secret:named.username}}"),
+        "{named_file}"
+    );
+
+    // Text output of a dry run, and the refusals that sit next to values.
+    printed.push(world.text(
+        &["sessions", "capture", "zed", "--from", "3", "--dry-run"],
+        0,
+    ));
+    printed.push(world.text(&["sessions", "capture", "zed", "--from", "2"], 1));
+    printed.push(world.text(&["sessions", "show", "alice"], 0));
+    printed.push(world.text(&["macros", "show", "login-alice"], 0));
+
+    // No value in any output or any file the command writes (the database
+    // holds them on purpose, outside .teapot's text files).
+    let markers = [PASSWORD, sid.as_str(), csrf.as_str()];
+    for (i, out) in printed.iter().enumerate() {
+        assert_none_in(&format!("output {i}"), out, &markers);
+    }
+    for (path, text) in files(&root.join(".teapot")) {
+        let name = path.to_string_lossy();
+        if name.ends_with(".toml") {
+            assert_none_in(&name, &text, &markers);
+        }
+    }
+    assert_none_in("login-named", &named_file, &["alice"]);
+    let conn = teapot_store::open::open_read(&ProjectDir::new(&root)).expect("open");
+    let rows = teapot_store::audit::recent(&conn, 100).expect("rows");
+    let captures = rows
+        .iter()
+        .filter(|r| r.command == "sessions.capture")
+        .count();
+    assert!(captures >= 3, "audited: {rows:?}");
+    for row in &rows {
+        assert_none_in("an audit row", &format!("{row:?}"), &markers);
+    }
+    drop(conn);
+    testbed.shutdown();
+}
+
+/// `flows replay <id> --json` through the running engine: the new flow's
+/// status and response body, from `flows show`.
+fn replayed(world: &World, flow: &str) -> (u64, String) {
+    let (sent, _) = world.json(&["flows", "replay", flow], 0);
+    let id = sent["flow"]["flows"][0]["id"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("a replayed flow: {sent}"));
+    let (shown, _) = world.json(&["flows", "show", &id.to_string()], 0);
+    let status = shown["flow"]["status"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("a status: {shown}"));
+    let body = shown["flow"]["response_body"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    (status, body)
+}
+
+/// Criterion (a) through the real sender: a session captured offline from
+/// the testbed login, used as the project default, opens the account page
+/// on a replay of the anonymous request; the same replay as `anon` is
+/// logged out.
+#[test]
+fn a_captured_session_replayed_through_the_engine_opens_the_account_page() {
+    let world = World::new();
+    let root = world.project();
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let origin = testbed.http_addr();
+
+    // An anonymous visit to the account page, then the login.
+    let engine = world.start();
+    let listener = engine["listener"].as_str().expect("listener").to_owned();
+    let anonymous = send(Some(&listener), origin, "GET", "/app/account", &[], "");
+    assert!(anonymous.starts_with("HTTP/1.1 302"), "{anonymous}");
+    log_in(&listener, origin, "alice", PASSWORD);
+    wait_for("three flows in the store", || world.flow_count() == 3);
+    world.stop(&engine);
+
+    // The capture runs offline; the engine starts after it, so it reads the
+    // session fresh.
+    let (made, _) = world.json(&["sessions", "capture", "alice", "--from", "3"], 0);
+    assert_eq!(made["capture"]["saved"], true, "{made}");
+    let cookie = jar_cookie(&root, "alice", origin, "/app/account").expect("a jar cookie");
+    assert!(cookie.starts_with("sid="), "a session cookie");
+    world.json(&["sessions", "use", "alice"], 0);
+    world.json(&["scope", "add", "127.0.0.1"], 0);
+
+    // bn-2ife: --session alice on the replay, in place of the default.
+    let engine = world.start();
+    let (status, body) = replayed(&world, "1");
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("Signed in as alice"), "{body}");
+    world.stop(&engine);
+
+    // bn-2ife: --session anon on the replay, in place of the default.
+    world.json(&["sessions", "use", "anon"], 0);
+    let engine = world.start();
+    let (status, body) = replayed(&world, "1");
+    assert_eq!(status, 302, "{body}");
+    assert!(!body.contains("Signed in as alice"), "{body}");
+    world.stop(&engine);
+    testbed.shutdown();
+}
+
+/// `sessions capture <name> --wait --json` started in the background.
+fn spawn_wait(world: &World, name: &str, timeout: &str) -> Child {
+    world
+        .command(&[
+            "sessions",
+            "capture",
+            name,
+            "--wait",
+            "--timeout",
+            timeout,
+            "--json",
+        ])
+        .spawn()
+        .expect("teapot runs")
+}
+
+#[test]
+fn wait_takes_the_first_login_after_it_started_and_times_out_with_a_reason() {
+    let world = World::new();
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let origin = testbed.http_addr();
+    let engine = world.start();
+    let listener = engine["listener"].as_str().expect("listener").to_owned();
+
+    // A login before the command started is not taken.
+    log_in(&listener, origin, "bob", "bob-pass-1");
+    wait_for("two flows in the store", || world.flow_count() == 2);
+    let mut child = spawn_wait(&world, "waited", "40");
+    // Log in until the command has seen one (it cannot say when it is
+    // watching, so each round is a new login).
+    let began = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("child") {
+            break status;
+        }
+        assert!(began.elapsed() < GUARD, "the wait did not end");
+        log_in(&listener, origin, "alice", PASSWORD);
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let mut out = String::new();
+    child
+        .stdout
+        .take()
+        .expect("stdout")
+        .read_to_string(&mut out)
+        .expect("read");
+    assert!(status.success(), "{out}");
+    let v: Value = serde_json::from_str(out.trim()).unwrap_or_else(|e| panic!("{e}: {out}"));
+    check_schema(0, &v);
+    let c = &v["capture"];
+    assert_eq!(c["waited"], true, "{v}");
+    assert!(c["flow"].as_u64().expect("flow") > 2, "{v}");
+    assert!(
+        v["advice"]
+            .as_array()
+            .expect("advice")
+            .iter()
+            .any(|a| a["type"] == "login-taken"),
+        "{v}"
+    );
+    assert_none_in("the wait's output", &out, &[PASSWORD]);
+
+    // No login in time: exit 2, with the reason and the fix.
+    let (timed_out, _) = world.json(
+        &["sessions", "capture", "nobody", "--wait", "--timeout", "1"],
+        2,
+    );
+    assert_eq!(
+        timed_out["error"]["reason"], "capture-timed-out",
+        "{timed_out}"
+    );
+    assert_eq!(
+        bare(&timed_out["error"]["fix"]),
+        "teapot sessions capture nobody --wait --timeout 2"
+    );
+    world.stop(&engine);
+    testbed.shutdown();
+
+    // With no engine, --wait is a system error that says how to start one.
+    let (offline, _) = world.json(&["sessions", "capture", "nobody", "--wait"], 2);
+    assert_eq!(
+        offline["error"]["reason"], "engine-not-running",
+        "{offline}"
+    );
+}
+
+/// A stored login whose field and cookie names hold terminal controls.
+fn hostile_login() -> teapot_core::flow::Flow {
+    use teapot_core::flow::{
+        Annotations, ConnectionFacts, Destination, Flow, FlowId, FlowState, Headers, HttpVersion,
+        Origin, Provenance, Request, RequestLine, Response, Scheme, StatusLine, Timing, WireBytes,
+    };
+    let at = time::macros::datetime!(2026-11-21 10:00:00 UTC);
+    let mut request_headers = Headers::new();
+    request_headers.push(b"host".to_vec(), b"app.example.test".to_vec());
+    request_headers.push(
+        b"content-type".to_vec(),
+        b"application/x-www-form-urlencoded".to_vec(),
+    );
+    let mut response_headers = Headers::new();
+    response_headers.push(
+        b"set-cookie".to_vec(),
+        b"sid=sess-hostile-1; Path=/".to_vec(),
+    );
+    Flow {
+        id: FlowId(0),
+        state: FlowState::Complete,
+        origin: Origin::Proxy,
+        parent: None,
+        provenance: Provenance::Originated,
+        destination: Some(Destination {
+            scheme: Scheme::Http,
+            host: "app.example.test".to_owned(),
+            port: 80,
+        }),
+        connection: ConnectionFacts::default(),
+        request: Request {
+            // In the query: the test store keeps no request body.
+            line: Some(RequestLine {
+                method: WireBytes(b"GET".to_vec()),
+                target: WireBytes(
+                    b"/login?user%1B%5D0%3Bpwned%07=alice&pass%1B%5B2Jword=pw-hostile-9".to_vec(),
+                ),
+                version: HttpVersion::Http11,
+            }),
+            headers: request_headers,
+            body: None,
+            trailers: None,
+            raw_head: WireBytes::default(),
+            anomalies: Vec::new(),
+            timing: Timing::starting(at),
+        },
+        request_sent: None,
+        response: Some(Response {
+            line: Some(StatusLine {
+                version: HttpVersion::Http11,
+                status: 302,
+                reason: WireBytes(b"Found".to_vec()),
+            }),
+            headers: response_headers,
+            body: None,
+            trailers: None,
+            raw_head: WireBytes::default(),
+            anomalies: Vec::new(),
+            timing: Timing::starting(at),
+        }),
+        response_sent: None,
+        tunnel: None,
+        websocket: None,
+        error: None,
+        annotations: Annotations::default(),
+    }
+}
+
+#[test]
+fn captured_field_names_are_escaped_in_text_and_intact_in_json() {
+    let (_tmp, root) = crate::flows::store_flows(&[hostile_login()]);
+    let run = |args: &[&str], format: &str| {
+        Command::new(env!("CARGO_BIN_EXE_teapot"))
+            .args(args)
+            .arg("--project")
+            .arg(&root)
+            .args(["--format", format])
+            .env("HOME", &root)
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("TEAPOT_FORMAT")
+            .env("TERM", "xterm")
+            .env("NO_COLOR", "1")
+            .current_dir(&root)
+            .stdin(Stdio::null())
+            .output()
+            .expect("teapot runs")
+    };
+    let args = ["sessions", "capture", "h", "--from", "1", "--dry-run"];
+    for format in ["text", "pretty"] {
+        let out = run(&args, format);
+        assert_eq!(code(&out), 0, "{format}: {}{}", stdout(&out), stderr(&out));
+        let text = format!("{}{}", stdout(&out), stderr(&out));
+        for (i, c) in text.char_indices() {
+            assert!(
+                !(c.is_control() && c != '\n'),
+                "{format}: control {c:?} at {i} in {text:?}"
+            );
+        }
+        assert_none_in(format, &text, &["pw-hostile-9", "sess-hostile-1"]);
+    }
+    let out = run(&args, "json");
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let v: Value = serde_json::from_str(stdout(&out).trim()).expect("json");
+    check_schema(0, &v);
+    let fields: Vec<&str> = v["capture"]["secrets"]
+        .as_array()
+        .expect("secrets")
+        .iter()
+        .map(|s| s["field"].as_str().expect("field"))
+        .collect();
+    assert_eq!(fields, ["pass\u{1b}[2Jword"], "{v}");
+    assert_none_in("json", &stdout(&out), &["pw-hostile-9", "sess-hostile-1"]);
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one recorded project, then each refusal and the unexplained-value result on it"
+)]
+fn refusals_name_the_fix_and_never_widen_an_origin() {
+    let world = World::new();
+    let root = world.project();
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let origin = testbed.http_addr();
+    let engine = world.start();
+    let listener = engine["listener"].as_str().expect("listener").to_owned();
+    log_in(&listener, origin, "alice", PASSWORD);
+    // A login whose token no page handed out (the testbed refuses it).
+    let stale = send(
+        Some(&listener),
+        origin,
+        "POST",
+        "/app/login",
+        &[("content-type", "application/x-www-form-urlencoded")],
+        "csrf_token=csrf-9999-made-up&username=alice&password=alice-pass-1",
+    );
+    assert!(stale.starts_with("HTTP/1.1 403"), "{stale}");
+    wait_for("three flows in the store", || world.flow_count() == 3);
+    world.stop(&engine);
+    testbed.shutdown();
+
+    // A value nothing explains: the capture succeeds and says, by place,
+    // that the macro will probably not replay, and how to check it.
+    let (gap, all) = world.json(&["sessions", "capture", "gap", "--from", "3"], 0);
+    assert_eq!(gap["capture"]["replays"], "unlikely", "{gap}");
+    let g = &gap["capture"]["gaps"][0];
+    assert_eq!(
+        (&g["step"], &g["location"], &g["name"], &g["why"]),
+        (
+            &serde_json::json!(1),
+            &serde_json::json!("form"),
+            &serde_json::json!("csrf_token"),
+            &serde_json::json!("not-found")
+        ),
+        "{gap}"
+    );
+    let warned = gap["advice"]
+        .as_array()
+        .expect("advice")
+        .iter()
+        .find(|a| a["type"] == "will-not-replay")
+        .unwrap_or_else(|| panic!("{gap}"));
+    let check = bare(&warned["command"]);
+    assert_eq!(check, "teapot macros check login-gap");
+    let checked = world.run(&check.split(' ').skip(1).collect::<Vec<_>>());
+    assert!(
+        matches!(code(&checked), 0 | 3),
+        "{}{}",
+        stdout(&checked),
+        stderr(&checked)
+    );
+    let text = world.text(&["sessions", "capture", "gap2", "--from", "3"], 0);
+    assert!(text.contains("will probably not replay"), "{text}");
+    let file = fs::read_to_string(root.join(".teapot/macros/login-gap.toml")).expect("macro");
+    for out in [&all, &text, &file] {
+        assert_none_in("the gap capture", out, &["csrf-9999-made-up", PASSWORD]);
+    }
+
+    // Neither --from nor --wait, both, and a flow that is not a login.
+    let (neither, _) = world.json(&["sessions", "capture", "a"], 1);
+    assert_eq!(neither["error"]["reason"], "invalid-arguments", "{neither}");
+    let (both, _) = world.json(&["sessions", "capture", "a", "--from", "2", "--wait"], 1);
+    assert_eq!(both["error"]["reason"], "invalid-arguments", "{both}");
+    let (page, _) = world.json(&["sessions", "capture", "a", "--from", "1"], 1);
+    assert_eq!(page["error"]["reason"], "not-a-login", "{page}");
+    assert_eq!(bare(&page["error"]["fix"]), "teapot flows show 1");
+
+    // A session whose origins do not cover the login is not widened.
+    world.text(
+        &[
+            "sessions",
+            "create",
+            "elsewhere",
+            "--origin",
+            "https://other.example.test",
+        ],
+        0,
+    );
+    let (mismatch, _) = world.json(
+        &[
+            "sessions",
+            "capture",
+            "elsewhere",
+            "--from",
+            "2",
+            "--replace",
+        ],
+        1,
+    );
+    assert_eq!(
+        mismatch["error"]["reason"], "session-origin-mismatch",
+        "{mismatch}"
+    );
+    assert_eq!(
+        bare(&mismatch["error"]["fix"]),
+        format!("teapot sessions set elsewhere --add-origin http://{origin}")
+    );
+    assert!(!root.join(".teapot/macros/login-elsewhere.toml").exists());
+
+    // A macro of that name already there is refused too.
+    fs::create_dir_all(root.join(".teapot/macros")).expect("dir");
+    fs::write(
+        root.join(".teapot/macros/login-held.toml"),
+        "format = 1\n\n[[steps]]\nstate_changing = false\n\n[steps.request]\nmethod = \"GET\"\nurl = \"http://127.0.0.1:1/\"\n",
+    )
+    .expect("macro");
+    let (held, _) = world.json(&["sessions", "capture", "held", "--from", "2"], 1);
+    assert_eq!(held["error"]["reason"], "macro-exists", "{held}");
+    assert_eq!(
+        bare(&held["error"]["fix"]),
+        "teapot sessions capture held --from 2 --replace"
+    );
+}

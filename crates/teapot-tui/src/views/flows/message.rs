@@ -440,7 +440,12 @@ impl MessagePane {
             return;
         };
         let mut top = content;
-        if let Some(line) = self.form_line(prepared) {
+        // bn-17hn: a flow that looks like a login says how to capture it.
+        let login = self.login_line(prepared);
+        for line in self.form_line(prepared).into_iter().chain(login) {
+            if top.height == 0 {
+                break;
+            }
             surface.line(top.row(0), &line);
             top = Rect::new(
                 top.x,
@@ -493,6 +498,19 @@ impl MessagePane {
         spans.push(Span::role(format!("[{now}]"), Role::Accent));
         spans.push(Span::role(format!("  u: {other}"), Role::Muted));
         Some(Line::from_spans(spans))
+    }
+
+    /// bn-17hn: on the request tab, the line that says the flow looks like a
+    /// login, and the command that shows what capturing it would store.
+    fn login_line(&self, prepared: &Prepared) -> Option<Line<'static>> {
+        if self.tab != Tab::Request {
+            return None;
+        }
+        let command = prepared.detail.login.as_ref()?;
+        Some(Line::from_spans(vec![
+            Span::role("login seen · ", Role::Accent),
+            Span::role(command.clone(), Role::Muted),
+        ]))
     }
 
     fn draw_content(&self, surface: &mut Surface<'_, '_>, area: Rect, prepared: &Prepared) {
@@ -930,5 +948,28 @@ mod tests {
             .collect();
         assert_eq!(texts, ["abcd", "ef界", "界g"]);
         assert_eq!(wrap(vec![(Vec::new(), None)], 4).len(), 1);
+    }
+
+    // bn-17hn: a login flow says how to capture it, on the request tab.
+    #[test]
+    fn a_login_flow_shows_its_capture_command_on_the_request_tab() {
+        let mut detail: FlowDetail = serde_json::from_value(serde_json::json!({
+            "id": 7, "state": "complete", "origin": "proxy",
+            "started_at": "2026-11-21T10:00:00Z", "tags": [],
+        }))
+        .expect("a detail");
+        let mut pane = MessagePane::default();
+        let plain = prepare(detail.clone());
+        assert!(pane.login_line(&plain).is_none());
+        detail.login = Some("teapot sessions capture flow-7 --from 7 --dry-run".to_owned());
+        let login = prepare(detail);
+        let line = pane.login_line(&login).expect("a login line");
+        let text: String = line.spans.iter().map(|s| s.text.as_ref()).collect();
+        assert_eq!(
+            text,
+            "login seen · teapot sessions capture flow-7 --from 7 --dry-run"
+        );
+        pane.tab = Tab::Response;
+        assert!(pane.login_line(&login).is_none());
     }
 }

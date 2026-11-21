@@ -341,6 +341,13 @@ expression: pretty(schema)
             "minimum": 0,
             "type": "integer"
           },
+          "login": {
+            "description": "bn-17hn: when the flow looks like a login (a password-like field, or\na credential field whose response sets a session cookie or returns a\ntoken), the command that shows what capturing it as a session would\nstore. By flow ID only; no value.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "method": {
             "description": "Request method.",
             "type": [
