@@ -242,6 +242,30 @@ impl Cdp {
         }
     }
 
+    /// The next message from the browser, a reply or an event, waiting at
+    /// most `wait` for one; `None` when none came in that time.
+    ///
+    /// Events that [`Cdp::call`] or [`Cdp::wait_event`] kept aside come
+    /// first. For a caller that runs its own loop and measures its deadlines
+    /// on the engine's clock (the crawl driver, bn-2x2x): `wait` is only how
+    /// long one look blocks.
+    ///
+    /// # Errors
+    ///
+    /// [`CdpError::Closed`] once the browser's end is gone;
+    /// [`CdpError::BadMessage`] for one message that was not JSON (the next
+    /// call reads on) or one over [`MAX_MESSAGE`] (the pipe is then closed).
+    pub fn next_message(&mut self, wait: Duration) -> Result<Option<Value>, CdpError> {
+        if let Some(event) = self.events.pop_front() {
+            return Ok(Some(event));
+        }
+        match self.rx.recv_timeout(wait) {
+            Ok(message) => message.map(Some),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => Err(CdpError::Closed),
+        }
+    }
+
     /// Asks the browser to close (`Browser.close`), without waiting.
     pub fn close_browser(&mut self) {
         let _ = self.send("Browser.close", &json!({}), None);
