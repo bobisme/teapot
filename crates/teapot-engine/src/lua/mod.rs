@@ -45,7 +45,11 @@ pub mod runner;
 pub mod stage;
 pub mod trust;
 
+use std::sync::Arc;
+
 use teapot_lua::Limits;
+use teapot_lua::check::CheckHost;
+use teapot_lua::ops::{Job, JobError, JobId, OpRunner};
 use teapot_store::config::lua::LuaConfig;
 
 /// The engine's Lua host: both states and what the engine keeps about them.
@@ -58,6 +62,10 @@ pub struct Lua {
     /// The hook thread and the engine's wait on it (`call.rs`).
     hook: call::HookCaller,
     // bn-1qnr: the check state's handle (`teapot_lua::check`) and the runner (`runner.rs`).
+    /// The check thread (bn-1qnr); `None` when the OS refused the thread.
+    check: Option<CheckHost>,
+    /// What the check state's coroutines wait on (bn-1qnr).
+    runner: Arc<runner::Runner>,
     // bn-3vtc: the loaded set and its generation (`loader.rs`).
     // bn-2o5i: the trust watcher (`trust.rs`).
     // bn-1s43: `--follow` (`follow.rs`).
@@ -80,6 +88,8 @@ impl Lua {
                 call::HookCaller::unavailable(&limits)
             });
         // bn-1qnr: start the check thread.
+        let runner = runner::Runner::new();
+        let check = start_check(limits, Arc::clone(&runner) as Arc<dyn OpRunner>);
         // bn-1gbx: load `script_store` into memory.
         // bn-3vtc: find, trust-check (bn-2o5i) and load the scripts.
         // bn-2o5i: start the trust watcher.
@@ -89,6 +99,8 @@ impl Lua {
             // bn-2zkj.
             hook,
             // bn-1qnr.
+            check,
+            runner,
             // bn-3vtc.
             // bn-2o5i.
             // bn-1s43.
@@ -116,9 +128,58 @@ impl Lua {
         // bn-2nel: run the `stop` hooks in both states.
         // bn-2o5i: stop the trust watcher.
         // bn-1qnr: cancel the jobs, stop and join the check thread.
+        if let Some(check) = &self.check {
+            check.stop();
+        }
+        self.runner.shutdown();
         // bn-2zkj: stop and join the hook thread.
         let stopped = self.hook.stop();
         tracing::debug!(?stopped, "the Lua hook thread");
+    }
+}
+
+impl Lua {
+    /// Starts what needs the finished engine: the check state's runner
+    /// (bn-1qnr). Called once, after the registry (`engine.rs`).
+    pub fn attach(&self, engine: &Arc<crate::engine::EngineCtx>) {
+        self.runner.attach(engine, &engine.tasks.0);
+    }
+
+    /// Queues a job in the check state (bn-6keo, bn-hnd4, bn-3j1u). Its
+    /// `done` is called exactly once, also when it is refused (returned
+    /// here too: the state is stopping, its queue is full, or it never
+    /// started).
+    ///
+    /// # Errors
+    ///
+    /// [`JobError::Unavailable`] when refused.
+    pub fn submit(&self, job: Job) -> Result<(), JobError> {
+        if let Some(check) = &self.check {
+            return check.submit(job);
+        }
+        let error = JobError::Unavailable("the check state did not start".to_owned());
+        (job.done)(Err(error.clone()));
+        Err(error)
+    }
+
+    /// Cancels a job of the check state: its coroutine is dropped, its
+    /// operations' region is cancelled, its `done` gets
+    /// [`JobError::Cancelled`].
+    pub fn cancel_job(&self, job: JobId) {
+        if let Some(check) = &self.check {
+            check.cancel(job);
+        }
+    }
+}
+
+/// Starts the check thread with `t` installed as `require("teapot")`.
+fn start_check(limits: Limits, runner: Arc<dyn OpRunner>) -> Option<CheckHost> {
+    match CheckHost::start(limits, runner, teapot_lua::check::install_module()) {
+        Ok(check) => Some(check),
+        Err(e) => {
+            tracing::error!(error = %e, "the check state did not start");
+            None
+        }
     }
 }
 

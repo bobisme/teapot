@@ -1,18 +1,87 @@
 //! What each yielded operation does in the engine (plan 8.2).
 //!
 //! The runner (`super::runner`) hands each `teapot_lua::ops::OpRequest` to
-//! one function here; one match arm per variant, each owned by the bone of
-//! its file:
+//! [`run`], in a task of the job's own region; one match arm per variant,
+//! each owned by the bone of its file:
 //!
 //! - `HttpSend`: `http.rs` (bn-33ca), through `ctx.replay` only, origin
 //!   `script`.
 //! - `Cmd`: `cmd.rs` (bn-125r), through the registry and its middleware as
 //!   client `script:<name>` (`ClientKind::Lua`), no terminal.
 //! - `FlowsList`, `FlowsGet`: `flows.rs` (bn-2ps4), store reads.
-//! - `Sleep`: the scheduler's own fake op (bn-1qnr), on the engine's clock.
+//! - `Sleep`: the scheduler's own fake op (bn-1qnr), on the runtime's clock
+//!   (virtual under the lab).
+//!
+//! An arm runs inside the job's region: when the job is cancelled, its
+//! awaits are cancelled (a cancelled `sleep` ends early) and whatever it
+//! returns is dropped by the check thread. An arm that admits originated
+//! work does it with `crate::stop::Work::in_job` and the job's id, so
+//! `teapot stop` cuts it too.
 //!
 //! Owner: bn-1qnr (this file and the dispatch). The arms' files: their bones.
 
 pub mod cmd;
 pub mod flows;
 pub mod http;
+
+use asupersync::Cx;
+use teapot_lua::ops::{JobId, OpError, OpRequest, OpResult, OpValue};
+
+use crate::engine::EngineCtx;
+
+/// The reason of an operation that ended because its job was cancelled.
+pub const CANCELLED: &str = "cancelled";
+
+/// Runs one operation of `job`. `engine` is `None` before the runner is
+/// attached to an engine (and in tests that run the runner alone).
+///
+/// # Errors
+///
+/// The operation's [`OpError`]: refused, failed, cancelled with its job
+/// ([`CANCELLED`]), or not available yet.
+pub async fn run(cx: &Cx, engine: Option<&EngineCtx>, job: JobId, request: OpRequest) -> OpResult {
+    tracing::trace!(%job, "check-state operation");
+    let _ = engine;
+    match request {
+        // bn-1qnr: the fake op of the scheduler's tests.
+        OpRequest::Sleep(wait) => {
+            asupersync::time::sleep(cx.now(), wait).await;
+            if cx.is_cancel_requested() {
+                Err(cancelled())
+            } else {
+                Ok(OpValue::Unit)
+            }
+        }
+        // bn-33ca: `OpRequest::HttpSend` (`http.rs`).
+        // bn-125r: `OpRequest::Cmd` (`cmd.rs`).
+        // bn-2ps4: `OpRequest::FlowsList`, `OpRequest::FlowsGet` (`flows.rs`).
+        other => Err(OpError {
+            code: 1,
+            reason: "not-available".to_owned(),
+            message: format!("this operation is not available yet: {}", name(&other)),
+            fix: None,
+        }),
+    }
+}
+
+/// The error of an operation whose job was cancelled.
+#[must_use]
+pub fn cancelled() -> OpError {
+    OpError {
+        code: 1,
+        reason: CANCELLED.to_owned(),
+        message: "the job was cancelled".to_owned(),
+        fix: None,
+    }
+}
+
+const fn name(request: &OpRequest) -> &'static str {
+    match request {
+        OpRequest::HttpSend(_) => "t.http.send",
+        OpRequest::Cmd { .. } => "t.cmd",
+        OpRequest::FlowsList { .. } => "t.flows.list",
+        OpRequest::FlowsGet { .. } => "t.flows.get",
+        OpRequest::Sleep(_) => "sleep",
+        _ => "operation",
+    }
+}
