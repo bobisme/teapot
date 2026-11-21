@@ -199,7 +199,12 @@ impl Drop for Running {
 /// client, `@sel` and the filter followed.
 fn tui(engine: &Running) -> (Simulator<App>, Attachment) {
     let (bridge, feed) = Bridge::new(1_000);
-    let attachment = Attachment::start(engine.endpoint(), feed).expect("attach");
+    let attachment = Attachment::start_with(
+        engine.endpoint(),
+        feed,
+        teapot_tui::views::flows::noise::effective("", true),
+    )
+    .expect("attach");
     let client = SharedClient::new(attachment.command_client());
     let app = App::new(LogBuffer::default())
         .with_keymap(Keymap::defaults(teapot_tui::app::actions::ACTIONS))

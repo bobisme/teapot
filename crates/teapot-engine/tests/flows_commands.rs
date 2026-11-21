@@ -33,12 +33,17 @@ struct Running {
 
 impl Running {
     fn start(root: &Path) -> Self {
+        Self::start_with(root, "")
+    }
+
+    /// As `start`, with more `config.toml` text (bn-2dne: a `[noise]` section).
+    fn start_with(root: &Path, extra: &str) -> Self {
         let project = root.join("p");
         std::fs::create_dir_all(project.join(".teapot")).expect("project dir");
         std::fs::create_dir_all(root.join("run")).expect("run dir");
         std::fs::write(
             project.join(".teapot/config.toml"),
-            "[proxy]\nport = 0\nworkers = 2\n",
+            format!("[proxy]\nport = 0\nworkers = 2\n{extra}"),
         )
         .expect("config");
         let env = Env::new()
@@ -332,6 +337,64 @@ fn tail(
         conn.call("flows.tail", &args, Confirmation::Yes, &mut sink)
     });
     (rx, handle)
+}
+
+/// bn-2dne: `flows tail` with `noise:` terms (what the TUI follows with noise
+/// hidden: `noise:none (<filter>)`). `/status*` is classed telemetry by
+/// `[noise] extra`.
+#[test]
+fn tail_with_a_noise_filter_sends_only_the_flows_of_that_class() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let testbed = Testbed::start().expect("testbed");
+    let origin = testbed.http_addr();
+    let engine = Running::start_with(
+        tmp.path(),
+        "[noise]\nextra = [{ path = \"/status*\", class = \"telemetry\" }]\n",
+    );
+    let (hidden, h1) = tail(
+        &engine,
+        json!({"since": "0", "filter": ["noise:none"]}),
+        None,
+    );
+    let (only, h2) = tail(&engine, json!({"since": "0", "filter": ["is:noise"]}), None);
+    let (both, h3) = tail(
+        &engine,
+        json!({"since": "0", "filter": ["noise:none (path:/hello or path:/status*)"]}),
+        None,
+    );
+    engine.get(origin, "/hello");
+    engine.get(origin, "/status?code=204");
+    engine.get(origin, "/hello");
+    let next = |rx: &Receiver<Value>| rx.recv_timeout(GUARD).expect("a live item");
+    for want in [1, 3] {
+        let item = next(&hidden);
+        assert_eq!(
+            (item["id"].as_u64(), item["path"].as_str()),
+            (Some(want), Some("/hello"))
+        );
+        assert_eq!(item["noise"], "none", "{item}");
+        let item = next(&both);
+        assert_eq!(item["id"], want, "{item}");
+    }
+    let item = next(&only);
+    assert_eq!(
+        (item["id"].as_u64(), item["noise"].as_str()),
+        (Some(2), Some("telemetry"))
+    );
+    engine.stop();
+    for h in [h1, h2, h3] {
+        h.join().expect("tail thread").expect("ended cleanly");
+    }
+    assert!(
+        hidden.try_recv().is_err(),
+        "the noise flow never reached noise:none"
+    );
+    assert!(
+        only.try_recv().is_err(),
+        "the real flows never reached is:noise"
+    );
+    assert!(both.try_recv().is_err());
+    testbed.shutdown();
 }
 
 #[test]

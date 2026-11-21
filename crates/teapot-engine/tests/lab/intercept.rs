@@ -252,6 +252,9 @@ struct Setup {
     /// `config.toml` text: `[intercept]` and, when a case needs them,
     /// `[[rules]]`.
     config: String,
+    /// `[noise] extra` entries: when any, the intercept stage answers
+    /// `noise:` with the engine's classifier over them (bn-2dne).
+    noise: Vec<teapot_core::noise::ExtraSpec>,
 }
 
 impl Setup {
@@ -261,6 +264,7 @@ impl Setup {
             relay: RelayPolicy::Allow,
             scope,
             config: config.to_owned(),
+            noise: Vec::new(),
         }
     }
 
@@ -416,9 +420,20 @@ where
             approvals: &approvals,
         },
     );
+    let stage = if setup.noise.is_empty() {
+        intercept.stage()
+    } else {
+        let noise = teapot_core::noise::NoiseRules::new(&setup.noise, &[]).expect("noise rules");
+        intercept
+            .stage()
+            .with_noise(Arc::new(teapot_engine::noise::EngineNoise::new(
+                noise,
+                gate.scope().clone(),
+            )))
+    };
     let installed_stages = installed::stages(&Installed {
         rules: RulesStage::new(rules, gate.scope().clone()),
-        intercept: intercept.stage(),
+        intercept: stage,
     });
     let ctl = Ctl {
         net: net.clone(),
@@ -1085,6 +1100,58 @@ filter = "host:app.example.test"
     assert_eq!(ran.out.expect("reply").body, "ok");
     assert!(!has_tag(&ran.flows[0], "intercept:app"));
     assert_eq!(intercept_events(&ran.events), []);
+}
+
+// ---- noise in an intercept filter (bn-2dne) -----------------------------------------------
+
+/// `[noise] extra`: the app's `/beacon*` is telemetry.
+fn beacon_is_noise() -> Vec<teapot_core::noise::ExtraSpec> {
+    vec![teapot_core::noise::ExtraSpec {
+        host: None,
+        path: Some("/beacon*".to_owned()),
+        class: teapot_core::noise::NoiseClass::Telemetry,
+    }]
+}
+
+/// Which of `/page` and `/beacon` an intercept rule with `filter` pauses.
+fn paused_by(filter: &str) -> Vec<&'static str> {
+    let config = format!("[[intercept.rules]]\nname = \"n\"\nfilter = \"{filter}\"\n");
+    let mut setup = Setup::unbound(scope(&[APP]), &config);
+    setup.noise = beacon_is_noise();
+    let (ran, _net) = run(21, &setup, |cx, ctl| async move {
+        let mut paused = Vec::new();
+        for (path, name) in [("/page", "/page"), ("/beacon?x=1", "/beacon")] {
+            let mut c = open_and_send(&ctl, &get(path, APP)).await;
+            // The queue lists a held flow within a little virtual time; a
+            // flow that is not held is answered within it.
+            let mut held = false;
+            for _ in 0..200 {
+                if let Some(p) = ctl.queue().list().first().cloned() {
+                    ctl.queue().resume(p.id, Decision::Forward).expect("resume");
+                    held = true;
+                    break;
+                }
+                sleep(cx.now(), Duration::from_millis(5)).await;
+            }
+            if held {
+                paused.push(name);
+            }
+            read_reply(&mut c).await;
+        }
+        paused
+    });
+    ran.out
+}
+
+#[test]
+fn an_intercept_filter_with_noise_terms_matches_the_flows_noise_class() {
+    assert_eq!(paused_by("noise:telemetry"), ["/beacon"]);
+    assert_eq!(paused_by("is:noise"), ["/beacon"]);
+    assert_eq!(paused_by("noise:any"), ["/beacon"]);
+    assert_eq!(paused_by("noise:none"), ["/page"]);
+    assert_eq!(paused_by("not is:noise"), ["/page"]);
+    assert_eq!(paused_by("noise:static"), Vec::<&str>::new());
+    assert_eq!(paused_by("host:app.example.test"), ["/page", "/beacon"]);
 }
 
 // ---- the queue alone ----------------------------------------------------------------------

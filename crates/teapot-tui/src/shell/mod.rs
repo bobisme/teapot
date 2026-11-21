@@ -330,7 +330,8 @@ impl Shell {
             );
         }
         // M3 (notes/m3-layout.md): one call per bone, under its own slot.
-        // bn-2dne: "N hidden (noise)" with the key, in the status line.
+        // bn-2dne: "N hidden (noise)" is drawn by `App::view` right of this line
+        // (`views::flows::noise::draw`), since the count belongs to the app.
         // bn-11e7: the scope offer line (`scope_offer`).
         footer::draw(surface, areas.footer, keys);
     }

@@ -538,6 +538,21 @@ impl Attachment {
     /// The engine cannot be reached, refused the registration, or did not
     /// give a client ID within [`ATTACH_TIMEOUT`].
     pub fn start(endpoint: Endpoint, feed: Feed) -> Result<Self, CommandError> {
+        Self::start_with(endpoint, feed, None)
+    }
+
+    /// As [`Attachment::start`], with the flow stream following `filter`
+    /// from its first load (bn-2dne: the TUI starts with noise hidden
+    /// beneath no filter, `noise:none`, so the first load needs no restart).
+    ///
+    /// # Errors
+    ///
+    /// As [`Attachment::start`].
+    pub fn start_with(
+        endpoint: Endpoint,
+        feed: Feed,
+        filter: Option<String>,
+    ) -> Result<Self, CommandError> {
         let stop = Arc::new(AtomicBool::new(false));
         let plugs = [Arc::new(Plug::default()), Arc::new(Plug::default())];
         let mut threads = Vec::new();
@@ -583,7 +598,7 @@ impl Attachment {
 
         // The flows, under the applied filter.
         let filter = TailFilter {
-            text: Arc::default(),
+            text: Arc::new(Mutex::new(filter.filter(|t| !t.trim().is_empty()))),
             restart: Arc::default(),
             plug: Arc::clone(&plugs[1]),
         };
@@ -767,6 +782,16 @@ fn follow_once(
 ) -> Result<(), CommandError> {
     let (mut conn, handle) = endpoint.dial()?;
     plug.set(handle);
+    // bn-2dne: a filter set before the plug had this connection (the noise
+    // hiding is set at start-up) could not kick it: start over now, so the
+    // store never keeps rows the new filter hides.
+    if snapshot
+        .filter
+        .as_ref()
+        .is_some_and(|f| f.restart.load(Ordering::Relaxed))
+    {
+        return Ok(());
+    }
     // What is stored now, then everything after it. The engine's tail waits
     // for the writer's commits before it replays (bn-hg6e), so a flow that
     // finished just before the connect is not lost and needs no second load.
@@ -820,7 +845,8 @@ impl App {
     /// through `filter` ([`Attachment::tail_filter`]).
     #[must_use]
     pub fn with_tail_filter(mut self, filter: TailFilter) -> Self {
-        filter.set(self.filter().applied().map(|a| a.text));
+        // bn-2dne: with noise hidden beneath the user's filter.
+        filter.set(self.effective_filter());
         self.tail_filter = Some((filter, self.filter().generation()));
         self
     }
@@ -831,12 +857,13 @@ impl App {
     /// every message; it never blocks.
     pub fn follow_filter(&mut self) {
         let generation = self.filter().generation();
-        let applied = self.filter().applied().map(|a| a.text);
-        if let Some((filter, followed)) = &mut self.tail_filter
-            && *followed != generation
-        {
+        // bn-2dne: the stream follows the filter with noise hidden beneath
+        // it; `set` ignores the same text, so a toggle restarts it and
+        // nothing else does.
+        let wanted = self.effective_filter();
+        if let Some((filter, followed)) = &mut self.tail_filter {
             *followed = generation;
-            filter.set(applied);
+            filter.set(wanted);
         }
     }
 

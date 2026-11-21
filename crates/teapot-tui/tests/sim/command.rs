@@ -249,7 +249,12 @@ fn flows_list_with_a_filter_filters_the_flow_table() {
         advice: Vec::new(),
         exit: Exit::Success,
     }));
-    let mut sim = app_with(&client);
+    // Noise hiding (bn-2dne) adds a term; this test is about the line.
+    let mut sim = Simulator::new(
+        App::new(LogBuffer::default())
+            .with_client(client.handle())
+            .with_noise_hidden(false),
+    );
     run_line(&mut sim, "flows list host:api status:5xx");
     let calls = client.calls();
     assert_ne!(calls.len(), 0);

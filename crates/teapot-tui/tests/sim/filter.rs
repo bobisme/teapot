@@ -168,7 +168,9 @@ fn rig(rows: Vec<FlowRow>, capacity: usize) -> Rig {
     feed.commit(rows);
     let app = App::new(LogBuffer::default())
         .with_bridge(bridge)
-        .with_client(SharedClient::new(store.clone()));
+        .with_client(SharedClient::new(store.clone()))
+        // The fake knows no noise terms; bn-2dne's tests cover them.
+        .with_noise_hidden(false);
     let mut sim = Simulator::new(app);
     sim.event(&Event::Dirty);
     Rig { sim, feed, store }
@@ -508,6 +510,7 @@ fn tag_completes_from_the_value_source_asked_again_after_a_dirty() {
     let app = App::new(LogBuffer::default())
         .with_bridge(bridge)
         .with_client(SharedClient::new(store.clone()))
+        .with_noise_hidden(false)
         .with_filter_values(tags.clone());
     let mut sim = Simulator::new(app);
     sim.key(Key::char('f'));

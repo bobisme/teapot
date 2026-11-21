@@ -332,7 +332,12 @@ fn the_flow_stream_follows_the_applied_filter() {
     engine.get(origin, "/drop");
     let before = engine.stored(2);
     let (bridge, feed) = Bridge::new(100);
-    let attached = Attachment::start(engine.endpoint(), feed).expect("attach");
+    let attached = Attachment::start_with(
+        engine.endpoint(),
+        feed,
+        teapot_tui::views::flows::noise::effective("", true),
+    )
+    .expect("attach");
     let app = App::new(LogBuffer::default())
         .with_bridge(bridge)
         .with_client(SharedClient::new(attached.command_client()))
@@ -346,7 +351,11 @@ fn the_flow_stream_follows_the_applied_filter() {
     sim.key(Key::new(KeyCode::Enter));
     let applied = sim.model().filter().applied().expect("applied");
     assert_eq!(applied.text, "path:/keep");
-    assert_eq!(attached.tail_filter().get().as_deref(), Some("path:/keep"));
+    // Noise is hidden beneath the user's filter by default (bn-2dne).
+    assert_eq!(
+        attached.tail_filter().get().as_deref(),
+        Some("noise:none (path:/keep)")
+    );
     until("the view holds only the match", || {
         shown(&mut sim) == [before[0]]
     });
@@ -373,7 +382,7 @@ fn the_flow_stream_follows_the_applied_filter() {
         sim.key(Key::new(KeyCode::Backspace));
     }
     sim.key(Key::new(KeyCode::Enter));
-    assert_eq!(attached.tail_filter().get(), None);
+    assert_eq!(attached.tail_filter().get().as_deref(), Some("noise:none"));
     past_the_late_reload();
     engine.get(origin, "/drop");
     let all = engine.stored(5);
