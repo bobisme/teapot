@@ -738,12 +738,19 @@ impl HookResume {
     }
 
     /// The script and line of the hook that set the change's action.
+    ///
+    /// bn-a8jf: the name is the one the hook thread sent. A call queued
+    /// across a reload runs in the newer set, so `action_by` may index that
+    /// set and not the one planned with; the line is read from the planned
+    /// set only when the hook there is the same script's.
     fn by(&self, change: &FlowChange) -> Option<ScriptRef> {
         let at = change.action_by?;
-        Some(ScriptRef {
-            name: script_name(&self.set, at)?.to_owned(),
-            line: self.set.table.line(at),
-        })
+        let planned = script_name(&self.set, at);
+        let name = change.action_script.as_deref().or(planned)?.to_owned();
+        let line = (planned == Some(name.as_str()))
+            .then(|| self.set.table.line(at))
+            .flatten();
+        Some(ScriptRef { name, line })
     }
 
     fn finish(

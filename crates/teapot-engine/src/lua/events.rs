@@ -32,7 +32,10 @@
 //!   its place. Edits and drops are marked on the flow ([`WS_EDITED_TAG`],
 //!   [`WS_DROPPED_TAG`]); the store keeps the message as it was received.
 //! - `flow_error` is a notification: it is sent without waiting
-//!   (`HookCaller::notify`) and its reply is only counted.
+//!   (`HookCaller::notify`) and its reply is only counted. It is sent for
+//!   an exchange of the HTTP/1 loop only: a `CONNECT` whose tunnel failed
+//!   (an error flow of the connection, before any exchange) is not sent
+//!   (bn-a8jf, `tests/lab/lua_faults.rs`).
 //! - `stop` at engine stop ([`super::Lua::stop`]) gets [`STOP_HOOKS_BOUND`]
 //!   in all, both states at once; past it the states are stopped anyway,
 //!   which ends a hook still running at its next instruction step. A
@@ -717,9 +720,12 @@ impl WsHooks {
             &reply.outcome,
         );
         let (change, mut tags) = outcome_tags(reply.outcome, &names);
+        // bn-a8jf: the name the hook thread sent first (a call queued across
+        // a reload ran in the newer set, which `action_by` then indexes).
         let by = change
-            .action_by
-            .and_then(|at| script_name(&set, at))
+            .action_script
+            .as_deref()
+            .or_else(|| change.action_by.and_then(|at| script_name(&set, at)))
             .or_else(|| names.first().map(String::as_str))
             .unwrap_or("script")
             .to_owned();

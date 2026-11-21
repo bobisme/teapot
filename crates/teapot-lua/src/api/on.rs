@@ -693,12 +693,19 @@ impl Dispatch for ScriptDispatch {
             if let Some(object) = &flow {
                 let now =
                     change_of(object).map_err(|cause| Box::new(HookFailure::new(script, cause)))?;
-                let action_by = if now.action == so_far.action {
-                    so_far.action_by
+                let (action_by, action_script) = if now.action == so_far.action {
+                    (so_far.action_by, so_far.action_script.take())
                 } else {
-                    now.action.as_ref().map(|_| at)
+                    (
+                        now.action.as_ref().map(|_| at),
+                        now.action.as_ref().map(|_| script.to_owned()),
+                    )
                 };
-                so_far = FlowChange { action_by, ..now };
+                so_far = FlowChange {
+                    action_by,
+                    action_script,
+                    ..now
+                };
             }
         }
         so_far.failed = failed;
@@ -1480,6 +1487,8 @@ mod tests {
         let change = loaded.dispatch.run(&lua, call_of(plan)).expect("runs");
         let by = change.action_by.expect("named");
         assert_eq!(by, HookRef { script: 1, hook: 0 });
+        // bn-a8jf: and by name, for a call that ran in a newer set.
+        assert_eq!(change.action_script.as_deref(), Some("dropper"));
         assert_eq!(loaded.table.line(by), Some(3), "the t.on line");
         assert_eq!(change.tags, ["a", "c"]);
     }

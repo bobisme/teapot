@@ -14,6 +14,10 @@ lua-bench:
     cargo test -p teapot-lua --release --locked --test limiter_bench -- --ignored --nocapture
     cargo test -p teapot-engine --release --locked --test lab lua_bench -- --ignored --nocapture --test-threads=1
 
+# The heavy Lua fault cases (bn-a8jf): a 200 MB chunk stuck in the check state's compiler; about 1 GB of RAM.
+lua-faults-slow:
+    cargo test -p teapot-engine --locked --test lab lua_faults -- --ignored
+
 # Build every fuzz target (stable toolchain, no sanitizer) so they cannot rot. Needs cargo-fuzz.
 fuzz-build:
     cd crates/teapot-core && cargo fuzz build -s none --target "$(rustc -vV | sed -n 's/^host: //p')"
