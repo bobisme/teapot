@@ -23,7 +23,9 @@
 //! - **Look.** A three-cell marker column: `*` marked, `●` in scope, `‖`
 //!   intercepted. In-scope rows (the row's `in_scope`, which the engine
 //!   answers with the same test as `in:scope`) have their host in the
-//!   success colour; intercepted rows are drawn in the warning style; a
+//!   success colour; a host the scope suggestion names (not in scope) has
+//!   `◇` in place of `●` and its host in the accent colour, a hint that is
+//!   not scope; intercepted rows are drawn in the warning style; a
 //!   replay shows its parent in the `#` cell (`431↻12`), and a flow from
 //!   another origin (`requests send`, a script) shows it (`432·script`). Statuses are coloured by class. Captured text is drawn
 //!   with control and bidirectional-override characters replaced.
@@ -307,6 +309,8 @@ pub struct FlowTable {
     selected: Option<Selected>,
     follow: bool,
     marked: BTreeSet<u64>,
+    /// Lower-case hosts of the last scope suggestion (bn-11e7).
+    suggested: BTreeSet<String>,
 }
 
 impl Default for FlowTable {
@@ -330,6 +334,7 @@ impl FlowTable {
             selected: None,
             follow: true,
             marked: BTreeSet::new(),
+            suggested: BTreeSet::new(),
         }
     }
 
@@ -682,9 +687,20 @@ impl FlowTable {
         );
     }
 
+    /// Takes the hosts of the last scope suggestion (bn-11e7).
+    pub fn set_suggested(&mut self, hosts: BTreeSet<String>) {
+        self.suggested = hosts;
+    }
+
     fn row<'a>(&self, row: &'a FlowRow, cols: &[(Column, u16)], selected: bool) -> ListRow<'a> {
         let intercepted = row.state == "intercepted";
         let scoped = row.in_scope == Some(true);
+        // bn-11e7: a hint, never scope: its own mark and colour.
+        let suggested = !scoped
+            && row
+                .host
+                .as_deref()
+                .is_some_and(|h| self.suggested.contains(&h.to_ascii_lowercase()));
         let mut style = if intercepted {
             Role::Warning.style()
         } else {
@@ -705,7 +721,13 @@ impl FlowTable {
                             } else {
                                 ' '
                             },
-                            if scoped { '●' } else { ' ' },
+                            if scoped {
+                                '●'
+                            } else if suggested {
+                                '◇'
+                            } else {
+                                ' '
+                            },
                             if intercepted { '‖' } else { ' ' },
                         ]
                         .iter()
@@ -727,7 +749,13 @@ impl FlowTable {
                     Column::Method => (text(&row.method), Role::Text),
                     Column::Host => (
                         text(&row.host),
-                        if scoped { Role::Success } else { Role::Text },
+                        if scoped {
+                            Role::Success
+                        } else if suggested {
+                            Role::Accent
+                        } else {
+                            Role::Text
+                        },
                     ),
                     Column::Path => (text(&row.path), Role::Text),
                     Column::Status => (

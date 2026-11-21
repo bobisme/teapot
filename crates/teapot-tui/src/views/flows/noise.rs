@@ -160,9 +160,15 @@ fn read_file(path: &Path) -> Option<bool> {
 /// Writes the choice atomically (a temporary file, then a rename), mode 0600
 /// like everything in the project directory.
 fn write_file(path: &Path, hide: bool) -> Result<(), String> {
+    write_json(path, &json!({ "hide": hide }))
+}
+
+/// Writes `value` to `path` atomically, mode 0600 (shared with the scope
+/// offer's file, bn-11e7).
+pub(crate) fn write_json(path: &Path, value: &serde_json::Value) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let text = json!({ "hide": hide }).to_string();
+    let text = value.to_string();
     let tmp = path.with_extension("json.tmp");
     let mut file = std::fs::OpenOptions::new()
         .write(true)

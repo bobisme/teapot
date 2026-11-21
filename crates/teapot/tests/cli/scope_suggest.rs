@@ -187,7 +187,15 @@ fn the_sites_origin_is_first_and_the_noise_hosts_are_absent() {
 #[test]
 fn text_and_json_output_are_stable() {
     let (_tmp, root) = browsed();
-    insta::assert_snapshot!("suggest-text", text(&root, &["scope", "suggest"], 0));
+    let plain = text(&root, &["scope", "suggest"], 0);
+    // Rows start with rank, host, sources and flows, then the add command.
+    let first = plain.lines().next().expect("a row");
+    let cells: Vec<&str> = first.split("  ").filter(|c| !c.trim().is_empty()).collect();
+    assert_eq!(cells[0].trim(), "1", "{first}");
+    assert!(cells[1].trim().ends_with("example.test"), "{first}");
+    assert!(cells[2].trim().starts_with('['), "{first}");
+    assert!(cells[4].trim().starts_with("teapot scope add"), "{first}");
+    insta::assert_snapshot!("suggest-text", plain);
     insta::assert_snapshot!(
         "suggest-json",
         text(&root, &["scope", "suggest", "--json"], 0)

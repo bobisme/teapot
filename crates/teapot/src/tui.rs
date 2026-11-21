@@ -424,6 +424,8 @@ fn run_inner(args: &TuiArgs, env: &Env, stderr: &mut dyn Write) -> Result<(), Co
         .with_selection(attachment.selection())
         // bn-2dne: the noise choice is kept per project; before the tail filter.
         .with_noise_file(noise_file)
+        // bn-11e7: the dismissed scope offers are kept per project too.
+        .with_scope_offer_file(dir.store().join(teapot_tui::shell::scope_offer::FILE_NAME))
         .with_tail_filter(attachment.tail_filter());
     app = if reached.engine.is_some() {
         // The engine is ours: quitting asks what to do with it (bn-1cq).

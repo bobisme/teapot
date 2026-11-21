@@ -95,6 +95,11 @@ impl ScopeHandle {
     pub fn rows(&self) -> Vec<ScopeRow> {
         self.lock().rows.clone()
     }
+
+    /// Takes `rows` as the scope (the offer's own `scope.list`, bn-11e7).
+    pub(crate) fn set_rows(&self, rows: Vec<ScopeRow>) {
+        self.lock().rows = rows;
+    }
 }
 
 // ---- the add dialog -----------------------------------------------------------
@@ -159,6 +164,8 @@ pub struct AddDialog {
     choices: Vec<Choice>,
     selected: usize,
     then: Option<Msg>,
+    /// Offers that cannot be accepted, each with the reason (bn-11e7).
+    notes: Vec<String>,
 }
 
 impl std::fmt::Debug for AddDialog {
@@ -171,6 +178,32 @@ impl std::fmt::Debug for AddDialog {
 }
 
 impl AddDialog {
+    /// The dialog of the scope offer (bn-11e7): `choices` are what can be
+    /// added, `notes` the suggestions the pass cannot cover, each with its
+    /// reason and no way to accept it.
+    pub(crate) fn offer(
+        handle: ScopeHandle,
+        choices: Vec<(&str, ScopeEntry)>,
+        notes: Vec<String>,
+    ) -> Self {
+        Self {
+            handle,
+            title: "Add to scope".to_owned(),
+            prompt: if choices.is_empty() {
+                "Nothing suggested can be added to scope".to_owned()
+            } else {
+                "Scope is empty. Add what teapot saw?".to_owned()
+            },
+            choices: choices
+                .into_iter()
+                .map(|(label, entry)| Choice::new(label, entry))
+                .collect(),
+            selected: 0,
+            then: None,
+            notes,
+        }
+    }
+
     /// The commands the dialog offers, in order (for tests).
     #[must_use]
     pub fn commands(&self) -> Vec<String> {
@@ -240,7 +273,7 @@ impl Modal<Msg> for AddDialog {
 
     fn view(&self, surface: &mut Surface<'_, '_>, screen: Rect) {
         let width = 76.min(screen.width.saturating_sub(2)).max(30);
-        let rows = u16::try_from(self.choices.len() * 3).unwrap_or(u16::MAX);
+        let rows = u16::try_from(self.choices.len() * 3 + self.notes.len()).unwrap_or(u16::MAX);
         let height = rows.saturating_add(7).min(screen.height.saturating_sub(2));
         let area = screen.centered(width, height);
         surface.fill(area, Style::new());
@@ -277,6 +310,13 @@ impl Modal<Msg> for AddDialog {
             surface.record_hit(Rect::new(body.x, y, body.width, 2), CHOICE, i);
             y += 3;
         }
+        for note in &self.notes {
+            surface.line(
+                Rect::new(body.x, y, body.width, 1),
+                &Line::from_spans([Span::role(note.as_str(), Role::Error)]),
+            );
+            y += 1;
+        }
         let keys = if self.choices.len() > 1 {
             "Enter adds   1/2 or Up/Down choose   Esc adds nothing"
         } else {
@@ -291,6 +331,10 @@ impl Modal<Msg> for AddDialog {
 
 /// `S`: asks to add the selected flow's origin to scope.
 pub fn add_selected(app: &mut App) -> Cmd<Msg> {
+    // bn-11e7: while the scope offer shows, `S` is its dialog.
+    if let Some(cmd) = crate::shell::scope_offer::open_offer(app) {
+        return cmd;
+    }
     let Some(row) = app.selected_row() else {
         app.toast(
             Level::Info,
@@ -314,12 +358,14 @@ pub fn add_selected(app: &mut App) -> Cmd<Msg> {
                 choices,
                 selected: 0,
                 then: None,
+                notes: Vec::new(),
             };
             app.open(dialog);
         }
         Err(e) => app.toast(Level::Error, &format!("Cannot add `{host}` to scope: {e}")),
     }
-    Cmd::None
+    // bn-11e7: the suggestions are read again when the dialog opens.
+    crate::shell::scope_offer::refresh(app)
 }
 
 /// The refusal dialog "Add <host> to scope and send?".
@@ -340,6 +386,7 @@ pub fn offer_add_and_send(app: &mut App, host: &str, then: Msg) -> Result<(), En
         choices: vec![Choice::new("Add and send", entry)],
         selected: 0,
         then: Some(then),
+        notes: Vec::new(),
     };
     app.open(dialog);
     Ok(())
@@ -388,16 +435,21 @@ fn take_list(app: &App, done: &CommandDone) -> bool {
     let Ok(envelope) = &done.result else {
         return false;
     };
-    let value = match &envelope.value {
-        Value::Object(map) => map.get("scope").cloned().unwrap_or(Value::Null),
-        other => other.clone(),
-    };
-    let Ok(rows) = serde_json::from_value::<Vec<ScopeRow>>(value) else {
+    let Some(rows) = rows_of(&envelope.value) else {
         tracing::warn!("scope.list: the reply is not a list of entries");
         return false;
     };
     app.scope.lock().rows = rows;
     true
+}
+
+/// The entries a `scope.list` reply holds.
+pub(crate) fn rows_of(value: &Value) -> Option<Vec<ScopeRow>> {
+    let value = match value {
+        Value::Object(map) => map.get("scope").cloned().unwrap_or(Value::Null),
+        other => other.clone(),
+    };
+    serde_json::from_value(value).ok()
 }
 
 /// A command this module started has finished (called from
@@ -412,6 +464,9 @@ pub(crate) fn on_done(app: &mut App, done: &CommandDone) -> Cmd<Msg> {
             Cmd::Batch(vec![
                 actions::run_call(app, SYNC, list_call()),
                 then.map_or(Cmd::None, Cmd::Msg),
+                // bn-11e7: scope is not empty any more: no offer, until a
+                // read says otherwise.
+                crate::shell::scope_offer::note_added(app),
             ])
         }
         REMOVED if done.result.is_ok() => actions::run_call(app, SYNC, list_call()),
@@ -560,5 +615,9 @@ impl Modal<Msg> for ScopeList {
 
 /// `s`: lists the scope. The list opens when `scope.list` answers.
 pub fn open(app: &mut App) -> Cmd<Msg> {
-    actions::run_call(app, SHOW, list_call())
+    Cmd::Batch(vec![
+        actions::run_call(app, SHOW, list_call()),
+        // bn-11e7: the suggestions are read again when the dialog opens.
+        crate::shell::scope_offer::refresh(app),
+    ])
 }

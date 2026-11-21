@@ -69,6 +69,12 @@ impl Default for FlowsView {
 }
 
 impl FlowsView {
+    /// The hosts the last scope suggestion named (bn-11e7): drawn as a hint,
+    /// apart from in-scope hosts.
+    pub(crate) fn set_suggested(&mut self, hosts: std::collections::BTreeSet<String>) {
+        self.table.set_suggested(hosts);
+    }
+
     /// The table on the left, following the tail; the message pane on the
     /// right.
     #[must_use]
