@@ -2,4 +2,4 @@
 source: crates/teapot/tests/cli/m3_surface.rs
 expression: lab.steady(&stdout(&out))
 ---
-{"eval":{"digest":"f7931964a06ea2e30f75fee65e32653ff678e53168633a13dd2e214104772520","length":23,"result":{"a":1,"b":"x"}},"advice":[{"level":"info","type":"next","message":"teapot flows list --limit 20","command":"teapot flows list --limit 20"}]}
+{"eval":{"digest":"f7931964a06ea2e30f75fee65e32653ff678e53168633a13dd2e214104772520","length":23,"result":{"a":1,"b":"x"}},"advice":[{"level":"info","type":"next","message":"teapot flows list --limit 20 --project <root>/p","command":"teapot flows list --limit 20 --project <root>/p"}]}

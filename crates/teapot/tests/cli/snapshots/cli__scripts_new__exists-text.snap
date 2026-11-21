@@ -3,4 +3,4 @@ source: crates/teapot/tests/cli/scripts_new.rs
 expression: lab.redact(&stderr(&out))
 ---
 Error: <tmp>/config/teapot/scripts/orders.lua already exists; teapot never overwrites a script (script-exists)
-Fix: teapot scripts new hook <another-name>  (or delete orders.lua first)
+Fix: teapot scripts new hook <another-name>  --project <project> (or delete orders.lua first)

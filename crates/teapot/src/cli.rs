@@ -531,7 +531,7 @@ pub fn compact_globals(catalog: &Catalog, words: &[String], help: String) -> Str
         .find("\n\n")
         .map_or(help.len(), |at| start + at);
     format!(
-        "{}Global options: --project, --format/--json, --fields, --raw, --quiet and --no-color apply; the engine flags (--pass, --enforce, --lock-policy), --yes and --dry-run do not (see `teapot --help`).{}",
+        "{}Global options: --project, --format/--json, --fields, --no-header, --raw, --quiet and --no-color apply; the engine flags (--pass, --enforce, --lock-policy), --yes and --dry-run do not (see `teapot --help`).{}",
         &help[..start],
         &help[end..]
     )

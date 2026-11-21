@@ -2,7 +2,7 @@
 source: crates/teapot/tests/cli/front_end.rs
 expression: "stdout(&teapot(&[\"debug\", \"echo\", \"GET\", \"/v1/orders\", \"--format\", \"pretty\"]))"
 ---
-ID  BYTES  TEXT
+id  bytes  text
 1   3      GET
 2   10     /v1/orders
 Next: teapot debug echo again

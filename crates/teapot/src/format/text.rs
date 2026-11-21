@@ -8,9 +8,16 @@
 //! - A list of objects is a table, one record per line: the `id` column first,
 //!   then the other keys in name order (or the `--fields` columns in the order
 //!   given), columns separated by at least two spaces and padded to line up.
+//!   bn-20av: the first line is a header row of the column names, as the
+//!   JSON keys and `--fields` spell them, lined up like the rows; `--no-header`
+//!   leaves it out, and an empty table has none. A streamed table's header
+//!   comes before its first record.
 //! - One object is one `key  value` line per field, `id` first.
 //! - A scalar is printed alone; `null` and missing cells are `-`.
-//! - Nested lists and objects in a cell are compact JSON.
+//! - A cell that is a list or an object is plain text, never JSON: list items
+//!   joined by `; `, object fields as `key=value` joined by `, `, a list or
+//!   object inside one in parentheses, an empty one as `-`. A boolean column
+//!   the command gives words for (`CommandSpec::bool_words`) shows the word.
 //! - Advice follows: `Next: <command>` for `next`, `Warn: <message>` and the
 //!   like for the rest. `--quiet` drops the info-level lines.
 //!
@@ -20,7 +27,8 @@
 //!   column as an indented `name  value` line, wrapped to [`WIDTH`]. Empty
 //!   cells are left out.
 //!
-//! `pretty` is the same layout with a header row and colour when colour is on.
+//! `pretty` is the same layout, with colour when colour is on (the header row
+//! bold).
 //! Every data string is escaped ([`super::escape`], line mode) unless `--raw`.
 
 use std::borrow::Cow;
@@ -132,6 +140,22 @@ pub fn item(value: &Value, style: &Style) -> String {
     line
 }
 
+/// bn-20av: the header row a stream of records starts with: the columns of
+/// its first record, unpadded as [`item`] prints the records. `None` for an
+/// item that is not a record, or with `--no-header`.
+#[must_use]
+pub fn item_header(value: &Value, style: &Style) -> Option<String> {
+    if !style.header || !value.is_object() {
+        return None;
+    }
+    let names: Vec<String> = columns(std::slice::from_ref(value), style)
+        .iter()
+        .map(|c| text(c, style).into_owned())
+        .collect();
+    let (on, off) = paint(style, BOLD);
+    Some(format!("{on}{}{off}\n", names.join("  ")))
+}
+
 /// Renders an error for stderr: the message, then the fixing command.
 #[must_use]
 pub fn error(err: &CommandError, style: &Style) -> String {
@@ -172,21 +196,32 @@ fn cell<'a>(value: &'a Value, style: &Style) -> Cow<'a, str> {
         Value::String(s) => text(s, style),
         Value::Bool(b) => Cow::Borrowed(if *b { "true" } else { "false" }),
         Value::Number(n) => Cow::Owned(n.to_string()),
-        Value::Array(items) if style.plain_lists && items.iter().all(Value::is_string) => {
-            if items.is_empty() {
-                return Cow::Borrowed("-");
-            }
-            let parts: Vec<Cow<'_, str>> = items
+        Value::Array(items) if items.is_empty() => Cow::Borrowed("-"),
+        Value::Object(map) if map.is_empty() => Cow::Borrowed("-"),
+        Value::Array(items) => Cow::Owned(
+            items
                 .iter()
-                .filter_map(Value::as_str)
-                .map(|s| text(s, style))
-                .collect();
-            Cow::Owned(parts.join("; "))
-        }
-        nested => {
-            let json = nested.to_string();
-            Cow::Owned(text(&json, style).into_owned())
-        }
+                .map(|v| nested(v, style))
+                .collect::<Vec<_>>()
+                .join("; "),
+        ),
+        Value::Object(map) => Cow::Owned(
+            map.iter()
+                .map(|(k, v)| format!("{}={}", text(k, style), nested(v, style)))
+                .collect::<Vec<_>>()
+                .join(", "),
+        ),
+    }
+}
+
+/// bn-20av: a value inside a list or object cell: as a cell, with a
+/// non-empty list or object in parentheses so its parts stay together.
+fn nested(value: &Value, style: &Style) -> String {
+    let plain = cell(value, style);
+    match value {
+        Value::Array(items) if !items.is_empty() => format!("({plain})"),
+        Value::Object(map) if !map.is_empty() => format!("({plain})"),
+        _ => plain.into_owned(),
     }
 }
 
@@ -227,16 +262,16 @@ fn table(out: &mut String, items: &[Value], style: &Style) {
         }
         return;
     }
+    // An empty table prints nothing, not even its header.
+    if items.is_empty() {
+        return;
+    }
     let columns = columns(items, style);
     let mut rows: Vec<Vec<Cow<'_, str>>> = Vec::with_capacity(items.len() + 1);
-    let header = style.format == Format::Pretty;
+    // bn-20av: the header row, the column names as `--fields` takes them.
+    let header = style.header && !columns.is_empty();
     if header {
-        rows.push(
-            columns
-                .iter()
-                .map(|c| Cow::Owned(c.to_ascii_uppercase()))
-                .collect(),
-        );
+        rows.push(columns.iter().map(|c| text(c, style)).collect());
     }
     for value in items {
         if let Value::Object(map) = value {
@@ -268,7 +303,24 @@ fn table(out: &mut String, items: &[Value], style: &Style) {
             })
         });
     if style.blocks && (total > WIDTH || multi_line) {
-        blocks(out, &columns, &rows[usize::from(header)..], items, style);
+        // The header names the two columns each block starts with; the
+        // others are named on their own lines.
+        let head = &widths[..widths.len().min(2)];
+        if header {
+            let (on, off) = paint(style, BOLD);
+            out.push_str(on);
+            push_row(out, &rows[0][..head.len()], head);
+            out.push_str(off);
+            out.push('\n');
+        }
+        blocks(
+            out,
+            &columns,
+            &rows[usize::from(header)..],
+            head,
+            items,
+            style,
+        );
         return;
     }
     for (n, row) in rows.iter().enumerate() {
@@ -289,6 +341,7 @@ fn blocks(
     out: &mut String,
     columns: &[String],
     rows: &[Vec<Cow<'_, str>>],
+    head: &[usize],
     items: &[Value],
     style: &Style,
 ) {
@@ -303,8 +356,8 @@ fn blocks(
         if n > 0 {
             out.push('\n');
         }
-        let head: Vec<&str> = row.iter().take(2).map(AsRef::as_ref).collect();
-        out.push_str(&head.join("  "));
+        // The first two columns, lined up under the header's.
+        push_row(out, &row[..head.len()], head);
         out.push('\n');
         for (name, value) in columns.iter().zip(row).skip(2) {
             if value == "-" {
@@ -474,9 +527,17 @@ mod tests {
             fields: Vec::new(),
             blocks: false,
             ascii: false,
-            plain_lists: false,
+            header: true,
             bool_words: &[],
             rows_field: None,
+        }
+    }
+
+    /// The text style with `--no-header`.
+    fn headless() -> Style {
+        Style {
+            header: false,
+            ..style(Format::Text)
         }
     }
 
@@ -499,10 +560,90 @@ mod tests {
             vec![Advice::next("teapot flows show 412")],
         );
         insta::assert_snapshot!(envelope(&e, &style(Format::Text)), @r"
+        id   host             method  status  x
+        412  api.example.com  POST    500     -
+        398  api.example.com  GET     502     -
+        Next: teapot flows show 412
+        ");
+        insta::assert_snapshot!(envelope(&e, &headless()), @r"
         412  api.example.com  POST  500  -
         398  api.example.com  GET   502  -
         Next: teapot flows show 412
         ");
+    }
+
+    /// bn-20av: the header names are the keys `--fields` takes, so a header
+    /// cell pasted into `--fields` picks that column; an empty table has no
+    /// header.
+    #[test]
+    fn the_header_cells_are_fields_names_and_an_empty_table_has_none() {
+        let e = env(
+            json!([{"id": 1, "p95_us": 7, "host": "a"}, {"id": 2, "host": "b"}]),
+            vec![],
+        );
+        let out = envelope(&e, &style(Format::Text));
+        let header: Vec<String> = out
+            .lines()
+            .next()
+            .expect("a header")
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(header, ["id", "host", "p95_us"]);
+        let mut s = style(Format::Text);
+        s.fields = vec![header[2].clone(), header[0].clone()];
+        assert_eq!(envelope(&e, &s), "p95_us  id\n7       1\n-       2\n");
+        assert_eq!(envelope(&env(json!([]), vec![]), &style(Format::Text)), "");
+        assert_eq!(
+            envelope(
+                &env(json!([]), vec![Advice::next("teapot a")]),
+                &style(Format::Text)
+            ),
+            "Next: teapot a\n"
+        );
+    }
+
+    /// bn-20av: list and object cells are plain text, never JSON.
+    #[test]
+    fn list_and_object_cells_are_plain_text() {
+        let e = env(
+            json!([{
+                "id": 1,
+                "tags": ["a", "b"],
+                "none": [],
+                "nums": [1, true, null],
+                "obj": {"k": "v", "n": 2, "deep": {"x": [1, 2]}},
+            }]),
+            vec![],
+        );
+        let out = envelope(&e, &headless());
+        assert_eq!(
+            out, "1  -  1; true; -  deep=(x=(1; 2)), k=v, n=2  a; b\n",
+            "{out}"
+        );
+        assert!(!out.contains('[') && !out.contains('{'), "{out}");
+    }
+
+    /// bn-339l/bn-20av: a boolean column with words shows the word.
+    #[test]
+    fn bool_words_name_a_boolean() {
+        let e = env(
+            json!([{"id": "x", "sub": true}, {"id": "y", "sub": false}]),
+            vec![],
+        );
+        let mut s = style(Format::Text);
+        s.bool_words = &[("sub", "subdomains", "exact")];
+        assert_eq!(envelope(&e, &s), "id  sub\nx   subdomains\ny   exact\n");
+    }
+
+    /// bn-20av: a stream's header is its first record's columns.
+    #[test]
+    fn a_stream_header_comes_from_the_first_record() {
+        let s = style(Format::Text);
+        let first = json!({"text": "a b", "id": 3});
+        assert_eq!(item_header(&first, &s).as_deref(), Some("id  text\n"));
+        assert_eq!(item_header(&json!("scalar"), &s), None);
+        assert_eq!(item_header(&first, &headless()), None);
     }
 
     #[test]
@@ -512,7 +653,7 @@ mod tests {
             json!([{"id": 1, "kind": "a", "url": url}, {"id": 2, "kind": "b", "url": "x"}]),
             vec![],
         );
-        let plain = envelope(&e, &style(Format::Text));
+        let plain = envelope(&e, &headless());
         assert_eq!(plain.lines().count(), 2, "{plain}");
         let mut s = style(Format::Text);
         s.blocks = true;
@@ -521,7 +662,10 @@ mod tests {
             blocks.lines().all(|l| l.chars().count() <= WIDTH),
             "{blocks}"
         );
-        assert!(blocks.lines().count() > 2, "{blocks}");
+        assert!(blocks.lines().count() > 3, "{blocks}");
+        // One header, naming the two columns each block starts with.
+        assert!(blocks.starts_with("id  kind\n1   a\n  url  u"), "{blocks}");
+        assert_eq!(blocks.matches("id  kind").count(), 1, "{blocks}");
     }
 
     #[test]
@@ -529,16 +673,18 @@ mod tests {
         let e = env(json!([{"id": 1, "a": "x", "b": "y"}]), vec![]);
         let mut s = style(Format::Text);
         s.fields = vec!["b".into(), "id".into(), "zz".into()];
-        assert_eq!(envelope(&e, &s), "y  1  -\n");
+        assert_eq!(envelope(&e, &s), "b  id  zz\ny  1   -\n");
     }
 
     #[test]
-    fn pretty_has_a_header_and_colour_when_on() {
+    fn pretty_has_the_same_header_and_colour_when_on() {
         let e = env(json!([{"id": 1, "a": "x"}]), vec![]);
         let mut s = style(Format::Pretty);
-        assert_eq!(envelope(&e, &s), "ID  A\n1   x\n");
+        assert_eq!(envelope(&e, &s), "id  a\n1   x\n");
         s.color = true;
-        assert_eq!(envelope(&e, &s), "\u{1b}[1mID  A\u{1b}[0m\n1   x\n");
+        assert_eq!(envelope(&e, &s), "\u{1b}[1mid  a\u{1b}[0m\n1   x\n");
+        s.header = false;
+        assert_eq!(envelope(&e, &s), "1  x\n");
     }
 
     #[test]
@@ -546,7 +692,7 @@ mod tests {
         let e = env(json!({"status": 200, "id": 7, "tags": ["a"]}), vec![]);
         assert_eq!(
             envelope(&e, &style(Format::Text)),
-            "id      7\nstatus  200\ntags    [\"a\"]\n"
+            "id      7\nstatus  200\ntags    a\n"
         );
     }
 
@@ -558,7 +704,10 @@ mod tests {
         );
         let out = envelope(&e, &style(Format::Text));
         assert!(!out.contains('\u{1b}'));
-        assert_eq!(out, "1  \\x1b]0;x\\x07\\x0aline\nNext: teapot x \\x1b[2J\n");
+        assert_eq!(
+            out,
+            "id  body\n1   \\x1b]0;x\\x07\\x0aline\nNext: teapot x \\x1b[2J\n"
+        );
         let mut raw = style(Format::Text);
         raw.raw = true;
         assert!(envelope(&e, &raw).contains('\u{1b}'));
@@ -612,7 +761,7 @@ mod tests {
         let out = envelope(&env(json!({"matched": 2, "complete": true}), vec![]), &st);
         assert_eq!(out, "complete  true\nmatched   2\n");
         let out = envelope(&env(json!([{"matched": 2}]), vec![]), &st);
-        assert_eq!(out, "2\n");
+        assert_eq!(out, "matched\n2\n");
     }
 
     #[test]
@@ -628,7 +777,7 @@ mod tests {
         );
         assert_eq!(
             out,
-            "x  y\n  detail  one\n            ^^\n          \\x1b[2J\n"
+            "a  b\nx  y\n  detail  one\n            ^^\n          \\x1b[2J\n"
         );
     }
 

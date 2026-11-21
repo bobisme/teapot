@@ -10,5 +10,5 @@ name         audit
 needs_trust  false
 source       user
 Note: wrote <root>/config/teapot/scripts/audit.lua; edit it, then check it
-Next: teapot scripts check audit
-Next: teapot scripts reload
+Next: teapot scripts check audit --project <root>/p
+Next: teapot scripts reload --project <root>/p

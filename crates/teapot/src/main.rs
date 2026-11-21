@@ -16,6 +16,7 @@ mod errors;
 mod format;
 mod globals;
 mod guide;
+mod printed;
 mod quickstart;
 mod route;
 mod schema;
@@ -349,7 +350,6 @@ fn script_commands_noted(
 fn apply_spec(style: &mut format::Style, spec: &teapot_api::registry::CommandSpec) {
     style.blocks = spec.wide_as_blocks;
     style.ascii = spec.ascii_text;
-    style.plain_lists = spec.plain_lists;
     style.bool_words = spec.bool_words;
     style.rows_field = spec.rows_field.map(str::to_owned);
     if style.fields.is_empty() {
@@ -403,6 +403,9 @@ fn run(
         return errors::report(stderr, &e, &style);
     }
     let project = parsed.globals.project.clone();
+    // bn-20av: every command the result or error prints reaches this project.
+    let printed = printed::Printed::new(project.as_deref(), env.cwd.as_deref(), &env.vars);
+    let fixed = |e: CommandError| printed.error(e);
     let mut backend = match route::select(info, project.as_deref(), engines, || {
         // bn-6vy: with no engine, `proxy start` runs one from here.
         if info.name() == teapot_api::commands::proxy::START {
@@ -415,10 +418,10 @@ fn run(
         }
     }) {
         Ok(b) => b,
-        Err(e) => return errors::report(stderr, &e, &style),
+        Err(e) => return errors::report(stderr, &fixed(e), &style),
     };
     if let Err(e) = read_inputs(info.name(), &mut parsed.args) {
-        return errors::report(stderr, &e, &style);
+        return errors::report(stderr, &fixed(e), &style);
     }
     let call = Call {
         command: info.name().to_owned(),
@@ -430,10 +433,10 @@ fn run(
         },
     };
     let (words, look) = (info.spec().words(), info.spec().preview);
-    let result = {
+    let result = printed.result({
         let mut items = PrintItems::new(stdout, &style);
         route::invoke(&mut *backend, call, &words, look, prompt, &mut items)
-    };
+    });
     match result {
         // The engine under playpen: its launcher prints the result.
         Ok(envelope) if !backend.prints_result() => envelope.exit,
@@ -492,6 +495,12 @@ mod tests {
     fn echo_runs_offline() {
         let (exit, out, err) = run_args(&["teapot", "debug", "echo", "hi"]);
         assert_eq!((exit, err.as_str()), (Exit::Success, ""));
+        assert_eq!(
+            out,
+            "id  bytes  text\n1   2      hi\nNext: teapot debug echo again\n"
+        );
+        // bn-20av: `--no-header` drops the header row.
+        let (_, out, _) = run_args(&["teapot", "debug", "echo", "hi", "--no-header"]);
         assert_eq!(out, "1  2  hi\nNext: teapot debug echo again\n");
     }
 

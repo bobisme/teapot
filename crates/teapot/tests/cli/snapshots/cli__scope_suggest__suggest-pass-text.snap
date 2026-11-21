@@ -2,10 +2,11 @@
 source: crates/teapot/tests/cli/scope_suggest.rs
 expression: "text(&root, &[\"scope\", \"suggest\"], 0)"
 ---
-1  app.example.test   ["first-site","traffic","pass"]  2  teapot scope add https://app.example.test  -  https://app.example.test   -
-2  api.example.test   ["traffic"]                      3  -                                          -  https://api.example.test   name-not-listed: no destination of the pass lists the name api.example.test
-3  libs.example.test  ["traffic"]                      1  -                                          -  https://libs.example.test  name-not-listed: no destination of the pass lists the name libs.example.test
-4  vpn.example.test   ["pass"]                         0  teapot scope add vpn.example.test          -  vpn.example.test           -
+rank  host               sources                    flows  add                                        add_subdomains  entry                      refused
+1     app.example.test   first-site; traffic; pass  2      teapot scope add https://app.example.test  -               https://app.example.test   -
+2     api.example.test   traffic                    3      -                                          -               https://api.example.test   name-not-listed: no destination of the pass lists the name api.example.test
+3     libs.example.test  traffic                    1      -                                          -               https://libs.example.test  name-not-listed: no destination of the pass lists the name libs.example.test
+4     vpn.example.test   pass                       0      teapot scope add vpn.example.test          -               vpn.example.test           -
 Warn: the attached pass cannot cover some hosts: they have no add command, and the reason is in `refused`
 Note: rows marked `pass` come from the attached pass's hostnames; the pass still decides what may be sent
 Note: nothing was added: a suggestion is not scope, and a send to a host that is only suggested is still refused

@@ -2,6 +2,7 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: "steady(&lab, &shown)"
 ---
-app.example.test  0  /*  would-add  false
+entry             flows  path  status     subdomains
+app.example.test  0      /*    would-add  false
 Note: nothing was added; run the command to add it
-Next: teapot scope add --from-pass
+Next: teapot scope add --from-pass --project <root>/p

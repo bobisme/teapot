@@ -3,4 +3,4 @@ source: crates/teapot/tests/cli/intercept.rs
 expression: "w.text(&[\"intercept\", \"rules\", \"list\"], 0)"
 ---
 Note: there are no intercept rules; nothing is paused
-Next: teapot intercept rules add 'host:app.example.com method:POST'
+Next: teapot intercept rules add 'host:app.example.com method:POST' --project <root>/p

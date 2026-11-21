@@ -5,9 +5,9 @@ expression: value
 {
   "advice": [
     {
-      "command": "teapot flows show 2",
+      "command": "teapot flows show 2 --project <root>/p",
       "level": "info",
-      "message": "teapot flows show 2",
+      "message": "teapot flows show 2 --project <root>/p",
       "type": "next"
     }
   ],

@@ -2,4 +2,4 @@
 source: crates/teapot/tests/cli/m3_surface.rs
 expression: lab.steady(&shown)
 ---
-Next: teapot scripts list
+Next: teapot scripts list --project <root>/p

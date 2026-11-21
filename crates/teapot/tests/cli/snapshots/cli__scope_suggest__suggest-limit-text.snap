@@ -2,7 +2,8 @@
 source: crates/teapot/tests/cli/scope_suggest.rs
 expression: "text(&root, &[\"scope\", \"suggest\", \"--limit\", \"1\"], 0)"
 ---
-1  app.example.test  ["first-site","traffic"]  2  teapot scope add https://app.example.test  teapot scope add app.example.test --subdomains  https://app.example.test  -
+rank  host              sources              flows  add                                        add_subdomains                                  entry                     refused
+1     app.example.test  first-site; traffic  2      teapot scope add https://app.example.test  teapot scope add app.example.test --subdomains  https://app.example.test  -
 Note: 2 more offer(s) not shown; raise --limit
 Note: nothing was added: a suggestion is not scope, and a send to a host that is only suggested is still refused
 Next: teapot scope add https://app.example.test

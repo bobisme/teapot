@@ -503,14 +503,9 @@ pub struct CommandSpec {
     /// that only looks like another reads as what it is. Not in JSON.
     #[serde(skip)]
     pub ascii_text: bool,
-    /// bn-339l: text and pretty output show a cell that is a list of strings
-    /// as plain text, the items joined by `; ` (an empty list as `-`),
-    /// instead of as a JSON array. Not in JSON.
-    #[serde(skip)]
-    pub plain_lists: bool,
     /// bn-339l: text and pretty output show a boolean column as a word:
-    /// `(column, word when true, word when false)`, so a table without
-    /// header rows still says what the cell means. Not in JSON.
+    /// `(column, word when true, word when false)`, so the cell says what it
+    /// means without the header. Not in JSON.
     #[serde(skip)]
     pub bool_words: &'static [(&'static str, &'static str, &'static str)],
     /// The result field that holds the rows of a table inside a record
@@ -571,7 +566,6 @@ impl CommandSpec {
             columns: &[],
             wide_as_blocks: false,
             ascii_text: false,
-            plain_lists: false,
             bool_words: &[],
             rows_field: None,
             document: None,
@@ -664,13 +658,6 @@ impl CommandSpec {
         words: &'static [(&'static str, &'static str, &'static str)],
     ) -> Self {
         self.bool_words = words;
-        self
-    }
-
-    /// Shows list cells as plain text; see [`CommandSpec::plain_lists`].
-    #[must_use]
-    pub const fn plain_lists(mut self) -> Self {
-        self.plain_lists = true;
         self
     }
 

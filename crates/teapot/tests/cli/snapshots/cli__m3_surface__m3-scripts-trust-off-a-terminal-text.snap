@@ -3,4 +3,4 @@ source: crates/teapot/tests/cli/m3_surface.rs
 expression: lab.steady(&shown)
 ---
 Error: teapot scripts trust needs a person to confirm it at a terminal (human-confirmation-required)
-Fix: teapot scripts trust hello --dry-run
+Fix: teapot scripts trust hello --dry-run --project <root>/p

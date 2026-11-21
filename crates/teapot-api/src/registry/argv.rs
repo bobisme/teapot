@@ -205,6 +205,8 @@ pub const GLOBALS: &[GlobalFlag] = &[
     global("yes", "yes", false),
     global("dry_run", "dry-run", false),
     global("raw", "raw", false),
+    // bn-20av: text and pretty tables without their header row.
+    global("no_header", "no-header", false),
     global("fields", "fields", true),
     // bn-1nb: which attached TUI's selection `@sel` is.
     global("client", "client", true),
@@ -257,6 +259,8 @@ pub struct GlobalFlags {
     pub dry_run: bool,
     /// `--raw`.
     pub raw: bool,
+    /// `--no-header`.
+    pub no_header: bool,
     /// `--fields`, split at commas, empty parts left out.
     pub fields: Vec<String>,
     /// `--client`.
@@ -324,6 +328,7 @@ impl GlobalFlags {
             "yes" => self.yes = true,
             "dry_run" => self.dry_run = true,
             "raw" => self.raw = true,
+            "no_header" => self.no_header = true,
             "fields" => self.fields.extend(
                 value
                     .split(',')

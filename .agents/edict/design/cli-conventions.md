@@ -69,11 +69,16 @@ Text is the default for agents and pipes. Design it to be simultaneously human-s
 Rules:
 - **ID-first**: Every record starts with its identifier
 - **Two-space delimiters**: Separate fields with two spaces (not tabs, not single space)
+- **One header row**: Every table (text and pretty) starts with one header row, aligned like the rows. The header cells are the JSON keys of the columns, lower case, exactly as `--fields` takes them, so a header cell can be pasted into `--fields`. An empty table prints nothing, not even the header. A streamed table prints its header before the first record. The header goes to stdout as the first line of the table.
+- **`--no-header`**: A global flag that leaves the header row out, for scripts that cut columns (`tool items list --no-header | cut -d' ' -f1`). It is a flag only: like the other output flags except `--format`, it has no environment variable. The header is on whether or not stdout is a terminal.
+- **Plain cells**: A cell that is a list or an object is plain text, never JSON: list items joined by `; `, object fields as `key=value` joined by `, `, a list or object inside one in parentheses, an empty one as `-`. A missing or null cell is `-`. A boolean column may declare words for true and false (`subdomains`/`exact`) and then shows the word; otherwise `true`/`false`, which the header names.
 - **No prose**: No "Successfully created!" or "Here are your results:"
 - **Suggested next commands**: When there's an obvious workflow, include the command to run next
+- **Printed commands reach the same project**: Every command the output tells someone to run (a `Next:` line, an advice command, a `Fix:` line, a `fix` or `command` field, a command quoted in backticks in a message, in text and in JSON) carries `--project <dir>` only when the command was given `--project` and the working directory does not lead to that project, so the command would otherwise resolve another project. With no `--project` (a project found from the working directory, or the default project) nothing is added: the same command typed in the same directory reaches the same project. With a `--project` the working directory leads to anyway, nothing is added either. A command that names a project already is left as it is. The CLI front end applies this one rule to every result and error; commands print their commands without it. The rule applies to every printed command, including ones that use no project (`guide`, `version`): the command declarations do not say which those are.
 
 ```bash
 # Good text output
+id       bone    title                       status   agent
 cr-kex3  bd-2qa  fix inbox orphan detection  PENDING  seal-dev
 cr-v486  bd-1nf  fix stale workspace check   MERGED   seal-dev
 

@@ -1,13 +1,13 @@
 ---
 source: crates/teapot/tests/cli/script_commands.rs
-expression: "serde_json::to_string_pretty(&listed).expect(\"json\")"
+expression: "serde_json::to_string_pretty(&listed).expect(\"json\").replace(lab.root().to_string_lossy().as_ref(),\n\"<root>\")"
 ---
 {
   "advice": [
     {
-      "command": "teapot orders dump --help",
+      "command": "teapot orders dump --help --project <root>/p",
       "level": "info",
-      "message": "teapot orders dump --help",
+      "message": "teapot orders dump --help --project <root>/p",
       "type": "next"
     }
   ],

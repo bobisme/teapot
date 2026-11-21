@@ -2,5 +2,6 @@
 source: crates/teapot/tests/cli/intercept.rs
 expression: "w.text(&[\"intercept\", \"queue\", \"list\", \"--fields\",\n\"direction,rule,method,status\"], 0)"
 ---
-request  intercept-1  POST  -
-Next: teapot intercept queue show 5
+direction  rule         method  status
+request    intercept-1  POST    -
+Next: teapot intercept queue show 5 --project <root>/p

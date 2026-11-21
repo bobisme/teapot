@@ -188,12 +188,20 @@ fn the_sites_origin_is_first_and_the_noise_hosts_are_absent() {
 fn text_and_json_output_are_stable() {
     let (_tmp, root) = browsed();
     let plain = text(&root, &["scope", "suggest"], 0);
+    // bn-20av: the header names the columns as `--fields` takes them.
+    let mut lines = plain.lines();
+    let header = lines.next().expect("a header");
+    assert!(
+        header.starts_with("rank  host") && header.contains("add_subdomains"),
+        "{header}"
+    );
     // Rows start with rank, host, sources and flows, then the add command.
-    let first = plain.lines().next().expect("a row");
+    let first = lines.next().expect("a row");
     let cells: Vec<&str> = first.split("  ").filter(|c| !c.trim().is_empty()).collect();
     assert_eq!(cells[0].trim(), "1", "{first}");
     assert!(cells[1].trim().ends_with("example.test"), "{first}");
-    assert!(cells[2].trim().starts_with('['), "{first}");
+    // A list cell is plain text, not JSON.
+    assert!(!cells[2].contains('['), "{first}");
     assert!(cells[4].trim().starts_with("teapot scope add"), "{first}");
     insta::assert_snapshot!("suggest-text", plain);
     insta::assert_snapshot!(

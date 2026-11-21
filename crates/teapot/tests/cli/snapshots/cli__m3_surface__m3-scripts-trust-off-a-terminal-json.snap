@@ -2,4 +2,4 @@
 source: crates/teapot/tests/cli/m3_surface.rs
 expression: lab.steady(&shown)
 ---
-{"error":{"code":4,"fix":"teapot scripts trust hello --dry-run","message":"teapot scripts trust needs a person to confirm it at a terminal","reason":"human-confirmation-required"},"advice":[]}
+{"error":{"code":4,"fix":"teapot scripts trust hello --dry-run --project <root>/p","message":"teapot scripts trust needs a person to confirm it at a terminal","reason":"human-confirmation-required"},"advice":[]}

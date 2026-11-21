@@ -2,5 +2,6 @@
 source: crates/teapot/tests/cli/scope.rs
 expression: "text(&root, &[\"scope\", \"remove\", \"example.test\", \"--subdomains\"], 0)"
 ---
-example.test  -  /*  removed  true
+entry         flows  path  status   subdomains
+example.test  -      /*    removed  true
 Next: teapot scope list

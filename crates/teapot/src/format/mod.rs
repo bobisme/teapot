@@ -24,7 +24,7 @@ use teapot_api::registry::{CommandError, Envelope, ItemSink, StreamClosed};
 pub enum Format {
     /// Token-efficient text; the default off a terminal.
     Text,
-    /// Text with a header row and colour; the default at a terminal.
+    /// Text with colour; the default at a terminal.
     Pretty,
     /// The JSON envelope.
     Json,
@@ -64,9 +64,9 @@ pub struct Style {
     /// bn-21o9: escape every character that is not plain ASCII
     /// (`CommandSpec::ascii_text`).
     pub ascii: bool,
-    /// bn-339l: a list of strings in a cell is plain text joined by `; `
-    /// (`CommandSpec::plain_lists`).
-    pub plain_lists: bool,
+    /// bn-20av: a table starts with a header row of its column names (off
+    /// with `--no-header`).
+    pub header: bool,
     /// bn-339l: boolean columns shown as words (`CommandSpec::bool_words`).
     pub bool_words: &'static [(&'static str, &'static str, &'static str)],
     /// The result field that holds a table's rows inside a record
@@ -220,21 +220,38 @@ fn line<T: serde::Serialize + ?Sized>(value: &T) -> io::Result<String> {
 }
 
 /// An [`ItemSink`] that prints each item as it arrives. A failed write (the
-/// reader went away) closes the stream so the handler stops.
+/// reader went away) closes the stream so the handler stops. In text and
+/// pretty the first item that is a record is preceded by the header row
+/// ([`text::item_header`]), unless `--no-header`.
 pub struct PrintItems<'a> {
     out: &'a mut (dyn Write + Send),
     style: &'a Style,
+    started: bool,
 }
 
 impl<'a> PrintItems<'a> {
     /// Prints to `out` in `style`.
     pub fn new(out: &'a mut (dyn Write + Send), style: &'a Style) -> Self {
-        Self { out, style }
+        Self {
+            out,
+            style,
+            started: false,
+        }
     }
 }
 
 impl ItemSink for PrintItems<'_> {
     fn send(&mut self, item: Value) -> Result<(), StreamClosed> {
+        if !self.started {
+            self.started = true;
+            if self.style.format != Format::Json
+                && let Some(header) = text::item_header(&item, self.style)
+            {
+                self.out
+                    .write_all(header.as_bytes())
+                    .map_err(|_| StreamClosed)?;
+            }
+        }
         write_item(self.out, &item, self.style).map_err(|_| StreamClosed)
     }
 }
@@ -257,7 +274,7 @@ mod tests {
             fields: vec!["id".into()],
             blocks: false,
             ascii: false,
-            plain_lists: false,
+            header: true,
             bool_words: &[],
             rows_field: None,
         }

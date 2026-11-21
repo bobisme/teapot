@@ -2,4 +2,5 @@
 source: crates/teapot/tests/cli/decode.rs
 expression: stdout(&out)
 ---
-1  base64  95  json  {"user":"alice","admin":false}
+id  format  confidence  kind  output
+1   base64  95          json  {"user":"alice","admin":false}

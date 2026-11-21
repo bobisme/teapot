@@ -262,11 +262,22 @@ fn list_prints_the_plan_example_row_and_the_next_command() {
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     assert_eq!(
         stdout(&out),
+        "id  method  host             path        status  size   type  time  refused\n\
+         1   POST    api.example.com  /v1/orders  500     1.2kb  json  83ms  -\n\
+         Next: teapot flows show 1\n"
+    );
+    // bn-20av: without the header the row is the plan's example exactly.
+    let out = run(&root, &["flows", "list", "--no-header"]);
+    assert_eq!(
+        stdout(&out),
         "1  POST  api.example.com  /v1/orders  500  1.2kb  json  83ms  -\nNext: teapot flows show 1\n"
     );
     // `--fields` picks columns; JSON carries every field.
     let out = run(&root, &["flows", "list", "--fields", "id,status"]);
-    assert_eq!(stdout(&out), "1  500\nNext: teapot flows show 1\n");
+    assert_eq!(
+        stdout(&out),
+        "id  status\n1   500\nNext: teapot flows show 1\n"
+    );
     let out = run(&root, &["flows", "list", "--json"]);
     let v = json(&out);
     let row = &v["flows"][0];
@@ -604,7 +615,10 @@ fn through_a_running_engine() {
 
     let out = cli(&["flows", "list", "--fields", "id,path"]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
-    assert_eq!(stdout(&out), "2  /b\n1  /a\nNext: teapot flows show 2\n");
+    assert_eq!(
+        stdout(&out),
+        "id  path\n2   /b\n1   /a\nNext: teapot flows show 2\n"
+    );
     // A relative --output is the caller's directory, not the engine's.
     let out = cli(&["flows", "export", "1", "--output", "one.har"]);
     assert_eq!(code(&out), 0, "{}", stderr(&out));

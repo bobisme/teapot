@@ -9,4 +9,4 @@ on_timeout    forward
 paused        -
 rules         3
 timeout_secs  -
-Next: teapot intercept status
+Next: teapot intercept status --project <root>/p

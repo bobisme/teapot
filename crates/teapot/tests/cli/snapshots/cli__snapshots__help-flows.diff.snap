@@ -21,7 +21,7 @@ Options:
                            (both bodies). `--json` always carries the whole diff. [default: all] [possible values: all, request, response, headers, body]
   -h, --help               Print help
 
-Global options: --project, --format/--json, --fields, --raw, --quiet and --no-color apply; the engine flags (--pass, --enforce, --lock-policy), --yes and --dry-run do not (see `teapot --help`).
+Global options: --project, --format/--json, --fields, --no-header, --raw, --quiet and --no-color apply; the engine flags (--pass, --enforce, --lock-policy), --yes and --dry-run do not (see `teapot --help`).
 
 Compares two flows' requests and responses: status, start lines, headers (by name, case-insensitive), trailers and bodies. Bodies are compared decoded: JSON by path (key order and whitespace do not matter), text by line, anything else by length and hash. A body that was cut, interrupted or not stored is never called equal: the summary says which side and why. `--json` is the whole structured diff; text is the changes only, `-` for flow A and `+` for flow B. Text lines of a body diff come with `--context` unchanged lines around them. A body pair too different to line up is shown as one replaced block, and a long report ends with a line that says changes were left out. Captured data is escaped in text output unless the global --raw is given. Read-only; works with no engine running. For a flow whose request was edited (an intercept edit or a rule) the request is compared as sent upstream, and the output says so; `--original` compares the requests as the client sent them.
 

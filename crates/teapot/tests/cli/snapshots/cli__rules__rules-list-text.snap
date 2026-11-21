@@ -2,8 +2,9 @@
 source: crates/teapot/tests/cli/rules.rs
 expression: "text(&root, &[\"rules\", \"list\"], 0)"
 ---
-1  set-header-1  set-header  host:api.example.test  running     0  set X-Test: 1
-2  quiet         block       in:scope               running     0  answers 403; nothing is sent
-3  map-local-1   map-local   path:/x                unapproved  0  answer 200 from fixture.json
+n  name          kind        filter                 status      matched  summary
+1  set-header-1  set-header  host:api.example.test  running     0        set X-Test: 1
+2  quiet         block       in:scope               running     0        answers 403; nothing is sent
+3  map-local-1   map-local   path:/x                unapproved  0        answer 200 from fixture.json
 Warn: rule `map-local-1` reads a file and is not approved, so it does nothing  teapot rules approve map-local-1
 Next: teapot flows list tag:rule:*

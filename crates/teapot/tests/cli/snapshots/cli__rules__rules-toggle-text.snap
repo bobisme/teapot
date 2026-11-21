@@ -2,5 +2,6 @@
 source: crates/teapot/tests/cli/rules.rs
 expression: "text(&root, &[\"rules\", \"toggle\", \"set-header-1\"], 0)"
 ---
-disabled  1  set-header-1  set-header  host:api.example.test  off  set X-Test: 1
+change    n  name          kind        filter                 status  summary
+disabled  1  set-header-1  set-header  host:api.example.test  off     set X-Test: 1
 Next: teapot rules list

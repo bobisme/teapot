@@ -2,5 +2,6 @@
 source: crates/teapot/tests/cli/rules.rs
 expression: "text(&root,\n&[\"rules\", \"add\", \"set-header\", \"host:api.example.test\", \"X-Test: 1\"], 0)"
 ---
-added  1  set-header-1  set-header  host:api.example.test  running  set X-Test: 1
+change  n  name          kind        filter                 status   summary
+added   1  set-header-1  set-header  host:api.example.test  running  set X-Test: 1
 Next: teapot rules list

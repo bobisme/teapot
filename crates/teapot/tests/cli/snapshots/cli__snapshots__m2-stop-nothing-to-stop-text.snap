@@ -2,7 +2,7 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: "steady(&lab, &shown)"
 ---
-cancelled   []
+cancelled   -
 generation  0
 latched     -
 reason      operator

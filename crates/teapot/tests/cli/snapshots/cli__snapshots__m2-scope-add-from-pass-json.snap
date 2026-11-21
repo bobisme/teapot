@@ -2,4 +2,4 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: "steady(&lab, &shown)"
 ---
-{"added":[{"entry":"app.example.test","flows":null,"path":"/*","status":"added","subdomains":false}],"advice":[{"level":"info","type":"next","message":"teapot scope list","command":"teapot scope list"}]}
+{"added":[{"entry":"app.example.test","flows":null,"path":"/*","status":"added","subdomains":false}],"advice":[{"level":"info","type":"next","message":"teapot scope list --project <root>/p","command":"teapot scope list --project <root>/p"}]}

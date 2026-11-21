@@ -3,4 +3,4 @@ source: crates/teapot/tests/cli/snapshots.rs
 expression: "steady(&lab, &shown)"
 ---
 Error: teapot flows delete is destructive; confirm it with --yes (confirmation-required)
-Fix: teapot flows delete --yes
+Fix: teapot flows delete --yes --project <root>/p
