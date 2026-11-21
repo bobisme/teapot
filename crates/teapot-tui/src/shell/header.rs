@@ -12,6 +12,9 @@
 //! bodies, any playpen drop, stop audit rows dropped. Each problem is a short
 //! stable code; the marker shows the first and how many more.
 //!
+//! A listener mode that is not regular (`engine.mode`, bn-ouw4) shows right
+//! after the proxy, in words: `reverse -> https://app.example.test` (bn-arg6).
+//!
 //! Owner: bn-2kd.
 
 use serde_json::Value;
@@ -80,6 +83,21 @@ pub struct Header {
     latched: Option<Latched>,
     stopped: Option<usize>,
     unbound: bool,
+    /// bn-arg6: the listener mode in words (`reverse -> https://target`),
+    /// only when it is not regular (`engine.mode` of `proxy status`).
+    mode: Option<String>,
+}
+
+/// bn-arg6: `engine.mode` (`reverse:https://target`) in words for the
+/// header (`reverse -> https://target`); `None` for regular or no mode.
+fn mode_words(mode: &str) -> Option<String> {
+    if mode.is_empty() || mode == "regular" {
+        return None;
+    }
+    Some(match mode.split_once(':') {
+        Some((word, url)) => format!("{word} -> {url}"),
+        None => mode.to_owned(),
+    })
 }
 
 fn u(value: &Value, path: &str) -> Option<u64> {
@@ -231,6 +249,8 @@ impl Header {
         self.listener = engine
             .and_then(|e| s(e, "/listener"))
             .map(|l| l.rsplit(':').next().unwrap_or(l).to_owned());
+        // bn-arg6: a mode that is not regular is shown.
+        self.mode = engine.and_then(|e| s(e, "/mode")).and_then(mode_words);
         let health = status.get("health").unwrap_or(&Value::Null);
         self.problems = problems(health);
         self.latched = health.pointer("/stop/latched").and_then(|l| {
@@ -265,6 +285,10 @@ impl Header {
             (Engine::Unknown, _) => (" proxy ? ".to_owned(), Role::Muted),
         };
         spans.push(Span::role(proxy, role));
+        // bn-arg6: right after the proxy, so a narrow terminal keeps it.
+        if let (Engine::Running, Some(mode)) = (&self.engine, &self.mode) {
+            spans.push(Span::role(format!(" {} ", escape(mode)), Role::Warning));
+        }
         let intercept = match self.intercept {
             None => "intercept -".to_owned(),
             Some(Intercept { on: false, .. }) => "intercept off".to_owned(),
@@ -394,5 +418,19 @@ mod tests {
             Some("pass-revoked")
         );
         assert_eq!(header.problems().len(), 0);
+    }
+
+    #[test]
+    fn only_a_mode_that_is_not_regular_is_put_in_words() {
+        assert_eq!(mode_words("regular"), None);
+        assert_eq!(mode_words(""), None);
+        assert_eq!(
+            mode_words("reverse:https://app.example.test").as_deref(),
+            Some("reverse -> https://app.example.test")
+        );
+        assert_eq!(
+            mode_words("upstream:http://corp:3128").as_deref(),
+            Some("upstream -> http://corp:3128")
+        );
     }
 }

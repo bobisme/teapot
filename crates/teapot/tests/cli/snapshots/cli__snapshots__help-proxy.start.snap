@@ -12,6 +12,9 @@ Options:
                             control socket.
       --insecure            Let a failed upstream certificate verification through for every
                             host. The failure is still recorded on the flow.
+      --keep-host           In reverse mode, send the client's `Host` to the target instead of
+                            the target's own (virtual-host testing); the name is still checked
+                            against the pass. Only with a reverse mode.
       --listen <ADDR:PORT>  Listen on this address instead of `[proxy] address` and `port`, such
                             as `127.0.0.1:8080` (port 0 picks a free one).
       --mode <MODE>         The listener mode instead of `[proxy] mode`: `regular`,
@@ -36,7 +39,7 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Starts the engine for the project: the proxy listener, the store writer and the control socket other teapot commands reach it on. In the foreground it runs until SIGINT or SIGTERM (a second one exits at once) or `teapot proxy stop`; with --detach it runs in the background and the command returns once it answers. If an engine already runs for the project, the command returns that one and starts nothing; asking for different settings than it runs with is refused. --mode (or `[proxy] mode`, `teapot config set proxy.mode`) is the listener mode: `regular` (the default), `reverse:https://target` or `upstream:http://corp:3128`; a bad mode is refused with the forms that are valid (exit 1), and changing it needs a restart. With a pass attached it runs under playpen when playpen is installed and `playpen doctor` passes (--no-enforce opts out). The policy of an engine started with a pass or --lock-policy is locked until it stops.
+Starts the engine for the project: the proxy listener, the store writer and the control socket other teapot commands reach it on. In the foreground it runs until SIGINT or SIGTERM (a second one exits at once) or `teapot proxy stop`; with --detach it runs in the background and the command returns once it answers. If an engine already runs for the project, the command returns that one and starts nothing; asking for different settings than it runs with is refused. --mode (or `[proxy] mode`, `teapot config set proxy.mode`) is the listener mode: `regular` (the default), `reverse:https://target` or `upstream:http://corp:3128`; a bad mode is refused with the forms that are valid (exit 1), and changing it needs a restart. In reverse mode every request on the listener goes to the target (TLS and plain HTTP both served), with the target's Host unless --keep-host; CONNECT and absolute-form requests are refused 400, redirects (Location) and cookies are passed through unrewritten, and a target the pass does not permit stops the start. With a pass attached it runs under playpen when playpen is installed and `playpen doctor` passes (--no-enforce opts out). The policy of an engine started with a pass or --lock-policy is locked until it stops.
 
 Examples:
   # Run in the foreground

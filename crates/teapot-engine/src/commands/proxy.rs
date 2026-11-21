@@ -335,7 +335,7 @@ fn mode_not_built(error: &crate::modes::ModeNotBuilt) -> CommandError {
 /// `--detach` forks), so the refusal is this command's own. The mode is
 /// `--mode`, else `[proxy] mode`; a config that does not load is left to the
 /// start itself to report.
-fn refuse_unserved_mode(dir: &ProjectDir, flag: Option<Mode>) -> Result<(), CommandError> {
+fn refuse_unserved_mode(dir: &ProjectDir, flag: Option<Mode>) -> Result<Mode, CommandError> {
     // A config that does not load (a `[proxy]` value that is wrong included)
     // stops the start whichever way it is reached, so say so here, as the
     // usage error the foreground start gives, not as a background engine
@@ -347,7 +347,25 @@ fn refuse_unserved_mode(dir: &ProjectDir, flag: Option<Mode>) -> Result<(), Comm
         },
         Err(e) => return Err(config_error(e)),
     };
-    crate::modes::require_built(&flag.unwrap_or(configured)).map_err(|e| mode_not_built(&e))
+    let mode = flag.unwrap_or(configured);
+    crate::modes::require_built(&mode).map_err(|e| mode_not_built(&e))?;
+    Ok(mode)
+}
+
+/// bn-arg6: `--keep-host` means something only in reverse mode; anywhere
+/// else it is refused rather than ignored.
+fn refuse_stray_keep_host(keep_host: bool, mode: &Mode) -> Result<(), CommandError> {
+    if keep_host && !matches!(mode, Mode::Reverse { .. }) {
+        return Err(CommandError::usage(
+            "keep-host-without-reverse",
+            format!(
+                "--keep-host applies only to reverse mode, and this engine would run in {} mode",
+                mode.word()
+            ),
+        )
+        .with_fix("teapot proxy start --mode reverse:https://app.example.test --keep-host"));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -862,7 +880,8 @@ pub fn start(
     let dir = teapot_store::project::locate(project.as_deref(), &here, env)
         .map_err(start_project_error)?
         .dir;
-    refuse_unserved_mode(&dir, mode)?;
+    let effective = refuse_unserved_mode(&dir, mode)?;
+    refuse_stray_keep_host(args.keep_host, &effective)?;
     let detached_child = env.get(DETACHED_ENV).is_some();
     if args.detach && !detached_child {
         refuse_unenforceable(&dir, &here, request)?;
@@ -1023,6 +1042,8 @@ pub fn engine_error(error: EngineError) -> CommandError {
         | EngineError::BudgetConfig(_)
         | EngineError::LogConfig(_) => config_error(message),
         EngineError::Mode(e) => mode_not_built(&e),
+        // bn-arg6: the reverse target is refused before anything binds.
+        EngineError::Reverse(e) => CommandError::refused(e.code(), message).with_fix(e.fix()),
         EngineError::Listen(_) => CommandError::system("listen-failed", message)
             .with_fix("teapot proxy start --listen 127.0.0.1:0"),
         EngineError::Enforce(_) => {
@@ -1074,6 +1095,7 @@ fn run_here(
     options.listen = listen;
     options.insecure = args.insecure;
     options.mode = args.mode.as_deref().map(parse_mode).transpose()?;
+    options.keep_host = args.keep_host;
     // A detached engine has no terminal: its log file is enough.
     options.log = Some(LogOptions {
         level: None,

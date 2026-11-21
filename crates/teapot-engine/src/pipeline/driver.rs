@@ -80,6 +80,7 @@
 //!
 //! Owner: bn-3ad.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::ops::Range;
@@ -433,9 +434,20 @@ pub struct Exchange {
     /// bn-175c: inputs held by the prefix phase, delivered in order once
     /// the response is in its body phase again.
     queued: VecDeque<Input>,
+    /// bn-arg6: reverse mode's route (`crate::modes::reverse`): where every
+    /// request goes, in place of what it names.
+    reverse: Option<Arc<crate::modes::reverse::ReverseRoute>>,
 }
 
 impl Exchange {
+    /// bn-arg6: the exchange of a reverse listener (`crate::modes::reverse`):
+    /// the request goes to `route`'s target, with its `Host`, whatever it
+    /// names; `None` changes nothing.
+    #[must_use]
+    pub fn with_reverse(mut self, route: Option<Arc<crate::modes::reverse::ReverseRoute>>) -> Self {
+        self.reverse = route;
+        self
+    }
     /// A new exchange, waiting for the request head.
     #[must_use]
     pub const fn new(parts: ExchangeParts) -> Self {
@@ -476,6 +488,7 @@ impl Exchange {
             intercept_edited: false,
             response_prefix: None,
             queued: VecDeque::new(),
+            reverse: None,
         }
     }
 
@@ -757,6 +770,21 @@ impl Exchange {
             );
             return;
         }
+        // bn-arg6: a reverse listener sends the request to its target, or
+        // refuses it (`CONNECT`, absolute-form) before anything else. The
+        // request as received was recorded as the client sent it; from here
+        // on it is the routed one, so the routing is not an edit.
+        if let Some(route) = self.reverse.clone()
+            && let Some(received) = self.received.as_ref()
+        {
+            match route.route(received) {
+                Ok(routed) => self.received = Some(routed.request),
+                Err(refused) => {
+                    self.refuse_request(400, "Bad Request", FlowState::Error, &refused.to_string());
+                    return;
+                }
+            }
+        }
         if matches!(framing, Framing::Tunnel) {
             self.refuse_request(
                 400,
@@ -769,7 +797,12 @@ impl Exchange {
         let Some(received) = self.received.clone() else {
             return self.misuse(&Phase::ReqFraming, &Input::Request(Event::Framing(framing)));
         };
-        let destination = match destination_of(&received, &self.parts.facts) {
+        let found = match &self.reverse {
+            // bn-arg6: the target, whatever the request names.
+            Some(route) => Ok(route.target().clone()),
+            None => destination_of(&received, &self.parts.facts),
+        };
+        let destination = match found {
             Ok(destination) => destination,
             Err(e) => {
                 let text = format!("no destination: {e}");
@@ -1393,11 +1426,21 @@ impl Exchange {
         else {
             return self.fail_closed("the gate was reached without a request");
         };
+        // bn-arg6: a reverse request is judged without the client side's
+        // names, and with `--keep-host` about the kept name
+        // (`crate::modes::reverse`, "A request").
+        let (facts, judged) = match &self.reverse {
+            Some(route) => (
+                crate::modes::reverse::ReverseRoute::judged_facts(&self.parts.facts),
+                Cow::Owned(route.gate_destination(request, destination)),
+            ),
+            None => (Cow::Borrowed(&self.parts.facts), Cow::Borrowed(destination)),
+        };
         let verdict = self.parts.gate.check(&GateQuery {
             request,
-            destination,
+            destination: &judged,
             provenance: &self.parts.provenance,
-            facts: &self.parts.facts,
+            facts: &facts,
         });
         match verdict {
             GateVerdict::Allow { tags } => {

@@ -194,13 +194,9 @@ fn a_malformed_mode_url_names_the_form_expected() {
 #[test]
 fn a_mode_nothing_serves_yet_is_refused_in_plain_words_before_anything_starts() {
     let world = World::new();
+    // bn-arg6: reverse mode is served (`reverse.rs`); upstream is not yet.
     for args in [
-        &[
-            "proxy",
-            "start",
-            "--mode",
-            "reverse:https://target.example.test",
-        ][..],
+        &["proxy", "start", "--mode", "upstream:http://corp:3128"][..],
         &[
             "proxy",
             "start",
@@ -223,7 +219,7 @@ fn a_mode_nothing_serves_yet_is_refused_in_plain_words_before_anything_starts() 
         );
     }
     // The same through `[proxy] mode`.
-    world.config("[proxy]\nmode = \"reverse:https://target.example.test\"\n");
+    world.config("[proxy]\nmode = \"upstream:http://corp:3128\"\n");
     let (exit, value) = world.json(&["proxy", "start", "--detach"]);
     assert_eq!(exit, 1, "{value:#}");
     assert_eq!(value["error"]["reason"], "mode-not-built", "{value:#}");

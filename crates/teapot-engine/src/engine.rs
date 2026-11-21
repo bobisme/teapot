@@ -124,6 +124,10 @@ pub const FORCED_EXIT_STATUS: i32 = 2;
 
 /// How to run an engine.
 #[derive(Debug, Clone)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent start options, each set by its own flag and read once (bn-arg6 added keep_host)"
+)]
 pub struct EngineOptions {
     /// The project.
     pub project: ProjectDir,
@@ -163,6 +167,9 @@ pub struct EngineOptions {
     /// `proxy start --mode` (bn-ouw4): this listener mode instead of
     /// `[proxy] mode`.
     pub mode: Option<teapot_core::mode::Mode>,
+    /// `proxy start --keep-host` (bn-arg6): in reverse mode, send the
+    /// client's `Host` instead of the target's (`crate::modes::reverse`).
+    pub keep_host: bool,
 }
 
 impl EngineOptions {
@@ -191,6 +198,7 @@ impl EngineOptions {
             listen: None,
             insecure: false,
             mode: None,
+            keep_host: false,
         }
     }
 }
@@ -619,6 +627,10 @@ pub enum EngineError {
     /// The listener mode is valid but not served yet (bn-ouw4).
     #[error(transparent)]
     Mode(#[from] crate::modes::ModeNotBuilt),
+    /// The reverse target cannot be served: the pass does not permit it, it
+    /// does not resolve, or it is teapot's own listener (bn-arg6).
+    #[error(transparent)]
+    Reverse(#[from] crate::modes::reverse::StartRefused),
     /// The runtime could not be built, or its reactor is the fallback.
     #[error(transparent)]
     Runtime(#[from] RuntimeError),
@@ -754,6 +766,7 @@ pub fn run(
         listen,
         insecure,
         mode,
+        keep_host,
     } = options;
     let clock = SystemClock::shared();
 
@@ -792,6 +805,22 @@ pub fn run(
         workers: proxy.workers,
         platform_reactor,
     })?;
+    // bn-arg6: a reverse target the pass does not permit stops the start
+    // here, before anything is bound or dialled (`crate::modes::reverse`).
+    let reverse = crate::modes::reverse::ReverseRoute::of_mode(&proxy.mode, keep_host)
+        .map_err(crate::modes::reverse::StartRefused::from)?;
+    let reverse_addrs = match &reverse {
+        Some(route) => {
+            let (route, gate, resolver) = (route.clone(), gate.clone(), Arc::clone(&resolver));
+            rt.runtime
+                .block_on(async move {
+                    let cx = Cx::current()?;
+                    Some(crate::modes::reverse::check_target(&cx, &route, &gate, &*resolver).await)
+                })
+                .unwrap_or_else(|| Ok(Vec::new()))?
+        }
+        None => Vec::new(),
+    };
 
     // 3. The CA and its minter.
     let ca_store = CaStore::default_location(&env)?;
@@ -914,6 +943,10 @@ pub fn run(
     })?;
     if let Some(warning) = bound.exposure.warning(bound.addr) {
         tracing::warn!("{warning}");
+    }
+    // bn-arg6: a reverse target that is this listener would loop.
+    if let Some(route) = &reverse {
+        crate::modes::reverse::refuse_own_listener(route, &reverse_addrs, bound.addr)?;
     }
 
     // 10. Signals.
@@ -1235,6 +1268,7 @@ pub fn run(
                 .with_noise(noise_events),
             // M4 (notes/m4-layout.md): connection-context fields.
             // bn-arg6: reverse mode on the main listener (`crate::modes::reverse`).
+            reverse: reverse.map(Arc::new),
             ..ConnContext::new(
                 clock.clone(),
                 resolver,
