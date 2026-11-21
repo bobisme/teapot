@@ -200,6 +200,16 @@ impl App {
         self
     }
 
+    /// The text the commands the TUI prints for a person (the trust command)
+    /// carry for the project, ` --project <dir>`; `None` for no flag. The
+    /// caller takes the decision from the CLI's one rule
+    /// (`teapot::printed::project_flag`, bn-20av).
+    #[must_use]
+    pub fn with_printed_project(self, project: Option<String>) -> Self {
+        self.scripts.set_project(project);
+        self
+    }
+
     /// The keymap: bindings for help and the footer, `resolve` for overlays.
     #[must_use]
     pub const fn keymap(&self) -> &keymap::Keymap {

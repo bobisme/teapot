@@ -410,6 +410,8 @@ fn run_inner(args: &TuiArgs, env: &Env, stderr: &mut dyn Write) -> Result<(), Co
             CommandError::system("project-error", e.to_string()).with_fix("teapot doctor")
         })?
         .dir;
+    // bn-2e30: the trust command the TUI prints follows the CLI's one rule.
+    let printed_project = crate::printed::project_flag(args.project.as_deref(), &cwd, env);
     let buffer = LogBuffer::new(log_sink::DEFAULT_CAPACITY);
     let reached = reach(
         &dir,
@@ -441,6 +443,7 @@ fn run_inner(args: &TuiArgs, env: &Env, stderr: &mut dyn Write) -> Result<(), Co
         .with_keymap(Keymap::load_user(teapot_tui::app::actions::ACTIONS, env))
         .with_bridge(bridge)
         .with_client(client.clone())
+        .with_printed_project(printed_project)
         .with_filter_values(CommandValues::new(client))
         .with_selection(attachment.selection())
         // bn-2dne: the noise choice is kept per project; before the tail filter.

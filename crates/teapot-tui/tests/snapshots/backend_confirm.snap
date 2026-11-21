@@ -6,13 +6,13 @@
                                                │
                                                │
                                                │
-                                               │
-                      ┌Delete flows──────────────────────┐
-                      │                                  │
-                      │ Delete 3 flows and their bodies? │
-                      │                                  │
-                      │ [ Delete ]  [ Keep ]             │
-                      └──────────────────────────────────┘
+                     ┌Delete flows───────────────────────┐
+                     │                                   │
+                     │ Delete 3 flows and their bodies?  │
+                     │                                   │
+                     │ [ Delete ]  [ Keep ]              │
+                     │ y: Delete   n, Esc or Enter: Keep │
+                     └───────────────────────────────────┘
                                                │
                                                │
                                                │

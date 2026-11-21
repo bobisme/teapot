@@ -43,7 +43,7 @@ pub(crate) fn on_done(app: &mut App, done: &CommandDone) -> bool {
         && done.call.confirmation == Confirmation::None
     {
         let again = Msg::Line(Request::Run(done.call.clone().confirmed()));
-        let question = format!("{} Run `{}`?", error.message(), words(&done.call.command));
+        let question = crate::app::actions::run_question(app, &done.call.command);
         app.confirm(Confirm::new("Confirm", question, again).labels("Run", "Cancel"));
         return true;
     }

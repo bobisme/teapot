@@ -127,6 +127,9 @@ pub struct Shell {
     pass: PassLine,
     toasts: Toasts,
     status: Option<(Role, String)>,
+    /// bn-2e30: set while the status text is a command's result: the time it
+    /// has left (the toast lifetime). It goes with the next change of view.
+    result_life: Option<Duration>,
     since_poll: Duration,
     polling: bool,
     /// The engine cannot be reached any more (bn-dqg3).
@@ -143,6 +146,7 @@ impl Default for Shell {
             pass: PassLine::default(),
             toasts: Toasts::default(),
             status: None,
+            result_life: None,
             // The first tick asks at once.
             since_poll: STATUS_EVERY,
             polling: false,
@@ -164,6 +168,7 @@ impl Shell {
     fn note_gone(&mut self) {
         if !self.gone {
             self.gone = true;
+            self.result_life = None;
             self.status = Some((Role::Error, format!("{ENGINE_STOPPED}; q quits")));
         }
     }
@@ -176,6 +181,11 @@ impl Shell {
 
     /// Focuses `view`; returns its keymap context.
     pub fn focus(&mut self, view: View) -> &str {
+        if view != self.view && self.result_life.take().is_some() {
+            // bn-2e30: a command's result does not follow a person to
+            // another view.
+            self.status = None;
+        }
         self.view = view;
         view.context().clone_into(&mut self.context);
         &self.context
@@ -241,12 +251,20 @@ impl Shell {
         {
             return;
         }
+        self.result_life = None;
         self.status = Some((role, escape(text)));
     }
 
-    /// Ages the toasts and the status poll timer by `dt`.
+    /// Ages the toasts, the status poll timer and a command's result on the
+    /// status line by `dt`.
     pub fn age(&mut self, dt: Duration) {
         self.toasts.tick(dt);
+        if let Some(left) = self.result_life {
+            self.result_life = left.checked_sub(dt).filter(|l| !l.is_zero());
+            if self.result_life.is_none() {
+                self.status = None;
+            }
+        }
         self.since_poll = self.since_poll.saturating_add(dt);
     }
 
@@ -314,6 +332,7 @@ impl Shell {
             text = format!("{text} - run: {fix}");
         }
         self.toasts.push(Level::Error, &text);
+        self.result_life = None;
         self.status = Some((Role::Error, escape(&text)));
         // A refused stop still changes what the header should say.
         self.poll_soon();
@@ -322,11 +341,12 @@ impl Shell {
     fn succeeded(&mut self, done: &CommandDone, envelope: &Envelope) {
         if done.action == actions::STOP {
             self.stop_report(&envelope.value);
-        } else {
-            self.status = Some((
-                Role::Success,
-                escape(&format!("{}: done", done.call.command)),
-            ));
+        } else if let Some(sentence) = result_sentence(&done.call.command, &envelope.value) {
+            self.status = Some((Role::Success, escape(&sentence)));
+            self.result_life = Some(toasts::INFO_FOR);
+        } else if self.result_life.take().is_some() {
+            // bn-2e30: nothing to say, and the last result is old news.
+            self.status = None;
         }
         self.poll_soon();
     }
@@ -344,6 +364,7 @@ impl Shell {
             format!("stopped {}: {}", stopped.cancelled.len(), labels.join(", "))
         };
         self.toasts.push(Level::Info, &text);
+        self.result_life = None;
         self.status = Some((Role::Warning, escape(&text)));
         if !stopped.cancelled.is_empty() {
             self.header.stopped_now(stopped.cancelled.len());
@@ -406,6 +427,24 @@ impl Shell {
             })
             .collect();
         chrome::toast_stack(surface, area, &items, TOAST_WIDTH);
+    }
+}
+
+/// bn-2e30: what the status line says after `command` worked: a sentence a
+/// person can read, or `None` (never the raw `noun.verb: done`). Most
+/// commands show their result somewhere else (an overlay, a row, a toast).
+fn result_sentence(command: &str, value: &Value) -> Option<String> {
+    match command {
+        "scope.list" => {
+            let rows = crate::overlays::scope::rows_of(value)?;
+            Some(match rows.len() {
+                0 => "scope: no rules".to_owned(),
+                1 => "scope: 1 rule".to_owned(),
+                n => format!("scope: {n} rules"),
+            })
+        }
+        "scripts.reload" => Some("scripts reloaded".to_owned()),
+        _ => None,
     }
 }
 

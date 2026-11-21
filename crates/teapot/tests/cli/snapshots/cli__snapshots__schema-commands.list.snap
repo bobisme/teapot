@@ -226,6 +226,11 @@ expression: pretty(schema)
             "minimum": 0,
             "type": "integer"
           },
+          "level_declared": {
+            "default": false,
+            "description": "Whether the script wrote `level` itself (bn-2e30). False means 2 is\nonly the default of an undeclared `t.command`, which a dialog says so\ninstead of calling the command destructive.",
+            "type": "boolean"
+          },
           "line": {
             "description": "The line of the `t.command` call.",
             "format": "uint32",

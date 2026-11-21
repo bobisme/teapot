@@ -97,6 +97,7 @@ pub fn describe(script: &str, reg: &CommandReg) -> ScriptCommand {
         line: reg.line,
         mutates: reg.mutates,
         level: reg.level.number(),
+        level_declared: reg.level_declared,
         args: reg
             .args
             .iter()

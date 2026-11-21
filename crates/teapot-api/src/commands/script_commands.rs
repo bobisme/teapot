@@ -94,6 +94,11 @@ pub struct ScriptCommand {
     pub mutates: bool,
     /// 1 (no confirmation) or 2 (`--yes` off a terminal).
     pub level: u8,
+    /// Whether the script wrote `level` itself (bn-2e30). False means 2 is
+    /// only the default of an undeclared `t.command`, which a dialog says so
+    /// instead of calling the command destructive.
+    #[serde(default)]
+    pub level_declared: bool,
     /// Its arguments, in declaration order.
     pub args: Vec<ScriptArg>,
 }
@@ -384,6 +389,7 @@ mod tests {
             line: Some(12),
             mutates: true,
             level: 2,
+            level_declared: false,
             args: vec![
                 ScriptArg {
                     name: "limit".into(),

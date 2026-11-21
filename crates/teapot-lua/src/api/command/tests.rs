@@ -73,10 +73,15 @@ t.command("orders.show", {
     assert_eq!(dump.help, "List order IDs seen");
     assert!(dump.mutates, "mutates by default");
     assert_eq!(dump.level, CommandLevel::Two, "level 2 by default");
+    assert!(
+        !dump.level_declared,
+        "bn-2e30: the default is not a declaration"
+    );
     assert_eq!(dump.line, Some(2));
     let show = &regs[1];
     assert!(!show.mutates);
     assert_eq!(show.level, CommandLevel::One);
+    assert!(show.level_declared);
     assert_eq!(
         show.args,
         [

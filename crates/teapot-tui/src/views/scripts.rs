@@ -95,19 +95,28 @@ const MAX_ROWS: usize = 500;
 /// Rows of the detail pane under the table.
 const DETAIL_ROWS: u16 = 8;
 
-/// The command that trusts script `name`, quoted for a shell: only a
-/// fallback for a row that carries no `fix`.
-/// The command that trusts `row`: the engine's `fix`, else built here.
+/// The command that trusts `row`, to type in a terminal.
+///
+/// It is the engine's `fix` (else built from the name), as given. `flag` is
+/// what the one printed-command rule (`teapot::printed::project_flag`, bn-20av)
+/// decided for this run, ` --project <dir>` or nothing; it is added unless the
+/// command already names a project.
 #[must_use]
-pub fn trust_command(row: &ScriptRow) -> String {
-    row.fix
-        .clone()
-        .filter(|f| !f.is_empty())
-        .unwrap_or_else(|| trust_command_of(&row.name))
-}
-
-fn trust_command_of(name: &str) -> String {
-    format!("teapot scripts trust {}", shell_quote(name))
+pub fn trust_command(row: &ScriptRow, flag: Option<&str>) -> String {
+    let mut text = row
+        .fix
+        .as_deref()
+        .filter(|f| f.starts_with("teapot scripts "))
+        .map_or_else(
+            || format!("teapot scripts trust {}", shell_quote(&row.name)),
+            str::to_owned,
+        );
+    if let Some(flag) = flag
+        && !text.contains("--project")
+    {
+        text.push_str(flag);
+    }
+    text
 }
 
 /// The advice of `scripts list` that says what is wrong with the Lua host
@@ -139,6 +148,9 @@ struct State {
     /// Whether a read has finished.
     read: bool,
     commands: Vec<ScriptCommand>,
+    /// The ` --project <dir>` text the printed commands carry, if any
+    /// (decided by `teapot::printed::project_flag`, bn-20av and bn-2e30).
+    project: Option<String>,
     /// The catalog with the script commands; `None` means the built-ins.
     catalog: Option<Arc<Catalog>>,
     /// The generation of the set `commands` come from; the outer `None` is
@@ -180,6 +192,11 @@ impl ScriptsHandle {
     #[must_use]
     pub fn commands(&self) -> Vec<ScriptCommand> {
         self.lock().commands.clone()
+    }
+
+    /// Sets the directory printed commands name with `--project` (bn-2e30).
+    pub fn set_project(&self, project: Option<String>) {
+        self.lock().project = project;
     }
 
     /// The selected row's index.
@@ -343,7 +360,7 @@ fn apply(s: &mut State, arrival: Arrival, toasts: &mut Vec<(String, Option<Strin
                     if let Some(before) = s.rows.iter().find(|b| b.name == row.name)
                         && was_disabled(before, row)
                     {
-                        toasts.push((disabled_text(row), row.file.clone()));
+                        toasts.push((disabled_text(row, s.project.as_deref()), row.file.clone()));
                     }
                 }
             }
@@ -425,7 +442,7 @@ fn error_reason(row: &ScriptRow) -> String {
     }
 }
 
-fn disabled_text(row: &ScriptRow) -> String {
+fn disabled_text(row: &ScriptRow, project: Option<&str>) -> String {
     let why = if row.state == state::UNTRUSTED {
         "its file changed since it was trusted".to_owned()
     } else {
@@ -433,7 +450,7 @@ fn disabled_text(row: &ScriptRow) -> String {
     };
     let mut text = format!("script {} was disabled: {why}", row.name);
     if row.state == state::UNTRUSTED {
-        let _ = write!(text, " - run: {}", trust_command(row));
+        let _ = write!(text, " - run: {}", trust_command(row, project));
     } else if row.state == state::DISABLED {
         // After repeated hook failures (bn-30oe): fix the script, then reload.
         let _ = write!(
@@ -500,13 +517,15 @@ pub fn up(app: &mut App) -> Cmd<Msg> {
 /// `t`: shows the command that trusts the selected script, when it needs
 /// trusting. It never runs it: trust is a typed confirmation in a terminal.
 pub fn show_trust(app: &mut App) -> Cmd<Msg> {
-    let row = {
+    let (row, project) = {
         let s = app.scripts.lock();
-        s.rows.get(s.selected).cloned()
+        (s.rows.get(s.selected).cloned(), s.project.clone())
     };
     match row {
         None => app.toast(Level::Info, "There is no script to trust"),
-        Some(row) if row.state == state::UNTRUSTED => app.open(TrustInfo::new(&row)),
+        Some(row) if row.state == state::UNTRUSTED => {
+            app.open(TrustInfo::new(&row, project.as_deref()));
+        }
         Some(row) => app.toast(
             Level::Info,
             &format!("{} is {}: there is nothing to trust", row.name, row.state),
@@ -521,7 +540,7 @@ struct TrustInfo {
 }
 
 impl TrustInfo {
-    fn new(row: &ScriptRow) -> Self {
+    fn new(row: &ScriptRow, project: Option<&str>) -> Self {
         let mut lines = vec![
             (
                 format!("{} is not approved, so none of it runs.", escape(&row.name)),
@@ -532,7 +551,10 @@ impl TrustInfo {
                 "Read the script, then trust it in a terminal:".to_owned(),
                 Role::Text,
             ),
-            (format!("  {}", escape(&trust_command(row))), Role::Accent),
+            (
+                format!("  {}", escape(&trust_command(row, project))),
+                Role::Accent,
+            ),
             (String::new(), Role::Text),
             (
                 "It asks you to type a confirmation; the TUI does not trust for you.".to_owned(),
@@ -646,7 +668,7 @@ fn role_of(state: &str) -> Role {
 impl App {
     /// Draws the Scripts view in `area`.
     pub fn draw_scripts(&self, surface: &mut Surface<'_, '_>, area: Rect) {
-        let (rows, problem, read, selected, host) = {
+        let (rows, problem, read, selected, host, project) = {
             let s = self.scripts.lock();
             (
                 s.rows.clone(),
@@ -654,6 +676,7 @@ impl App {
                 s.read,
                 s.selected,
                 s.host.clone(),
+                s.project.clone(),
             )
         };
         if area.height < 3 || area.width < 20 {
@@ -701,7 +724,7 @@ impl App {
         if detail_rows > 0 {
             let at = Rect::new(area.x, table.bottom(), area.width, detail_rows);
             if let Some(row) = rows.get(selected) {
-                draw_detail(surface, at, row);
+                draw_detail(surface, at, row, project.as_deref());
             }
         }
     }
@@ -796,7 +819,7 @@ fn short_error(row: &ScriptRow) -> Option<String> {
     Some(short)
 }
 
-fn draw_detail(surface: &mut Surface<'_, '_>, area: Rect, row: &ScriptRow) {
+fn draw_detail(surface: &mut Surface<'_, '_>, area: Rect, row: &ScriptRow, project: Option<&str>) {
     let mut lines: Vec<Line<'_>> = Vec::new();
     let muted = |text: String| Line::from_spans([Span::role(text, Role::Muted)]);
     let plain = |label: &str, text: String| {
@@ -858,7 +881,7 @@ fn draw_detail(surface: &mut Surface<'_, '_>, area: Rect, row: &ScriptRow) {
     if row.state == state::UNTRUSTED {
         lines.push(Line::from_spans([
             Span::role(" trust: ", Role::Muted),
-            Span::role(escape(&trust_command(row)), Role::Accent),
+            Span::role(escape(&trust_command(row, project)), Role::Accent),
             Span::role(
                 "  (in a terminal; it asks you to type a confirmation)",
                 Role::Muted,

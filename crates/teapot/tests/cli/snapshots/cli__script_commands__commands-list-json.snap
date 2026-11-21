@@ -15,6 +15,7 @@ expression: "serde_json::to_string_pretty(&listed).expect(\"json\").replace(lab.
     {
       "args": [],
       "level": 1,
+      "level_declared": true,
       "line": 3,
       "mutates": false,
       "name": "orders.dump",
@@ -39,6 +40,7 @@ expression: "serde_json::to_string_pretty(&listed).expect(\"json\").replace(lab.
         }
       ],
       "level": 2,
+      "level_declared": false,
       "line": 7,
       "mutates": true,
       "name": "orders.show",
@@ -48,6 +50,7 @@ expression: "serde_json::to_string_pretty(&listed).expect(\"json\").replace(lab.
     {
       "args": [],
       "level": 1,
+      "level_declared": true,
       "line": 20,
       "mutates": false,
       "name": "orders.boom",
@@ -57,6 +60,7 @@ expression: "serde_json::to_string_pretty(&listed).expect(\"json\").replace(lab.
     {
       "args": [],
       "level": 1,
+      "level_declared": true,
       "line": 25,
       "mutates": false,
       "name": "orders.raw",
@@ -66,6 +70,7 @@ expression: "serde_json::to_string_pretty(&listed).expect(\"json\").replace(lab.
     {
       "args": [],
       "level": 1,
+      "level_declared": true,
       "line": 32,
       "mutates": false,
       "name": "orders.seen",
@@ -75,6 +80,7 @@ expression: "serde_json::to_string_pretty(&listed).expect(\"json\").replace(lab.
     {
       "args": [],
       "level": 1,
+      "level_declared": true,
       "line": 36,
       "mutates": true,
       "name": "orders.bump",

@@ -266,6 +266,7 @@ fn command(lua: &Lua, args: MultiValue) -> mlua::Result<()> {
         args: Vec::new(),
         mutates: true,
         level: CommandLevel::default(),
+        level_declared: false,
         line,
     };
     if let Some(options) = options {
@@ -332,8 +333,14 @@ fn read_options(
             ("help", Value::String(s)) => reg.help = help_line(&context, &s.to_string_lossy())?,
             ("args", Value::Table(t)) => reg.args = read_args(&context, &t, reserved_args)?,
             ("mutates", Value::Boolean(b)) => reg.mutates = b,
-            ("level", Value::Integer(1)) => reg.level = CommandLevel::One,
-            ("level", Value::Integer(2)) => reg.level = CommandLevel::Two,
+            ("level", Value::Integer(1)) => {
+                reg.level = CommandLevel::One;
+                reg.level_declared = true;
+            }
+            ("level", Value::Integer(2)) => {
+                reg.level = CommandLevel::Two;
+                reg.level_declared = true;
+            }
             ("level", Value::Integer(3)) => {
                 return Err(format!(
                     "{context}: level 3 (a person must type a confirmation) cannot be declared by a script command; use level 2, which needs --yes off a terminal"
