@@ -16,7 +16,8 @@
 //! (spike 3, found as a test hang; bn-1qnr).
 //!
 //! Owner: bn-3pqx (the types). bn-1qnr (scheduler, [`OpRunner`] contract,
-//! cancel), bn-33ca ([`OpRequest::HttpSend`]), bn-125r ([`OpRequest::Cmd`]),
+//! cancel), bn-33ca ([`OpRequest::HttpSend`]), bn-3adi
+//! ([`OpRequest::HttpSendAll`], [`OpValue::Batch`]), bn-125r ([`OpRequest::Cmd`]),
 //! bn-2ps4 ([`OpRequest::FlowsList`], [`OpRequest::FlowsGet`]), bn-6keo,
 //! bn-hnd4 and bn-3j1u ([`JobKind`]). Each fills its own variant's payload.
 
@@ -128,6 +129,10 @@ pub enum OpRequest {
     /// `t.http.send{...}` (bn-33ca): through the replay client, origin
     /// `script`, one unit per request and per redirect hop.
     HttpSend(HttpSend),
+    /// `t.http.send_all(requests, {concurrency = n})` (bn-3adi): each send
+    /// exactly as [`OpRequest::HttpSend`], at most `concurrency` in flight,
+    /// in one operation of the job. Answered with [`OpValue::Batch`].
+    HttpSendAll(HttpSendAll),
     /// `t.cmd(name, args)` (bn-125r): through the registry and its
     /// middleware (policy lock, levels, audit).
     Cmd {
@@ -181,6 +186,24 @@ impl HttpSend {
     pub const FOLLOW_DEFAULT: u8 = 10;
 }
 
+/// The fields of `t.http.send_all(requests, {concurrency = n})` (bn-3adi).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpSendAll {
+    /// The sends, in request order (at most [`HttpSendAll::MAX_REQUESTS`]).
+    pub requests: Vec<HttpSend>,
+    /// Most sends in flight at once (1 to [`HttpSendAll::MAX_CONCURRENCY`]).
+    pub concurrency: u8,
+}
+
+impl HttpSendAll {
+    /// Most requests one batch takes.
+    pub const MAX_REQUESTS: usize = 1_000;
+    /// Sends in flight when the script names no `concurrency`.
+    pub const CONCURRENCY_DEFAULT: u8 = 10;
+    /// Most sends in flight one batch asks for.
+    pub const MAX_CONCURRENCY: u8 = 50;
+}
+
 /// What an operation gave back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -202,6 +225,9 @@ pub enum OpValue {
         /// Where to continue when `cut` (the CLI's `--after`).
         next: Option<String>,
     },
+    /// One outcome per request of a batch, in request order
+    /// ([`OpRequest::HttpSendAll`]): a failed entry never fails the batch.
+    Batch(Vec<OpResult>),
 }
 
 /// Why an operation failed. Raised in Lua as a table with these fields

@@ -23,18 +23,34 @@
 //! the flow named in the message. A refused redirect hop is not an error:
 //! the redirect itself is returned.
 //!
-//! Owner: bn-33ca.
+//! `t.http.send_all` (bn-3adi) is [`send_all`]: the same [`send`] for each
+//! request, at most `concurrency` at once, as fibers of the one operation's
+//! task (`asupersync::cx::fiber::scope`: structured, they borrow the client
+//! and the scope waits for every one). Nothing is sent another way, so the
+//! window paces each send and the allocator spends one unit for each. The
+//! task lives in the job's region: cancelling the job cancels every send in
+//! flight (they await on the task's `Cx`) and no further send starts. A
+//! `teapot stop` cuts the sends in flight through the stop path; it latches
+//! nothing, so the batch is one piece of work as `requests send --times N`
+//! is (bn-3e5): it reads the stop generation before its first send and
+//! starts no send once it moved. Either way the batch answers with what
+//! finished and an error entry for each of the rest: the stop's error
+//! (exit 4, its reason) after a stop, [`super::cancelled`] after a cancel.
+//!
+//! Owner: bn-33ca; [`send_all`]: bn-3adi.
 
 use std::collections::BTreeSet;
+use std::sync::{Mutex, PoisonError};
 
 use asupersync::Cx;
+use asupersync::cx::fiber;
 use teapot_api::registry::CommandError;
 use teapot_core::decode::{Limits as DecodeLimits, decode_body};
 use teapot_core::flow::{
     Annotations, Completeness, ConnectionFacts, Flow, FlowId, Origin, Provenance,
 };
 use teapot_lua::handoff::{BodyState, FlowSnapshot};
-use teapot_lua::ops::{HttpSend, OpError, OpResult, OpValue};
+use teapot_lua::ops::{HttpSend, HttpSendAll, OpError, OpResult, OpValue};
 
 use crate::clock::SharedClock;
 use crate::commands::requests::{base_request, parse_url};
@@ -106,6 +122,82 @@ pub async fn send<R: Resolve + 'static, D: Dial>(
         .await
         .map_err(|e| op_error(&CommandError::from(&e)))?;
     answer(&replayed)
+}
+
+/// Sends every request of `batch` with [`send`], at most
+/// `batch.concurrency` in flight (module docs), and answers
+/// [`OpValue::Batch`]: one outcome per request, in request order.
+///
+/// # Errors
+///
+/// None of its own: a refused or failed send is an `Err` entry of the
+/// batch. A request the batch never sent (its job was cancelled first) is
+/// the stop's error after a stop, else the [`super::cancelled`] error.
+pub async fn send_all<R: Resolve + 'static, D: Dial>(
+    cx: &Cx,
+    client: &ReplayClient<R, D>,
+    clock: &SharedClock,
+    batch: HttpSendAll,
+) -> OpResult {
+    let HttpSendAll {
+        requests,
+        concurrency,
+    } = batch;
+    let total = requests.len();
+    let workers = usize::from(concurrency.clamp(1, HttpSendAll::MAX_CONCURRENCY)).min(total);
+    let window = client.window();
+    let generation = window.generation();
+    // The requests not yet started, taken in order by whichever worker is
+    // free; none once the job is cancelled or a stop came.
+    let queue = Mutex::new(requests.into_iter().enumerate());
+    let queue = &queue;
+    let next = move || {
+        if cx.is_cancel_requested() || window.stopped_since(generation).is_some() {
+            return None;
+        }
+        queue.lock().unwrap_or_else(PoisonError::into_inner).next()
+    };
+    let finished: Vec<(usize, OpResult)> = fiber::scope(|scope| async move {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(async move {
+                    let mut out = Vec::new();
+                    while let Some((at, request)) = next() {
+                        out.push((at, send(cx, client, clock, request).await));
+                    }
+                    out
+                })
+            })
+            .collect();
+        let mut finished = Vec::with_capacity(total);
+        for handle in handles {
+            // A worker that panicked loses its entries: they are filled below.
+            if let Ok(out) = handle.await {
+                finished.extend(out);
+            }
+        }
+        finished
+    })
+    .await;
+    let mut results: Vec<Option<OpResult>> = vec![None; total];
+    for (at, result) in finished {
+        if let Some(slot) = results.get_mut(at) {
+            *slot = Some(result);
+        }
+    }
+    let unsent = window
+        .stopped_since(generation)
+        .map_or_else(super::cancelled, |stop| {
+            let mut error = op_error(&CommandError::from(&SendError::Stopped(Box::new(stop))));
+            error.message = format!("{} (not sent)", error.message);
+            error
+        });
+    Ok(OpValue::Batch(
+        results
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| Err(unsent.clone())))
+            .collect(),
+    ))
 }
 
 /// The script name as a stop-path label: printable, bounded.

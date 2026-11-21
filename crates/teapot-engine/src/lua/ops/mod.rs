@@ -5,7 +5,7 @@
 //! each owned by the bone of its file:
 //!
 //! - `HttpSend`: `http.rs` (bn-33ca), through `ctx.replay` only, origin
-//!   `script`.
+//!   `script`. `HttpSendAll`: the same, many at once (bn-3adi).
 //! - `Cmd`: `cmd.rs` (bn-125r), through the registry and its middleware as
 //!   client `script:<name>` (`ClientKind::Lua`), no terminal.
 //! - `FlowsList`, `FlowsGet`: `flows.rs` (bn-2ps4), store reads.
@@ -61,12 +61,16 @@ pub async fn run(cx: &Cx, engine: Option<&EngineCtx>, job: JobId, request: OpReq
                 engine.replay.committed().await;
                 result
             }
-            None => Err(OpError {
-                code: 1,
-                reason: "not-available".to_owned(),
-                message: "t.http.send needs a running engine".to_owned(),
-                fix: None,
-            }),
+            None => Err(no_engine("t.http.send")),
+        },
+        // bn-3adi: `OpRequest::HttpSendAll` (`http.rs`).
+        OpRequest::HttpSendAll(batch) => match engine {
+            Some(engine) => {
+                let result = http::send_all(cx, &engine.replay, &engine.clock, batch).await;
+                engine.replay.committed().await;
+                result
+            }
+            None => Err(no_engine("t.http.send_all")),
         },
         // bn-125r: `OpRequest::Cmd` (`cmd.rs`).
         // bn-2ps4: `OpRequest::FlowsList`, `OpRequest::FlowsGet` (`flows.rs`).
@@ -79,6 +83,16 @@ pub async fn run(cx: &Cx, engine: Option<&EngineCtx>, job: JobId, request: OpReq
             message: format!("this operation is not available yet: {}", name(&other)),
             fix: None,
         }),
+    }
+}
+
+/// The error of an operation that needs the engine, run without one.
+fn no_engine(api: &str) -> OpError {
+    OpError {
+        code: 1,
+        reason: "not-available".to_owned(),
+        message: format!("{api} needs a running engine"),
+        fix: None,
     }
 }
 
@@ -96,6 +110,7 @@ pub fn cancelled() -> OpError {
 const fn name(request: &OpRequest) -> &'static str {
     match request {
         OpRequest::HttpSend(_) => "t.http.send",
+        OpRequest::HttpSendAll(_) => "t.http.send_all",
         OpRequest::Cmd { .. } => "t.cmd",
         OpRequest::FlowsList { .. } => "t.flows.list",
         OpRequest::FlowsGet { .. } => "t.flows.get",

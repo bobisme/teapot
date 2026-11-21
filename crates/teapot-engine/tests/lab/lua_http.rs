@@ -1,7 +1,9 @@
-//! Lab tests of bn-33ca (M3, notes/m3-layout.md).
+//! Lab tests of bn-33ca and bn-3adi (M3, notes/m3-layout.md).
 //!
 //! `t.http.send` to a lab peer, origin script; out of scope refused with
 //! nothing dialled; teapot stop cuts a wait; 50 sends overlap.
+//! `t.http.send_all` (bn-3adi): 50 sends from one job overlap; results in
+//! request order with an out-of-scope entry; a stop mid-batch.
 //!
 //! The whole chain runs: a script's job on the real check thread
 //! (`teapot_lua::check`, `require("teapot")` as the engine installs it)
@@ -21,6 +23,8 @@
 //! side with virtual sleeps and for the check thread with blocking std
 //! receives (30 s hang guards only, rule 11).
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fmt::Write as _;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
@@ -32,7 +36,9 @@ use std::time::Duration;
 
 use asupersync::Cx;
 use asupersync::channel::mpsc::{UnboundedSender, unbounded};
+use asupersync::cx::{ChildRegion, ChildRegionSpec};
 use asupersync::time::sleep;
+use asupersync::types::CancelReason;
 use hallpass::StateDir;
 use serde_json::{Value, json};
 use teapot_core::flow::{Flow, FlowId, FlowState, Origin, Provenance};
@@ -59,7 +65,7 @@ use teapot_lua::Limits;
 use teapot_lua::check::{CheckHost, Stopped, install_module};
 use teapot_lua::handoff::OpId;
 use teapot_lua::ops::{
-    Caller, CompletionFn, Job, JobId, JobKind, JobResult, OpError, OpRequest, OpRunner,
+    Caller, CompletionFn, Job, JobError, JobId, JobKind, JobResult, OpError, OpRequest, OpRunner,
 };
 use teapot_store::backup::GcGate;
 use teapot_store::blob::BlobConfig;
@@ -131,9 +137,9 @@ fn world() -> (VirtualNet, ScriptedResolver) {
     net.peer(sock(OTHER_IP), Peer::http(HttpPeer::new().respond(OK)));
     let ip = |s: &str| [s.parse::<IpAddr>().expect("ip")];
     let resolver = ScriptedResolver::new()
-        .script(APP, [Step::answer(ip(APP_IP))])
+        .script(APP, (0..10).map(|_| Step::answer(ip(APP_IP))))
         .script(SLOW, (0..60).map(|_| Step::answer(ip(SLOW_IP))))
-        .script(SILENT, [Step::answer(ip(SILENT_IP))])
+        .script(SILENT, (0..10).map(|_| Step::answer(ip(SILENT_IP))))
         .script(OTHER, [Step::answer(ip(OTHER_IP))]);
     (net, resolver)
 }
@@ -259,7 +265,13 @@ struct Ended {
     at: u64,
 }
 
-type Queued = (OpRequest, CompletionFn);
+/// What the lab runner's task is asked to do.
+enum Queued {
+    /// Run one operation of a job, in the job's region.
+    Start(JobId, OpRequest, CompletionFn),
+    /// Cancel the job's region, as the engine's runner does.
+    Cancel(JobId),
+}
 
 /// The check state's [`OpRunner`] for the lab: counts each start (so the
 /// scenario can wait for the check thread) and queues it to the lab task
@@ -283,16 +295,18 @@ impl LabRunner {
 }
 
 impl OpRunner for LabRunner {
-    fn start(&self, _job: JobId, _op: OpId, request: OpRequest, done: CompletionFn) {
+    fn start(&self, job: JobId, _op: OpId, request: OpRequest, done: CompletionFn) {
         *self.started.lock().expect("lock") += 1;
         self.changed.notify_all();
         assert!(
-            self.tx.send((request, done)).is_ok(),
+            self.tx.send(Queued::Start(job, request, done)).is_ok(),
             "the lab runner has ended"
         );
     }
 
-    fn cancel(&self, _job: JobId) {}
+    fn cancel(&self, job: JobId) {
+        let _ = self.tx.send(Queued::Cancel(job));
+    }
 }
 
 type Client = ReplayClient<ScriptedResolver, VirtualNet>;
@@ -444,14 +458,37 @@ where
                 let serve_clock = clock.clone();
                 let mut serve = cx
                     .spawn(move |scx| async move {
-                        while let Ok((request, done)) = rx.recv(&scx).await {
+                        // One region per job, as `lua::runner` keeps them.
+                        let mut regions: HashMap<JobId, ChildRegion> = HashMap::new();
+                        while let Ok(queued) = rx.recv(&scx).await {
+                            let (job, request, done) = match queued {
+                                Queued::Start(job, request, done) => (job, request, done),
+                                Queued::Cancel(job) => {
+                                    if let Some(region) = regions.remove(&job) {
+                                        let _ = region.cancel(CancelReason::user("job ended"));
+                                        let _ = region.close_within(HANG).await;
+                                    }
+                                    continue;
+                                }
+                            };
+                            if let Entry::Vacant(v) = regions.entry(job) {
+                                let region = scx
+                                    .open_child_region(ChildRegionSpec::inherit())
+                                    .await
+                                    .expect("a job region");
+                                v.insert(region);
+                            }
+                            let region = regions.get(&job).expect("the job's region");
                             let client = client.clone();
                             let clock: SharedClock = serve_clock.clone();
                             let ended = Arc::clone(&serve_ended);
-                            let _ = scx.spawn(move |ocx| async move {
+                            let _ = region.cx().spawn(move |ocx| async move {
                                 let result = match request {
                                     OpRequest::HttpSend(op) => {
                                         http::send(&ocx, &client, &clock, op).await
+                                    }
+                                    OpRequest::HttpSendAll(batch) => {
+                                        http::send_all(&ocx, &client, &clock, batch).await
                                     }
                                     other => Err(OpError {
                                         code: 1,
@@ -466,6 +503,10 @@ where
                                 });
                                 done(result);
                             });
+                        }
+                        for (_, region) in regions.drain() {
+                            let _ = region.cancel(CancelReason::user("runner ended"));
+                            let _ = region.close_within(HANG).await;
                         }
                     })
                     .expect("spawn the runner");
@@ -678,4 +719,262 @@ fn fifty_script_jobs_have_their_sends_in_flight_together() {
     assert_eq!(ran.units, N as u64);
     assert_eq!(ran.flows.len(), N);
     assert!(ran.flows.iter().all(|f| f.origin == Origin::Script));
+}
+
+// ---- t.http.send_all (bn-3adi) --------------------------------------------------------
+
+/// Nanoseconds since the Unix epoch of a lab-clock timestamp.
+const fn nanos(at: OffsetDateTime) -> i128 {
+    at.unix_timestamp_nanos()
+}
+
+/// The request target of a stored flow.
+fn target(flow: &Flow) -> String {
+    flow.request.line.as_ref().map_or_else(String::new, |l| {
+        String::from_utf8_lossy(l.target.as_bytes()).into_owned()
+    })
+}
+
+#[test]
+fn one_job_sends_fifty_at_once_with_send_all_one_unit_and_one_flow_each() {
+    const N: usize = 50;
+    let ran = run(5, &[SLOW], |cx, ctl| async move {
+        ctl.submit(
+            1,
+            &format!(
+                r#"local t = require("teapot")
+                local requests = {{}}
+                for i = 1, {N} do requests[i] = {{ url = "http://slow.example.test/" .. i }} end
+                local results = t.http.send_all(requests, {{ concurrency = 50 }})
+                local statuses, ids = {{}}, {{}}
+                for i, r in ipairs(results) do
+                  statuses[i] = r.error and r.error.reason or r.response.status
+                  ids[i] = r.id
+                end
+                return {{ n = #results, statuses = statuses, ids = ids }}"#
+            ),
+        );
+        // One operation for the whole batch.
+        ctl.runner.wait_started(1);
+        let ended = ctl.wait_ended(&cx, 1).await;
+        let results = ctl.results(1);
+        ((results, ended), ctl)
+    });
+    let (results, ended) = ran.out;
+    let value = ok_value(&results[0].1).clone();
+    assert_eq!(value["n"], json!(N), "{value}");
+    assert!(
+        value["statuses"]
+            .as_array()
+            .expect("statuses")
+            .iter()
+            .all(|s| s == &json!(200)),
+        "{value}"
+    );
+    // The one batch op: each answer takes 2 virtual seconds; in sequence
+    // the batch would take 100 s.
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0].reason, None);
+    assert!(
+        ended[0].at >= 2 * SECOND && ended[0].at < 3 * SECOND,
+        "{ended:?}"
+    );
+    // Every send ended within one virtual second of the others (the
+    // response's end, on the lab clock, as stored).
+    let ends: Vec<i128> = ran
+        .flows
+        .iter()
+        .map(|f| {
+            nanos(
+                f.response
+                    .as_ref()
+                    .and_then(|r| r.timing.body_done)
+                    .expect("a complete response"),
+            )
+        })
+        .collect();
+    let first = ends.iter().min().expect("ends");
+    let last = ends.iter().max().expect("ends");
+    assert!(
+        last - first < i128::from(SECOND),
+        "first {first}, last {last}"
+    );
+    assert_eq!(ran.net.handle(sock(SLOW_IP)).accepted(), N);
+    assert_eq!(ran.units, N as u64);
+    assert_eq!(ran.flows.len(), N);
+    assert!(ran.flows.iter().all(|f| f.origin == Origin::Script));
+    assert!(
+        ran.flows
+            .iter()
+            .all(|f| f.annotations.tags.contains(&format!("script:{SCRIPT}")))
+    );
+    // Result i is the flow of request i.
+    let ids = value["ids"].as_array().expect("ids");
+    for (i, id) in ids.iter().enumerate() {
+        let flow = ran
+            .flows
+            .iter()
+            .find(|f| json!(f.id.0) == *id)
+            .unwrap_or_else(|| panic!("no flow {id}"));
+        assert_eq!(target(flow), format!("/{}", i + 1));
+    }
+}
+
+#[test]
+fn send_all_results_are_in_request_order_and_out_of_scope_is_its_own_error_entry() {
+    let ran = run(6, &[APP], |cx, ctl| async move {
+        ctl.submit(
+            1,
+            r#"local t = require("teapot")
+            local results = t.http.send_all({
+              { url = "http://app.example.test/1" },
+              { url = "http://other.example.test/2" },
+              { url = "http://app.example.test/3", method = "POST", body = "x" },
+            })
+            local out = {}
+            for i, r in ipairs(results) do
+              if r.error then
+                out[i] = { error = true, code = r.error.code, reason = r.error.reason,
+                           fix = r.error.fix, message = r.error.message }
+              else
+                out[i] = { status = r.response.status, id = r.id }
+              end
+            end
+            return out"#,
+        );
+        ctl.wait_ended(&cx, 1).await;
+        let results = ctl.results(1);
+        (results, ctl)
+    });
+    let value = ok_value(&ran.out[0].1).clone();
+    let list = value.as_array().expect("a list");
+    assert_eq!(list.len(), 3, "{value}");
+    assert_eq!(list[0]["status"], json!(200), "{value}");
+    assert_eq!(list[2]["status"], json!(200), "{value}");
+    let refused = &list[1];
+    assert_eq!(refused["error"], json!(true), "{value}");
+    assert_eq!(refused["reason"], json!("out-of-scope"), "{value}");
+    assert_eq!(refused["code"], json!(4));
+    let fix = refused["fix"].as_str().expect("a fix");
+    assert!(fix.starts_with("teapot scope add"), "{fix}");
+    assert!(fix.contains(OTHER), "{fix}");
+    assert_ne!(refused["message"], json!(""));
+    // Nothing dialled for the refused entry; one unit each for the others.
+    assert_eq!(ran.net.dials_to(sock(OTHER_IP)).len(), 0);
+    assert_eq!(ran.net.handle(sock(OTHER_IP)).accepted(), 0);
+    assert_eq!(ran.net.handle(sock(APP_IP)).accepted(), 2);
+    assert_eq!(ran.units, 2);
+    assert_eq!(ran.flows.len(), 2);
+    for (entry, path) in [(&list[0], "/1"), (&list[2], "/3")] {
+        let flow = ran
+            .flows
+            .iter()
+            .find(|f| json!(f.id.0) == entry["id"])
+            .unwrap_or_else(|| panic!("no flow for {entry}"));
+        assert_eq!(target(flow), path);
+        assert_eq!(flow.origin, Origin::Script);
+    }
+}
+
+#[test]
+fn teapot_stop_mid_batch_cuts_the_sends_in_flight_and_returns_what_finished() {
+    let ran = run(7, &[APP, SILENT], |cx, ctl| async move {
+        ctl.submit(
+            1,
+            r#"local t = require("teapot")
+            local requests = {
+              { url = "http://app.example.test/1" },
+              { url = "http://app.example.test/2" },
+            }
+            for i = 3, 8 do requests[i] = { url = "http://silent.example.test/" .. i } end
+            local results = t.http.send_all(requests, { concurrency = 4 })
+            local out = {}
+            for i, r in ipairs(results) do
+              if r.error then
+                out[i] = { reason = r.error.reason, code = r.error.code }
+              else
+                out[i] = { status = r.response.status }
+              end
+            end
+            return out"#,
+        );
+        ctl.runner.wait_started(1);
+        sleep(cx.now(), Duration::from_secs(2)).await;
+        let stopped_at = cx.now().as_nanos();
+        ctl.stop.stop(StopReason::Operator, "teapot stop");
+        let ended = ctl.wait_ended(&cx, 1).await;
+        let results = ctl.results(1);
+        ((results, ended, stopped_at), ctl)
+    });
+    let (results, ended, stopped_at) = ran.out;
+    // The head wait is 10 s: without the stop the batch would end at 10 s.
+    assert_eq!(ended.len(), 1);
+    assert!(
+        ended[0].at >= stopped_at && ended[0].at - stopped_at <= SECOND,
+        "stopped at {stopped_at}, ended {ended:?}"
+    );
+    let value = ok_value(&results[0].1).clone();
+    let list = value.as_array().expect("a list");
+    assert_eq!(list.len(), 8, "{value}");
+    // The two that finished before the stop are returned.
+    assert_eq!(list[0]["status"], json!(200), "{value}");
+    assert_eq!(list[1]["status"], json!(200), "{value}");
+    // The rest, in flight or not yet started, are stop errors.
+    for entry in &list[2..] {
+        assert_eq!(entry["reason"], json!("operator"), "{value}");
+        assert_eq!(entry["code"], json!(4), "{value}");
+    }
+    // Four were in flight at the stop (concurrency 4, the two fast ones
+    // done); the last two were never sent.
+    assert_eq!(ran.net.handle(sock(SILENT_IP)).accepted(), 4);
+    assert_eq!(ran.units, 6);
+    let interrupted: Vec<&Flow> = ran
+        .flows
+        .iter()
+        .filter(|f| f.state == FlowState::Interrupted)
+        .collect();
+    assert_eq!(interrupted.len(), 4, "{:?}", ran.flows);
+    assert!(
+        interrupted
+            .iter()
+            .all(|f| f.annotations.tags.contains(OPERATOR_STOPPED_TAG))
+    );
+    assert_eq!(
+        ran.flows
+            .iter()
+            .filter(|f| f.state == FlowState::Complete)
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn cancelling_the_job_cuts_every_send_of_the_batch_in_flight() {
+    let ran = run(8, &[SILENT], |cx, ctl| async move {
+        ctl.submit(
+            1,
+            r#"local t = require("teapot")
+            local requests = {}
+            for i = 1, 8 do requests[i] = { url = "http://silent.example.test/" .. i } end
+            return #t.http.send_all(requests, { concurrency = 4 })"#,
+        );
+        ctl.runner.wait_started(1);
+        sleep(cx.now(), Duration::from_secs(2)).await;
+        let cancelled_at = cx.now().as_nanos();
+        ctl.host.cancel(JobId(1));
+        let ended = ctl.wait_ended(&cx, 1).await;
+        let results = ctl.results(1);
+        ((results, ended, cancelled_at), ctl)
+    });
+    let (results, ended, cancelled_at) = ran.out;
+    assert_eq!(results[0].1, Err(JobError::Cancelled));
+    // The job's region is cancelled: the four in flight end at once (their
+    // head wait is 10 s), and the four not started are never sent.
+    assert_eq!(ended.len(), 1);
+    assert!(
+        ended[0].at >= cancelled_at && ended[0].at - cancelled_at <= SECOND,
+        "cancelled at {cancelled_at}, ended {ended:?}"
+    );
+    assert_eq!(ran.net.handle(sock(SILENT_IP)).accepted(), 4);
+    assert_eq!(ran.units, 4);
 }

@@ -35,7 +35,28 @@
 //! `teapot scope add`, `operator` for a stop, `outcome-unknown`, ...). Bad
 //! arguments raise a plain error naming the field.
 //!
-//! Owner: bn-33ca. Installed from `api/mod.rs` under its slot. The engine
+//! `t.http.send_all(requests, {concurrency = n})` (bn-3adi) sends many in
+//! one operation: `requests` is a list of the tables `t.http.send` takes
+//! (at most [`HttpSendAll::MAX_REQUESTS`]); `concurrency` is how many are in
+//! flight at once (default [`HttpSendAll::CONCURRENCY_DEFAULT`], at most
+//! [`HttpSendAll::MAX_CONCURRENCY`]). It returns a list in request order,
+//! each entry `{response = <response>, id = <flow id or nil>}` or
+//! `{error = {code, reason, message, fix}}`: a refused or failed send is
+//! its own entry and never fails the batch. Each send is exactly a
+//! `t.http.send` (scope, pass, window, stop, one unit each). A bad request
+//! table raises, naming its position and field, before anything is sent.
+//!
+//! ```lua
+//! local results = t.http.send_all({
+//!   { url = "https://app.example.test/a" },
+//!   { url = "https://app.example.test/b", method = "POST", body = "x" },
+//! }, { concurrency = 20 })
+//! for i, r in ipairs(results) do
+//!   if r.error then print(i, r.error.reason) else print(i, r.response.status, r.id) end
+//! end
+//! ```
+//!
+//! Owner: bn-33ca, bn-3adi (`send_all`). Installed from `api/mod.rs` under its slot. The engine
 //! side is `engine/lua/ops/http.rs`.
 
 use std::cell::RefCell;
@@ -45,14 +66,20 @@ use std::time::Duration;
 use mlua::{Function, Lua, MultiValue, Table, Value};
 
 use crate::api::Role;
-use crate::check::{current_script, yielding};
+use crate::check::{current_script, error_table, yielding};
 use crate::error::{not_in_hook, outside_coroutine};
 use crate::flow::edit::{Access, View};
 use crate::flow::read::{MessageObject, Side};
-use crate::ops::{HttpSend, OpRequest, OpValue};
+use crate::ops::{HttpSend, HttpSendAll, OpRequest, OpValue};
 
 /// The function's name in messages.
 pub const API: &str = "t.http.send";
+
+/// The batch function's name in messages (bn-3adi).
+pub const API_ALL: &str = "t.http.send_all";
+
+/// The options `t.http.send_all(requests, {...})` reads.
+const OPTIONS: &[&str] = &["concurrency"];
 
 /// Most header fields one send takes.
 pub const MAX_HEADERS: usize = 256;
@@ -79,14 +106,20 @@ const FIELDS: &[&str] = &["method", "url", "headers", "body", "follow", "timeout
 /// A Lua error while making the tables (out of memory).
 pub fn install(lua: &Lua, t: &Table, role: Role) -> mlua::Result<()> {
     let http = lua.create_table()?;
-    let send = match role {
-        Role::Hook => lua.create_function(|_, _: MultiValue| -> mlua::Result<()> {
-            Err(mlua::Error::runtime(not_in_hook(API)))
-        })?,
-        Role::Check | Role::Lint => check_send(lua)?,
+    let (send, send_all) = match role {
+        Role::Hook => (hook_error(lua, API)?, hook_error(lua, API_ALL)?),
+        Role::Check | Role::Lint => (check_send(lua)?, check_send_all(lua)?),
     };
     http.set("send", send)?;
+    http.set("send_all", send_all)?;
     t.set("http", http)
+}
+
+/// What a waiting call is in the hook state: it raises [`not_in_hook`].
+fn hook_error(lua: &Lua, api: &'static str) -> mlua::Result<Function> {
+    lua.create_function(move |_, _: MultiValue| -> mlua::Result<()> {
+        Err(mlua::Error::runtime(not_in_hook(api)))
+    })
 }
 
 /// The Lua side of the check role: the waiting call returns
@@ -116,11 +149,48 @@ fn check_send(lua: &Lua) -> mlua::Result<Function> {
         .call((inner, isyieldable, outside_coroutine(API)))
 }
 
+/// `t.http.send_all`: the outside-coroutine check is `yielding`'s own.
+fn check_send_all(lua: &Lua) -> mlua::Result<Function> {
+    yielding(
+        lua,
+        API_ALL,
+        |lua, args| batch(lua, args).map(OpRequest::HttpSendAll),
+        finish_all,
+    )
+}
+
 /// `{response = <flow.response or nil>, id = <flow id or nil>}`.
 fn finish(lua: &Lua, value: OpValue) -> mlua::Result<Value> {
+    response_table(lua, value, API).map(Value::Table)
+}
+
+/// The batch's list: one `{response, id}` or `{error = {...}}` per request,
+/// in request order.
+fn finish_all(lua: &Lua, value: OpValue) -> mlua::Result<Value> {
+    let OpValue::Batch(results) = value else {
+        return Err(mlua::Error::runtime(format!(
+            "{API_ALL}: the engine answered with something that is not a batch"
+        )));
+    };
+    let out = lua.create_table_with_capacity(results.len(), 0)?;
+    for result in results {
+        let entry = match result {
+            Ok(value) => response_table(lua, value, API_ALL)?,
+            Err(error) => {
+                let entry = lua.create_table()?;
+                entry.set("error", error_table(lua, &error)?)?;
+                entry
+            }
+        };
+        out.push(entry)?;
+    }
+    Ok(Value::Table(out))
+}
+
+fn response_table(lua: &Lua, value: OpValue, api: &str) -> mlua::Result<Table> {
     let OpValue::Flow(snapshot) = value else {
         return Err(mlua::Error::runtime(format!(
-            "{API}: the engine answered with something that is not a flow"
+            "{api}: the engine answered with something that is not a flow"
         )));
     };
     let out = lua.create_table()?;
@@ -137,11 +207,13 @@ fn finish(lua: &Lua, value: OpValue) -> mlua::Result<Value> {
             })?,
         )?;
     }
-    Ok(Value::Table(out))
+    Ok(out)
 }
 
-fn bad(field: &str, why: &str) -> mlua::Error {
-    mlua::Error::runtime(format!("{API}: `{field}` {why}"))
+/// `what` is where the table came from in messages: `t.http.send`, or
+/// `t.http.send_all: request 3`.
+fn bad(what: &str, field: &str, why: &str) -> mlua::Error {
+    mlua::Error::runtime(format!("{what}: `{field}` {why}"))
 }
 
 /// Reads `t.http.send{...}`'s table into an [`HttpSend`].
@@ -152,6 +224,104 @@ fn request(lua: &Lua, args: MultiValue) -> mlua::Result<HttpSend> {
             "{API} takes one table: {API}{{method = \"GET\", url = \"https://...\"}}"
         )));
     };
+    send_spec(lua, &spec, API)
+}
+
+/// Reads `t.http.send_all(requests, {concurrency = n})` into an
+/// [`HttpSendAll`]: every request table is read (and checked) before
+/// anything is sent.
+fn batch(lua: &Lua, args: MultiValue) -> mlua::Result<HttpSendAll> {
+    let mut args = args.into_iter();
+    let Some(Value::Table(list)) = args.next() else {
+        return Err(mlua::Error::runtime(format!(
+            "{API_ALL} takes a list of request tables: {API_ALL}({{ {{url = \"https://...\"}}, ... }}, {{concurrency = 10}})"
+        )));
+    };
+    let concurrency = match args.next() {
+        None | Some(Value::Nil) => HttpSendAll::CONCURRENCY_DEFAULT,
+        Some(Value::Table(options)) => concurrency(&options)?,
+        Some(_) => return Err(bad(API_ALL, "options", "must be a table")),
+    };
+    let max = HttpSendAll::MAX_REQUESTS;
+    let len = list.raw_len();
+    if len > max {
+        return Err(bad(
+            API_ALL,
+            "requests",
+            &format!("has {len} entries; at most {max}"),
+        ));
+    }
+    // A list and nothing else: no holes, no named keys. Every key must be
+    // a distinct position in 1..=len, so at most `len` pairs are read.
+    for pair in list.pairs::<Value, Value>() {
+        let (key, _) = pair?;
+        let at = match key {
+            Value::Integer(n) => usize::try_from(n).ok(),
+            _ => None,
+        };
+        if !at.is_some_and(|at| (1..=len).contains(&at)) {
+            return Err(bad(
+                API_ALL,
+                "requests",
+                "must be a list of request tables (no holes, no named keys)",
+            ));
+        }
+    }
+    let mut requests = Vec::with_capacity(len);
+    for at in 1..=len {
+        let what = format!("{API_ALL}: request {at}");
+        let Value::Table(spec) = list.raw_get::<Value>(at)? else {
+            return Err(mlua::Error::runtime(format!(
+                "{what} is not a table (each request is a table as {API} takes)"
+            )));
+        };
+        requests.push(send_spec(lua, &spec, &what)?);
+    }
+    Ok(HttpSendAll {
+        requests,
+        concurrency,
+    })
+}
+
+/// `{concurrency = n}`: 1 to [`HttpSendAll::MAX_CONCURRENCY`].
+fn concurrency(options: &Table) -> mlua::Result<u8> {
+    for pair in options.pairs::<Value, Value>() {
+        let (key, _) = pair?;
+        let known = matches!(&key, Value::String(s) if OPTIONS.iter().any(|f| s.as_bytes().as_ref() == f.as_bytes()));
+        if !known {
+            return Err(unknown(API_ALL, &key, OPTIONS));
+        }
+    }
+    let max = HttpSendAll::MAX_CONCURRENCY;
+    let wrong = || bad(API_ALL, "concurrency", &format!("must be 1 to {max}"));
+    match options.get::<Value>("concurrency")? {
+        Value::Nil => Ok(HttpSendAll::CONCURRENCY_DEFAULT),
+        Value::Integer(n) => u8::try_from(n)
+            .ok()
+            .filter(|n| (1..=max).contains(n))
+            .ok_or_else(wrong),
+        _ => Err(wrong()),
+    }
+}
+
+/// The error of a key that is not one of `fields`.
+fn unknown(what: &str, key: &Value, fields: &[&str]) -> mlua::Error {
+    let name = match key {
+        Value::String(s) => s.to_string_lossy(),
+        other => other.type_name().to_owned(),
+    };
+    mlua::Error::runtime(format!(
+        "{what}: unknown field `{}` (fields: {})",
+        name.chars().take(64).collect::<String>(),
+        fields.join(", ")
+    ))
+}
+
+/// Reads one request table (`t.http.send`'s, or one entry of
+/// `t.http.send_all`'s list) into an [`HttpSend`]; `what` names it in
+/// errors.
+fn send_spec(lua: &Lua, spec: &Table, what: &str) -> mlua::Result<HttpSend> {
+    let bad = |field: &str, why: &str| bad(what, field, why);
     for pair in spec.pairs::<Value, Value>() {
         let (key, _) = pair?;
         let known = match &key {
@@ -159,15 +329,7 @@ fn request(lua: &Lua, args: MultiValue) -> mlua::Result<HttpSend> {
             _ => false,
         };
         if !known {
-            let name = match &key {
-                Value::String(s) => s.to_string_lossy(),
-                other => other.type_name().to_owned(),
-            };
-            return Err(mlua::Error::runtime(format!(
-                "{API}: unknown field `{}` (fields: {})",
-                name.chars().take(64).collect::<String>(),
-                FIELDS.join(", ")
-            )));
+            return Err(unknown(what, &key, FIELDS));
         }
     }
     let url = match spec.get::<Value>("url")? {
@@ -194,7 +356,7 @@ fn request(lua: &Lua, args: MultiValue) -> mlua::Result<HttpSend> {
     };
     let headers = match spec.get::<Value>("headers")? {
         Value::Nil => Vec::new(),
-        Value::Table(table) => headers(&table)?,
+        Value::Table(table) => headers(&table, what)?,
         _ => return Err(bad("headers", "must be a table")),
     };
     let body = match spec.get::<Value>("body")? {
@@ -219,8 +381,11 @@ fn request(lua: &Lua, args: MultiValue) -> mlua::Result<HttpSend> {
     };
     let timeout = match spec.get::<Value>("timeout")? {
         Value::Nil => None,
-        Value::Integer(n) => Some(seconds(f64::from(u32::try_from(n).unwrap_or(u32::MAX)))?),
-        Value::Number(n) => Some(seconds(n)?),
+        Value::Integer(n) => Some(seconds(
+            f64::from(u32::try_from(n).unwrap_or(u32::MAX)),
+            what,
+        )?),
+        Value::Number(n) => Some(seconds(n, what)?),
         _ => return Err(bad("timeout", "must be a number of seconds")),
     };
     Ok(HttpSend {
@@ -234,11 +399,12 @@ fn request(lua: &Lua, args: MultiValue) -> mlua::Result<HttpSend> {
     })
 }
 
-fn seconds(n: f64) -> mlua::Result<Duration> {
+fn seconds(n: f64, what: &str) -> mlua::Result<Duration> {
     if n.is_finite() && n > 0.0 && n <= MAX_TIMEOUT_SECS {
         Ok(Duration::from_secs_f64(n))
     } else {
         Err(bad(
+            what,
             "timeout",
             &format!("must be more than 0 and at most {MAX_TIMEOUT_SECS} seconds"),
         ))
@@ -247,7 +413,8 @@ fn seconds(n: f64) -> mlua::Result<Duration> {
 
 /// `{ {"Name", "value"}, ... }` in order, or `{ Name = "value" | {"v1", "v2"} }`
 /// sorted by name.
-fn headers(table: &Table) -> mlua::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+fn headers(table: &Table, what: &str) -> mlua::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let bad = |field: &str, why: &str| bad(what, field, why);
     let mut list = Vec::new();
     let mut named = Vec::new();
     for pair in table.pairs::<Value, Value>() {
@@ -474,5 +641,188 @@ mod tests {
         .expect_err("too many")
         .to_string();
         assert!(error.contains("more than 256"), "{error}");
+    }
+
+    // ---- t.http.send_all (bn-3adi) ----
+
+    #[test]
+    fn send_all_in_a_hook_raises_the_documented_error_and_pcall_catches_it() {
+        let lua = state(Role::Hook);
+        let (ok, message): (bool, String) = lua
+            .load(
+                r#"local ok, e = pcall(t.http.send_all, { { url = "http://a.test/" } })
+                return ok, tostring(e)"#,
+            )
+            .eval()
+            .expect("runs");
+        assert!(!ok);
+        assert!(message.contains(&not_in_hook(API_ALL)), "{message}");
+    }
+
+    #[test]
+    fn send_all_at_top_level_raises_the_outside_coroutine_error() {
+        let lua = state(Role::Check);
+        let (ok, message): (bool, String) = lua
+            .load(
+                r#"local ok, e = pcall(t.http.send_all, { { url = "http://a.test/" } })
+                return ok, tostring(e)"#,
+            )
+            .eval()
+            .expect("runs");
+        assert!(!ok);
+        assert!(message.contains(&outside_coroutine(API_ALL)), "{message}");
+    }
+
+    fn parse_all(lua: &Lua, chunk: &str) -> mlua::Result<HttpSendAll> {
+        let values: MultiValue = lua.load(chunk).eval()?;
+        batch(lua, values)
+    }
+
+    #[test]
+    fn the_list_becomes_the_batch_in_order_with_the_shared_parsing() {
+        let lua = Lua::new();
+        let all = parse_all(
+            &lua,
+            r#"return {
+                { url = "http://a.test/1" },
+                { url = "http://a.test/2", method = "POST", body = "x", follow = 2 },
+            }"#,
+        )
+        .expect("parses");
+        assert_eq!(all.concurrency, HttpSendAll::CONCURRENCY_DEFAULT);
+        assert_eq!(all.requests.len(), 2);
+        assert_eq!(all.requests[0].url, "http://a.test/1");
+        assert_eq!(all.requests[0].method, "GET");
+        assert_eq!(all.requests[1].url, "http://a.test/2");
+        assert_eq!(all.requests[1].method, "POST");
+        assert_eq!(all.requests[1].body.as_deref(), Some(&b"x"[..]));
+        assert_eq!(all.requests[1].follow, 2);
+
+        for (n, want) in [(1, 1), (50, 50)] {
+            let all = parse_all(
+                &lua,
+                &format!("return {{ {{ url = \"u\" }} }}, {{ concurrency = {n} }}"),
+            )
+            .expect("parses");
+            assert_eq!(all.concurrency, want);
+        }
+        let empty = parse_all(&lua, "return {}").expect("an empty batch");
+        assert_eq!(empty.requests, []);
+    }
+
+    #[test]
+    fn send_all_bounds_and_bad_arguments_name_the_request_and_field() {
+        let lua = Lua::new();
+        for (chunk, needle) in [
+            ("return 1", "takes a list of request tables"),
+            (
+                r#"return { { url = "u" } }, { concurrency = 0 }"#,
+                "`concurrency` must be 1 to 50",
+            ),
+            (
+                r#"return { { url = "u" } }, { concurrency = 51 }"#,
+                "`concurrency` must be 1 to 50",
+            ),
+            (
+                r#"return { { url = "u" } }, { concurrency = 2.5 }"#,
+                "`concurrency` must be 1 to 50",
+            ),
+            (
+                r#"return { { url = "u" } }, { concurency = 2 }"#,
+                "unknown field `concurency`",
+            ),
+            (
+                r#"return { { url = "u" } }, 3"#,
+                "`options` must be a table",
+            ),
+            (
+                r#"return { { url = "u" }, { methd = "GET", url = "u" } }"#,
+                "t.http.send_all: request 2: unknown field `methd`",
+            ),
+            (
+                r#"return { { url = "u" }, {} }"#,
+                "t.http.send_all: request 2: `url` is required",
+            ),
+            (
+                r#"return { { url = "u", headers = { {"X", "a\r\nY: b"} } } }"#,
+                "request 1: `headers` has a value with CR, LF",
+            ),
+            (
+                r#"return { { url = "u", timeout = 0 } }"#,
+                "request 1: `timeout`",
+            ),
+            (r#"return { "http://a.test/" }"#, "request 1 is not a table"),
+            (
+                r#"return { { url = "u" }, x = { url = "u" } }"#,
+                "no holes, no named keys",
+            ),
+            (
+                r#"return { [1] = { url = "u" }, [3] = { url = "u" } }"#,
+                "no holes, no named keys",
+            ),
+        ] {
+            let error = parse_all(&lua, chunk).expect_err(chunk).to_string();
+            assert!(error.contains(needle), "{chunk}: {error}");
+        }
+        let max = HttpSendAll::MAX_REQUESTS;
+        let full = parse_all(
+            &lua,
+            &format!("local l = {{}} for i = 1, {max} do l[i] = {{ url = \"u\" }} end return l"),
+        )
+        .expect("the cap itself is allowed");
+        assert_eq!(full.requests.len(), max);
+        let error = parse_all(
+            &lua,
+            &format!(
+                "local l = {{}} for i = 1, {} do l[i] = {{ url = \"u\" }} end return l",
+                max + 1
+            ),
+        )
+        .expect_err("over the cap")
+        .to_string();
+        assert!(error.contains("has 1001 entries; at most 1000"), "{error}");
+    }
+
+    #[test]
+    fn the_batch_answer_is_a_list_of_responses_and_error_entries_in_order() {
+        use crate::ops::{OpError, OpResult};
+        let lua = Lua::new();
+        let results: Vec<OpResult> = vec![
+            Err(OpError {
+                code: 4,
+                reason: "out-of-scope".to_owned(),
+                message: "not in scope".to_owned(),
+                fix: Some("teapot scope add x".to_owned()),
+            }),
+            Ok(OpValue::Unit),
+        ];
+        // An entry that is not a flow is the engine's bug: raised, not hidden.
+        assert!(finish_all(&lua, OpValue::Batch(results)).is_err());
+        let Value::Table(list) = finish_all(
+            &lua,
+            OpValue::Batch(vec![Err(OpError {
+                code: 4,
+                reason: "out-of-scope".to_owned(),
+                message: "not in scope".to_owned(),
+                fix: Some("teapot scope add x".to_owned()),
+            })]),
+        )
+        .expect("a list") else {
+            panic!("not a table");
+        };
+        assert_eq!(list.raw_len(), 1);
+        let entry: Table = list.get(1).expect("entry");
+        assert!(entry.get::<Value>("response").expect("get").is_nil());
+        let error: Table = entry.get("error").expect("error");
+        assert_eq!(error.get::<i32>("code").expect("code"), 4);
+        assert_eq!(
+            error.get::<String>("reason").expect("reason"),
+            "out-of-scope"
+        );
+        assert_eq!(
+            error.get::<String>("fix").expect("fix"),
+            "teapot scope add x"
+        );
+        assert!(finish_all(&lua, OpValue::Unit).is_err());
     }
 }

@@ -465,6 +465,13 @@ pub const REFERENCE: &[ApiEntry] = &[
         signature: "local response, id = t.http.send{method, url, headers, body, follow, timeout}",
         summary: "Sends a request through teapot's replay client (origin `script`; scope, pass, window, stop; one request unit per request and per redirect hop) and waits for it inside a command: returns the response object and the new flow's id. A refusal or a send cut short raises {code, reason, message, fix}; in a hook it raises an error.",
     },
+    // bn-3adi: t.http.send_all.
+    ApiEntry {
+        name: "t.http.send_all",
+        availability: Availability::CheckOnly,
+        signature: "local results = t.http.send_all(requests, {concurrency = n})",
+        summary: "Sends a list of t.http.send request tables (at most 1,000) in one wait, at most `concurrency` in flight (default 10, 1 to 50), each exactly as t.http.send (scope, pass, window, stop, one unit each). Returns a list in request order: {response = <response>, id = <flow id or nil>} or {error = {code, reason, message, fix}}; a refused or failed send never fails the batch, and a stop or cancel returns what finished with the rest as errors. A bad request table raises naming its position; in a hook it raises an error.",
+    },
     // bn-2ps4: t.flows.list, t.flows.get.
     ApiEntry {
         name: "t.flows.list",
