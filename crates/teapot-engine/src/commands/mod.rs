@@ -173,6 +173,10 @@ pub const OFFLINE: &[Register<Offline>] = &[
     Registry::register::<teapot_api::commands::scripts_check::ScriptsCheck>,
     // bn-2wv9: scripts new.
     // bn-1s43: scripts trust|untrust.
+    // (bn-2o5i: the first form of scripts trust|untrust|approvals.)
+    Registry::register::<teapot_api::commands::scripts_trust::ScriptsTrust>,
+    Registry::register::<teapot_api::commands::scripts_trust::ScriptsUntrust>,
+    Registry::register::<teapot_api::commands::scripts_trust::ScriptsApprovals>,
     // bn-hnd4: lua eval.
     // bn-1wd5: scope suggest.
     Registry::register::<teapot_api::commands::scope_suggest::ScopeSuggest>,
@@ -286,6 +290,10 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     Registry::register::<teapot_api::commands::scripts_check::ScriptsCheck>,
     // bn-2wv9: scripts new.
     // bn-1s43: scripts trust|untrust.
+    // (bn-2o5i: the first form of scripts trust|untrust|approvals.)
+    Registry::register::<teapot_api::commands::scripts_trust::ScriptsTrust>,
+    Registry::register::<teapot_api::commands::scripts_trust::ScriptsUntrust>,
+    Registry::register::<teapot_api::commands::scripts_trust::ScriptsApprovals>,
     // bn-hnd4: lua eval.
     // bn-1wd5: scope suggest.
     Registry::register::<teapot_api::commands::scope_suggest::ScopeSuggest>,

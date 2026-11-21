@@ -431,6 +431,20 @@ pub const TOPICS: &[Topic] = &[
                 "teapot scripts check",
             ),
             // bn-1s43: scripts trust|untrust.
+            // (bn-2o5i: the first form.)
+            step(
+                "See what a project script would run: file, digest, first lines (nothing runs until trusted)",
+                "teapot scripts trust add-debug-header --dry-run",
+            ),
+            step(
+                "A person trusts exactly that digest at a terminal (an agent cannot)",
+                "teapot scripts trust add-debug-header --digest 3f1c...",
+            ),
+            step("See what is trusted", "teapot scripts approvals"),
+            step(
+                "Withdraw the trust",
+                "teapot scripts untrust add-debug-header",
+            ),
             // bn-3j1u: scripts list|reload|run.
             step("See what is loaded and what failed", "teapot scripts list"),
             step(

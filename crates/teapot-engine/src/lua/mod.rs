@@ -1,3 +1,7 @@
+// base blob: d0eb99a9a935d6d2f24255f971314b449ee2ae1c
+// side epoch blob: b61fc7273ea786f5dd7ac1838faf68e6cf972241
+// side bn-2o5i blob: 41e182974c0a6c2b1afa16fcc7704592ac565e61
+
 //! The engine's side of Lua (plan 5.4, 8).
 //!
 //! It starts the two states of `teapot_lua`, sends them hook calls and
@@ -72,6 +76,8 @@ pub struct Lua {
     /// pipeline stage (bn-39op).
     scripts: Arc<loader::Loader>,
     // bn-2o5i: the trust watcher (`trust.rs`).
+    /// The trust watcher's stop flag (bn-2o5i).
+    trust: trust::Watch,
     // bn-1s43: `--follow` (`follow.rs`).
     // bn-30oe: per-script health (`health.rs`).
     // bn-1gbx: `t.store` and `t.scope` (`access.rs`).
@@ -115,7 +121,8 @@ impl Lua {
         // the project (`access::Access::bind`).
         // bn-3vtc: find, trust-check (bn-2o5i) and load the scripts: after
         // `attach`, in `engine.rs` (`Lua::load_scripts`); the set starts empty.
-        // bn-2o5i: start the trust watcher.
+        // bn-2o5i: start the trust watcher: in `attach`, once the engine's
+        // approval store and runtime are there (`trust::watch`).
         Self {
             limits,
             // M3: the fields above, in the same order.
@@ -127,6 +134,7 @@ impl Lua {
             // bn-3vtc.
             scripts: Arc::new(loader::Loader::new()),
             // bn-2o5i.
+            trust: trust::Watch::new(),
             // bn-1s43.
             // bn-30oe.
             // bn-1gbx.
@@ -153,6 +161,7 @@ impl Lua {
         // M3 (notes/m3-layout.md): one step per bone, under its own slot.
         // bn-2nel: run the `stop` hooks in both states.
         // bn-2o5i: stop the trust watcher.
+        self.trust.stop();
         // bn-1qnr: cancel the jobs, stop and join the check thread.
         if let Some(check) = &self.check {
             check.stop();
@@ -178,6 +187,9 @@ impl Lua {
             rows: stored_values(&engine.project),
             persist: Arc::new(access::WriterPersist(engine.capture.clone())),
         });
+        // bn-2o5i: project scripts are judged by the engine's approval
+        // store from the first load on; the trust watcher starts.
+        self.attach_trust(engine);
     }
 
     /// The services both states are given (bn-1gbx): tests read the store.

@@ -2,12 +2,12 @@
 source: crates/teapot/tests/cli/scripts.rs
 expression: text
 ---
-broken  user     error       []                    []  nothing of this script runs
-tagger  user     running     ["request (line 2)"]  []  -
-dup     project  untrusted   []                    []  its digest is not approved, so nothing of it runs (teapot scripts trust)
-theirs  project  untrusted   []                    []  its digest is not approved, so nothing of it runs (teapot scripts trust)
-dup     user     overridden  []                    []  a script of the same name from project runs instead
+broken  user     error      []                    []  nothing of this script runs
+dup     user     running    ["request (line 2)"]  []  -
+tagger  user     running    ["request (line 2)"]  []  -
+dup     project  untrusted  []                    []  not trusted, so nothing of it runs; it would override user once trusted
+theirs  project  untrusted  []                    []  not trusted, so nothing of it runs
 Warn: broken: <root>/config/teapot/scripts/broken.lua:2: syntax error near 'is'
-Warn: dup: a project script runs only once its digest is approved: teapot scripts trust dup
-Warn: theirs: a project script runs only once its digest is approved: teapot scripts trust theirs
+Warn: dup: not trusted, so nothing of it runs; it would override user once trusted; check it with `teapot scripts trust dup --dry-run`, then run `teapot scripts trust dup`
+Warn: theirs: not trusted, so nothing of it runs; check it with `teapot scripts trust theirs --dry-run`, then run `teapot scripts trust theirs`
 Next: teapot scripts reload

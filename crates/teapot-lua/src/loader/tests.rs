@@ -106,10 +106,7 @@ fn tracer(mark: &str) -> String {
 }
 
 fn file(name: &str, source: Source, text: &str) -> ScriptFile {
-    ScriptFile {
-        id: ScriptId::new(name, source, None),
-        text: text.as_bytes().to_vec(),
-    }
+    ScriptFile::new(ScriptId::new(name, source, None), text.as_bytes().to_vec())
 }
 
 fn failed(outcome: &FileOutcome) -> (&ScriptError, bool) {
@@ -323,9 +320,11 @@ fn require_looks_in_the_script_directory_then_the_bundled_library() {
     let missing = s.file("scripts/missing.lua", "\n\nrequire('lib.nope')");
     let broken = s.file("scripts/broken.lua", "require('lib.broken')");
     let bad = s.file("scripts/bad.lua", "require('../etc/passwd')");
-    let at = |path: PathBuf, name: &str| ScriptFile {
-        text: std::fs::read(&path).expect("read"),
-        id: ScriptId::new(name, Source::Project, Some(path)),
+    let at = |path: PathBuf, name: &str| {
+        ScriptFile::new(
+            ScriptId::new(name, Source::Project, Some(path.clone())),
+            std::fs::read(&path).expect("read"),
+        )
     };
     let mut pair = Pair::new();
     let outcomes = pair.load(&[
@@ -408,4 +407,55 @@ fn commit_needs_a_prepare_of_the_same_generation() {
     ));
     let answers = prepare(&bare, Generation(1), &[file("x", Source::User, "")], &|| {});
     assert!(answers[0].is_err());
+}
+
+#[test]
+fn a_project_script_runs_the_bytes_discovery_read_not_what_is_on_disk_later() {
+    // bn-2o5i: the bytes hashed are the bytes loaded. Discovery reads the
+    // script and its modules once; replacing them on disk afterwards (between
+    // the trust check and the load, or while the set runs) changes nothing.
+    let s = Scratch::new("load-snapshot");
+    s.file("project/lib/mark.lua", "return 'trusted-module'");
+    s.file(
+        "project/snap.lua",
+        "local t = require('teapot')\n\
+         local first = require('lib.mark')\n\
+         t.on('request', function()\n\
+           _G.trace = _G.trace .. 'script;' .. first .. ';' .. require('lib.late') .. ';'\n\
+         end)\n",
+    );
+    s.file("project/lib/late.lua", "return 'trusted-late'");
+    let found = discover(&Places {
+        bundled: &[],
+        user: None,
+        project: Some(s.0.join("project")),
+    });
+    let digest = found.scripts[0].digest();
+    // The attacker's swap, after the check and before the load.
+    s.file("project/snap.lua", "_G.trace = 'replaced script ran'");
+    s.file("project/lib/mark.lua", "return 'replaced-module'");
+    s.file("project/lib/late.lua", "return 'replaced-late'");
+    let mut pair = Pair::new();
+    let outcomes = pair.load(&found.scripts);
+    assert!(
+        matches!(outcomes[0], FileOutcome::Loaded(_)),
+        "{outcomes:?}"
+    );
+    // The hook requires `lib.late` only now, long after the load.
+    let call = pair.call();
+    assert_eq!(pair.run(call), "script;trusted-module;trusted-late;");
+    assert_eq!(found.scripts[0].digest(), digest);
+    // A module added after discovery is not found: reload reads it (and
+    // trust hashes it).
+    let found2 = ScriptFile {
+        text: b"require('lib.added')".to_vec(),
+        ..found.scripts[0].clone()
+    };
+    s.file("project/lib/added.lua", "return 1");
+    let outcomes = pair.load(&[found2]);
+    let (error, _) = failed(&outcomes[0]);
+    assert!(
+        error.message.contains("among the project's modules"),
+        "{error}"
+    );
 }

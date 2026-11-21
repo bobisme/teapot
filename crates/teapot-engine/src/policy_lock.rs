@@ -333,6 +333,11 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
     ),
     // bn-2wv9: scripts new.
     // bn-1s43: scripts untrust (it only narrows).
+    // (bn-2o5i: the first form of scripts untrust.)
+    (
+        "scripts.untrust",
+        "withdraws the trust of project scripts; it only narrows what runs (plan 13)",
+    ),
     // bn-6keo: script commands (how a dynamic command is classified).
 ];
 

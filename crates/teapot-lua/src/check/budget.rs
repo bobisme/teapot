@@ -368,9 +368,11 @@ mod tests {
             ..Limits::default()
         };
         let host = CheckHost::start(limits, runner, check_setup(&[])).expect("start");
-        let file = |name: &str, text: &str| ScriptFile {
-            id: ScriptId::new(name, Source::User, None),
-            text: text.as_bytes().to_vec(),
+        let file = |name: &str, text: &str| {
+            ScriptFile::new(
+                ScriptId::new(name, Source::User, None),
+                text.as_bytes().to_vec(),
+            )
         };
         let files = Arc::new(vec![
             file("before", "x = 1"),

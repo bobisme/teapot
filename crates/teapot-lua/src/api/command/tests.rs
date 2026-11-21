@@ -23,10 +23,10 @@ use crate::script::{Generation, ScriptId, Source};
 const HANG: Duration = Duration::from_secs(30);
 
 fn file(name: &str, text: &str) -> ScriptFile {
-    ScriptFile {
-        id: ScriptId::new(name, Source::User, None),
-        text: text.as_bytes().to_vec(),
-    }
+    ScriptFile::new(
+        ScriptId::new(name, Source::User, None),
+        text.as_bytes().to_vec(),
+    )
 }
 
 /// Loads `files` into a fresh check-role state (with `reserved`) and returns

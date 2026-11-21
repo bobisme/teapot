@@ -21,6 +21,7 @@ use teapot_engine::capture::bus::{BusConfig, EngineEvent, Event, EventBus, Event
 use teapot_engine::lua::Lua;
 use teapot_engine::lua::call::HookRequest;
 use teapot_engine::lua::loader::{ScriptDirs, ScriptSet, ScriptStatus, untrusted};
+use teapot_engine::lua::trust::Verdict;
 use teapot_engine::obs::counters::Counters;
 use teapot_lua::error::outside_coroutine;
 use teapot_lua::handoff::{HookEvent, HookOutcome};
@@ -156,26 +157,34 @@ fn load_order_and_override_with_a_script_in_each_place() {
     let bus = EventBus::new(BusConfig::default(), Counters::shared());
     let events = bus.subscribe_thread(None);
     on_runtime(async |cx| {
-        // Until bn-2o5i, no project script is trusted: none runs.
+        // Untrusted, no project script runs, and none replaces the user's
+        // script of its name (bn-2o5i lead decision).
         let set = lua
             .load_scripts(cx, dirs.script_dirs(), Some(&bus))
             .await
             .expect("load");
         assert_eq!(
             status(&set, "common", Source::Project),
-            &ScriptStatus::Untrusted
+            &ScriptStatus::Untrusted {
+                changed: false,
+                would_override: Some(Source::User)
+            }
         );
         assert_eq!(
             status(&set, "p-only", Source::Project),
-            &ScriptStatus::Untrusted
+            &ScriptStatus::Untrusted {
+                changed: false,
+                would_override: None
+            }
         );
         assert_eq!(status(&set, "u-only", Source::User), &ScriptStatus::Loaded);
+        assert_eq!(status(&set, "common", Source::User), &ScriptStatus::Loaded);
         let names: Vec<&str> = set.running.iter().map(|id| id.name.as_str()).collect();
-        assert_eq!(names, ["u-only"]);
+        assert_eq!(names, ["common", "u-only"]);
 
-        // Trusted (the bn-2o5i seam says yes): user, then project, and the
-        // project's `common` replaces the user's.
-        lua.set_script_trust(Arc::new(|_| true));
+        // Trusted: user, then project, and the project's `common` replaces
+        // the user's.
+        lua.set_script_trust(Arc::new(|_| Verdict::Trusted));
         let set = lua.reload_scripts(cx, Some(&bus)).await.expect("reload");
         assert_eq!(trace(cx, &lua).await, "user;project-common;project;");
         assert_eq!(

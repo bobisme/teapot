@@ -215,6 +215,13 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "fix": {
+            "description": "The command that makes it run, when one does: `teapot scripts trust\n<name>` for an `untrusted` project script (bn-2o5i).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "generation": {
             "description": "The generation of the loaded set that this row comes from; null when\nnothing is loaded (offline).",
             "format": "uint64",
@@ -236,7 +243,7 @@ expression: pretty(schema)
             "type": "string"
           },
           "note": {
-            "description": "One line that explains the state when the state alone does not\n(`no engine is running`, `its digest is not approved`).",
+            "description": "One line that explains the state when the state alone does not\n(`no engine is running`, `changed since trusted`, `would override\nuser once trusted`).",
             "type": [
               "string",
               "null"

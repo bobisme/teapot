@@ -50,6 +50,10 @@
 //! - otherwise `<the script's directory>/<a/b>.lua` for `require("a.b")`,
 //!   then the bundled library ([`bundled::LIBRARY`]). A module runs once per
 //!   script, in its own environment, and is cached for that script.
+//! - a project script's modules were read with it at discovery
+//!   ([`ScriptFile::modules`], bn-2o5i): its `require` takes them from
+//!   memory, never from disk, so what trust hashed is what runs, even for a
+//!   `require` inside a hook long after the load.
 //!
 //! The state's own `require` finds nothing on disk (`package.path` and
 //! `package.cpath` are empty) and no C loader is left.
@@ -82,7 +86,10 @@ use mlua::chunk::ChunkMode;
 use mlua::{Function, Lua, Table, Value};
 
 use self::bundled::Bundled;
-pub use self::discover::{Discovered, Places, ScriptFile, discover};
+pub use self::discover::{
+    Discovered, Modules, Opener, Places, ScriptFile, UntrustedFile, discover, discover_opened,
+    discover_trusted, open_plain,
+};
 use crate::api::Role;
 use crate::api::on::{self, Collected, HookTable, ScriptDispatch, ScriptHooks};
 use crate::error::{ErrorKind, ScriptError, outside_coroutine};
@@ -552,8 +559,14 @@ fn load_one(
     let name = file.id.name.as_str();
     let host = |e: &mlua::Error| ScriptError::new(name, ErrorKind::Load, e.to_string());
     let env = new_env(lua).map_err(|e| host(&e))?;
-    let require = make_require(lua, name, file.dir().map(ToOwned::to_owned), library)
-        .map_err(|e| host(&e))?;
+    let require = make_require(
+        lua,
+        name,
+        file.dir().map(ToOwned::to_owned),
+        file.modules.clone(),
+        library,
+    )
+    .map_err(|e| host(&e))?;
     env.raw_set("require", require).map_err(|e| host(&e))?;
     on::begin(lua, name);
     crate::api::command::begin(lua, name);
@@ -663,16 +676,18 @@ end
 return require
 "#;
 
-/// A script's own `require`: its directory (`None` for a bundled script),
-/// then `library`.
+/// A script's own `require`: its modules read at discovery when it has
+/// them (a project script), else its directory (`None` for a bundled
+/// script), then `library`.
 fn make_require(
     lua: &Lua,
     script: &str,
     dir: Option<PathBuf>,
+    modules: Option<Arc<discover::Modules>>,
     library: &'static [Bundled],
 ) -> mlua::Result<Function> {
     let find = lua.create_function(move |lua, name: String| {
-        let found = find_module(dir.as_deref(), library, &name);
+        let found = find_module(dir.as_deref(), modules.as_deref(), library, &name);
         Ok(match found {
             Ok((text, chunkname)) => (
                 Value::String(lua.create_string(text)?),
@@ -689,11 +704,12 @@ fn make_require(
 /// The module `name`: its text and chunk name, or why it was not found.
 fn find_module(
     dir: Option<&std::path::Path>,
+    modules: Option<&discover::Modules>,
     library: &[Bundled],
     name: &str,
 ) -> Result<(Vec<u8>, String), String> {
     let valid = !name.is_empty()
-        && name.len() <= 200
+        && name.len() <= discover::MAX_MODULE_NAME
         && name.split('.').all(|seg| {
             !seg.is_empty()
                 && seg
@@ -707,7 +723,11 @@ fn find_module(
         ));
     }
     let rel = format!("{}.{}", name.replace('.', "/"), discover::EXTENSION);
-    if let Some(dir) = dir {
+    if let Some(modules) = modules {
+        if let Some(text) = modules.get(&rel) {
+            return Ok((text.clone(), format!("={rel}")));
+        }
+    } else if let Some(dir) = dir {
         let path = dir.join(&rel);
         if path.is_file() {
             let text = discover::read_bounded(&path)?;
@@ -716,6 +736,11 @@ fn find_module(
     }
     if let Some(b) = library.iter().find(|b| b.name == name) {
         return Ok((b.text.as_bytes().to_vec(), format!("=bundled/{rel}")));
+    }
+    if modules.is_some() {
+        return Err(format!(
+            "module '{name}' not found: no {rel} among the project's modules (read when the scripts were loaded, from the subdirectories of .teapot/scripts/; reload after adding one) and no bundled module of that name"
+        ));
     }
     Err(dir.map_or_else(
         || format!("module '{name}' not found: a bundled script may require bundled modules only"),

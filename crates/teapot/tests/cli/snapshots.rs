@@ -722,6 +722,18 @@ fn real_output_validates_against_the_published_schema() {
     seen.case(&lab, &["scripts", "check"], &[0]);
     // bn-2wv9: scripts new.
     // bn-1s43: scripts trust|untrust.
+    // (bn-2o5i: the first form of scripts trust|untrust|approvals.)
+    std::fs::create_dir_all(lab.project.join(".teapot/scripts")).expect("scripts");
+    std::fs::write(
+        lab.project.join(".teapot/scripts/hello.lua"),
+        "local t = require('teapot')\nt.on('request', function() end)\n",
+    )
+    .expect("script");
+    seen.case(&lab, &["scripts", "trust", "hello", "--dry-run"], &[0]);
+    // Level 3: off a terminal exit 4 and nothing trusted.
+    seen.case(&lab, &["scripts", "trust", "hello"], &[4]);
+    seen.case(&lab, &["scripts", "untrust", "hello"], &[0]);
+    seen.case(&lab, &["scripts", "approvals"], &[0]);
     // bn-hnd4: lua eval.
     // bn-1wd5: scope suggest.
     seen.case(&lab, &["scope", "suggest"], &[0]);
@@ -1103,6 +1115,10 @@ const EXAMPLE_EXITS: &[(&str, i32)] = &[
     ("teapot scripts check ./draft.lua --json", 3),
     // bn-2wv9: scripts new.
     // bn-1s43: scripts trust|untrust.
+    // (bn-2o5i: the scratch project has no project script; level 3 off a terminal.)
+    ("teapot scripts trust add-debug-header --dry-run", 1),
+    ("teapot scripts trust add-debug-header --digest 3f1c...", 4),
+    ("teapot scripts trust add-debug-header --dry-run --json", 1),
     // bn-hnd4: lua eval.
     // bn-1wd5: scope suggest.
     // bn-6keo: script commands.
@@ -1467,6 +1483,19 @@ const NO_CAPTURED: &[(&str, &str)] = &[
     // bn-26nu: scripts check.
     // bn-2wv9: scripts new.
     // bn-1s43: scripts trust|untrust.
+    // (bn-2o5i: the first form.)
+    (
+        "scripts.trust",
+        "the caller's own script files: names, paths, digests, and first lines escaped; no captured bytes",
+    ),
+    (
+        "scripts.untrust",
+        "the caller's own script files: names, paths and digests; no captured bytes",
+    ),
+    (
+        "scripts.approvals",
+        "the user's approvals: script names, paths and digests; no captured bytes",
+    ),
     // bn-hnd4: lua eval.
     // bn-1wd5: scope suggest.
     // bn-6keo: script commands.

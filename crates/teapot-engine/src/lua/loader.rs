@@ -1,3 +1,7 @@
+// base blob: 4ffd45ccc8896ab22098d08c5485780b653696be
+// side epoch blob: 2adeaf1608c2a609a9d612844848f4b3baf60283
+// side bn-2o5i blob: 73adf3283c3b45221bebc8ddbf03df92508ba780
+
 //! Loading scripts in the engine (plan 8.3; bn-3vtc).
 //!
 //! The three directories (bundled, `~/.config/teapot/scripts/`,
@@ -16,7 +20,9 @@
 //! the answers on asupersync oneshots (nothing here blocks a worker on a
 //! Lua thread):
 //!
-//! 1. discover, and leave out the project scripts trust does not approve;
+//! 1. discover, and leave out the project scripts trust does not approve
+//!    (`super::trust`, bn-2o5i: such a script overrides nothing, so a user
+//!    or bundled script of its name keeps running);
 //! 2. prepare in both states at once, await both;
 //! 3. decide: a script that loaded in both runs its new revision, one that
 //!    failed in either keeps its previous revision (if it had one) in both;
@@ -32,8 +38,10 @@
 //! One load runs at a time; a second one is refused at once
 //! ([`LoadError::Busy`]).
 //!
-//! Owner: bn-3vtc.
+//! Owner: bn-3vtc; the trust paths (the [`TrustCheck`], untrusted entries,
+//! [`ScriptSet::digests`], [`super::Lua::disable_scripts`]), bn-2o5i.
 
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,12 +56,14 @@ use teapot_lua::api::on::HookTable;
 use teapot_lua::error::{ErrorKind, ScriptError};
 use teapot_lua::hook::Refused;
 use teapot_lua::loader::{
-    self, Answer, CommitError, Committed, FileOutcome, Places, Prepared, ScriptFile, bundled,
+    self, Answer, Choice, CommitError, Committed, FileOutcome, Places, Planned, Prepared,
+    ScriptFile, bundled,
 };
 use teapot_lua::registrations::Registrations;
-use teapot_lua::script::{Generation, ScriptId, Source};
+use teapot_lua::script::{Digest, Generation, ScriptId, Source};
 use teapot_store::project::ProjectDir;
 
+use super::trust::Verdict;
 use crate::capture::bus::{EngineEvent, EventBus};
 
 /// The longest one step of a load may take on a Lua thread (a hang guard:
@@ -83,17 +93,20 @@ impl ScriptDirs {
     }
 }
 
-/// Decides whether a project script may run (bn-2o5i: its digest is
-/// approved). Called for project scripts only: bundled and user scripts are
-/// trusted as the user's own (lead decision, bn-3pqx).
-pub type TrustCheck = Arc<dyn Fn(&ScriptFile) -> bool + Send + Sync>;
+/// Decides whether a project script may run.
+///
+/// It judges the script as read at discovery (its text and modules:
+/// [`ScriptFile::digest`]). Called for project scripts
+/// only: bundled and user scripts are trusted as the user's own (lead
+/// decision, bn-3pqx). The engine's is `super::trust::ScriptTrust::check`
+/// (bn-2o5i): the digest approved for this project at this path.
+pub type TrustCheck = Arc<dyn Fn(&ScriptFile) -> Verdict + Send + Sync>;
 
-/// The trust check until bn-2o5i: no project script is trusted, so none
-/// runs (bn-152: default not loaded).
+/// A trust check that trusts no project script, so none runs: the check of
+/// a host not attached to an engine (and tests).
 #[must_use]
 pub fn untrusted() -> TrustCheck {
-    // bn-2o5i: look the script's digest up in the approval store here.
-    Arc::new(|_| false)
+    Arc::new(|_| Verdict::Untrusted)
 }
 
 /// Where one script found by a load stands.
@@ -109,8 +122,16 @@ pub enum ScriptStatus {
         /// Its previous revision goes on running.
         previous_running: bool,
     },
-    /// A project script whose digest is not approved: nothing of it runs.
-    Untrusted,
+    /// A project script whose digest is not approved: nothing of it runs,
+    /// not even its top level, and it replaces nothing (bn-2o5i).
+    Untrusted {
+        /// Another revision of this file was trusted: it changed since
+        /// (`scripts list`: "changed since trusted").
+        changed: bool,
+        /// The place of the script of the same name that keeps running and
+        /// that this one would replace once trusted.
+        would_override: Option<Source>,
+    },
     /// A later place has a script of the same name.
     Overridden {
         /// The place of the script that replaced it.
@@ -143,6 +164,9 @@ pub struct ScriptSet {
     pub running: Vec<ScriptId>,
     /// Every script the load found, in load order, then the overridden.
     pub scripts: Vec<ScriptEntry>,
+    /// The digest of the revision that runs, for each project script that
+    /// runs (bn-2o5i): what the trust watcher compares the files with.
+    pub digests: BTreeMap<String, Digest>,
 }
 
 impl ScriptSet {
@@ -154,6 +178,7 @@ impl ScriptSet {
             table: Arc::new(HookTable::empty(Generation::default())),
             running: Vec::new(),
             scripts: Vec::new(),
+            digests: BTreeMap::new(),
         }
     }
 
@@ -230,6 +255,28 @@ impl Loader {
     fn swap(&self, set: Arc<ScriptSet>) {
         *self.set.lock().unwrap_or_else(PoisonError::into_inner) = set;
     }
+
+    /// The project's scripts directory of the last load, if any.
+    pub(super) fn project_dir(&self) -> Option<PathBuf> {
+        self.dirs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|d| d.project.clone())
+    }
+
+    /// The trust check in force.
+    pub(super) fn trust(&self) -> TrustCheck {
+        Arc::clone(&self.trust.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Takes the load guard, or `None` when a load runs.
+    fn begin(&self) -> Option<Loading<'_>> {
+        if self.loading.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        Some(Loading(&self.loading))
+    }
 }
 
 impl Default for Loader {
@@ -276,18 +323,11 @@ impl super::Lua {
             .clone()
     }
 
-    /// Whether the trust check approves `file` (a project script's digest
-    /// is approved; `scripts run` asks before it runs one).
+    /// The trust check the loader judges project scripts by (bn-2o5i);
+    /// `scripts run` asks it before it runs one.
     #[must_use]
-    pub fn script_trusted(&self, file: &ScriptFile) -> bool {
-        let trust = Arc::clone(
-            &self
-                .scripts
-                .trust
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
-        trust(file)
+    pub fn trust_check(&self) -> TrustCheck {
+        self.scripts.trust()
     }
 
     /// The first load (start-up): remembers `dirs` for later reloads, then
@@ -326,10 +366,7 @@ impl super::Lua {
         cx: &Cx,
         bus: Option<&EventBus>,
     ) -> Result<Arc<ScriptSet>, LoadError> {
-        if self.scripts.loading.swap(true, Ordering::AcqRel) {
-            return Err(LoadError::Busy);
-        }
-        let _guard = Loading(&self.scripts.loading);
+        let _guard = self.scripts.begin().ok_or(LoadError::Busy)?;
         let dirs = self
             .scripts
             .dirs
@@ -337,37 +374,45 @@ impl super::Lua {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
             .ok_or(LoadError::NeverLoaded)?;
-        let trust = Arc::clone(
-            &self
-                .scripts
-                .trust
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
-        // Reads the directories and every file in them: not on an async
-        // worker (bn-3j1u).
+        let trust = self.scripts.trust();
+        // 1. What may run: a project script only at a trusted digest, judged
+        // on the bytes discovery read, which are the bytes that load. Reads
+        // the directories and every file in them: not on an async worker
+        // (bn-3j1u).
         let places = Places {
             bundled: bundled::ALL,
             user: dirs.user,
             project: dirs.project,
         };
-        let found = off_worker(cx, move || loader::discover(&places))
-            .await
-            .ok_or(LoadError::Discovery)?;
+        let (found, changed) = off_worker(cx, move || {
+            let mut changed = HashMap::new();
+            let found = loader::discover_opened(
+                &places,
+                &mut |file| {
+                    let verdict = trust(file);
+                    changed.insert(file.id.name.clone(), verdict == Verdict::Changed);
+                    verdict == Verdict::Trusted
+                },
+                super::trust::open_nonblocking,
+            );
+            (found, changed)
+        })
+        .await
+        .ok_or(LoadError::Discovery)?;
         let previous = self.scripts.current();
         let generation = previous.generation.next();
-
-        // 1. What may run.
-        let mut files = Vec::with_capacity(found.scripts.len());
-        let mut untrusted = Vec::new();
-        for file in found.scripts {
-            if file.id.source.needs_trust() && !trust(&file) {
-                untrusted.push(file.id);
-            } else {
-                files.push(file);
-            }
-        }
-        let files = Arc::new(files);
+        let untrusted: Vec<(ScriptId, ScriptStatus)> = found
+            .untrusted
+            .into_iter()
+            .map(|u| {
+                let status = ScriptStatus::Untrusted {
+                    changed: changed.get(&u.id.name).copied().unwrap_or(false),
+                    would_override: u.would_override,
+                };
+                (u.id, status)
+            })
+            .collect();
+        let files = Arc::new(found.scripts);
 
         // 2. Prepare in both states.
         let (hook, check) = self.both(
@@ -396,6 +441,7 @@ impl super::Lua {
         }
 
         // 5. Swap and tell.
+        let digests = running_digests(&files, &plan, &previous);
         let set = Arc::new(ScriptSet {
             generation,
             table: hook
@@ -410,6 +456,7 @@ impl super::Lua {
                 found.problems,
             ),
             running: hook.scripts,
+            digests,
         });
         self.scripts.swap(Arc::clone(&set));
         log_set(&set);
@@ -485,6 +532,112 @@ impl super::Lua {
     }
 }
 
+impl super::Lua {
+    /// Stops the project scripts called `names` at once, without loading
+    /// anything: a new generation of the running set without them, swapped
+    /// in both states as a load is (the trust watcher, bn-2o5i: a running
+    /// script changed on disk or lost its approval). Their entries become
+    /// [`ScriptStatus::Untrusted`]; `EngineEvent::ScriptDisabled` for each,
+    /// then `ScriptsChanged`, on `bus`.
+    ///
+    /// # Errors
+    ///
+    /// [`LoadError::Busy`] when a load runs (try again; the load itself
+    /// leaves out what trust does not approve), [`LoadError::Commit`] as for
+    /// a load.
+    pub async fn disable_scripts(
+        &self,
+        cx: &Cx,
+        names: &[(String, bool)],
+        bus: Option<&EventBus>,
+    ) -> Result<Arc<ScriptSet>, LoadError> {
+        let _guard = self.scripts.begin().ok_or(LoadError::Busy)?;
+        let previous = self.scripts.current();
+        let generation = previous.generation.next();
+        let off = |name: &str| names.iter().any(|(n, _)| n == name);
+        let none = Arc::new(Vec::new());
+        let (hook, check) = self.both(
+            |answer| loader::prepare_on_hook(generation, Arc::clone(&none), answer),
+            |answer| loader::prepare_on_check(generation, Arc::clone(&none), answer),
+        );
+        let _ = self.answer(cx, hook).await;
+        let _ = self.answer(cx, check).await;
+        let plan: Arc<Vec<Planned>> = Arc::new(
+            previous
+                .running
+                .iter()
+                .filter(|id| !off(&id.name))
+                .map(|id| Planned {
+                    name: id.name.clone(),
+                    choice: Choice::Keep,
+                })
+                .collect(),
+        );
+        let (hook, check) = self.both(
+            |answer| loader::commit_on_hook(generation, Arc::clone(&plan), answer),
+            |answer| loader::commit_on_check(generation, Arc::clone(&plan), answer),
+        );
+        let hook = committed("hook", self.answer(cx, hook).await)?;
+        let check = committed("check", self.answer(cx, check).await)?;
+        if hook.scripts != check.scripts {
+            tracing::error!(hook = ?hook.scripts, check = ?check.scripts, "the two Lua states run different script sets");
+        }
+        let scripts = previous
+            .scripts
+            .iter()
+            .map(|e| {
+                let disabled = names.iter().find(|(n, _)| {
+                    *n == e.id.name
+                        && e.id.source.needs_trust()
+                        && !matches!(e.status, ScriptStatus::Overridden { .. })
+                });
+                disabled.map_or_else(
+                    || e.clone(),
+                    |(_, changed)| ScriptEntry {
+                        id: e.id.clone(),
+                        status: ScriptStatus::Untrusted {
+                            changed: *changed,
+                            would_override: None,
+                        },
+                        registrations: Registrations::default(),
+                    },
+                )
+            })
+            .collect();
+        let set = Arc::new(ScriptSet {
+            generation,
+            table: hook
+                .table
+                .unwrap_or_else(|| Arc::new(HookTable::empty(generation))),
+            running: hook.scripts,
+            scripts,
+            digests: previous
+                .digests
+                .iter()
+                .filter(|(n, _)| !off(n))
+                .map(|(n, d)| (n.clone(), *d))
+                .collect(),
+        });
+        self.scripts.swap(Arc::clone(&set));
+        for (name, changed) in names {
+            let reason = super::trust::untrusted_message(name, *changed);
+            tracing::warn!(script = %name.escape_debug(), "a running project script was disabled: {reason}");
+            if let Some(bus) = bus {
+                bus.publish_engine(EngineEvent::ScriptDisabled {
+                    script: name.clone(),
+                    reason,
+                });
+            }
+        }
+        if let Some(bus) = bus {
+            bus.publish_engine(EngineEvent::ScriptsChanged {
+                generation: generation.0,
+            });
+        }
+        Ok(set)
+    }
+}
+
 /// Runs `work` on a thread of its own and awaits its answer.
 ///
 /// For file system work that must not hold an async worker. Waits at most
@@ -505,6 +658,27 @@ pub async fn off_worker<T: Send + 'static>(
         Ok(Ok(value)) => Some(value),
         _ => None,
     }
+}
+
+/// The digest of the revision each project script of `plan` runs: the one
+/// just read ([`Choice::New`]) or the one that ran before ([`Choice::Keep`]).
+fn running_digests(
+    files: &[ScriptFile],
+    plan: &[Planned],
+    previous: &ScriptSet,
+) -> BTreeMap<String, Digest> {
+    plan.iter()
+        .filter_map(|p| {
+            let digest = match p.choice {
+                Choice::New => files
+                    .iter()
+                    .find(|f| f.id.name == p.name && f.id.source.needs_trust())
+                    .map(ScriptFile::digest),
+                Choice::Keep => previous.digests.get(&p.name).copied(),
+            }?;
+            Some((p.name.clone(), digest))
+        })
+        .collect()
 }
 
 /// A queued (or not yet queued) load step.
@@ -554,7 +728,7 @@ fn entries(
     files: &[ScriptFile],
     outcomes: Vec<FileOutcome>,
     previous: &ScriptSet,
-    untrusted: Vec<ScriptId>,
+    untrusted: Vec<(ScriptId, ScriptStatus)>,
     overridden: Vec<ScriptId>,
     problems: Vec<(ScriptId, ScriptError)>,
 ) -> Vec<ScriptEntry> {
@@ -586,10 +760,10 @@ fn entries(
             registrations,
         });
     }
-    for id in untrusted {
+    for (id, status) in untrusted {
         out.push(ScriptEntry {
             id,
-            status: ScriptStatus::Untrusted,
+            status,
             registrations: Registrations::default(),
         });
     }
@@ -632,9 +806,11 @@ fn log_set(set: &ScriptSet) {
                 "a script did not load: {}",
                 error.message.escape_debug()
             ),
-            ScriptStatus::Untrusted => tracing::info!(
-                script = %e.id,
-                "a project script is not trusted and does not run (teapot scripts trust)"
+            ScriptStatus::Untrusted { changed, .. } => tracing::info!(
+                script = %e.id.name.escape_debug(),
+                file = ?e.id.path,
+                "a project script does not run: {}",
+                super::trust::untrusted_message(&e.id.name, *changed)
             ),
             ScriptStatus::Loaded | ScriptStatus::Overridden { .. } => {}
         }
