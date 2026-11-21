@@ -1,0 +1,23 @@
+---
+source: crates/teapot/tests/cli/sessions.rs
+expression: "pretty(&root, &removed)"
+---
+{
+  "advice": [
+    {
+      "command": "teapot sessions list",
+      "level": "info",
+      "message": "teapot sessions list",
+      "type": "next"
+    }
+  ],
+  "removed": {
+    "cookies": 1,
+    "declaration_removed": true,
+    "default_cleared": true,
+    "dry_run": false,
+    "headers": 1,
+    "name": "alice",
+    "secrets": 1
+  }
+}

@@ -6,3 +6,21 @@ Test a login form
 
 1. Log in once in a browser through the proxy, then find the login request
    teapot flows list 'method:post'
+
+2. Store the login as a session: the value comes from a file, and its headers go only to the origin named
+   teapot sessions create alice --origin https://app.example.test --domain app.example.test --cookie sid=@sid.txt
+
+3. See every session and which is the default
+   teapot sessions list
+
+4. Check what is stored: names, counts and origins, never values
+   teapot sessions show alice
+
+5. Let its headers go to one more origin (without it they are never sent there)
+   teapot sessions set alice --add-origin https://api.example.test
+
+6. Send as it by default (agents: pass --session instead)
+   teapot sessions use alice
+
+7. Throw the session and its values away
+   teapot sessions remove alice --dry-run

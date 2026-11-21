@@ -29,7 +29,7 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Deletes the macro's file from .teapot/macros/. Only a regular file directly in that directory is removed: a name with a path in it, a directory and a symbolic link are refused. The macro cannot be got back from teapot: keep a copy first (`projects backup`). Destructive level 2: off a terminal it needs --yes, and without it exits 1 and removes nothing. --dry-run says what would go. A broken file can be removed too. Recorded in the audit log. Works with or without a running engine.
+Deletes the macro's file from .teapot/macros/. Only a regular file directly in that directory is removed: a name with a path in it, a directory and a symbolic link are refused. The macro cannot be got back from teapot: keep a copy first (`projects backup`). Destructive level 2: off a terminal it needs --yes, and without it exits 1 and removes nothing. --dry-run says what would go. A broken file can be removed too. A macro that a session logs in with is refused, with `--yes` and with `--dry-run` too (exit 1, reason `macro-in-use`, naming the sessions): `sessions set <name> --login none` first. Recorded in the audit log. Works with or without a running engine.
 
 Examples:
   # See what would go
@@ -44,7 +44,7 @@ Agent workflow:
 
   # See what goes
   teapot macros remove checkout --dry-run --json
-  {"removed":{"name":"checkout","dry_run":true,"file":"...","removed":false,"sessions":[]},"advice":[...]}
+  {"removed":{"name":"checkout","dry_run":true,"file":"...","removed":false},"advice":[...]}
 
   # Remove it
   teapot macros remove checkout --yes

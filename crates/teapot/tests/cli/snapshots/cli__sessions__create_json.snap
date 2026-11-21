@@ -1,0 +1,25 @@
+---
+source: crates/teapot/tests/cli/sessions.rs
+expression: "pretty(&root, &create_json)"
+---
+{
+  "advice": [
+    {
+      "command": "teapot sessions show bob",
+      "level": "info",
+      "message": "teapot sessions show bob",
+      "type": "next"
+    }
+  ],
+  "session": {
+    "cookies": 1,
+    "headers": [],
+    "logged_out": null,
+    "login": null,
+    "name": "bob",
+    "origins": [],
+    "saved": true,
+    "secrets": [],
+    "sends": "cookies-only"
+  }
+}

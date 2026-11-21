@@ -763,6 +763,49 @@ fn real_output_validates_against_the_published_schema() {
     seen.case(&lab, &["macros", "remove", "checkout"], &[1]);
     seen.case(&lab, &["macros", "remove", "checkout", "--yes"], &[0]);
 
+    // M4 (notes/m4-layout.md): each bone adds its lines under its own slot.
+    // bn-4rt6: sessions create|list|show|set|use|remove.
+    seen.case(
+        &lab,
+        &[
+            "sessions",
+            "create",
+            "alice",
+            "--origin",
+            "https://app.example.test",
+            "--domain",
+            "app.example.test",
+            "--cookie",
+            "sid=abc",
+            "--header",
+            "X-Api-Key: abc",
+        ],
+        &[0],
+    );
+    seen.case(&lab, &["sessions", "create", "alice"], &[1]);
+    seen.case(&lab, &["sessions", "list"], &[0]);
+    seen.case(&lab, &["sessions", "show", "alice"], &[0]);
+    seen.case(
+        &lab,
+        &["sessions", "show", "alice", "--values", "--yes"],
+        &[0],
+    );
+    seen.case(
+        &lab,
+        &[
+            "sessions",
+            "set",
+            "alice",
+            "--add-origin",
+            "https://api.example.test",
+        ],
+        &[0],
+    );
+    seen.case(&lab, &["sessions", "use", "alice"], &[0]);
+    seen.case(&lab, &["sessions", "remove", "alice", "--dry-run"], &[0]);
+    seen.case(&lab, &["sessions", "remove", "alice", "--yes"], &[0]);
+    seen.case(&lab, &["sessions", "show", "alice"], &[1]);
+
     // Which commands were checked how.
     let infos = infos();
     let structural: BTreeSet<&str> = STRUCTURAL_ONLY.iter().map(|(n, _)| *n).collect();
@@ -1152,6 +1195,12 @@ const EXAMPLE_EXITS: &[(&str, i32)] = &[
         1,
     ),
     ("teapot scripts trust add-debug-header --follow", 4),
+    // M4 (notes/m4-layout.md): each bone adds its lines under its own slot.
+    // bn-4rt6: the file `sid.txt` is not in a scratch project.
+    (
+        "teapot sessions create alice --domain app.example.test --cookie sid=@sid.txt",
+        1,
+    ),
     // bn-hnd4: lua eval.
     // bn-1wd5: scope suggest.
     // bn-6keo: script commands.
@@ -1197,6 +1246,12 @@ const FIXTURES: &[(&str, &[&str])] = &[
     // bn-hnd4: lua eval.
     // bn-1wd5: scope suggest.
     // bn-6keo: script commands.
+    // M4 (notes/m4-layout.md): each bone adds its lines under its own slot.
+    // bn-4rt6: sessions show|set|use|remove name the session `alice`.
+    ("sessions.show", &["session"]),
+    ("sessions.set", &["session"]),
+    ("sessions.use", &["session"]),
+    ("sessions.remove", &["session"]),
 ];
 
 #[test]
@@ -1230,6 +1285,18 @@ fn help_examples_run_offline() {
                     "ca" => &["ca", "regenerate", "--yes"],
                     "pass" => &["pass", "attach", "engagement.pass.toml"],
                     "scope" => &["scope", "add", "example.com", "--subdomains"],
+                    // bn-4rt6: a session `alice`, as the sessions examples name it.
+                    "session" => &[
+                        "sessions",
+                        "create",
+                        "alice",
+                        "--origin",
+                        "https://app.example.test",
+                        "--domain",
+                        "app.example.test",
+                        "--cookie",
+                        "sid=abc",
+                    ],
                     _ => &["hosts", "add", "app.example.test=192.0.2.10"],
                 };
                 let out = lab.run(setup);
@@ -1549,6 +1616,26 @@ const NO_CAPTURED: &[(&str, &str)] = &[
     // bn-hnd4: lua eval.
     // bn-1wd5: scope suggest.
     // bn-6keo: script commands.
+    // M4 (notes/m4-layout.md): each bone adds its lines under its own slot.
+    // bn-4rt6: sessions create|list|show|set|use|remove.
+    (
+        "sessions.create",
+        "names and counts of what the caller typed; no value is ever printed",
+    ),
+    (
+        "sessions.list",
+        "session names, origins and counts the caller wrote, and the login macro and rule declared in config.toml",
+    ),
+    (
+        "sessions.show",
+        "cookie names, domains and paths are tokens the jar checked (no control bytes: cookie.rs `has_ctl`), the other fields are what the caller wrote, and the text formatter escapes any string; no value without --values",
+    ),
+    ("sessions.set", "names and counts of what the caller typed"),
+    ("sessions.use", "the session name the caller typed"),
+    (
+        "sessions.remove",
+        "the session name the caller typed, and counts",
+    ),
 ];
 
 #[test]

@@ -1,0 +1,9 @@
+---
+source: crates/teapot/tests/cli/sessions.rs
+expression: "steady(&root, &text(&root, &[\"sessions\", \"use\", \"alice\"], 0))"
+---
+config    <root>/.teapot/config.toml
+default   alice
+previous  -
+saved     true
+Next: teapot sessions list

@@ -117,7 +117,12 @@ impl Declared {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct Sessions {
-    // bn-4rt6: `default: Option<String>` goes here (and its key in KEYS).
+    /// The project default session (`sessions use`): the session traffic
+    /// teapot originates is sent as when a command names none. Absent: no
+    /// session. A session name, checked like the keys of the tables; the
+    /// session itself lives in `project.db`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
     /// `[sessions.<name>]` tables, by session name.
     #[serde(flatten)]
     pub named: BTreeMap<String, Declared>,
@@ -126,6 +131,14 @@ pub struct Sessions {
 impl Section for Sessions {
     const NAME: &'static str = "sessions";
     const KEYS: &'static [KeyInfo] = &[
+        KeyInfo::new(
+            "sessions.default",
+            "string",
+            None,
+            AtStart,
+            "The session originated traffic is sent as when a command names none (none by default); set it with `sessions use`",
+        )
+        .change_with("sessions use"),
         KeyInfo::new(
             "sessions.<name>.login",
             "string",
@@ -164,6 +177,9 @@ impl Sessions {
     /// [`SessionError`] for a bad or reserved session name, too many
     /// sessions, or a bad declaration.
     pub fn resolve(&self) -> Result<BTreeMap<SessionName, Resolved>, SessionError> {
+        if let Some(default) = &self.default {
+            SessionName::new(default)?;
+        }
         if self.named.len() > MAX_SESSIONS {
             return Err(SessionError::TooMany {
                 what: "sessions per project",
@@ -229,6 +245,38 @@ mod tests {
 
     use super::*;
     use crate::config::{Config, SECTIONS};
+
+    #[test]
+    fn the_default_session_is_a_key_beside_the_tables_and_is_checked() {
+        let text = "[sessions]\ndefault = \"alice\"\n\n[sessions.alice]\nlogin = \"login-alice\"\n";
+        let mut config = Config::parse_with(Path::new("c.toml"), text, SECTIONS).expect("valid");
+        let mut sessions: Sessions = config.section().expect("section");
+        assert_eq!(sessions.default.as_deref(), Some("alice"));
+        assert_eq!(sessions.named.len(), 1);
+        sessions.default = None;
+        config.set_section(&sessions).expect("set");
+        assert!(
+            !config.to_text().contains("default"),
+            "{}",
+            config.to_text()
+        );
+        assert!(config.to_text().contains("login-alice"));
+        for bad in [
+            "[sessions]\ndefault = \"a.b\"\n",
+            "[sessions]\ndefault = \"default\"\n",
+            "[sessions]\ndefault = 3\n",
+        ] {
+            assert!(
+                Config::parse_with(Path::new("c.toml"), bad, SECTIONS).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(
+            Sessions::KEYS
+                .iter()
+                .any(|k| k.key == "sessions.default" && k.change_with == Some("sessions use"))
+        );
+    }
 
     #[test]
     fn parses_named_tables_and_refuses_unknown_keys_and_names() {
