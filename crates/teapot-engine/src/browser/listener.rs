@@ -42,6 +42,7 @@ use teapot_store::config::proxy::PortChoice;
 
 use super::own_traffic::OwnTraffic;
 use crate::dispatch::{ConnContext, Dispatcher};
+use crate::jobs::listener::{JobListener, JobListenerError};
 use crate::listener::{self, ListenError, ListenSpec, ListenerStats, ServeConfig, StatsSnapshot};
 use crate::relay::loop_guard::Joined;
 use crate::upstream::dial::Dial;
@@ -66,6 +67,15 @@ pub enum OpenError {
 /// dialer, behind a trait object so [`crate::engine::EngineCtx`] is not.
 trait Starter: Send + Sync {
     fn open(&self, own: Option<Arc<OwnTraffic>>) -> Result<Opened, ListenError>;
+
+    /// bn-241n: a job's listener, bound like a session's and served in the
+    /// job's region (`crate::jobs::listener`).
+    fn open_job(
+        &self,
+        job: &crate::jobs::JobRef,
+        origin: teapot_core::flow::Origin,
+        sessions: Option<&crate::sessions::Sessions>,
+    ) -> Result<JobListener, JobListenerError>;
 }
 
 struct Opened {
@@ -122,6 +132,27 @@ impl<R: Resolve + 'static, D: Dial> Starter for Start<R, D> {
             stats,
             joined,
         })
+    }
+
+    fn open_job(
+        &self,
+        job: &crate::jobs::JobRef,
+        origin: teapot_core::flow::Origin,
+        sessions: Option<&crate::sessions::Sessions>,
+    ) -> Result<JobListener, JobListenerError> {
+        let bound = listener::bind(ListenSpec {
+            address: self.address,
+            port: PortChoice::Exact(0),
+            backlog: self.backlog,
+        })?;
+        JobListener::serve_on(
+            job,
+            origin,
+            &self.ctx,
+            bound.listener,
+            self.config,
+            sessions,
+        )
     }
 }
 
@@ -234,6 +265,23 @@ impl BrowserListeners {
             registry: Arc::clone(self),
             _joined: opened.joined,
         })
+    }
+
+    /// bn-241n: opens a job's own listener (`crate::jobs::listener`) on the
+    /// main listener's loopback address, with flows of `origin`. Use
+    /// `JobListener::open`.
+    ///
+    /// # Errors
+    ///
+    /// [`JobListenerError`].
+    pub fn open_job(
+        &self,
+        job: &crate::jobs::JobRef,
+        origin: teapot_core::flow::Origin,
+        sessions: Option<&crate::sessions::Sessions>,
+    ) -> Result<JobListener, JobListenerError> {
+        let starter = self.starter.get().ok_or(JobListenerError::NotReady)?;
+        starter.open_job(job, origin, sessions)
     }
 
     /// The live listeners and the total refused.

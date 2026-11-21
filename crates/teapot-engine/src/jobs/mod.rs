@@ -426,6 +426,18 @@ pub struct ActiveJob {
     pub waiting: JobWaiting,
     /// Hosts it stopped work on (blocked responses in a row).
     pub hosts_stopped: u64,
+    /// Its proxy listeners while they are open (bn-241n); the browser's own
+    /// requests they refused are `counters.own_traffic_refused`.
+    pub listeners: Vec<JobListenerStatus>,
+}
+
+/// One open job listener in `proxy status` (bn-241n).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JobListenerStatus {
+    /// Its address (the browser's `--proxy-server`).
+    pub address: String,
+    /// Connections being served now.
+    pub connections_open: u64,
 }
 
 /// The jobs for `proxy status --json` (`health.jobs`).
@@ -470,6 +482,10 @@ struct Shared {
     blocks: Mutex<HostBlocks>,
     /// Requests skipped because their host was stopped.
     skipped: AtomicU64,
+    /// The session it sends as (`JobSpec::session`), for its listeners.
+    session: Option<String>,
+    /// Its open proxy listeners (bn-241n, `listener`).
+    listeners: Mutex<Vec<(std::net::SocketAddr, Arc<crate::listener::ListenerStats>)>>,
 }
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -479,6 +495,20 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Shared {
     fn account(&self) -> MutexGuard<'_, Account> {
         locked(&self.account)
+    }
+
+    /// A job listener opened (bn-241n): listed in the status until
+    /// [`Self::listener_closed`].
+    fn listener_opened(
+        &self,
+        addr: std::net::SocketAddr,
+        stats: Arc<crate::listener::ListenerStats>,
+    ) {
+        locked(&self.listeners).push((addr, stats));
+    }
+
+    fn listener_closed(&self, addr: std::net::SocketAddr) {
+        locked(&self.listeners).retain(|(a, _)| *a != addr);
     }
 
     /// Sets the end unless one is set; true when this call set it.
@@ -633,6 +663,8 @@ impl Jobs {
             lane,
             blocks: Mutex::new(HostBlocks::new(parts.challenge_host_limit)),
             skipped: AtomicU64::new(0),
+            session: spec.session.clone(),
+            listeners: Mutex::new(Vec::new()),
         });
         let scope = serde_json::to_value(&*parts.scope.current())
             .ok()
@@ -760,6 +792,14 @@ impl Jobs {
                     lane: shared.lane,
                     waiting: self.inner.lanes.waiting_of(shared.id),
                     hosts_stopped: locked(&shared.blocks).stopped().len() as u64,
+                    listeners: locked(&shared.listeners)
+                        .iter()
+                        .map(|(addr, stats)| JobListenerStatus {
+                            address: addr.to_string(),
+                            connections_open: u64::try_from(stats.snapshot().active)
+                                .unwrap_or(u64::MAX),
+                        })
+                        .collect(),
                 }
             })
             .collect();
@@ -993,6 +1033,12 @@ impl JobRef {
     #[must_use]
     pub fn kind(&self) -> &str {
         &self.shared.kind
+    }
+
+    /// The session it sends as, if it names one.
+    #[must_use]
+    pub fn session(&self) -> Option<&str> {
+        self.shared.session.as_deref()
     }
 
     /// Its budgets.

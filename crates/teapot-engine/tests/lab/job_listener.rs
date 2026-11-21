@@ -3,3 +3,1370 @@
 //! off-pass (also with `pass.relay = allow`) and redirect-off-scope
 //! requests refused and listed; Google own-traffic CONNECTs never dialled
 //! and outside budgets; `job-budget` 403; job stop closes the listener.
+//!
+//! Every case runs the production listener loop (`listener::serve` with the
+//! `Dispatcher`) for a real job (`Jobs::start`), opened with
+//! `JobListener::serve_on` on a `VirtualNet` listener, next to a main
+//! listener with the same connection context. Peers sit on every address a
+//! case could reach, so a wrong dial shows (`VirtualNet::dials_to`); flows
+//! are read back from a real store. The test client stands in for the
+//! browser: it sends what a page would make the browser send, one request
+//! per connection (a refusal closes the connection). Virtual time only.
+//!
+//! The job id on the flows (`flows.job`) waits for bn-wef0's
+//! `CaptureEvent::Job` (seams in `jobs::listener` and `relay::http1`).
+
+use std::net::{IpAddr, SocketAddr};
+use std::os::unix::fs::PermissionsExt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use asupersync::Cx;
+use asupersync::io::{AsyncReadExt, AsyncWriteExt};
+use asupersync::signal::ShutdownController;
+use asupersync::time::sleep;
+use asupersync::tls::TlsConnector;
+use hallpass::StateDir;
+use serde_json::json;
+use teapot_core::flow::Origin;
+use teapot_core::flow::connection::{Destination, Scheme};
+use teapot_core::scope::{Scope, ScopeEntry};
+use teapot_engine::allocator::{Allocator, SpendOn, StateDirSpender};
+use teapot_engine::clock::SharedClock;
+use teapot_engine::connect::ESTABLISHED;
+use teapot_engine::dispatch::{ConnContext, ConnSettings, Dispatcher, MinterSlot};
+use teapot_engine::gate::load::{self, PassLocation, PassSource};
+use teapot_engine::gate::window::{RequestTime, Window};
+use teapot_engine::gate::{GateSettings, RelayPolicy};
+use teapot_engine::jobs::listener::{JobListener, MAX_CONNECTIONS, REFUSED_HEADER};
+use teapot_engine::jobs::{
+    JobHandle, JobRecords, JobSpec, JobState, Jobs, JobsParts, MemoryRecords,
+};
+use teapot_engine::jobs::{JobListenerStatus, JobOutcome};
+use teapot_engine::listener::{self, ListenerStats, RegionMode, ServeConfig};
+use teapot_engine::pipeline::stage::{RequestEdit, Stage, StageOutcome, StageSlot, Stages};
+use teapot_engine::relay::http1::RelayParts;
+use teapot_engine::relay::loop_guard::OwnListeners;
+use teapot_engine::relay::timeouts::RelayTimeouts;
+use teapot_engine::stop::StopController;
+use teapot_engine::tls::client_config::{TrustSettings, UpstreamTls};
+use teapot_lab::clock::LabClock;
+use teapot_lab::driver::{Lab, name_task};
+use teapot_lab::fault::{DirPlan, FaultPlan};
+use teapot_lab::peer::{HttpPeer, Peer};
+use teapot_lab::pki::{LabPki, Variant};
+use teapot_lab::resolver::{ScriptedResolver, Step};
+use teapot_lab::vnet::{ConnSel, End as NetEnd, NetStream, VirtualNet};
+use teapot_store::backup::GcGate;
+use teapot_store::blob::BlobConfig;
+use teapot_store::budget::{CaptureHandle, CaptureSupervisor, SupervisorParts, SystemProbes};
+use teapot_store::config::budget::BudgetConfig;
+use teapot_store::config::jobs::JobLimits;
+use teapot_store::open::open_read;
+use teapot_store::project::{Acquired, ProjectDir};
+use teapot_store::sitemap::Builder;
+use teapot_store::writer::WriterConfig;
+use time::OffsetDateTime;
+
+const PROXY: &str = "127.0.0.1:8080";
+const JOB: &str = "127.0.0.1:8090";
+
+const APP: &str = "app.example.test";
+const REDIR: &str = "redir.example.test";
+const OFFPASS: &str = "offpass.example.test";
+const THIRD: &str = "third.example.net";
+const ACCOUNTS: &str = "accounts.google.com";
+const ANDROID: &str = "android.clients.google.com";
+const APP_IP: &str = "192.0.2.10";
+const REDIR_IP: &str = "192.0.2.30";
+const OFFPASS_IP: &str = "203.0.113.7";
+const THIRD_IP: &str = "198.51.100.9";
+const GOOGLE_IP: &str = "198.51.100.20";
+/// A host whose answer is large, for a client that stops reading.
+const BIG: &str = "big.example.test";
+const BIG_IP: &str = "192.0.2.40";
+const BIG_BODY: usize = 256 * 1024;
+
+/// Every case is small; this is a hang guard, not a measure.
+const MAX_STEPS: u64 = 3_000_000;
+/// Units the pass's `requests` ceiling starts with.
+const CEILING: u64 = 100;
+const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+
+const OK: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+const REDIRECT: &[u8] =
+    b"HTTP/1.1 302 Found\r\nlocation: http://third.example.net/next\r\ncontent-length: 0\r\n\r\n";
+
+fn addr(s: &str) -> SocketAddr {
+    s.parse().expect("addr")
+}
+
+fn sock(ip: &str, port: u16) -> SocketAddr {
+    SocketAddr::new(ip.parse::<IpAddr>().expect("ip"), port)
+}
+
+fn scope(entries: &[&str]) -> Scope {
+    let mut s = Scope::default();
+    for text in entries {
+        let entry = ScopeEntry::parse(text).unwrap_or_else(|e| panic!("{text}: {e}"));
+        assert_eq!(s.add(entry), Ok(true));
+    }
+    s
+}
+
+/// The app, the redirector, the off-pass host and the Google hosts are in
+/// scope; the third party is not.
+fn default_scope() -> Scope {
+    scope(&[APP, REDIR, OFFPASS, ACCOUNTS, ANDROID, BIG])
+}
+
+// ---- the world ------------------------------------------------------------------
+
+/// A peer on every address a case could reach, so a wrong dial shows.
+fn world() -> (VirtualNet, ScriptedResolver) {
+    let net = VirtualNet::new();
+    net.peer(sock(APP_IP, 80), Peer::http(HttpPeer::new().respond(OK)));
+    net.peer(
+        sock(REDIR_IP, 80),
+        Peer::http(HttpPeer::new().respond(REDIRECT)),
+    );
+    net.peer(
+        sock(OFFPASS_IP, 80),
+        Peer::http(HttpPeer::new().respond(OK)),
+    );
+    net.peer(sock(THIRD_IP, 80), Peer::http(HttpPeer::new().respond(OK)));
+    net.peer(sock(THIRD_IP, 443), Peer::http(HttpPeer::new().respond(OK)));
+    net.peer(
+        sock(GOOGLE_IP, 443),
+        Peer::http(HttpPeer::new().respond(OK)),
+    );
+    net.peer(sock(GOOGLE_IP, 80), Peer::http(HttpPeer::new().respond(OK)));
+    let mut big = format!("HTTP/1.1 200 OK\r\ncontent-length: {BIG_BODY}\r\n\r\n").into_bytes();
+    big.resize(big.len() + BIG_BODY, b'x');
+    net.peer(sock(BIG_IP, 80), Peer::http(HttpPeer::new().respond(big)));
+    let ip = |s: &str| s.parse::<IpAddr>().expect("ip");
+    let resolver = ScriptedResolver::new()
+        .script(APP, [Step::answer([ip(APP_IP)])])
+        .script(REDIR, [Step::answer([ip(REDIR_IP)])])
+        .script(OFFPASS, [Step::answer([ip(OFFPASS_IP)])])
+        .script(THIRD, [Step::answer([ip(THIRD_IP)])])
+        .script(ACCOUNTS, [Step::answer([ip(GOOGLE_IP)])])
+        .script(ANDROID, [Step::answer([ip(GOOGLE_IP)])])
+        .script(BIG, [Step::answer([ip(BIG_IP)])]);
+    (net, resolver)
+}
+
+/// A pass listing the app, the redirector and (so the own-traffic rule is
+/// what refuses them) the Google hosts' address; not the off-pass host or
+/// the third party. A `requests` ceiling of [`CEILING`].
+fn pass_text() -> String {
+    format!(
+        r#"format = 1
+id = "job-listener-lab"
+name = "job listener lab"
+
+[approval]
+owner = "Owner"
+reference = "lab"
+operator = "tester"
+valid_from = "2029-12-31T00:00:00Z"
+valid_until = "2030-01-01T01:00:00Z"
+revoked = false
+
+[[destination]]
+label = "app"
+address = "{APP_IP}"
+protocol = "tcp"
+ports = [80, 443]
+names = ["{APP}"]
+
+[[destination]]
+label = "redirector"
+address = "{REDIR_IP}"
+protocol = "tcp"
+ports = 80
+
+[[destination]]
+label = "google"
+address = "{GOOGLE_IP}"
+protocol = "tcp"
+ports = [80, 443]
+
+[[destination]]
+label = "big"
+address = "{BIG_IP}"
+protocol = "tcp"
+ports = 80
+
+[ceilings]
+requests = {CEILING}
+"#
+    )
+}
+
+// ---- the store --------------------------------------------------------------------
+
+/// A project in a temporary directory with a running capture supervisor.
+struct Store {
+    _tmp: tempfile::TempDir,
+    dir: ProjectDir,
+    _acquired: Acquired,
+    supervisor: Option<CaptureSupervisor>,
+}
+
+impl Store {
+    fn start() -> Self {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = ProjectDir::new(tmp.path());
+        let acquired = dir.acquire("job-listener-test").expect("acquire");
+        let supervisor = CaptureSupervisor::start(
+            SupervisorParts {
+                dir: dir.clone(),
+                writer: WriterConfig {
+                    batch_window: Duration::from_millis(5),
+                    ..WriterConfig::default()
+                },
+                blobs: BlobConfig::default(),
+                // /tmp is small: the lowest free-space floor, a small ceiling.
+                budget: BudgetConfig {
+                    max_store: 64 * 1024 * 1024,
+                    min_free: 16 * 1024 * 1024,
+                    check_interval: Duration::from_secs(600),
+                    ..BudgetConfig::default()
+                },
+                probes: Arc::new(SystemProbes),
+                clock: Arc::new(|| OffsetDateTime::UNIX_EPOCH + time::Duration::days(20_000)),
+                gate: GcGate::new(),
+            },
+            &acquired.lock,
+        )
+        .expect("supervisor");
+        Self {
+            _tmp: tmp,
+            dir,
+            _acquired: acquired,
+            supervisor: Some(supervisor),
+        }
+    }
+
+    fn handle(&self) -> CaptureHandle {
+        self.supervisor.as_ref().expect("running").handle()
+    }
+
+    /// What the site-map follower folds from every stored flow (the batch
+    /// behind `sitemap show` and `params list`): its nodes and parameters.
+    fn sitemap(&self) -> (usize, usize) {
+        let batch = Builder::open_read(&self.dir)
+            .expect("builder")
+            .next_batch(None)
+            .expect("batch");
+        (batch.nodes(), batch.params())
+    }
+
+    /// Stops the writer (every record committed) and reads every flow.
+    fn flows(&mut self) -> Vec<FlowRow> {
+        if let Some(supervisor) = self.supervisor.take() {
+            supervisor.shutdown().expect("writer");
+        }
+        let conn = open_read(&self.dir).expect("reader");
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, state, origin, provenance, host, status, error, job \
+                 FROM flows ORDER BY id",
+            )
+            .expect("prepare");
+        let rows: Vec<(i64, FlowRow)> = stmt
+            .query_map((), |r| {
+                Ok((
+                    r.get(0)?,
+                    FlowRow {
+                        state: r.get(1)?,
+                        origin: r.get(2)?,
+                        provenance: r.get(3)?,
+                        host: r.get(4)?,
+                        status: r.get(5)?,
+                        error: r.get(6)?,
+                        job: r.get(7)?,
+                        tags: Vec::new(),
+                    },
+                ))
+            })
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows");
+        let mut tags = conn
+            .prepare("SELECT tag FROM flow_tags WHERE flow_id = ?1 ORDER BY tag")
+            .expect("prepare");
+        rows.into_iter()
+            .map(|(id, mut row)| {
+                row.tags = tags
+                    .query_map([id], |r| r.get(0))
+                    .expect("query")
+                    .collect::<Result<_, _>>()
+                    .expect("rows");
+                row
+            })
+            .collect()
+    }
+}
+
+/// One flow as the store has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FlowRow {
+    state: String,
+    origin: String,
+    provenance: String,
+    host: Option<String>,
+    /// `flows.job`: the job it was sent for.
+    job: Option<i64>,
+    status: Option<i64>,
+    error: Option<String>,
+    tags: Vec<String>,
+}
+
+impl FlowRow {
+    fn refused_with(&self, code: &str) -> bool {
+        self.state == "error"
+            && self
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains(&format!("refused ({code})")))
+    }
+
+    fn has_tag(&self, tag: &str) -> bool {
+        self.tags.iter().any(|t| t == tag)
+    }
+}
+
+// ---- the engine ---------------------------------------------------------------------
+
+type Ctx = ConnContext<ScriptedResolver, VirtualNet>;
+
+/// What a scenario works with.
+struct Ctl {
+    net: VirtualNet,
+    jobs: Jobs,
+    stop: StopController,
+    allocator: Allocator,
+    ctx: Arc<Ctx>,
+    listeners: OwnListeners,
+    /// Trusts teapot's lab CA, as the job's browser does.
+    client_tls: rustls::ClientConfig,
+}
+
+/// teapot's CA and the origin's, made at the lab clock's base date (no task
+/// yet), so the bytes repeat per seed (as relay.rs does).
+struct Pki {
+    teapot: LabPki,
+    origin: LabPki,
+}
+
+impl Pki {
+    fn new(seed: u64) -> Self {
+        let clock = LabClock::default().shared();
+        Self {
+            teapot: LabPki::new(seed, clock.clone()).expect("teapot pki"),
+            origin: LabPki::new(seed + 1, clock).expect("origin pki"),
+        }
+    }
+}
+
+impl Ctl {
+    /// Starts a crawl job with a request budget of `max_requests` (and
+    /// `max_time` when given) and opens its listener at [`JOB`].
+    async fn start(
+        &self,
+        cx: &Cx,
+        max_requests: u64,
+        max_time: Option<Duration>,
+    ) -> (JobHandle, JobListener) {
+        let mut spec = JobSpec::new("crawl", json!({})).max_requests(max_requests);
+        if let Some(t) = max_time {
+            spec = spec.max_time(t);
+        }
+        let job = self.jobs.start(cx, spec).await.expect("job starts");
+        let listener = JobListener::serve_on(
+            &job,
+            Origin::Crawl,
+            &self.ctx,
+            self.net.listen(addr(JOB)),
+            ServeConfig {
+                max_connections: 64,
+                shutdown_grace: Duration::from_secs(1),
+                regions: RegionMode::Shared,
+            },
+            None,
+        )
+        .expect("job listener");
+        (job, listener)
+    }
+
+    fn job_client(&self) -> NetStream {
+        self.net.client(addr(JOB)).expect("job client")
+    }
+
+    fn main_client(&self) -> NetStream {
+        self.net.client(addr(PROXY)).expect("main client")
+    }
+}
+
+struct Ran<T> {
+    out: T,
+    flows: Vec<FlowRow>,
+    /// [`Store::sitemap`].
+    sitemap: (usize, usize),
+    net: VirtualNet,
+}
+
+/// Runs `scenario` with a pass (relay `allow`), `scope`, `[jobs]` `limits`
+/// and a metered allocator; the main listener serves at [`PROXY`].
+fn run<T, F, Fut>(seed: u64, scope: Scope, limits: JobLimits, scenario: F) -> Ran<T>
+where
+    T: Send + 'static,
+    F: FnOnce(Cx, Ctl) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = T> + Send + 'static,
+{
+    run_with(seed, scope, limits, Stages::default(), scenario)
+}
+
+/// [`run`], with `stages` on every listener (the job's included).
+#[allow(
+    clippy::too_many_lines,
+    reason = "the engine is built in start-up order, as scope_gate.rs does"
+)]
+fn run_with<T, F, Fut>(
+    seed: u64,
+    scope: Scope,
+    limits: JobLimits,
+    stages: Stages,
+    scenario: F,
+) -> Ran<T>
+where
+    T: Send + 'static,
+    F: FnOnce(Cx, Ctl) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = T> + Send + 'static,
+{
+    let (net, resolver) = world();
+    let pki = Pki::new(seed);
+    net.peer(
+        sock(APP_IP, 443),
+        Peer::http(
+            HttpPeer::new()
+                .respond(OK)
+                .tls(pki.origin.acceptor(APP, Variant::Valid).expect("acceptor")),
+        ),
+    );
+    let store = Store::start();
+    let capture = Some(store.handle());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().to_owned();
+    let lab_net = net.clone();
+    let out = Lab::new("job listener")
+        .workers(2)
+        .max_steps(MAX_STEPS)
+        .run(seed, move |cx| async move {
+            let net = lab_net;
+            let peers = net.start(&cx).expect("peers");
+            let clock: SharedClock = LabClock::default().shared();
+            let upstream_tls = UpstreamTls::new(
+                clock.clone(),
+                &TrustSettings::only(vec![pki.origin.root().cert_der().to_vec()]),
+            )
+            .expect("upstream tls");
+            let client_tls = pki.teapot.client_config().expect("client config");
+            let pass = path.join("engagement.pass.toml");
+            std::fs::write(&pass, pass_text()).expect("write pass");
+            std::fs::set_permissions(&pass, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+            let gate = load::open(
+                Some(&PassLocation {
+                    path: pass,
+                    source: PassSource::Flag,
+                }),
+                GateSettings {
+                    relay: RelayPolicy::Allow,
+                    required: false,
+                },
+                clock.clone(),
+            );
+            gate.scope().replace(scope);
+            let stop = StopController::new(gate.clone(), clock.clone());
+            let window = Window::new(
+                gate.clone(),
+                stop.clone(),
+                clock.clone(),
+                RequestTime::default(),
+            );
+            let allocator = Allocator::with(
+                &gate,
+                &stop,
+                &clock,
+                Arc::new(StateDirSpender(StateDir::new(
+                    path.join("state").join("hallpass"),
+                ))),
+                SpendOn::Caller,
+            );
+            let jobs = Jobs::new(JobsParts {
+                stop: stop.clone(),
+                window,
+                allocator: allocator.clone(),
+                clock: clock.clone(),
+                gate: gate.clone(),
+                scope: gate.scope().clone(),
+                instance: "lab".to_owned(),
+                limits,
+                records: MemoryRecords::new() as Arc<dyn JobRecords>,
+                challenge_host_limit: 3,
+            });
+            let listeners = OwnListeners::new(vec![addr(PROXY)]);
+            let mut ctx = ConnContext {
+                capture,
+                minter: Arc::new(MinterSlot::new(pki.teapot.minter())),
+                relay: RelayTimeouts {
+                    upstream_response: Duration::from_secs(11),
+                    upstream_idle: Duration::from_secs(13),
+                    capture_give_up: Duration::from_secs(30),
+                },
+                allocator: allocator.clone(),
+                stop: Some(stop.clone()),
+                ..ConnContext::new(
+                    clock,
+                    Arc::new(resolver),
+                    Arc::new(net.clone()),
+                    ConnSettings {
+                        upstream_timeout: Duration::from_secs(9),
+                        ..ConnSettings::new(HEADER_TIMEOUT, Duration::from_secs(120))
+                    },
+                )
+            }
+            .with_relay(RelayParts {
+                shared: Some(listeners.clone()),
+                tls: Some(upstream_tls),
+                ..RelayParts::new(Arc::new(gate.clone()), vec![addr(PROXY)])
+            });
+            ctx.streaming.stages = stages;
+            let ctx = Arc::new(ctx);
+            let shutdown = Arc::new(ShutdownController::new());
+            let mut rx = shutdown.subscribe();
+            let main = net.listen(addr(PROXY));
+            let serve_ctx = Arc::clone(&ctx);
+            let mut main_task = cx
+                .spawn(move |scx| async move {
+                    name_task(&scx, "serve-main");
+                    listener::serve(
+                        &scx,
+                        main,
+                        Arc::new(Dispatcher),
+                        serve_ctx,
+                        ServeConfig {
+                            max_connections: 16,
+                            shutdown_grace: Duration::from_secs(1),
+                            regions: RegionMode::Shared,
+                        },
+                        Arc::new(ListenerStats::default()),
+                        async move { rx.wait().await },
+                    )
+                    .await
+                })
+                .expect("spawn serve");
+            let ctl = Ctl {
+                net: net.clone(),
+                jobs: jobs.clone(),
+                stop,
+                allocator,
+                ctx,
+                listeners,
+                client_tls,
+            };
+            let out = scenario(cx.clone(), ctl).await;
+            // Every job ends before the run does.
+            jobs.shutdown("the lab run is over");
+            shutdown.shutdown();
+            let report = main_task
+                .join(&cx)
+                .await
+                .expect("serve task")
+                .expect("serve");
+            assert!(report.quiescent, "{report:?}");
+            peers.stop(&cx).await;
+            out
+        })
+        .output;
+    let mut store = store;
+    let flows = store.flows();
+    Ran {
+        out,
+        flows,
+        sitemap: store.sitemap(),
+        net,
+    }
+}
+
+// ---- the client -------------------------------------------------------------------
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn content_length(head: &[u8]) -> usize {
+    let text = String::from_utf8_lossy(head).to_ascii_lowercase();
+    text.lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Reads one response (head and a `Content-Length` body), or what came
+/// before the end of the stream.
+async fn read_response(stream: &mut NetStream) -> String {
+    let mut got = Vec::new();
+    let mut buf = [0_u8; 4096];
+    loop {
+        if let Some(end) = find(&got, b"\r\n\r\n") {
+            let want = end + 4 + content_length(&got[..end]);
+            if got.len() >= want {
+                got.truncate(want);
+                break;
+            }
+        }
+        match stream.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+        }
+    }
+    String::from_utf8_lossy(&got).into_owned()
+}
+
+/// One request on a new connection, the response.
+async fn exchange(mut stream: NetStream, request: String) -> String {
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("write request");
+    read_response(&mut stream).await
+}
+
+fn get(url: &str) -> String {
+    let host = url
+        .split("://")
+        .nth(1)
+        .and_then(|rest| rest.split('/').next())
+        .expect("host");
+    format!("GET {url} HTTP/1.1\r\nhost: {host}\r\n\r\n")
+}
+
+fn connect(target: &str) -> String {
+    format!("CONNECT {target} HTTP/1.1\r\nhost: {target}\r\n\r\n")
+}
+
+/// The refusal code a job listener's `403` carries in its header.
+fn refused_code(response: &str) -> Option<String> {
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+    response
+        .lines()
+        .find_map(|l| l.strip_prefix(&format!("{REFUSED_HEADER}: ")))
+        .map(str::to_owned)
+}
+
+// ---- in scope, off scope, a redirect off scope, off the pass ----------------------
+
+#[test]
+fn in_scope_is_sent_as_crawl_and_off_scope_off_pass_and_a_redirect_off_scope_are_refused_and_listed()
+ {
+    let ran = run(
+        1,
+        default_scope(),
+        JobLimits::default(),
+        |cx, ctl| async move {
+            let (job, listener) = ctl.start(&cx, 50, None).await;
+            let app = exchange(ctl.job_client(), get("http://app.example.test/a")).await;
+            // A page script's third-party fetch.
+            let third = exchange(ctl.job_client(), get("http://third.example.net/beacon")).await;
+            // A redirect off scope: the browser follows it with a new request.
+            let redirect = exchange(ctl.job_client(), get("http://redir.example.test/go")).await;
+            let followed = exchange(ctl.job_client(), get("http://third.example.net/next")).await;
+            // In scope, not on the pass: `pass.relay = allow` lets nothing
+            // through, since a job's listener is originated.
+            let off_pass = exchange(ctl.job_client(), get("http://offpass.example.test/x")).await;
+            let left = ctl.allocator.left();
+            let outcome = job.finish(json!({}));
+            listener.closed(&cx).await;
+            (app, third, redirect, followed, off_pass, left, outcome)
+        },
+    );
+    let (app, third, redirect, followed, off_pass, left, outcome) = &ran.out;
+    assert!(app.starts_with("HTTP/1.1 200"), "{app}");
+    assert!(redirect.starts_with("HTTP/1.1 302"), "{redirect}");
+    assert_eq!(
+        refused_code(third).as_deref(),
+        Some("out-of-scope"),
+        "{third}"
+    );
+    assert_eq!(
+        refused_code(followed).as_deref(),
+        Some("out-of-scope"),
+        "{followed}"
+    );
+    let off_pass_code = refused_code(off_pass).expect("a code");
+    assert_ne!(off_pass_code, "out-of-scope", "{off_pass}");
+    // The reply carries no text of the request.
+    for reply in [third, followed, off_pass] {
+        assert!(
+            !reply.contains(THIRD) && !reply.contains(OFFPASS),
+            "{reply}"
+        );
+        assert!(!reply.contains("beacon"), "{reply}");
+    }
+
+    // At the peers: one request each to the app and the redirector, nothing
+    // to the third party or the off-pass host.
+    assert_eq!(ran.net.handle(sock(APP_IP, 80)).requests().len(), 1);
+    assert_eq!(ran.net.handle(sock(REDIR_IP, 80)).requests().len(), 1);
+    ran.net.assert_untouched(sock(THIRD_IP, 80));
+    ran.net.assert_untouched(sock(OFFPASS_IP, 80));
+
+    // The job: two sent with their units, three refused and listed, free.
+    assert_eq!(outcome.state, JobState::Completed);
+    assert_eq!(outcome.counters.sent, 2);
+    assert_eq!(outcome.counters.units, 2);
+    assert_eq!(outcome.counters.refused, 3);
+    assert_eq!(*left, Some(CEILING - 2), "refusals spend no unit");
+    let listed = outcome.result["refused"].as_array().expect("refused list");
+    let entries: Vec<(String, String)> = listed
+        .iter()
+        .map(|e| {
+            (
+                e["reason"].as_str().expect("reason").to_owned(),
+                e["what"].as_str().expect("what").to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            (
+                "out-of-scope".to_owned(),
+                "http://third.example.net:80/beacon".to_owned()
+            ),
+            (
+                "out-of-scope".to_owned(),
+                "http://third.example.net:80/next".to_owned()
+            ),
+            (off_pass_code, "http://offpass.example.test:80/x".to_owned()),
+        ]
+    );
+
+    // The store: every flow originated with origin crawl and the job's id.
+    assert_eq!(ran.flows.len(), 5, "{:#?}", ran.flows);
+    let id = i64::try_from(outcome.id).expect("id");
+    assert!(id > 0);
+    for flow in &ran.flows {
+        assert_eq!(flow.origin, "crawl", "{flow:?}");
+        assert_eq!(flow.provenance, "originated", "{flow:?}");
+        assert_eq!(flow.job, Some(id), "{flow:?}");
+    }
+    assert_eq!(ran.flows.iter().filter(|f| f.status.is_some()).count(), 2);
+    assert_eq!(
+        ran.flows
+            .iter()
+            .filter(|f| f.refused_with("out-of-scope"))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn a_connect_off_scope_is_refused_before_the_200_and_nothing_is_dialled() {
+    let ran = run(
+        2,
+        default_scope(),
+        JobLimits::default(),
+        |cx, ctl| async move {
+            let (job, listener) = ctl.start(&cx, 50, None).await;
+            let reply = exchange(ctl.job_client(), connect("third.example.net:443")).await;
+            let outcome = job.finish(json!({}));
+            listener.closed(&cx).await;
+            (reply, outcome)
+        },
+    );
+    let (reply, outcome) = &ran.out;
+    assert_eq!(refused_code(reply).as_deref(), Some("out-of-scope"));
+    assert!(!reply.contains("200 Connection Established"), "{reply}");
+    assert!(ran.net.dials().is_empty(), "{:?}", ran.net.dials());
+    assert_eq!(outcome.counters.refused, 1);
+    assert_eq!(outcome.counters.sent, 0);
+    assert_eq!(ran.flows.len(), 1);
+    assert_eq!(ran.flows[0].origin, "crawl");
+    assert!(
+        ran.flows[0].refused_with("out-of-scope"),
+        "{:?}",
+        ran.flows[0]
+    );
+}
+
+/// CONNECT `app.example.test:443`, TLS to teapot's leaf, then `request`
+/// inside the tunnel: what came before the TLS and the reply inside it.
+async fn through_tunnel(ctl: &Ctl, request: &str) -> (Vec<u8>, String) {
+    let mut c = ctl.job_client();
+    c.write_all(connect("app.example.test:443").as_bytes())
+        .await
+        .expect("write connect");
+    let mut established = Vec::new();
+    let mut byte = [0_u8; 1];
+    while find(&established, b"\r\n\r\n").is_none() {
+        match c.read(&mut byte).await {
+            Ok(0) | Err(_) => return (established, String::new()),
+            Ok(_) => established.push(byte[0]),
+        }
+    }
+    let mut tls = TlsConnector::new(ctl.client_tls.clone())
+        .connect(APP, c)
+        .await
+        .expect("handshake with teapot's leaf");
+    tls.write_all(request.as_bytes()).await.expect("write");
+    let mut reply = Vec::new();
+    let _ = tls.read_to_end(&mut reply).await;
+    (established, String::from_utf8_lossy(&reply).into_owned())
+}
+
+#[test]
+fn each_request_inside_a_tunnel_is_judged_again() {
+    let ran = run(
+        6,
+        default_scope(),
+        JobLimits::default(),
+        |cx, ctl| async move {
+            let (job, listener) = ctl.start(&cx, 50, None).await;
+            let inside = through_tunnel(
+                &ctl,
+                "GET /in HTTP/1.1\r\nhost: app.example.test\r\nconnection: close\r\n\r\n",
+            )
+            .await;
+            // A second tunnel to the app, whose request names an off-scope host.
+            let off = through_tunnel(
+                &ctl,
+                "GET /off HTTP/1.1\r\nhost: third.example.net\r\nconnection: close\r\n\r\n",
+            )
+            .await;
+            let outcome = job.finish(json!({}));
+            listener.closed(&cx).await;
+            (inside, off, outcome)
+        },
+    );
+    let ((est_in, inside), (est_off, off), outcome) = &ran.out;
+    assert_eq!(est_in.as_slice(), ESTABLISHED);
+    assert_eq!(est_off.as_slice(), ESTABLISHED);
+    assert!(inside.starts_with("HTTP/1.1 200"), "{inside}");
+    assert!(off.starts_with("HTTP/1.1 403"), "{off}");
+    assert!(!off.contains(THIRD), "{off}");
+    assert_eq!(ran.net.handle(sock(APP_IP, 443)).requests().len(), 1);
+    assert!(
+        ran.net.dials_to(sock(THIRD_IP, 443)).is_empty(),
+        "{:?}",
+        ran.net.dials()
+    );
+    ran.net.assert_untouched(sock(THIRD_IP, 80));
+    assert_eq!(outcome.counters.sent, 1);
+    assert_eq!(outcome.counters.refused, 1);
+    let sent: Vec<_> = ran.flows.iter().filter(|f| f.status == Some(200)).collect();
+    assert_eq!(sent.len(), 1, "{:#?}", ran.flows);
+    assert_eq!(sent[0].origin, "crawl");
+    assert_eq!(sent[0].provenance, "originated");
+}
+
+// ---- the destination rule (the pass permits the app by name) ----------------------
+
+/// A rules stage that sends every request to `0` with `Host` unchanged, as
+/// a `map-remote` that forgot the header would.
+struct MoveTo(Destination);
+
+impl Stage for MoveTo {
+    fn name(&self) -> &'static str {
+        "job-listener-test"
+    }
+
+    fn request_headers(&self, edit: &mut RequestEdit<'_>) -> StageOutcome {
+        edit.set_destination(self.0.clone());
+        StageOutcome::Continue
+    }
+}
+
+fn moved_to(scheme: Scheme, host: &str, port: u16) -> Stages {
+    let destination = Destination {
+        scheme,
+        host: host.to_owned(),
+        port,
+    };
+    Stages::new(vec![(
+        StageSlot::Rules,
+        Arc::new(MoveTo(destination)) as Arc<dyn Stage>,
+    )])
+}
+
+/// Asserts a destination-rule case: one refusal with `code`, listed, no
+/// unit, nothing dialled at any peer.
+fn assert_refused_at_no_peer(ran: &Ran<(String, JobOutcome, Option<u64>)>, code: &str) {
+    let (reply, outcome, left) = &ran.out;
+    assert_eq!(refused_code(reply).as_deref(), Some(code), "{reply}");
+    assert!(ran.net.dials().is_empty(), "{:?}", ran.net.dials());
+    assert_eq!(outcome.counters.sent, 0);
+    assert_eq!(outcome.counters.units, 0);
+    assert_eq!(outcome.counters.refused, 1);
+    assert_eq!(*left, Some(CEILING), "no unit");
+    let listed = outcome.result["refused"].as_array().expect("refused list");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["reason"], code);
+}
+
+#[test]
+fn an_absolute_form_request_naming_another_host_than_its_host_header_is_refused() {
+    let ran = run(
+        7,
+        default_scope(),
+        JobLimits::default(),
+        |cx, ctl| async move {
+            let (job, listener) = ctl.start(&cx, 50, None).await;
+            let reply = exchange(
+                ctl.job_client(),
+                "GET http://redir.example.test/ HTTP/1.1\r\nhost: app.example.test\r\n\r\n"
+                    .to_owned(),
+            )
+            .await;
+            let left = ctl.allocator.left();
+            let outcome = job.finish(json!({}));
+            listener.closed(&cx).await;
+            (reply, outcome, left)
+        },
+    );
+    // The request line's host and `Host` disagree: the names check refuses
+    // it before the destination rule is reached.
+    assert_refused_at_no_peer(&ran, "host-disagrees");
+}
+
+#[test]
+fn a_request_a_rule_moved_off_its_host_header_is_refused_in_a_tunnel_and_out() {
+    for (seed, tunnel) in [(8, true), (9, false)] {
+        let ran = run_with(
+            seed,
+            default_scope(),
+            JobLimits::default(),
+            moved_to(Scheme::Http, REDIR, 80),
+            move |cx, ctl| async move {
+                let (job, listener) = ctl.start(&cx, 50, None).await;
+                let reply = if tunnel {
+                    let (established, reply) = through_tunnel(
+                        &ctl,
+                        "GET / HTTP/1.1\r\nhost: app.example.test\r\nconnection: close\r\n\r\n",
+                    )
+                    .await;
+                    assert_eq!(established.as_slice(), ESTABLISHED);
+                    reply
+                } else {
+                    exchange(ctl.job_client(), get("http://app.example.test/")).await
+                };
+                let left = ctl.allocator.left();
+                let outcome = job.finish(json!({}));
+                listener.closed(&cx).await;
+                (reply, outcome, left)
+            },
+        );
+        assert_refused_at_no_peer(&ran, "destination-disagrees");
+    }
+}
+
+#[test]
+fn a_destination_host_that_cannot_be_read_is_refused() {
+    let ran = run_with(
+        10,
+        default_scope(),
+        JobLimits::default(),
+        moved_to(Scheme::Http, "bad host!", 80),
+        |cx, ctl| async move {
+            let (job, listener) = ctl.start(&cx, 50, None).await;
+            let reply = exchange(ctl.job_client(), get("http://app.example.test/")).await;
+            let left = ctl.allocator.left();
+            let outcome = job.finish(json!({}));
+            listener.closed(&cx).await;
+            (reply, outcome, left)
+        },
+    );
+    // Originated traffic: scope reads the destination before the
+    // destination rule does (`gate::pipeline`'s unit test, the same order).
+    assert_refused_at_no_peer(&ran, "out-of-scope");
+}
+
+// ---- the browser's own traffic ----------------------------------------------------
+
+#[test]
+fn google_own_traffic_connects_are_never_dialled_and_outside_every_budget() {
+    let ran = run(
+        3,
+        default_scope(),
+        JobLimits::default(),
+        |cx, ctl| async move {
+            let (job, listener) = ctl.start(&cx, 3, None).await;
+            let mut replies = Vec::new();
+            for _ in 0..5 {
+                for host in [ACCOUNTS, ANDROID] {
+                    let reply = exchange(ctl.job_client(), connect(&format!("{host}:443"))).await;
+                    replies.push(reply);
+                }
+            }
+            let during = job.counters();
+            let left = ctl.allocator.left();
+            // The job's whole request budget is still there.
+            let app = exchange(ctl.job_client(), get("http://app.example.test/")).await;
+            let outcome = job.finish(json!({}));
+            listener.closed(&cx).await;
+            (replies, during, left, app, outcome)
+        },
+    );
+    let (replies, during, left, app, outcome) = &ran.out;
+    for reply in replies {
+        assert_eq!(refused_code(reply).as_deref(), Some("browser-own-traffic"));
+        assert!(!reply.contains("200 Connection Established"), "{reply}");
+    }
+    // Never dialled, though the pass lists the address and scope the names.
+    // Nothing dialled before the one plain request to the app.
+    assert!(
+        ran.net.dials_to(sock(GOOGLE_IP, 443)).is_empty(),
+        "{:?}",
+        ran.net.dials()
+    );
+    ran.net.assert_untouched(sock(GOOGLE_IP, 443));
+    assert_eq!(during.own_traffic_refused, 10);
+    assert_eq!(during.sent, 0);
+    assert_eq!(during.units, 0);
+    assert_eq!(during.refused, 0, "not the job's refusals");
+    assert_eq!(*left, Some(CEILING));
+    assert!(app.starts_with("HTTP/1.1 200"), "{app}");
+    assert_eq!(outcome.state, JobState::Completed);
+    assert_eq!(outcome.counters.own_traffic_refused, 10);
+    assert_eq!(outcome.counters.sent, 1);
+    assert!(
+        outcome.result.get("refused").is_none(),
+        "{}",
+        outcome.result
+    );
+    // Recorded tagged `browser-own`, which the site map's follower never
+    // folds (teapot_store::sitemap): the one node is the app's `/`, so
+    // nothing of the ten is in `sitemap show` or `params list`.
+    assert_eq!(ran.sitemap, (1, 0), "{:#?}", ran.flows);
+    let own: Vec<_> = ran
+        .flows
+        .iter()
+        .filter(|f| f.has_tag("browser-own"))
+        .collect();
+    assert_eq!(own.len(), 10, "{:#?}", ran.flows);
+    for flow in &own {
+        assert_eq!(flow.origin, "crawl");
+        // The CONNECT flows carry the job id too.
+        assert_eq!(flow.job, i64::try_from(outcome.id).ok(), "{flow:?}");
+        assert!(flow.refused_with("browser-own-traffic"), "{flow:?}");
+        assert!(flow.status.is_none());
+    }
+}
+
+#[test]
+fn a_plain_request_to_an_own_traffic_host_is_refused_even_on_the_pass() {
+    let ran = run(
+        4,
+        default_scope(),
+        JobLimits::default(),
+        |cx, ctl| async move {
+            let (job, listener) = ctl.start(&cx, 3, None).await;
+            let reply = exchange(
+                ctl.job_client(),
+                get("http://accounts.google.com/ServiceLogin"),
+            )
+            .await;
+            let outcome = job.finish(json!({}));
+            listener.closed(&cx).await;
+            (reply, outcome)
+        },
+    );
+    let (reply, outcome) = &ran.out;
+    assert_eq!(refused_code(reply).as_deref(), Some("browser-own-traffic"));
+    ran.net.assert_untouched(sock(GOOGLE_IP, 80));
+    assert_eq!(outcome.counters.own_traffic_refused, 1);
+    assert_eq!(outcome.counters.refused, 0);
+    assert_eq!(ran.flows.len(), 1);
+    assert!(ran.flows[0].has_tag("browser-own"), "{:?}", ran.flows[0]);
+}
+
+// ---- budgets ------------------------------------------------------------------------
+
+#[test]
+fn the_request_after_the_budget_gets_a_403_job_budget() {
+    let ran = run(
+        5,
+        default_scope(),
+        JobLimits::default(),
+        |cx, ctl| async move {
+            let (job, listener) = ctl.start(&cx, 2, None).await;
+            let mut replies = Vec::new();
+            for _ in 0..4 {
+                replies.push(exchange(ctl.job_client(), get("http://app.example.test/")).await);
+            }
+            let outcome = job.finish(json!({}));
+            listener.closed(&cx).await;
+            (replies, outcome)
+        },
+    );
+    let (replies, outcome) = &ran.out;
+    assert!(replies[0].starts_with("HTTP/1.1 200"), "{}", replies[0]);
+    assert!(replies[1].starts_with("HTTP/1.1 200"), "{}", replies[1]);
+    assert_eq!(refused_code(&replies[2]).as_deref(), Some("job-budget"));
+    assert_eq!(refused_code(&replies[3]).as_deref(), Some("job-budget"));
+    assert_eq!(ran.net.handle(sock(APP_IP, 80)).requests().len(), 2);
+    assert_eq!(outcome.state, JobState::Budget);
+    assert_eq!(outcome.counters.sent, 2);
+    assert_eq!(outcome.counters.refused, 0);
+}
+
+// ---- the listener's life --------------------------------------------------------------
+
+/// How a case ends the job.
+#[derive(Debug, Clone, Copy)]
+enum End {
+    Finish,
+    Fail,
+    Drop,
+    JobsStop,
+    TeapotStop,
+    EngineStop,
+    TimeBudget,
+}
+
+/// Opens the listener, connects a client stuck inside a request head and an
+/// idle one, ends the job `end`'s way, and returns: the virtual time the
+/// close took after the end, whether the address still accepts, whether it
+/// is still one of teapot's own listeners, and what each client read.
+fn ended_by(seed: u64, end: End) -> (Duration, bool, bool, usize, usize, Option<JobState>) {
+    let ran = run(
+        seed,
+        default_scope(),
+        JobLimits::default(),
+        move |cx, ctl| async move {
+            let max_time = matches!(end, End::TimeBudget).then_some(Duration::from_secs(5));
+            let (job, listener) = ctl.start(&cx, 50, max_time).await;
+            let id = job.id();
+            let mut stuck = ctl.job_client();
+            stuck
+                .write_all(b"GET http://app.example.test/ HTTP/1.1\r\nhost: app")
+                .await
+                .expect("write");
+            let mut idle = ctl.job_client();
+            // Let both connections be accepted and the head be read.
+            sleep(cx.now(), Duration::from_millis(10)).await;
+            assert!(ctl.listeners.contains(addr(JOB)), "joined while open");
+            let mut outcome = None;
+            match end {
+                End::Finish => outcome = Some(job.finish(json!({}))),
+                End::Fail => outcome = Some(job.fail("lab", "the lab failed it", json!({}))),
+                End::Drop => drop(job),
+                End::JobsStop => {
+                    ctl.jobs
+                        .stop_job(id, "the lab stopped it")
+                        .expect("running");
+                    outcome = Some(job.finish(json!({})));
+                }
+                End::TeapotStop => {
+                    let _ = ctl
+                        .stop
+                        .stop(teapot_engine::stop::StopReason::Operator, "teapot stop");
+                    outcome = Some(job.finish(json!({})));
+                }
+                End::EngineStop => {
+                    assert_eq!(ctl.jobs.shutdown("the engine is stopping"), 1);
+                    drop(job);
+                }
+                End::TimeBudget => {
+                    sleep(cx.now(), Duration::from_secs(6)).await;
+                    outcome = Some(job.finish(json!({})));
+                }
+            }
+            let t0 = cx.now();
+            listener.closed(&cx).await;
+            let took = Duration::from_nanos(cx.now().duration_since(t0));
+            let accepts = ctl.net.client(addr(JOB)).is_ok();
+            let own = ctl.listeners.contains(addr(JOB));
+            let mut buf = [0_u8; 256];
+            let stuck_read = stuck.read(&mut buf).await.unwrap_or(0);
+            let idle_read = idle.read(&mut buf).await.unwrap_or(0);
+            let state = outcome.map(|o| o.state);
+            (took, accepts, own, stuck_read, idle_read, state)
+        },
+    );
+    ran.net.assert_untouched(sock(APP_IP, 80));
+    ran.out
+}
+
+#[test]
+fn every_way_a_job_ends_closes_its_listener_and_its_connections() {
+    let cases = [
+        (End::Finish, Some(JobState::Completed)),
+        (End::Fail, Some(JobState::Failed)),
+        (End::Drop, None),
+        (End::JobsStop, Some(JobState::Stopped)),
+        (End::TeapotStop, Some(JobState::Stopped)),
+        (End::EngineStop, None),
+        (End::TimeBudget, Some(JobState::Budget)),
+    ];
+    for (i, (end, want)) in cases.into_iter().enumerate() {
+        let (took, accepts, own, stuck, idle, state) = ended_by(10 + i as u64, end);
+        // Closed by the job's end, not by a timeout (the header timeout is
+        // 30 s): the stuck client cannot hold the job open.
+        assert!(took < Duration::from_secs(2), "{end:?}: {took:?}");
+        assert!(!accepts, "{end:?}: the address still accepts");
+        assert!(!own, "{end:?}: still in the own-listener set");
+        assert_eq!(stuck, 0, "{end:?}: the stuck connection got bytes");
+        assert_eq!(idle, 0, "{end:?}: the idle connection got bytes");
+        assert_eq!(state, want, "{end:?}");
+    }
+}
+
+#[test]
+fn a_client_that_stops_reading_mid_response_cannot_hold_the_job_open() {
+    let ran = run(
+        21,
+        default_scope(),
+        JobLimits::default(),
+        |cx, ctl| async move {
+            // The client reads nothing: the job listener's writes to it stop
+            // after the first 100 bytes, for longer than the run.
+            ctl.net.fault(
+                addr(JOB),
+                NetEnd::Far,
+                ConnSel::All,
+                FaultPlan::new().write(DirPlan::new().stall_at(100, Duration::from_hours(24))),
+            );
+            let (job, listener) = ctl.start(&cx, 50, None).await;
+            let mut c = ctl.job_client();
+            c.write_all(get("http://big.example.test/").as_bytes())
+                .await
+                .expect("write");
+            sleep(cx.now(), Duration::from_millis(50)).await;
+            let upstream: Vec<_> = ctl
+                .net
+                .connections()
+                .into_iter()
+                .filter(|conn| conn.addr == sock(BIG_IP, 80))
+                .collect();
+            let mid_response =
+                upstream.len() == 1 && !upstream[0].near.dropped && upstream[0].far.bytes_out > 100;
+            let delivered = ctl
+                .net
+                .connections()
+                .into_iter()
+                .filter(|conn| conn.addr == addr(JOB))
+                .map(|conn| conn.far.bytes_out)
+                .sum::<u64>();
+            let outcome = job.finish(json!({}));
+            let t0 = cx.now();
+            listener.closed(&cx).await;
+            let took = Duration::from_nanos(cx.now().duration_since(t0));
+            let upstream_dropped = ctl
+                .net
+                .connections()
+                .into_iter()
+                .filter(|conn| conn.addr == sock(BIG_IP, 80))
+                .all(|conn| conn.near.dropped);
+            let client_open = ctl
+                .net
+                .connections()
+                .into_iter()
+                .filter(|conn| conn.addr == addr(JOB))
+                .any(|conn| !conn.far.dropped);
+            drop(c);
+            (
+                mid_response,
+                delivered,
+                took,
+                upstream_dropped,
+                client_open,
+                outcome,
+            )
+        },
+    );
+    let (mid_response, delivered, took, upstream_dropped, client_open, outcome) = &ran.out;
+    assert!(
+        *mid_response,
+        "the response was in flight when the job ended"
+    );
+    assert!(*delivered <= 100, "the client got {delivered} bytes");
+    assert!(*took < Duration::from_secs(2), "{took:?}");
+    assert!(*upstream_dropped, "the peer's connection is closed too");
+    assert!(!*client_open, "the client's connection is closed");
+    assert_eq!(outcome.state, JobState::Completed);
+}
+
+#[test]
+fn connections_over_the_cap_are_refused_not_queued() {
+    let ran = run(
+        20,
+        default_scope(),
+        JobLimits::default(),
+        |cx, ctl| async move {
+            let (job, listener) = ctl.start(&cx, 50, None).await;
+            let held: Vec<NetStream> = (0..MAX_CONNECTIONS).map(|_| ctl.job_client()).collect();
+            sleep(cx.now(), Duration::from_millis(10)).await;
+            let mut over = ctl.job_client();
+            let busy = read_response(&mut over).await;
+            let stats = listener.connections();
+            let jobs = ctl.jobs.status();
+            drop(held);
+            let outcome = job.finish(json!({}));
+            listener.closed(&cx).await;
+            (busy, stats, jobs, outcome)
+        },
+    );
+    let (busy, stats, jobs, outcome) = &ran.out;
+    // `proxy status` (`health.jobs`) lists the listener under its job.
+    assert_eq!(jobs.active.len(), 1);
+    assert_eq!(
+        jobs.active[0].listeners,
+        [JobListenerStatus {
+            address: JOB.to_owned(),
+            connections_open: MAX_CONNECTIONS as u64,
+        }]
+    );
+    assert!(busy.starts_with("HTTP/1.1 503"), "{busy}");
+    assert_eq!(stats.over_cap, 1);
+    assert_eq!(stats.active, MAX_CONNECTIONS);
+    assert_eq!(outcome.counters.sent, 0);
+}
+
+// ---- loops ----------------------------------------------------------------------------
+
+#[test]
+fn the_loop_guard_knows_the_job_listener_while_it_is_open() {
+    let mut s = default_scope();
+    assert_eq!(
+        s.add(ScopeEntry::parse("127.0.0.1").expect("entry")),
+        Ok(true)
+    );
+    let ran = run(30, s, JobLimits::default(), |cx, ctl| async move {
+        let (job, listener) = ctl.start(&cx, 50, None).await;
+        // From the main listener to the job's: the connector's guard, the
+        // one the replay client shares (bn-3uzz), refuses it.
+        let from_main = exchange(ctl.main_client(), get("http://127.0.0.1:8090/")).await;
+        // From the job's listener to the main one, and to itself.
+        let to_main = exchange(ctl.job_client(), get("http://127.0.0.1:8080/")).await;
+        let to_itself = exchange(ctl.job_client(), get("http://127.0.0.1:8090/")).await;
+        let during = ctl.listeners.snapshot();
+        let outcome = job.finish(json!({}));
+        listener.closed(&cx).await;
+        let after = ctl.listeners.snapshot();
+        (from_main, to_main, to_itself, during, after, outcome)
+    });
+    let (from_main, to_main, to_itself, during, after, outcome) = &ran.out;
+    assert!(from_main.starts_with("HTTP/1.1 403"), "{from_main}");
+    assert!(from_main.contains("loop-detected"), "{from_main}");
+    assert_eq!(refused_code(to_main).as_deref(), Some("loop-detected"));
+    assert_eq!(refused_code(to_itself).as_deref(), Some("loop-detected"));
+    assert_eq!(during, &[addr(PROXY), addr(JOB)]);
+    assert_eq!(after, &[addr(PROXY)]);
+    assert_eq!(outcome.counters.refused, 2);
+    assert_eq!(outcome.counters.sent, 0);
+    assert!(ran.net.dials().is_empty(), "{:?}", ran.net.dials());
+}
