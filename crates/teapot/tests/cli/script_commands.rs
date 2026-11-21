@@ -109,7 +109,13 @@ impl Lab {
 
     /// `teapot <args> --project <project>`, off a terminal.
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_teapot"))
+        self.command(args).output().expect("teapot runs")
+    }
+
+    /// The command [`Lab::run`] runs, not yet started.
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_teapot"));
+        command
             .args(args)
             .arg("--project")
             .arg(&self.project)
@@ -128,9 +134,8 @@ impl Lab {
             .env_remove("NO_COLOR")
             .env("TERM", "xterm")
             .current_dir(self.root())
-            .stdin(Stdio::null())
-            .output()
-            .expect("teapot runs")
+            .stdin(Stdio::null());
+        command
     }
 
     fn json(&self, args: &[&str], exit: i32) -> Value {
@@ -298,5 +303,70 @@ fn a_command_the_script_no_longer_defines_is_unknown_with_the_nearest_name() {
         "{error}"
     );
     assert_eq!(lab.json(&["orders.dumps"], 0)["result"], 1);
+    lab.stop();
+}
+
+/// bn-pba0: a script command that loops over `t.flows.list` forever is a
+/// job on the stop path: `teapot stop` (the handler the TUI stop key runs
+/// too) lists it as cancelled work of kind `job`, and the command ends at
+/// once with exit 4, reason `operator`, its error kind `stopped`. The
+/// engine and later commands keep working.
+#[test]
+fn teapot_stop_ends_a_script_command_that_loops_forever() {
+    let lab = Lab::new();
+    std::fs::write(
+        lab.scripts().join("spin.lua"),
+        r#"local t = require("teapot")
+t.command("spin.forever", { help = "Loops over t.flows.list", level = 1, mutates = false }, function()
+  while true do t.flows.list("path:/v1/orders/*") end
+end)
+"#,
+    )
+    .expect("script");
+    lab.start();
+    let child = lab
+        .command(&["spin.forever", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spin runs");
+    // Hang guard only (rule 11): stop until the stop finds the job.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let stopped = loop {
+        let stopped = lab.json(&["stop"], 0);
+        let jobs: Vec<Value> = stopped["stop"]["cancelled"]
+            .as_array()
+            .expect("cancelled")
+            .iter()
+            .filter(|c| c["kind"] == "job")
+            .cloned()
+            .collect();
+        if !jobs.is_empty() {
+            break jobs;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the job never showed on the stop path"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert_eq!(stopped.len(), 1, "{stopped:?}");
+    assert!(
+        stopped[0]["label"]
+            .as_str()
+            .is_some_and(|l| l.starts_with("lua job ")),
+        "{stopped:?}"
+    );
+    let out = child.wait_with_output().expect("spin ends");
+    assert_eq!(code(&out), 4, "{}{}", stdout(&out), stderr(&out));
+    let error: Value = serde_json::from_str(stderr(&out).trim()).expect("json error");
+    assert_eq!(error["error"]["reason"], "operator", "{error}");
+    let message = error["error"]["message"].as_str().expect("message");
+    assert!(message.contains("stopped (operator)"), "{message}");
+    // One-shot: the engine still runs script commands.
+    assert_eq!(
+        lab.json(&["orders.dump"], 0)["result"],
+        json!(["/v1/orders/3", "/v1/orders/1"])
+    );
     lab.stop();
 }

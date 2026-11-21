@@ -53,9 +53,12 @@
 //!    Drop the ticket when the work ends (it deregisters).
 //!
 //! Jobs ([`Work::job`]) are cancelled together by [`StopController::stop_job`]
-//! (`ceiling-reached`). Paused intercepted flows are not work in flight:
-//! bn-1he admits a ticket when one is resumed with edits, so a resume after a
-//! latched stop is refused there.
+//! (`ceiling-reached`). A Lua job holds a ticket of kind [`WorkKind::Job`]
+//! for its whole life and ends when a stop reaches it
+//! ([`Ticket::on_interrupt`], `crate::lua::runner::submit`, bn-pba0).
+//! Paused intercepted flows are not work in flight: bn-1he admits a ticket
+//! when one is resumed with edits, so a resume after a latched stop is
+//! refused there.
 //!
 //! # What a stop does not do
 //!
@@ -226,7 +229,8 @@ pub enum WorkKind {
     InterceptResume,
     /// A request a rule originated (bn-g4f).
     Rule,
-    /// A job's request (scan, crawl: M4).
+    /// A job's request (scan, crawl: M4), or a whole Lua job of the check
+    /// state, held from submit to its end (bn-pba0).
     Job,
 }
 
@@ -439,10 +443,25 @@ pub enum Resumed {
     Lifted(Latched),
 }
 
-#[derive(Debug, Default)]
+/// What [`Ticket::on_interrupt`] runs once a stop reaches the work.
+pub type OnInterrupt = Box<dyn FnOnce(&Interruption) + Send>;
+
+#[derive(Default)]
 struct CellState {
     interrupted: Option<Interruption>,
     waker: Option<Waker>,
+    /// bn-pba0: run once, outside every lock, when a stop cancels the cell.
+    on_interrupt: Option<OnInterrupt>,
+}
+
+impl std::fmt::Debug for CellState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CellState")
+            .field("interrupted", &self.interrupted)
+            .field("waker", &self.waker)
+            .field("on_interrupt", &self.on_interrupt.is_some())
+            .finish()
+    }
 }
 
 #[derive(Debug)]
@@ -476,21 +495,25 @@ impl Cell {
 
     /// Cancels; `None` when it already was.
     fn cancel(&self, reason: StopReason, message: &str, at: &str) -> Option<Cancelled> {
-        let waker = {
+        let interruption = Interruption {
+            reason,
+            message: message.to_owned(),
+            at: at.to_owned(),
+            sent_before_stop: self.sent.load(Ordering::Acquire),
+        };
+        let (waker, on_interrupt) = {
             let mut state = self.lock();
             if state.interrupted.is_some() {
                 return None;
             }
-            state.interrupted = Some(Interruption {
-                reason,
-                message: message.to_owned(),
-                at: at.to_owned(),
-                sent_before_stop: self.sent.load(Ordering::Acquire),
-            });
-            state.waker.take()
+            state.interrupted = Some(interruption.clone());
+            (state.waker.take(), state.on_interrupt.take())
         };
         if let Some(waker) = waker {
             waker.wake();
+        }
+        if let Some(on_interrupt) = on_interrupt {
+            on_interrupt(&interruption);
         }
         Some(Cancelled {
             id: self.id,
@@ -936,6 +959,21 @@ impl Ticket {
     #[must_use]
     pub fn interruption(&self) -> Option<Interruption> {
         self.cell.interrupted()
+    }
+
+    /// Runs `f` once, when a stop reaches this work: at once (here) if one
+    /// already has, else from the stop itself, after the stop's locks are
+    /// released. For work that waits on nothing the stop could wake, such
+    /// as a Lua job in the check state (bn-pba0). `f` must not block; a
+    /// second call replaces a callback not yet run.
+    pub fn on_interrupt(&self, f: OnInterrupt) {
+        let mut state = self.cell.lock();
+        let Some(interruption) = state.interrupted.clone() else {
+            state.on_interrupt = Some(f);
+            return;
+        };
+        drop(state);
+        f(&interruption);
     }
 
     /// Resolves when a stop reaches this work (module docs, step 3),

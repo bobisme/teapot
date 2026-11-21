@@ -29,7 +29,7 @@ use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply};
 use teapot_core::dirs::Env;
 use teapot_lua::error::ScriptError;
 use teapot_lua::loader::{Places, bundled, discover_opened};
-use teapot_lua::ops::{Caller, Job, JobError, JobId, JobKind, JobResult};
+use teapot_lua::ops::{Caller, Job, JobError, JobId, JobKind, JobResult, OpError};
 use teapot_lua::registrations::Registrations;
 use teapot_lua::script::{ScriptId, Source};
 
@@ -530,6 +530,12 @@ impl Drop for CancelOnDrop<'_> {
 
 fn job_error(error: &JobError, file: &str) -> CommandError {
     match error {
+        // bn-pba0: stopped by the stop path, or refused while a pass stop
+        // is latched: exit 4 with the stop's reason and fix.
+        JobError::Script(ScriptError {
+            stop: Some(stop), ..
+        }) => crate::lua::commands::refused(OpError::clone(stop), &format!("{file}: ")),
+        JobError::Refused(op) => crate::lua::commands::refused(op.clone(), &format!("{file}: ")),
         JobError::Script(e) => {
             CommandError::usage("script-error", at_line(file, e.line, &e.message))
         }

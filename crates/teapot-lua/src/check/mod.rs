@@ -154,10 +154,55 @@ enum Msg {
 /// panic in it is caught and logged.
 pub type Work = Box<dyn FnOnce(&Lua, &dyn TopLevel) + Send>;
 
+/// Jobs a [`Canceller`] ended with their own error, not yet acted on by the
+/// check thread (bn-pba0).
+type Halts = Arc<Mutex<HashMap<JobId, JobError>>>;
+
+fn halts_of(halts: &Halts) -> std::sync::MutexGuard<'_, HashMap<JobId, JobError>> {
+    halts.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Ends jobs of the check state with an error of the caller's choosing.
+///
+/// The engine's stop path ends a job with a stopped error naming the stop
+/// (bn-pba0). Cheap to clone, `Send + Sync`, never blocks and never waits
+/// on the check thread, so it may run inside a stop.
+///
+/// A job ended this way is ended before it starts if it is still queued,
+/// and otherwise at its next yield or the end of its current resume (a
+/// resume is bounded by the per-resume instruction limit). Its coroutine is
+/// dropped, its operations' region is cancelled ([`OpRunner::cancel`]) and
+/// its `done` gets the error.
+#[derive(Clone)]
+pub struct Canceller {
+    tx: Sender<Msg>,
+    halts: Halts,
+}
+
+impl fmt::Debug for Canceller {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Canceller")
+    }
+}
+
+impl Canceller {
+    /// Ends `job` with `error` (type docs). Unknown or finished jobs are
+    /// ignored.
+    pub fn cancel_with(&self, job: JobId, error: JobError) {
+        halts_of(&self.halts).insert(job, error);
+        if self.tx.send(Msg::Cancel(job)).is_err() {
+            // The thread has ended: nothing is left to end.
+            halts_of(&self.halts).remove(&job);
+        }
+    }
+}
+
 /// The engine's handle on the check thread. `Send + Sync`: it holds no Lua
 /// value, only the queue.
 pub struct CheckHost {
     tx: Mutex<Sender<Msg>>,
+    /// bn-pba0: what [`Canceller::cancel_with`] left for the thread.
+    halts: Halts,
     queued: Arc<AtomicUsize>,
     stopping: Arc<AtomicBool>,
     limit: usize,
@@ -194,6 +239,8 @@ impl CheckHost {
         let self_tx = tx.clone();
         let thread_queued = Arc::clone(&queued);
         let thread_stopping = Arc::clone(&stopping);
+        let halts: Halts = Arc::default();
+        let thread_halts = Arc::clone(&halts);
         let join = std::thread::Builder::new()
             .name("lua-check".into())
             .spawn(move || {
@@ -207,6 +254,7 @@ impl CheckHost {
                     budget: Budget::new(limits.check_instructions),
                     limiter: None,
                     jobs: HashMap::new(),
+                    halts: thread_halts,
                     pending: HashMap::new(),
                     next_op: 1,
                     stats: CheckStats::default(),
@@ -216,6 +264,7 @@ impl CheckHost {
             })?;
         Ok(Self {
             tx: Mutex::new(tx),
+            halts,
             queued,
             stopping,
             limit: limits.check_queue,
@@ -266,6 +315,19 @@ impl CheckHost {
     /// ignored.
     pub fn cancel(&self, job: JobId) {
         let _ = self.send(Msg::Cancel(job));
+    }
+
+    /// A [`Canceller`] for this state's jobs (bn-pba0).
+    #[must_use]
+    pub fn canceller(&self) -> Canceller {
+        Canceller {
+            tx: self
+                .tx
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            halts: Arc::clone(&self.halts),
+        }
     }
 
     /// Queues `work` (bn-3vtc) behind the messages already queued. Never
@@ -346,6 +408,8 @@ struct Scheduler {
     /// The instruction hook; `None` only when it could not be installed.
     limiter: Option<Limiter>,
     jobs: HashMap<JobId, Running>,
+    /// bn-pba0: jobs to end with their own error ([`Canceller`]).
+    halts: Halts,
     pending: HashMap<OpId, JobId>,
     next_op: u64,
     stats: CheckStats,
@@ -403,10 +467,12 @@ impl Scheduler {
                 }
             }
             Msg::Cancel(job) => {
+                // bn-pba0: a Canceller's error, else plain cancelled.
+                let error = halts_of(&self.halts).remove(&job);
                 if let Some(mut running) = self.end(job) {
                     self.stats.cancelled += 1;
                     if let Some(done) = running.done.take() {
-                        done(Err(JobError::Cancelled));
+                        done(Err(error.unwrap_or(JobError::Cancelled)));
                     }
                 }
             }
@@ -443,6 +509,14 @@ impl Scheduler {
             done(Err(JobError::Unavailable(format!(
                 "job {id} is already running"
             ))));
+            return;
+        }
+        // bn-pba0: ended (a stop) before it began: it never runs.
+        let halted = halts_of(&self.halts).remove(&id);
+        if let Some(error) = halted {
+            self.stats.cancelled += 1;
+            self.runner.cancel(id);
+            done(Err(error));
             return;
         }
         let script = caller.script.unwrap_or_else(|| EVAL_NAME.to_owned());
@@ -493,6 +567,18 @@ impl Scheduler {
         // bn-16am: the normal step back if the resume hit the limit.
         if let Some(limiter) = &self.limiter {
             limiter.settle(lua);
+        }
+        // bn-pba0: a Canceller ended the job while it ran: its error wins
+        // over whatever the resume did.
+        let halted = halts_of(&self.halts).remove(&job);
+        if let Some(error) = halted {
+            if let Some(mut running) = self.end(job) {
+                self.stats.cancelled += 1;
+                if let Some(done) = running.done.take() {
+                    done(Err(error));
+                }
+            }
+            return;
         }
         if self.budget.exceeded() {
             // Also when the script caught the limit error and went on.

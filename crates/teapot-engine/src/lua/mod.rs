@@ -86,6 +86,9 @@ pub struct Lua {
     // bn-6keo: the script commands (`commands.rs`).
     /// The running set's script commands and the job ids (bn-6keo).
     commands: commands::ScriptCommands,
+    // bn-pba0: the engine's stop path, which every job registers with.
+    /// The stop controller, set by [`Lua::attach`] (bn-pba0).
+    stop: std::sync::OnceLock<crate::stop::StopController>,
 }
 
 impl Lua {
@@ -141,6 +144,8 @@ impl Lua {
             access,
             // bn-6keo.
             commands: commands::ScriptCommands::new(),
+            // bn-pba0.
+            stop: std::sync::OnceLock::new(),
         }
     }
 
@@ -180,6 +185,8 @@ impl Lua {
     /// (bn-1qnr). Called once, after the registry (`engine.rs`).
     pub fn attach(&self, engine: &Arc<crate::engine::EngineCtx>) {
         self.runner.attach(engine, &engine.tasks.0);
+        // bn-pba0: jobs register with the engine's stop path from now on.
+        let _ = self.stop.set(engine.stop.clone());
         // bn-1gbx: `t.store` (read from the project), `t.scope`, `t.log`'s clock.
         self.access.bind(access::Binding {
             clock: engine.clock.clone(),
@@ -200,14 +207,28 @@ impl Lua {
 
     /// Queues a job in the check state (bn-6keo, bn-hnd4, bn-3j1u). Its
     /// `done` is called exactly once, also when it is refused (returned
-    /// here too: the state is stopping, its queue is full, or it never
-    /// started).
+    /// here too: a pass stop is latched, the state is stopping, its queue
+    /// is full, or it never started).
+    ///
+    /// Once attached to an engine, every job is work on the engine's stop
+    /// path for its whole life ([`runner::submit`], bn-pba0): `teapot stop`
+    /// and the TUI stop key (one handler, `commands/stop.rs`), a pass stop
+    /// and the window's self-stop end it, its `done` gets a stopped error
+    /// naming the stop's reason, and the stop's report lists it. Before
+    /// [`Lua::attach`] there is no engine to stop and the job is queued
+    /// as is (tests of the host alone).
     ///
     /// # Errors
     ///
-    /// [`JobError::Unavailable`] when refused.
+    /// [`JobError::Refused`] (exit 4, the stop's reason and fix) while a
+    /// pass stop is latched; [`JobError::Unavailable`] when the check
+    /// state refuses it.
     pub fn submit(&self, job: Job) -> Result<(), JobError> {
         if let Some(check) = &self.check {
+            // bn-pba0: on the stop path once attached.
+            if let Some(stop) = self.stop.get() {
+                return runner::submit(stop, check, job);
+            }
             return check.submit(job);
         }
         let error = JobError::Unavailable("the check state did not start".to_owned());

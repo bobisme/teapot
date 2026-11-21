@@ -55,7 +55,7 @@ pub async fn run(cx: &Cx, engine: Option<&EngineCtx>, job: JobId, request: OpReq
         // bn-33ca: `OpRequest::HttpSend` (`http.rs`).
         OpRequest::HttpSend(send) => match engine {
             Some(engine) => {
-                let result = http::send(cx, &engine.replay, &engine.clock, send).await;
+                let result = http::send(cx, &engine.replay, &engine.clock, job, send).await;
                 // As `requests send`: the flow id it returns can be read at
                 // once (`t.flows.get`).
                 engine.replay.committed().await;
@@ -66,7 +66,7 @@ pub async fn run(cx: &Cx, engine: Option<&EngineCtx>, job: JobId, request: OpReq
         // bn-3adi: `OpRequest::HttpSendAll` (`http.rs`).
         OpRequest::HttpSendAll(batch) => match engine {
             Some(engine) => {
-                let result = http::send_all(cx, &engine.replay, &engine.clock, batch).await;
+                let result = http::send_all(cx, &engine.replay, &engine.clock, job, batch).await;
                 engine.replay.committed().await;
                 result
             }

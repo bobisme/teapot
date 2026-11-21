@@ -22,6 +22,11 @@
 //! the stop path with the job's id (`crate::stop::Work::in_job`), so `teapot
 //! stop` cuts them (bn-33ca, bn-125r).
 //!
+//! The job itself is work on the stop path too ([`submit`], bn-pba0): a
+//! ticket of kind `job` held from submit to its end, so a stop ends a job
+//! that originates nothing (one sleeping, or looping over `t.flows.list`)
+//! as well, and a new job is refused while a pass stop is latched.
+//!
 //! Owner: bn-1qnr.
 
 use std::collections::HashMap;
@@ -34,10 +39,13 @@ use asupersync::channel::mpsc::{SendError, UnboundedReceiver, UnboundedSender, u
 use asupersync::cx::ChildRegionSpec;
 use asupersync::runtime::RuntimeHandle;
 use asupersync::types::CancelReason;
+use teapot_lua::check::{CheckHost, EVAL_NAME};
+use teapot_lua::error::{ErrorKind, ScriptError};
 use teapot_lua::handoff::OpId;
-use teapot_lua::ops::{CompletionFn, JobId, OpError, OpRequest, OpRunner};
+use teapot_lua::ops::{CompletionFn, Job, JobError, JobId, OpError, OpRequest, OpRunner};
 
 use crate::engine::EngineCtx;
+use crate::stop::{Interruption, StopController, StopReason, StopRefused, Ticket, Work, WorkKind};
 
 /// How long a cancelled job's region may take to close before it is left
 /// to the runtime's drain.
@@ -224,5 +232,139 @@ impl RunnerTask {
             let _ = region.cancel(CancelReason::user("check-state runner stopped"));
             let _ = region.close_within(CLOSE_WITHIN).await;
         }
+    }
+}
+
+// bn-pba0: every job of the check state is work on the stop path.
+
+/// The stop path's id of the check state's `job`.
+///
+/// The same number, so `teapot stop --json` and the audit row name the job
+/// as the check state does. (Lua job ids come from [`super::next_job_id`]; job-scoped stops of
+/// other job kinds, M4, must take ids from the same counter.)
+#[must_use]
+pub const fn stop_job(job: JobId) -> crate::stop::JobId {
+    crate::stop::JobId(job.0)
+}
+
+/// The label of a job on the stop path (`lua job 7 (orders)`). Never
+/// captured bytes: the job's id and its script's name only.
+fn job_label(job: JobId, script: &str) -> String {
+    let script: String = script
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    format!("lua job {job} ({script})")
+}
+
+/// Submits `job` to `check` as work on the stop path (plan 8, 9.5;
+/// bn-pba0), for its whole life:
+///
+/// 1. admits a ticket of kind [`WorkKind::Job`] in its own stop-path job
+///    ([`stop_job`]). While a pass stop is latched (or the window's
+///    self-stop holds) the job is refused before it is queued:
+///    [`JobError::Refused`] with exit 4, `reason` the stop reason and the
+///    fix (`teapot resume` once the pass is valid again);
+/// 2. queues the job, its `done` wrapped to drop the ticket when the job
+///    ends, however it ends;
+/// 3. when any stop reaches the ticket (`teapot stop`, the TUI stop key, a
+///    pass stop, `window-ending`, or a job-scoped stop of this job), ends
+///    the job through [`teapot_lua::check::Canceller::cancel_with`]: a job
+///    still queued never runs; a parked one (sleeping, waiting on `t.flows.list`,
+///    `t.http.send`, `t.cmd`) ends at once, its operations' region
+///    cancelled; one running Lua code ends at its next yield or when its
+///    resume ends. Its `done` gets [`stopped_error`]. The stop's report
+///    (`teapot stop --json`, `cancelled`) lists the job as `job` work.
+///
+/// Its `t.http.send` sends are admitted in the same stop-path job
+/// (`crate::replay::Send::job`), so a job-scoped stop cuts them too.
+///
+/// # Errors
+///
+/// The refusal, also given to `done`: the stop above, or the check state's
+/// own ([`JobError::Unavailable`]).
+pub fn submit(stop: &StopController, check: &CheckHost, job: Job) -> Result<(), JobError> {
+    let id = job.id;
+    let script = job
+        .caller
+        .script
+        .clone()
+        .unwrap_or_else(|| EVAL_NAME.to_owned());
+    let work = Work::new(WorkKind::Job, job_label(id, &script)).in_job(stop_job(id));
+    let ticket = match stop.admit(work) {
+        Ok(ticket) => ticket,
+        Err(refused) => {
+            let error = JobError::Refused(refusal(&refused));
+            (job.done)(Err(error.clone()));
+            return Err(error);
+        }
+    };
+    let held: Arc<Mutex<Option<Ticket>>> = Arc::new(Mutex::new(Some(ticket)));
+    let release = Arc::clone(&held);
+    let done = job.done;
+    let job = Job {
+        done: Box::new(move |result| {
+            // Deregisters the work before the caller hears the result.
+            let ticket = release
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            drop(ticket);
+            done(result);
+        }),
+        ..job
+    };
+    // Queued first, so a stop's cancel always arrives behind the job.
+    check.submit(job)?;
+    let canceller = check.canceller();
+    let guard = held.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(ticket) = guard.as_ref() {
+        ticket.on_interrupt(Box::new(move |interruption| {
+            canceller.cancel_with(id, stopped_error(&script, interruption));
+        }));
+    }
+    drop(guard);
+    Ok(())
+}
+
+/// The error a job's `done` gets when a stop ended it.
+///
+/// Kind [`ErrorKind::Stopped`], the message naming the stop's reason, and
+/// [`ScriptError::stop`] the stop as an exit-4 refusal (`reason` the stop
+/// reason, the fix for a pass stop).
+#[must_use]
+pub fn stopped_error(script: &str, interruption: &Interruption) -> JobError {
+    let reason = interruption.reason;
+    let message = format!(
+        "the job was stopped ({reason}): {}; not retried",
+        interruption.message
+    );
+    let fix = match reason {
+        StopReason::PassExpired => Some(
+            "start the engine again under a valid pass (teapot proxy stop, then teapot proxy start)"
+                .to_owned(),
+        ),
+        r if r.is_pass() => Some("teapot resume, once the pass is valid again".to_owned()),
+        _ => None,
+    };
+    JobError::Script(
+        ScriptError::new(script, ErrorKind::Stopped, message.clone()).with_stop(OpError {
+            code: 4,
+            reason: reason.as_str().to_owned(),
+            message,
+            fix,
+        }),
+    )
+}
+
+/// A refused admission as an operation's refusal: exit 4, the stop reason,
+/// the fix.
+fn refusal(refused: &StopRefused) -> OpError {
+    OpError {
+        code: 4,
+        reason: refused.reason.as_str().to_owned(),
+        message: format!("a script job cannot start: {refused}"),
+        fix: Some(refused.fix_text()),
     }
 }

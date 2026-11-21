@@ -53,9 +53,10 @@ use teapot_api::registry::{
     CommandError, CommandInfo, Dynamic, DynamicFuture, Envelope, ErrorClass, Exit, Request, argv,
     reason,
 };
+use teapot_lua::ScriptError;
 use teapot_lua::api::command::Reserved;
 use teapot_lua::error::ErrorKind;
-use teapot_lua::ops::{Caller, Job, JobError, JobId, JobKind, JobResult};
+use teapot_lua::ops::{Caller, Job, JobError, JobId, JobKind, JobResult, OpError};
 use teapot_lua::registrations::{ArgKind, CommandReg};
 use teapot_lua::script::Generation;
 
@@ -328,6 +329,10 @@ async fn run(lua: &super::Lua, info: &CommandInfo, args: Value) -> Result<Envelo
 #[must_use]
 pub fn job_error(name: &str, error: JobError) -> CommandError {
     match error {
+        // bn-pba0: ended by the stop path: exit 4 with the stop's reason.
+        JobError::Script(ScriptError {
+            stop: Some(stop), ..
+        }) => refused(*stop, &format!("{name}: ")),
         JobError::Script(e) => {
             let reason = match e.kind {
                 ErrorKind::InstructionLimit => "script-instruction-limit",
@@ -343,19 +348,7 @@ pub fn job_error(name: &str, error: JobError) -> CommandError {
             };
             CommandError::usage(reason, format!("{name}: {e}"))
         }
-        JobError::Refused(op) => {
-            let class = match op.code {
-                1 => ErrorClass::Usage,
-                3 => ErrorClass::GateFailed,
-                4 => ErrorClass::Refused,
-                _ => ErrorClass::System,
-            };
-            let error = CommandError::with_reason(class, op.reason, "script-refused", op.message);
-            match op.fix {
-                Some(fix) => error.with_fix(fix),
-                None => error,
-            }
-        }
+        JobError::Refused(op) => refused(op, ""),
         JobError::Cancelled => CommandError::system("cancelled", format!("{name} was cancelled")),
         JobError::NoCommand(_) => CommandError::usage(
             reason::UNKNOWN_COMMAND,
@@ -369,10 +362,30 @@ pub fn job_error(name: &str, error: JobError) -> CommandError {
     }
 }
 
+/// An operation's refusal (or a stop, bn-pba0) as a command error: its own
+/// exit code, reason and fix; `prefix` before its message.
+#[must_use]
+pub fn refused(op: OpError, prefix: &str) -> CommandError {
+    let class = match op.code {
+        1 => ErrorClass::Usage,
+        3 => ErrorClass::GateFailed,
+        4 => ErrorClass::Refused,
+        _ => ErrorClass::System,
+    };
+    let error = CommandError::with_reason(
+        class,
+        op.reason,
+        "script-refused",
+        format!("{prefix}{}", op.message),
+    );
+    match op.fix {
+        Some(fix) => error.with_fix(fix),
+        None => error,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use teapot_lua::ScriptError;
-    use teapot_lua::ops::OpError;
 
     use super::*;
 

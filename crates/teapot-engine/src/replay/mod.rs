@@ -92,7 +92,7 @@ use crate::pipeline::capture::CaptureCounters;
 use crate::pipeline::gate::GateQuery;
 use crate::pipeline::headers_phase::DEFAULT_CAPTURE_CAP;
 use crate::pipeline::provenance::FlowProvenance;
-use crate::stop::{Ticket, Work, WorkKind};
+use crate::stop::{JobId, Ticket, Work, WorkKind};
 use crate::upstream::connector::Connector;
 use crate::upstream::dial::Dial;
 use crate::upstream::dial::TcpDialer;
@@ -156,6 +156,10 @@ pub struct Send {
     /// the script without reading the store, bn-33ca). Off for the
     /// commands, which read the store.
     pub keep_answer: bool,
+    /// The job it belongs to on the stop path (bn-pba0: `t.http.send` gives
+    /// its Lua job's id), so a job-scoped stop (`ceiling-reached`) cuts
+    /// just that job's sends. `None` for the commands.
+    pub job: Option<JobId>,
 }
 
 impl Send {
@@ -175,6 +179,7 @@ impl Send {
             follow: 0,
             tags: Vec::new(),
             keep_answer: false,
+            job: None,
         }
     }
 }
@@ -489,10 +494,12 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         units: &mut Option<Units>,
         reserve: u32,
     ) -> Result<(Ticket, Permit), SendError> {
-        let ticket = self.window.admit(
-            Work::new(send.kind, send.label.clone()),
-            self.settings.time.needed(),
-        )?;
+        let work = Work::new(send.kind, send.label.clone());
+        let work = match send.job {
+            Some(job) => work.in_job(job),
+            None => work,
+        };
+        let ticket = self.window.admit(work, self.settings.time.needed())?;
         let permit = self.permit(leg.prepared, leg.destination, leg.provenance)?;
         if units.as_ref().is_none_or(|u| u.left() == 0) {
             *units = Some(

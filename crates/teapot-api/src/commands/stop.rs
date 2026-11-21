@@ -4,7 +4,9 @@
 //! - `teapot stop` halts every job and all traffic teapot originates
 //!   (replays, sends, edited intercept resumes, rule-originated requests).
 //!   It is one-shot: relayed traffic keeps flowing under `pass.relay` and new
-//!   commands are accepted at once. It only narrows, so it asks for no
+//!   commands are accepted at once. Every Lua job of the check state is a
+//!   `job` here (bn-pba0); Lua hooks are not jobs and run on relayed traffic
+//!   as before. It only narrows, so it asks for no
 //!   confirmation. With nothing to stop (or no engine) it succeeds.
 //! - `teapot resume` lifts a latched *pass* stop (revoked, unreadable,
 //!   invalid, another approval) once the pass file is valid again: it
@@ -89,7 +91,13 @@ impl Command for StopCommand {
          traffic the browser or another client sends through the proxy keeps flowing under \
          pass.relay, and new commands are accepted at once without `teapot resume`. It only \
          narrows, so it asks for no confirmation. Exit 0, also when nothing was running or no \
-         engine runs. The stop is in the audit log and in `teapot proxy status`.",
+         engine runs. The stop is in the audit log and in `teapot proxy status`. Script jobs \
+         (script commands, `scripts run`) are jobs: each running one ends at once, even one \
+         only sleeping or reading flows, with exit 4, reason `operator` and error kind \
+         `stopped`, and is listed as cancelled. Hooks are not jobs: they keep running on \
+         relayed traffic, which a stop does not halt, and their edits follow the rules of any \
+         edit to relayed traffic (scope and pass checks; under a pass stop the gate refuses \
+         as before).",
     )
     .mutating()
     .offline()
