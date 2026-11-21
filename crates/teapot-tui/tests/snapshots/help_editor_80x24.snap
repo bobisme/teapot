@@ -1,4 +1,4 @@
- teapot  proxy ?  intercept -  session -
+ teapot  proxy ?  intercept -
  ┌Help────────────────────────────────────────────────────────────────────────┐
  │ Request editor                                                             │N
  │ Ctrl+s  Send the edited request (one unit of the requests ceiling)         │t
@@ -9,6 +9,8 @@
  │ Ctrl+o  Move the keys between the request and the response (arrows         │
  │         scroll it)                                                         │t
  │ F1      Show the editor's keys                                             │
+ │ Ctrl+t  Choose the session the send goes as: default, each session,        │
+ │         anon, none                                                         │
  │                                                                            │
  │ Also works here                                                            │
  │ Ctrl+x  Stop every job and send teapot started                             │
@@ -17,8 +19,6 @@
  │ teapot flows replay <id> --request -   send an edited request              │
  │ teapot requests send <method> <url>   send a new request                   │
  │ teapot stop               halt every job and send                          │
- │ teapot guide              all walkthroughs                                 │
- │                                                                            │
  │ ▼ more below  j/k PgUp/PgDn scroll  Esc closes                             │
  └────────────────────────────────────────────────────────────────────────────┘
  q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move

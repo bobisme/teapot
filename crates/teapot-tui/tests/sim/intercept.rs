@@ -455,7 +455,8 @@ fn an_unchanged_forward_is_a_plain_resume_and_an_edit_is_checked_with_dry_run_fi
     let text = sim.screen(LARGE.0, LARGE.1).text();
     assert!(text.contains("#2 edited (flow #12)"), "{text}");
     assert!(text.contains("Paused (0)"), "{text}");
-    assert!(text.contains("intercept on  "), "{text}");
+    // bn-31vi: the header no longer ends with `session -`.
+    assert!(text.contains("intercept on"), "{text}");
 }
 
 #[test]

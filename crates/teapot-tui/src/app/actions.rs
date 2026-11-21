@@ -738,8 +738,28 @@ pub const ACTIONS: &[ActionDef] = &[
     .help("Take in the flows of the endpoint a worker read"),
     // bn-1upj: Sessions view (check, compare, macros run, use; the matrix cell's diff).
 
-    // bn-31vi: the jobs count opens `crawl status`; the editor's session selector.
-
+    // bn-31vi: the jobs count opens the jobs in the result overlay; the editor's
+    // session selector.
+    ActionDef::ui(
+        crate::shell::session_state::JOBS_OPEN,
+        crate::shell::session_state::open_jobs,
+    )
+    .keys(&[(GLOBAL, "B")])
+    .hint("jobs")
+    .help("Show the running jobs (the header's jobs: N)"),
+    ActionDef::ui(
+        crate::shell::session_state::REFRESHED,
+        crate::shell::session_state::refreshed,
+    )
+    .hint("session")
+    .help("Take in the default session a worker read for the header"),
+    ActionDef::ui(
+        "editor.session",
+        crate::overlays::request_editor::next_session,
+    )
+    .keys(&[(EDITOR, "Ctrl+t")])
+    .hint("session")
+    .help("Choose the session the send goes as: default, each session, anon, none"),
     // bn-1cq: quit behaviour.
     // bn-s1oc: a paused flow is a row of the table; Enter edits it. Last, so
     // a narrow footer drops it first.

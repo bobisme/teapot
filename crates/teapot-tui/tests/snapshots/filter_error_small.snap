@@ -1,4 +1,4 @@
- teapot  proxy ?  intercept -  session -
+ teapot  proxy ?  intercept -
  Flows │ Sitemap │ Scripts
              # Host       Path               St│ Request   Response   Timing   N
              1 api.exampl /items/1          200│#5 GET ?://api.example.test/item

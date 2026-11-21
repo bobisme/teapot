@@ -1,4 +1,4 @@
- teapot  proxy ?  intercept -  session -
+ teapot  proxy ?  intercept -
  ┌Edit request #1 · http://shop.example.test/v1/orders────────────────────────┐
  │ POST /v1/orders HTTP/1.1                                                   │N
  │ Host: shop.example.test                                                    │t
@@ -17,7 +17,7 @@
  │                                                                            │
  │                                                                            │
  │                                                                            │
- │ ────────────────────────────────────────────────────────────────────────── │
+ │ ── session: default (no session) ───────────────────────────────────────── │
  │ A send takes 1 unit and makes a new flow from #1.                          │
  │ Ctrl+s send (1 unit) to http://shop.example.test:80  Ctrl+d diff  Ctrl+p o │
  └────────────────────────────────────────────────────────────────────────────┘
