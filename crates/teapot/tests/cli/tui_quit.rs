@@ -338,6 +338,20 @@ fn an_engine_stopped_from_the_cli_lets_the_owner_quit_at_once() {
     no_leftovers(&world);
 }
 
+/// bn-2nfo: a key typed once the first frame is drawn is acted on. `q`,
+/// typed once, quits the TUI and its engine (nothing is paused). A key typed
+/// before the first frame is discarded on purpose (see
+/// `teapot_tui::render_backend::program`), so the test waits for the footer.
+#[test]
+fn a_key_typed_after_the_first_frame_is_acted_on() {
+    let world = World::new();
+    let mut tui = world.open_tui();
+    tui.wait_for("quit");
+    tui.send(b"q");
+    assert_eq!(tui.exit_code(), Some(0), "q after the first frame was lost");
+    no_leftovers(&world);
+}
+
 /// Acceptance: quit with a paused flow asks; "leave running" keeps the flow
 /// paused and visible to `intercept queue list`, the terminal is given back
 /// with a message, and the engine (this process) still stops on SIGINT.

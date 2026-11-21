@@ -254,6 +254,7 @@ Concrete behaviours, each a testable requirement.
 - `teapot browser` launches Chromium or Chrome with a throwaway profile, the proxy set, and the CA trusted by key pin. No system certificate install.
 - `teapot run -- <command>` runs any command with `HTTP_PROXY`, `HTTPS_PROXY` and the CA variables for curl, Python, Node and Go set.
 - The TUI always shows a footer with the keys that work right now. `?` opens help for the current view. The mouse works everywhere.
+- Keys typed before the TUI's first frame are discarded, on purpose: single keys act (forward, drop, quit, confirm), and a key typed at a screen nobody has seen, or meant for the shell, must not (decided 2026-11-21, bn-2nfo; ftui-tty flushes input at raw-mode entry).
 - Keys are mnemonic and match the CLI verbs: `r` replay, `e` edit, `i` intercept, `f` filter, `s` scan, `/` search, `:` command line, `Ctrl-P` palette.
 - The `:` line accepts the same commands as the shell (`:flows list host:api status:5xx`).
 - Filters read like a search box: bare words search everything; `host:`, `status:`, `method:` narrow it. No `~u`-style operators to memorise.
