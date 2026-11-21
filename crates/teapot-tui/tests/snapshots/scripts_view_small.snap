@@ -1,0 +1,24 @@
+ teapot  proxy offline  intercept -  session -
+ Flows │ Scripts
+ name               source   state       hooks  cmds   last error
+ orders             user     running     1      1
+ probe              project  untrusted   0      0
+ broken             user     error       0      0      broken.lua:7: attempt to…
+
+
+
+
+
+
+
+ orders  user / running
+ file: /home/u/.config/teapot/scripts/orders.lua
+ hooks: response (line 4)
+ commands: orders.dump
+
+
+
+
+
+
+ q quit  Ctrl+c quit  Ctrl+x stop  : command  Ctrl+p palette  ? help  ↑↓ move

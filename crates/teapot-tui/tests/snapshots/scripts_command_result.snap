@@ -1,0 +1,48 @@
+ teapot  proxy offline  intercept -  session -
+ Flows │ Scripts
+             # Method  Host              Path                         St    Size Type      Time│ Request   Response   Timing   Notes
+                                                                                               │No flow selected
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                              ┌ orders dump ─────────────────────────────────────────────────────────────────────────────────────┐
+                              │ ok                                                                                               │
+                              │ result:                                                                                          │
+                              │ [                                                                                                │
+                              │   "o-1",                                                                                         │
+                              │   "o-2"                                                                                          │
+                              │ ]                                                                                                │
+                              │ Esc close  Up/Down scroll                                                                        │
+                              └──────────────────────────────────────────────────────────────────────────────────────────────────┘
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+
+ orders.dump: done
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  : command  Ctrl+p palette  ? help  L log  e edit  i intercept  ↑↓ move  Space mark  o sort

@@ -1,5 +1,5 @@
  teapot  proxy ?  intercept -  session -
- Flows
+ Flows │ Scripts
              # Host       Path               St│ Request   Response   Timing   N
              7 api.exampl /v1/orders/7      200│#7 GET https://api.example.com/v
                                                │HTTP/1.1 200 OK

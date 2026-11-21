@@ -1,5 +1,5 @@
  teapot  proxy offline  intercept on  session -
- Flows
+ Flows │ Scripts
              # Host       Path               St│ Request   Response   Timing   N
  ◇           1 app.exampl /                 200│#1 GET https://app.example.com/
                                                │Not loaded: flow 1 does not exis

@@ -105,10 +105,10 @@ impl History {
 /// The registry's public commands (`teapot_api::commands::ALL`, what the CLI
 /// lists), built once.
 ///
-/// bn-fh0 (M3 seam): commands registered at run time (Lua) are not in
-/// `ALL`; when they exist, this asks the engine for its list instead.
-/// bn-1904 (M3, notes/m3-layout.md) owns that change: the script commands
-/// come from the engine (bn-6keo's listing) and refresh on `ScriptsChanged`.
+/// Commands that scripts register at run time (`t.command`) are not in
+/// `ALL`: the app adds the ones its engine lists ([`catalog_with`], kept by
+/// the Scripts view, bn-1904) and the line and the palette read that one
+/// ([`App::catalog`]). This is the built-in part.
 pub fn catalog() -> &'static Catalog {
     static CATALOG: OnceLock<Catalog> = OnceLock::new();
     CATALOG.get_or_init(|| {
@@ -120,6 +120,20 @@ pub fn catalog() -> &'static Catalog {
                 Catalog::default()
             })
     })
+}
+
+/// The built-in commands plus `extra` (the script commands an engine lists,
+/// described by `teapot_api::commands::script_commands::infos`).
+///
+/// # Errors
+///
+/// When a description breaks a catalog rule (a name listed twice).
+pub fn catalog_with(
+    extra: Vec<teapot_api::registry::CommandInfo>,
+) -> Result<Catalog, teapot_api::registry::argv::CatalogError> {
+    let mut all = teapot_api::commands::all().unwrap_or_default();
+    all.extend(extra);
+    Catalog::new(all, Vec::new())
 }
 
 /// `line` as the `:` line runs it: the shared grammar, then the TUI's
@@ -164,7 +178,13 @@ pub fn open_with(app: &mut App, text: &str) -> Cmd<Msg> {
         }
     }
     let history = app.command_history.clone();
-    let line = CommandLine::new(text, seen, app.shell().pass().has_row(), history);
+    let line = CommandLine::new(
+        text,
+        seen,
+        app.shell().pass().has_row(),
+        history,
+        app.catalog(),
+    );
     app.open(line);
     Cmd::None
 }
@@ -237,7 +257,7 @@ pub fn outgoing(parsed: &Parsed<'_>, line_len: usize) -> Result<Request, LineErr
 struct CommandLine {
     input: TextInput,
     seen: SeenValues,
-    catalog: &'static Catalog,
+    catalog: Arc<Catalog>,
     error: Option<LineError>,
     popover: bool,
     selected: usize,
@@ -246,7 +266,13 @@ struct CommandLine {
 }
 
 impl CommandLine {
-    fn new(text: &str, seen: SeenValues, pass_row: bool, history: History) -> Self {
+    fn new(
+        text: &str,
+        seen: SeenValues,
+        pass_row: bool,
+        history: History,
+        catalog: Arc<Catalog>,
+    ) -> Self {
         let mut input = TextInput::new(HISTORY, MAX_LEN)
             .with_placeholder("flows list status:5xx  (Tab completes, Ctrl-P lists commands)");
         for line in history.lines() {
@@ -257,7 +283,7 @@ impl CommandLine {
         let mut line = Self {
             input,
             seen,
-            catalog: catalog(),
+            catalog,
             error: None,
             popover: false,
             selected: 0,
@@ -272,7 +298,7 @@ impl CommandLine {
 
     fn completion(&self, forced: bool) -> Option<Completion> {
         complete::complete(
-            self.catalog,
+            &self.catalog,
             self.input.value(),
             self.input.cursor_byte(),
             &self.seen,
@@ -310,7 +336,7 @@ impl CommandLine {
             return Handled::Close;
         }
         let result =
-            parse_line(self.catalog, &text).and_then(|parsed| outgoing(&parsed, text.len()));
+            parse_line(&self.catalog, &text).and_then(|parsed| outgoing(&parsed, text.len()));
         match result {
             Ok(out) => {
                 self.input.push_history();

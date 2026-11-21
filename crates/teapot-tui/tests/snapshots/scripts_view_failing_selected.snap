@@ -1,0 +1,48 @@
+ teapot  proxy offline  intercept -  session -
+ Flows │ Scripts
+ name               source   state       hooks  cmds   last error
+ orders             user     running     1      1
+ probe              project  untrusted   0      0
+ broken             user     error       0      0      broken.lua:7: attempt to call a nil value (field 'nope')
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ broken  user / error
+ error: broken.lua:7: attempt to call a nil value (field 'nope')
+ file: /home/u/.config/teapot/scripts/broken.lua
+
+
+
+
+
+
+
+ q quit  Ctrl+c quit  Ctrl+x stop  : command  Ctrl+p palette  ? help  L log  i intercept  1 flows  ↑↓ move  r reload  t trust

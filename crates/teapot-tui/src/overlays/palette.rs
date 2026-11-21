@@ -14,9 +14,11 @@
 //!
 //! Owner: bn-fh0.
 
+use std::sync::Arc;
+
 use teapot_api::registry::argv::Catalog;
 
-use super::command_line::{self, Request};
+use super::command_line::Request;
 use crate::app::actions::{self, ActionDef, ActionId, Target};
 use crate::app::keymap::Keymap;
 use crate::app::{App, Msg};
@@ -49,7 +51,8 @@ pub fn items(catalog: &Catalog, keymap: &Keymap) -> Vec<PaletteItem> {
             id: format!("{COMMAND}{}", c.name()),
             title: c.spec().words(),
             description: c.spec().summary.to_owned(),
-            category: "cmd".to_owned(),
+            // bn-1904: a script's `t.command`, listed by the engine.
+            category: if c.is_dynamic() { "script" } else { "cmd" }.to_owned(),
         })
         .collect();
     let keys = keymap.help(&every_context(keymap.table()));
@@ -85,8 +88,9 @@ fn every_context(table: &[ActionDef]) -> Vec<&'static str> {
 
 /// `Ctrl-P`: opens the palette.
 pub fn open(app: &mut App) -> Cmd<Msg> {
-    let catalog = command_line::catalog();
-    let palette = Palette::new("Commands", items(catalog, app.keymap()), ROWS);
+    // bn-1904: the built-in commands plus the script commands the engine lists.
+    let catalog = app.catalog();
+    let palette = Palette::new("Commands", items(&catalog, app.keymap()), ROWS);
     // The overlay needs the table to map ids back; the keymap is the app's.
     let actions: Vec<ActionId> = app.keymap().table().iter().map(|d| d.id).collect();
     app.open(PaletteOverlay {
@@ -100,7 +104,7 @@ pub fn open(app: &mut App) -> Cmd<Msg> {
 /// The open palette, on the overlay stack.
 struct PaletteOverlay {
     palette: Palette,
-    catalog: &'static Catalog,
+    catalog: Arc<Catalog>,
     actions: Vec<ActionId>,
 }
 
