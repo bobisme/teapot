@@ -198,6 +198,81 @@ fn a_project_script_says_it_needs_trust_with_the_exact_command() {
     assert_eq!(checked["findings"], serde_json::json!([]), "{checked}");
 }
 
+/// bn-339l: a project found from the working directory needs no `--project`
+/// in the commands printed (the other tests use `--project`, which a person
+/// reads from their own command); the default project is not found from
+/// there, so the printed commands carry its path, and the written line says
+/// why the file went where it did.
+#[test]
+fn the_default_project_adds_project_to_the_printed_commands() {
+    let lab = Lab::new();
+    // No `--project`; the working directory has no `.teapot` above it.
+    let run = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_teapot"));
+        cmd.args(args)
+            .env("HOME", lab.root().join("home"))
+            .env("XDG_RUNTIME_DIR", lab.root().join("run"))
+            .env("XDG_DATA_HOME", lab.root().join("data"))
+            .env("XDG_STATE_HOME", lab.root().join("state"))
+            .env("XDG_CACHE_HOME", lab.root().join("cache"))
+            .env("XDG_CONFIG_HOME", lab.root().join("config"))
+            .env_remove("TEAPOT_PASS")
+            .env_remove("TEAPOT_FORMAT")
+            .env_remove("FORMAT")
+            .env("NO_COLOR", "1")
+            .env("TERM", "xterm")
+            .current_dir(lab.root())
+            .stdin(Stdio::null());
+        cmd.output().expect("teapot runs")
+    };
+    let shown = run(&["projects", "show", "--json"]);
+    let shown: Value = serde_json::from_str(stdout(&shown).trim()).expect("JSON");
+    assert_eq!(shown["project"]["found"], "default", "{shown}");
+    let dir = shown["project"]["path"].as_str().expect("path").to_owned();
+    let init = run(&["projects", "init", &dir]);
+    assert_eq!(code(&init), 0, "{}{}", stdout(&init), stderr(&init));
+
+    let out = run(&["scripts", "new", "hook", "tagger", "--in-project"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains(
+            "(the default project: no .teapot directory at or above the working directory)"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("teapot scripts trust tagger --project {dir}")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "Next: teapot scripts check tagger --project {dir}"
+        )),
+        "{text}"
+    );
+    // The list's untrusted line and next step carry it too.
+    let out = run(&["scripts", "list"]);
+    let text = stdout(&out);
+    assert!(
+        text.contains(&format!(
+            "`teapot scripts trust tagger --dry-run --project {dir}`"
+        )),
+        "{text}"
+    );
+}
+
+#[test]
+fn an_explicit_project_adds_no_project_flag() {
+    let lab = Lab::new();
+    let out = lab.run(&["scripts", "new", "hook", "tagger", "--in-project"]);
+    let text = stdout(&out);
+    assert!(
+        text.contains("`teapot scripts trust tagger`") && !text.contains("--project"),
+        "{text}"
+    );
+}
+
 #[test]
 fn an_existing_file_is_never_overwritten() {
     let lab = Lab::new();

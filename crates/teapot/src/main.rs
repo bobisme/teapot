@@ -317,6 +317,8 @@ fn script_commands_noted(
 fn apply_spec(style: &mut format::Style, spec: &teapot_api::registry::CommandSpec) {
     style.blocks = spec.wide_as_blocks;
     style.ascii = spec.ascii_text;
+    style.plain_lists = spec.plain_lists;
+    style.bool_words = spec.bool_words;
     style.rows_field = spec.rows_field.map(str::to_owned);
     if style.fields.is_empty() {
         style.fields = spec.columns.iter().map(|c| (*c).to_owned()).collect();

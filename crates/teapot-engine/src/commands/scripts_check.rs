@@ -197,6 +197,14 @@ fn check(
             "no scripts found in the user's or the project's script directory; name a file to check it",
         ));
     }
+    // bn-339l: no finding is not proof a hook works.
+    if errors == 0 && warnings == 0 && !list.is_empty() {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Info,
+            "static-only",
+            "no findings, but the check is static: a hook can still fail at run time. Load the script (`teapot scripts reload`), send a request through it, then look at `teapot scripts list` (errors, last failure)",
+        ));
+    }
     if warnings > 0 {
         reply = reply.advise(Advice::new(
             AdviceLevel::Warn,

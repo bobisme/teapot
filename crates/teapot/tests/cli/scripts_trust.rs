@@ -395,6 +395,14 @@ fn off_a_terminal_trust_is_refused_and_records_nothing_and_dry_run_shows_the_fil
         .and_then(|x| x["command"].as_str())
         .expect("next");
     assert_eq!(next, format!("teapot scripts trust hook --digest {digest}"));
+    // bn-339l: the digest is not the file's sha256sum, and the preview says so.
+    let preview = row["preview"].as_array().expect("preview");
+    assert!(
+        preview.iter().filter_map(Value::as_str).any(|l| l.contains(
+            "covers the script and every module it can require, so it is not the sha256sum of the file"
+        )),
+        "{row}"
+    );
     // Nothing ran while it was looked at.
     assert!(!w.marker("hook").exists());
 

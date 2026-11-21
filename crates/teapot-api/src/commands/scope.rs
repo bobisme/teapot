@@ -194,8 +194,11 @@ impl Command for ScopeList {
         .about(
             "Shows the project's scope, the `[[scope]]` entries of config.toml in \
              the order they were added. Read-only; works with no engine running. \
+             In text a row is `entry  path  subdomains|exact` (`subdomains` in \
+             --json: whether the entry also covers the name's subdomains). \
              An empty scope refuses all originated traffic.",
         )
+        .bool_words(&[("subdomains", "subdomains", "exact")])
         .examples(&[
             Example::new("Every entry", "teapot scope list"),
             Example::new("The same as JSON", "teapot scope list --json"),

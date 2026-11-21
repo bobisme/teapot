@@ -499,11 +499,13 @@ pub const SHOW_COLUMNS: &[&str] = &[
     "request_head",
     "request_body",
     "request_body_base64",
+    "request_sent_head",
     "request_sent_body",
     "request_sent_body_base64",
     "response_head",
     "response_body",
     "response_body_base64",
+    "response_sent_head",
     "response_sent_body",
     "response_sent_body_base64",
 ];
@@ -525,8 +527,8 @@ impl Command for FlowsShow {
              When teapot changed a message before passing it on (an intercept edit, a \
              rule), `request_body` is what the client sent and `request_sent_body` what \
              the server received (`response_sent_body`: what the client received), and \
-             a note says so; --json also has the heads as sent (`request_sent_head`, \
-             `response_sent_head`). Captured data is escaped in text output unless the \
+             a note says so; the heads as sent (`request_sent_head`, \
+             `response_sent_head`) are shown when they differ too. Captured data is escaped in text output unless the \
              global --raw is given. Read-only; works with no engine running.",
         )
         .args(&[ArgHint::positional("flow").value_name("FLOW")])

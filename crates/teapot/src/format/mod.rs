@@ -64,6 +64,11 @@ pub struct Style {
     /// bn-21o9: escape every character that is not plain ASCII
     /// (`CommandSpec::ascii_text`).
     pub ascii: bool,
+    /// bn-339l: a list of strings in a cell is plain text joined by `; `
+    /// (`CommandSpec::plain_lists`).
+    pub plain_lists: bool,
+    /// bn-339l: boolean columns shown as words (`CommandSpec::bool_words`).
+    pub bool_words: &'static [(&'static str, &'static str, &'static str)],
     /// The result field that holds a table's rows inside a record
     /// (`CommandSpec::rows_field`).
     pub rows_field: Option<String>,
@@ -252,6 +257,8 @@ mod tests {
             fields: vec!["id".into()],
             blocks: false,
             ascii: false,
+            plain_lists: false,
+            bool_words: &[],
             rows_field: None,
         }
     }

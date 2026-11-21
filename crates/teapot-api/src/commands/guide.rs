@@ -110,7 +110,7 @@ pub const TOPICS: &[Topic] = &[
                 "teapot browser https://app.example.test/",
             ),
             step(
-                "Or run one command through it",
+                "Or run one command through it. A flow that a script hook or a rule edited is a request teapot changed, so it is sent only to a destination in scope (the refusal you meet first): `teapot scope suggest` lists what to add",
                 "teapot run -- curl -s https://app.example.test/",
             ),
             step("Is it healthy", "teapot proxy status --json"),
@@ -450,7 +450,7 @@ pub const TOPICS: &[Topic] = &[
             ),
             // bn-3j1u: scripts list|reload|run.
             step(
-                "After every edit, load the new revision (all scripts load together; one that fails to load keeps its previous revision running)",
+                "After every edit, load the new revision (all scripts load together; one that fails to load keeps its previous revision running). A flow a hook edited is a request teapot changed, so it needs its destination in scope or it is refused: `teapot scope suggest` lists what to add",
                 "teapot scripts reload",
             ),
             step(

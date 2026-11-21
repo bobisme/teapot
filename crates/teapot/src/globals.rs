@@ -269,6 +269,8 @@ impl Globals {
             fields: self.fields.clone(),
             blocks: false,
             ascii: false,
+            plain_lists: false,
+            bool_words: &[],
             rows_field: None,
         }
     }

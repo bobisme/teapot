@@ -20,7 +20,7 @@ use teapot_core::dirs::{self, Env};
 use teapot_lua::templates::{self, Kind, KindError};
 
 use super::Offline;
-use super::projects::{ProjectCtx, existing};
+use super::projects::{ProjectCtx, existing, project_flag};
 use crate::engine::EngineCtx;
 
 fn directory(ctx: &impl ProjectCtx, in_project: bool) -> Result<PathBuf, CommandError> {
@@ -100,14 +100,25 @@ fn new_script(
             format!("would write {shown}; nothing was written"),
         )));
     }
+    // bn-339l: a person's command reaches the project the file went to.
+    let flag = if args.in_project {
+        project_flag(ctx)
+    } else {
+        String::new()
+    };
+    let why = if flag.is_empty() {
+        String::new()
+    } else {
+        " (the default project: no .teapot directory at or above the working directory)".to_owned()
+    };
     reply = reply.advise(Advice::new(
         AdviceLevel::Info,
         "written",
-        format!("wrote {shown}; edit it, then check it"),
+        format!("wrote {shown}{why}; edit it, then check it"),
     ));
-    reply = reply.next(format!("teapot scripts check {name}"));
+    reply = reply.next(format!("teapot scripts check {name}{flag}"));
     if args.in_project {
-        let trust = format!("teapot scripts trust {name}");
+        let trust = format!("teapot scripts trust {name}{flag}");
         reply = reply.advise(
             Advice::new(
                 AdviceLevel::Warn,
@@ -117,7 +128,7 @@ fn new_script(
             .with_command(trust),
         );
     }
-    Ok(reply.next("teapot scripts reload"))
+    Ok(reply.next(format!("teapot scripts reload{flag}")))
 }
 
 fn exists_error(name: &str, kind: Kind, file: &str) -> CommandError {

@@ -152,6 +152,7 @@ impl Command for ScriptsList {
     .offline()
     .columns(&["name", "source", "state", "hooks", "calls", "errors", "p95_us", "note"])
     .ascii_text()
+    .plain_lists()
     .examples(&[
         Example::new("What scripts are there", "teapot scripts list"),
         Example::new("As JSON for an agent", "teapot scripts list --json"),
@@ -218,6 +219,7 @@ impl Command for ScriptsReload {
     )
     .columns(&["name", "source", "state", "hooks", "calls", "errors", "p95_us", "note"])
     .rows_field("scripts")
+    .plain_lists()
     .mutating()
     .args(&[ArgHint::positional("name").value_name("NAME")])
     .examples(&[

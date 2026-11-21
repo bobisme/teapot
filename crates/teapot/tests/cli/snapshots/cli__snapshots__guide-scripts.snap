@@ -16,7 +16,7 @@ Extend teapot with Lua scripts
 4. Scripts load into a running engine, which reads them at start-up
    teapot proxy start --detach
 
-5. After every edit, load the new revision (all scripts load together; one that fails to load keeps its previous revision running)
+5. After every edit, load the new revision (all scripts load together; one that fails to load keeps its previous revision running). A flow a hook edited is a request teapot changed, so it needs its destination in scope or it is refused: `teapot scope suggest` lists what to add
    teapot scripts reload
 
 6. See what the engine did with each script: `state` is running, error, untrusted, disabled, overridden or (no engine) not-loaded

@@ -172,6 +172,17 @@ fn cell<'a>(value: &'a Value, style: &Style) -> Cow<'a, str> {
         Value::String(s) => text(s, style),
         Value::Bool(b) => Cow::Borrowed(if *b { "true" } else { "false" }),
         Value::Number(n) => Cow::Owned(n.to_string()),
+        Value::Array(items) if style.plain_lists && items.iter().all(Value::is_string) => {
+            if items.is_empty() {
+                return Cow::Borrowed("-");
+            }
+            let parts: Vec<Cow<'_, str>> = items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|s| text(s, style))
+                .collect();
+            Cow::Owned(parts.join("; "))
+        }
         nested => {
             let json = nested.to_string();
             Cow::Owned(text(&json, style).into_owned())
@@ -232,7 +243,13 @@ fn table(out: &mut String, items: &[Value], style: &Style) {
             rows.push(
                 columns
                     .iter()
-                    .map(|c| cell(map.get(c.as_str()).unwrap_or(&Value::Null), style))
+                    .map(|c| {
+                        let value = map.get(c.as_str()).unwrap_or(&Value::Null);
+                        match (value, style.bool_words.iter().find(|w| w.0 == c)) {
+                            (Value::Bool(b), Some(w)) => Cow::Borrowed(if *b { w.1 } else { w.2 }),
+                            _ => cell(value, style),
+                        }
+                    })
                     .collect(),
             );
         }
@@ -457,6 +474,8 @@ mod tests {
             fields: Vec::new(),
             blocks: false,
             ascii: false,
+            plain_lists: false,
+            bool_words: &[],
             rows_field: None,
         }
     }

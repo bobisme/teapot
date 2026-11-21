@@ -19,7 +19,7 @@ Capture traffic through the proxy
 5. A browser already set up to use it
    teapot browser https://app.example.test/
 
-6. Or run one command through it
+6. Or run one command through it. A flow that a script hook or a rule edited is a request teapot changed, so it is sent only to a destination in scope (the refusal you meet first): `teapot scope suggest` lists what to add
    teapot run -- curl -s https://app.example.test/
 
 7. Is it healthy
