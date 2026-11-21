@@ -10,15 +10,17 @@
 //!    `HOME` and XDG variables, and `DISPLAY`/`WAYLAND_DISPLAY` cleared when
 //!    headless;
 //! 2. reports it as launched;
-//! 3. headless: loads the page over CDP, reads the renderers' seccomp mode,
+//! 3. headless: opens a blank tab over CDP, reads the renderers' seccomp
+//!    mode, and only then navigates to the page, reads the mode again, and
 //!    closes the browser. Headed: waits for the browser to exit, reading the
 //!    renderers' seccomp mode once one appears;
 //! 4. ends the browser if it still runs (`Browser.close`, then SIGTERM, then
 //!    SIGKILL to its process group) and removes the profile;
 //! 5. reports the result.
 //!
-//! A renderer without the seccomp filter ends the browser at once with
-//! [`LaunchError::SandboxOff`]; a browser that says its sandbox cannot start
+//! A renderer without the seccomp filter is read again for a few seconds (it
+//! may be between its start and its filter); one that still has none ends the
+//! browser with [`LaunchError::SandboxOff`]; a browser that says its sandbox cannot start
 //! is [`LaunchError::SandboxUnavailable`]. Neither is retried any other way.
 //!
 //! Dropping the [`Session`] (the command was cancelled: its client went
@@ -112,9 +114,15 @@ pub enum LaunchError {
         /// The end of its standard error.
         stderr: String,
     },
-    /// A renderer ran without the seccomp filter; the browser was ended.
-    #[error("a renderer ran without the sandbox's seccomp filter; the browser was ended: {}", .0.detail)]
-    SandboxOff(SandboxReport),
+    /// A renderer was still without the seccomp filter after being read
+    /// again for [`sandbox::SETTLE`]; the browser was ended.
+    #[error("a renderer still ran without the sandbox's seccomp filter after {:.1} s of re-reading; the browser was ended: {}", waited.as_secs_f64(), report.detail)]
+    SandboxOff {
+        /// The last reading.
+        report: SandboxReport,
+        /// How long the renderer was re-read.
+        waited: Duration,
+    },
     /// The browser exited before the page loaded.
     #[error("the browser exited ({status}) before the page loaded: {stderr}")]
     Exited {
@@ -362,6 +370,29 @@ impl Running {
         }
     }
 
+    /// Reads the renderers' seccomp modes, again and again for up to
+    /// [`sandbox::SETTLE`] while one has no filter. The report when none is
+    /// left without it; [`LaunchError::SandboxOff`] otherwise. With no
+    /// renderer visible it passes (nothing is known to be off).
+    fn sandbox_must_hold(&self) -> Result<SandboxReport, LaunchError> {
+        let settled = sandbox::settle(
+            std::path::Path::new("/proc"),
+            self.pid(),
+            false,
+            sandbox::SETTLE,
+            &*self.clock,
+            &mut std::thread::sleep,
+        );
+        if settled.passed {
+            Ok(settled.report)
+        } else {
+            Err(LaunchError::SandboxOff {
+                report: settled.report,
+                waited: settled.waited,
+            })
+        }
+    }
+
     fn signal_group(&self, signal: rustix::process::Signal) {
         if let Some(pid) = i32::try_from(self.pid())
             .ok()
@@ -423,15 +454,20 @@ struct Watched {
 
 fn headless(spec: &SessionSpec, running: &mut Running) -> Result<Watched, LaunchError> {
     let url = spec.url.as_deref().unwrap_or("about:blank");
-    let page = match cdp::load_page(&mut running.cdp, url, spec.timeout) {
+    // The blank tab first: its renderer is checked before the browser is
+    // asked for the page, so a browser without its sandbox never gets a
+    // navigation from teapot (bn-1nz3).
+    let session = match cdp::open_page(&mut running.cdp, spec.timeout) {
+        Ok(session) => session,
+        Err(e) => return Err(running.failure(e)),
+    };
+    running.sandbox_must_hold()?;
+    let page = match cdp::navigate_page(&mut running.cdp, &session, url, spec.timeout) {
         Ok(page) => page,
         Err(e) => return Err(running.failure(e)),
     };
-    let renderers = sandbox::renderers(running.pid());
-    let report = sandbox::report(renderers);
-    if sandbox::any_unsandboxed(&report.renderers) {
-        return Err(LaunchError::SandboxOff(report));
-    }
+    // Whatever the page started (more renderers) is read as well.
+    let report = running.sandbox_must_hold()?;
     Ok(Watched {
         page: Some(page),
         sandbox: report,
@@ -467,7 +503,7 @@ fn headed(running: &mut Running, cancel: &AtomicBool) -> Result<Watched, LaunchE
             if !seen.is_empty() {
                 report = sandbox::report(seen);
                 if sandbox::any_unsandboxed(&report.renderers) {
-                    return Err(LaunchError::SandboxOff(report));
+                    report = running.sandbox_must_hold()?;
                 }
                 looking = !report.verified;
             }
