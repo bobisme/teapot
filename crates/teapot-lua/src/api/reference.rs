@@ -470,6 +470,12 @@ pub const REFERENCE: &[ApiEntry] = &[
     // bn-6keo: t.command.
     crate::api::command::REFERENCE,
     // bn-125r: t.cmd.
+    ApiEntry {
+        name: "t.cmd",
+        availability: Availability::CheckOnly,
+        signature: "local result = t.cmd(name, args)",
+        summary: "Calls any teapot command by its dotted name (\"flows.replay\", a script command) with its arguments by field name ({flow = \"12\"}, as `teapot schema` lists them) and waits for it inside a command: returns the command's result (a streaming command's is {items, cut, result}, at most 1,000 items). It runs through the same registry, policy lock and audit as the CLI, as the client script:<name> with no terminal: level 2 needs yes = true in args, level 3 is always refused, the policy lock applies, a script command called this way runs one level deeper (at most 8). Never from a script: scripts.trust in every form, re-trust included, and rules.approve (a person's approval), scripts.new (a script must not plant scripts), ca.install (the system's trust stores), scope.add (widens the scope a person set), lua.eval and scripts.run (code not loaded and trusted as a script), browser, clients.attach and proxy.start (a person's terminal or desktop); `-` for standard input is refused, give the text. A refusal or failure raises {code, reason, message, fix} (pcall catches it); in a hook it raises an error.",
+    },
     // bn-33ca: t.http.send.
     ApiEntry {
         name: "t.http.send",

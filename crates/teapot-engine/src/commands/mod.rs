@@ -327,6 +327,8 @@ pub fn engine_registry(engine: &EngineCtx) -> Result<Registry<EngineCtx>, Regist
     registry.set_prepare(clients::SelectionResolver(Arc::clone(&engine.clients)));
     // bn-6keo: the scripts' commands (`t.command`), beside the static ones.
     registry.set_dynamic(crate::lua::commands::Layer);
+    // bn-125r: what a script may not call through `t.cmd` (audited refusals).
+    registry.add_middleware(crate::lua::ops::cmd::ScriptRules);
     Ok(registry)
 }
 

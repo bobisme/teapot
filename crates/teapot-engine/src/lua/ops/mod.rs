@@ -73,6 +73,12 @@ pub async fn run(cx: &Cx, engine: Option<&EngineCtx>, job: JobId, request: OpReq
             None => Err(no_engine("t.http.send_all")),
         },
         // bn-125r: `OpRequest::Cmd` (`cmd.rs`).
+        OpRequest::Cmd {
+            name,
+            args,
+            script,
+            depth,
+        } => cmd::run(engine, name, args, script, depth).await,
         // bn-2ps4: `OpRequest::FlowsList`, `OpRequest::FlowsGet` (`flows.rs`).
         request @ (OpRequest::FlowsList { .. } | OpRequest::FlowsGet { .. }) => {
             flows::run(cx, engine, request).await

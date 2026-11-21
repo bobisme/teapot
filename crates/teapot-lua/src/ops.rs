@@ -52,6 +52,15 @@ pub struct Caller {
     pub depth: u8,
 }
 
+impl Caller {
+    /// The deepest a script command may run: a job a client started is
+    /// depth 0, a script command it calls with `t.cmd` depth 1, and so on;
+    /// a call that would run one at depth 9 is refused (`call-too-deep`), so
+    /// a command that calls itself ends instead of filling the check state
+    /// (bn-125r).
+    pub const MAX_DEPTH: u8 = 8;
+}
+
 /// What a job runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -152,8 +161,15 @@ pub enum OpRequest {
     Cmd {
         /// The dotted command name.
         name: String,
-        /// Its arguments, a JSON object.
+        /// Its arguments, a JSON object (`yes` included as the script gave
+        /// it; the engine takes it out as the confirmation).
         args: Value,
+        /// The calling job's script ([`crate::check::current_script`]):
+        /// the audit row's client is `script:<name>`.
+        script: Option<String>,
+        /// The calling job's depth ([`Caller::depth`]): a script command it
+        /// calls runs one deeper, at most [`Caller::MAX_DEPTH`].
+        depth: u8,
     },
     /// `t.flows.list(filter, {limit = n})` (bn-2ps4).
     FlowsList {
