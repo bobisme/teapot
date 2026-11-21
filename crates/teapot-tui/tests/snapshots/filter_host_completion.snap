@@ -43,6 +43,6 @@
               cdn.example.test                                                                 │
               example.test                                                                     │
               other.test                                                                       │
- filter: host:                                                                                                                               5 shown · 0 hidden
+ filter: host:                                                                                                                                          5 shown
          ^^^^^ `host:` needs a value
    help: write the value right after the colon, like `host:example.com`

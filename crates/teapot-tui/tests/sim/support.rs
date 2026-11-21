@@ -82,12 +82,39 @@ impl CommandClient for FakeClient {
         _items: &mut (dyn ItemSink + Send),
     ) -> Result<Envelope, CommandError> {
         self.calls.lock().expect("lock").push(call.clone());
+        // The hidden-noise count is not what a test queued a reply for.
+        if let Some(count) = noise_count_reply(call) {
+            return Ok(count);
+        }
         self.replies
             .lock()
             .expect("lock")
             .pop_front()
             .unwrap_or_else(|| Ok(done()))
     }
+}
+
+/// The well-formed answer a stand-in engine gives the TUI's hidden-noise count
+/// (`flows.list --count`): 0 flows. `None` for any other call. Stand-ins that
+/// have no flows call this first, so the status line shows no count failure
+/// (bn-2w4y); a test that wants a count or a refusal answers it itself.
+#[must_use]
+pub fn noise_count_reply(call: &Call) -> Option<Envelope> {
+    let asks_noise = call.args["filter"]
+        .as_array()
+        .and_then(|f| f.first())
+        .and_then(|f| f.as_str())
+        .is_some_and(|f| f.starts_with("is:noise"));
+    if call.command != "flows.list" || call.args["count"] != serde_json::json!(true) || !asks_noise
+    {
+        return None;
+    }
+    Some(Envelope {
+        key: Cow::Borrowed("flows"),
+        value: serde_json::json!({"matched": 0, "at_most": 0, "complete": true}),
+        advice: Vec::new(),
+        exit: Exit::Success,
+    })
 }
 
 /// A successful, empty reply.

@@ -19,6 +19,6 @@
                                                │
                                                │
                                                │
- filter: host:api.example.test stauts:5xx                    2 shown · 3 hidden
+ filter: host:api.example.test stauts:5xx                               2 shown
                                ^^^^^^ unknown field `stauts`
    help: did you mean `status`? To search for the text itself, put it in quotes
