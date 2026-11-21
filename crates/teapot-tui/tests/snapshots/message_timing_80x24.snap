@@ -1,5 +1,5 @@
  teapot  proxy ?  intercept -  session -
- Flows
+ Flows │ Scripts
              # Host       Path               St│ Request   Response   Timing   N
              7 api.exampl /v1/orders/7      200│#7 GET https://api.example.com/v
                                                │started    2026-11-20T10:00:00Z

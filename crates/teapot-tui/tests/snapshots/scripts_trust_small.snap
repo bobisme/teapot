@@ -1,0 +1,24 @@
+ teapot  proxy offline  intercept -  session -
+ Flows │ Scripts
+ name               source   state       hooks  cmds   last error
+ orders             user     running     1      1
+ probe              project  untrusted   0      0
+
+  ┌ trust a script ──────────────────────────────────────────────────────────┐
+  │ probe is not approved, so none of it runs.                               │
+  │                                                                          │
+  │ File: /work/.teapot/scripts/probe.lua                                    │
+  │ Read the script, then trust it in a terminal:                            │
+  │   teapot scripts trust probe                                             │
+  │                                                                          │
+ p│ It asks you to type a confirmation; the TUI does not trust for you.      │
+ f│                                                                          │
+ n│ Esc close                                                                │
+ t└──────────────────────────────────────────────────────────────────────────┘
+confirmation)
+
+
+
+
+
+ q quit  Ctrl+c quit  Ctrl+x stop  : command  Ctrl+p palette  ? help  ↑↓ move

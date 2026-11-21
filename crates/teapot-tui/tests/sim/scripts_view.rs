@@ -1,4 +1,359 @@
 //! Simulator tests of bn-1904 (M3, notes/m3-layout.md).
 //!
 //! The Scripts view, script commands in the palette, the changed-script
-//! toast.
+//! toast. The command client is a stand-in for the engine: it answers
+//! `scripts list`, `commands list`, `scripts reload` and the script command
+//! `orders.dump` from a scenario the test changes, and records every call.
+
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Value, json};
+use teapot_api::registry::{CommandError, Confirmation, Envelope, Exit, ItemSink, reason};
+use teapot_tui::app::App;
+use teapot_tui::app::client::{Call, CommandClient, SharedClient};
+use teapot_tui::render_backend::{Event, Key, KeyCode, LogBuffer, Simulator};
+use teapot_tui::views::View;
+
+use crate::support::{LARGE, SMALL, assert_snapshot};
+
+fn script(name: &str, source: &str, state: &str) -> Value {
+    json!({
+        "name": name, "source": source, "state": state, "file": null, "generation": 3,
+        "hooks": [], "commands": [], "error": null, "error_line": null,
+        "error_kind": null, "previous_running": false, "overridden_by": null, "note": null, "fix": null,
+    })
+}
+
+fn running() -> Value {
+    let mut s = script("orders", "user", "running");
+    s["file"] = json!("/home/u/.config/teapot/scripts/orders.lua");
+    s["hooks"] = json!(["response (line 4)"]);
+    s["commands"] = json!(["orders.dump"]);
+    s
+}
+
+fn untrusted() -> Value {
+    let mut s = script("probe", "project", "untrusted");
+    s["file"] = json!("/work/.teapot/scripts/probe.lua");
+    s["note"] = json!("not trusted, so nothing of it runs");
+    s["fix"] = json!("teapot scripts trust probe");
+    s
+}
+
+fn failing() -> Value {
+    let mut s = script("broken", "user", "error");
+    s["file"] = json!("/home/u/.config/teapot/scripts/broken.lua");
+    s["error"] = json!("broken.lua:7: attempt to call a nil value (field 'nope')");
+    s["error_line"] = json!(7);
+    s["error_kind"] = json!("runtime");
+    s
+}
+
+fn dump() -> Value {
+    json!({
+        "name": "orders.dump", "summary": "List order IDs seen", "script": "orders",
+        "line": 12, "mutates": false, "level": 1,
+        "args": [{"name": "limit", "type": "integer", "required": false,
+                  "positional": false, "help": "At most this many"}],
+    })
+}
+
+#[derive(Default)]
+struct Scenario {
+    scripts: Vec<Value>,
+    commands: Vec<Value>,
+    /// What `scripts reload` switches to.
+    after_reload: Option<(Vec<Value>, Vec<Value>)>,
+    calls: Vec<Call>,
+    dump_error: Option<String>,
+    /// Runs of `orders.dump` that were carried out (not refused for a yes).
+    ran: usize,
+}
+
+#[derive(Clone, Default)]
+struct Engine(Arc<Mutex<Scenario>>);
+
+impl Engine {
+    fn set(&self, scripts: Vec<Value>, commands: Vec<Value>) {
+        let mut s = self.0.lock().expect("lock");
+        s.scripts = scripts;
+        s.commands = commands;
+    }
+
+    fn calls(&self) -> Vec<Call> {
+        self.0.lock().expect("lock").calls.clone()
+    }
+}
+
+fn envelope(key: &'static str, value: Value) -> Envelope {
+    Envelope {
+        key: key.into(),
+        value,
+        advice: vec![],
+        exit: Exit::Success,
+    }
+}
+
+impl CommandClient for Engine {
+    fn invoke(
+        &mut self,
+        call: &Call,
+        _items: &mut (dyn ItemSink + Send),
+    ) -> Result<Envelope, CommandError> {
+        let mut s = self.0.lock().expect("lock");
+        s.calls.push(call.clone());
+        match call.command.as_str() {
+            "scripts.list" => Ok(envelope("scripts", Value::Array(s.scripts.clone()))),
+            "commands.list" => Ok(envelope("commands", Value::Array(s.commands.clone()))),
+            "scripts.reload" => {
+                if let Some((scripts, commands)) = s.after_reload.take() {
+                    s.scripts = scripts;
+                    s.commands = commands;
+                }
+                Ok(envelope("reload", json!({"generation": 4})))
+            }
+            "orders.dump"
+                if call.confirmation == Confirmation::None
+                    && s.commands.iter().any(|c| c["level"] == 2) =>
+            {
+                Err(CommandError::usage(
+                    reason::CONFIRMATION_REQUIRED,
+                    "orders.dump changes state: it needs a yes",
+                ))
+            }
+            "orders.dump" => {
+                s.ran += 1;
+                s.dump_error.as_ref().map_or_else(
+                    || Ok(envelope("result", json!(["o-1", "o-2"]))),
+                    |why| Err(CommandError::system("script-error", why.clone())),
+                )
+            }
+            other => Err(CommandError::usage("unknown", format!("not here: {other}"))),
+        }
+    }
+}
+
+fn rig(scripts: Vec<Value>, commands: Vec<Value>) -> (Simulator<App>, Engine) {
+    let engine = Engine::default();
+    engine.set(scripts, commands);
+    let app = App::new(LogBuffer::default()).with_client(SharedClient::new(engine.clone()));
+    app.scripts().set_poll_every(std::time::Duration::ZERO);
+    let mut sim = Simulator::new(app);
+    sim.event(&Event::Tick);
+    (sim, engine)
+}
+
+fn palette_titles(sim: &mut Simulator<App>, query: &str) -> String {
+    sim.key(Key::ctrl('p'));
+    sim.type_text(query);
+    let text = sim.screen(LARGE.0, LARGE.1).text();
+    sim.key(Key::new(KeyCode::Esc));
+    text
+}
+
+#[test]
+fn the_view_lists_a_running_an_untrusted_and_a_failing_script() {
+    let (mut sim, _) = rig(vec![running(), untrusted(), failing()], vec![dump()]);
+    sim.key(Key::char('2'));
+    assert_eq!(sim.model().shell().view(), View::Scripts);
+    for (size, name) in [(SMALL, "scripts_view_small"), (LARGE, "scripts_view_large")] {
+        let screen = sim.screen(size.0, size.1);
+        for needle in ["orders", "probe", "broken", "running", "untrusted", "error"] {
+            assert!(screen.contains(needle), "{needle}: {}", screen.text());
+        }
+        assert_snapshot(name, &screen);
+    }
+    // The failing script's error shows with file and line.
+    sim.key(Key::char('j'));
+    sim.key(Key::char('j'));
+    let screen = sim.screen(LARGE.0, LARGE.1);
+    assert!(screen.contains("broken.lua:7"), "{}", screen.text());
+    assert_snapshot("scripts_view_failing_selected", &screen);
+}
+
+#[test]
+fn an_untrusted_script_shows_the_exact_trust_command_and_the_tui_never_runs_it() {
+    let (mut sim, engine) = rig(vec![running(), untrusted()], vec![]);
+    sim.key(Key::char('2'));
+    sim.key(Key::char('j'));
+    let screen = sim.screen(LARGE.0, LARGE.1);
+    assert!(
+        screen.contains("teapot scripts trust probe"),
+        "{}",
+        screen.text()
+    );
+    sim.key(Key::char('t'));
+    let screen = sim.screen(SMALL.0, SMALL.1);
+    assert!(
+        screen.contains("teapot scripts trust probe"),
+        "{}",
+        screen.text()
+    );
+    assert_snapshot("scripts_trust_small", &screen);
+    sim.key(Key::new(KeyCode::Esc));
+    assert!(
+        engine.calls().iter().all(|c| !c.command.contains("trust")),
+        "{:?}",
+        engine.calls()
+    );
+}
+
+#[test]
+fn a_script_command_appears_in_the_palette_and_disappears_after_a_reload_that_removes_it() {
+    let (mut sim, engine) = rig(vec![running()], vec![dump()]);
+    assert!(
+        palette_titles(&mut sim, "orders").contains("orders dump"),
+        "listed after the load"
+    );
+    engine.0.lock().expect("lock").after_reload = Some((vec![], vec![]));
+    sim.key(Key::char('2'));
+    sim.key(Key::char('r'));
+    assert!(
+        engine.calls().iter().any(|c| c.command == "scripts.reload"),
+        "{:?}",
+        engine.calls()
+    );
+    let text = palette_titles(&mut sim, "orders");
+    assert!(!text.contains("orders dump"), "{text}");
+}
+
+#[test]
+fn running_a_script_command_from_the_palette_shows_the_result_overlay() {
+    let (mut sim, engine) = rig(vec![running()], vec![dump()]);
+    sim.key(Key::ctrl('p'));
+    sim.type_text("orders");
+    sim.key(Key::new(KeyCode::Enter));
+    // The line opens with the command typed; its argument is optional.
+    sim.type_text("--limit 2");
+    sim.key(Key::new(KeyCode::Enter));
+    let call = engine
+        .calls()
+        .into_iter()
+        .find(|c| c.command == "orders.dump")
+        .expect("the command ran");
+    assert_eq!(call.args, json!({"limit": 2}));
+    let screen = sim.screen(LARGE.0, LARGE.1);
+    assert!(screen.contains("o-1"), "{}", screen.text());
+    assert_snapshot("scripts_command_result", &screen);
+}
+
+#[test]
+fn a_script_error_shows_with_script_and_line_and_is_escaped() {
+    let (mut sim, engine) = rig(vec![running()], vec![dump()]);
+    engine.0.lock().expect("lock").dump_error =
+        Some("orders.lua:12: boom \u{1b}[31mred\u{7}".to_owned());
+    sim.key(Key::char(':'));
+    sim.type_text("orders dump");
+    sim.key(Key::new(KeyCode::Enter));
+    let screen = sim.screen(LARGE.0, LARGE.1);
+    assert!(screen.contains("orders.lua:12"), "{}", screen.text());
+    assert!(
+        !screen.text().contains('\u{1b}'),
+        "no escape reaches the screen"
+    );
+}
+
+#[test]
+fn hostile_script_names_and_errors_are_escaped_in_the_view() {
+    let mut hostile = failing();
+    hostile["name"] = json!("evil\u{1b}[2J");
+    hostile["error"] = json!("x.lua:1: \u{1b}]0;pwned\u{7} bad");
+    let (mut sim, _) = rig(vec![hostile], vec![]);
+    sim.key(Key::char('2'));
+    let screen = sim.screen(LARGE.0, LARGE.1);
+    let text = screen.text();
+    assert!(
+        !text.contains('\u{1b}') && !text.contains('\u{7}'),
+        "{text}"
+    );
+    assert!(text.contains("u{1b}"), "shown as an escape: {text}");
+}
+
+#[test]
+fn a_script_disabled_for_changing_raises_one_toast() {
+    let (mut sim, engine) = rig(vec![running()], vec![dump()]);
+    assert_eq!(sim.model().shell().toasts().items(), []);
+    // Its file changed since it was trusted: the engine now lists it untrusted.
+    let mut changed = untrusted();
+    changed["name"] = json!("orders");
+    changed["fix"] = json!("teapot scripts trust orders");
+    engine.set(vec![changed], vec![]);
+    sim.event(&Event::Tick);
+    sim.event(&Event::Tick);
+    sim.event(&Event::Tick);
+    let toasts = sim.model().shell().toasts().items().to_vec();
+    assert_eq!(toasts.len(), 1, "{toasts:?}");
+    assert!(toasts[0].text.contains("orders"), "{toasts:?}");
+    assert!(
+        toasts[0].text.contains("teapot scripts trust orders"),
+        "{toasts:?}"
+    );
+}
+
+#[test]
+fn the_view_says_so_when_there_is_no_engine() {
+    let mut sim = Simulator::new(App::new(LogBuffer::default()));
+    sim.event(&Event::Tick);
+    sim.key(Key::char('2'));
+    let screen = sim.screen(SMALL.0, SMALL.1);
+    assert!(screen.contains("could not be read"), "{}", screen.text());
+}
+
+fn level_two() -> Value {
+    let mut c = dump();
+    c["level"] = json!(2);
+    c["mutates"] = json!(true);
+    c
+}
+
+fn palette_run(sim: &mut Simulator<App>) {
+    sim.key(Key::ctrl('p'));
+    sim.type_text("orders");
+    sim.key(Key::new(KeyCode::Enter));
+    sim.key(Key::new(KeyCode::Enter));
+}
+
+#[test]
+fn a_level_2_script_command_asks_first_and_declining_runs_nothing() {
+    let (mut sim, engine) = rig(vec![running()], vec![level_two()]);
+    palette_run(&mut sim);
+    assert_eq!(sim.model().overlays().top(), Some("confirm"));
+    assert_eq!(
+        engine.0.lock().expect("lock").ran,
+        0,
+        "not run before the yes"
+    );
+    sim.key(Key::char('n'));
+    assert_eq!(
+        engine.0.lock().expect("lock").ran,
+        0,
+        "declined: nothing ran"
+    );
+    assert_ne!(sim.model().overlays().top(), Some("result"));
+
+    palette_run(&mut sim);
+    sim.key(Key::char('y'));
+    assert_eq!(
+        engine.0.lock().expect("lock").ran,
+        1,
+        "run once, after the yes"
+    );
+    let calls: Vec<_> = engine
+        .calls()
+        .into_iter()
+        .filter(|c| c.command == "orders.dump")
+        .collect();
+    assert_eq!(calls.last().expect("call").confirmation, Confirmation::Yes);
+    assert_eq!(sim.model().overlays().top(), Some("result"));
+}
+
+#[test]
+fn the_rows_own_fix_is_the_command_shown() {
+    let mut odd = untrusted();
+    odd["fix"] = json!("teapot scripts trust probe --engine-said-so");
+    let (mut sim, _) = rig(vec![odd], vec![]);
+    sim.key(Key::char('2'));
+    assert!(sim.screen(LARGE.0, LARGE.1).contains("--engine-said-so"));
+    sim.key(Key::char('t'));
+    assert!(sim.screen(LARGE.0, LARGE.1).contains("--engine-said-so"));
+}

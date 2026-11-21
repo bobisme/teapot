@@ -1,5 +1,5 @@
  teapot  proxy offline  intercept -  session -
- Flows
+ Flows │ Scripts
              # Host       Path               St│ Request   Response   Timing   N
                                                │No flow selected
                                                │

@@ -239,6 +239,17 @@ fn shown(sim: &mut Simulator<App>) -> String {
     sim.screen(LARGE.0, LARGE.1).text()
 }
 
+/// The model's rows as `id path state noise`, for failure messages.
+fn rows_summary(sim: &Simulator<App>) -> String {
+    sim.model()
+        .bridge()
+        .rows()
+        .iter()
+        .map(|r| format!("[{} {:?} {} noise={:?}]", r.id, r.path, r.state, r.noise))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn top(sim: &Simulator<App>) -> Option<&'static str> {
     sim.model().overlays().top()
 }
@@ -303,7 +314,14 @@ fn capture_intercept_edit_forward_replay_and_diff_in_one_session_with_an_empty_s
             .iter()
             .any(|r| r.path.as_deref() == Some("/hello") && r.state == "complete")
     });
-    assert!(shown(&mut sim).contains("/hello"));
+    // A rare failure here (bridge row present, text absent) must say what
+    // was drawn and what the model held.
+    let screen = shown(&mut sim);
+    assert!(
+        screen.contains("/hello"),
+        "the GET is held but not drawn.\nrows: {}\nscreen:\n{screen}",
+        rows_summary(&sim)
+    );
 
     // ---- intercept: the POST is paused; the TUI shows it without waiting
     // for its poll period.

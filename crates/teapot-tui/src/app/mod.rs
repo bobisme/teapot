@@ -108,6 +108,7 @@ pub struct App {
     pub(crate) intercept: crate::overlays::intercept::InterceptHandle,
     // M3 (notes/m3-layout.md): one field per bone, under its own slot.
     // bn-1904: the Scripts view and the script commands the palette lists.
+    pub(crate) scripts: crate::views::scripts::ScriptsHandle,
 
     // bn-2dne: noise shown or hidden (kept per project) and how many are hidden.
     pub(crate) noise: crate::views::flows::noise::NoiseHandle,
@@ -160,6 +161,7 @@ impl App {
             intercept: crate::overlays::intercept::InterceptHandle::default(),
             // M3 (notes/m3-layout.md), as in the struct.
             // bn-1904.
+            scripts: crate::views::scripts::ScriptsHandle::default(),
 
             // bn-2dne.
             noise: crate::views::flows::noise::NoiseHandle::default(),
@@ -206,6 +208,12 @@ impl App {
                 |path| format!("{}: {error}", path.display()),
             )
         })
+    }
+
+    /// Focuses `view` and its keys (bn-1904).
+    pub fn focus_view(&mut self, view: crate::views::View) {
+        let context = self.shell.focus(view).to_owned();
+        self.set_context(&context);
     }
 
     /// Names the view that has the focus; its keys are active with the
@@ -349,6 +357,9 @@ impl App {
 
                 // bn-3gx: the Flows view (divider drag, header, rows, wheel);
                 // bn-2un: the message pane fetches a flow a click selected.
+                if self.shell.view() == crate::views::View::Scripts {
+                    return crate::views::scripts::on_mouse(self, &mouse);
+                }
                 return crate::views::flows::on_mouse(self, &mouse);
             }
 
@@ -374,7 +385,9 @@ impl App {
                 let noise = crate::views::flows::noise::on_tick(self, dt);
                 // bn-11e7: read the scope suggestions on attach and now and then.
                 let offer = crate::shell::scope_offer::on_tick(self, dt);
-                return Cmd::Batch(vec![shell, intercept, noise, offer]);
+                // bn-1904: read the scripts and their commands now and then.
+                let scripts = crate::views::scripts::on_tick(self, dt);
+                return Cmd::Batch(vec![shell, intercept, noise, offer, scripts]);
             }
 
             Event::Dirty => {
@@ -430,7 +443,17 @@ impl Model for App {
                 {
                     return Cmd::None;
                 }
-                actions::update(self, msg)
+                // bn-1904: a reload that worked: read the scripts at once.
+                let reloaded = if let Msg::CommandDone(done) = &msg {
+                    crate::views::scripts::on_done(self, done)
+                } else {
+                    None
+                };
+                let cmd = actions::update(self, msg);
+                match reloaded {
+                    Some(read) => Cmd::Batch(vec![cmd, read]),
+                    None => cmd,
+                }
             }
             // bn-2c0y: the `:` line's requests.
             Msg::Line(request) => crate::overlays::command_line::on_request(self, request),
@@ -464,7 +487,11 @@ impl Model for App {
         self.filter.draw(surface, areas.filter);
 
         // bn-3gx: the flow table and message pane draw in `areas.body`.
-        self.draw_flows(surface, areas.body);
+        match self.shell.view() {
+            crate::views::View::Flows => self.draw_flows(surface, areas.body),
+            // bn-1904: the Scripts view.
+            crate::views::View::Scripts => self.draw_scripts(surface, areas.body),
+        }
         self.shell.draw_toasts(surface, areas.body);
 
         self.overlays.view(surface);

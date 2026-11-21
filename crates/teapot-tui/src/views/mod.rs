@@ -22,17 +22,20 @@ pub enum View {
     // M3 and later: Sitemap, Leads, Findings, Jobs, Sessions, Scripts add a
     // variant here, a line in `ALL`, `title` and `context`.
     // bn-1904: Scripts.
+    /// The scripts, their state and the trust command.
+    Scripts,
 }
 
 impl View {
     /// Every view that has a tab, in tab order.
-    pub const ALL: &'static [Self] = &[Self::Flows];
+    pub const ALL: &'static [Self] = &[Self::Flows, Self::Scripts];
 
     /// The tab's text.
     #[must_use]
     pub const fn title(self) -> &'static str {
         match self {
             Self::Flows => "Flows",
+            Self::Scripts => "Scripts",
         }
     }
 
@@ -41,6 +44,7 @@ impl View {
     pub const fn context(self) -> &'static str {
         match self {
             Self::Flows => actions::FLOWS,
+            Self::Scripts => actions::SCRIPTS,
         }
     }
 }

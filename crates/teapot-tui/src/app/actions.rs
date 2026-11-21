@@ -93,7 +93,9 @@ pub const EDITOR: &str = "editor";
 /// The intercept queue and editor (bn-317).
 pub const INTERCEPT: &str = "intercept";
 // M3 (notes/m3-layout.md): each view bone adds its context under its slot.
-// bn-1904: the Scripts view (`SCRIPTS`).
+// bn-1904: the Scripts view.
+/// The Scripts view (bn-1904).
+pub const SCRIPTS: &str = "scripts";
 
 /// What an action does.
 #[derive(Debug, Clone, Copy)]
@@ -210,6 +212,13 @@ const MOVE: ActionGroup = ActionGroup {
     chord: "↑↓",
     hint: "move",
     help: "Move: j/k or Up/Down, PageUp/PageDown, Home/End (g g, G)",
+};
+
+/// The Scripts view's navigation keys (bn-1904).
+const SCRIPT_MOVE: ActionGroup = ActionGroup {
+    chord: "↑↓",
+    hint: "move",
+    help: "Move between scripts: j/k or Up/Down",
 };
 
 /// Every action of the TUI. One marked slot per bone: put your lines under
@@ -575,8 +584,40 @@ pub const ACTIONS: &[ActionDef] = &[
         .hint("scope")
         .help("Carry out the scope change a dialog confirmed"),
     // M3 (notes/m3-layout.md): each bone adds its lines directly under its own slot.
-    // bn-1904: Scripts view (reload, show the trust command) and the script commands' palette entries.
-
+    // bn-1904: Scripts view (reload, show the trust command); the script
+    // commands' palette entries come from the catalog, not from this table.
+    ActionDef::ui("scripts.show", crate::views::scripts::show)
+        .keys(&[(FLOWS, "2")])
+        .hint("scripts")
+        .help("Show the Scripts view"),
+    ActionDef::ui("flows.show", crate::views::scripts::show_flows)
+        .keys(&[(SCRIPTS, "1")])
+        .hint("flows")
+        .help("Show the Flows view"),
+    ActionDef::ui("scripts.down", crate::views::scripts::down)
+        .keys(&[(SCRIPTS, "j"), (SCRIPTS, "Down")])
+        .hint("down")
+        .help("Select the next script")
+        .group(SCRIPT_MOVE),
+    ActionDef::ui("scripts.up", crate::views::scripts::up)
+        .keys(&[(SCRIPTS, "k"), (SCRIPTS, "Up")])
+        .hint("up")
+        .help("Select the previous script")
+        .group(SCRIPT_MOVE),
+    ActionDef::command(crate::views::scripts::RELOAD, "scripts.reload", "{}")
+        .keys(&[(SCRIPTS, "r")])
+        .hint("reload")
+        .help("Reload the scripts (scripts reload)"),
+    ActionDef::ui("scripts.trust", crate::views::scripts::show_trust)
+        .keys(&[(SCRIPTS, "t")])
+        .hint("trust")
+        .help("Show the command that trusts the selected script (run it in a terminal)"),
+    ActionDef::ui(
+        crate::views::scripts::REFRESHED,
+        crate::views::scripts::refreshed,
+    )
+    .hint("scripts")
+    .help("Take in the scripts a worker read"),
     // bn-2dne: noise toggle in the flow table.
     ActionDef::ui(
         crate::views::flows::noise::TOGGLE,
