@@ -214,8 +214,10 @@ impl Lua {
     }
 
     /// Stops both states: `stop` hooks run (bounded, bn-2nel), jobs are
-    /// cancelled, both threads are joined within 1 s. Called once, in
-    /// teardown, after the connections are gone.
+    /// cancelled, both threads are joined within 1 s each (about 3 s in all
+    /// with the hooks). Called once, in teardown, after the connections are
+    /// gone. It blocks its caller: the engine calls it through
+    /// [`stop_off_worker`] (bn-2k43).
     pub fn stop(&self) {
         tracing::debug!(
             deadline_ms = self.limits.hook_deadline.as_millis(),
@@ -242,6 +244,59 @@ impl Lua {
         self.refusals.stop();
         // bn-1gbx: write the `t.store` changes left, now that no state runs.
         self.access.stop();
+    }
+}
+
+/// Runs `stop` (a call of [`Lua::stop`]) on its own short-lived thread and
+/// waits for it without blocking a runtime worker (bn-2k43).
+///
+/// `Lua::stop` joins threads and may block for up to about 3 s (stop hooks
+/// 1 s, check thread 1 s, hook thread 1 s; a thread stuck in a native call
+/// ends `Detached` at its bound). Called on an async worker that would hold
+/// the worker for all that time, so the engine's teardown calls this
+/// instead. It is the pattern the crate already uses for blocking work: a
+/// dedicated thread and a `oneshot` awaited with the context (`allocator`).
+///
+/// It returns only after `stop` has returned: what runs after it (the
+/// capture drain) still sees the Lua states stopped, as with a direct call.
+/// If the thread cannot start, or the wait is cancelled, `stop` is run or
+/// joined here, on the caller (the old behaviour, same bound).
+pub async fn stop_off_worker(cx: &asupersync::Cx, stop: impl FnOnce() + Send + 'static) {
+    let (tx, mut rx) = asupersync::channel::oneshot::channel::<()>();
+    // The closure moves into the thread; when the thread cannot start it is
+    // lost, so it lives in a slot both can take it from.
+    let job = Arc::new(std::sync::Mutex::new(Some(stop)));
+    let theirs = Arc::clone(&job);
+    let spawned = std::thread::Builder::new()
+        .name("teapot-lua-stop".to_owned())
+        .spawn(move || {
+            let taken = theirs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(stop) = taken {
+                stop();
+            }
+            let _ = tx.send_blocking(());
+        });
+    match spawned {
+        Ok(handle) => {
+            if rx.recv(cx).await.is_err() {
+                // Cancelled, or the thread died: order matters more than
+                // the worker, so wait for it here (bounded as `stop` is).
+                let _ = handle.join();
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "no thread for the Lua stop: stopping on the caller");
+            let taken = job
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(stop) = taken {
+                stop();
+            }
+        }
     }
 }
 
