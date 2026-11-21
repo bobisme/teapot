@@ -72,6 +72,7 @@ pub fn module(lua: &Lua, role: Role) -> mlua::Result<Table> {
     }
     // M3 (notes/m3-layout.md): one call per bone, under its own slot.
     // bn-2430: t.on (hook registration).
+    on::install(lua, &t, role)?;
     // bn-6keo: t.command (registration).
     // bn-125r: t.cmd (check: yields; hook: raises NOT_IN_HOOK).
     // bn-33ca: t.http.send (check: yields; hook: raises NOT_IN_HOOK).

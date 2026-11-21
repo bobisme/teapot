@@ -358,6 +358,7 @@ pub const REFERENCE: &[ApiEntry] = &[
     // bn-1plx: flow edits, flow:tag, flow:note, flow:drop, flow:respond, flow:intercept.
     // bn-s57n: flow:stream.
     // bn-2430: t.on.
+    crate::api::on::REFERENCE,
     // bn-2nel: the start, stop, websocket_message, flow_error and tls_connect hook arguments.
     // bn-6keo: t.command.
     // bn-125r: t.cmd.

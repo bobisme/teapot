@@ -8,4 +8,1165 @@
 //! with the filter's own error or the list of valid names. Hooks of one
 //! event run in load order, each seeing the previous one's edits.
 //!
+//! # The three parts
+//!
+//! - **Registration** ([`install`], [`begin`], [`finish`]): `t.on` checks its
+//!   arguments, compiles the filter and records the hook for the script that
+//!   is loading. It works only while a script's top level runs (between
+//!   [`begin`] and [`finish`]); anywhere else it raises.
+//! - **Selection** ([`HookTable`], `Send + Sync`, no Lua value): the engine
+//!   evaluates the compiled filters in Rust, on its own task, before it
+//!   sends anything. [`HookTable::plan`] gives `None` when no hook matches,
+//!   and then nothing is handed to the hook thread: a flow that matches no
+//!   hook never crosses into Lua (plan risk 12; notes/m3-layout.md, Lua
+//!   thread rules).
+//! - **Dispatch** ([`ScriptDispatch`], on the hook thread): runs the hooks a
+//!   call names, in load order, all on one flow object, so each hook sees
+//!   the edits of the ones before it.
+//!
+//! [`load_scripts`] ties them together for a list of scripts in one shared
+//! environment, and [`setup`] wraps it as a [`crate::hook::Setup`] for
+//! [`crate::hook::HookHost::start`]. Both are the minimal loader the host
+//! runs until bn-3vtc's (`loader/`: discovery, a `_ENV` per file, both
+//! states, atomic swap), which reuses [`begin`], [`finish`] and
+//! [`assemble`].
+//!
 //! Owner: bn-2430. Installed from `api/mod.rs` under its slot.
+
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+
+use mlua::{AnyUserData, Function, Lua, MultiValue, Table, Value};
+use teapot_core::filter::error::nearest;
+use teapot_core::filter::eval::{
+    BodySide, BodyText, FlowContext, Matcher, Scratch, is_binary_body,
+};
+use teapot_core::flow::Flow;
+
+use crate::api::Role;
+use crate::api::reference::{ApiEntry, Availability};
+use crate::error::{ErrorKind, ScriptError};
+use crate::flow::flow_object;
+use crate::handoff::{BodyState, FlowChange, FlowSnapshot, HookCall, HookEvent, HookRef};
+use crate::hook::{Dispatch, HOST_SCRIPT, HookFailure, Setup, script_error};
+use crate::registrations::{HookReg, Registrations};
+use crate::script::Generation;
+
+/// The keys the options table of `t.on` takes.
+pub const OPTIONS: &[&str] = &["filter"];
+
+/// The reference row of `t.on` (`api/reference.rs`, slot bn-2430).
+pub const REFERENCE: ApiEntry = ApiEntry {
+    name: "t.on",
+    availability: Availability::Both,
+    signature: "t.on(event, [{filter = \"...\"},] function(flow) ... end)",
+    summary: "Register a hook at a script's top level. Events: request_headers, request, response_headers, response, websocket_message, flow_error, tls_connect, start, stop. The filter (the `flows list` language) is checked when the script loads and evaluated before Lua is called: a flow that matches no hook never reaches Lua. Hooks of one event run in load order on one flow object.",
+};
+
+/// The valid event names, comma-separated, in plan order (load errors).
+#[must_use]
+pub fn event_names() -> String {
+    HookEvent::ALL.map(HookEvent::as_str).join(", ")
+}
+
+/// A registration `t.on` refused: what is wrong and the line of the call.
+///
+/// Raised into Lua as an external error, so a load fails with it (or a
+/// script that wants to can `pcall` it); [`load_error`] turns it back into a
+/// [`ScriptError`] of kind [`ErrorKind::Load`] at `line`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub struct OnError {
+    /// The message: for a bad filter, the filter's own error with the
+    /// filter line, a caret under the token, and the nearest field.
+    pub message: String,
+    /// The line of the `t.on` call, when Lua knows it.
+    pub line: Option<u32>,
+}
+
+impl fmt::Display for OnError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// One hook a script registered, as the state keeps it until [`assemble`].
+pub struct Collected {
+    /// What was registered (event, filter text, line).
+    pub reg: HookReg,
+    /// The compiled filter; `None` matches every flow.
+    pub filter: Option<Matcher>,
+    /// The function; `None` where this role never calls it (a check-state
+    /// `request` hook, any hook in the lint role).
+    pub function: Option<Function>,
+}
+
+impl fmt::Debug for Collected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Collected")
+            .field("reg", &self.reg)
+            .field("filtered", &self.filter.is_some())
+            .field("callable", &self.function.is_some())
+            .finish()
+    }
+}
+
+/// What one script's top level registered with `t.on`, in call order.
+#[derive(Debug)]
+pub struct ScriptHooks {
+    /// The script's name.
+    pub name: String,
+    /// The hooks, in registration order.
+    pub hooks: Vec<Collected>,
+}
+
+impl ScriptHooks {
+    /// The registrations, for the loader and `scripts list`.
+    #[must_use]
+    pub fn registrations(&self) -> Registrations {
+        Registrations {
+            hooks: self.hooks.iter().map(|h| h.reg.clone()).collect(),
+            ..Registrations::default()
+        }
+    }
+}
+
+/// The per-state collector (Lua app data): which role, which script is
+/// loading.
+struct Collector {
+    role: Role,
+    loading: Option<ScriptHooks>,
+}
+
+/// Installs `t.on` into `t` for a state of `role`.
+///
+/// # Errors
+///
+/// A Lua error while making the function (out of memory).
+pub fn install(lua: &Lua, t: &Table, role: Role) -> mlua::Result<()> {
+    if lua.app_data_ref::<Collector>().is_none() {
+        lua.set_app_data(Collector {
+            role,
+            loading: None,
+        });
+    }
+    t.set(
+        "on",
+        lua.create_function(|lua, args: MultiValue| on(lua, args))?,
+    )
+}
+
+/// Starts collecting the registrations of `script`, whose top level runs
+/// next. A script still being collected is dropped.
+pub fn begin(lua: &Lua, script: &str) {
+    let fresh = ScriptHooks {
+        name: script.to_owned(),
+        hooks: Vec::new(),
+    };
+    match lua.app_data_mut::<Collector>() {
+        Some(mut c) => c.loading = Some(fresh),
+        None => {
+            lua.set_app_data(Collector {
+                role: Role::Hook,
+                loading: Some(fresh),
+            });
+        }
+    }
+}
+
+/// Ends the collection [`begin`] started and returns what the script
+/// registered; `None` when nothing was being collected.
+#[must_use]
+pub fn finish(lua: &Lua) -> Option<ScriptHooks> {
+    lua.app_data_mut::<Collector>()?.loading.take()
+}
+
+/// `t.on(event, [options,] fn)`.
+fn on(lua: &Lua, args: MultiValue) -> mlua::Result<()> {
+    // The closure must be generic over the `Debug` lifetime; a method path is not.
+    #[allow(
+        clippy::redundant_closure_for_method_calls,
+        reason = "higher-ranked lifetime"
+    )]
+    let line = lua
+        .inspect_stack(1, |d| d.current_line())
+        .flatten()
+        .and_then(|l| u32::try_from(l).ok());
+    let refuse = |message: String| mlua::Error::external(OnError { message, line });
+    let mut args = args.into_iter();
+    let (event, second, third) = (args.next(), args.next(), args.next());
+    let name = match event {
+        Some(Value::String(s)) => s.to_string_lossy(),
+        _ => {
+            return Err(refuse(format!(
+                "t.on needs an event name first (one of {}): t.on(event, [{{filter = \"...\"}},] function)",
+                event_names()
+            )));
+        }
+    };
+    let Some(event) = HookEvent::parse(&name) else {
+        let hint = nearest(&name, HookEvent::ALL.map(HookEvent::as_str))
+            .map_or_else(String::new, |n| format!(" Did you mean `{n}`?"));
+        return Err(refuse(format!(
+            "t.on: unknown event `{name}`.{hint} Valid events are: {}",
+            event_names()
+        )));
+    };
+    let (options, function) = match (second, third) {
+        (Some(Value::Function(f)), None | Some(Value::Nil)) => (None, f),
+        (Some(Value::Table(o)), Some(Value::Function(f))) => (Some(o), f),
+        _ => {
+            return Err(refuse(format!(
+                "t.on(\"{name}\") needs a function, after an optional options table: t.on(\"{name}\", [{{filter = \"...\"}},] function(flow) ... end)"
+            )));
+        }
+    };
+    let filter = match options {
+        Some(o) => filter_option(&name, &o).map_err(refuse)?,
+        None => None,
+    };
+    if filter.is_some() && matches!(event, HookEvent::Start | HookEvent::Stop) {
+        return Err(refuse(format!(
+            "t.on(\"{name}\"): the {name} hook has no flow, so it takes no filter"
+        )));
+    }
+    let compiled = match &filter {
+        Some(text) => Some(compile(&name, text).map_err(refuse)?),
+        None => None,
+    };
+    let Some(mut collector) = lua.app_data_mut::<Collector>() else {
+        return Err(mlua::Error::runtime(NOT_LOADING));
+    };
+    let keep = match collector.role {
+        Role::Hook => true,
+        Role::Check => matches!(event, HookEvent::Start | HookEvent::Stop),
+        Role::Lint => false,
+    };
+    let Some(loading) = collector.loading.as_mut() else {
+        drop(collector);
+        return Err(mlua::Error::runtime(NOT_LOADING));
+    };
+    loading.hooks.push(Collected {
+        reg: HookReg {
+            event,
+            filter,
+            line,
+        },
+        filter: compiled,
+        function: keep.then_some(function),
+    });
+    drop(collector);
+    Ok(())
+}
+
+/// What `t.on` raises outside a script's top level (inside a hook, say).
+const NOT_LOADING: &str = "t.on can only be called while a script loads (at its top level)";
+
+/// The `filter` of an options table; unknown keys are refused.
+fn filter_option(event: &str, options: &Table) -> Result<Option<String>, String> {
+    let mut filter = None;
+    for pair in options.pairs::<Value, Value>() {
+        let (key, value) = pair.map_err(|e| e.to_string())?;
+        let key = match key {
+            Value::String(s) => s.to_string_lossy(),
+            other => {
+                return Err(format!(
+                    "t.on(\"{event}\"): option keys are names ({}), not {}",
+                    OPTIONS.join(", "),
+                    other.type_name()
+                ));
+            }
+        };
+        match (key.as_str(), value) {
+            ("filter", Value::String(s)) => filter = Some(s.to_string_lossy()),
+            ("filter", other) => {
+                return Err(format!(
+                    "t.on(\"{event}\"): `filter` must be a string, not {}",
+                    other.type_name()
+                ));
+            }
+            (other, _) => {
+                let hint = nearest(other, OPTIONS.iter().copied())
+                    .map_or_else(String::new, |n| format!(" Did you mean `{n}`?"));
+                return Err(format!(
+                    "t.on(\"{event}\"): unknown option `{other}`.{hint} Options are: {}",
+                    OPTIONS.join(", ")
+                ));
+            }
+        }
+    }
+    Ok(filter)
+}
+
+/// Compiles a hook's filter, or the filter's own error: the message, the
+/// filter line with a caret under the token, and the help line (which
+/// names the nearest field).
+fn compile(event: &str, text: &str) -> Result<Matcher, String> {
+    teapot_core::filter::parse(text)
+        .map(|f| f.matcher())
+        .map_err(|e| {
+            format!(
+                "t.on(\"{event}\"): bad filter: {}",
+                e.render(text).trim_end().trim_start_matches("error: ")
+            )
+        })
+}
+
+/// A Lua error from a script's top level as a load failure of `script`:
+/// a `t.on` refusal at its call's line, a syntax error as
+/// [`ErrorKind::Syntax`], anything else as [`ErrorKind::Load`].
+#[must_use]
+pub fn load_error(script: &str, error: &mlua::Error) -> ScriptError {
+    if let Some(on) = error.downcast_ref::<OnError>() {
+        let e = ScriptError::new(script, ErrorKind::Load, on.message.clone());
+        return match on.line {
+            Some(line) => e.at_line(line),
+            None => e,
+        };
+    }
+    let mut e = script_error(script, error);
+    if e.kind != ErrorKind::Syntax {
+        e.kind = ErrorKind::Load;
+    }
+    e
+}
+
+/// A compiled hook in the [`HookTable`].
+#[derive(Debug, Clone)]
+struct TableHook {
+    at: HookRef,
+    event: HookEvent,
+    filter: Option<Matcher>,
+}
+
+/// The hooks of a loaded set with their compiled filters, for the engine:
+/// owned Rust data, no Lua value, shareable across async workers.
+///
+/// The engine asks [`HookTable::plan`] before every hook call: `None` means
+/// no hook matched and nothing is sent to the hook thread.
+#[derive(Debug)]
+pub struct HookTable {
+    generation: Generation,
+    hooks: Vec<TableHook>,
+    /// Plans made (calls the engine was told to send).
+    handoffs: AtomicU64,
+    /// Calls the hook thread ran, shared with the [`ScriptDispatch`].
+    runs: Arc<AtomicU64>,
+}
+
+/// A hook call the engine should send: the fields of the engine's
+/// `HookRequest` (`engine/lua/call.rs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookPlan {
+    /// The set the hooks were matched in.
+    pub generation: Generation,
+    /// Which event.
+    pub event: HookEvent,
+    /// The hooks whose filter matched, in load order (never empty).
+    pub hooks: Vec<HookRef>,
+    /// The flow; `None` for `start` and `stop`.
+    pub flow: Option<Box<FlowSnapshot>>,
+}
+
+impl HookTable {
+    /// A table with no hooks: every plan is `None`.
+    #[must_use]
+    pub fn empty(generation: Generation) -> Self {
+        Self {
+            generation,
+            hooks: Vec::new(),
+            handoffs: AtomicU64::new(0),
+            runs: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// The set this table was built from.
+    #[must_use]
+    pub const fn generation(&self) -> Generation {
+        self.generation
+    }
+
+    /// The number of hooks, all events.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.hooks.len()
+    }
+
+    /// True when no script registered a hook.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.hooks.is_empty()
+    }
+
+    /// True when some hook is registered for `event`, whatever its filter:
+    /// when false, the engine need not even build a snapshot.
+    #[must_use]
+    pub fn wants(&self, event: HookEvent) -> bool {
+        self.hooks.iter().any(|h| h.event == event)
+    }
+
+    /// The hooks of `event` whose filter matches `flow`, in load order.
+    /// With no flow (`start`, `stop`), every hook of the event.
+    ///
+    /// Filters see the snapshot: `in:scope` is [`FlowSnapshot::in_scope`],
+    /// body terms read the snapshot's decoded bodies (a body not read,
+    /// streamed or too large is unavailable, so a body term is false), the
+    /// rest is the flow record as in `flows list`.
+    #[must_use]
+    pub fn matching(&self, event: HookEvent, flow: Option<&FlowSnapshot>) -> Vec<HookRef> {
+        let mut scratch = Scratch::new();
+        self.hooks
+            .iter()
+            .filter(|h| h.event == event)
+            .filter(|h| match (&h.filter, flow) {
+                (None, _) => true,
+                (Some(m), Some(snap)) => {
+                    m.matches_with(&mut scratch, &snap.flow, &SnapshotContext { snap })
+                }
+                (Some(_), None) => false,
+            })
+            .map(|h| h.at)
+            .collect()
+    }
+
+    /// The call to send for `event` on `flow`, or `None` when no hook
+    /// matches: then the engine sends nothing and the flow goes on
+    /// unedited without touching the hook thread.
+    #[must_use]
+    pub fn plan(&self, event: HookEvent, flow: Option<FlowSnapshot>) -> Option<HookPlan> {
+        if !self.wants(event) {
+            return None;
+        }
+        let hooks = self.matching(event, flow.as_ref());
+        if hooks.is_empty() {
+            return None;
+        }
+        self.handoffs.fetch_add(1, Ordering::Relaxed);
+        Some(HookPlan {
+            generation: self.generation,
+            event,
+            hooks,
+            flow: flow.map(Box::new),
+        })
+    }
+
+    /// How many plans this table made: the hand-offs the engine was told to
+    /// send.
+    #[must_use]
+    pub fn handoffs(&self) -> u64 {
+        self.handoffs.load(Ordering::Relaxed)
+    }
+
+    /// How many calls of this set the hook thread ran (counted by its
+    /// [`ScriptDispatch`]).
+    #[must_use]
+    pub fn calls_run(&self) -> u64 {
+        self.runs.load(Ordering::Relaxed)
+    }
+}
+
+/// What filters know beyond the flow record: the snapshot's scope flag and
+/// its decoded bodies.
+struct SnapshotContext<'a> {
+    snap: &'a FlowSnapshot,
+}
+
+impl FlowContext for SnapshotContext<'_> {
+    fn in_scope(&self, _: &Flow) -> bool {
+        self.snap.in_scope
+    }
+
+    fn body_text<'b>(&'b self, _: &'b Flow, side: BodySide, max: usize) -> BodyText<'b> {
+        let state = match side {
+            BodySide::Request => &self.snap.request_body,
+            BodySide::Response => &self.snap.response_body,
+        };
+        match state {
+            BodyState::None => BodyText::Absent,
+            BodyState::Buffered { decoded, .. } if is_binary_body(decoded) => BodyText::Binary,
+            BodyState::Buffered { decoded, .. } => BodyText::Text(String::from_utf8_lossy(
+                decoded.get(..max).unwrap_or(decoded),
+            )),
+            BodyState::NotRead | BodyState::Streamed | BodyState::TooLarge => BodyText::Unavailable,
+        }
+    }
+}
+
+/// The production [`Dispatch`]: the loaded scripts' hook functions by
+/// [`HookRef`]. Lives on the hook thread (it holds Lua functions).
+pub struct ScriptDispatch {
+    generation: Generation,
+    /// Script names, by `HookRef::script`.
+    scripts: Vec<String>,
+    /// Functions, by `HookRef::script` then `HookRef::hook`.
+    functions: Vec<Vec<Option<Function>>>,
+    runs: Arc<AtomicU64>,
+}
+
+impl fmt::Debug for ScriptDispatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScriptDispatch")
+            .field("generation", &self.generation)
+            .field("scripts", &self.scripts)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ScriptDispatch {
+    fn function(&self, at: HookRef) -> Option<(&str, &Function)> {
+        let script = usize::try_from(at.script).ok()?;
+        let hook = usize::try_from(at.hook).ok()?;
+        let f = self.functions.get(script)?.get(hook)?.as_ref()?;
+        Some((self.scripts.get(script)?.as_str(), f))
+    }
+}
+
+impl Dispatch for ScriptDispatch {
+    fn run(&mut self, lua: &Lua, call: &HookCall) -> Result<FlowChange, Box<HookFailure>> {
+        self.runs.fetch_add(1, Ordering::Relaxed);
+        if call.generation != self.generation {
+            // A call matched against another set (rule 9): run nothing.
+            tracing::debug!(op = %call.op, ?call.generation, "a hook call for another script set; dropped");
+            return Ok(FlowChange::default());
+        }
+        let first = call
+            .hooks
+            .first()
+            .and_then(|&at| self.function(at))
+            .map_or(HOST_SCRIPT, |(s, _)| s);
+        // One flow object for the whole call: each hook sees the edits of the
+        // ones before it (they are recorded on the object, bn-1plx).
+        let flow: Option<AnyUserData> = match &call.flow {
+            Some(snap) => Some(
+                flow_object(lua, (**snap).clone())
+                    .map_err(|cause| Box::new(HookFailure::new(first, cause)))?,
+            ),
+            None => None,
+        };
+        for &at in &call.hooks {
+            let Some((script, function)) = self.function(at) else {
+                tracing::warn!(op = %call.op, ?at, "a hook call names a hook this set does not have");
+                continue;
+            };
+            // bn-2nel: what `start`, `stop`, `flow_error` and `tls_connect`
+            // hooks are passed besides (or instead of) the flow.
+            let ran = flow.as_ref().map_or_else(
+                || function.call::<()>(()),
+                |object| function.call::<()>(object.clone()),
+            );
+            if let Err(cause) = ran {
+                return Err(Box::new(HookFailure {
+                    script: script.to_owned(),
+                    cause,
+                    // bn-1plx: the edits the hooks before this one made.
+                    partial: FlowChange::default(),
+                }));
+            }
+        }
+        // bn-1plx: the change the hooks' edits made, read from `flow`.
+        drop(flow);
+        Ok(FlowChange::default())
+    }
+}
+
+/// Builds the engine's table and the hook thread's dispatcher from the
+/// collected hooks of a set, in load order (`HookRef::script` is the index
+/// in `scripts`, `HookRef::hook` the index in that script's hooks).
+#[must_use]
+pub fn assemble(generation: Generation, scripts: Vec<ScriptHooks>) -> (HookTable, ScriptDispatch) {
+    let runs = Arc::new(AtomicU64::new(0));
+    let mut table = Vec::new();
+    let mut names = Vec::with_capacity(scripts.len());
+    let mut functions = Vec::with_capacity(scripts.len());
+    for (script, hooks) in (0_u32..).zip(scripts) {
+        let mut fns = Vec::with_capacity(hooks.hooks.len());
+        for (hook, collected) in (0_u32..).zip(hooks.hooks) {
+            table.push(TableHook {
+                at: HookRef { script, hook },
+                event: collected.reg.event,
+                filter: collected.filter,
+            });
+            fns.push(collected.function);
+        }
+        names.push(hooks.name);
+        functions.push(fns);
+    }
+    (
+        HookTable {
+            generation,
+            hooks: table,
+            handoffs: AtomicU64::new(0),
+            runs: Arc::clone(&runs),
+        },
+        ScriptDispatch {
+            generation,
+            scripts: names,
+            functions,
+            runs,
+        },
+    )
+}
+
+/// One script to load: its name and its source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptText {
+    /// The script's name (errors, `HookFailure::script`).
+    pub name: String,
+    /// The Lua source.
+    pub source: String,
+}
+
+impl ScriptText {
+    /// A script called `name` with `source`.
+    #[must_use]
+    pub fn new(name: impl Into<String>, source: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            source: source.into(),
+        }
+    }
+}
+
+/// A set loaded into the hook state by [`load_scripts`].
+#[derive(Debug)]
+pub struct Loaded {
+    /// The engine's side: compiled filters, by event.
+    pub table: HookTable,
+    /// The hook thread's side.
+    pub dispatch: ScriptDispatch,
+    /// Each script's registrations, in load order.
+    pub registrations: Vec<Registrations>,
+}
+
+/// Loads `scripts` into the hook state `lua`, in order, in one shared
+/// environment (`require("teapot")` gives `t`), and builds the table and
+/// dispatcher of their hooks.
+///
+/// The minimal loader until bn-3vtc's (which gives each file its own
+/// `_ENV` and loads both states).
+///
+/// # Errors
+///
+/// The first script whose top level fails: a bad event name or filter
+/// ([`ErrorKind::Load`], at the line of its `t.on`), a syntax error, or any
+/// other error its top level raised.
+pub fn load_scripts(
+    lua: &Lua,
+    generation: Generation,
+    scripts: &[ScriptText],
+) -> Result<Loaded, ScriptError> {
+    let host = |e: mlua::Error| script_error(HOST_SCRIPT, &e);
+    let t = crate::api::module(lua, Role::Hook).map_err(host)?;
+    let package: Table = lua.globals().get("package").map_err(host)?;
+    let loaded: Table = package.get("loaded").map_err(host)?;
+    loaded.set("teapot", t).map_err(host)?;
+    let mut collected = Vec::with_capacity(scripts.len());
+    for script in scripts {
+        begin(lua, &script.name);
+        let ran = lua
+            .load(script.source.as_str())
+            .set_name(format!("={}", script.name))
+            .exec();
+        let hooks = finish(lua);
+        ran.map_err(|e| load_error(&script.name, &e))?;
+        collected.push(hooks.unwrap_or_else(|| ScriptHooks {
+            name: script.name.clone(),
+            hooks: Vec::new(),
+        }));
+    }
+    let registrations = collected.iter().map(ScriptHooks::registrations).collect();
+    let (table, dispatch) = assemble(generation, collected);
+    Ok(Loaded {
+        table,
+        dispatch,
+        registrations,
+    })
+}
+
+/// A [`Setup`] that loads `scripts` ([`load_scripts`]) on the hook thread.
+///
+/// The receiver gets the set's [`HookTable`] once the start succeeded; a
+/// load error fails [`crate::hook::HookHost::start`] with the script, line
+/// and message.
+pub fn setup(
+    generation: Generation,
+    scripts: Vec<ScriptText>,
+) -> (Setup, mpsc::Receiver<Arc<HookTable>>) {
+    let (tx, rx) = mpsc::channel();
+    let setup: Setup = Box::new(move |lua| {
+        let loaded = load_scripts(lua, generation, &scripts).map_err(mlua::Error::external)?;
+        let _ = tx.send(Arc::new(loaded.table));
+        Ok(Box::new(loaded.dispatch))
+    });
+    (setup, rx)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use teapot_core::flow::connection::Scheme;
+    use teapot_core::flow::{
+        Annotations, ConnectionFacts, Destination, FlowId, FlowState, Headers, HttpVersion, Origin,
+        Provenance, Request, RequestLine, Response, StatusLine, Timing, WireBytes,
+    };
+
+    use super::*;
+    use crate::Limits;
+    use crate::handoff::{HookOutcome, HookReply, OpId};
+    use crate::hook::{HookHost, StartError};
+
+    /// Only a hang guard (WORKER rule 11).
+    const HANG_GUARD: Duration = Duration::from_secs(30);
+
+    fn timing() -> Timing {
+        serde_json::from_str(
+            r#"{"start":"2026-11-20T10:00:00Z","headers_done":null,"body_done":null}"#,
+        )
+        .expect("timing")
+    }
+
+    fn snapshot(method: &str, host: &str, path: &str, status: Option<u16>) -> FlowSnapshot {
+        let headers: Headers = std::iter::once(("Host", host)).collect();
+        let request = Request {
+            line: Some(RequestLine {
+                method: method.into(),
+                target: path.into(),
+                version: HttpVersion::Http11,
+            }),
+            headers,
+            body: None,
+            trailers: None,
+            raw_head: WireBytes::default(),
+            anomalies: vec![],
+            timing: timing(),
+        };
+        let response = status.map(|status| Response {
+            line: Some(StatusLine {
+                version: HttpVersion::Http11,
+                status,
+                reason: "x".into(),
+            }),
+            headers: std::iter::once(("Content-Type", "application/json")).collect(),
+            body: None,
+            trailers: None,
+            raw_head: WireBytes::default(),
+            anomalies: vec![],
+            timing: timing(),
+        });
+        FlowSnapshot {
+            flow: Flow {
+                id: FlowId(1),
+                state: FlowState::Complete,
+                origin: Origin::Proxy,
+                parent: None,
+                provenance: Provenance::Relayed,
+                destination: Some(Destination {
+                    scheme: Scheme::Https,
+                    host: host.to_owned(),
+                    port: 443,
+                }),
+                connection: ConnectionFacts::default(),
+                request,
+                request_sent: None,
+                response,
+                response_sent: None,
+                tunnel: None,
+                websocket: None,
+                error: None,
+                annotations: Annotations::default(),
+            },
+            request_body: BodyState::None,
+            response_body: BodyState::Buffered {
+                decoded: br#"{"debug":true}"#.to_vec(),
+                raw: None,
+            },
+            in_scope: true,
+        }
+    }
+
+    fn load(scripts: &[(&str, &str)]) -> (Lua, Result<Loaded, ScriptError>) {
+        let lua = Lua::new();
+        let scripts: Vec<ScriptText> = scripts
+            .iter()
+            .map(|(n, s)| ScriptText::new(*n, *s))
+            .collect();
+        let loaded = load_scripts(&lua, Generation(1), &scripts);
+        (lua, loaded)
+    }
+
+    fn call_of(plan: HookPlan) -> HookCall {
+        HookCall {
+            op: OpId(1),
+            generation: plan.generation,
+            event: plan.event,
+            hooks: plan.hooks,
+            flow: plan.flow,
+            reply: Box::new(|_| {}),
+        }
+    }
+
+    #[test]
+    fn a_bad_filter_fails_the_load_with_the_filters_own_error() {
+        let source = "local t = require('teapot')\n\nt.on('request', { filter = 'method:post hots:example.com' }, function(flow) end)\n";
+        let (_lua, loaded) = load(&[("orders", source)]);
+        let err = loaded.expect_err("bad filter");
+        assert_eq!(err.script, "orders");
+        assert_eq!(err.kind, ErrorKind::Load);
+        assert_eq!(err.line, Some(3), "the line of the t.on call");
+        // The filter's own error: the message, the token under a caret, the
+        // nearest field.
+        assert!(err.message.contains("bad filter"), "{}", err.message);
+        assert!(
+            err.message.contains("unknown field `hots`"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message
+                .contains("1 | method:post hots:example.com\n  |             ^^^^"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains("did you mean `host`?"),
+            "{}",
+            err.message
+        );
+        // And a bad value of a known field.
+        let (_lua, loaded) = load(&[(
+            "s",
+            "require('teapot').on('response', { filter = 'status:abc' }, function() end)",
+        )]);
+        let err = loaded.expect_err("bad value");
+        assert!(err.message.contains("`abc`"), "{}", err.message);
+        assert_eq!(err.line, Some(1));
+    }
+
+    #[test]
+    fn the_load_error_fails_the_host_start_with_script_line_and_message() {
+        let (setup, tables) = setup(
+            Generation(1),
+            vec![ScriptText::new(
+                "orders",
+                "local t = require('teapot')\nt.on('request', { filter = 'hots:x' }, function() end)",
+            )],
+        );
+        let err = HookHost::start(&Limits::default(), setup).expect_err("load fails");
+        let StartError::Setup(message) = err else {
+            panic!("{err}");
+        };
+        assert!(message.starts_with("orders:2: "), "{message}");
+        assert!(message.contains("did you mean `host`?"), "{message}");
+        assert!(tables.try_recv().is_err(), "no table for a failed load");
+    }
+
+    #[test]
+    fn an_unknown_event_fails_the_load_and_lists_the_valid_names() {
+        let (_lua, loaded) = load(&[(
+            "typo",
+            "local t = require('teapot')\nt.on('reqeust', function(flow) end)",
+        )]);
+        let err = loaded.expect_err("unknown event");
+        assert_eq!((err.kind, err.line), (ErrorKind::Load, Some(2)));
+        assert!(
+            err.message.contains("unknown event `reqeust`"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains("Did you mean `request`?"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains(
+                "request_headers, request, response_headers, response, websocket_message, flow_error, tls_connect, start, stop"
+            ),
+            "{}",
+            err.message
+        );
+        // Every listed name is accepted, including those later bones deliver.
+        let all = HookEvent::ALL
+            .map(|e| format!("t.on('{e}', function() end)"))
+            .join("\n");
+        let (_lua, loaded) = load(&[("all", &format!("local t = require('teapot')\n{all}"))]);
+        let loaded = loaded.expect("every event loads");
+        assert_eq!(loaded.table.len(), HookEvent::ALL.len());
+        let events: Vec<HookEvent> = loaded.registrations[0]
+            .hooks
+            .iter()
+            .map(|h| h.event)
+            .collect();
+        assert_eq!(events, HookEvent::ALL);
+    }
+
+    #[test]
+    fn bad_arguments_fail_the_load() {
+        for (source, wants) in [
+            ("t.on(42, function() end)", "needs an event name"),
+            ("t.on('request')", "needs a function"),
+            ("t.on('request', { filter = 'x' })", "needs a function"),
+            (
+                "t.on('request', { filtr = 'x' }, function() end)",
+                "Did you mean `filter`?",
+            ),
+            (
+                "t.on('request', { filter = 3 }, function() end)",
+                "must be a string",
+            ),
+            (
+                "t.on('start', { filter = 'x' }, function() end)",
+                "takes no filter",
+            ),
+        ] {
+            let (_lua, loaded) = load(&[("s", &format!("local t = require('teapot')\n{source}"))]);
+            let err = loaded.expect_err(source);
+            assert_eq!((err.kind, err.line), (ErrorKind::Load, Some(2)), "{source}");
+            assert!(err.message.contains(wants), "{source}: {}", err.message);
+        }
+    }
+
+    #[test]
+    fn t_on_outside_a_load_raises() {
+        let (lua, loaded) = load(&[(
+            "late",
+            "local t = require('teapot')\nt.on('request', function() t.on('response', function() end) end)",
+        )]);
+        let mut loaded = loaded.expect("loads");
+        let plan = loaded
+            .table
+            .plan(
+                HookEvent::Request,
+                Some(snapshot("GET", "a.test", "/", None)),
+            )
+            .expect("matches");
+        let failure = loaded
+            .dispatch
+            .run(&lua, &call_of(plan))
+            .expect_err("t.on in a hook raises");
+        assert_eq!(failure.script, "late");
+        assert!(
+            failure.cause.to_string().contains(NOT_LOADING),
+            "{}",
+            failure.cause
+        );
+    }
+
+    #[test]
+    fn filters_are_evaluated_in_rust_on_the_snapshot() {
+        let source = r#"
+            local t = require("teapot")
+            t.on("request", { filter = "in:scope method:post" }, function() end)
+            t.on("response", { filter = "type:json body:debug" }, function() end)
+            t.on("request", function() end)
+            t.on("start", function() end)
+        "#;
+        let (_lua, loaded) = load(&[("a", source)]);
+        let table = loaded.expect("loads").table;
+        let post = snapshot("POST", "a.test", "/v1", Some(200));
+        let get = snapshot("GET", "a.test", "/v1", Some(200));
+        let at = |hook| HookRef { script: 0, hook };
+        assert_eq!(
+            table.matching(HookEvent::Request, Some(&post)),
+            [at(0), at(2)]
+        );
+        assert_eq!(table.matching(HookEvent::Request, Some(&get)), [at(2)]);
+        let mut out = post.clone();
+        out.in_scope = false;
+        assert_eq!(table.matching(HookEvent::Request, Some(&out)), [at(2)]);
+        assert_eq!(table.matching(HookEvent::Response, Some(&post)), [at(1)]);
+        let mut streamed = post;
+        streamed.response_body = BodyState::Streamed;
+        assert_eq!(table.matching(HookEvent::Response, Some(&streamed)), []);
+        assert_eq!(table.matching(HookEvent::Start, None), [at(3)]);
+        assert!(!table.wants(HookEvent::Stop));
+        assert!(table.plan(HookEvent::Stop, None).is_none());
+    }
+
+    #[test]
+    fn a_flow_that_matches_no_hook_causes_zero_handoffs() {
+        let source = r#"
+            local t = require("teapot")
+            t.on("request", { filter = "host:api.example.com method:post" }, function(flow) end)
+        "#;
+        let (setup, tables) = setup(Generation(1), vec![ScriptText::new("api", source)]);
+        let host = HookHost::start(&Limits::default(), setup).expect("start");
+        let table = tables.recv_timeout(HANG_GUARD).expect("table");
+        // The engine's side of a call, as the stage does it: plan, and send
+        // only a plan.
+        let send = |snap: FlowSnapshot, event: HookEvent| -> Option<HookReply> {
+            let plan = table.plan(event, Some(snap))?;
+            let (tx, rx) = mpsc::channel();
+            let call = HookCall {
+                reply: Box::new(move |r| {
+                    let _ = tx.send(r);
+                }),
+                ..call_of(plan)
+            };
+            host.try_call(call).expect("queued");
+            Some(rx.recv_timeout(HANG_GUARD).expect("answered"))
+        };
+        for i in 0..1_000 {
+            let host_name = if i % 2 == 0 {
+                "other.test"
+            } else {
+                "api.example.com"
+            };
+            let method = if i % 2 == 0 { "POST" } else { "GET" };
+            assert!(send(snapshot(method, host_name, "/", None), HookEvent::Request).is_none());
+            // No hook for this event at all.
+            assert!(
+                send(
+                    snapshot("POST", "api.example.com", "/", Some(200)),
+                    HookEvent::Response
+                )
+                .is_none()
+            );
+        }
+        assert_eq!(table.handoffs(), 0);
+        assert_eq!(table.calls_run(), 0, "nothing reached the hook thread");
+        // A matching flow crosses exactly once.
+        let reply = send(
+            snapshot("POST", "api.example.com", "/", None),
+            HookEvent::Request,
+        )
+        .expect("matches");
+        assert_eq!(reply.outcome, HookOutcome::Done(FlowChange::default()));
+        assert_eq!((table.handoffs(), table.calls_run()), (1, 1));
+        drop(host);
+    }
+
+    #[test]
+    fn several_hooks_on_one_event_run_in_load_order_on_one_flow_object() {
+        // Two scripts; the first registers two request hooks around a
+        // response hook. Each hook records its name and checks that it got
+        // the very object the previous hook got (the edits are recorded on
+        // that object, bn-1plx).
+        let first = r#"
+            local t = require("teapot")
+            order, seen = {}, nil
+            local function visit(name)
+              return function(flow)
+                if seen ~= nil then assert(rawequal(seen, flow), name .. " got a new object") end
+                seen = flow
+                order[#order + 1] = name .. ":" .. flow.request.method
+              end
+            end
+            t.on("request", visit("a1"))
+            t.on("response", visit("never"))
+            t.on("request", { filter = "method:post" }, visit("a2"))
+            visit_b = visit
+        "#;
+        let second = r#"
+            local t = require("teapot")
+            t.on("request", { filter = "host:a.test" }, visit_b("b1"))
+            t.on("request", { filter = "host:nope.test" }, visit_b("b2"))
+        "#;
+        let (lua, loaded) = load(&[("a", first), ("b", second)]);
+        let mut loaded = loaded.expect("loads");
+        let plan = loaded
+            .table
+            .plan(
+                HookEvent::Request,
+                Some(snapshot("POST", "a.test", "/", None)),
+            )
+            .expect("matches");
+        assert_eq!(
+            plan.hooks,
+            [
+                HookRef { script: 0, hook: 0 },
+                HookRef { script: 0, hook: 2 },
+                HookRef { script: 1, hook: 0 },
+            ]
+        );
+        loaded.dispatch.run(&lua, &call_of(plan)).expect("runs");
+        let order: Vec<String> = lua.load("return order").eval().expect("order");
+        assert_eq!(order, ["a1:POST", "a2:POST", "b1:POST"]);
+    }
+
+    #[test]
+    fn a_failing_hook_names_its_script_and_stops_the_rest() {
+        let (lua, loaded) = load(&[
+            (
+                "a",
+                "local t = require('teapot')\nran = {}\nt.on('request', function() ran[#ran+1] = 'a' end)",
+            ),
+            (
+                "b",
+                "local t = require('teapot')\nt.on('request', function()\n  error('boom')\nend)",
+            ),
+            (
+                "c",
+                "local t = require('teapot')\nt.on('request', function() ran[#ran+1] = 'c' end)",
+            ),
+        ]);
+        let mut loaded = loaded.expect("loads");
+        let plan = loaded
+            .table
+            .plan(
+                HookEvent::Request,
+                Some(snapshot("GET", "a.test", "/", None)),
+            )
+            .expect("matches");
+        let failure = loaded
+            .dispatch
+            .run(&lua, &call_of(plan))
+            .expect_err("b fails");
+        let error = script_error(&failure.script, &failure.cause);
+        assert_eq!((error.script.as_str(), error.line), ("b", Some(3)));
+        let ran: Vec<String> = lua.load("return ran").eval().expect("ran");
+        assert_eq!(ran, ["a"]);
+    }
+
+    #[test]
+    fn registrations_are_recorded_per_role() {
+        for role in [Role::Hook, Role::Check, Role::Lint] {
+            let lua = Lua::new();
+            let t = crate::api::module(&lua, role).expect("module");
+            lua.globals().set("t", t).expect("t");
+            begin(&lua, "s");
+            lua.load("t.on('request', { filter = 'host:x' }, function() end)\nt.on('start', function() end)")
+                .exec()
+                .expect("loads");
+            let hooks = finish(&lua).expect("collected");
+            assert_eq!(hooks.name, "s");
+            let regs = hooks.registrations().hooks;
+            assert_eq!(
+                regs,
+                [
+                    HookReg {
+                        event: HookEvent::Request,
+                        filter: Some("host:x".to_owned()),
+                        line: Some(1)
+                    },
+                    HookReg {
+                        event: HookEvent::Start,
+                        filter: None,
+                        line: Some(2)
+                    },
+                ]
+            );
+            let callable: Vec<bool> = hooks.hooks.iter().map(|h| h.function.is_some()).collect();
+            let wants = match role {
+                Role::Hook => [true, true],
+                Role::Check => [false, true],
+                Role::Lint => [false, false],
+            };
+            assert_eq!(callable, wants, "{role:?}");
+            assert!(finish(&lua).is_none());
+        }
+    }
+
+    #[test]
+    fn the_table_is_shareable_and_has_a_reference_row() {
+        const fn shareable<T: Send + Sync>() {}
+        shareable::<HookTable>();
+        assert!(
+            crate::api::reference::REFERENCE
+                .iter()
+                .any(|e| e.name == "t.on")
+        );
+    }
+}
