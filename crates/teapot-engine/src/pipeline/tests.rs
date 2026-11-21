@@ -1519,3 +1519,34 @@ proptest! {
         check_run(&actions, |i| calls_at[i]);
     }
 }
+
+/// bn-1d7b (M4): the classify slot (challenge tags, bn-175c) runs first on
+/// responses, so rules, Lua hooks, intercept and session learning see its
+/// tags, and last (a no-op) on requests; the M2 and M3 order is unchanged.
+#[test]
+fn classify_runs_first_on_responses_and_last_on_requests() {
+    struct Named(&'static str);
+    impl Stage for Named {
+        fn name(&self) -> &str {
+            self.0
+        }
+    }
+    let stage = |slot, name| (slot, Arc::new(Named(name)) as Arc<dyn Stage>);
+    let stages = Stages::new(vec![
+        stage(StageSlot::Session, "session"),
+        stage(StageSlot::Intercept, "intercept"),
+        stage(StageSlot::Classify, "classify"),
+        stage(StageSlot::Lua, "lua"),
+        stage(StageSlot::Rules, "rules"),
+    ]);
+    let request: Vec<&str> = stages.request_order().map(Stage::name).collect();
+    assert_eq!(
+        request,
+        ["session", "rules", "lua", "intercept", "classify"]
+    );
+    let response: Vec<&str> = stages.response_order().map(Stage::name).collect();
+    assert_eq!(
+        response,
+        ["classify", "rules", "lua", "intercept", "session"]
+    );
+}

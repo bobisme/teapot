@@ -96,6 +96,10 @@ pub const INTERCEPT: &str = "intercept";
 // bn-1904: the Scripts view.
 /// The Scripts view (bn-1904).
 pub const SCRIPTS: &str = "scripts";
+// M4 (notes/m4-layout.md): each view bone adds its context under its slot.
+// bn-1ygk: the Sitemap view (`SITEMAP`).
+
+// bn-1upj: the Sessions view (`SESSIONS`).
 
 /// What an action does.
 #[derive(Debug, Clone, Copy)]
@@ -646,6 +650,13 @@ pub const ACTIONS: &[ActionDef] = &[
     )
     .hint("offer")
     .help("Take in the scope suggestions a worker read"),
+    // M4 (notes/m4-layout.md): each bone adds its lines directly under its own slot.
+    // bn-1ygk: Sitemap view (show it, move, expand, filter Flows by the node).
+
+    // bn-1upj: Sessions view (check, compare, macros run, use; the matrix cell's diff).
+
+    // bn-31vi: the jobs count opens `crawl status`; the editor's session selector.
+
     // bn-1cq: quit behaviour.
     // bn-s1oc: a paused flow is a row of the table; Enter edits it. Last, so
     // a narrow footer drops it first.

@@ -7,6 +7,8 @@ pub mod dial;
 pub mod egress;
 pub mod gate_hook;
 pub mod pool;
+// bn-24i0 (M4, notes/m4-layout.md): upstream proxy mode's dial.
+pub mod proxy;
 pub mod resolve;
 pub mod system_resolver;
 pub mod tcp_dial;

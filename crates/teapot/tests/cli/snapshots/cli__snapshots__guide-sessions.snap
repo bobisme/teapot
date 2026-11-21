@@ -1,0 +1,8 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: text
+---
+Test a login form
+
+1. Log in once in a browser through the proxy, then find the login request
+   teapot flows list 'method:post'

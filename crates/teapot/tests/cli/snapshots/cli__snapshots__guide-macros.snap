@@ -1,0 +1,8 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: text
+---
+Record and replay a multi-step action
+
+1. The requests of the action, as captured
+   teapot flows list 'host:app.example.test'

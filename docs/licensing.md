@@ -31,6 +31,21 @@ older copy of that notice (1994-2017) after its own, so `about.hbs` prints the
 Lua 5.4.9 notice itself in section 3. On a bump of `mlua` or `lua-src`, check
 the Lua version that `lua54` selects and update section 3 to its `lua.h`.
 
+## HTML parsing (M4)
+
+teapot-core parses captured HTML with `scraper` 0.29 (ISC), which builds on
+`html5ever`, `markup5ever`, `tendril` and `web_atoms` (MIT OR Apache-2.0), and
+joins crawled links with `url` 2.5 (MIT OR Apache-2.0); plan 5.3, bn-1d7b.
+`scraper`'s CSS selector half is Servo's `selectors`, `cssparser`,
+`cssparser-macros` and `dtoa-short`, which are MPL-2.0. MPL-2.0 is a
+file-level copyleft: it covers those crates' own files (changes to them must be
+published under MPL-2.0), not teapot's code that links them. teapot uses them
+unmodified from crates.io, where their source stays available, and
+`THIRD-PARTY-NOTICES` carries the MPL-2.0 text under their names. `deny.toml`
+allows MPL-2.0 for those four crates by name only, so any other MPL-2.0 crate
+still fails the check. A version bump of `scraper` that brings another MPL-2.0
+crate needs that crate added there, after the same review.
+
 ## Checks
 
 `cargo deny check` (config: `deny.toml`) fails if any crate has a licence that is

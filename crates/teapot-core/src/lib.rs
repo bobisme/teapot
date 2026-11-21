@@ -7,16 +7,29 @@
 //! Module owners for M1 are listed in `notes/m1-layout.md`. Add code inside the
 //! module your bone owns; do not add modules here unless your bone's row says so.
 
+// M4 (notes/m4-layout.md, bn-1d7b): authz, challenge, cookie, correlate,
+// crawl, discover, html, macros, mode, session, shape; owners in each file.
+pub mod authz;
+pub mod challenge;
 pub mod codec;
 pub mod codec_text;
+pub mod cookie;
+pub mod correlate;
+pub mod crawl;
 pub mod decode;
 pub mod diff;
 pub mod dirs;
+pub mod discover;
 pub mod edit;
 pub mod filter;
 pub mod flow;
+pub mod html;
+pub mod macros;
+pub mod mode;
 pub mod names;
 // bn-272e (M3, notes/m3-layout.md): noise classification.
 pub mod noise;
 pub mod scope;
+pub mod session;
+pub mod shape;
 pub mod sniff;

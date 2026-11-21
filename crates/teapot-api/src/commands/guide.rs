@@ -114,6 +114,12 @@ pub const TOPICS: &[Topic] = &[
                 "Or run one command through it. A flow that a script hook or a rule edited is a request teapot changed, so it is sent only to a destination in scope (the refusal you meet first): `teapot scope suggest` lists what to add",
                 "teapot run -- curl -s https://app.example.test/",
             ),
+            // M4 (notes/m4-layout.md): listener modes, one slot per bone.
+            // bn-ouw4: proxy start --mode (and proxy.mode).
+
+            // bn-arg6: reverse mode.
+
+            // bn-24i0: upstream mode through the pass gate.
             step("Is it healthy", "teapot proxy status --json"),
             step(
                 "After a disk or writer failure, restart capture",
@@ -544,6 +550,96 @@ pub const TOPICS: &[Topic] = &[
                 "The same reference as data: one row per field",
                 "teapot guide lua-api --json",
             ),
+        ],
+    },
+    // M4 (notes/m4-layout.md): five recipes. Each command bone adds its steps
+    // under its own slot; bn-slr6 orders each into one walk, drops the
+    // placeholder first step if the walk no longer needs it, and makes a
+    // test run every step against the testbed.
+    Topic {
+        name: "sessions",
+        title: "Test a login form",
+        summary: "capture a login as a session, check it, and send requests as it",
+        steps: &[
+            step(
+                "Log in once in a browser through the proxy, then find the login request",
+                "teapot flows list 'method:post'",
+            ),
+            // bn-17hn: sessions capture.
+
+            // bn-4rt6: sessions create|list|show|use|remove.
+
+            // bn-2pcb: sessions check.
+
+            // bn-2ife: --session on flows replay and requests send.
+        ],
+    },
+    Topic {
+        name: "authz",
+        title: "Find IDORs",
+        summary: "replay requests as two sessions and as nobody, then read the matrix",
+        steps: &[
+            step(
+                "The requests to compare: browse as one user first",
+                "teapot flows list 'host:app.example.test'",
+            ),
+            // bn-yur1: authz compare.
+
+            // bn-10kq: authz matrix.
+        ],
+    },
+    Topic {
+        name: "macros",
+        title: "Record and replay a multi-step action",
+        summary: "record a sequence, check what correlation explained, run and verify it",
+        steps: &[
+            step(
+                "The requests of the action, as captured",
+                "teapot flows list 'host:app.example.test'",
+            ),
+            // bn-1752: macros record|stop|create.
+
+            // bn-211n: macros check.
+
+            // bn-2mm2: macros list|show|remove.
+
+            // bn-3v8u: macros run.
+
+            // bn-1ocx: macros verify.
+
+            // bn-wyh7: flows replay --macro NAME --step N.
+        ],
+    },
+    Topic {
+        name: "crawl",
+        title: "Crawl a site",
+        summary: "crawl in scope over HTTP or in a browser, as a session, within a budget",
+        steps: &[
+            step(
+                "A crawl never leaves the scope: put the site in it first",
+                "teapot scope add app.example.test",
+            ),
+            // bn-32p3: crawl start|status|stop (HTTP mode).
+
+            // bn-11yf: crawl start --mode browser.
+
+            // bn-3572: the mode guess.
+
+            // bn-19mi: jobs list|stop.
+        ],
+    },
+    Topic {
+        name: "discovery",
+        title: "What was found: the site map and parameters",
+        summary: "read the endpoints and parameters the proxy and the crawler saw",
+        steps: &[
+            step(
+                "Everything captured for the site, as flows",
+                "teapot flows list 'host:app.example.test'",
+            ),
+            // bn-ybs6: sitemap show.
+
+            // bn-9y70: params list.
         ],
     },
     Topic {

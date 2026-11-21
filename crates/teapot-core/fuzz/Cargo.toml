@@ -75,3 +75,36 @@ path = "fuzz_targets/decode.rs"
 test = false
 doc = false
 bench = false
+
+# M4 (notes/m4-layout.md, bn-1d7b): stubs; each owner fills its target in.
+# bn-4914: HTML links and forms.
+[[bin]]
+name = "html"
+path = "fuzz_targets/html.rs"
+test = false
+doc = false
+bench = false
+
+# bn-2s3i: endpoint shapes.
+[[bin]]
+name = "shape"
+path = "fuzz_targets/shape.rs"
+test = false
+doc = false
+bench = false
+
+# bn-2wyh: correlation.
+[[bin]]
+name = "correlate"
+path = "fuzz_targets/correlate.rs"
+test = false
+doc = false
+bench = false
+
+# bn-1fvj: URL discovery.
+[[bin]]
+name = "discover"
+path = "fuzz_targets/discover.rs"
+test = false
+doc = false
+bench = false

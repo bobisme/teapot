@@ -400,6 +400,8 @@ pub async fn dispatch<S>(conn: &mut Conn<S>, req: &Request) -> io::Result<Next>
 where
     S: Stream,
 {
+    // bn-11nm (M4, notes/m4-layout.md): `/app/...` goes to the routed group
+    // (`endpoints::app::router`) before the exact table.
     let Some(route) = find(&req.path) else {
         return conn
             .respond(req, 404, &[("Content-Type", "text/plain")], b"not found\n")

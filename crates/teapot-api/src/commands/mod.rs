@@ -6,10 +6,16 @@
 //! line per command to [`ALL`], in the block that names its bone, so merges do
 //! not touch the same hunk (layout rule 7).
 
+// M4 (notes/m4-layout.md, bn-1d7b): authz_compare, authz_matrix, crawl, jobs,
+// macros, macros_check, macros_record, macros_run, macros_verify, params,
+// sessions, sessions_capture, sessions_check, sitemap; owners in each file.
+pub mod authz_compare;
+pub mod authz_matrix;
 pub mod browser;
 pub mod ca;
 pub mod clients;
 pub mod config;
+pub mod crawl;
 pub mod debug;
 pub mod decode;
 pub mod doctor;
@@ -22,7 +28,14 @@ pub mod flows_values;
 pub mod guide;
 pub mod hosts;
 pub mod intercept;
+pub mod jobs;
 pub mod lua_eval;
+pub mod macros;
+pub mod macros_check;
+pub mod macros_record;
+pub mod macros_run;
+pub mod macros_verify;
+pub mod params;
 pub mod pass;
 pub mod projects;
 pub mod proxy;
@@ -37,6 +50,10 @@ pub mod scripts;
 pub mod scripts_check;
 pub mod scripts_new;
 pub mod scripts_trust;
+pub mod sessions;
+pub mod sessions_capture;
+pub mod sessions_check;
+pub mod sitemap;
 pub mod stop;
 pub mod version;
 
@@ -167,6 +184,21 @@ pub const ALL: &[Describe] = &[
     CommandInfo::of::<scope_suggest::ScopeSuggest>,
     // bn-6keo: script commands (Lua-defined commands are not here: they live in the engine).
     CommandInfo::of::<script_commands::CommandsList>,
+    // M4 (notes/m4-layout.md): each bone adds its lines directly under its own slot.
+    // bn-19mi: jobs list|stop.
+    // bn-ybs6: sitemap show.
+    // bn-9y70: params list.
+    // bn-4rt6: sessions create|list|show|use|remove.
+    // bn-17hn: sessions capture.
+    // bn-2pcb: sessions check.
+    // bn-yur1: authz compare.
+    // bn-10kq: authz matrix.
+    // bn-2mm2: macros list|show|remove.
+    // bn-1752: macros record|stop|create.
+    // bn-211n: macros check.
+    // bn-3v8u: macros run.
+    // bn-1ocx: macros verify.
+    // bn-32p3: crawl start|status|stop.
 ];
 
 /// The descriptions of every public command.

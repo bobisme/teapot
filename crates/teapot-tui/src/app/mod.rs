@@ -110,6 +110,12 @@ pub struct App {
     pub(crate) noise: crate::views::flows::noise::NoiseHandle,
     // bn-11e7: the scope offer and the hosts dismissed.
     pub(crate) offer: crate::shell::scope_offer::OfferHandle,
+    // M4 (notes/m4-layout.md): one field per bone, under its own slot.
+    // bn-1ygk: the Sitemap view.
+
+    // bn-1upj: the Sessions view.
+
+    // bn-31vi: the default session and the running jobs count for the header.
 }
 
 impl App {
@@ -163,6 +169,12 @@ impl App {
             noise: crate::views::flows::noise::NoiseHandle::default(),
             // bn-11e7.
             offer: crate::shell::scope_offer::OfferHandle::default(),
+            // M4 (notes/m4-layout.md), as in the struct.
+            // bn-1ygk.
+
+            // bn-1upj.
+
+            // bn-31vi.
         }
     }
 
@@ -399,6 +411,13 @@ impl App {
                 let offer = crate::shell::scope_offer::on_tick(self, dt);
                 // bn-1904: read the scripts and their commands now and then.
                 let scripts = crate::views::scripts::on_tick(self, dt);
+                // M4 (notes/m4-layout.md): each bone adds its tick under its
+                // slot and its `Cmd` to the batch below.
+                // bn-1ygk: the Sitemap view (refreshed on Dirty, if not here).
+
+                // bn-1upj: the Sessions view.
+
+                // bn-31vi: the default session and running jobs, now and then.
                 return Cmd::Batch(vec![shell, intercept, noise, offer, scripts]);
             }
 
@@ -505,6 +524,10 @@ impl Model for App {
             crate::views::View::Flows => self.draw_flows(surface, areas.body),
             // bn-1904: the Scripts view.
             crate::views::View::Scripts => self.draw_scripts(surface, areas.body),
+            // M4 (notes/m4-layout.md): one arm per bone, under its own slot.
+            // bn-1ygk: the Sitemap view.
+
+            // bn-1upj: the Sessions view.
         }
         self.shell.draw_toasts(surface, areas.body);
 

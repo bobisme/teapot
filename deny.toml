@@ -89,6 +89,26 @@ allow = ["LicenseRef-MIT-OpenAI-Anthropic-Rider"]
 crate = "ftui-widgets"
 allow = ["LicenseRef-MIT-OpenAI-Anthropic-Rider"]
 
+# MPL-2.0 is allowed for these crates only (M4, bn-1d7b; docs/licensing.md
+# "HTML parsing"): the CSS selector half of `scraper` (plan 5.3), used
+# unmodified. MPL-2.0 is file-level copyleft: it binds changes to these files,
+# not teapot's own code. Any other MPL-2.0 crate still fails.
+[[licenses.exceptions]]
+crate = "cssparser"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "cssparser-macros"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "dtoa-short"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "selectors"
+allow = ["MPL-2.0"]
+
 [advisories]
 # Defaults: fail on vulnerabilities, unmaintained and unsound crates in the
 # dependency tree, and on yanked crates.

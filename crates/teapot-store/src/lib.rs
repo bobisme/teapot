@@ -7,6 +7,9 @@
 
 pub mod annotate;
 pub mod audit;
+// M4 (notes/m4-layout.md, bn-1d7b): authz, jobs, macros, sessions, sitemap;
+// owners in each file.
+pub mod authz;
 pub mod backup;
 pub mod blob;
 pub mod budget;
@@ -17,7 +20,9 @@ pub mod filter_sql;
 pub mod header_blob;
 pub mod import;
 pub mod index;
+pub mod jobs;
 pub mod lock;
+pub mod macros;
 pub mod open;
 pub mod project;
 pub mod query;
@@ -27,5 +32,7 @@ pub mod recovery;
 pub mod schema;
 pub mod script_store;
 pub mod selector;
+pub mod sessions;
+pub mod sitemap;
 pub mod verify;
 pub mod writer;

@@ -437,6 +437,20 @@ pub struct EngineCtx {
     /// The hosts of the last `scope suggest`: a hint for views, read by no gate.
     pub scope_suggest: Arc<crate::scope_suggest::SuggestedHosts>,
     // bn-272e: the noise settings (`crate::noise`), if commands need them.
+    // M4 fields (notes/m4-layout.md), one per bone under its slot.
+    // bn-1woy: the jobs (`crate::jobs`): running jobs, their handles and counters.
+
+    // bn-wef0: the sessions (`crate::sessions`): `SessionSend` and the loaded sessions.
+
+    // bn-17hn: a waiting `sessions capture` (`crate::sessions::capture`).
+
+    // bn-2de1: the site-map follower's handle and backlog (`crate::discovery`).
+
+    // bn-175c: the challenge matcher in force (`crate::challenge`).
+
+    // bn-1752: the macro recording mark (`crate::macros::record`).
+
+    // bn-ouw4: the listener mode (`crate::modes`).
 }
 
 /// The runtime handle the task counts of `proxy status` come from.
@@ -525,6 +539,12 @@ impl EngineCtx {
             .upgrade()
             .and_then(|c| c.index_status())
             .map(|s| s.backlog_flows);
+        // M4 (notes/m4-layout.md): status fields, one slot per bone.
+        // bn-1woy: `pending.active_jobs` and the active jobs (id, kind, counters).
+
+        // bn-2de1: the site-map follower's backlog.
+
+        // bn-1752: the macro being recorded, if any.
         health
     }
 }
@@ -971,6 +991,10 @@ pub fn run(
             .stage(gate.scope().clone())
             .with_intercept(intercept.clone())
             .with_noise(noise_source.clone()),
+        // M4 (notes/m4-layout.md), as in `Installed`.
+        // bn-wef0: the session stage.
+
+        // bn-175c: the challenge tag stage.
     };
     // bn-2nel: the same classifier for the non-stage hooks' flows.
     let noise_events = noise_source;
@@ -981,6 +1005,17 @@ pub fn run(
     // bn-3pqx: the Lua host (started above, before the stages: bn-39op).
     // bn-1wd5: the scope suggestion (`crate::scope_suggest`).
     // bn-272e: the noise classifier (`crate::noise`).
+    // M4 start-up steps (notes/m4-layout.md): one call per bone under its slot.
+    // bn-1woy: mark jobs left `running` as `interrupted` and raise the job
+    // counter (`crate::lua::next_job_id`) above the largest stored id.
+
+    // bn-wef0: load the sessions (`teapot_store::sessions`, `config::sessions`).
+
+    // bn-2de1: start the site-map follower behind the writer (`crate::discovery`).
+
+    // bn-175c: build the challenge matcher from the bundled table and `[challenge]`.
+
+    // bn-ouw4: the listener mode from `--mode` or `proxy.mode` (`crate::modes`).
     let engine_ctx = Arc::new(EngineCtx {
         instance: instance.clone(),
         project_id,
@@ -1033,6 +1068,20 @@ pub fn run(
         // bn-1wd5: the scope suggestion.
         scope_suggest: Arc::default(),
         // bn-272e: the noise settings.
+        // M4 fields (notes/m4-layout.md), as in the struct.
+        // bn-1woy: the jobs.
+
+        // bn-wef0: the sessions.
+
+        // bn-17hn: a waiting `sessions capture`.
+
+        // bn-2de1: the site-map follower.
+
+        // bn-175c: the challenge matcher.
+
+        // bn-1752: the macro recording mark.
+
+        // bn-ouw4: the listener mode.
     });
     // The Lua threads run from here on: a failure now stops them (bn-2rim).
     let registry = match crate::commands::engine_registry(&engine_ctx) {
@@ -1047,6 +1096,13 @@ pub fn run(
     engine_ctx.lua.attach(&engine_ctx);
     // bn-125r: hand `t.cmd` the registry (`crate::lua::ops::cmd`).
     engine_ctx.lua.attach_registry(&registry);
+    // M4 (notes/m4-layout.md): what needs the finished context or registry.
+    // bn-3v8u: hand the macro runner the registry, for `compute` through a
+    // Lua-defined command (`crate::macros::run`).
+
+    // bn-1jao: the scripts' challenge signatures reach the matcher after
+    // each load (`crate::challenge::signatures`).
+
     // bn-6keo: the script commands join the registry's dynamic layer (`crate::lua::commands`).
     // bn-3vtc: the first load of the scripts, once the above are in place (`crate::lua::loader`).
     {
@@ -1083,6 +1139,8 @@ pub fn run(
             crate::tls::verify::InsecurePolicy::strict()
         },
         shared: Some(own_listeners),
+        // M4 (notes/m4-layout.md): relay parts, one slot per bone.
+        // bn-24i0: the upstream proxy every upstream connection dials (`crate::upstream::proxy`).
         ..RelayParts::new(Arc::clone(&conn_gate), vec![bound.addr])
     };
     let conn_ctx = Arc::new(
@@ -1108,6 +1166,8 @@ pub fn run(
                 .lua
                 .events(engine_ctx.scope.clone())
                 .with_noise(noise_events),
+            // M4 (notes/m4-layout.md): connection-context fields.
+            // bn-arg6: reverse mode on the main listener (`crate::modes::reverse`).
             ..ConnContext::new(
                 clock.clone(),
                 resolver,
@@ -1281,6 +1341,12 @@ pub fn run(
                 // bn-1rux: before the connections are cancelled, a paused
                 // request's client gets its `502`.
                 answer_paused(&stop_ctx, answer_within).await;
+                // M4 (notes/m4-layout.md): teardown steps before the
+                // connections are cancelled, one slot per bone.
+                // bn-1woy: end every running job (`stopped`), close job
+                // listeners, write their rows.
+
+                // bn-2de1: stop the site-map follower (it resumes from its watermark).
             },
         )
         .await;

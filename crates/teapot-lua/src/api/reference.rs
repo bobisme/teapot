@@ -682,6 +682,10 @@ pub const REFERENCE: &[ApiEntry] = &[
         signature: "t.util.json.null",
         summary: "the value JSON null decodes to and encodes from",
     },
+    // M4 (notes/m4-layout.md): each bone adds its rows directly under its own slot.
+    // bn-1vwh: t.sessions (and the M3 "later" row of t.sessions above goes).
+
+    // bn-1jao: t.challenge.signature.
 ];
 
 /// The entry named `name`.

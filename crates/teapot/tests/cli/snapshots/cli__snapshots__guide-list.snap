@@ -13,4 +13,9 @@ limits        attach a pass, pin names, check what a target would be allowed
 housekeeping  change settings, back a project up and verify it, replace the CA
 scripts       write, check, load, trust and call a script; fix one that is untrusted, disabled or in error
 lua-api       every field of t and of flow objects: where it works, how it is called, what it does
+sessions      capture a login as a session, check it, and send requests as it
+authz         replay requests as two sessions and as nobody, then read the matrix
+macros        record a sequence, check what correlation explained, run and verify it
+crawl         crawl in scope over HTTP or in a browser, as a session, within a budget
+discovery     read the endpoints and parameters the proxy and the crawler saw
 agents        the output contract, exit codes and how to find any command's shape

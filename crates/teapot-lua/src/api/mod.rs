@@ -15,6 +15,8 @@
 //! Owner: bn-3pqx (this file, `reference.rs`'s type). The fields: see the
 //! slots.
 
+// bn-1jao (M4, notes/m4-layout.md): t.challenge.
+pub mod challenge;
 pub mod cmd;
 pub mod command;
 pub mod flows;
@@ -23,6 +25,8 @@ pub mod log;
 pub mod on;
 pub mod reference;
 pub mod scope;
+// bn-1vwh (M4, notes/m4-layout.md): t.sessions.
+pub mod sessions;
 pub mod store;
 pub mod util;
 
@@ -87,6 +91,10 @@ pub fn module(lua: &Lua, role: Role) -> mlua::Result<Table> {
     scope::install(lua, &t, role)?;
     // bn-4z0j: t.util.
     util::install(lua, &t)?;
+    // M4 (notes/m4-layout.md): one call per bone, under its own slot.
+    // bn-1vwh: t.sessions (and drop "sessions" from NOT_YET).
+
+    // bn-1jao: t.challenge.signature (data only).
     Ok(t)
 }
 
