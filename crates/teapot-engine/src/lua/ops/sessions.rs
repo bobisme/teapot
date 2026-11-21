@@ -30,14 +30,16 @@
 //!
 //! # `check`
 //!
-//! `t.sessions.check(name)` calls the engine's logged-out probe. bn-2pcb
-//! (`sessions/logged_out.rs`) was not on main when this was written, so the
-//! seam is [`probe`] (marked `// bn-2pcb: sessions check`): it answers
-//! `unknown` with a message that says so. An unknown session is
-//! `session-unknown`, as for a send.
+//! `t.sessions.check(name)` calls the engine's logged-out probe,
+//! `crate::sessions::logged_out::check` (bn-2pcb), through [`probe`]: the
+//! session's last good page as the session and as `anon` (2 units), the
+//! verdict `logged-in`, `logged-out` or `unknown`. An unknown session is
+//! `session-unknown`, as for a send; a refusal before sending (no probe URL
+//! yet, scope, the pass, a stop) is raised with the command's reason.
 //!
 //! Owner: bn-1vwh.
 
+use std::fmt::Write as _;
 use std::sync::OnceLock;
 
 use serde_json::json;
@@ -186,7 +188,7 @@ pub async fn run(engine: Option<&EngineCtx>, op: SessionsOp) -> OpResult {
             values,
             script,
         } => get(engine, &name, values, script.as_deref()).await,
-        SessionsOp::Check { name } => check(engine, &name),
+        SessionsOp::Check { name } => check(engine, &name).await,
         _ => Err(error(1, "not-available", "not a sessions operation")),
     }
 }
@@ -303,7 +305,7 @@ fn record_values_read(engine: &EngineCtx, script: &str, info: &SessionInfo) -> R
     Ok(())
 }
 
-fn check(engine: &EngineCtx, name: &str) -> OpResult {
+async fn check(engine: &EngineCtx, name: &str) -> OpResult {
     let known = SessionName::new(name)
         .ok()
         .filter(|n| engine.sessions.sessions().with(n, |_| ()).is_some());
@@ -312,19 +314,62 @@ fn check(engine: &EngineCtx, name: &str) -> OpResult {
             name.chars().take(64).collect(),
         ))));
     };
-    Ok(OpValue::SessionCheck(probe(engine, &session)))
+    probe(engine, &session).await.map(OpValue::SessionCheck)
 }
 
-/// bn-2pcb: sessions check. The engine's logged-out probe
-/// (`crate::sessions::logged_out`) is not on main yet: until it is, the
-/// answer is `unknown` and says why. Replace this body with the call to
-/// bn-2pcb's one engine function; the Lua side and its tests do not change.
-fn probe(_engine: &EngineCtx, session: &SessionName) -> SessionCheck {
-    SessionCheck {
-        verdict: "unknown".to_owned(),
-        message: format!(
-            "the logged-out probe is not available in this build yet, so session {session} was not checked (run `teapot sessions check {session}` when it is)"
+/// The engine's logged-out probe (`crate::sessions::logged_out::check`,
+/// bn-2pcb), as `teapot sessions check NAME` runs it with no `--url`: the
+/// session's last good page, 2 units, origin `script`. A refusal before
+/// sending (no probe URL yet, scope, the pass, a stop) is raised with the
+/// command's reason and fix; nothing is spent then.
+async fn probe(engine: &EngineCtx, session: &SessionName) -> Result<SessionCheck, OpError> {
+    let cx = asupersync::Cx::current().ok_or_else(|| {
+        error(
+            1,
+            "not-available",
+            "t.sessions.check has no runtime context",
+        )
+    })?;
+    let mut probe = crate::sessions::logged_out::Probe::new(session.as_str(), None);
+    probe.origin = teapot_core::flow::Origin::Script;
+    let checked = crate::sessions::logged_out::check(&cx, &engine.sessions, &probe)
+        .await
+        .map_err(|e| op_error(&e))?;
+    let verdict = checked
+        .state
+        .clone()
+        .unwrap_or_else(|| "unknown".to_owned());
+    let message = match (verdict.as_str(), checked.reason.as_deref()) {
+        ("logged-out", _) => format!(
+            "session {session} is logged out: the answer to {} matched `{}`",
+            checked.url,
+            checked.matched.as_deref().unwrap_or_default()
         ),
-        flow: None,
-    }
+        ("logged-in", _) => format!(
+            "session {session} is logged in: the answer to {} did not match `{}`",
+            checked.url,
+            checked.rule.as_deref().unwrap_or_default()
+        ),
+        (_, reason) => {
+            let mut text = format!(
+                "the state of session {session} is unknown ({}) at {}",
+                reason.unwrap_or("probe-failed"),
+                checked.url
+            );
+            if let Some(rule) = &checked.proposed {
+                let _ = write!(
+                    text,
+                    "; proposed rule `{rule}` (`teapot sessions check {session} --save` writes it)"
+                );
+            } else if let Some(why) = &checked.why {
+                let _ = write!(text, "; {why}");
+            }
+            text
+        }
+    };
+    Ok(SessionCheck {
+        verdict,
+        message,
+        flow: checked.session_flow.map(teapot_core::flow::FlowId),
+    })
 }

@@ -138,7 +138,9 @@ impl SessionHost for EngineCtx {
     /// `[sessions] default`). `invalidate` waits for the store writer, so it
     /// runs on a short-lived thread of its own (the pattern of
     /// `lua::stop_off_worker`) and is joined before the command answers:
-    /// the next send already sees the change.
+    /// the next send already sees the change. bn-2pcb: the declared
+    /// logged-out rule comes with it, so the next send judges by what was
+    /// written.
     fn changed(&self, session: Option<&SessionName>) {
         let sessions = self.sessions.sessions().clone();
         let name = session.cloned();
@@ -204,6 +206,15 @@ fn config_error(error: &ConfigError) -> CommandError {
 
 pub(super) fn session_error(error: &SessionError) -> CommandError {
     CommandError::usage("invalid-session", error.to_string())
+}
+
+/// bn-2pcb: a logged-out rule is refused unless it compiles and every term
+/// is about the response (`teapot_core::session::logged_out`).
+fn checked_rule(text: &str) -> Result<LoggedOutRule, CommandError> {
+    let rule = LoggedOutRule::new(text).map_err(|e| session_error(&e))?;
+    teapot_core::session::logged_out::CompiledRule::compile(&rule)
+        .map_err(|e| CommandError::usage("invalid-rule", e.to_string()))?;
+    Ok(rule)
 }
 
 pub(super) fn store_error(error: &SessionStoreError) -> CommandError {
@@ -476,7 +487,7 @@ fn create(
         session.login = Some(MacroName::new(login).map_err(|e| session_error(&e))?);
     }
     if let Some(rule) = &args.logged_out {
-        session.logged_out = Some(LoggedOutRule::new(rule).map_err(|e| session_error(&e))?);
+        session.logged_out = Some(checked_rule(rule)?);
     }
 
     // The origin rule: values that could never be sent are refused now.
@@ -728,7 +739,7 @@ fn set(
         session.logged_out = if rule == NONE_WORD {
             None
         } else {
-            Some(LoggedOutRule::new(rule).map_err(|e| session_error(&e))?)
+            Some(checked_rule(rule)?)
         };
     }
 

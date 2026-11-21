@@ -528,27 +528,100 @@ fn a_values_read_gives_the_values_counts_and_audits_names_only() {
     engine.stop();
 }
 
+/// One request straight to the testbed; the response as text.
+fn exchange(at: SocketAddr, request: &str) -> String {
+    let mut stream = TcpStream::connect(at).expect("connect");
+    stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+    stream.write_all(request.as_bytes()).expect("write");
+    let mut got = Vec::new();
+    stream.read_to_end(&mut got).expect("read");
+    String::from_utf8_lossy(&got).into_owned()
+}
+
+/// Logs the testbed's alice in, straight to the testbed; her `sid` value.
+fn testbed_login(at: SocketAddr) -> String {
+    let form = exchange(
+        at,
+        &format!("GET /app/login HTTP/1.1\r\nHost: {at}\r\nConnection: close\r\n\r\n"),
+    );
+    let marker = "name=\"csrf_token\" value=\"";
+    let start = form.find(marker).expect("a token") + marker.len();
+    let token = &form[start..start + form[start..].find('"').expect("quote")];
+    let body =
+        format!("username=alice&password=alice-pass-1&csrf_token={token}&next=%2Fapp%2Faccount");
+    let posted = exchange(
+        at,
+        &format!(
+            "POST /app/login HTTP/1.1\r\nHost: {at}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    );
+    let line = posted
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("set-cookie: sid="))
+        .unwrap_or_else(|| panic!("no session cookie: {posted}"));
+    line["set-cookie: sid=".len()..]
+        .split(';')
+        .next()
+        .expect("value")
+        .trim()
+        .to_owned()
+}
+
 #[test]
 fn check_answers_for_a_known_session_and_raises_session_unknown_for_the_rest() {
+    // bn-2pcb: the testbed's state is per process; take turns with the
+    // other tests that log in or reset it.
+    let _turn = crate::testbed_spa::turn();
     let tmp = tempfile::tempdir().expect("tempdir");
     let peer = Testbed::start().expect("testbed");
+    let at = peer.http_addr();
     let engine = Running::start(tmp.path(), false);
-    engine.create_alice(peer.http_addr());
+    engine.ok("scope.add", &json!({"target": "127.0.0.1"}));
+    engine.create_alice(at);
 
     let unknown = engine.ok("sesslab.check", &json!({"name": "nobody"}));
     assert_eq!(unknown["ok"], false, "{unknown}");
     assert_eq!(unknown["reason"], "session-unknown", "{unknown}");
-    // bn-2pcb: sessions check. Until its probe is on main the answer is
-    // `unknown` and says so.
-    let known = engine.ok("sesslab.check", &json!({"name": "alice"}));
-    assert_eq!(known["ok"], true, "{known}");
-    assert_eq!(known["verdict"], "unknown", "{known}");
-    assert!(
-        known["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("alice")),
-        "{known}"
+    // bn-2pcb: a session that fetched no page yet has no probe URL: raised
+    // with the fix, nothing sent.
+    let no_url = engine.ok("sesslab.check", &json!({"name": "alice"}));
+    assert_eq!(no_url["ok"], false, "{no_url}");
+    assert_eq!(no_url["reason"], "probe-url-needed", "{no_url}");
+
+    // A live testbed session, with the HTML area's logged-out rule.
+    let sid = testbed_login(at);
+    engine.ok(
+        "sessions.create",
+        &json!({"name": "live", "domain": ["127.0.0.1"], "cookie": [format!("sid={sid}")]}),
     );
+    engine.ok(
+        "sessions.set",
+        &json!({"name": "live", "logged_out": "status:3xx and res.header:location=\"/app/login\""}),
+    );
+    // One page fetched well: the probe URL from now on.
+    let page = engine.send(at, "/app/account", Some("live"));
+    assert_eq!(page["status"], 200, "{page}");
+    let live = engine.ok("sesslab.check", &json!({"name": "live"}));
+    assert_eq!(live["ok"], true, "{live}");
+    assert_eq!(live["verdict"], "logged-in", "{live}");
+    // Ended server-side: the script's check says logged-out, with the rule.
+    let expired = exchange(
+        at,
+        &format!(
+            "POST /app/_expire HTTP/1.1\r\nHost: {at}\r\nCookie: sid={sid}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert!(expired.starts_with("HTTP/1.1 200"), "{expired}");
+    let out = engine.ok("sesslab.check", &json!({"name": "live"}));
+    assert_eq!(out["verdict"], "logged-out", "{out}");
+    assert!(
+        out["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("res.header:location")),
+        "{out}"
+    );
+    assert!(!out.to_string().contains(&sid), "{out}");
     engine.stop();
 }
 

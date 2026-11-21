@@ -416,6 +416,10 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
         "reads captured flows and stores a session and its login macro; it sends nothing, changes no pass or scope, and never widens an existing session's origins",
     ),
     // bn-2pcb: sessions check.
+    (
+        "sessions.check",
+        "originated traffic: two GETs, each judged by scope and the pass and spending a unit; with --save it writes a session's logged-out rule; changes no pass, scope or policy",
+    ),
     // bn-yur1: authz compare.
     // bn-1752: macros record|stop|create.
     // bn-2mm2: macros remove.

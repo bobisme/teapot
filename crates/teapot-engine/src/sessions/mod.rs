@@ -330,6 +330,10 @@ pub struct SessionSent {
     /// bn-1143: what CSRF tracking did (tokens replaced, the source fetch,
     /// `unknown-source` or `not-refreshed`); names only.
     pub csrf: CsrfReport,
+    /// bn-2pcb: the first hop whose answer matched the session's
+    /// logged-out rule (`logged_out.rs`); never a blocked hop. What the
+    /// retry rules (bn-k64x) and the crawl's stop read.
+    pub logged_out: Option<logged_out::LoggedOut>,
 }
 
 /// `--times N` through a session: each send gets the jar as it is then.
@@ -348,6 +352,9 @@ pub struct SessionBatch {
     /// As [`SessionSent::csrf`], over every send (at most one source fetch,
     /// before the first).
     pub csrf: CsrfReport,
+    /// bn-2pcb: as [`SessionSent::logged_out`], the first over every send
+    /// (its `hop` counts the answers of the whole batch).
+    pub logged_out: Option<logged_out::LoggedOut>,
 }
 
 /// A send that cannot go: nothing was written and no unit was spent.
@@ -385,6 +392,13 @@ impl SessionSent {
     #[must_use]
     pub fn blocked(&self) -> Option<&crate::challenge::Blocked> {
         self.replayed.hops.iter().find_map(|h| h.blocked.as_ref())
+    }
+
+    /// bn-2pcb: true when a hop's answer matched the session's logged-out
+    /// rule ([`Self::logged_out`] has which).
+    #[must_use]
+    pub const fn is_logged_out(&self) -> bool {
+        self.logged_out.is_some()
     }
 }
 
@@ -447,6 +461,9 @@ struct Applied {
     learned: Mutex<Learned>,
     /// bn-1143: CSRF tokens of this send.
     csrf: csrf::PerSend,
+    /// bn-2pcb: answers judged so far (the next one's hop number) and the
+    /// first logged-out one.
+    judged: Mutex<(usize, Option<logged_out::LoggedOut>)>,
 }
 
 enum Who {
@@ -465,6 +482,14 @@ impl Applied {
 
     fn learned(&self) -> Learned {
         *self.learned.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn logged_out(&self) -> Option<logged_out::LoggedOut> {
+        self.judged
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .1
+            .clone()
     }
 }
 
@@ -556,6 +581,28 @@ impl HopSession for Applied {
 
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn judge(&self, answer: &crate::replay::HopAnswer<'_>) {
+        // bn-2pcb: the logged-out rule, per hop (`logged_out.rs`).
+        let Who::Named(name) = &self.who else {
+            return;
+        };
+        let matched = logged_out::judge(&self.sessions, name, answer);
+        let mut judged = self.judged.lock().unwrap_or_else(PoisonError::into_inner);
+        let hop = judged.0;
+        judged.0 += 1;
+        if let Some(rule) = matched
+            && judged.1.is_none()
+        {
+            judged.1 = Some(logged_out::LoggedOut {
+                logged_out: true,
+                rule,
+                hop,
+                flow: answer.flow,
+                status: answer.response.status(),
+            });
+        }
     }
 }
 
@@ -708,6 +755,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             withheld: Mutex::default(),
             learned: Mutex::default(),
             csrf: csrf::PerSend::new(&options.set_by_caller),
+            judged: Mutex::default(),
         });
         send.session = Some(SessionHook(Arc::clone(&applied) as Arc<dyn HopSession>));
         Ok(Attached {
@@ -808,6 +856,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             job,
             learned: applied.as_ref().map_or_default(|a| a.learned()),
             csrf: report,
+            logged_out: applied.as_ref().and_then(|a| a.logged_out()),
         })
     }
 
@@ -859,6 +908,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             job: send.job,
             learned: applied.as_ref().map_or_default(|a| a.learned()),
             csrf: report,
+            logged_out: applied.as_ref().and_then(|a| a.logged_out()),
         })
     }
 }

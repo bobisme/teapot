@@ -228,6 +228,32 @@ pub trait HopSession: std::marker::Send + Sync {
     /// The session's name, for the flow's `session` column (`anon` for
     /// the pseudo-session).
     fn name(&self) -> &str;
+    /// bn-2pcb: judges a hop's answer once it is read and classified (the
+    /// logged-out rule, `crate::sessions::logged_out`). Synchronous and
+    /// short, like the others. Does nothing by default.
+    fn judge(&self, answer: &HopAnswer<'_>) {
+        let _ = answer;
+    }
+}
+
+/// bn-2pcb: one hop's answer as [`HopSession::judge`] sees it.
+#[derive(Debug, Clone, Copy)]
+pub struct HopAnswer<'a> {
+    /// The request as given.
+    pub request: &'a Request,
+    /// The response head.
+    pub response: &'a teapot_core::flow::Response,
+    /// The body as read (chunk framing removed, content-coding kept).
+    pub body: &'a [u8],
+    /// False when the response has no body section.
+    pub has_body: bool,
+    /// Where it was sent.
+    pub destination: &'a Destination,
+    /// The hop's flow, when capture recorded one.
+    pub flow: Option<FlowId>,
+    /// True when the challenge classifier classed it as blocked: never
+    /// logged-out.
+    pub blocked: bool,
 }
 
 /// A shared [`HopSession`] on a [`Send`]. Equal only to itself (the same

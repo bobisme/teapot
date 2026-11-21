@@ -610,14 +610,17 @@ pub const TOPICS: &[Topic] = &[
                 "teapot sessions remove alice --dry-run",
             ),
             // bn-2pcb: sessions check.
-
+            step(
+                "Check it is still logged in; with no rule, a logged-out rule is proposed (2 units)",
+                "teapot sessions check alice --url https://app.example.test/app/account --dry-run",
+            ),
             // bn-2ife: --session on flows replay and requests send.
             step(
                 "Send a new request as a session (agents: always pass --session, so the result does not depend on the project default); the result names the session and any header its origins kept off",
                 "teapot requests send GET https://app.example.test/account --session alice",
             ),
             step(
-                "Replay a captured flow as a session, or as recorded with `--session anon`",
+                "Replay a captured flow as a session (`--session anon`: with no credentials; `--session none`: as recorded)",
                 "teapot flows replay 412 --session alice",
             ),
         ],

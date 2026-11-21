@@ -1,0 +1,13 @@
+---
+source: crates/teapot/tests/cli/sessions_check.rs
+expression: w.pretty(&unknown)
+---
+{
+  "advice": [],
+  "error": {
+    "code": 1,
+    "fix": "teapot sessions list --project <root>/p",
+    "message": "there is no session named carol",
+    "reason": "no-such-session"
+  }
+}
