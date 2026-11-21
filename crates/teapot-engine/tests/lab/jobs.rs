@@ -44,23 +44,24 @@ use teapot_lab::vnet::VirtualNet;
 use teapot_store::config::jobs::JobLimits;
 use teapot_store::project::ProjectDir;
 
-const HTTP: &str = "192.0.2.30:80";
-const SILENT: &str = "192.0.2.30:81";
-const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nhost: app.example\r\n\r\n";
-const OK: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
-const MAX_STEPS: u64 = 2_000_000;
+// The helpers are `pub` for `job_lanes.rs` (bn-32mb).
+pub const HTTP: &str = "192.0.2.30:80";
+pub const SILENT: &str = "192.0.2.30:81";
+pub const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nhost: app.example\r\n\r\n";
+pub const OK: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+pub const MAX_STEPS: u64 = 2_000_000;
 
-fn addr(s: &str) -> SocketAddr {
+pub fn addr(s: &str) -> SocketAddr {
     s.parse().expect("addr")
 }
 
-fn target() -> RequestTarget {
+pub fn target() -> RequestTarget {
     RequestTarget::new("http", "app.example", 80)
 }
 
 /// A pass around the lab clock's base date (2030-01-01), or one whose
 /// window is over, with an optional `[ceilings]` body.
-fn pass_text(valid_until: &str, ceilings: Option<&str>) -> String {
+pub fn pass_text(valid_until: &str, ceilings: Option<&str>) -> String {
     let mut text = format!(
         r#"format = 1
 id = "jobs-lab"
@@ -89,19 +90,19 @@ ports = [80, 81]
     text
 }
 
-const OPEN: &str = "2030-01-02T00:00:00Z";
+pub const OPEN: &str = "2030-01-02T00:00:00Z";
 const ENDED: &str = "2029-12-31T12:00:00Z";
 
 /// A gate, stop path, window, allocator and jobs over a pass in `dir`.
-struct World {
-    gate: Gate,
-    stop: StopController,
-    jobs: Jobs,
-    records: Arc<MemoryRecords>,
-    allocator: Allocator,
+pub struct World {
+    pub gate: Gate,
+    pub stop: StopController,
+    pub jobs: Jobs,
+    pub records: Arc<MemoryRecords>,
+    pub allocator: Allocator,
 }
 
-fn world(dir: &Path, text: &str, limits: JobLimits, metered: bool) -> World {
+pub fn world(dir: &Path, text: &str, limits: JobLimits, metered: bool) -> World {
     let clock: SharedClock = LabClock::default().shared();
     let path = dir.join("engagement.pass.toml");
     std::fs::write(&path, text).expect("write pass");
@@ -147,6 +148,7 @@ fn world(dir: &Path, text: &str, limits: JobLimits, metered: bool) -> World {
         instance: "lab".to_owned(),
         limits,
         records: Arc::clone(&records) as Arc<dyn JobRecords>,
+        challenge_host_limit: 3,
     });
     World {
         gate,
@@ -166,7 +168,7 @@ fn net() -> VirtualNet {
 
 /// One request as a job sends it: dial, write, read the answer, every wait
 /// cut by the admission's ticket.
-async fn send(
+pub async fn send(
     cx: &Cx,
     net: &VirtualNet,
     ticket: &Ticket,
@@ -212,7 +214,7 @@ async fn run_job(
         }
         let admission = match job.admit(cx, format!("request {i}"), &target()).await {
             Ok(a) => a,
-            Err(ended) => return Some(ended.state),
+            Err(e) => return e.ended().map(|e| e.state),
         };
         if let Some(allocator) = units {
             let mut drawn = allocator.reserve(cx, job.draw()).await.expect("units");
@@ -422,7 +424,7 @@ fn teapot_stop_cuts_a_job_waiting_on_a_silent_peer_within_one_second() {
                     .admit(&cx, "after", &target())
                     .await
                     .err()
-                    .map(|e| e.state);
+                    .and_then(|e| e.ended().map(|e| e.state));
                 let outcome = job.finish(json!({}));
                 peers.stop(&cx).await;
                 (
@@ -482,7 +484,7 @@ fn refusals_cost_no_unit_and_no_budget_and_max_refused_ends_the_job() {
         for i in 0..5 {
             match job.admit(&cx, "x", &target()).await {
                 Ok(a) => a.refused("out-of-scope", &format!("https://cdn.example/{i}")),
-                Err(e) => ends.push(e.state),
+                Err(e) => ends.push(e.ended().map(|e| e.state)),
             }
         }
         let left = w.allocator.left();
@@ -490,7 +492,10 @@ fn refusals_cost_no_unit_and_no_budget_and_max_refused_ends_the_job() {
         (ends, left, outcome)
     });
     let (ends, left, outcome) = run.output;
-    assert_eq!(ends, [JobState::RefusedLimit, JobState::RefusedLimit]);
+    assert_eq!(
+        ends,
+        [Some(JobState::RefusedLimit), Some(JobState::RefusedLimit)]
+    );
     assert_eq!(left, Some(100), "no unit spent");
     assert_eq!(outcome.state, JobState::RefusedLimit);
     assert_eq!(outcome.counters.refused, 3);

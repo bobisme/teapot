@@ -17,6 +17,7 @@ mod discovery;
 mod dispatch;
 mod gate;
 mod intercept;
+mod job_lanes;
 mod job_listener;
 mod jobs;
 mod logged_out;

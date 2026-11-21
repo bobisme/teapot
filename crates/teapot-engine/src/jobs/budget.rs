@@ -227,6 +227,14 @@ impl Account {
     /// counted and listed. True when this refusal reaches `max_refused`.
     pub fn refused(&mut self, reason: &str, what: &str) -> bool {
         self.released();
+        self.refused_unadmitted(reason, what)
+    }
+
+    /// A request refused before it was admitted (bn-32mb: the job
+    /// listener's gate refusals): counted and listed like
+    /// [`Account::refused`], with no slot to free. True when this refusal
+    /// reaches `max_refused`.
+    pub fn refused_unadmitted(&mut self, reason: &str, what: &str) -> bool {
         self.counters.refused = self.counters.refused.saturating_add(1);
         if self.refused_listed.len() < REFUSED_LISTED {
             self.refused_listed.push(RefusedRequest {

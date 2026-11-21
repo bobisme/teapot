@@ -6,8 +6,9 @@
 //! latch, takes a `JobId` from `crate::lua::next_job_id` (the one counter;
 //! Lua jobs share it, so job-scoped stops never collide: lead, bn-2ci),
 //! opens a child region, records the job row (`teapot_store::jobs`) and
-//! gives the job `admit()` for each request (request budget, time budget,
-//! stop, window) plus counters. Refusals cost no unit and no request budget
+//! gives the job `admit()` for each request (a host the job stopped, request
+//! budget, time budget, stop, window, then its turn in the per-host limiter
+//! every job shares: `lanes`) plus counters. Refusals cost no unit and no request budget
 //! and end the job at `[jobs] max-refused`. `JobHandle::finish(result)`
 //! writes the end state. Job I/O runs in the job's region; `stop_job`
 //! cancels it; completions of a cancelled job are dropped by id. A `JobPlan`
@@ -16,8 +17,8 @@
 //! # A job, start to end
 //!
 //! ```no_run
-//! use teapot_engine::jobs::{JobSpec, Jobs, RequestTarget};
-//! # async fn send_one(_: &asupersync::Cx, _: &teapot_engine::stop::Ticket, _: &str) -> Result<(), String> { Ok(()) }
+//! use teapot_engine::jobs::{AdmitError, JobSpec, Jobs, RequestTarget};
+//! # async fn send_one(_: &asupersync::Cx, _: &teapot_engine::stop::Ticket, _: &str) -> Result<Option<teapot_engine::challenge::Blocked>, String> { Ok(None) }
 //! # fn scope_refusal(_: &str) -> Option<&'static str> { None }
 //! # async fn example(jobs: &Jobs, cx: &asupersync::Cx) -> Result<(), Box<dyn std::error::Error>> {
 //! let urls = ["https://app.example/", "https://cdn.other.example/x.js"];
@@ -29,10 +30,16 @@
 //!     .start(cx, JobSpec::new("crawl", serde_json::json!({"max_requests": 100})).max_requests(100))
 //!     .await?;
 //! for url in urls {
-//!     // One admission per request: budgets, stop, window. An error means
-//!     // the job is over (budget, refused-limit, stopped, pass-stop).
+//!     // One admission per request: budgets, stop, window, then the host's
+//!     // turn (rate, concurrency). `Skipped`: the job stopped work on that
+//!     // host (`host-blocked`), go on with the next; `Ended`: the job is over
+//!     // (budget, refused-limit, stopped, pass-stop).
 //!     let target = RequestTarget::new("https", "app.example", 443);
-//!     let Ok(admission) = job.admit(cx, format!("crawl {url}"), &target).await else { break };
+//!     let admission = match job.admit(cx, format!("crawl {url}"), &target).await {
+//!         Ok(admission) => admission,
+//!         Err(AdmitError::Skipped(_)) => continue,
+//!         Err(AdmitError::Ended(_)) => break,
+//!     };
 //!     // Refused by the scope or the pass: no unit, no request budget.
 //!     if let Some(reason) = scope_refusal(url) {
 //!         admission.refused(reason, url);
@@ -44,7 +51,13 @@
 //!     // Send under the admission's ticket (`check` before each write,
 //!     // every wait inside `cut`), so `teapot stop` and `jobs stop` cut it.
 //!     match send_one(cx, admission.ticket(), url).await {
-//!         Ok(()) => admission.sent(),
+//!         // Report every result's blocked verdict (`Hop::blocked`, or
+//!         // `SendError::blocked()` when nothing was written): three in a
+//!         // row from one host stop work on it.
+//!         Ok(blocked) => {
+//!             admission.sent();
+//!             job.record_block(&target.host, blocked.as_ref());
+//!         }
 //!         Err(_) => {
 //!             admission.sent();
 //!             job.error();
@@ -65,6 +78,28 @@
 //! unit with `Draw::in_job`, so `admission.ticket()` is only held. Call
 //! `sent()` once the request was written, `refused()` when a check refused
 //! it; dropping an admission frees its slot and counts nothing.
+//!
+//! # The per-host limiter and blocked hosts
+//!
+//! `admit()` checks the job's own limits and the gate first (a refused
+//! request takes no turn), then waits for the host's turn in [`lanes`]: the
+//! one limiter every job shares (`[jobs] rate`, `concurrency`,
+//! `max-concurrency`; a job may ask for less with [`JobSpec::rate`] and
+//! [`JobSpec::concurrency`]). The wait is inside the request's ticket, so a
+//! stop or the time budget ends it at once with [`AdmitError::Ended`], and
+//! waiting time counts toward `max-time-secs`. The [`Admission`] holds the
+//! host's concurrency slot until it is settled or dropped; a turn not used
+//! (refused, dropped) is given back. `proxy status` shows how many requests
+//! of each job wait, and on which hosts.
+//!
+//! Each job counts blocked responses per host (`challenge::HostBlocks`,
+//! `[challenge] host-limit`, default 3 in a row). A sender reports every
+//! result with [`JobRef::record_block`]; once a host is stopped, `admit()`
+//! to it returns [`AdmitError::Skipped`] (reason `host-blocked`): no unit,
+//! no request budget, not a refusal toward `max-refused`, and the job goes
+//! on with other hosts. The job's result lists the stopped hosts
+//! (`hosts_stopped`, at most [`HOSTS_STOPPED_LISTED`]) and the requests
+//! skipped (`skipped_host_blocked`).
 //!
 //! # Work a job runs elsewhere carries its id
 //!
@@ -102,11 +137,13 @@
 //! control connection's task. Tasks spawned with [`JobHandle::spawn`] run
 //! in the region.
 //!
-//! Owner: bn-1woy (this file, `record.rs`, `region.rs`, `budget.rs`).
+//! Owner: bn-1woy (this file, `record.rs`, `region.rs`, `budget.rs`);
+//! `lanes.rs` and the blocked-host wiring bn-32mb.
 //! `listener.rs` (the per-job proxy listener) is bn-241n's. M4,
 //! notes/m4-layout.md.
 
 pub mod budget;
+pub mod lanes;
 pub mod listener;
 pub mod record;
 pub mod region;
@@ -128,11 +165,13 @@ use teapot_store::jobs::{JobEnd, NewJob, PassRef};
 use time::OffsetDateTime;
 
 pub use budget::{Account, Budget, Exhausted, JobPlan, RefusedRequest};
+pub use lanes::{HostKey, JobLane, JobWaiting, LaneError, LaneLimits, Lanes, LanesStatus};
 pub use record::{JobRecords, MemoryRecords, RecordOp, WriterRecords};
 pub use region::{JobRegion, RegionError};
 pub use teapot_store::jobs::{JobCounters, JobState};
 
 use crate::allocator::{Allocator, Draw};
+use crate::challenge::{Blocked, HostBlocks, HostVerdict};
 use crate::clock::SharedClock;
 use crate::gate::Gate;
 use crate::gate::scope::ScopeSnapshot;
@@ -145,6 +184,10 @@ use crate::stop::{
 pub const COUNTERS_EVERY: u64 = 100;
 /// How long engine teardown waits for the job rows to be written.
 pub const FLUSH_AT_STOP: Duration = Duration::from_secs(5);
+/// Most stopped hosts listed in a job's result (`hosts_stopped`).
+pub const HOSTS_STOPPED_LISTED: usize = 100;
+/// The reason of a request skipped because its job stopped work on the host.
+pub const HOST_BLOCKED: &str = "host-blocked";
 
 /// What [`Jobs`] is built from (engine start-up, or a lab test).
 #[derive(Debug, Clone)]
@@ -167,6 +210,9 @@ pub struct JobsParts {
     pub limits: JobLimits,
     /// Where rows go.
     pub records: Arc<dyn JobRecords>,
+    /// `[challenge] host-limit`: blocked responses in a row from one host
+    /// that stop a job's work on it.
+    pub challenge_host_limit: u32,
 }
 
 /// What a command asks for when it starts a job.
@@ -183,6 +229,11 @@ pub struct JobSpec {
     pub max_requests: Option<u64>,
     /// `--max-time`; `None`: `[jobs] max-time-secs`.
     pub max_time: Option<Duration>,
+    /// `--rate`: requests a second per host, at most `[jobs] rate`.
+    pub rate: Option<u32>,
+    /// `--concurrency`: requests at once per host, at most
+    /// `[jobs] concurrency`.
+    pub concurrency: Option<u32>,
 }
 
 impl JobSpec {
@@ -195,7 +246,24 @@ impl JobSpec {
             session: None,
             max_requests: None,
             max_time: None,
+            rate: None,
+            concurrency: None,
         }
+    }
+
+    /// A lower rate per host than `[jobs] rate` (`--rate`).
+    #[must_use]
+    pub const fn rate(mut self, per_second: u32) -> Self {
+        self.rate = Some(per_second);
+        self
+    }
+
+    /// A lower concurrency per host than `[jobs] concurrency`
+    /// (`--concurrency`).
+    #[must_use]
+    pub const fn concurrency(mut self, at_once: u32) -> Self {
+        self.concurrency = Some(at_once);
+        self
     }
 
     /// The request budget (`--max-requests`).
@@ -233,6 +301,10 @@ pub enum StartError {
     /// The runtime refused the job's region.
     #[error("the job's region could not be opened: {0}")]
     Region(String),
+    /// The job asked for a higher rate or concurrency than `[jobs]` allows
+    /// (exit 1).
+    #[error(transparent)]
+    Lane(#[from] LaneError),
 }
 
 impl Failure for StartError {
@@ -240,6 +312,7 @@ impl Failure for StartError {
         match self {
             Self::Refused(e) => e.class(),
             Self::NotRecorded(_) | Self::Region(_) => ErrorClass::System,
+            Self::Lane(_) => ErrorClass::Usage,
         }
     }
 
@@ -248,6 +321,7 @@ impl Failure for StartError {
             Self::Refused(e) => e.reason(),
             Self::NotRecorded(_) => "capture-not-running",
             Self::Region(_) => "job-region",
+            Self::Lane(e) => e.reason(),
         }
     }
 
@@ -256,8 +330,44 @@ impl Failure for StartError {
             Self::Refused(e) => e.fix(),
             Self::NotRecorded(_) => Some("teapot proxy capture resume".to_owned()),
             Self::Region(_) => None,
+            Self::Lane(e) => Some(e.fix()),
         }
     }
+}
+
+/// `admit()` did not admit the request.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AdmitError {
+    /// The job is over: stop sending and call [`JobHandle::finish`].
+    #[error(transparent)]
+    Ended(#[from] JobEnded),
+    /// This request is skipped (`host-blocked`); the job goes on.
+    #[error(transparent)]
+    Skipped(#[from] Skipped),
+}
+
+impl AdmitError {
+    /// The end, when the job is over.
+    #[must_use]
+    pub const fn ended(&self) -> Option<&JobEnded> {
+        match self {
+            Self::Ended(e) => Some(e),
+            Self::Skipped(_) => None,
+        }
+    }
+}
+
+/// A request skipped because the job stopped work on its host: it costs no
+/// unit and no request budget and is not a refusal toward `max-refused`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
+pub struct Skipped {
+    /// The canonical host.
+    pub host: String,
+    /// [`HOST_BLOCKED`].
+    pub reason: &'static str,
+    /// In words.
+    pub message: String,
 }
 
 /// `admit()` refused: the job is over. Stop sending and call
@@ -309,6 +419,13 @@ pub struct ActiveJob {
     pub budget: Budget,
     /// The end state once something ended it and it has not finished yet.
     pub ending: Option<JobState>,
+    /// What it asked of each host (rate, concurrency).
+    pub lane: JobLane,
+    /// Its requests waiting for a host's turn, and on which hosts: why a
+    /// crawl is slow.
+    pub waiting: JobWaiting,
+    /// Hosts it stopped work on (blocked responses in a row).
+    pub hosts_stopped: u64,
 }
 
 /// The jobs for `proxy status --json` (`health.jobs`).
@@ -316,6 +433,8 @@ pub struct ActiveJob {
 pub struct JobsStatus {
     /// Jobs running now, by id.
     pub active: Vec<ActiveJob>,
+    /// The per-host limiter every job shares.
+    pub lanes: LanesStatus,
     /// Jobs this engine started.
     pub started: u64,
     /// Jobs this engine ended.
@@ -345,6 +464,12 @@ struct Shared {
     /// Counted events since the counters were last written.
     unwritten: AtomicU64,
     region: JobRegion,
+    /// What it may use of each host.
+    lane: JobLane,
+    /// Blocked responses per host, and the hosts stopped.
+    blocks: Mutex<HostBlocks>,
+    /// Requests skipped because their host was stopped.
+    skipped: AtomicU64,
 }
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -403,6 +528,7 @@ const fn end_of_stop(reason: StopReason) -> (JobState, &'static str) {
 
 struct Inner {
     parts: JobsParts,
+    lanes: Lanes,
     active: Mutex<BTreeMap<u64, Arc<Shared>>>,
     started: AtomicU64,
     ended: AtomicU64,
@@ -426,9 +552,11 @@ impl Jobs {
     /// The jobs over `parts`.
     #[must_use]
     pub fn new(parts: JobsParts) -> Self {
+        let lanes = Lanes::new(LaneLimits::of(&parts.limits), parts.clock.clone());
         Self {
             inner: Arc::new(Inner {
                 parts,
+                lanes,
                 active: Mutex::new(BTreeMap::new()),
                 started: AtomicU64::new(0),
                 ended: AtomicU64::new(0),
@@ -440,6 +568,12 @@ impl Jobs {
     #[must_use]
     pub fn limits(&self) -> JobLimits {
         self.inner.parts.limits
+    }
+
+    /// The per-host limiter every job shares.
+    #[must_use]
+    pub fn lanes(&self) -> &Lanes {
+        &self.inner.lanes
     }
 
     /// The request allocator jobs draw from (`reserve(cx, job.draw())`).
@@ -475,6 +609,7 @@ impl Jobs {
     /// [`StartError`]: nothing was recorded and nothing runs.
     pub async fn start(&self, cx: &Cx, spec: JobSpec) -> Result<JobHandle, StartError> {
         let parts = &self.inner.parts;
+        let lane = self.inner.lanes.lane(spec.rate, spec.concurrency)?;
         parts.records.ready().map_err(StartError::NotRecorded)?;
         let id = JobId(crate::lua::next_job_id().0);
         let life = parts.window.admit(
@@ -495,6 +630,9 @@ impl Jobs {
             recorded: AtomicBool::new(false),
             unwritten: AtomicU64::new(0),
             region,
+            lane,
+            blocks: Mutex::new(HostBlocks::new(parts.challenge_host_limit)),
+            skipped: AtomicU64::new(0),
         });
         let scope = serde_json::to_value(&*parts.scope.current())
             .ok()
@@ -619,11 +757,15 @@ impl Jobs {
                     in_flight: account.in_flight(),
                     budget: *account.budget(),
                     ending: shared.end().map(|e| e.state),
+                    lane: shared.lane,
+                    waiting: self.inner.lanes.waiting_of(shared.id),
+                    hosts_stopped: locked(&shared.blocks).stopped().len() as u64,
                 }
             })
             .collect();
         JobsStatus {
             active,
+            lanes: self.inner.lanes.status(),
             started: self.inner.started.load(Ordering::Relaxed),
             ended: self.inner.ended.load(Ordering::Relaxed),
             record_failures: self.inner.parts.records.failures(),
@@ -675,6 +817,29 @@ impl Jobs {
         }
         if !end.message.is_empty() && !result.contains_key("ended_because") {
             result.insert("ended_because".to_owned(), json!(end.message));
+        }
+        let (stopped, untracked) = {
+            let blocks = locked(&shared.blocks);
+            let lines: Vec<String> = blocks
+                .stopped()
+                .iter()
+                .take(HOSTS_STOPPED_LISTED)
+                .map(crate::challenge::HostStop::describe)
+                .collect();
+            ((lines, blocks.stopped().len()), blocks.untracked())
+        };
+        if !stopped.0.is_empty() && !result.contains_key("hosts_stopped") {
+            result.insert("hosts_stopped".to_owned(), json!(stopped.0));
+            if stopped.1 > stopped.0.len() {
+                result.insert("hosts_stopped_count".to_owned(), json!(stopped.1));
+            }
+        }
+        if untracked > 0 {
+            result.insert("blocked_untracked".to_owned(), json!(untracked));
+        }
+        let skipped = shared.skipped.load(Ordering::Relaxed);
+        if skipped > 0 && !result.contains_key("skipped_host_blocked") {
+            result.insert("skipped_host_blocked".to_owned(), json!(skipped));
         }
         let result = Value::Object(result);
         let reason = (end.state != JobState::Completed).then(|| end.reason.clone());
@@ -781,8 +946,9 @@ impl Drop for JobHandle {
     }
 }
 
-/// Where one request of a job goes: what `admit()` is given, so the
-/// per-host limits shared by every job (bn-2umc) can sit behind it.
+/// Where one request of a job goes: what `admit()` is given, for the
+/// per-host limits shared by every job ([`lanes`]) and the job's blocked
+/// hosts.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct RequestTarget {
     /// `http` or `https`.
@@ -862,25 +1028,88 @@ impl JobRef {
     }
 
     /// Admits one request to `target` (module docs): the job is not ended,
-    /// its budgets have room, no stop reached it, the window covers one
-    /// more request, and (bn-2umc) the per-host limits shared by all jobs
-    /// let it go. The admission's ticket is in the job, so a stop cuts it.
+    /// it has not stopped work on the host, its budgets have room, no stop
+    /// reached it, the window covers one more request, and then the host's
+    /// turn in the limiter every job shares (rate, concurrency): the gate
+    /// first, so a refused request takes no turn. The wait is cut by any
+    /// stop of the job and counts toward its time budget. The admission's
+    /// ticket is in the job, so a stop cuts it; it holds the host's slot
+    /// until it is settled or dropped.
     ///
     /// # Errors
     ///
-    /// [`JobEnded`]: stop sending and call [`JobHandle::finish`].
+    /// [`AdmitError::Ended`]: stop sending and call [`JobHandle::finish`].
+    /// [`AdmitError::Skipped`]: this host is stopped (`host-blocked`); go on
+    /// with the next request.
     pub async fn admit(
         &self,
         cx: &Cx,
         label: impl Into<String>,
         target: &RequestTarget,
-    ) -> Result<Admission, JobEnded> {
+    ) -> Result<Admission, AdmitError> {
         if let Some(ended) = self.shared.ended_error() {
-            return Err(ended);
+            return Err(ended.into());
         }
-        // bn-2umc: the per-host rate and concurrency limiter (all jobs).
-        host_limit(cx, target).await;
-        self.admit_now(label)
+        let key = HostKey::new(&target.scheme, &target.host, target.port);
+        if locked(&self.shared.blocks).is_stopped(&key.host) {
+            self.shared.skipped.fetch_add(1, Ordering::Relaxed);
+            return Err(Skipped {
+                message: format!(
+                    "job {} stopped work on {} after blocked responses in a row; the request is skipped",
+                    self.shared.id.0, key.host
+                ),
+                host: key.host,
+                reason: HOST_BLOCKED,
+            }
+            .into());
+        }
+        let mut admission = self.admit_now(label)?;
+        let turn = self
+            .jobs
+            .inner
+            .lanes
+            .acquire(cx, key, self.shared.id, self.shared.lane);
+        match admission.ticket.cut(cx, turn).await {
+            Ok(Some(slot)) => {
+                admission.slot = Some(slot);
+                Ok(admission)
+            }
+            Ok(None) => {
+                drop(admission);
+                Err(self.ended().into())
+            }
+            Err(interruption) => {
+                let (state, reason) = end_of_stop(interruption.reason);
+                self.shared.end_with(state, reason, &interruption.message);
+                drop(admission);
+                Err(self.ended().into())
+            }
+        }
+    }
+
+    /// Reports the result of one request to `host` (the request's target
+    /// host): `blocked` is its verdict, `Hop::blocked` of a response or
+    /// `SendError::blocked()` when nothing was written (`egress-blocked`);
+    /// `None` for an answer. A blocked one is counted (`blocked`); after
+    /// `[challenge] host-limit` in a row the job stops work on the host
+    /// ([`HostVerdict::Stopped`]): later `admit()` calls to it are skipped
+    /// and the job's result lists it.
+    pub fn record_block(&self, host: &str, blocked: Option<&Blocked>) -> HostVerdict {
+        if blocked.is_some() {
+            self.blocked();
+        }
+        let host = lanes::canonical_host(host);
+        let verdict = locked(&self.shared.blocks).record(&host, blocked);
+        if let HostVerdict::Stopped(stop) = &verdict {
+            tracing::info!(job = self.shared.id.0, host = %stop.host, "{}", stop.describe());
+        }
+        verdict
+    }
+
+    /// True when the job stopped work on `host`.
+    #[must_use]
+    pub fn host_stopped(&self, host: &str) -> bool {
+        locked(&self.shared.blocks).is_stopped(&lanes::canonical_host(host))
     }
 
     fn admit_now(&self, label: impl Into<String>) -> Result<Admission, JobEnded> {
@@ -919,6 +1148,7 @@ impl JobRef {
                 jobs: self.jobs.clone(),
                 shared: Arc::clone(&self.shared),
                 ticket,
+                slot: None,
                 settled: false,
             }),
             Err(refused) => {
@@ -963,6 +1193,25 @@ impl JobRef {
         self.jobs.counted(&self.shared);
     }
 
+    /// Lists a request refused before admission (the job listener's gate
+    /// refusals: scope, pass, own traffic), without an [`Admission`]: it is
+    /// counted and listed in the result, counts toward `[jobs]
+    /// max-refused` (the refusal that reaches it ends the job,
+    /// `refused-limit`), and costs no unit, no request budget, no rate turn
+    /// and no concurrency slot. It never waits. A caller that learns of the
+    /// refusal after it was admitted uses [`Admission::refused`] instead.
+    ///
+    /// # Errors
+    ///
+    /// [`JobEnded`] when the job had already ended: nothing is counted.
+    pub fn refuse(&self, code: &'static str, what: &str) -> Result<(), JobEnded> {
+        if let Some(ended) = self.shared.ended_error() {
+            return Err(ended);
+        }
+        refusal_counted(&self.jobs, &self.shared, code, what);
+        Ok(())
+    }
+
     /// A response was classed as blocked (a challenge, bn-175c).
     pub fn blocked(&self) {
         self.shared.account().blocked();
@@ -977,23 +1226,16 @@ impl JobRef {
     }
 }
 
-/// bn-2umc: the per-host rate and concurrency limiter shared by every job
-/// (defaults 10 requests a second and 4 at once per host, keys under
-/// `[jobs]`, virtual time through `SharedClock`) goes here. Today it lets
-/// every request go at once; `admit()` already awaits it, so its callers
-/// do not change when it lands.
-fn host_limit(_cx: &Cx, _target: &RequestTarget) -> std::future::Ready<()> {
-    std::future::ready(())
-}
-
 /// One admitted request of a job (module docs). Settle it with
 /// [`sent`](Self::sent) or [`refused`](Self::refused); dropping it frees
-/// its slot and counts nothing.
+/// its slots and counts nothing.
 #[derive(Debug)]
 pub struct Admission {
     jobs: Jobs,
     shared: Arc<Shared>,
     ticket: Ticket,
+    /// The host's turn and concurrency slot (`lanes`).
+    slot: Option<lanes::LaneSlot>,
     settled: bool,
 }
 
@@ -1005,10 +1247,14 @@ impl Admission {
         &self.ticket
     }
 
-    /// The request was written: it counts against the request budget, with
-    /// its pass unit when requests are metered.
+    /// The request was written (call it once its answer is read or it
+    /// failed): it counts against the request budget, with its pass unit
+    /// when requests are metered, and the host's slot frees.
     pub fn sent(mut self) {
         self.settled = true;
+        if let Some(slot) = self.slot.take() {
+            slot.sent();
+        }
         let units = u64::from(self.jobs.inner.parts.allocator.is_metered());
         self.shared.account().sent(units);
         self.jobs.counted(&self.shared);
@@ -1020,19 +1266,29 @@ impl Admission {
     /// ends the job (`refused-limit`): the next `admit()` says so.
     pub fn refused(mut self, reason: &str, what: &str) {
         self.settled = true;
-        let at_limit = self.shared.account().refused(reason, what);
-        self.jobs.counted(&self.shared);
-        if at_limit {
-            let max = self.shared.account().budget().max_refused;
-            self.shared.end_with(
-                JobState::RefusedLimit,
-                Exhausted::Refused.reason(),
-                &format!(
-                    "job {} reached {max} refused requests ([jobs] max-refused)",
-                    self.shared.id.0
-                ),
-            );
-        }
+        // Not sent: the host's turn is given back.
+        drop(self.slot.take());
+        self.shared.account().released();
+        refusal_counted(&self.jobs, &self.shared, reason, what);
+    }
+}
+
+/// One refusal, counted and listed; the one at `[jobs] max-refused` ends
+/// the job (`refused-limit`). Shared by [`Admission::refused`] (after its
+/// slot is freed) and [`JobRef::refuse`] (no admission).
+fn refusal_counted(jobs: &Jobs, shared: &Shared, reason: &str, what: &str) {
+    let at_limit = shared.account().refused_unadmitted(reason, what);
+    jobs.counted(shared);
+    if at_limit {
+        let max = shared.account().budget().max_refused;
+        shared.end_with(
+            JobState::RefusedLimit,
+            Exhausted::Refused.reason(),
+            &format!(
+                "job {} reached {max} refused requests ([jobs] max-refused)",
+                shared.id.0
+            ),
+        );
     }
 }
 
