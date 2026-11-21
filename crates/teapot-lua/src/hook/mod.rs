@@ -44,13 +44,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use mlua::{HookTriggers, Lua, VmState};
+use mlua::Lua;
 
 use crate::Limits;
 use crate::error::{ErrorKind, ScriptError};
 use crate::handoff::{FlowChange, HookCall, HookOutcome, HookReply};
-use crate::limits::INSTRUCTION_STEP;
-use limits::{Budget, InstructionLimitHit};
+use crate::limits::{Limiter, TopLevel};
+use limits::InstructionLimitHit;
 
 /// How long [`HookHost::stop`] waits for the thread to end (bn-2zkj: "joined
 /// within 1 s even with a call in flight").
@@ -156,10 +156,10 @@ enum Msg {
 /// Work that runs on the hook thread between two calls, with the state
 /// (bn-3vtc: loading scripts).
 ///
-/// The second argument gives what runs next a
-/// fresh per-call instruction budget (one per script's top level). A panic
-/// in it is caught and logged; the thread goes on.
-pub type Work = Box<dyn FnOnce(&Lua, &dyn Fn()) + Send>;
+/// The second argument gives each script's top level a fresh per-call
+/// instruction budget and reports an overrun ([`TopLevel`]). A panic in it
+/// is caught and logged; the thread goes on.
+pub type Work = Box<dyn FnOnce(&Lua, &dyn TopLevel) + Send>;
 
 /// The engine's handle on the hook thread. Holds no Lua value.
 pub struct HookHost {
@@ -201,12 +201,12 @@ impl HookHost {
             .spawn(move || {
                 // Dropped when the thread ends, panic or not: closes `exit_rx`.
                 let _exit = exit_tx;
-                let Some((lua, mut dispatch, budget)) = set_up(&limits, &flag, setup, &ready_tx)
+                let Some((lua, mut dispatch, limiter)) = set_up(&limits, &flag, setup, &ready_tx)
                 else {
                     return;
                 };
                 drop(ready_tx);
-                serve(&lua, dispatch.as_mut(), &budget, &calls, &flag);
+                serve(&lua, dispatch.as_mut(), &limiter, &calls, &flag);
             })
             .map_err(StartError::Spawn)?;
         match ready_rx.recv() {
@@ -318,17 +318,22 @@ fn set_up(
     stopping: &Arc<AtomicBool>,
     setup: Setup,
     ready: &mpsc::Sender<Result<(), String>>,
-) -> Option<(Lua, Box<dyn Dispatch>, Budget)> {
+) -> Option<(Lua, Box<dyn Dispatch>, Limiter)> {
     // The state is created here and never leaves this thread.
     let lua = Lua::new();
-    let budget = Budget::new(limits.hook_instructions);
+    // bn-2zqg, bn-16am: the instruction hook ends the running call when the
+    // host is stopping or the call is past its budget (one hook per state).
     let built = limits::set_memory_limit(&lua, limits)
-        .and_then(|()| install_interrupt(&lua, budget.clone(), Arc::clone(stopping)))
-        .and_then(|()| setup(&lua));
+        .and_then(|()| {
+            limits::install(&lua, limits, Arc::clone(stopping), || {
+                mlua::Error::external(Interrupted)
+            })
+        })
+        .and_then(|limiter| Ok((setup(&lua)?, limiter)));
     match built {
-        Ok(dispatch) => {
+        Ok((dispatch, limiter)) => {
             let _ = ready.send(Ok(()));
-            Some((lua, dispatch, budget))
+            Some((lua, dispatch, limiter))
         }
         Err(e) => {
             let _ = ready.send(Err(e.to_string()));
@@ -341,7 +346,7 @@ fn set_up(
 fn serve(
     lua: &Lua,
     dispatch: &mut dyn Dispatch,
-    budget: &Budget,
+    limiter: &Limiter,
     calls: &Receiver<Msg>,
     stopping: &AtomicBool,
 ) {
@@ -351,10 +356,9 @@ fn serve(
         }
         match msg {
             Msg::Stop => break,
-            Msg::Call(call) => answer(lua, dispatch, budget, call),
+            Msg::Call(call) => answer(lua, dispatch, limiter, call),
             Msg::Run(work) => {
-                let fresh = || budget.reset();
-                if panic::catch_unwind(AssertUnwindSafe(|| work(lua, &fresh))).is_err() {
+                if panic::catch_unwind(AssertUnwindSafe(|| work(lua, limiter))).is_err() {
                     tracing::error!("panic in work on the hook thread");
                 }
             }
@@ -363,39 +367,40 @@ fn serve(
     tracing::debug!("the Lua hook thread stopped");
 }
 
-/// Installs the instruction hook: it ends the running call when the host is
-/// stopping, or when it has run past its per-call [`Budget`] (bn-2zqg; mlua
-/// allows one hook per state).
-fn install_interrupt(lua: &Lua, budget: Budget, stopping: Arc<AtomicBool>) -> mlua::Result<()> {
-    lua.set_hook(
-        HookTriggers::new().every_nth_instruction(INSTRUCTION_STEP),
-        move |_, _| {
-            if stopping.load(Ordering::Relaxed) {
-                return Err(mlua::Error::external(Interrupted));
-            }
-            budget.step().map_err(mlua::Error::external)?;
-            Ok(VmState::Continue)
-        },
-    )
-}
-
 /// Runs one call and sends its reply. Never panics out.
-fn answer(lua: &Lua, dispatch: &mut dyn Dispatch, budget: &Budget, call: HookCall) {
-    budget.reset();
+fn answer(lua: &Lua, dispatch: &mut dyn Dispatch, limiter: &Limiter, call: HookCall) {
+    limiter.fresh(lua);
     let ran = panic::catch_unwind(AssertUnwindSafe(|| dispatch.run(lua, &call)));
+    // bn-16am: the normal step back if the call hit the limit.
+    limiter.settle(lua);
+    let budget = limiter.budget();
+    let hit = || InstructionLimitHit {
+        limit: budget.limit(),
+    };
     let outcome = match ran {
-        // A script that caught the limit error and returned anyway still
-        // failed its call.
+        // Whatever error came out last (a script that caught the stop may
+        // end on another one), a stopping state ends the call as stopped.
+        Ok(Err(failure)) if limiter.stopping() || is_interrupt(&failure.cause) => {
+            HookOutcome::Stopped
+        }
+        Ok(Ok(_)) if limiter.stopping() => HookOutcome::Stopped,
+        // A script that caught the limit error and returned anyway (or whose
+        // coroutine the hook suspended) still failed its call.
         Ok(Ok(change)) if budget.exceeded() => HookOutcome::Failed {
-            error: ScriptError::new(
-                HOST_SCRIPT,
-                ErrorKind::InstructionLimit,
-                budget.hit().to_string(),
-            ),
+            error: ScriptError::new(HOST_SCRIPT, ErrorKind::InstructionLimit, hit().to_string()),
             partial: change,
         },
+        // The limit error, or what a script that caught it ended on
+        // ("C stack overflow", "error in error handling").
+        Ok(Err(failure)) if budget.exceeded() => HookOutcome::Failed {
+            error: ScriptError::new(
+                failure.script,
+                ErrorKind::InstructionLimit,
+                hit().to_string(),
+            ),
+            partial: failure.partial,
+        },
         Ok(Ok(change)) => HookOutcome::Done(change),
-        Ok(Err(failure)) if is_interrupt(&failure.cause) => HookOutcome::Stopped,
         Ok(Err(failure)) => HookOutcome::Failed {
             error: script_error(&failure.script, &failure.cause),
             partial: failure.partial,
@@ -751,10 +756,106 @@ mod tests {
         let HookOutcome::Failed { error, .. } = ask(&host, 1, HookEvent::Request).outcome else {
             panic!("expected a failure");
         };
+        // bn-16am: the error now reaches the host from inside the script.
         assert_eq!(
             (error.script.as_str(), error.kind),
-            ("teapot", ErrorKind::InstructionLimit)
+            ("sly", ErrorKind::InstructionLimit)
         );
+    }
+
+    /// bn-16am: hooks that catch the limit error (the nested-pcall spinner,
+    /// deep recursion of pcall, xpcall with a looping handler, a coroutine
+    /// the script makes). Each is the body of a hook function.
+    const SWALLOWERS: &[&str] = &[
+        "while true do pcall(function() while true do end end) end",
+        "while true do local function g() pcall(g) end g() end",
+        "local function g() pcall(g) g() end g()",
+        "while true do xpcall(function() while true do end end, function(e) while true do end end) end",
+        "while true do pcall(coroutine.wrap(function() while true do end end)) end",
+        "while true do pcall(table.sort, { 3, 1, 2, 5, 4 }, function(a, b) while true do pcall(function() while true do end end) end end) end",
+        "coroutine.wrap(function() while true do end end)()",
+        "coroutine.wrap(function() local function g() pcall(g) g() end g() end)()",
+    ];
+
+    /// A hook that runs `body` on `request` and returns `{'ok'}` otherwise.
+    fn swallower(body: &str) -> String {
+        format!(
+            "return function(event)\n  if event == 'request' then\n{body}\n  end\n  return {{ 'ok' }}\nend"
+        )
+    }
+
+    #[test]
+    fn a_hook_cannot_swallow_the_limit_and_the_next_call_works() {
+        for body in SWALLOWERS {
+            let host =
+                HookHost::start(&limited(100_000, 256 << 20), chunk("sly", &swallower(body)))
+                    .expect("start");
+            let HookOutcome::Failed { error, .. } = ask(&host, 1, HookEvent::Request).outcome
+            else {
+                panic!("{body}: expected a failure");
+            };
+            // `teapot` when the call returned into the host after the hit
+            // (a coroutine of the script's was suspended, not unwound).
+            assert!(
+                matches!(error.script.as_str(), "sly" | "teapot")
+                    && error.kind == ErrorKind::InstructionLimit,
+                "{body}: {error}"
+            );
+            assert!(error.message.contains("hook-instructions"), "{error}");
+            assert_eq!(
+                ask(&host, 2, HookEvent::Response).outcome,
+                HookOutcome::Done(FlowChange {
+                    tags: vec!["ok".to_owned()],
+                    ..FlowChange::default()
+                }),
+                "{body}"
+            );
+            assert_eq!(host.stop(), StopOutcome::Joined);
+        }
+    }
+
+    #[test]
+    fn the_normal_step_is_back_after_a_hit() {
+        // 50 steps of budget: a 40,000-instruction call passes after the
+        // hit only if the hook is back to one call in INSTRUCTION_STEP.
+        let source = "return function(event)\n  if event == 'request' then\n    while true do pcall(function() while true do end end) end\n  end\n  for i = 1, 10000 do end\n  return { 'ok' }\nend";
+        let host = HookHost::start(&limited(50_000, 256 << 20), chunk("s", source)).expect("start");
+        assert!(matches!(
+            ask(&host, 1, HookEvent::Request).outcome,
+            HookOutcome::Failed { .. }
+        ));
+        for op in 2..5 {
+            assert!(
+                matches!(
+                    ask(&host, op, HookEvent::Response).outcome,
+                    HookOutcome::Done(_)
+                ),
+                "call {op}"
+            );
+        }
+    }
+
+    #[test]
+    fn stop_joins_with_a_hook_that_catches_the_stop() {
+        let limits = Limits {
+            hook_instructions: u64::MAX,
+            ..Limits::default()
+        };
+        for body in SWALLOWERS {
+            let host = HookHost::start(&limits, chunk("sly", &swallower(body))).expect("start");
+            let (spin, rx) = call(1, HookEvent::Request);
+            host.try_call(spin).expect("queued");
+            // Wait until the thread took the call (a second fits in the queue
+            // of 1,024 at once, so look at the reply instead: none yet).
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(rx.try_recv().is_err(), "{body}: still running");
+            assert_eq!(host.stop(), StopOutcome::Joined, "{body}");
+            assert_eq!(
+                rx.recv_timeout(HANG_GUARD).expect("answered").outcome,
+                HookOutcome::Stopped,
+                "{body}"
+            );
+        }
     }
 
     #[test]
