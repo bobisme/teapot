@@ -742,6 +742,7 @@ impl View {
             action_script: None,
             message,
             failed: Vec::new(),
+            skipped: Vec::new(),
         }
     }
 

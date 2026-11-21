@@ -236,13 +236,28 @@ pub struct FlowChange {
     /// call in which no hook failed. The engine tags the flow and charges
     /// health for exactly these scripts.
     pub failed: Vec<ScriptError>,
+    /// bn-2eis: the scripts of the call the hook thread did not run because
+    /// they were disabled when it reached them (by health, the watchdog or
+    /// the trust watcher, after the call was planned), in order, each once.
+    /// Not a change: a skipped script counts neither a call nor an error,
+    /// and the flow goes on without its edits.
+    pub skipped: Vec<String>,
 }
 
 impl FlowChange {
-    /// True when the hooks changed nothing.
+    /// True when the hooks changed nothing (a skipped script changes
+    /// nothing).
     #[must_use]
-    pub fn is_empty(&self) -> bool {
-        *self == Self::default()
+    pub const fn is_empty(&self) -> bool {
+        self.request.is_none()
+            && self.response.is_none()
+            && self.tags.is_empty()
+            && self.note.is_none()
+            && self.action.is_none()
+            && self.action_by.is_none()
+            && self.action_script.is_none()
+            && self.message.is_none()
+            && self.failed.is_empty()
     }
 }
 

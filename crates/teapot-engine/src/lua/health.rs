@@ -17,6 +17,29 @@
 //! one hook thread. A failure is an error, a limit, a timeout or a full
 //! queue (plan 8); any call that ran without error resets the run.
 //!
+//! # The calls already queued (bn-2eis)
+//!
+//! The stage's filter acts when a call is planned; the calls already in the
+//! hook queue were planned before. So every disable also turns the script
+//! off on its switch in the hook table (`HookTable::switch_off`, one atomic
+//! per script), which the hook thread reads once per script per call and
+//! skips the script on: a skipped script counts neither a call nor an error
+//! (`FlowChange::skipped`), and the flow goes on without its edits while the
+//! other scripts' hooks in the call still run. The three disablers set it:
+//! this record (its failures, [`Health::disable_stuck`] for the
+//! watchdog, [`Health::turn_off`]) and the trust watcher
+//! (`Lua::disable_scripts`). Only a reload ([`Health::adopt`] after
+//! [`Health::reset`]) or trusting again (which reloads) turns one on.
+//!
+//! The run that disables is counted on the hook thread too: it adds each
+//! error and limit of a script and clears the run on a call that ran clean,
+//! in the order the calls run, and turns the script off itself at the
+//! threshold before it takes the next call; health adds the timeouts and
+//! full queues it blames ([`HookTable::charge`]). Health's own run counts in
+//! the order the replies arrive, after the hook thread may have run more
+//! queued calls; with the switch the number of failures at a disable is the
+//! threshold exactly, whatever the concurrency.
+//!
 //! # Who is blamed
 //!
 //! An error or an instruction limit is charged to the script that raised
@@ -66,10 +89,11 @@
 //! Owner: bn-30oe.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use serde::Serialize;
+use teapot_lua::api::on::HookTable;
 use teapot_lua::error::{ErrorKind, ScriptError};
 use teapot_lua::handoff::{HookEvent, HookOutcome, HookRef};
 use teapot_lua::script::Generation;
@@ -311,6 +335,9 @@ struct Inner {
     entries: Vec<(String, Entry)>,
     /// Timeouts and full queues no script held the hook thread for.
     unattributed: Counts,
+    /// bn-2eis: the hook table of the set loaded now ([`Health::adopt`]),
+    /// whose switches the hook thread reads; `None` before the first load.
+    table: Option<Arc<HookTable>>,
 }
 
 /// Which counter a failure goes in.
@@ -363,6 +390,7 @@ impl Health {
                     timeouts: 0,
                     busy: 0,
                 },
+                table: None,
             }),
             bus: OnceLock::new(),
             on_disable: OnceLock::new(),
@@ -500,14 +528,51 @@ impl Health {
         entry.last = Some(failure);
         entry.reason = Some(reason);
         self.any_disabled.store(true, Ordering::Release);
+        // bn-2eis: and the calls already queued skip it.
+        if let Some(table) = &inner.table {
+            table.switch_off(name);
+        }
         drop(inner);
     }
 
     /// Lua is off for the rest of the engine run (bn-240q): every script
-    /// answers [`Self::disabled`] with `why`.
+    /// answers [`Self::disabled`] with `why`, and the hook thread skips
+    /// every script in the calls already queued (bn-2eis).
     pub fn turn_off(&self, why: String) {
         *self.off.lock().unwrap_or_else(PoisonError::into_inner) = Some(why);
         self.any_disabled.store(true, Ordering::Release);
+        let table = self.lock().table.clone();
+        if let Some(table) = table {
+            table.switch_off_all();
+        }
+    }
+
+    /// bn-2eis: hands the switches of the set just swapped in (`table`) to
+    /// health, and sets them from the record: after a reload (`fresh`) every
+    /// script is on with an empty run (a reload is what enables a script);
+    /// after another swap (the trust watcher's, a replacement) each script
+    /// keeps its run and a disabled one stays off. Once Lua is off every
+    /// script is off. Arms the hook thread's disable at
+    /// [`Self::disable_after`]. Called by the loader after
+    /// [`Self::reset`], [`Self::replace`] or [`Self::carry`].
+    pub fn adopt(&self, table: &Arc<HookTable>, fresh: bool) {
+        let off = self.off_now().is_some();
+        let mut inner = self.lock();
+        if fresh {
+            table.switch_all_on();
+        }
+        for (name, entry) in &inner.entries {
+            table.seed(name, entry.consecutive);
+            if entry.disabled {
+                table.switch_off(name);
+            }
+        }
+        table.arm(self.disable_after);
+        if off {
+            table.switch_off_all();
+        }
+        inner.table = Some(Arc::clone(table));
+        drop(inner);
     }
 
     fn off_now(&self) -> Option<String> {
@@ -609,13 +674,21 @@ impl Health {
         // bn-9lfc: scripts that raised an ordinary error in a call that went
         // on to the later scripts: each is charged, the others count a
         // success.
-        let soft: &[ScriptError] = match outcome {
-            HookOutcome::Done(change) => &change.failed,
-            HookOutcome::Failed { partial, .. } => &partial.failed,
-            _ => &[],
+        let (soft, skipped): (&[ScriptError], &[String]) = match outcome {
+            HookOutcome::Done(change) => (&change.failed, &change.skipped),
+            HookOutcome::Failed { partial, .. } => (&partial.failed, &partial.skipped),
+            _ => (&[], &[]),
         };
+        // bn-2eis: the switches of this call's set, for the failures the
+        // hook thread did not see (it counts errors and limits itself).
+        let table = inner.table.clone().filter(|t| t.generation() == generation);
         let reached = failing.map_or(scripts.len(), |i| i + 1);
         for (at, name) in scripts.iter().take(reached).enumerate() {
+            // bn-2eis: a script the hook thread skipped (disabled after the
+            // call was planned) did not run: neither a call nor a failure.
+            if skipped.contains(name) {
+                continue;
+            }
             let Some((_, entry)) = inner.entries.iter_mut().find(|(n, _)| n == name) else {
                 continue;
             };
@@ -631,21 +704,42 @@ impl Health {
             if call_level {
                 continue;
             }
-            if let Some(error) = soft.iter().find(|e| e.script == *name) {
+            let failed = if let Some(error) = soft.iter().find(|e| e.script == *name) {
                 entry.fail(event, Which::Error, failure_of_error(event, error));
-            } else if failing == Some(at) || (failing.is_none() && !is_ok(outcome)) {
+                true
+            } else if failing == Some(at) {
                 entry.fail(event, which_of(outcome), failure_of(event, outcome));
+                true
+            } else if failing.is_none() && !is_ok(outcome) {
+                // The host failed the call (not one of its scripts): the
+                // hook thread did not count it against the script.
+                entry.fail(event, which_of(outcome), failure_of(event, outcome));
+                if let Some(table) = &table {
+                    table.charge(name);
+                }
+                true
             } else {
                 entry.consecutive = 0;
-            }
-            self.note_disabled(entry, name, &mut disabled);
+                false
+            };
+            self.note_disabled(
+                entry,
+                name,
+                &mut disabled,
+                table.as_deref().filter(|_| failed),
+            );
         }
         if call_level {
             let which = which_of(outcome);
             let held = blame.and_then(|b| inner.entries.iter_mut().find(|(n, _)| n == b));
             if let Some((name, entry)) = held {
                 entry.fail(event, which, failure_of(event, outcome));
-                self.note_disabled(entry, name, &mut disabled);
+                // bn-2eis: the hook thread cannot see a timeout or a full
+                // queue: health adds it to the script's run on the switch.
+                if let Some(table) = &table {
+                    table.charge(name);
+                }
+                self.note_disabled(entry, name, &mut disabled, table.as_deref());
             } else {
                 let mut counts = Counts::default();
                 match which {
@@ -661,9 +755,29 @@ impl Health {
 
     /// Marks `entry` disabled when its run reached the threshold, and queues
     /// the announcement.
-    fn note_disabled(&self, entry: &mut Entry, name: &str, out: &mut Vec<(String, Failure)>) {
-        if !entry.disabled && entry.consecutive >= self.disable_after {
+    ///
+    /// bn-2eis: the run is the longer of health's (in the order the replies
+    /// were counted) and the hook thread's (in the order the calls ran, which
+    /// turned the script off itself at the threshold); `table` is the set's
+    /// switches when this record failed the script, else `None`. A script
+    /// health disables is turned off on the switch too, so the calls already
+    /// queued skip it.
+    fn note_disabled(
+        &self,
+        entry: &mut Entry,
+        name: &str,
+        out: &mut Vec<(String, Failure)>,
+        table: Option<&HookTable>,
+    ) {
+        let run = table
+            .and_then(|t| t.failures_in_a_row(name))
+            .unwrap_or(0)
+            .max(entry.consecutive);
+        if !entry.disabled && run >= self.disable_after {
             entry.disabled = true;
+            if let Some(table) = table {
+                table.switch_off(name);
+            }
             self.any_disabled.store(true, Ordering::Release);
             if let Some(last) = entry.last.clone() {
                 entry.reason = Some(self.failures_reason(&last));
@@ -1095,6 +1209,101 @@ mod tests {
         h.reset(Generation(2), ["a"]);
         assert!(h.disabled("a").is_some(), "a reload does not turn Lua on");
         assert_eq!(h.report().lua_off.as_deref(), Some("Lua is off: stuck"));
+    }
+
+    /// A real hook table of scripts `a` and `b` (generation `G`), from a
+    /// started hook thread (kept alive by the returned host).
+    fn table() -> (teapot_lua::hook::HookHost, Arc<HookTable>) {
+        use teapot_lua::api::on::{ScriptText, setup};
+        let quiet = "local t = require('teapot')\nt.on('request', function() end)";
+        let (setup, rx) = setup(
+            G,
+            vec![ScriptText::new("a", quiet), ScriptText::new("b", quiet)],
+        );
+        let host =
+            teapot_lua::hook::HookHost::start(&teapot_lua::Limits::default(), setup).expect("host");
+        let table = rx.recv().expect("table");
+        (host, table)
+    }
+
+    fn skipped(script: &str) -> HookOutcome {
+        HookOutcome::Done(FlowChange {
+            skipped: vec![script.to_owned()],
+            ..FlowChange::default()
+        })
+    }
+
+    #[test]
+    fn a_skipped_script_counts_neither_a_call_nor_a_failure() {
+        // bn-2eis: the hook thread skipped "a" (off after the call was
+        // planned); "b" ran.
+        let h = health(2);
+        let soft = HookOutcome::Done(FlowChange {
+            failed: vec![ScriptError::new("a", ErrorKind::Runtime, "x")],
+            ..FlowChange::default()
+        });
+        rec(&h, &["a", "b"], &soft);
+        rec(&h, &["a", "b"], &skipped("a"));
+        rec(&h, &["a", "b"], &skipped("a"));
+        let report = h.report();
+        let a = &report.scripts[0];
+        assert_eq!((a.total.calls, a.total.errors), (1, 1));
+        assert_eq!(a.consecutive_failures, 1, "a skip is not a success");
+        assert_eq!(report.scripts[1].total.calls, 3);
+        assert!(!h.is_disabled("a"));
+    }
+
+    #[test]
+    fn every_disable_turns_the_switch_off_and_only_a_reload_turns_it_on() {
+        let (_host, table) = table();
+        let h = health(2);
+        h.adopt(&table, true);
+        // Health's own disable.
+        rec(&h, &["a"], &failed("a"));
+        assert!(!table.is_switched_off("a"));
+        rec(&h, &["a"], &failed("a"));
+        assert!(h.is_disabled("a"));
+        assert!(table.is_switched_off("a"));
+        // The watchdog's.
+        h.disable_stuck("b", stuck("held"), "held".to_owned());
+        assert!(table.is_switched_off("b"));
+        // A swap that is not a reload keeps them off; a reload turns them on.
+        h.carry(G, ["a", "b"]);
+        table.switch_all_on();
+        h.adopt(&table, false);
+        assert!(table.is_switched_off("a") && table.is_switched_off("b"));
+        h.reset(G, ["a", "b"]);
+        h.adopt(&table, true);
+        assert!(!table.is_switched_off("a") && !table.is_switched_off("b"));
+        // Lua off: every script, and a reload does not turn them on.
+        h.turn_off("Lua is off".to_owned());
+        assert!(table.is_switched_off("a") && table.is_switched_off("b"));
+        h.reset(G, ["a", "b"]);
+        h.adopt(&table, true);
+        assert!(table.is_switched_off("a"));
+    }
+
+    #[test]
+    fn a_blamed_timeout_counts_in_the_hook_threads_run_and_its_disable_is_healths() {
+        let (_host, table) = table();
+        let h = health(3);
+        h.adopt(&table, true);
+        rec_held(&h, &["a", "b"], &HookOutcome::TimedOut, Some("b"));
+        assert_eq!(table.failures_in_a_row("b"), Some(1));
+        assert_eq!(table.failures_in_a_row("a"), Some(0));
+        // The hook thread counted two more failures of b (errors in calls
+        // whose replies are not counted yet): b is off there, and health
+        // disables it at the next failure it records, its own run at 2.
+        assert!(!table.charge("b"));
+        assert!(table.charge("b"));
+        assert!(!h.is_disabled("b"));
+        rec_held(&h, &["b"], &HookOutcome::Busy, Some("b"));
+        assert_eq!(h.report().scripts[1].consecutive_failures, 2);
+        assert!(h.is_disabled("b"));
+        let report = h.report();
+        assert_eq!(report.scripts[1].total.timeouts, 1);
+        assert_eq!(report.scripts[1].total.busy, 1);
+        assert!(report.scripts[1].reason.is_some());
     }
 
     #[test]

@@ -12,8 +12,8 @@
 //! 30 s is a hang guard.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 use asupersync::Cx;
 use asupersync::runtime::RuntimeBuilder;
@@ -26,6 +26,7 @@ use teapot_engine::lua::trust::{ScriptTrust, Verdict};
 use teapot_engine::obs::counters::Counters;
 use teapot_engine::policy_lock::PolicyLock;
 use teapot_lua::handoff::{HookEvent, HookOutcome};
+use teapot_lua::hook::Work;
 use teapot_lua::loader::ScriptFile;
 use teapot_lua::script::Source;
 use teapot_store::config::lua::LuaConfig;
@@ -478,5 +479,88 @@ fn a_file_replaced_between_the_check_and_the_load_runs_the_checked_bytes() {
         lua.set_script_trust(trust.clone().check());
         assert_eq!(lua.trust_tick(cx, None).await, [("sign".to_owned(), true)]);
     });
+    lua.stop();
+}
+
+/// bn-2eis: a hook call queued before the watcher disables a script (it was
+/// planned with it) does not run it: the hook thread skips the script and
+/// runs the others' hooks of the call.
+#[test]
+fn a_script_the_watcher_disables_is_skipped_in_a_call_already_queued() {
+    let w = World::new();
+    let project = w.project("shop");
+    let text = marking(&w.marker("sign"), "sign");
+    write(&project, "sign", &text);
+    write(&w.user, "mine", &marking(&w.marker("mine"), "mine"));
+    let lua = Arc::new(host());
+    let trust = w.trust("p-shop", &project);
+    trust
+        .trust(&PolicyLock::unlocked(), &read(&project, "sign"))
+        .expect("trust");
+    lua.set_script_trust(trust.check());
+    on_runtime(async |cx| {
+        lua.load_scripts(cx, w.dirs(&project), None)
+            .await
+            .expect("load");
+        assert_eq!(trace(&w, &lua, cx).await, "mine;sign;");
+    });
+
+    // Hold the hook thread, then queue one call planned with both scripts.
+    let (release, held) = mpsc::channel::<()>();
+    let (entered, on_thread) = mpsc::channel::<()>();
+    let work: Work = Box::new(move |_, _| {
+        let _ = entered.send(());
+        let _ = held.recv();
+    });
+    assert!(lua.hook().try_run(work).is_ok(), "the blocker was queued");
+    on_thread
+        .recv_timeout(HANG_GUARD)
+        .expect("the thread is held");
+    let trace_at = trace_file(&w.marker("x"));
+    let _ = std::fs::remove_file(&trace_at);
+    let set = lua.scripts();
+    let plan = set.table.plan(HookEvent::Request, None).expect("planned");
+    assert_eq!(plan.hooks.len(), 2, "planned with both");
+    let (answered, answer) = mpsc::channel();
+    lua.hook().notify(
+        HookRequest {
+            generation: plan.generation,
+            event: plan.event,
+            hooks: plan.hooks,
+            flow: plan.flow,
+        },
+        Box::new(move |outcome| {
+            let _ = answered.send(outcome);
+        }),
+    );
+
+    // One byte changes; the watcher's look runs while the call waits.
+    write(&project, "sign", &text.replacen("sign;", "SIGN;", 1));
+    let watcher = {
+        let lua = Arc::clone(&lua);
+        std::thread::spawn(move || on_runtime(async |cx| lua.trust_tick(cx, None).await))
+    };
+    let began = Instant::now();
+    while !set.table.is_switched_off("sign") {
+        assert!(began.elapsed() < HANG_GUARD, "the watcher did not disable");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!set.table.is_switched_off("mine"));
+    drop(release);
+    let outcome = answer.recv_timeout(HANG_GUARD).expect("the call ran");
+    let HookOutcome::Done(change) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(change.skipped, ["sign"]);
+    assert_eq!(
+        std::fs::read_to_string(&trace_at).unwrap_or_default(),
+        "mine;",
+        "the disabled script's hook did not run"
+    );
+    assert_eq!(
+        watcher.join().expect("watcher"),
+        [("sign".to_owned(), true)]
+    );
+    on_runtime(async |cx| assert_eq!(trace(&w, &lua, cx).await, "mine;"));
     lua.stop();
 }
