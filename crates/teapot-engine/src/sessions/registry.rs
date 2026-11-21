@@ -1,0 +1,1139 @@
+//! The engine's sessions in memory, and their write-behind to `project.db`.
+//!
+//! See the module above ("Concurrency and persistence") for the rules this
+//! file keeps. In short: one [`Sessions`] per engine holds every loaded
+//! [`Session`] behind one lock, held only for pure operations (a jar
+//! lookup, a `Set-Cookie` learned, a header list copied), never across an
+//! await or any I/O. Learning records each cookie it set or removed as a
+//! [`JarChange`]; a flusher thread merges the waiting changes into the
+//! stored row through the store writer ([`WriterPersist`]), off the send
+//! path, so the row stays the truth for everything a command writes. A
+//! second lock (the I/O gate) orders the flusher's writes against
+//! [`Sessions::invalidate`]'s re-reads. Owner: bn-wef0.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+
+use teapot_core::cookie::{Cookie, CookieRequest, Jar};
+use teapot_core::flow::{Destination, Headers, Request, Response, Scheme};
+use teapot_core::session::{Secret, Session, SessionName, SessionRef};
+use teapot_store::budget::CaptureHandle;
+use time::OffsetDateTime;
+
+use crate::clock::SharedClock;
+
+/// One cookie as learning left it, by identity (name, domain, path): set
+/// to `cookie`, or gone (`None`). The value is a [`Secret`] inside the
+/// cookie: `Debug` does not show it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JarChange {
+    /// The cookie's name.
+    pub name: String,
+    /// Its domain.
+    pub domain: String,
+    /// Its path.
+    pub path: String,
+    /// The cookie now, or `None` when it was removed (deleted or expired).
+    pub cookie: Option<Cookie>,
+}
+
+impl JarChange {
+    fn is(&self, cookie: &Cookie) -> bool {
+        cookie.name == self.name && cookie.domain == self.domain && cookie.path == self.path
+    }
+}
+
+type CookieKey = (String, String, String);
+
+fn key(cookie: &Cookie) -> CookieKey {
+    (
+        cookie.name.clone(),
+        cookie.domain.clone(),
+        cookie.path.clone(),
+    )
+}
+
+fn changes_of(pending: &BTreeMap<CookieKey, Option<Cookie>>) -> Vec<JarChange> {
+    pending
+        .iter()
+        .map(|((name, domain, path), cookie)| JarChange {
+            name: name.clone(),
+            domain: domain.clone(),
+            path: path.clone(),
+            cookie: cookie.clone(),
+        })
+        .collect()
+}
+
+/// `jar` with `changes` applied: each changed identity replaced or
+/// removed, every other cookie kept. A result over the jar's bounds keeps
+/// `jar` as it was, and the log says so.
+#[must_use]
+pub fn merge_jar(jar: &Jar, changes: &[JarChange]) -> Jar {
+    if changes.is_empty() {
+        return jar.clone();
+    }
+    let mut cookies: Vec<Cookie> = jar
+        .iter()
+        .filter(|c| !changes.iter().any(|change| change.is(c)))
+        .cloned()
+        .collect();
+    cookies.extend(changes.iter().filter_map(|c| c.cookie.clone()));
+    Jar::from_cookies(cookies).unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "sessions: learned cookies do not fit the stored jar; it is kept as stored");
+        jar.clone()
+    })
+}
+
+/// Where a session's changes are written and read back from (the store
+/// writer in the engine; tests give their own).
+pub trait Persist: Send + Sync {
+    /// Writes `session` whole: adding the row when `create`, else only
+    /// when it exists. `Ok(false)` when there was no row to change.
+    ///
+    /// # Errors
+    ///
+    /// Why nothing was written, with no value in it; the change stays
+    /// waiting and is tried again with the next change and at stop.
+    fn save(&self, session: &Session, create: bool) -> Result<bool, String>;
+
+    /// Merges `changes` into the stored jar of `name` ([`merge_jar`]) and
+    /// moves its `last_used_at` forward to `last_used`, in one
+    /// transaction; nothing else in the row is touched. `Ok(false)` when
+    /// there is no row (it was removed): nothing is written.
+    ///
+    /// # Errors
+    ///
+    /// As [`Persist::save`].
+    fn learned(
+        &self,
+        name: &SessionName,
+        changes: &[JarChange],
+        last_used: Option<OffsetDateTime>,
+    ) -> Result<bool, String>;
+
+    /// Removes `name`'s row (`teapot_store::sessions::remove`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Persist::save`].
+    fn remove(&self, name: &SessionName) -> Result<(), String>;
+
+    /// Reads `name`'s row with its declared fields filled; `None` when
+    /// there is none.
+    ///
+    /// # Errors
+    ///
+    /// Why it could not be read.
+    fn load(&self, name: &SessionName) -> Result<Option<Session>, String>;
+
+    /// Reads the project default (`[sessions] default`).
+    ///
+    /// # Errors
+    ///
+    /// Why it could not be read.
+    fn default_session(&self) -> Result<Option<SessionRef>, String>;
+}
+
+/// [`Persist`] through the store writer's own connection.
+///
+/// The one writer stays the only writer (bn-pfv), as `t.store` does
+/// (`crate::lua::access`). Each call waits at most about 30 s for the
+/// writer (`CaptureHandle::run_on_writer`) and fails when capture is not
+/// running.
+pub struct WriterPersist {
+    capture: CaptureHandle,
+    /// `config.toml`, for the declared fields of a session read back.
+    config: PathBuf,
+}
+
+impl WriterPersist {
+    /// Writes through `capture`; declarations are read from `config`.
+    #[must_use]
+    pub const fn new(capture: CaptureHandle, config: PathBuf) -> Self {
+        Self { capture, config }
+    }
+
+    fn declared(&self) -> Result<teapot_store::config::sessions::Sessions, String> {
+        teapot_store::config::Config::load(&self.config)
+            .and_then(|config| config.section::<teapot_store::config::sessions::Sessions>())
+            .map_err(|e| e.to_string())
+    }
+}
+
+impl fmt::Debug for WriterPersist {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("WriterPersist")
+    }
+}
+
+impl Persist for WriterPersist {
+    fn save(&self, session: &Session, create: bool) -> Result<bool, String> {
+        let session = session.clone();
+        self.capture
+            .run_on_writer(move |conn, _, _, _| {
+                if create {
+                    teapot_store::sessions::save(conn, &session).map(|()| true)
+                } else {
+                    let name = session.name.clone();
+                    teapot_store::sessions::update(conn, &name, |row| *row = session)
+                }
+            })
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())
+    }
+
+    fn learned(
+        &self,
+        name: &SessionName,
+        changes: &[JarChange],
+        last_used: Option<OffsetDateTime>,
+    ) -> Result<bool, String> {
+        let name = name.clone();
+        let changes = changes.to_vec();
+        self.capture
+            .run_on_writer(move |conn, _, _, _| {
+                teapot_store::sessions::update(conn, &name, |row| {
+                    row.jar = merge_jar(&row.jar, &changes);
+                    if last_used > row.last_used_at {
+                        row.last_used_at = last_used;
+                    }
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())
+    }
+
+    fn remove(&self, name: &SessionName) -> Result<(), String> {
+        let name = name.clone();
+        self.capture
+            .run_on_writer(move |conn, _, _, _| teapot_store::sessions::remove(conn, &name))
+            .map_err(|e| e.to_string())?
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+
+    fn load(&self, name: &SessionName) -> Result<Option<Session>, String> {
+        let wanted = name.clone();
+        let row = self
+            .capture
+            .run_on_writer(move |conn, _, _, _| teapot_store::sessions::load(conn, &wanted))
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        let Some(mut session) = row else {
+            return Ok(None);
+        };
+        match self.declared() {
+            Ok(declared) => {
+                if let Err(e) = declared.apply_to(&mut session) {
+                    tracing::warn!(session = %name, error = %e, "sessions: the declaration was not applied");
+                }
+            }
+            Err(e) => {
+                tracing::warn!(session = %name, error = %e, "sessions: config.toml could not be read; the session is used without its declaration");
+            }
+        }
+        Ok(Some(session))
+    }
+
+    fn default_session(&self) -> Result<Option<SessionRef>, String> {
+        // bn-4rt6: read `[sessions] default` from `self.declared()` here.
+        Ok(None)
+    }
+}
+
+/// What a job listener's session does to the flows on it
+/// ([`Sessions::bind_listener`], read by the session stage).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListenerUse {
+    /// Apply the session to each request and learn from each response.
+    Apply,
+    /// Only learn from the responses: the client keeps its own cookies
+    /// (the crawl browser, which gets the session's cookies through CDP,
+    /// bn-11yf).
+    LearnOnly,
+}
+
+/// A job listener's session.
+#[derive(Debug, Clone)]
+pub struct Binding {
+    /// The session.
+    pub session: SessionRef,
+    /// Apply and learn, or learn only.
+    pub use_: ListenerUse,
+}
+
+/// One session and what of it waits to be written.
+struct Entry {
+    session: Session,
+    /// Bumped by every change that must reach the store.
+    version: u64,
+    /// The last version written.
+    saved: u64,
+    /// Used since it was last written (`last_used_at` only: written at
+    /// stop or with the next change, never on its own).
+    touched: bool,
+    /// The cookies learned and not written yet, by identity.
+    pending: BTreeMap<CookieKey, Option<Cookie>>,
+    /// A whole-session write waits ([`Sessions::insert`] or
+    /// [`Sessions::update`]); `Some(true)` adds the row.
+    whole: Option<bool>,
+}
+
+impl Entry {
+    const fn loaded(session: Session) -> Self {
+        Self {
+            session,
+            version: 0,
+            saved: 0,
+            touched: false,
+            pending: BTreeMap::new(),
+            whole: None,
+        }
+    }
+
+    const fn dirty(&self) -> bool {
+        self.version > self.saved
+    }
+
+    fn changes(&self) -> Vec<JarChange> {
+        changes_of(&self.pending)
+    }
+
+    /// Puts back changes taken for a write that failed, under any made
+    /// since (newer wins).
+    fn restore(&mut self, taken: BTreeMap<CookieKey, Option<Cookie>>, whole: Option<bool>) {
+        for (key, cookie) in taken {
+            self.pending.entry(key).or_insert(cookie);
+        }
+        if let Some(create) = whole {
+            self.whole = Some(create || self.whole == Some(true));
+        }
+    }
+}
+
+/// One write the flusher makes.
+enum Write {
+    Whole {
+        session: Box<Session>,
+        create: bool,
+    },
+    Learned {
+        name: SessionName,
+        changes: Vec<JarChange>,
+        last_used: Option<OffsetDateTime>,
+    },
+}
+
+impl Write {
+    const fn name(&self) -> &SessionName {
+        match self {
+            Self::Whole { session, .. } => &session.name,
+            Self::Learned { name, .. } => name,
+        }
+    }
+}
+
+/// A write taken from an entry, with what to put back if it fails.
+struct Taken {
+    write: Write,
+    version: u64,
+    pending: BTreeMap<CookieKey, Option<Cookie>>,
+    whole: Option<bool>,
+}
+
+#[derive(Default)]
+struct State {
+    sessions: BTreeMap<SessionName, Entry>,
+    /// Rows to delete, in order, before any save.
+    removed: Vec<SessionName>,
+    /// Extra header names any session sends or declares, lower case:
+    /// what `anon` strips besides `Cookie` and `Authorization`.
+    declared: BTreeSet<String>,
+    /// The project default (`[sessions] default`, bn-4rt6).
+    default: Option<SessionRef>,
+    /// Job listeners and the session each carries.
+    listeners: BTreeMap<SocketAddr, Binding>,
+    persist: Option<Arc<dyn Persist>>,
+    /// A write failed: wait for the next change before trying again.
+    held: bool,
+    stopping: bool,
+    writes: u64,
+    failures: u64,
+}
+
+impl State {
+    fn has_work(&self) -> bool {
+        !self.removed.is_empty() || self.sessions.values().any(Entry::dirty)
+    }
+
+    fn claim(&mut self, session: &Session) {
+        for header in session.headers() {
+            self.declared.insert(header.name().to_ascii_lowercase());
+        }
+    }
+
+    fn failed(&mut self, why: &str) {
+        self.failures += 1;
+        self.held = true;
+        tracing::error!(error = %why, "sessions: a session change was not written; it is tried again with the next change and at stop");
+    }
+}
+
+struct Inner {
+    clock: SharedClock,
+    state: Mutex<State>,
+    /// The I/O gate: held across each round of writes and across an
+    /// invalidation's read and swap, always taken before `state`.
+    io: Mutex<()>,
+    wake: Condvar,
+    flusher: Mutex<Option<JoinHandle<()>>>,
+    /// The number of bound listeners, read without the lock by the stage
+    /// for every relayed flow.
+    bound: AtomicUsize,
+}
+
+/// The engine's sessions (module docs). Clones share them.
+#[derive(Clone)]
+pub struct Sessions {
+    inner: Arc<Inner>,
+}
+
+impl fmt::Debug for Sessions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = self.lock();
+        let names: Vec<&str> = state.sessions.keys().map(SessionName::as_str).collect();
+        f.debug_struct("Sessions")
+            .field("sessions", &names)
+            .field("listeners", &state.listeners.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Counts for status and tests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionsStatus {
+    /// Sessions in memory.
+    pub sessions: usize,
+    /// Sessions changed since their last write, plus rows waiting to be
+    /// removed.
+    pub waiting: usize,
+    /// Writes done (saves and removals).
+    pub writes: u64,
+    /// Writes and re-reads that failed (each one is also logged).
+    pub failures: u64,
+}
+
+impl Sessions {
+    /// No sessions, kept in memory only until [`Self::persist_with`].
+    #[must_use]
+    pub fn new(clock: SharedClock) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                clock,
+                state: Mutex::new(State::default()),
+                io: Mutex::new(()),
+                wake: Condvar::new(),
+                flusher: Mutex::new(None),
+                bound: AtomicUsize::new(0),
+            }),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn io(&self) -> MutexGuard<'_, ()> {
+        self.inner.io.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn now(&self) -> OffsetDateTime {
+        self.inner.clock.now_utc()
+    }
+
+    /// Puts sessions read from the store into memory, as written (not
+    /// waiting for a write).
+    pub fn load(&self, sessions: impl IntoIterator<Item = Session>) {
+        let mut state = self.lock();
+        for session in sessions {
+            state.claim(&session);
+            state
+                .sessions
+                .insert(session.name.clone(), Entry::loaded(session));
+        }
+    }
+
+    /// Fills the declared fields (login macro, logged-out rule) from
+    /// `[sessions.<name>]` and notes every declared header name, which
+    /// `anon` strips too.
+    pub fn declare(&self, declared: &teapot_store::config::sessions::Sessions) {
+        let mut state = self.lock();
+        for table in declared.named.values() {
+            for name in &table.headers {
+                state.declared.insert(name.to_ascii_lowercase());
+            }
+        }
+        for entry in state.sessions.values_mut() {
+            if let Err(e) = declared.apply_to(&mut entry.session) {
+                tracing::warn!(session = %entry.session.name, error = %e, "sessions: the declaration was not applied");
+            }
+        }
+    }
+
+    /// Writes changes through `persist` from now on ([`Self::flush`], or
+    /// the flusher thread once [`Self::start_flusher`] ran), and reads
+    /// from it on [`Self::invalidate`].
+    pub fn persist_with(&self, persist: Arc<dyn Persist>) {
+        self.lock().persist = Some(persist);
+    }
+
+    /// Starts the flusher thread: it writes each change as soon as it is
+    /// made, the changes made during one write folded into the next.
+    pub fn start_flusher(&self) {
+        let sessions = self.clone();
+        match std::thread::Builder::new()
+            .name("sessions".to_owned())
+            .spawn(move || sessions.flush_loop())
+        {
+            Ok(handle) => {
+                *self
+                    .inner
+                    .flusher
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(handle);
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "sessions: the writer thread did not start; changes are written at stop");
+            }
+        }
+    }
+
+    /// Adds `session`, or replaces the one of that name, and writes it
+    /// whole, adding its row. For a change the engine makes itself; a
+    /// command that writes the row calls [`Self::invalidate`] instead.
+    pub fn insert(&self, session: Session) {
+        let mut state = self.lock();
+        state.claim(&session);
+        state.removed.retain(|n| *n != session.name);
+        let name = session.name.clone();
+        let version = state.sessions.get(&name).map_or(0, |e| e.version);
+        let saved = state.sessions.get(&name).map_or(0, |e| e.saved);
+        state.sessions.insert(
+            name,
+            Entry {
+                version: version + 1,
+                saved,
+                whole: Some(true),
+                ..Entry::loaded(session)
+            },
+        );
+        state.held = false;
+        drop(state);
+        self.inner.wake.notify_all();
+    }
+
+    /// Changes `name` with `edit` and writes it whole (only while its row
+    /// exists); `None` when there is no such session. For a change the
+    /// engine makes itself (pausing a session).
+    pub fn update<T>(&self, name: &SessionName, edit: impl FnOnce(&mut Session) -> T) -> Option<T> {
+        let mut state = self.lock();
+        let now = self.now();
+        let entry = state.sessions.get_mut(name)?;
+        let out = edit(&mut entry.session);
+        entry.session.updated_at = now;
+        entry.version += 1;
+        entry.whole = Some(entry.whole == Some(true));
+        let session = entry.session.clone();
+        state.claim(&session);
+        state.held = false;
+        drop(state);
+        self.inner.wake.notify_all();
+        Some(out)
+    }
+
+    /// Removes `name` from memory and its row from the store; false when
+    /// there was none.
+    #[must_use = "false means there was no such session"]
+    pub fn remove(&self, name: &SessionName) -> bool {
+        let mut state = self.lock();
+        let had = state.sessions.remove(name).is_some();
+        if had {
+            state.removed.push(name.clone());
+            state.held = false;
+        }
+        drop(state);
+        self.inner.wake.notify_all();
+        had
+    }
+
+    /// The store changed `name` (`None`: the project default): a command
+    /// wrote the row (bn-4rt6, `SessionHost::changed`). Reads it back so
+    /// the next send uses what was written:
+    ///
+    /// - the row as stored, its declaration filled, with every cookie
+    ///   learned and not written yet put back on top (they are written
+    ///   with the next write, merged into the row);
+    /// - no row: the session leaves memory with what it had waiting, and
+    ///   a send that names it is refused (`session-unknown`);
+    /// - a read that fails: the session leaves memory too (a send refuses
+    ///   rather than use what may be stale), the failure is counted in
+    ///   [`SessionsStatus::failures`] and logged.
+    ///
+    /// It waits for a write in flight, and a write never runs between its
+    /// read and its swap (the I/O gate), so a cookie learned meanwhile is
+    /// neither lost nor written twice. Blocking: call it off the runtime's
+    /// workers, as the commands do with the store.
+    pub fn invalidate(&self, name: Option<&SessionName>) {
+        let _io = self.io();
+        let Some(persist) = self.lock().persist.clone() else {
+            return;
+        };
+        let Some(name) = name else {
+            match persist.default_session() {
+                Ok(default) => self.lock().default = default,
+                Err(why) => {
+                    self.lock().failures += 1;
+                    tracing::error!(error = %why, "sessions: the project default could not be read again; the one in force is kept");
+                }
+            }
+            return;
+        };
+        let read = persist.load(name);
+        let mut state = self.lock();
+        match read {
+            Ok(Some(mut session)) => {
+                state.claim(&session);
+                if let Some(entry) = state.sessions.get_mut(name) {
+                    session.jar = merge_jar(&session.jar, &entry.changes());
+                    if entry.session.last_used_at > session.last_used_at {
+                        session.last_used_at = entry.session.last_used_at;
+                    }
+                    entry.session = session;
+                    entry.whole = None;
+                } else {
+                    state.sessions.insert(name.clone(), Entry::loaded(session));
+                }
+                drop(state);
+            }
+            Ok(None) => {
+                state.sessions.remove(name);
+                state.removed.retain(|n| n != name);
+                drop(state);
+            }
+            Err(why) => {
+                state.sessions.remove(name);
+                state.failures += 1;
+                drop(state);
+                tracing::error!(session = %name, error = %why, "sessions: a changed session could not be read again; sends that name it are refused until it can");
+            }
+        }
+    }
+
+    /// Reads `name` with `read`; `None` when there is no such session.
+    pub fn with<T>(&self, name: &SessionName, read: impl FnOnce(&Session) -> T) -> Option<T> {
+        self.lock().sessions.get(name).map(|e| read(&e.session))
+    }
+
+    /// The session names, in order.
+    #[must_use]
+    pub fn names(&self) -> Vec<SessionName> {
+        self.lock().sessions.keys().cloned().collect()
+    }
+
+    /// Sets the project default (`[sessions] default`, `sessions use`,
+    /// bn-4rt6): what a sending command uses when it names no session.
+    pub fn set_default(&self, session: Option<SessionRef>) {
+        self.lock().default = session;
+    }
+
+    /// The project default, if any. A command passes `--session` when
+    /// given, else this (bn-2ife).
+    #[must_use]
+    pub fn default_session(&self) -> Option<SessionRef> {
+        self.lock().default.clone()
+    }
+
+    /// Binds a job listener (bn-241n) to `session`: the session stage
+    /// applies it to the flows that arrive on `listener` (or only learns,
+    /// [`ListenerUse::LearnOnly`]). The main listener is never bound, so
+    /// relayed traffic is never edited by a session.
+    pub fn bind_listener(&self, listener: SocketAddr, session: SessionRef, use_: ListenerUse) {
+        let mut state = self.lock();
+        state.listeners.insert(listener, Binding { session, use_ });
+        self.inner
+            .bound
+            .store(state.listeners.len(), Ordering::Release);
+    }
+
+    /// Unbinds a job listener (the job ended).
+    pub fn unbind_listener(&self, listener: SocketAddr) {
+        let mut state = self.lock();
+        state.listeners.remove(&listener);
+        self.inner
+            .bound
+            .store(state.listeners.len(), Ordering::Release);
+    }
+
+    /// The binding of `listener`, if any. Takes no lock while no listener
+    /// is bound (every relayed flow asks).
+    pub(crate) fn binding(&self, listener: Option<SocketAddr>) -> Option<Binding> {
+        if self.inner.bound.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.lock().listeners.get(&listener?).cloned()
+    }
+
+    /// Counts.
+    #[must_use]
+    pub fn status(&self) -> SessionsStatus {
+        let state = self.lock();
+        SessionsStatus {
+            sessions: state.sessions.len(),
+            waiting: state.removed.len() + state.sessions.values().filter(|e| e.dirty()).count(),
+            writes: state.writes,
+            failures: state.failures,
+        }
+    }
+
+    /// Checks that `session` can send: `Ok(None)` for `anon`, the name for
+    /// a named session that is active.
+    pub(crate) fn check(&self, session: &SessionRef) -> Result<Option<SessionName>, Refusal> {
+        let SessionRef::Named(name) = session else {
+            return Ok(None);
+        };
+        let state = self
+            .lock()
+            .sessions
+            .get(name)
+            .map(|entry| entry.session.state.clone());
+        match state {
+            None => Err(Refusal::Unknown),
+            Some(teapot_core::session::SessionState::Paused { reason, evidence }) => {
+                Err(Refusal::Paused { reason, evidence })
+            }
+            Some(_) => Ok(Some(name.clone())),
+        }
+    }
+
+    /// The header names `anon` strips: `Cookie`, `Authorization` and every
+    /// extra header name of every session, lower case.
+    pub(crate) fn anon_strips(&self) -> Vec<String> {
+        let state = self.lock();
+        let mut names: BTreeSet<String> = state.declared.clone();
+        drop(state);
+        names.insert("cookie".to_owned());
+        names.insert("authorization".to_owned());
+        names.into_iter().collect()
+    }
+
+    /// Applies `name` to `headers` of a request to `destination` with
+    /// `target` (module docs, "What a send gets"). The lock is held while
+    /// the jar is read and the values are copied; the values are put into
+    /// the header list after it is released. Returns the header names
+    /// withheld by the origin rule; `None` when the session is gone.
+    pub(crate) fn apply(
+        &self,
+        name: &SessionName,
+        headers: &mut Headers,
+        target: &[u8],
+        destination: &Destination,
+    ) -> Option<Vec<String>> {
+        let now = self.now();
+        let cookie_request = cookie_request(target, destination);
+        let (host, port) = (origin_host(destination), destination.port);
+        let scheme = scheme_word(destination.scheme);
+        let mut state = self.lock();
+        let entry = state.sessions.get_mut(name)?;
+        let cookie = cookie_request
+            .as_ref()
+            .and_then(|r| entry.session.jar.cookie_header_for(r, now));
+        let send_headers = entry.session.sends_credentials_to(scheme, &host, port);
+        let extra: Vec<(String, Option<Secret>)> = entry
+            .session
+            .headers()
+            .iter()
+            .map(|h| (h.name().to_owned(), send_headers.then(|| h.value().clone())))
+            .collect();
+        entry.session.last_used_at = Some(now);
+        entry.touched = true;
+        drop(state);
+
+        // The bytes of the request are built from these headers next
+        // (`replay::prepare_request`, or the pipeline's writer for the
+        // stage): the one place a session's values are exposed.
+        headers.remove_all(b"cookie");
+        if let Some(cookie) = cookie {
+            headers.push("Cookie", cookie.expose_secret());
+        }
+        let mut withheld = Vec::new();
+        for (name, value) in extra {
+            headers.remove_all(name.as_bytes());
+            match value {
+                Some(value) => headers.push(name.as_str(), value.expose_secret()),
+                None => withheld.push(name),
+            }
+        }
+        Some(withheld)
+    }
+
+    /// Learns the `Set-Cookie`s of `response` to a request with `target`
+    /// at `destination` into `name`'s jar (the cookie module's rules), and
+    /// notes each cookie it set or removed for the next write.
+    pub(crate) fn learn(
+        &self,
+        name: &SessionName,
+        target: &[u8],
+        response: &Response,
+        destination: &Destination,
+    ) -> teapot_core::cookie::LearnReport {
+        if !response.headers.contains(b"set-cookie") {
+            return teapot_core::cookie::LearnReport::default();
+        }
+        let Some(request) = cookie_request(target, destination) else {
+            return teapot_core::cookie::LearnReport::default();
+        };
+        let now = self.now();
+        let mut state = self.lock();
+        let Some(entry) = state.sessions.get_mut(name) else {
+            return teapot_core::cookie::LearnReport::default();
+        };
+        let before: Vec<Cookie> = entry.session.jar.iter().cloned().collect();
+        let report = entry.session.jar.learn(&response.headers, &request, now);
+        let changed = report.stored + report.deleted > 0;
+        if changed {
+            for cookie in &entry.session.jar {
+                if !before.contains(cookie) {
+                    entry.pending.insert(key(cookie), Some(cookie.clone()));
+                }
+            }
+            for gone in &before {
+                if !entry.session.jar.iter().any(|c| key(c) == key(gone)) {
+                    entry.pending.insert(key(gone), None);
+                }
+            }
+            entry.session.updated_at = now;
+            entry.version += 1;
+            state.held = false;
+        }
+        drop(state);
+        if changed {
+            self.inner.wake.notify_all();
+        }
+        report
+    }
+
+    /// Writes every change made so far, on this thread.
+    pub fn flush(&self) {
+        self.write_pending(false);
+    }
+
+    /// Stops the flusher thread and writes what is left, `last_used_at`
+    /// included (engine teardown, after the connections and before capture
+    /// drains). Waits for the write in flight and then for its own writes:
+    /// each waits at most about 30 s for the store writer
+    /// ([`WriterPersist`]), and the first that fails ends the round, is
+    /// counted in [`SessionsStatus::failures`] and logged. Changes made
+    /// after it stay in memory.
+    pub fn stop(&self) {
+        self.lock().stopping = true;
+        self.inner.wake.notify_all();
+        let handle = self
+            .inner
+            .flusher
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+        self.lock().held = false;
+        self.write_pending(true);
+    }
+
+    fn flush_loop(&self) {
+        loop {
+            let mut state = self.lock();
+            while !state.stopping && (state.held || !state.has_work()) {
+                state = self
+                    .inner
+                    .wake
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            if state.stopping {
+                return;
+            }
+            drop(state);
+            self.write_pending(false);
+        }
+    }
+
+    /// Takes what waits to be written (with `touched`, every session used
+    /// since its last write too), under the lock.
+    fn take(state: &mut State, touched: bool) -> Vec<Taken> {
+        state
+            .sessions
+            .values_mut()
+            .filter(|e| e.dirty() || (touched && e.touched))
+            .map(|e| {
+                e.touched = false;
+                let pending = std::mem::take(&mut e.pending);
+                let whole = e.whole.take();
+                let write = match whole {
+                    Some(create) => Write::Whole {
+                        session: Box::new(e.session.clone()),
+                        create,
+                    },
+                    None => Write::Learned {
+                        name: e.session.name.clone(),
+                        changes: changes_of(&pending),
+                        last_used: e.session.last_used_at,
+                    },
+                };
+                Taken {
+                    write,
+                    version: e.version,
+                    pending,
+                    whole,
+                }
+            })
+            .collect()
+    }
+
+    /// Writes the waiting removals, then each waiting session, holding the
+    /// I/O gate and with the state lock released while writing. A session
+    /// changed during the write stays waiting: only the version that was
+    /// written is marked written. A row found gone takes the session out
+    /// of memory (it was removed by a command), so a late write never
+    /// brings it back.
+    fn write_pending(&self, touched: bool) {
+        let _io = self.io();
+        let mut state = self.lock();
+        let Some(persist) = state.persist.clone() else {
+            return;
+        };
+        let removed = std::mem::take(&mut state.removed);
+        let taken = Self::take(&mut state, touched);
+        drop(state);
+
+        let mut failed: Option<String> = None;
+        let mut writes = 0_u64;
+        let mut kept: Vec<SessionName> = Vec::new();
+        for name in removed {
+            if failed.is_some() {
+                kept.push(name);
+                continue;
+            }
+            match persist.remove(&name) {
+                Ok(()) => writes += 1,
+                Err(e) => {
+                    failed = Some(e);
+                    kept.push(name);
+                }
+            }
+        }
+        let mut results: Vec<(Taken, Option<bool>)> = Vec::with_capacity(taken.len());
+        for item in taken {
+            if failed.is_some() {
+                results.push((item, None));
+                continue;
+            }
+            let result = match &item.write {
+                Write::Whole { session, create } => persist.save(session, *create),
+                Write::Learned {
+                    name,
+                    changes,
+                    last_used,
+                } => persist.learned(name, changes, *last_used),
+            };
+            match result {
+                Ok(found) => {
+                    writes += 1;
+                    results.push((item, Some(found)));
+                }
+                Err(e) => {
+                    failed = Some(e);
+                    results.push((item, None));
+                }
+            }
+        }
+
+        let mut state = self.lock();
+        state.writes += writes;
+        for (item, result) in results {
+            let name = item.write.name().clone();
+            let Some(entry) = state.sessions.get_mut(&name) else {
+                continue;
+            };
+            match result {
+                Some(true) => entry.saved = entry.saved.max(item.version),
+                Some(false) => {
+                    if entry.whole != Some(true) {
+                        state.sessions.remove(&name);
+                        tracing::info!(session = %name, "sessions: the session's row is gone; it leaves memory");
+                    }
+                }
+                None => entry.restore(item.pending, item.whole),
+            }
+        }
+        if !kept.is_empty() {
+            kept.append(&mut state.removed);
+            state.removed = kept;
+        }
+        if let Some(why) = failed {
+            state.failed(&why);
+        }
+    }
+}
+
+/// Why a session cannot send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// No such session.
+    Unknown,
+    /// The session is paused.
+    Paused {
+        /// Why.
+        reason: String,
+        /// The flows that showed it.
+        evidence: Vec<teapot_core::flow::FlowId>,
+    },
+}
+
+/// `http` or `https`.
+const fn scheme_word(scheme: Scheme) -> &'static str {
+    match scheme {
+        Scheme::Https => "https",
+        _ => "http",
+    }
+}
+
+/// The destination's host as on the wire (an IPv6 address in brackets).
+fn origin_host(destination: &Destination) -> String {
+    if destination.host.contains(':') {
+        format!("[{}]", destination.host)
+    } else {
+        destination.host.clone()
+    }
+}
+
+/// The path of a request target (origin-form, or the path of an
+/// absolute-form target); `/` when there is none.
+fn target_path(target: &[u8]) -> &[u8] {
+    if target.starts_with(b"/") {
+        return target;
+    }
+    let lower = target.get(..8).map(<[u8]>::to_ascii_lowercase);
+    let rest = match lower.as_deref() {
+        Some(p) if p.starts_with(b"http://") => &target[7..],
+        Some(p) if p.starts_with(b"https://") => &target[8..],
+        _ => return b"/",
+    };
+    rest.iter()
+        .position(|&b| b == b'/' || b == b'?')
+        .map_or(&b"/"[..], |at| match rest[at] {
+            b'/' => &rest[at..],
+            _ => b"/",
+        })
+}
+
+/// What the jar needs of a request to `destination` with `target`.
+fn cookie_request(target: &[u8], destination: &Destination) -> Option<CookieRequest> {
+    let authority = format!("{}:{}", origin_host(destination), destination.port);
+    CookieRequest::new(
+        scheme_word(destination.scheme),
+        authority.as_bytes(),
+        target_path(target),
+    )
+    .ok()
+}
+
+/// The request target of `request` (`/` when it has no request line).
+pub fn target_of(request: &Request) -> &[u8] {
+    request
+        .line
+        .as_ref()
+        .map_or(b"/", |l| l.target.0.as_slice())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_of_targets() {
+        assert_eq!(target_path(b"/a/b?x=1"), b"/a/b?x=1");
+        assert_eq!(target_path(b"http://h.example/p/q?x"), b"/p/q?x");
+        assert_eq!(target_path(b"HTTPS://h.example:8443/p"), b"/p");
+        assert_eq!(target_path(b"http://h.example"), b"/");
+        assert_eq!(target_path(b"http://h.example?q"), b"/");
+        assert_eq!(target_path(b"*"), b"/");
+        assert_eq!(target_path(b""), b"/");
+    }
+
+    #[test]
+    fn origin_hosts_bracket_v6() {
+        let d = |host: &str| Destination {
+            scheme: Scheme::Https,
+            host: host.to_owned(),
+            port: 443,
+        };
+        assert_eq!(origin_host(&d("::1")), "[::1]");
+        assert_eq!(origin_host(&d("a.test")), "a.test");
+        assert!(cookie_request(b"/", &d("::1")).is_some());
+        assert!(cookie_request(b"/", &d("a.test")).is_some());
+    }
+
+    #[test]
+    fn a_merge_replaces_and_removes_by_identity_and_keeps_the_rest() {
+        let now = OffsetDateTime::from_unix_timestamp(1_728_000_000).expect("a time");
+        let at = CookieRequest::new("http", b"a.test", b"/").expect("request");
+        let mut stored = Jar::new();
+        for line in ["a=1; Path=/", "b=1; Path=/", "c=1; Path=/"] {
+            stored
+                .set_cookie(line.as_bytes(), &at, now)
+                .expect("cookie");
+        }
+        let mut learned = Jar::new();
+        learned
+            .set_cookie(b"a=2; Path=/", &at, now)
+            .expect("cookie");
+        let a2 = learned.iter().next().cloned();
+        let gone = |name: &str| JarChange {
+            name: name.to_owned(),
+            domain: "a.test".to_owned(),
+            path: "/".to_owned(),
+            cookie: None,
+        };
+        let changes = vec![
+            JarChange {
+                cookie: a2,
+                ..gone("a")
+            },
+            gone("b"),
+        ];
+        let merged = merge_jar(&stored, &changes);
+        let mut seen: Vec<(String, String)> = merged
+            .iter()
+            .map(|c| (c.name.clone(), c.value.expose_secret().to_owned()))
+            .collect();
+        seen.sort();
+        assert_eq!(
+            seen,
+            vec![
+                ("a".to_owned(), "2".to_owned()),
+                ("c".to_owned(), "1".to_owned())
+            ]
+        );
+        assert_eq!(merge_jar(&stored, &[]), stored);
+    }
+}

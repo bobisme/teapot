@@ -477,9 +477,9 @@ impl Handler<EngineCtx> for RequestsSend {
                 )
             })?;
             let client = args.timeout.map_or_else(
-                || ctx.replay.clone(),
+                || ctx.sessions.clone(),
                 |secs| {
-                    ctx.replay
+                    ctx.sessions
                         .with_response_timeout(Duration::from_secs(secs.max(1)))
                 },
             );
@@ -488,14 +488,23 @@ impl Handler<EngineCtx> for RequestsSend {
             send.kind = WorkKind::Send;
             LABEL.clone_into(&mut send.label);
             send.follow = args.follow;
-            let replayed = client
-                .send(&cx, &send)
-                .await
-                .map_err(|e| CommandError::from(&e))?;
+            // The bytes as the command built them: a session's values are
+            // never printed.
             let bytes = match &send.message {
                 Message::Raw(bytes) => bytes.clone(),
                 other @ Message::Request { .. } => dry_bytes(other)?,
             };
+            // bn-wef0: through `SessionSend`, as the project default
+            // session (none until `sessions use`, bn-4rt6); raw bytes go as
+            // written. bn-2ife: `--session` comes first here.
+            let session = matches!(send.message, Message::Request { .. })
+                .then(|| ctx.sessions.sessions().default_session())
+                .flatten();
+            let replayed = client
+                .send(&cx, crate::sessions::SessionRequest::new(send, session))
+                .await
+                .map_err(|e| CommandError::from(&e))?
+                .replayed;
             client.committed().await;
             outcome_exit(&replayed)?;
             Ok(reply(&built.destination, &bytes, &replayed))

@@ -786,11 +786,21 @@ async fn replay(
         follow: args.follow,
         ..ReplaySend::replay(built.message, built.destination, Some(id))
     };
+    // bn-wef0: through `SessionSend`, as the project default session (none
+    // until `sessions use`, bn-4rt6); a raw replay goes as written.
+    // bn-2ife: `--session` comes first here.
+    let session = matches!(send.message, Message::Request { .. })
+        .then(|| ctx.sessions.sessions().default_session())
+        .flatten();
+    let request = crate::sessions::SessionRequest::new(send, session);
     let batch = if args.times > 1 {
-        ctx.replay.send_times(&cx, &send, args.times).await
+        ctx.sessions
+            .send_times(&cx, request, args.times)
+            .await
+            .map(|sent| sent.batch)
     } else {
-        ctx.replay.send(&cx, &send).await.map(|replayed| Batch {
-            sent: vec![replayed],
+        ctx.sessions.send(&cx, request).await.map(|sent| Batch {
+            sent: vec![sent.replayed],
             ended_by: None,
         })
     }

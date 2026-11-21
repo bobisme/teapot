@@ -540,6 +540,10 @@ pub enum AnnotationChange {
     Note(Option<String>),
     /// Set or clear the session name.
     Session(Option<String>),
+    /// bn-wef0: the job the flow was sent for (`flows.job`, schema version
+    /// 6): a crawl, `authz compare` or macro step sent through the replay
+    /// client with a job id. Ids are positive; `0` is not stored.
+    Job(u64),
 }
 
 impl AnnotationChange {
@@ -547,6 +551,7 @@ impl AnnotationChange {
         match self {
             Self::AddTag(text) | Self::RemoveTag(text) => text.len(),
             Self::Note(text) | Self::Session(text) => text.as_ref().map_or(0, String::len),
+            Self::Job(_) => 8,
         }
     }
 }

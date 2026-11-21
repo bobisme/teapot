@@ -168,10 +168,13 @@ fn transition(event: &CaptureEvent) -> Option<FlowTransition> {
         },
         // bn-qap: no bus transition per WebSocket message yet.
         // bn-39op: a note set by a stage is no bus transition.
+        // bn-wef0: nor the session or job a send was made for.
         CaptureEvent::Chunk(..)
         | CaptureEvent::MessageDone(..)
         | CaptureEvent::WebSocket(_)
-        | CaptureEvent::Note(_) => {
+        | CaptureEvent::Note(_)
+        | CaptureEvent::Session(_)
+        | CaptureEvent::Job(_) => {
             return None;
         }
         CaptureEvent::Body(body) => FlowTransition::BodyEnded {

@@ -431,14 +431,11 @@ where
                 gate.scope().clone(),
             )))
     };
-    let installed_stages = installed::stages(&Installed {
-        rules: RulesStage::new(rules, gate.scope().clone()),
-        intercept: stage,
-        // bn-39op: no Lua here.
-        lua: teapot_engine::lua::stage::LuaStage::off(),
-        // bn-175c: no challenge tags here.
-        challenge: teapot_engine::challenge::ChallengeStage::off(),
-    });
+    // No Lua, no challenge tags and no other optional stage here.
+    let installed_stages = installed::stages(&Installed::new(
+        RulesStage::new(rules, gate.scope().clone()),
+        stage,
+    ));
     let ctl = Ctl {
         net: net.clone(),
         intercept,

@@ -219,6 +219,8 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             provenance,
             tags,
             keep,
+            job,
+            session,
         } = *leg;
         let target = target_of(destination)?;
         let started = cx.now();
@@ -270,6 +272,14 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         .await;
         if !self.gate.is_bound() {
             rec.tag(cx, UNBOUND_TAG).await;
+        }
+        // bn-wef0: the session it was sent as and the job it was sent for.
+        if let Some(hook) = session {
+            rec.put(cx, CaptureEvent::Session(hook.0.name().to_owned()))
+                .await;
+        }
+        if let Some(job) = job.filter(|j| j.0 > 0) {
+            rec.put(cx, CaptureEvent::Job(job.0)).await;
         }
         for tag in tags {
             rec.tag(cx, tag).await;
@@ -381,6 +391,13 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             }
         };
         drop(stream);
+        // bn-wef0: the session learns from every response head that came,
+        // whatever happened to the body.
+        if let (Some(hook), Some(response)) = (session, &answer.response)
+            && !prepared.raw
+        {
+            hook.0.learn(&prepared.given, response, destination);
+        }
         let end = self.clock.now_utc();
         // bn-175c: classified as the classify stage does, on the decoded
         // prefix of the body read (only the prefix is decoded).

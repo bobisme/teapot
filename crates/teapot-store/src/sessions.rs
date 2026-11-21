@@ -455,6 +455,32 @@ pub fn save(conn: &mut Connection, session: &Session) -> Result<()> {
     Ok(())
 }
 
+/// Changes an existing row in one transaction.
+///
+/// `edit` gets the stored live state, and what it leaves is written.
+/// `Ok(false)` when there is no row
+/// (it was removed): nothing is written, so a late write never brings a
+/// removed session back. The engine's write-behind uses it (bn-wef0), so a
+/// command's write to the same row between two of its writes is kept.
+///
+/// # Errors
+///
+/// As [`load`] and [`save`].
+pub fn update(
+    conn: &mut Connection,
+    name: &SessionName,
+    edit: impl FnOnce(&mut Session),
+) -> Result<bool> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(mut session) = load(&tx, name)? else {
+        return Ok(false);
+    };
+    edit(&mut session);
+    write(&tx, &session, false)?;
+    tx.commit()?;
+    Ok(true)
+}
+
 /// Reads a session's live state; `login` and `logged_out` are `None` (fill
 /// them with `config::sessions::Sessions::apply_to`).
 ///
