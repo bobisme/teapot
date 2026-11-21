@@ -22,7 +22,9 @@
 //!
 //! A body that is not there says why (`body_state`, from [`BodyState`]) and
 //! reads as `nil`, never as an empty string; `:text()`, `:json()` and
-//! `:form()` then return `nil` and a reason. The body is the decoded one
+//! `:form()` then return `nil` and a reason. In a headers hook the body has
+//! not arrived yet: every body reader raises
+//! [`crate::error::BODY_NOT_READ`], naming the body hook to use (bn-s57n). The body is the decoded one
 //! (content-coding removed); `raw_body` is the wire bytes.
 //!
 //! The objects are views on one shared [`View`] (bn-1plx): the snapshot as
@@ -158,6 +160,22 @@ impl MessageObject {
             snap: self.view.borrow().current(),
             side: self.side,
         }
+    }
+
+    /// The message, for a body reader called `member`: raises
+    /// [`crate::error::BODY_NOT_READ`] in a headers hook (bn-s57n), where
+    /// the body has not arrived yet. Every other absent body reads as `nil`
+    /// (a `t.flows.list` item's `not_read` body too).
+    fn body_reader(&self, member: &str) -> mlua::Result<Msg> {
+        let m = self.msg();
+        if matches!(m.state(), BodyState::NotRead) && self.view.borrow().headers_phase() {
+            let api = format!("flow.{}{member}", self.side.as_str());
+            return Err(mlua::Error::runtime(crate::error::body_not_read(
+                &api,
+                self.side == Side::Response,
+            )));
+        }
+        Ok(m)
     }
 }
 
@@ -600,14 +618,14 @@ impl UserData for MessageObject {
 
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("text", |lua, this, ()| {
-            let m = this.msg();
+            let m = this.body_reader(":text")?;
             match m.decoded().and_then(|b| body_text(b, m.content_type())) {
                 Ok(text) => Ok((Value::String(lua.create_string(text)?), None)),
                 Err(reason) => Ok(failure(reason)),
             }
         });
         methods.add_method("json", |lua, this, ()| {
-            let m = this.msg();
+            let m = this.body_reader(":json")?;
             let bytes = match m.decoded() {
                 Ok(b) => b,
                 Err(reason) => return Ok(failure(reason)),
@@ -620,7 +638,7 @@ impl UserData for MessageObject {
             }
         });
         methods.add_method("form", |lua, this, ()| {
-            let m = this.msg();
+            let m = this.body_reader(":form")?;
             let bytes = match m.decoded() {
                 Ok(b) => b,
                 Err(reason) => return Ok(failure(reason)),
@@ -689,15 +707,19 @@ fn shared_fields<F: UserDataFields<MessageObject>>(fields: &mut F) {
         })
         .transpose()
     });
-    fields.add_field_method_get("body", |lua, this| match this.msg().state() {
-        BodyState::Buffered { decoded, .. } => lua.create_string(decoded).map(Some),
-        _ => Ok(None),
+    fields.add_field_method_get("body", |lua, this| {
+        match this.body_reader(".body")?.state() {
+            BodyState::Buffered { decoded, .. } => lua.create_string(decoded).map(Some),
+            _ => Ok(None),
+        }
     });
-    fields.add_field_method_get("raw_body", |lua, this| match this.msg().state() {
-        BodyState::Buffered { decoded, raw } => lua
-            .create_string(raw.as_deref().unwrap_or(decoded))
-            .map(Some),
-        _ => Ok(None),
+    fields.add_field_method_get("raw_body", |lua, this| {
+        match this.body_reader(".raw_body")?.state() {
+            BodyState::Buffered { decoded, raw } => lua
+                .create_string(raw.as_deref().unwrap_or(decoded))
+                .map(Some),
+            _ => Ok(None),
+        }
     });
     fields.add_field_method_get("body_state", |_, this| Ok(state_name(this.msg().state())));
     fields.add_field_method_get("body_complete", |_, this| {
@@ -1139,7 +1161,6 @@ mod tests {
     fn absent_bodies_say_why_and_never_read_as_empty() {
         for (state, name) in [
             (BodyState::None, "none"),
-            (BodyState::NotRead, "not_read"),
             (BodyState::Streamed, "streamed"),
             (BodyState::TooLarge, "too_large"),
         ] {
@@ -1170,6 +1191,52 @@ mod tests {
         assert_eq!(r.3, "body is not available: too_large");
         assert_eq!(r.4, None);
         assert_eq!(r.5, "body is not available: too_large");
+    }
+
+    #[test]
+    fn a_body_not_read_yet_raises_the_documented_error_naming_the_body_hook() {
+        // bn-s57n: a headers hook runs before the body arrives.
+        for (side, response) in [("request", false), ("response", true)] {
+            let mut snap = snapshot("/");
+            if response {
+                snap.response_body = BodyState::NotRead;
+            } else {
+                snap.request_body = BodyState::NotRead;
+            }
+            let lua = Lua::new();
+            let event = if response {
+                crate::handoff::HookEvent::ResponseHeaders
+            } else {
+                crate::handoff::HookEvent::RequestHeaders
+            };
+            lua.globals()
+                .set(
+                    "flow",
+                    edit::hook_flow_object_for(&lua, snap, event).expect("object"),
+                )
+                .expect("global");
+            for member in [".body", ".raw_body", ":text()", ":json()", ":form()"] {
+                let code = format!("return flow.{side}{member}");
+                let e = lua.load(&code).exec().expect_err("raises").to_string();
+                let api = format!("flow.{side}{}", member.trim_end_matches("()"));
+                assert!(
+                    e.contains(&crate::error::body_not_read(&api, response)),
+                    "{code}: {e}"
+                );
+            }
+            // The state and the headers stay readable; pcall catches it.
+            let (state, caught, n): (String, bool, usize) = lua
+                .load(format!(
+                    "local m = flow.{side}; return m.body_state, not pcall(function() return m.body end), #m.headers"
+                ))
+                .eval()
+                .expect("eval");
+            assert_eq!((state.as_str(), caught), ("not_read", true));
+            assert!(n > 0);
+        }
+        let text = crate::error::body_not_read("flow.request.body", false);
+        assert!(text.contains("request_headers hook"), "{text}");
+        assert!(text.contains("t.on(\"request\""), "{text}");
     }
 
     #[test]
@@ -1374,8 +1441,7 @@ mod tests {
     #[test]
     fn reference_covers_every_flow_field() {
         // The edit verbs exist on every flow object (bn-1plx; they raise
-        // when the flow is read-only); `flow:stream` is bn-s57n's.
-        const EDITS: [&str; 1] = ["stream"];
+        // when the flow is read-only), `flow:stream` included (bn-s57n).
         use crate::api::reference::REFERENCE;
         let flow_rows: Vec<_> = REFERENCE
             .iter()
@@ -1402,9 +1468,6 @@ mod tests {
                 },
                 |(object, member)| (object, member, true),
             );
-            if is_method && EDITS.contains(&member) {
-                continue;
-            }
             let code = if is_method {
                 format!("local o = {object}; return o ~= nil and o.{member} ~= nil")
             } else {

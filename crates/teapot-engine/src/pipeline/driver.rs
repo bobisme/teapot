@@ -57,12 +57,15 @@
 //!   request is compared with the request as received like any stage's
 //!   edit, so it turns originated and the gate checks it); dropped, a held
 //!   request gets a local `502` and a held response closes both connections.
-//! - **Hook call** by the Lua stage in a body phase (bn-39op): not an exit,
-//!   a wait of at most the hook deadline. [`Action::CallHook`] hands the
-//!   loop the call, the exchange waits for [`Input::HookReply`], applies it
-//!   on the working message (an edit is compared with the message as
-//!   received like any stage's), and goes on from the stage after the Lua
-//!   stage. The reply may itself answer locally, refuse, abort or hold.
+//! - **Hook call** by the Lua stage in a body phase (bn-39op) or a headers
+//!   phase (bn-s57n): not an exit, a wait of at most the hook deadline.
+//!   [`Action::CallHook`] hands the loop the call, the exchange waits for
+//!   [`Input::HookReply`], applies it on the working message (an edit is
+//!   compared with the message as received like any stage's), and goes on
+//!   from the stage after the Lua stage. The reply may itself answer
+//!   locally, refuse, abort or hold (a hold only in a body phase); in a
+//!   headers phase it may ask for the body to be streamed, which the
+//!   buffer-or-stream decision after the last headers stage honours.
 //! - **Malformed request** (ambiguous framing, a head over a limit, a body
 //!   whose chunked framing broke, a head the serializer will not write):
 //!   `400` (`431` for a head over a limit), flow `malformed`, nothing
@@ -315,6 +318,19 @@ enum Phase {
 /// Where a hook call was made, and what applying its reply needs.
 #[derive(Debug)]
 enum HookedAt {
+    /// In the request headers phase, by the stage at `at`; `stream` is
+    /// whether a stage asked to stream so far (bn-s57n).
+    RequestHeaders {
+        at: usize,
+        stream: bool,
+        resume: Box<HookResume>,
+    },
+    /// In the response headers phase. As `RequestHeaders`.
+    ResponseHeaders {
+        at: usize,
+        stream: bool,
+        resume: Box<HookResume>,
+    },
     /// In the request body phase, by the stage at `at`.
     Request { at: usize, resume: Box<HookResume> },
     /// In the response body phase, by the stage at `at`, with the working
@@ -680,30 +696,57 @@ impl Exchange {
             destination: Some(destination.clone()),
             ..FlowChange::default()
         })));
-        let mut working = received;
-        let mut working_destination = destination.clone();
-        let (outcome, stream_asked) = run_request_headers(
-            &self.parts.stages,
-            &mut working,
-            &mut working_destination,
-            &mut self.tags,
-            &self.parts.facts,
-        );
-        self.original_destination = Some(destination);
-        self.working = Some(working);
-        self.destination = Some(working_destination);
-        self.request_framing = Some(framing.clone());
-        self.note_request_edits();
-        self.flush_tags();
-        if !self.stage_outcome_on_request(outcome) {
-            return;
-        }
-        let wants = self.parts.stages.wants_request_body();
-        let plan = match &self.working {
-            Some(working) => {
-                request_plan(&framing, working, wants, stream_asked, &self.parts.limits)
+        self.original_destination = Some(destination.clone());
+        self.working = Some(received);
+        self.destination = Some(destination);
+        self.request_framing = Some(framing);
+        self.request_headers_from(0, false);
+    }
+
+    /// The request headers stages from `from` on (after a hook call, the
+    /// stage after the Lua stage, bn-s57n), then the buffer-or-stream
+    /// decision. `stream` is whether a stage asked to stream so far.
+    fn request_headers_from(&mut self, from: usize, mut stream: bool) {
+        if let (Some(working), Some(destination), Some(original)) = (
+            self.working.as_mut(),
+            self.destination.as_mut(),
+            self.original_destination.as_ref(),
+        ) {
+            let (outcome, at) = run_request_headers(
+                &self.parts.stages,
+                from,
+                working,
+                (destination, original),
+                &mut self.tags,
+                &mut stream,
+                &self.parts.facts,
+            );
+            self.note_request_edits();
+            self.flush_tags();
+            match outcome {
+                StageOutcome::Call(wait) => {
+                    return self.call_hook_request_headers(*wait, at, stream);
+                }
+                // No hold in a headers phase: the stages after it run.
+                StageOutcome::Hold(_) => return self.request_headers_from(at + 1, stream),
+                outcome => {
+                    if !self.stage_outcome_on_request(outcome) {
+                        return;
+                    }
+                }
             }
-            None => BodyPlan::NoBody,
+        }
+        self.request_body_plan(stream);
+    }
+
+    /// How the request body travels, once every headers stage ran.
+    fn request_body_plan(&mut self, stream_asked: bool) {
+        let wants = self.parts.stages.wants_request_body();
+        let plan = match (&self.working, &self.request_framing) {
+            (Some(working), Some(framing)) => {
+                request_plan(framing, working, wants, stream_asked, &self.parts.limits)
+            }
+            _ => BodyPlan::NoBody,
         };
         match plan {
             BodyPlan::NoBody | BodyPlan::Buffer => {
@@ -840,6 +883,26 @@ impl Exchange {
         });
     }
 
+    fn call_hook_request_headers(&mut self, wait: HookWait, at: usize, stream: bool) {
+        let (send, resume) = wait.split();
+        self.out.push(Action::CallHook(Box::new(send)));
+        self.phase = Phase::Hooked(HookedAt::RequestHeaders {
+            at,
+            stream,
+            resume: Box::new(resume),
+        });
+    }
+
+    fn call_hook_response_headers(&mut self, wait: HookWait, at: usize, stream: bool) {
+        let (send, resume) = wait.split();
+        self.out.push(Action::CallHook(Box::new(send)));
+        self.phase = Phase::Hooked(HookedAt::ResponseHeaders {
+            at,
+            stream,
+            resume: Box::new(resume),
+        });
+    }
+
     fn call_hook_response(&mut self, wait: HookWait, at: usize, body: Option<Vec<u8>>) {
         let (send, resume) = wait.split();
         self.out.push(Action::CallHook(Box::new(send)));
@@ -850,10 +913,91 @@ impl Exchange {
         });
     }
 
+    /// A request headers hook call came back (bn-s57n): apply it, then the
+    /// headers stages after the Lua stage.
+    fn request_headers_replied(
+        &mut self,
+        at: usize,
+        mut stream: bool,
+        resume: &HookResume,
+        reply: HookReply,
+    ) {
+        let (Some(working), Some(destination), Some(original)) = (
+            self.working.as_mut(),
+            self.destination.as_mut(),
+            self.original_destination.as_ref(),
+        ) else {
+            return self.fail_closed("a hook reply for a request that is not there");
+        };
+        let mut edit = super::stage::RequestEdit {
+            request: working,
+            body: None,
+            destination,
+            original,
+            tags: &mut self.tags,
+            stream: Some(&mut stream),
+            facts: &self.parts.facts,
+        };
+        let resumed = resume.on_request(reply, &mut edit);
+        self.note_request_edits();
+        self.record_note(resumed.note);
+        self.flush_tags();
+        // A hold cannot come from a headers hook (`flow:intercept()`
+        // raises there); were one to, the stages after it run.
+        if self.stage_outcome_on_request(resumed.outcome) {
+            self.request_headers_from(at + 1, stream);
+        }
+    }
+
+    /// As [`Self::request_headers_replied`], for a response headers hook.
+    fn response_headers_replied(
+        &mut self,
+        at: usize,
+        mut stream: bool,
+        resume: &HookResume,
+        reply: HookReply,
+    ) {
+        let request = self
+            .sent_request
+            .clone()
+            .unwrap_or_else(|| empty_request(self.parts.started_at));
+        let Some(mut working) = self.working_response.take() else {
+            return self.fail_closed("a hook reply for a response that is not there");
+        };
+        let request_body = request_body_sent(
+            self.request_framing.as_ref(),
+            self.received_body.as_ref(),
+            self.working_body.as_deref(),
+        );
+        let mut edit = super::stage::ResponseEdit {
+            request: &request,
+            request_body,
+            response: &mut working,
+            body: None,
+            tags: &mut self.tags,
+            stream: Some(&mut stream),
+            facts: &self.parts.facts,
+            destination: self.destination.as_ref(),
+        };
+        let resumed = resume.on_response(reply, &mut edit);
+        self.working_response = Some(working);
+        self.record_note(resumed.note);
+        self.flush_tags();
+        if self.stage_outcome_on_response(resumed.outcome) {
+            self.response_headers_from(at + 1, stream);
+        }
+    }
+
     /// The hook call came back: apply it on the working message, as the
     /// stage that made it, then go on from the stage after it.
     fn hook_replied(&mut self, at: HookedAt, reply: HookReply) {
         match at {
+            HookedAt::RequestHeaders { at, stream, resume } => {
+                self.request_headers_replied(at, stream, &resume, reply);
+            }
+            HookedAt::ResponseHeaders { at, stream, resume } => {
+                self.response_headers_replied(at, stream, &resume, reply);
+            }
             HookedAt::Request { at, resume } => {
                 let (Some(working), Some(destination), Some(original)) = (
                     self.working.as_mut(),
@@ -1528,30 +1672,58 @@ impl Exchange {
         if matches!(framing, Framing::Tunnel) {
             return self.switch_protocols(&received);
         }
+        self.working_response = Some(received);
+        self.response_framing = Some(framing);
+        self.response_headers_from(0, false);
+    }
+
+    /// The response headers stages from `from` on (after a hook call, the
+    /// stage after the Lua stage, bn-s57n), then the buffer-or-stream
+    /// decision. As [`Self::request_headers_from`].
+    fn response_headers_from(&mut self, from: usize, mut stream: bool) {
         let request = self
             .sent_request
             .clone()
             .unwrap_or_else(|| empty_request(self.parts.started_at));
-        let mut working = received;
-        let (outcome, stream_asked) = run_response_headers(
+        let Some(mut working) = self.working_response.take() else {
+            return self.fail_closed("a response head without a response");
+        };
+        let request_body = request_body_sent(
+            self.request_framing.as_ref(),
+            self.received_body.as_ref(),
+            self.working_body.as_deref(),
+        );
+        let (outcome, at) = run_response_headers(
             &self.parts.stages,
+            from,
             &request,
             &mut working,
             &mut self.tags,
-            (&self.parts.facts, self.destination.as_ref()),
+            &mut stream,
+            (&self.parts.facts, self.destination.as_ref(), request_body),
         );
         self.flush_tags();
         self.working_response = Some(working);
-        self.response_framing = Some(framing.clone());
-        if !self.stage_outcome_on_response(outcome) {
-            return;
-        }
-        let wants = self.parts.stages.wants_response_body();
-        let plan = match &self.working_response {
-            Some(working) => {
-                response_plan(&framing, working, wants, stream_asked, &self.parts.limits)
+        match outcome {
+            StageOutcome::Call(wait) => return self.call_hook_response_headers(*wait, at, stream),
+            StageOutcome::Hold(_) => return self.response_headers_from(at + 1, stream),
+            outcome => {
+                if !self.stage_outcome_on_response(outcome) {
+                    return;
+                }
             }
-            None => BodyPlan::NoBody,
+        }
+        self.response_body_plan(stream);
+    }
+
+    /// How the response body travels, once every headers stage ran.
+    fn response_body_plan(&mut self, stream_asked: bool) {
+        let wants = self.parts.stages.wants_response_body();
+        let plan = match (&self.working_response, &self.response_framing) {
+            (Some(working), Some(framing)) => {
+                response_plan(framing, working, wants, stream_asked, &self.parts.limits)
+            }
+            _ => BodyPlan::NoBody,
         };
         match plan {
             BodyPlan::NoBody | BodyPlan::Buffer => {

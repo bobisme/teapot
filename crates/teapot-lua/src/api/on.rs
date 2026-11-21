@@ -49,7 +49,7 @@ use teapot_core::noise::NoiseClass;
 use crate::api::Role;
 use crate::api::reference::{ApiEntry, Availability};
 use crate::error::{ErrorKind, ScriptError};
-use crate::flow::edit::{Access, change_of, hook_flow_object};
+use crate::flow::edit::{change_of, hook_flow_object_for};
 use crate::handoff::{BodyState, FlowChange, FlowSnapshot, HookCall, HookEvent, HookRef};
 use crate::hook::{Dispatch, HOST_SCRIPT, HookFailure, Setup, script_error, spent};
 use crate::registrations::{HookReg, Registrations};
@@ -601,7 +601,7 @@ impl Dispatch for ScriptDispatch {
         // snapshot moves in; nothing is cloned.
         let flow: Option<AnyUserData> = match flow {
             Some(snap) => Some(
-                hook_flow_object(lua, *snap, Access::of(event))
+                hook_flow_object_for(lua, *snap, event)
                     .map_err(|cause| Box::new(HookFailure::new(first, cause)))?,
             ),
             None => None,

@@ -35,7 +35,8 @@
 //! `driver::Input::Decision`, then runs the stages after the one that held.
 //!
 //! The Lua stage waits for its hook thread (bn-39op), at most the hook
-//! deadline: it answers [`StageOutcome::Call`] in a body phase, the driver
+//! deadline: it answers [`StageOutcome::Call`] in a body phase or a headers
+//! phase (bn-s57n), the driver
 //! yields `driver::Action::CallHook`, the proxy loop awaits the call and
 //! answers `driver::Input::HookReply`, and the driver applies the reply on
 //! the same edit handle (`crate::lua::stage::HookResume`), then runs the
@@ -112,8 +113,7 @@ pub enum StageOutcome {
     /// bn-1he). Only in a body phase; in a headers phase it is `Continue`.
     Hold(crate::intercept::queue::Hold),
     /// Call Lua hooks and wait for their reply, at most the hook deadline
-    /// (bn-39op). Only in a body phase; in a headers phase it is `Continue`
-    /// (bn-s57n adds the headers phase).
+    /// (bn-39op), in a body phase or a headers phase (bn-s57n).
     Call(Box<crate::lua::stage::HookWait>),
 }
 
@@ -363,6 +363,13 @@ impl RequestEdit<'_> {
     pub fn stream_body(&mut self) -> bool {
         self.stream.as_deref_mut().map(|s| *s = true).is_some()
     }
+
+    /// True when a headers stage (this one or an earlier one) asked for the
+    /// body to be streamed (bn-s57n).
+    #[must_use]
+    pub fn stream_asked(&self) -> bool {
+        self.stream.as_deref().copied().unwrap_or(false)
+    }
 }
 
 /// The request body as sent, as a response stage sees it (bn-39op).
@@ -454,5 +461,11 @@ impl ResponseEdit<'_> {
     /// In the headers phase, asks for the body to be streamed.
     pub fn stream_body(&mut self) -> bool {
         self.stream.as_deref_mut().map(|s| *s = true).is_some()
+    }
+
+    /// As [`RequestEdit::stream_asked`].
+    #[must_use]
+    pub fn stream_asked(&self) -> bool {
+        self.stream.as_deref().copied().unwrap_or(false)
     }
 }

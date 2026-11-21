@@ -51,6 +51,7 @@ use teapot_engine::lua::loader::{ScriptDirs, ScriptSet, ScriptStatus};
 use teapot_engine::lua::stage::{HookFuture, HookService, LuaStage, SKIPPED_TAG, TIMEOUT_TAG};
 use teapot_engine::obs::counters::Counters;
 use teapot_engine::pipeline::driver::BODY_STAGES_SKIPPED_TAG;
+use teapot_engine::pipeline::headers_phase::BodyLimits;
 use teapot_engine::pipeline::installed::{self, Installed};
 use teapot_engine::pipeline::provenance::{EDITED_CONTENT_TAG, EDITED_DESTINATION_TAG};
 use teapot_engine::relay::http1::RelayParts;
@@ -188,32 +189,32 @@ fn wait_frozen(call: impl Future<Output = HookReply>) -> HookReply {
 
 // ---- the world ------------------------------------------------------------------
 
-const PROXY: &str = "127.0.0.1:8080";
-const APP: &str = "app.example.test";
-const STAGING: &str = "staging.example.test";
-const EVENTS: &str = "events.example.test";
-const THIRD: &str = "third.example.net";
-const APP_IP: &str = "192.0.2.10";
-const STAGING_IP: &str = "192.0.2.20";
-const EVENTS_IP: &str = "192.0.2.30";
-const THIRD_IP: &str = "198.51.100.9";
+pub const PROXY: &str = "127.0.0.1:8080";
+pub const APP: &str = "app.example.test";
+pub const STAGING: &str = "staging.example.test";
+pub const EVENTS: &str = "events.example.test";
+pub const THIRD: &str = "third.example.net";
+pub const APP_IP: &str = "192.0.2.10";
+pub const STAGING_IP: &str = "192.0.2.20";
+pub const EVENTS_IP: &str = "192.0.2.30";
+pub const THIRD_IP: &str = "198.51.100.9";
 
 const MAX_STEPS: u64 = 5_000_000;
 
-const OK: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
-const STAGED: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 6\r\n\r\nstaged";
-const TICKS: &[u8] =
+pub const OK: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+pub const STAGED: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 6\r\n\r\nstaged";
+pub const TICKS: &[u8] =
     b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: 12\r\n\r\ndata: tick\n\n";
 
-fn sock(ip: &str, port: u16) -> SocketAddr {
+pub fn sock(ip: &str, port: u16) -> SocketAddr {
     SocketAddr::new(ip.parse::<IpAddr>().expect("ip"), port)
 }
 
-fn addr(s: &str) -> SocketAddr {
+pub fn addr(s: &str) -> SocketAddr {
     s.parse().expect("addr")
 }
 
-fn scope(entries: &[&str]) -> Scope {
+pub fn scope(entries: &[&str]) -> Scope {
     let mut s = Scope::default();
     for text in entries {
         assert_eq!(s.add(ScopeEntry::parse(text).expect("entry")), Ok(true));
@@ -346,48 +347,64 @@ impl Store {
     }
 }
 
-fn has_tag(flow: &Flow, tag: &str) -> bool {
+pub fn has_tag(flow: &Flow, tag: &str) -> bool {
     flow.annotations.tags.contains(tag)
 }
 
-fn header<'a>(request: &'a teapot_core::flow::Request, name: &str) -> Option<&'a [u8]> {
+pub fn header<'a>(request: &'a teapot_core::flow::Request, name: &str) -> Option<&'a [u8]> {
     request.headers.get(name.as_bytes())
 }
 
 // ---- the engine -------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
-enum Waiting {
+pub enum Waiting {
     /// Hook calls answered with virtual time stopped ([`Blocking`]).
     Blocking,
     /// The engine's own caller, deadline and all.
     Real,
 }
 
-struct Setup<'a> {
-    pass: bool,
-    relay: RelayPolicy,
-    scope: Scope,
-    host: &'a ScriptHost,
-    waiting: Waiting,
+pub struct Setup<'a> {
+    pub pass: bool,
+    pub relay: RelayPolicy,
+    pub scope: Scope,
+    pub host: &'a ScriptHost,
+    pub waiting: Waiting,
 }
 
-struct Ran<T> {
-    out: T,
-    flows: Vec<Flow>,
+pub struct Ran<T> {
+    pub out: T,
+    pub flows: Vec<Flow>,
     /// The ledger's own tally for `requests`.
-    ledger: u64,
+    pub ledger: u64,
     /// Units the allocator handed out.
-    handed: u64,
+    pub handed: u64,
     /// Snapshots the stage built.
-    snapshots: u64,
+    pub snapshots: u64,
 }
 
+fn run<T, F, Fut>(seed: u64, setup: &Setup<'_>, scenario: F) -> (Ran<T>, VirtualNet)
+where
+    T: Send + 'static,
+    F: FnOnce(Cx, VirtualNet) -> Fut + Send + 'static,
+    Fut: Future<Output = T> + Send + 'static,
+{
+    run_limited(seed, setup, None, scenario)
+}
+
+/// As [`run`], with the listener's body limits set to `limits` (bn-s57n:
+/// a small buffer limit, so a tiny body is larger than the limit).
 #[allow(
     clippy::too_many_lines,
     reason = "builds and tears down one engine in order; splitting it hides the wiring"
 )]
-fn run<T, F, Fut>(seed: u64, setup: &Setup<'_>, scenario: F) -> (Ran<T>, VirtualNet)
+pub fn run_limited<T, F, Fut>(
+    seed: u64,
+    setup: &Setup<'_>,
+    limits: Option<BodyLimits>,
+    scenario: F,
+) -> (Ran<T>, VirtualNet)
 where
     T: Send + 'static,
     F: FnOnce(Cx, VirtualNet) -> Fut + Send + 'static,
@@ -489,6 +506,9 @@ where
                 }
                 .with_relay(RelayParts::new(Arc::clone(&lab_gate), vec![addr(PROXY)]));
                 ctx.streaming.stages = installed_stages;
+                if let Some(limits) = limits {
+                    ctx.streaming.limits = limits;
+                }
                 let ctx = Arc::new(ctx);
                 let shutdown = Arc::new(ShutdownController::new());
                 let mut rx = shutdown.subscribe();
@@ -548,14 +568,14 @@ where
 // ---- the client -------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Reply {
-    status: u16,
-    head: String,
-    body: String,
+pub struct Reply {
+    pub status: u16,
+    pub head: String,
+    pub body: String,
 }
 
 impl Reply {
-    fn code(&self) -> Option<String> {
+    pub fn code(&self) -> Option<String> {
         self.body
             .lines()
             .find_map(|l| l.strip_prefix("code: "))
@@ -563,7 +583,7 @@ impl Reply {
     }
 }
 
-async fn read_reply<S: AsyncRead + Unpin>(stream: &mut S) -> Option<Reply> {
+pub async fn read_reply<S: AsyncRead + Unpin>(stream: &mut S) -> Option<Reply> {
     let mut got = Vec::new();
     let mut buf = [0_u8; 2048];
     let end = loop {
@@ -604,11 +624,11 @@ async fn read_reply<S: AsyncRead + Unpin>(stream: &mut S) -> Option<Reply> {
     })
 }
 
-fn get(target: &str, host: &str) -> Vec<u8> {
+pub fn get(target: &str, host: &str) -> Vec<u8> {
     format!("GET {target} HTTP/1.1\r\nHost: {host}\r\n\r\n").into_bytes()
 }
 
-fn post(target: &str, host: &str, body: &str) -> Vec<u8> {
+pub fn post(target: &str, host: &str, body: &str) -> Vec<u8> {
     format!(
         "POST {target} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
@@ -616,13 +636,13 @@ fn post(target: &str, host: &str, body: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-async fn send(net: &VirtualNet, bytes: &[u8]) -> Option<Reply> {
+pub async fn send(net: &VirtualNet, bytes: &[u8]) -> Option<Reply> {
     let mut c: NetStream = net.client(addr(PROXY)).expect("client");
     c.write_all(bytes).await.expect("write");
     read_reply(&mut c).await
 }
 
-fn head_of(record: &teapot_lab::peer::RequestRecord) -> String {
+pub fn head_of(record: &teapot_lab::peer::RequestRecord) -> String {
     String::from_utf8_lossy(&record.head).into_owned()
 }
 
