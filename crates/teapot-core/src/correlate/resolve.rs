@@ -45,6 +45,12 @@ pub fn resolve(found: &Found, paths: &[&[u8]], stats: &mut Stats) -> Resolved {
     for occ in &found.occs {
         let cand = &found.cands[occ.cand];
         if let Err(Some(why)) = explain(&mut out, occ, cand, paths) {
+            // A header only correlation reads (`headers.rs`) that no
+            // response held is the client's own (a constant, a client id):
+            // not the server's, so not reported.
+            if occ.wide && why == Why::NotFound {
+                continue;
+            }
             if why == Why::Limit {
                 stats.limited = true;
             }

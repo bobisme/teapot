@@ -403,6 +403,79 @@ fn with_a_session_credentials_become_references_and_secrets() {
     assert!(next.new_secrets.iter().any(|s| s.name == "password-2"));
 }
 
+const TOKEN_B: &str = "MARKERckt7Hq2Lm9Xw4Rz8Tb3";
+const ODD_TOKEN: &str = "MARKERodd5Jd8Kp2Wq7Ns4Vc";
+
+/// A basket answer issuing two tokens, then a confirm sending them in
+/// request headers `core::shape` does not list, with a constant header too.
+fn custom_header_checkout() -> Vec<StepFlow> {
+    let basket = format!("{{\"checkout_token\":\"{TOKEN_B}\",\"odd\":\"{ODD_TOKEN}\"}}");
+    vec![
+        spec("POST", "/basket")
+            .header("Content-Type", "application/json")
+            .body("{\"item\":\"teapot\"}")
+            .reply_header("Content-Type", "application/json")
+            .reply(&basket)
+            .flow(21),
+        spec("POST", "/confirm")
+            .header("Content-Type", "application/json")
+            .header("X-Checkout-Token", TOKEN_B)
+            .header("X-Odd!#$%&'*+.^_`|~9", ODD_TOKEN)
+            .header("X-Client-Build", "build-20261121-a7f3")
+            .body("{\"ok\":1}")
+            .reply_header("Content-Type", "application/json")
+            .reply("{\"status\":\"placed\"}")
+            .flow(22),
+    ]
+}
+
+#[test]
+fn a_token_in_a_custom_request_header_becomes_a_variable_in_that_header_not_a_secret() {
+    let rules = Redactor::standard();
+    let session = session_view("alice");
+    for session in [None, Some(&session)] {
+        let built = build(
+            "checkout",
+            &custom_header_checkout(),
+            BuildOptions {
+                session,
+                ..opts(&rules)
+            },
+        )
+        .expect("builds: every rotating value has a rule, the constant is no credential");
+        assert!(built.new_secrets.is_empty(), "{:?}", built.notes);
+        assert!(built.secret_names.is_empty(), "{:?}", built.secret_names);
+        assert!(
+            built
+                .rules
+                .iter()
+                .any(|r| r.contains("step 1 json_pointer -> step 2 header x-checkout-token")),
+            "{:?}",
+            built.rules
+        );
+        let confirm = &built.mac.steps[1].request.headers;
+        let value_of = |name: &str| {
+            confirm
+                .iter()
+                .find(|HeaderLine(n, _)| n == name)
+                .map_or_else(
+                    || panic!("no {name}: {confirm:?}"),
+                    |HeaderLine(_, v)| v.as_str().to_owned(),
+                )
+        };
+        assert_eq!(value_of("X-Checkout-Token"), "{{checkout_token}}");
+        assert_eq!(value_of("X-Odd!#$%&'*+.^_`|~9"), "{{odd}}");
+        // A constant no response issued stays as it was.
+        assert_eq!(value_of("X-Client-Build"), "build-20261121-a7f3");
+        // A header name of every token byte goes into the file and back.
+        let text = file_text(&built);
+        assert!(!text.contains("MARKER"), "{text}");
+        assert!(!text.contains("{{secret:alice"), "{text}");
+        let back = parse("checkout", Path::new("/x.toml"), &text, &rules).expect("loads");
+        assert_eq!(back.mac, built.mac);
+    }
+}
+
 #[test]
 fn bounds_are_refused_with_the_flow() {
     let rules = Redactor::standard();

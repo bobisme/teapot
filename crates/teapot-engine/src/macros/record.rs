@@ -36,7 +36,11 @@
 //!
 //! 1. Every value correlation explains becomes a variable: the extract rule
 //!    on the earlier step, the substitution on the later one, and the
-//!    reference written in place of the value in the request itself.
+//!    reference written in place of the value in the request itself. That
+//!    includes a value in any request header correlation reads
+//!    (`teapot_core::correlate::headers`: `X-Checkout-Token` as well as
+//!    `X-CSRF-Token`): the reference goes into that header, and such a value
+//!    is never made a session secret, whatever the header's name (bn-25pv).
 //! 2. With a session, every cookie is written `<name>={{session.cookie.<name>}}`
 //!    (plan 9.8): a cookie an earlier step sets by `Set-Cookie` (its rule and
 //!    substitution are dropped: the runner's jar learns it), one the jar
@@ -1648,7 +1652,8 @@ pub fn build(name: &str, flows: &[StepFlow], opts: BuildOptions<'_>) -> Result<B
                 .header_value(name.as_bytes(), value.as_bytes())
                 .is_some_and(|m| m != value.as_bytes());
             if rules_ref.is_sensitive_name(name.as_bytes()) || masked {
-                // The whole value: the header is not one correlation reads.
+                // The whole value: correlation explained nothing in it (an
+                // explained header is handled and marked above).
                 b.handle(&key, &value, "sensitive", false)?;
             }
         }

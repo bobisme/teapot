@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use base64::Engine as _;
 
 use super::extract::{self, View};
+use super::headers;
 use super::search::{self, Budget, Form, Patterns, Tag};
 use super::value::{self, Strength};
 use super::{
@@ -45,6 +46,10 @@ pub struct Occ {
     pub json_path: Option<JsonPath>,
     /// For a path segment written as decoded, its byte range in the path.
     pub path_range: Option<(usize, usize)>,
+    /// A request header read by correlation's own reader (`headers.rs`),
+    /// not by `core::shape`: reported unexplained only when some response
+    /// held it.
+    pub wide: bool,
 }
 
 /// A checked source: a rule that reads exactly the value from a response.
@@ -96,13 +101,26 @@ pub fn candidates(exchanges: &[Exchange<'_>], stats: &mut Stats) -> Found {
     };
     for (step, ex) in exchanges.iter().enumerate() {
         let mut count = 0;
-        for p in shape::params(&ex.request) {
+        // `core::shape`'s parameters first, then the other request headers
+        // (`headers.rs`), so the wider reader never displaces one of them.
+        let (extra, cut) = ex
+            .request
+            .headers
+            .map_or_else(|| (Vec::new(), false), headers::params);
+        stats.limited |= cut;
+        let all = shape::params(&ex.request)
+            .into_iter()
+            .map(|p| (p, false))
+            .chain(extra.into_iter().map(|p| (p, true)));
+        for (p, wide) in all {
             let (prefix, token) = split_scheme(p.location, &p.value);
             if token.is_empty() {
                 continue;
             }
             let strength = value::strength(token);
-            if strength == Strength::Weak && !value::is_credential_name(&p.name) {
+            // A weak value is never explained; only a credential named in
+            // `core::shape`'s list is reported anyway.
+            if strength == Strength::Weak && (wide || !value::is_credential_name(&p.name)) {
                 continue;
             }
             if count == MAX_CANDIDATES_PER_REQUEST {
@@ -139,6 +157,7 @@ pub fn candidates(exchanges: &[Exchange<'_>], stats: &mut Stats) -> Found {
                 prefix: prefix.to_owned(),
                 json_path: p.json_path,
                 path_range,
+                wide,
             });
         }
     }

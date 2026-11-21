@@ -891,9 +891,14 @@ fn exchange(
 #[test]
 #[allow(
     clippy::too_many_lines,
-    reason = "the testbed's login and checkout end to end, then the file, the rules and the check"
+    reason = "the testbed's login and checkout end to end, then the file, the rules, the check and two runs"
 )]
 fn the_testbed_checkout_records_as_three_steps_with_every_rotating_value_a_rule_and_checks() {
+    // The testbed's counters are one per process: held while orders are
+    // placed, so `orders_placed` rises by this test's orders alone.
+    let _orders = crate::macros_run::ORDERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let world = World::new();
     let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
     let at = testbed.http_addr();
@@ -1017,11 +1022,9 @@ fn the_testbed_checkout_records_as_three_steps_with_every_rotating_value_a_rule_
     let flows: Vec<u64> = steps.iter().filter_map(|s| s["flow"].as_u64()).collect();
     assert_eq!(flows, ids[2..], "{v:#}");
     assert_eq!(r["state_changing"], serde_json::json!([2, 3]), "{v:#}");
-    // Left unexplained: the session's cookie (sent from the jar, as it should
-    // be) and token B in step 3's `X-Checkout-Token` header. Correlation reads
-    // only the request headers of `teapot_core::shape::INTERESTING_HEADERS`,
-    // so it never sees that carrier; the value is kept out of the file as a
-    // secret, by its name. Nothing else is.
+    // Left unexplained: only the session's cookie (sent from the jar, as it
+    // should be). Token B in step 3's `X-Checkout-Token` header has a rule:
+    // correlation reads custom request headers (bn-25pv).
     let unexplained: Vec<(u64, &str, &str, &str)> = r["unexplained"]
         .as_array()
         .expect("unexplained")
@@ -1036,11 +1039,8 @@ fn the_testbed_checkout_records_as_three_steps_with_every_rotating_value_a_rule_
             )
         })
         .collect();
-    assert_eq!(
-        unexplained,
-        [(3, "header", "x-checkout-token", "secret")],
-        "{v:#}"
-    );
+    assert_eq!(unexplained, [], "{v:#}");
+    assert_eq!(r["secrets"], serde_json::json!([]), "{v:#}");
     let rules: Vec<&str> = r["rules"]
         .as_array()
         .expect("rules")
@@ -1065,9 +1065,26 @@ fn the_testbed_checkout_records_as_three_steps_with_every_rotating_value_a_rule_
     // Token A from the page into the basket's JSON; token B from the
     // basket's JSON into the confirm's header; the basket id into its JSON.
     assert!(rule_to("-> step 2 json $.checkout_token"), "{rules:?}");
-    assert!(!rule_to("-> step 3 header x-checkout-token"), "{rules:?}");
+    assert!(
+        rules.iter().any(|l| l.contains("step 2 json_pointer")
+            && l.contains("-> step 3 header x-checkout-token")),
+        "{rules:?}"
+    );
     assert!(rule_to("-> step 3 json $.basket_id"), "{rules:?}");
     let file = world.macro_file("checkout");
+    assert!(!file.contains("{{secret:alice"), "{file}");
+    // The header line is `[name, value]`, one item per line.
+    let lines: Vec<&str> = file.lines().collect();
+    let line = lines
+        .iter()
+        .position(|l| l.trim() == "\"x-checkout-token\",")
+        .unwrap_or_else(|| panic!("no X-Checkout-Token header: {file}"));
+    assert!(
+        lines
+            .get(line + 1)
+            .is_some_and(|l| l.contains("{{checkout_token")),
+        "{file}"
+    );
     for (what, value) in [
         ("csrf 1", &csrf1),
         ("csrf 2", &csrf2),
@@ -1091,6 +1108,108 @@ fn the_testbed_checkout_records_as_three_steps_with_every_rotating_value_a_rule_
         )
     );
     run_printed(&world, &next, 0);
+
+    // The recorded macro really replays: two runs, two orders, each with a
+    // fresh token B in its `X-Checkout-Token` (bn-25pv). A run sends only
+    // to hosts in scope.
+    let scoped = world.run(&["scope", "add", "127.0.0.1"]);
+    assert_eq!(code(&scoped), 0, "{}", stderr(&scoped));
+
+    // The parameter inventory and the shape keys do not read the custom
+    // header: `params list` has no `x-checkout-token` row, and the confirm's
+    // shape key is the one of the same request without that header.
+    let mut headers_listed = Value::Null;
+    wait_for("the site map to hold the checkout", || {
+        let out = world.run(&["params", "list", "--location", "header", "--json"]);
+        headers_listed = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+        headers_listed.to_string().contains("\"x-csrf-token\"")
+    });
+    let names: Vec<&str> = headers_listed["params"]
+        .as_array()
+        .expect("params")
+        .iter()
+        .filter_map(|p| p["name"].as_str())
+        .collect();
+    assert!(names.contains(&"x-csrf-token"), "{headers_listed:#}");
+    assert!(!names.contains(&"x-checkout-token"), "{headers_listed:#}");
+    let confirm_body = format!("{{\"basket_id\":\"{basket_id}\"}}");
+    let bare: teapot_core::flow::Headers =
+        std::iter::once(("content-type", &b"application/json"[..])).collect();
+    let want = teapot_core::shape::Shape::of(
+        &teapot_core::shape::Input::new(
+            b"POST",
+            "http",
+            "127.0.0.1",
+            at.port(),
+            b"/app/checkout/confirm",
+        )
+        .with_headers(&bare)
+        .with_body(confirm_body.as_bytes()),
+    );
+    let mut shown = Value::Null;
+    wait_for("the confirm's site map node", || {
+        let out = world.run(&["sitemap", "show", "--json"]);
+        shown = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+        shown.to_string().contains("/app/checkout/confirm")
+    });
+    let node = shown["sitemap"]["rows"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter().find(|r| {
+                r["kind"] == "node" && r["path"] == "/app/checkout/confirm" && r["method"] == "POST"
+            })
+        })
+        .unwrap_or_else(|| panic!("no confirm node: {shown:#}"));
+    assert_eq!(node["shape_key"], want.key().to_string(), "{node:#}");
+
+    let before = teapot_testbed::endpoints::app::state::counter("orders_placed");
+    for n in 1..=2 {
+        let (run, _) = world.json(
+            &["macros", "run", "checkout", "--session", "alice", "--yes"],
+            0,
+        );
+        assert_eq!(
+            teapot_testbed::endpoints::app::state::counter("orders_placed"),
+            before + n,
+            "{run:#}"
+        );
+        let text = run.to_string();
+        for (what, value) in [("token B", &token_b), ("sid", &sid)] {
+            assert!(!text.contains(value.as_str()), "{what} in the run: {run:#}");
+        }
+    }
+
+    // The RECORDED checkout passes `macros verify` (bn-1ocx; an M4 exit
+    // item): two more runs, two more orders, no finding, the marker written.
+    let (verified, _) = world.json(
+        &[
+            "macros",
+            "verify",
+            "checkout",
+            "--session",
+            "alice",
+            "--yes",
+        ],
+        0,
+    );
+    let verified_text = verified.to_string();
+    assert!(
+        verified_text.contains("\"outcome\":\"verified\""),
+        "{verified:#}"
+    );
+    assert!(verified_text.contains("\"findings\":[]"), "{verified:#}");
+    assert_eq!(
+        teapot_testbed::endpoints::app::state::counter("orders_placed"),
+        before + 4,
+        "{verified:#}"
+    );
+    for (what, value) in [("token B", &token_b), ("sid", &sid)] {
+        assert!(
+            !verified_text.contains(value.as_str()),
+            "{what}: {verified:#}"
+        );
+    }
+    assert!(world.macro_file("checkout").contains("[verified]"));
     world.stop(&engine);
     drop(testbed);
 }

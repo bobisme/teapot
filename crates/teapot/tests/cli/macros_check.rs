@@ -512,6 +512,48 @@ fn a_script_made_value_is_reported_with_step_and_location_and_exits_3() {
     assert!(!printed.contains("9f3a7c1e2b8d4a60"), "{printed}");
 }
 
+/// A value a response held only inside `Location`, sent back in a custom
+/// request header the macro writes literally (bn-25pv).
+const CUSTOM_HEADER_MACRO: &str = r#"format = 1
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "http://shop.test/app/start"
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "http://shop.test/app/next"
+headers = [["X-Flow-Ticket", "tkt-4Rf8Hs2Lq9Zm6Wb1"]]
+"#;
+
+#[test]
+fn a_custom_header_value_no_rule_reads_is_reported_as_a_header() {
+    let flows = vec![
+        rec("GET", "/app/start").resp(&[("location", "/app/next?t=tkt-4Rf8Hs2Lq9Zm6Wb1")], b""),
+        rec("GET", "/app/next")
+            .req(&[("X-Flow-Ticket", "tkt-4Rf8Hs2Lq9Zm6Wb1")], "")
+            .resp(&[HTML], b"<p>ok</p>"),
+    ];
+    let world = World::new(&flows, &[]);
+    world.macro_file("ticket", CUSTOM_HEADER_MACRO);
+    let (exit, value, printed) = world.json(&["macros", "check", "ticket", "--flows", "1,2"]);
+    assert_eq!(exit, 3, "{value:#}");
+    let found = findings(&value);
+    assert_eq!(found.len(), 1, "{value:#}");
+    assert_eq!(found[0]["step"], 2);
+    assert_eq!(found[0]["kind"], "unexplained");
+    assert_eq!(found[0]["location"], "header");
+    assert_eq!(found[0]["name"], "x-flow-ticket");
+    assert_eq!(found[0]["why"], "no-rule");
+    assert!(!printed.contains("tkt-4Rf8Hs2Lq9Zm6Wb1"), "{printed}");
+}
+
 #[test]
 fn the_checkout_sequence_exits_0() {
     let world = World::new(&checkout_flows(), &[]);
