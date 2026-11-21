@@ -335,6 +335,15 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         &self.settings
     }
 
+    /// The window and stop path it sends under: a caller that sends many
+    /// requests as one piece of work reads [`Window::generation`] first and
+    /// ends when [`Window::stopped_since`] says a stop came (bn-3adi's
+    /// `t.http.send_all`, as [`ReplayClient::send_times`] does).
+    #[must_use]
+    pub const fn window(&self) -> &Window {
+        &self.window
+    }
+
     /// Sends `send` once (module docs), following redirects when asked.
     ///
     /// # Errors
