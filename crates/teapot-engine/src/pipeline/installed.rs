@@ -3,6 +3,7 @@
 //! ```text
 //! (StageSlot::Rules, rules stage)       bn-g4f
 //! (StageSlot::Intercept, intercept)     bn-1he
+//! (StageSlot::Lua, Lua hooks)           bn-39op (M3; bn-s57n adds the headers phase in the same stage)
 //! ```
 //!
 //! [`stages`] builds them from [`Installed`]; the engine passes the result
@@ -26,6 +27,7 @@ pub struct Installed {
     // bn-1he: the intercept stage.
     /// Pause, edit, resume and drop (`crate::intercept`).
     pub intercept: crate::intercept::stage::InterceptStage,
+    // bn-39op: the Lua stage (`crate::lua::stage`).
 }
 
 /// The listener's stages, in slot order (`Stages::new` sorts them).
@@ -42,5 +44,6 @@ pub fn stages(installed: &Installed) -> Stages {
             StageSlot::Intercept,
             Arc::new(installed.intercept.clone()) as Arc<dyn Stage>,
         ),
+        // bn-39op: the Lua stage.
     ])
 }

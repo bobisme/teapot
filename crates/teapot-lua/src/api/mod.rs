@@ -1,0 +1,136 @@
+//! The `teapot` Lua module: the table `require("teapot")` returns (`t`).
+//!
+//! [`module`] builds it for one state. Each API bone installs its fields in
+//! its own file and adds one call under its slot below; nothing else in
+//! this file changes. Which fields exist in which [`Role`], and what each
+//! does, is also listed in [`reference::REFERENCE`] (one entry per field),
+//! which `scripts check` (bn-26nu) and `teapot guide lua-api` (bn-61zf)
+//! read.
+//!
+//! In the hook state a waiting call (`t.http.send`, `t.cmd`, `t.flows`)
+//! raises [`crate::error::NOT_IN_HOOK`]. The APIs of later milestones
+//! (`t.check`, `t.lead`, `t.findings`: M5; `t.sessions`: M4) exist in M3
+//! only to raise [`crate::error::NOT_AVAILABLE`] (lead decision, bn-3pqx).
+//!
+//! Owner: bn-3pqx (this file, `reference.rs`'s type). The fields: see the
+//! slots.
+
+pub mod cmd;
+pub mod command;
+pub mod flows;
+pub mod http;
+pub mod log;
+pub mod on;
+pub mod reference;
+pub mod scope;
+pub mod store;
+pub mod util;
+
+use mlua::{Lua, MultiValue, Table};
+
+use crate::error::not_available;
+
+/// Which state a module is built for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Role {
+    /// The hook state: proxy hooks on live traffic; nothing may wait.
+    Hook,
+    /// The check state: commands and jobs, as coroutines.
+    Check,
+    /// `scripts check`'s throwaway state: registrations are recorded and
+    /// checked, nothing reaches an engine (bn-26nu).
+    Lint,
+}
+
+impl Role {
+    /// The name `start` and `stop` hooks see (`role = "hook" | "check"`,
+    /// bn-2nel).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hook => "hook",
+            Self::Check => "check",
+            Self::Lint => "lint",
+        }
+    }
+}
+
+/// The APIs of later milestones: each raises [`crate::error::NOT_AVAILABLE`]
+/// when indexed or called.
+pub const NOT_YET: &[&str] = &["check", "lead", "findings", "sessions"];
+
+/// Builds `t` for one state.
+///
+/// # Errors
+///
+/// A Lua error while making the tables (out of memory).
+pub fn module(lua: &Lua, role: Role) -> mlua::Result<Table> {
+    tracing::trace!(role = role.as_str(), "building the teapot module");
+    let t = lua.create_table()?;
+    for name in NOT_YET {
+        t.set(*name, unavailable(lua, &format!("t.{name}"))?)?;
+    }
+    // M3 (notes/m3-layout.md): one call per bone, under its own slot.
+    // bn-2430: t.on (hook registration).
+    // bn-6keo: t.command (registration).
+    // bn-125r: t.cmd (check: yields; hook: raises NOT_IN_HOOK).
+    // bn-33ca: t.http.send (check: yields; hook: raises NOT_IN_HOOK).
+    // bn-2ps4: t.flows.list, t.flows.get (check: yields; hook: raises NOT_IN_HOOK).
+    // bn-1gbx: t.store, t.log, t.scope.
+    // bn-4z0j: t.util.
+    Ok(t)
+}
+
+/// A table that raises "not available in this version" for `name` whatever
+/// is done with it: indexed (`t.check.passive`) or called (`t.lead{...}`).
+fn unavailable(lua: &Lua, name: &str) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    let meta = lua.create_table()?;
+    let message = not_available(name);
+    let on_index = message.clone();
+    meta.set(
+        "__index",
+        lua.create_function(move |_, _: MultiValue| -> mlua::Result<()> {
+            Err(mlua::Error::runtime(&on_index))
+        })?,
+    )?;
+    meta.set(
+        "__call",
+        lua.create_function(move |_, _: MultiValue| -> mlua::Result<()> {
+            Err(mlua::Error::runtime(&message))
+        })?,
+    )?;
+    table.set_metatable(Some(meta))?;
+    Ok(table)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn later_apis_raise_not_available_and_pcall_catches_it() {
+        let lua = Lua::new();
+        lua.globals()
+            .set("t", module(&lua, Role::Check).expect("module"))
+            .expect("set");
+        let (ok, message): (bool, String) = lua
+            .load(
+                r#"local ok, e = pcall(function() return t.check.passive{ id = "x" } end)
+                return ok, tostring(e)"#,
+            )
+            .eval()
+            .expect("runs");
+        assert!(!ok);
+        assert!(
+            message.contains("t.check is not available in this version of teapot"),
+            "{message}"
+        );
+        let (ok, message): (bool, String) = lua
+            .load(r#"local ok, e = pcall(t.lead, { id = "x" }); return ok, tostring(e)"#)
+            .eval()
+            .expect("runs");
+        assert!(!ok);
+        assert!(message.contains("t.lead is not available"), "{message}");
+    }
+}

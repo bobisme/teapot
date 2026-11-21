@@ -425,6 +425,14 @@ const STRUCTURAL_ONLY: &[(&str, &str)] = &[
         "clients.select",
         "succeeds only for a client attached to a running engine; tests/sel.rs drives it",
     ),
+    // M3 (notes/m3-layout.md): each bone adds its lines directly under its own slot.
+    // bn-3j1u: scripts list|reload|run.
+    // bn-26nu: scripts check.
+    // bn-2wv9: scripts new.
+    // bn-1s43: scripts trust|untrust.
+    // bn-hnd4: lua eval.
+    // bn-1wd5: scope suggest.
+    // bn-6keo: script commands.
 ];
 
 impl Validated {
@@ -696,6 +704,18 @@ fn real_output_validates_against_the_published_schema() {
     // bn-1nb: clients (provisional).
     seen.case(&lab, &["clients", "list"], &[0]);
 
+    // M3 (notes/m3-layout.md): real-output cases (`seen.case`), one slot per
+    // bone. A command that needs scripts loaded in a running engine is
+    // checked in m3_surface.rs (bn-61zf) and listed in STRUCTURAL_ONLY with
+    // that reason.
+    // bn-3j1u: scripts list|reload|run.
+    // bn-26nu: scripts check.
+    // bn-2wv9: scripts new.
+    // bn-1s43: scripts trust|untrust.
+    // bn-hnd4: lua eval.
+    // bn-1wd5: scope suggest.
+    // bn-6keo: script commands.
+
     // Which commands were checked how.
     let infos = infos();
     let structural: BTreeSet<&str> = STRUCTURAL_ONLY.iter().map(|(n, _)| *n).collect();
@@ -960,6 +980,14 @@ const NOT_RUN: &[(&str, &str)] = &[
         "clients.select",
         "needs a running engine and an attached TUI (tests/sel.rs)",
     ),
+    // M3 (notes/m3-layout.md): each bone adds its lines directly under its own slot.
+    // bn-3j1u: scripts list|reload|run.
+    // bn-26nu: scripts check.
+    // bn-2wv9: scripts new.
+    // bn-1s43: scripts trust|untrust.
+    // bn-hnd4: lua eval.
+    // bn-1wd5: scope suggest.
+    // bn-6keo: script commands.
 ];
 
 /// Examples that exit with something other than 0 in a scratch project, and
@@ -1048,6 +1076,14 @@ const EXAMPLE_EXITS: &[(&str, i32)] = &[
     ("teapot flows delete 412 --yes", 1),
     ("teapot flows delete host:ads.example.com --yes", 1),
     // bn-1nb: clients (provisional).
+    // M3 (notes/m3-layout.md): each bone adds its lines directly under its own slot.
+    // bn-3j1u: scripts list|reload|run.
+    // bn-26nu: scripts check.
+    // bn-2wv9: scripts new.
+    // bn-1s43: scripts trust|untrust.
+    // bn-hnd4: lua eval.
+    // bn-1wd5: scope suggest.
+    // bn-6keo: script commands.
 ];
 
 /// What a command's examples need to exist before they run: `ca` (a CA),
@@ -1076,6 +1112,14 @@ const FIXTURES: &[(&str, &[&str])] = &[
     // bn-2p7: flows import.
     // bn-pfv: flows tag|note|delete.
     // bn-1nb: clients (provisional).
+    // M3 (notes/m3-layout.md): each bone adds its lines directly under its own slot.
+    // bn-3j1u: scripts list|reload|run.
+    // bn-26nu: scripts check.
+    // bn-2wv9: scripts new.
+    // bn-1s43: scripts trust|untrust.
+    // bn-hnd4: lua eval.
+    // bn-1wd5: scope suggest.
+    // bn-6keo: script commands.
 ];
 
 #[test]
@@ -1248,6 +1292,14 @@ const SHOWS_CAPTURED: &[&str] = &[
     // bn-2p7: flows import.
     // bn-pfv: flows tag|note|delete.
     // bn-1nb: clients (provisional).
+    // M3 (notes/m3-layout.md): each bone adds its lines directly under its own slot.
+    // bn-3j1u: scripts list|reload|run.
+    // bn-26nu: scripts check.
+    // bn-2wv9: scripts new.
+    // bn-1s43: scripts trust|untrust.
+    // bn-hnd4: lua eval.
+    // bn-1wd5: scope suggest.
+    // bn-6keo: script commands.
 ];
 
 /// Every other command, and why it prints no captured bytes. A new command is
@@ -1383,6 +1435,14 @@ const NO_CAPTURED: &[(&str, &str)] = &[
         "clients.list",
         "client IDs, flow IDs and times from the engine",
     ),
+    // M3 (notes/m3-layout.md): each bone adds its lines directly under its own slot.
+    // bn-3j1u: scripts list|reload|run.
+    // bn-26nu: scripts check.
+    // bn-2wv9: scripts new.
+    // bn-1s43: scripts trust|untrust.
+    // bn-hnd4: lua eval.
+    // bn-1wd5: scope suggest.
+    // bn-6keo: script commands.
 ];
 
 #[test]
@@ -1440,6 +1500,14 @@ const ESCAPE_TESTED_IN: &[(&str, &str)] = &[
     ("intercept.queue.show", "intercept.rs and m2_surface.rs"),
     ("intercept.queue.resume", "m2_surface.rs"),
     ("intercept.queue.drop", "m2_surface.rs"),
+    // M3 (notes/m3-layout.md): each bone adds its lines directly under its own slot.
+    // bn-3j1u: scripts list|reload|run.
+    // bn-26nu: scripts check.
+    // bn-2wv9: scripts new.
+    // bn-1s43: scripts trust|untrust.
+    // bn-hnd4: lua eval.
+    // bn-1wd5: scope suggest.
+    // bn-6keo: script commands.
 ];
 
 #[test]

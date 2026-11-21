@@ -1,0 +1,226 @@
+//! What crosses between the engine and the check thread (plan 5.4, 8;
+//! spike 3).
+//!
+//! The engine starts a [`Job`] (a script command, `lua eval`, `scripts run`;
+//! checks and leads in M5). The check thread runs it as a coroutine. A call
+//! that waits (`t.http.send`, `t.cmd`, `t.flows.*`) is a Lua wrapper around
+//! `coroutine.yield(op)`: the host gives the operation an [`OpId`], hands the
+//! [`OpRequest`] to the engine's [`OpRunner`], and parks the coroutine. The
+//! runner does the work on asupersync, in the job's own region, and calls
+//! the [`CompletionFn`]; the host resumes the coroutine with the
+//! [`OpResult`]. A completion for an op the host no longer knows (job
+//! cancelled or stopped) is dropped.
+//!
+//! The check thread holds a sender to its own queue (for completions), so
+//! closing the queue never ends it: it stops on an explicit stop message
+//! (spike 3, found as a test hang; bn-1qnr).
+//!
+//! Owner: bn-3pqx (the types). bn-1qnr (scheduler, [`OpRunner`] contract,
+//! cancel), bn-33ca ([`OpRequest::HttpSend`]), bn-125r ([`OpRequest::Cmd`]),
+//! bn-2ps4 ([`OpRequest::FlowsList`], [`OpRequest::FlowsGet`]), bn-6keo,
+//! bn-hnd4 and bn-3j1u ([`JobKind`]). Each fills its own variant's payload.
+
+use std::fmt;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde_json::Value;
+use teapot_core::flow::FlowId;
+
+use crate::error::ScriptError;
+use crate::handoff::{FlowSnapshot, OpId};
+
+/// The id of one job in the check state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct JobId(pub u64);
+
+impl fmt::Display for JobId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// Who started a job. `t.cmd` calls made by the job run as this caller's
+/// script client (`script:<name>`), with the rules of a client with no
+/// terminal (lead decision, bn-125r).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Caller {
+    /// The script the job belongs to (`None` for `lua eval`).
+    pub script: Option<String>,
+    /// How deep in script-to-script calls this job is (limit 8, bn-125r).
+    pub depth: u8,
+}
+
+/// What a job runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum JobKind {
+    /// A command a script registered with `t.command` (bn-6keo).
+    Command {
+        /// The registered name.
+        name: String,
+        /// The arguments, a JSON object checked against the command's spec.
+        args: Value,
+    },
+    /// `teapot lua eval '<chunk>'` (bn-hnd4).
+    Eval {
+        /// The chunk's text.
+        chunk: String,
+    },
+    /// `teapot scripts run FILE` (bn-3j1u).
+    RunFile {
+        /// The file.
+        path: PathBuf,
+        /// Its arguments.
+        args: Vec<String>,
+    },
+}
+
+/// A job for the check state.
+pub struct Job {
+    /// Its id.
+    pub id: JobId,
+    /// What it runs.
+    pub kind: JobKind,
+    /// Who asked.
+    pub caller: Caller,
+    /// Where its result goes, once.
+    pub done: JobDoneFn,
+}
+
+impl fmt::Debug for Job {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Job")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("caller", &self.caller)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A job's result: the returned Lua value as JSON (bn-6keo: `{"result": ...}`),
+/// or the error.
+pub type JobResult = Result<Value, JobError>;
+
+/// Delivers a job's result to whoever started it. Called at most once.
+pub type JobDoneFn = Box<dyn FnOnce(JobResult) + Send>;
+
+/// Why a job ended without a value.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum JobError {
+    /// The script raised, or ran out of a limit.
+    #[error("{0}")]
+    Script(ScriptError),
+    /// The job was cancelled (`teapot stop`, a reload that removed its
+    /// command, the caller went away).
+    #[error("the job was cancelled")]
+    Cancelled,
+    /// The check thread is stopping or its queue is full.
+    #[error("the check state is not accepting jobs: {0}")]
+    Unavailable(String),
+}
+
+/// A waiting operation a job yielded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OpRequest {
+    /// `t.http.send{...}` (bn-33ca): through the replay client, origin
+    /// `script`, one unit per request and per redirect hop.
+    HttpSend(HttpSend),
+    /// `t.cmd(name, args)` (bn-125r): through the registry and its
+    /// middleware (policy lock, levels, audit).
+    Cmd {
+        /// The dotted command name.
+        name: String,
+        /// Its arguments, a JSON object.
+        args: Value,
+    },
+    /// `t.flows.list(filter, {limit = n})` (bn-2ps4).
+    FlowsList {
+        /// The filter text (M1 filter language).
+        filter: String,
+        /// At most this many rows (default 1,000).
+        limit: u32,
+    },
+    /// `t.flows.get(id)` (bn-2ps4).
+    FlowsGet {
+        /// The flow.
+        id: FlowId,
+    },
+    /// Waits on the engine's clock and returns nothing: the fake op of the
+    /// scheduler's tests (bn-1qnr), never reachable from a script.
+    Sleep(Duration),
+}
+
+/// The fields of `t.http.send{method, url, headers, body, follow, timeout}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpSend {
+    /// The method.
+    pub method: String,
+    /// The absolute URL.
+    pub url: String,
+    /// Header fields in order, exact bytes.
+    pub headers: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The body; `None` for none.
+    pub body: Option<Vec<u8>>,
+    /// Follow redirects (each hop spends a unit).
+    pub follow: bool,
+    /// The send's own timeout, if the script gave one.
+    pub timeout: Option<Duration>,
+}
+
+/// What an operation gave back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OpValue {
+    /// Nothing (`Sleep`).
+    Unit,
+    /// A JSON value (a command's result).
+    Json(Value),
+    /// One flow with its bodies (`t.flows.get`, the flow `t.http.send`
+    /// stored).
+    Flow(Box<FlowSnapshot>),
+    /// Flows from a list, and whether the limit cut it.
+    Flows {
+        /// The rows.
+        flows: Vec<FlowSnapshot>,
+        /// True when more matched than the limit.
+        cut: bool,
+    },
+}
+
+/// Why an operation failed. Raised in Lua as a table with these fields
+/// (bn-125r, bn-33ca: `code`, `reason`, `message`, `fix`).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
+pub struct OpError {
+    /// The exit code the CLI would use (1, 2, 4).
+    pub code: i32,
+    /// The stable reason (`out-of-scope`, `policy-locked`, ...).
+    pub reason: String,
+    /// For people.
+    pub message: String,
+    /// The command that fixes it, when there is one.
+    pub fix: Option<String>,
+}
+
+/// An operation's outcome.
+pub type OpResult = Result<OpValue, OpError>;
+
+/// Delivers an operation's outcome back to the check thread. Called at most
+/// once, from any thread; it never blocks.
+pub type CompletionFn = Box<dyn FnOnce(OpResult) + Send>;
+
+/// Runs waiting operations for the check state. The engine implements it
+/// on asupersync (`engine/lua/runner.rs`, bn-1qnr); tests implement it with
+/// a fake.
+pub trait OpRunner: Send + Sync {
+    /// Starts `request` for `job`. When it finishes, call `done` with the
+    /// outcome. Must return at once.
+    fn start(&self, job: JobId, op: OpId, request: OpRequest, done: CompletionFn);
+
+    /// Stops every operation of `job` (its region is cancelled; its sockets
+    /// close). Completions already on their way are dropped by the host.
+    fn cancel(&self, job: JobId);
+}

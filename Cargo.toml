@@ -34,6 +34,8 @@ teapot-lab = { path = "crates/teapot-lab" }
 teapot-testbed = { path = "crates/teapot-testbed" }
 # bn-1apv (for bn-1nb): the binary opens the TUI.
 teapot-tui = { path = "crates/teapot-tui" }
+# bn-3pqx (M3): the Lua host; teapot-engine runs it.
+teapot-lua = { path = "crates/teapot-lua" }
 
 # Engagement rules. Vendored snapshot (vendor/README.md) until hallpass has a remote;
 # default-features = false drops clap and the hallpass binary.
@@ -52,6 +54,11 @@ ftui-widgets = "=0.7.0"
 ftui-runtime = { version = "=0.7.0", features = ["native-backend"] }
 ftui-extras = { version = "=0.7.0", features = ["syntax", "clipboard"] }
 ftui-harness = "=0.7.0"
+
+# Lua (plan 5.3, 8; spike 3). Lua 5.4 compiled in (lua-src); not `send` (each
+# state stays on the thread that made it), not `async` (coroutines are driven
+# with `Thread::resume`). notes/m3-layout.md.
+mlua = { version = "0.12.2", default-features = false, features = ["lua54", "vendored", "serialize"] }
 
 # TLS and certificates. rustls must stay the one 0.23 copy asupersync 0.6.2 uses
 # (ring provider, no aws-lc); keep default-features off so no crate turns aws-lc on.

@@ -102,6 +102,12 @@ pub struct App {
     // bn-317: the intercept switch, queue and rules as last read, and the
     // open intercept editor.
     pub(crate) intercept: crate::overlays::intercept::InterceptHandle,
+    // M3 (notes/m3-layout.md): one field per bone, under its own slot.
+    // bn-1904: the Scripts view and the script commands the palette lists.
+
+    // bn-2dne: noise shown or hidden (kept per project).
+
+    // bn-11e7: the scope offer and the hosts dismissed.
 }
 
 impl App {
@@ -147,6 +153,12 @@ impl App {
 
             // bn-317: nothing read yet; the first tick reads the queue.
             intercept: crate::overlays::intercept::InterceptHandle::default(),
+            // M3 (notes/m3-layout.md), as in the struct.
+            // bn-1904.
+
+            // bn-2dne.
+
+            // bn-11e7.
         }
     }
 

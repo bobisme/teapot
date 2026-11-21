@@ -1,0 +1,8 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: text
+---
+Extend teapot with Lua scripts
+
+1. Project scripts live in .teapot/scripts/ of this project (user scripts in ~/.config/teapot/scripts/)
+   teapot projects show

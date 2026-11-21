@@ -236,6 +236,7 @@ pub const TOPICS: &[Topic] = &[
                 "teapot requests send GET https://app.example.test/health",
             ),
             step("What is in scope", "teapot scope list"),
+            // bn-1wd5: scope suggest.
             step(
                 "The fix it names: put the host in scope",
                 "teapot scope add app.example.test",
@@ -405,6 +406,26 @@ pub const TOPICS: &[Topic] = &[
                 "teapot projects remove --dry-run",
             ),
             step("Delete it", "teapot projects remove --yes"),
+        ],
+    },
+    // M3 (notes/m3-layout.md): the scripts recipe. Each command bone adds its
+    // steps under its own slot; bn-61zf orders them into one walk from
+    // `scripts new` to a working command and adds `lua-api`.
+    Topic {
+        name: "scripts",
+        title: "Extend teapot with Lua scripts",
+        summary: "write, check, trust, reload and call a script",
+        steps: &[
+            step(
+                "Project scripts live in .teapot/scripts/ of this project (user scripts in ~/.config/teapot/scripts/)",
+                "teapot projects show",
+            ),
+            // bn-2wv9: scripts new.
+            // bn-26nu: scripts check.
+            // bn-1s43: scripts trust|untrust.
+            // bn-3j1u: scripts list|reload|run.
+            // bn-6keo: script commands.
+            // bn-hnd4: lua eval.
         ],
     },
     Topic {

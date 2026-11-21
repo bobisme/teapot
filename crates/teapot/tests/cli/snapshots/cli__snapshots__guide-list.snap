@@ -11,4 +11,5 @@ refused       read a refusal, fix it with the command it names, and lift a stop
 inspect       find flows, read one, follow new ones, take them elsewhere
 limits        attach a pass, pin names, check what a target would be allowed
 housekeeping  change settings, back a project up and verify it, replace the CA
+scripts       write, check, trust, reload and call a script
 agents        the output contract, exit codes and how to find any command's shape

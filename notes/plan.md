@@ -267,7 +267,7 @@ Concrete behaviours, each a testable requirement.
 **Intelligent**
 
 - **Scope guess.** The first site you browse is offered as a scope: the exact origin, with including its subdomains as a separate choice. A suggestion colours and filters the view at once, but it does not authorize anything. Attack traffic needs a scope the operator confirmed, with `teapot scope add` or one key in the TUI. A send refused for scope, including every send while scope is empty, is one step from working: the TUI asks "Add <host> to scope and send?", and the CLI exits 4 with the exact `teapot scope add <host>` in the error and in `advice`. With a pass attached, `teapot scope add --from-pass` seeds scope from the pass's destination names and `hostname` hints, showing each entry before adding it. Scope is never filled silently.
-- **Noise hiding.** Browser background traffic, telemetry, fonts and static assets are captured but hidden by default. One key toggles them. The status bar shows how many are hidden.
+- **Noise hiding.** Browser background traffic, telemetry, fonts and static assets are captured but hidden by default in the TUI. One key toggles them. The status bar shows how many are hidden. The CLI never hides anything by default (decided 2026-11-20, bn-3pqx): an agent reading `flows list` must see what was captured. It offers `noise:` filter terms (`noise:none`, `noise:telemetry`, ...) and an advice line with the count of noise flows shown.
 - **Content understanding.** Bodies are decompressed and pretty-printed by sniffed type, not only by header: JSON, forms, multipart, XML, HTML, JWT, base64-wrapped JSON, GraphQL (operation name shown in the list).
 - **Session detection.** Login requests, session cookies and bearer tokens are recognised and offered as a named session. Expiry is detected from response changes.
 - **CSRF handling.** Tokens that change per response are recognised, and replays refresh them automatically.
@@ -301,7 +301,7 @@ One engine per project, many clients.
             │            command registry ◀── control socket (Unix, NDJSON)                        │
             └─────────────────┼────────────────────────────▲──────────────────────────────────────┘
                               ▼                            │
-                    TUI (in-process or attached)     CLI commands, agents, Lua `teapot.cmd`
+                    TUI (in-process or attached)     CLI commands, agents, Lua `t.cmd`
 ```
 
 - The engine owns the proxy, the store writer, the Lua host and the command registry.
@@ -511,6 +511,7 @@ The decision is taken on the final request, immediately before it is written, in
 - A rule the operator explicitly aims at an out-of-scope host is refused when it is added, with a message naming the fix (`scope add`).
 - A rule that changes the destination (`map-remote`) makes a new request in every sense: scope, pass, and one unit.
 - An intercept edit follows the same rule as a content edit (scope and pass, no unit), unless it changes the destination; then it is a new request and spends one unit.
+- A Lua hook edit is the same (decided 2026-11-20, bn-3pqx): the flow becomes originated, scope and pass are checked on the final request, and no unit is spent unless the hook changes the destination. Requests a script sends with `t.http.send` are originated with origin `script`; each spends one unit, through the replay client only (scope, pass, window, stop).
 
 ### 6.6 Storage
 
@@ -638,8 +639,9 @@ teapot cache probe <url>                 unkeyed inputs and poisoning, always wi
 teapot templates list|run <dir>          Nuclei HTTP templates
 teapot oob serve|status|poll             out-of-band interaction server
 
-teapot scripts list|new|check|run|reload|trust
+teapot scripts list|new|check|run|reload|trust|untrust
 teapot lua eval '<code>'                 off while the policy is locked (section 13)
+teapot <script>.<name> [args]            a Lua command (8.2); only while an engine that loaded it runs
 teapot decode|encode <text>              auto-detects on decode; --as base64|url|hex|html|jwt
 
 teapot projects init|list|show|remove|backup|verify
@@ -647,6 +649,8 @@ teapot config list|get|set|unset|path|reload
 teapot doctor [--fix] [--target <url>]
 teapot version
 ```
+
+Lua commands (decided 2026-11-20, bn-3pqx) exist only in a running engine that loaded the script. The CLI asks the engine for a name it does not know; with no engine running it exits 2 and says to start one (`teapot proxy start`). A Lua command is named `<script>.<name>` or any other dotted name that is not a built-in; a name that collides with a built-in command or another script's command fails that script's load.
 
 The commands marked 1.1 in section 3.2 (`api`, `params discover`, `token`, `runs`, `proxy qr`, `--remote`) are listed here because the command set is designed as a whole; they ship in M6.5.
 
@@ -690,6 +694,8 @@ There are two Lua states, each on its own thread, and every script is loaded int
 - **The hook state** runs the synchronous proxy hooks, which sit in the path of live traffic. A hook may transform the message and read snapshots (`t.store`, `t.scope`, the flow). It may not send traffic or call a command: `t.http.send` and `t.cmd` raise a documented Lua error there, which a script can catch with `pcall`, because either could wait on this same thread and stop every connection. The engine waits for a hook with a deadline, 50 to 100 ms by default: the round trip is about 10 to 35 µs at p95, but desktop scheduling produced tails of a few milliseconds, so a deadline in the low milliseconds would time out falsely. On timeout the flow continues unedited, the flow and script are recorded, and a late reply is ignored.
 - **The check state** runs passive checks, lead rules, Lua-defined commands and active checks. Calls that wait on the network (`ctx:send`, `ctx:baseline`, `ctx:timing`, `t.http.send`) yield the calling coroutine while asupersync does the I/O, so one thread carries many probes in flight, and a five-second timing probe delays nothing else. Called outside a coroutine (for example at a script's top level), `t.http.send` raises a defined error instead of yielding. A stopped job drops its coroutines and discards late responses.
 - Globals are not shared between the two. State a hook and a check both need goes through `t.store`, which the engine backs.
+- Scripts keep the whole Lua standard library (`io`, `os`, `require`, `load`); there is no sandbox (decided 2026-11-20, bn-152 default 2). Trust (8.3) is the boundary.
+- Health: a script whose hooks fail 20 times in a row is disabled until it is reloaded (bn-152 default 5); errors, timeouts and Busy count, and the flows continue unedited and tagged.
 - An instruction limit applies per hook call and per coroutine resume (`Lua::set_hook` every 1,000 instructions). In the hook state it stops a runaway hook and costs little enough to leave on; the per-resume limit in the check state is still to be tested. It cannot interrupt a blocking native call, which is one more reason hooks may not make them.
 
 ### 8.1 Shape of a script
@@ -714,20 +720,25 @@ end)
 
 ### 8.2 API surface
 
+**What M3 builds (decided 2026-11-20, bn-3pqx):** hooks, flow objects, `t.command`, `t.cmd`, `t.http.send`, `t.flows`, `t.store`, `t.scope`, `t.log` and the utilities. `t.check` and `t.lead` and `t.findings` arrive in M5 and `t.sessions` in M4; until then each raises "t.check is not available in this version of teapot". HTML query by CSS selector moves to M5, with the checks that use it.
+
 - **Hooks:** `request_headers`, `request`, `response_headers`, `response`, `websocket_message`, `flow_error`, `tls_connect`, `start`, `stop`. Each takes an optional filter so the host only crosses into Lua for matching flows. The headers hooks run before the body is read and can mark a flow to be streamed (6.5); the body hooks do not run on streamed flows.
 - **Flow objects:** read and write access to method, URL parts, ordered headers, body (raw, text, JSON, form), plus `flow:tag`, `flow:note`, `flow:drop`, `flow:respond{…}`, `flow:intercept`.
 - **Checks:** `t.check.passive{ id, title, severity, run = function(flow) … end }` and `t.check.active{ …, run = function(ctx) … end }`. An active check receives insertion points and helpers: `ctx:send(point:with(payload))`, `ctx:baseline()`, `ctx:differs(a, b)`, `ctx:timing(…)`, `ctx:report{…}`.
 - **Leads:** `t.lead{ id, title, weight, run = function(flow) … end }` (9.6).
 - **Engine access:** `t.http.send` (bound by scope and pass like everything else; raises an error in hooks), `t.flows.list/get`, `t.sessions`, `t.scope`, `t.findings`, `t.store` (per-script key/value, kept by the engine and visible from both states), `t.log`.
-- **Commands:** `t.command` registers a command that then exists in the CLI, the TUI palette and the control socket. `t.cmd("flows.replay", {…})` calls any command.
-- **Utilities:** encoders and decoders, hashing, JWT parsing, HTML query by CSS selector, regular expressions, JSON.
+- **Commands:** `t.command` registers a command that then exists in the CLI, the TUI palette and the control socket, while an engine that loaded it runs (7.1). `t.cmd(name, args)` calls any command; earlier drafts wrote `teapot.cmd`, the name is `t.cmd`. `t.cmd` follows the rules of a client with no terminal: a level-2 command needs `yes = true`, a level-3 command is refused, the policy lock applies, and the audit log names the client `script:<name>`.
+- **Utilities:** encoders and decoders, hashing, JWT parsing, regular expressions, JSON. HTML query by CSS selector is M5.
 
 ### 8.3 Loading
 
 - Order: bundled scripts, then `~/.config/teapot/scripts/`, then `.teapot/scripts/`. A later script with the same check ID replaces an earlier one.
+- User and bundled scripts are trusted: they need no approval (decided 2026-11-20, bn-3pqx). Only project scripts (`.teapot/scripts/`) need `scripts trust`.
 - Project scripts run only at a revision the user approved. Approval is `teapot scripts trust`, stored in the user's own state directory against the project ID and each file's digest, so it does not travel with a copied project. A changed file is disabled and reported until trusted again; a trusted new revision is swapped in atomically. For script development, `teapot scripts trust --follow` approves changes to the project's scripts as they are saved, until the engine stops; it is refused while the policy is locked.
+- Trusting a new project's scripts needs a person at a terminal (level 3, 7). An agent can still write and check scripts, and re-trust a changed script with `--yes` in a project a person has trusted once (decided 2026-11-20, bn-152 default 1).
 - `teapot scripts check` reports syntax and API errors without running anything.
-- `teapot scripts new <kind>` writes a commented template (hook, passive check, active check, command).
+- `teapot scripts new <kind>` writes a commented template: hook and command in M3; the passive and active check templates arrive with `t.check` in M5.
+- `tls_connect` is a notification: a hook may tag but cannot change the connection, and no milestone plans that.
 
 ---
 
@@ -1195,8 +1206,8 @@ Two names for what ships: M1 and M2 together are the **capture preview** (HTTP/1
 
 **M3. Extend.** Lua.
 
-- The two Lua states, hooks (headers and body), flow objects, `t.command`, `t.http`, `scripts` commands, trust by digest. Spike 3's hand-off (5.4) and error rules (section 8); test the per-resume instruction limit in the check state, which spike 3 did not.
-- Scope suggestion and noise classification, on top of the scope controls from M2.
+- The two Lua states, hooks (headers and body), flow objects, `t.command`, `t.cmd`, `t.http.send`, `t.flows`, `t.store`, `t.scope`, `t.log`, utilities (no CSS selector query: M5), `scripts` commands, `lua eval`, trust by digest for project scripts. `t.check`, `t.lead` and `t.findings` (M5) and `t.sessions` (M4) raise "not available in this version". Spike 3's hand-off (5.4) and error rules (section 8); test the per-resume instruction limit in the check state, which spike 3 did not. Layout and merge waves: `notes/m3-layout.md`.
+- Scope suggestion and noise classification, on top of the scope controls from M2; noise hidden by default in the TUI only.
 - Exit: the example script in 8.1 works; a Lua-defined command appears in the CLI and the palette; a hook that calls a command gets the documented error and other flows keep moving.
 
 **M4. Sessions and discovery.**
@@ -1480,3 +1491,19 @@ These need the owner, and no review could settle them:
 - Connection regions: one per connection by default; fall back to a shared region only if its overhead is above 5 % of throughput on spike 1's load shape (5.4, 11).
 - The M6.5 features stay out of the first release (11).
 - Pushing: the lead pushes `main` after merges. CI has now run for the first time; reading its result is tracked in bones (12).
+
+**Decided 2026-11-20 for M3 (bn-3pqx; the open-question defaults are from bn-152).** The sections named carry the detail.
+
+- M3 builds hooks, flow objects, `t.command`, `t.cmd`, `t.http.send`, `t.flows`, `t.store`, `t.scope`, `t.log` and utilities; `t.check`, `t.lead`, `t.findings` (M5) and `t.sessions` (M4) raise "not available in this version" (8.2, 11).
+- The call is `t.cmd(name, args)`, not `teapot.cmd`; `t.command` registers (5.1, 8.2).
+- Lua commands exist only in a running engine that loaded the script; with no engine the CLI exits 2 and says to start one. They are named `<script>.<name>` or any dotted name that is not a built-in; a collision fails the script's load (7.1).
+- `t.cmd` follows the rules of a client with no terminal: level 2 needs `yes = true`, level 3 is refused, the policy lock applies, the audit client is `script:<name>` (8.2).
+- `t.http.send` flows have origin `script`, are originated and spend one unit each, through the replay client only (6.5).
+- A hook edit makes the flow originated: scope and pass checked, no unit unless the destination changes (6.5).
+- User and bundled scripts are trusted; only project scripts need `scripts trust` (8.3).
+- Noise: hidden by default in the TUI; the CLI never hides anything and offers `noise:` filter terms (4).
+- HTML query by CSS selector moves to M5 (8.2).
+- Trusting a new project's scripts needs a person at a terminal (level 3); an agent can write and check scripts, and re-trust a changed script with `--yes` in a project a person trusted once (8.3).
+- Scripts keep the whole Lua standard library; there is no sandbox (8).
+- 20 consecutive hook failures disable a script until it is reloaded (8).
+- Left out of M3: check templates in `scripts new` (M5, with `t.check`); `tls_connect` changing the connection (not planned) (8.3).

@@ -238,6 +238,22 @@ pub enum EngineEvent {
     ListenerUp(SocketAddr),
     /// The proxy listener stopped.
     ListenerDown(SocketAddr),
+    // M3 (notes/m3-layout.md). bn-3vtc publishes this one.
+    /// The loaded script set changed: a load, a reload, a script left out
+    /// for an error. Clients re-read `scripts list` and the script
+    /// commands (bn-1904's palette).
+    ScriptsChanged {
+        /// The new set's generation.
+        generation: u64,
+    },
+    // bn-30oe (repeated failures) and bn-2o5i (changed since trusted) publish this one.
+    /// A script was disabled until reload or re-trust.
+    ScriptDisabled {
+        /// The script's name.
+        script: String,
+        /// Why, for people (escaped when shown).
+        reason: String,
+    },
 }
 
 /// A change to the intercept queue (bn-1he, `crate::intercept::queue`).

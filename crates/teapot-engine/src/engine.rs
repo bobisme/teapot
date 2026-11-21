@@ -428,6 +428,13 @@ pub struct EngineCtx {
     // bn-1nb: attached clients and `@sel`.
     /// The attached TUIs and their selections (`commands::clients`).
     pub clients: Arc<crate::commands::clients::Clients>,
+    // M3 fields (notes/m3-layout.md), one per bone under its slot.
+    // bn-3pqx: the Lua host (`crate::lua`); M3 Lua bones add their state
+    // inside `crate::lua::Lua`, not here.
+    /// Both Lua states and what the engine keeps about them.
+    pub lua: crate::lua::Lua,
+    // bn-1wd5: the scope suggestion (`crate::scope_suggest`).
+    // bn-272e: the noise settings (`crate::noise`), if commands need them.
 }
 
 /// The runtime handle the task counts of `proxy status` come from.
@@ -605,6 +612,9 @@ pub enum EngineError {
     /// Section `log` is unusable.
     #[error(transparent)]
     LogConfig(#[from] BadLogConfig),
+    /// Section `lua` is unusable (bn-3pqx).
+    #[error(transparent)]
+    LuaConfig(#[from] teapot_store::config::lua::BadLuaConfig),
     /// An `ignore-hosts` entry is invalid (bn-1v0).
     #[error(transparent)]
     IgnoreHosts(#[from] IgnoreError),
@@ -904,6 +914,15 @@ pub fn run(
     // bn-1f9: the approval store (`crate::approval`).
     let approvals = Arc::new(crate::approval::ApprovalStore::new(dirs::state_dir(&env)?));
     // bn-1nb: attached clients and `@sel`.
+    // M3 start-up steps (notes/m3-layout.md): one call per bone under its slot.
+    // bn-3pqx: the Lua host; its steps are in `crate::lua::Lua::start`.
+    let lua = crate::lua::Lua::start(
+        &config
+            .section::<teapot_store::config::lua::Lua>()?
+            .resolve()?,
+    );
+    // bn-1wd5: the scope suggestion (`crate::scope_suggest`).
+    // bn-272e: the noise classifier (`crate::noise`).
     let engine_ctx = Arc::new(EngineCtx {
         instance: instance.clone(),
         project_id,
@@ -950,8 +969,18 @@ pub fn run(
         approvals,
         // bn-1nb: attached clients and `@sel`.
         clients: Arc::default(),
+        // M3 fields (notes/m3-layout.md), as in the struct.
+        // bn-3pqx: the Lua host.
+        lua,
+        // bn-1wd5: the scope suggestion.
+        // bn-272e: the noise settings.
     });
     let registry = Arc::new(crate::commands::engine_registry(&engine_ctx)?);
+    // M3 (notes/m3-layout.md): what needs the finished context or registry.
+    // bn-1qnr: hand the check state's runner the context (`crate::lua::runner`).
+    // bn-125r: hand `t.cmd` the registry (`crate::lua::ops::cmd`).
+    // bn-6keo: the script commands join the registry's dynamic layer (`crate::lua::commands`).
+    // bn-3vtc: the first load of the scripts, once the above are in place (`crate::lua::loader`).
     // bn-2g9: the connector admits through the loop guard and the gate.
     let upstream_tls = match UpstreamTls::new(clock.clone(), &TrustSettings::system()) {
         Ok(tls) => Some(tls),
@@ -992,6 +1021,8 @@ pub fn run(
             },
             allocator: engine_ctx.allocator.clone(),
             stop: Some(engine_ctx.stop.clone()),
+            // M3 (notes/m3-layout.md): connection-context fields.
+            // bn-272e: the noise classifier, if capture needs it here.
             ..ConnContext::new(
                 clock.clone(),
                 resolver,
@@ -1044,6 +1075,8 @@ pub fn run(
         serve_config,
     );
     let stop_ctx = Arc::clone(&engine_ctx);
+    // bn-3pqx: the Lua states stop after the connections, before capture drains.
+    let lua_ctx = Arc::clone(&engine_ctx);
     let control_stop = EngineShutdown::new();
     let gate_stop = EngineShutdown::new();
     let capture_stop = EngineShutdown::new();
@@ -1167,6 +1200,10 @@ pub fn run(
         )
         .await;
         bus.publish_engine(EngineEvent::ListenerDown(listen_addr));
+        // M3 (notes/m3-layout.md): the Lua states stop here, after the
+        // connections and before capture drains, so hook tags and `t.store`
+        // writes still reach the store. Steps: `crate::lua::Lua::stop`.
+        lua_ctx.lua.stop();
         if let Some(linger) = linger {
             asupersync::time::sleep(cx.now(), linger).await;
         }

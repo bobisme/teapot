@@ -28,6 +28,7 @@ pub mod flows_replay;
 pub mod flows_values;
 pub mod hosts;
 pub mod intercept;
+pub mod lua_eval;
 pub mod pass;
 pub mod projects;
 pub mod proxy;
@@ -35,6 +36,12 @@ pub mod requests;
 pub mod rules;
 pub mod run;
 pub mod scope;
+pub mod scope_suggest;
+pub mod script_commands;
+pub mod scripts;
+pub mod scripts_check;
+pub mod scripts_new;
+pub mod scripts_trust;
 pub mod stop;
 
 use std::path::PathBuf;
@@ -159,6 +166,14 @@ pub const OFFLINE: &[Register<Offline>] = &[
     Registry::register_streaming::<teapot_api::commands::clients::ClientsAttach>,
     Registry::register::<teapot_api::commands::clients::ClientsSelect>,
     Registry::register::<teapot_api::commands::clients::ClientsList>,
+    // M3 (notes/m3-layout.md): each bone adds its lines directly under its own slot.
+    // bn-3j1u: scripts list|reload|run.
+    // bn-26nu: scripts check.
+    // bn-2wv9: scripts new.
+    // bn-1s43: scripts trust|untrust.
+    // bn-hnd4: lua eval.
+    // bn-1wd5: scope suggest.
+    // bn-6keo: script commands.
 ];
 
 /// The handlers of a running engine, with [`EngineCtx`] as context. Add one
@@ -258,6 +273,14 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     Registry::register_streaming::<teapot_api::commands::clients::ClientsAttach>,
     Registry::register::<teapot_api::commands::clients::ClientsSelect>,
     Registry::register::<teapot_api::commands::clients::ClientsList>,
+    // M3 (notes/m3-layout.md): each bone adds its lines directly under its own slot.
+    // bn-3j1u: scripts list|reload|run.
+    // bn-26nu: scripts check.
+    // bn-2wv9: scripts new.
+    // bn-1s43: scripts trust|untrust.
+    // bn-hnd4: lua eval.
+    // bn-1wd5: scope suggest.
+    // bn-6keo: script commands.
 ];
 
 /// The registry a running engine serves on its control socket. Its audit rows

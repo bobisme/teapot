@@ -10,6 +10,8 @@
 use crate::app::actions;
 
 pub mod flows;
+// bn-1904 (M3, notes/m3-layout.md): the Scripts view.
+pub mod scripts;
 
 /// A view that has a tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -19,6 +21,7 @@ pub enum View {
     Flows,
     // M3 and later: Sitemap, Leads, Findings, Jobs, Sessions, Scripts add a
     // variant here, a line in `ALL`, `title` and `context`.
+    // bn-1904: Scripts.
 }
 
 impl View {

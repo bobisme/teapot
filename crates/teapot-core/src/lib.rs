@@ -16,5 +16,7 @@ pub mod edit;
 pub mod filter;
 pub mod flow;
 pub mod names;
+// bn-272e (M3, notes/m3-layout.md): noise classification.
+pub mod noise;
 pub mod scope;
 pub mod sniff;

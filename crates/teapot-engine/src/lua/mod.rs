@@ -1,0 +1,143 @@
+//! The engine's side of Lua (plan 5.4, 8).
+//!
+//! It starts the two states of `teapot_lua`, sends them hook calls and
+//! jobs, runs what their coroutines wait on, and stops them.
+//!
+//! [`Lua`] is the one field `EngineCtx::lua` (`engine.rs`). It is made at
+//! start-up from the `[lua]` config section, before the connections exist,
+//! and stopped in teardown after the connections are gone and before
+//! capture drains (so a hook's tags and `t.store` writes still reach the
+//! store). M3 bones put their state in [`Lua`]'s fields and their steps in
+//! [`Lua::start`] and [`Lua::stop`], each under its own slot, so
+//! `engine.rs` is not edited again for Lua.
+//!
+//! Threads: the hook and check states each run on a std thread
+//! (`teapot_lua::hook`, `teapot_lua::check`). Nothing here holds a
+//! `mlua::Lua`; nothing on an async worker ever blocks on a Lua thread.
+//!
+//! Owner: bn-3pqx (this file's shape and slots). The files beside it:
+//!
+//! | File | What | Bone |
+//! |---|---|---|
+//! | `call.rs` | a hook call: `try_send`, await with the deadline, late replies | bn-2zkj |
+//! | `runner.rs` | `teapot_lua::ops::OpRunner` on asupersync: a region per job, cancel | bn-1qnr |
+//! | `ops/` | each yielded operation: `http.rs` bn-33ca, `cmd.rs` bn-125r, `flows.rs` bn-2ps4 | bn-1qnr (`ops/mod.rs`) |
+//! | `stage.rs` | the `StageSlot::Lua` pipeline stage, body phase; headers phase | bn-39op; bn-s57n |
+//! | `change.rs` | `FlowChange` into `RequestChange` / `ResponseChange` | bn-1plx |
+//! | `events.rs` | `websocket_message`, `flow_error`, `tls_connect`, `start`, `stop` | bn-2nel |
+//! | `loader.rs` | script directories, load into both states, swap, `ScriptsChanged` | bn-3vtc |
+//! | `trust.rs` | approval by digest, the change watcher | bn-2o5i |
+//! | `follow.rs` | `scripts trust --follow`, held by this engine only | bn-1s43 |
+//! | `health.rs` | per-script counters, disable after 20 failures | bn-30oe |
+//! | `access.rs` | `t.store` (map + write-through), `t.scope` | bn-1gbx |
+//! | `commands.rs` | script commands in the registry, socket and CLI | bn-6keo |
+
+pub mod access;
+pub mod call;
+pub mod change;
+pub mod commands;
+pub mod events;
+pub mod follow;
+pub mod health;
+pub mod loader;
+pub mod ops;
+pub mod runner;
+pub mod stage;
+pub mod trust;
+
+use teapot_lua::Limits;
+use teapot_store::config::lua::LuaConfig;
+
+/// The engine's Lua host: both states and what the engine keeps about them.
+#[derive(Debug)]
+pub struct Lua {
+    /// The limits both states run under, from `[lua]`.
+    limits: Limits,
+    // M3 (notes/m3-layout.md): one field per bone, under its own slot.
+    // bn-2zkj: the hook state's handle (`teapot_lua::hook`).
+    // bn-1qnr: the check state's handle (`teapot_lua::check`) and the runner (`runner.rs`).
+    // bn-3vtc: the loaded set and its generation (`loader.rs`).
+    // bn-2o5i: the trust watcher (`trust.rs`).
+    // bn-1s43: `--follow` (`follow.rs`).
+    // bn-30oe: per-script health (`health.rs`).
+    // bn-1gbx: `t.store` and `t.scope` (`access.rs`).
+    // bn-6keo: the script commands (`commands.rs`).
+}
+
+impl Lua {
+    /// Starts the Lua host with the `[lua]` settings. Called once, at engine
+    /// start-up, before the connections.
+    #[must_use]
+    pub fn start(config: &LuaConfig) -> Self {
+        let limits = limits(config);
+        // M3 (notes/m3-layout.md): one step per bone, under its own slot.
+        // bn-2zkj: start the hook thread.
+        // bn-1qnr: start the check thread.
+        // bn-1gbx: load `script_store` into memory.
+        // bn-3vtc: find, trust-check (bn-2o5i) and load the scripts.
+        // bn-2o5i: start the trust watcher.
+        Self {
+            limits,
+            // M3: the fields above, in the same order.
+            // bn-2zkj.
+            // bn-1qnr.
+            // bn-3vtc.
+            // bn-2o5i.
+            // bn-1s43.
+            // bn-30oe.
+            // bn-1gbx.
+            // bn-6keo.
+        }
+    }
+
+    /// The limits in force.
+    #[must_use]
+    pub const fn limits(&self) -> &Limits {
+        &self.limits
+    }
+
+    /// Stops both states: `stop` hooks run (bounded, bn-2nel), jobs are
+    /// cancelled, both threads are joined within 1 s. Called once, in
+    /// teardown, after the connections are gone.
+    pub fn stop(&self) {
+        tracing::debug!(
+            deadline_ms = self.limits.hook_deadline.as_millis(),
+            "stopping the Lua states"
+        );
+        // M3 (notes/m3-layout.md): one step per bone, under its own slot.
+        // bn-2nel: run the `stop` hooks in both states.
+        // bn-2o5i: stop the trust watcher.
+        // bn-1qnr: cancel the jobs, stop and join the check thread.
+        // bn-2zkj: stop and join the hook thread.
+    }
+}
+
+/// [`Limits`] from the `[lua]` section; the queue sizes are not settings.
+#[must_use]
+pub fn limits(config: &LuaConfig) -> Limits {
+    Limits {
+        hook_deadline: config.hook_deadline,
+        hook_instructions: config.hook_instructions,
+        memory: usize::try_from(config.memory_bytes).unwrap_or(usize::MAX),
+        check_instructions: config.check_instructions,
+        ..Limits::DEFAULT
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limits_match_the_config_defaults() {
+        assert_eq!(limits(&LuaConfig::default()), Limits::default());
+    }
+
+    #[test]
+    fn the_host_holds_no_lua_state() {
+        // Each state stays on its own thread: the engine's handle must be
+        // shareable across async workers (plan 5.4).
+        const fn shareable<T: Send + Sync>() {}
+        shareable::<Lua>();
+    }
+}

@@ -107,6 +107,8 @@ impl History {
 ///
 /// bn-fh0 (M3 seam): commands registered at run time (Lua) are not in
 /// `ALL`; when they exist, this asks the engine for its list instead.
+/// bn-1904 (M3, notes/m3-layout.md) owns that change: the script commands
+/// come from the engine (bn-6keo's listing) and refresh on `ScriptsChanged`.
 pub fn catalog() -> &'static Catalog {
     static CATALOG: OnceLock<Catalog> = OnceLock::new();
     CATALOG.get_or_init(|| {

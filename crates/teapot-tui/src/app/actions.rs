@@ -92,6 +92,8 @@ pub const SCOPE: &str = "scope";
 pub const EDITOR: &str = "editor";
 /// The intercept queue and editor (bn-317).
 pub const INTERCEPT: &str = "intercept";
+// M3 (notes/m3-layout.md): each view bone adds its context under its slot.
+// bn-1904: the Scripts view (`SCRIPTS`).
 
 /// What an action does.
 #[derive(Debug, Clone, Copy)]
@@ -572,6 +574,13 @@ pub const ACTIONS: &[ActionDef] = &[
     ActionDef::ui(crate::overlays::scope::APPLY, crate::overlays::scope::apply)
         .hint("scope")
         .help("Carry out the scope change a dialog confirmed"),
+    // M3 (notes/m3-layout.md): each bone adds its lines directly under its own slot.
+    // bn-1904: Scripts view (reload, show the trust command) and the script commands' palette entries.
+
+    // bn-2dne: noise toggle in the flow table.
+
+    // bn-11e7: accept or dismiss the scope offer.
+
     // bn-1cq: quit behaviour.
     // bn-s1oc: a paused flow is a row of the table; Enter edits it. Last, so
     // a narrow footer drops it first.
