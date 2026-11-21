@@ -73,7 +73,7 @@ use serde::Serialize;
 /// callers need not name the `url` crate).
 pub use url::Url;
 
-pub use join::{MAX_URL_LEN, join_http};
+pub use join::{JoinSkip, MAX_URL_LEN, join_http, join_http_raw};
 pub use json::{from_json, from_json_str, from_source_map};
 pub use robots::robots;
 pub use script::from_script;

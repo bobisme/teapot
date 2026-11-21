@@ -296,6 +296,11 @@ pub struct Link {
     /// The `rel` tokens of `a`, `area` and `link`, lower case (`nofollow`,
     /// `stylesheet`, `canonical`, ...); empty otherwise.
     pub rel: Vec<String>,
+    /// What a person reads as the link (bn-3n26: the crawl frontier matches
+    /// its destructive-word list against it): an `<a>`'s text (else its
+    /// `title`, else an image's `alt`), an `<area>`'s `alt`; whitespace
+    /// collapsed, at most 256 bytes; empty for other sources.
+    pub text: String,
 }
 
 /// The links of a page, in document order, each `(url, source)` once.

@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 
+use scraper::node::Element;
 use scraper::{Html, Node};
 use url::Url;
 
@@ -30,30 +31,77 @@ pub(super) fn base_url(html: &Html, url: &Url) -> Url {
     }
 }
 
-/// Why a URL attribute gave no link.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Skip {
-    /// Resolved, but not `http`/`https`.
-    Scheme,
-    /// Did not parse, or too long.
-    Invalid,
-}
+/// Why a URL attribute gave no link: `Scheme` (resolved, but not
+/// `http`/`https`) or `Invalid` (did not parse, or too long).
+pub(super) use crate::discover::JoinSkip as Skip;
 
 /// Resolve one URL attribute: joined to `base`, `http` or `https` only,
-/// fragment removed. The `url` crate strips the leading and trailing
-/// whitespace and the tabs and newlines inside that browsers ignore, so
-/// `java\tscript:` is still `javascript:` and dropped.
-// one join helper with discover::join_http (lead)
+/// fragment removed, at most [`MAX_URL_BYTES`]: core's one join rule,
+/// [`crate::discover::join_http_raw`]. The `url` crate strips the leading
+/// and trailing whitespace and the tabs and newlines inside that browsers
+/// ignore, so `java\tscript:` is still `javascript:` and dropped.
 pub(super) fn resolve(base: &Url, raw: &str) -> Result<Url, Skip> {
-    if raw.len() > MAX_URL_BYTES {
-        return Err(Skip::Invalid);
+    crate::discover::join_http_raw(base, raw, MAX_URL_BYTES)
+}
+
+/// Bytes of link text kept ([`Link::text`]).
+const MAX_LINK_TEXT_BYTES: usize = 256;
+/// Nodes under one `<a>` looked at for its text, so a link wrapping a whole
+/// page costs a constant.
+const MAX_LINK_TEXT_NODES: usize = 256;
+
+/// The text of a link for [`Link::text`]: an `<a>`'s descendant text (or
+/// its `title`, or an image's `alt`, when it has none), an `<area>`'s
+/// `alt`; whitespace collapsed, at most [`MAX_LINK_TEXT_BYTES`].
+fn link_text<'a>(
+    element: &'a Element,
+    descendants: impl Iterator<Item = &'a Node>,
+    name: &str,
+) -> String {
+    let mut raw = String::new();
+    let mut alt: Option<&str> = None;
+    if name == "a" {
+        for child in descendants.take(MAX_LINK_TEXT_NODES) {
+            match child {
+                Node::Text(t) => {
+                    raw.push_str(t);
+                    raw.push(' ');
+                }
+                Node::Element(e) if e.name() == "img" && alt.is_none() => alt = e.attr("alt"),
+                _ => {}
+            }
+            if raw.len() > MAX_LINK_TEXT_BYTES * 4 {
+                break;
+            }
+        }
     }
-    let mut url = base.join(raw).map_err(|_| Skip::Invalid)?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err(Skip::Scheme);
+    let mut out = String::new();
+    collapse_into(&mut out, &raw);
+    if out.is_empty() {
+        let fallback = element
+            .attr(if name == "area" { "alt" } else { "title" })
+            .or(alt)
+            .unwrap_or_default();
+        collapse_into(&mut out, fallback);
     }
-    url.set_fragment(None);
-    Ok(url)
+    if out.len() > MAX_LINK_TEXT_BYTES {
+        out.truncate(out.floor_char_boundary(MAX_LINK_TEXT_BYTES));
+    }
+    out
+}
+
+/// `text`'s words appended to `out`, one space apart, stopping once `out`
+/// holds [`MAX_LINK_TEXT_BYTES`].
+fn collapse_into(out: &mut String, text: &str) {
+    for word in text.split(is_ascii_space).filter(|w| !w.is_empty()) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+        if out.len() >= MAX_LINK_TEXT_BYTES {
+            break;
+        }
+    }
 }
 
 /// The URL of a `<meta http-equiv=refresh>` content (WHATWG "shared
@@ -153,10 +201,16 @@ pub(super) fn links(html: &Html, base: &Url, limits: &Limits) -> Links {
                     break;
                 }
                 seen.insert((url.clone(), source));
+                let text = if matches!(source, LinkSource::Anchor | LinkSource::Area) {
+                    link_text(e, node.descendants().skip(1).map(|n| n.value()), e.name())
+                } else {
+                    String::new()
+                };
                 out.links.push(Link {
                     url,
                     source,
                     rel: rel_tokens(rel),
+                    text,
                 });
             }
         }
