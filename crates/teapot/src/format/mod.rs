@@ -61,6 +61,9 @@ pub struct Style {
     /// The command opted in to blocks for a table wider than
     /// [`text::WIDTH`] (`CommandSpec::wide_as_blocks`).
     pub blocks: bool,
+    /// bn-21o9: escape every character that is not plain ASCII
+    /// (`CommandSpec::ascii_text`).
+    pub ascii: bool,
 }
 
 /// Writes a finished result.
@@ -245,6 +248,7 @@ mod tests {
             raw: false,
             fields: vec!["id".into()],
             blocks: false,
+            ascii: false,
         }
     }
 

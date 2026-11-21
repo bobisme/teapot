@@ -462,7 +462,21 @@ impl<R: BufRead, W: Write> Prompt for TerminalPrompt<R, W> {
     }
 
     fn show(&mut self, lines: &[String]) {
+        // bn-21o9: the look a person confirms (a script's name, path and
+        // lines) shows every character that is not plain ASCII escaped, so
+        // nothing in it reads as other text. Backslashes are left as they
+        // are: the engine's diff lines are escaped already (`\\` for one).
         for line in lines {
+            let line: String = line
+                .chars()
+                .map(|c| {
+                    if crate::format::escape::needs_escape(c, crate::format::escape::Mode::Ascii) {
+                        format!("\\u{{{:x}}}", u32::from(c))
+                    } else {
+                        c.to_string()
+                    }
+                })
+                .collect();
             let _ = writeln!(self.output, "{line}");
         }
         let _ = self.output.flush();

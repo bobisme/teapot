@@ -357,6 +357,7 @@ impl Command for CommandsList {
          commands are in `teapot --help` and `teapot schema`. Read-only.",
     )
     .columns(&["name", "script", "level", "mutates", "summary"])
+    .ascii_text()
     .examples(&[
         Example::new("The script commands", "teapot commands list"),
         Example::new("As JSON, with their arguments", "teapot commands list --json"),

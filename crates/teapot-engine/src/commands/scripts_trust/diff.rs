@@ -11,7 +11,8 @@
 //! look-alike letters, zero-width characters, a byte that is not UTF-8), so
 //! it is shown escaped and the summary is not complete; neither is one with
 //! more than [`SHOWN_MAX`] changed lines. Every shown line is escaped
-//! (`hallpass::display_safe`) and bounded, whatever it holds.
+//! (`hallpass::display_safe`, then a tab as `\t` and every other character
+//! but printable ASCII as `\u{..}`, bn-21o9) and bounded, whatever it holds.
 //!
 //! Bounded work: the common head and tail of each file are skipped first;
 //! the rest is compared with Myers' algorithm, which stops after
@@ -63,7 +64,30 @@ fn shown(line: &[u8]) -> String {
     let text = String::from_utf8_lossy(line);
     let mut cut: String = text.chars().take(LINE_MAX).collect();
     let more = text.chars().count() > LINE_MAX;
-    cut = display_safe(&cut).into_owned();
+    // bn-21o9: `display_safe` leaves zero-width, tag and look-alike
+    // characters as they are, so a line could still show as other text: a
+    // shown line is printable ASCII only. A tab is shown as `\t` (tab-indented
+    // Lua stays readable) and every other character as `\u{..}`; both after
+    // `display_safe`, which doubles backslashes, so the escapes stay
+    // unambiguous. Such a line (but for a tab) already makes the summary not
+    // complete.
+    cut = cut
+        .split('\t')
+        .map(|part| {
+            display_safe(part)
+                .chars()
+                .fold(String::with_capacity(part.len()), |mut out, c| {
+                    if c.is_ascii_graphic() || c == ' ' {
+                        out.push(c);
+                    } else {
+                        use std::fmt::Write as _;
+                        let _ = write!(out, "\\u{{{:04x}}}", u32::from(c));
+                    }
+                    out
+                })
+        })
+        .collect::<Vec<_>>()
+        .join("\\t");
     if more {
         cut.push_str("...");
     }

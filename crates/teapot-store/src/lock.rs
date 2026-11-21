@@ -177,17 +177,38 @@ impl EngineLock {
     ///
     /// # Errors
     ///
+    /// [`LockError::NotAFile`] when it is a symbolic link, a FIFO or anything
+    /// but a regular file (it is not followed or waited on);
     /// [`LockError::Io`] when the file exists but cannot be opened or tested.
     pub fn holder(path: &Path) -> Result<Option<Holder>, LockError> {
         let io_err = |source| LockError::Io {
             path: path.to_owned(),
             source,
         };
-        let mut file = match File::open(path) {
+        // bn-21o9: the lock file is in the project, which may come from
+        // someone else. A FIFO there must not make every command wait for a
+        // writer, and a link must not name another project's lock (and so
+        // route this project's commands to that project's engine): opened
+        // without following a link or waiting, and only a regular file is a
+        // lock, as `acquire` requires.
+        let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK)
+            .bits()
+            .cast_signed();
+        let mut file = match OpenOptions::new().read(true).custom_flags(flags).open(path) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) if path.symlink_metadata().is_ok_and(|m| !m.is_file()) => {
+                return Err(LockError::NotAFile {
+                    path: path.to_owned(),
+                });
+            }
             Err(e) => return Err(io_err(e)),
         };
+        if !file.metadata().map_err(io_err)?.is_file() {
+            return Err(LockError::NotAFile {
+                path: path.to_owned(),
+            });
+        }
         // A shared lock succeeds only when no engine holds the exclusive one.
         match file.try_lock_shared() {
             Ok(()) => {

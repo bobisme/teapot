@@ -62,8 +62,9 @@ pub struct ScriptsTrustArgs {
     /// lines) and trust nothing.
     #[serde(default)]
     pub dry_run: bool,
-    /// Trust only these digests (64 hex digits, from `--dry-run`): a script
-    /// whose file no longer has one of them is refused. Repeatable.
+    /// Trust only these digests (64 hex digits, from `--dry-run`), one per
+    /// name, in the order of the names: a script whose file is no longer at
+    /// its digest is refused, and so is any other number of digests.
     #[serde(default)]
     pub digest: Vec<String>,
     /// Re-trust scripts that changed since they were trusted (level 2:
@@ -205,6 +206,7 @@ impl Command for ScriptsTrust {
         ArgHint::flag("digest").value_name("HEX"),
     ])
     .columns(COLUMNS)
+    .ascii_text()
     .examples(&[
         Example::new(
             "Look before you trust",
@@ -281,6 +283,7 @@ impl Command for ScriptsUntrust {
     .offline()
     .args(&[ArgHint::positional("names").value_name("NAME")])
     .columns(COLUMNS)
+    .ascii_text()
     .examples(&[Example::new(
         "Stop trusting one",
         "teapot scripts untrust add-debug-header",
@@ -327,6 +330,7 @@ impl Command for ScriptsApprovals {
          engine.",
     )
     .columns(APPROVAL_COLUMNS)
+    .ascii_text()
     .examples(&[Example::new("Every approval", "teapot scripts approvals")])
     .workflow(&[
         Example::new("What is trusted", "teapot scripts approvals --json"),

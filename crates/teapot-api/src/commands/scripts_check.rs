@@ -97,6 +97,7 @@ impl Command for ScriptsCheck {
     )
     .args(&[ArgHint::positional("targets").value_name("NAME|FILE")])
     .columns(&["file", "line", "severity", "code", "message", "detail", "fix"])
+    .ascii_text()
     .wide_as_blocks()
     .examples(&[
         Example::new("Check every script of the project and the user", "teapot scripts check"),
