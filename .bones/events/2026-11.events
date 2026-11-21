@@ -2832,3 +2832,13 @@
 1795301516572661	teapot-gyf0rt	itc:AQ		item.assign	bn-31vi	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:FNgArbNEpIdxkEA-_0rRswzM8oNtNzQKgGmEoNAMOcY
 1795301857340570	teapot-gyf0rt	itc:AQ		item.move	bn-1ygk	{"reason":"Merged 16f464c3; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:AdOMHeU3Ur8dQCFWxsDbuWGBZ64_ztpNDNnJ1sXSUG8
 1795302275563963	teapot-gyf0rt	itc:AQ		item.move	bn-2pcb	{"reason":"Merged bb0a163f; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:S3MePVwJgJUUshdZyTNNPn_uFBXjyDrM3yjWWiUTPK8
+1795302281260718	teapot-gyf0rt	itc:AQ		item.move	bn-1tjd	{"state":"doing"}	blake3:3BpAeFswStDkbDV2bm5uoFR_7aCu64xOszH1iTp_1Zk
+1795302281266910	teapot-gyf0rt	itc:AQ		item.assign	bn-1tjd	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:_kbBFu4mhAMnumRgSH2c_nNMMg8suURqcw7JRDogTtU
+1795302281750360	teapot-gyf0rt	itc:AQ		item.move	bn-32p3	{"state":"doing"}	blake3:HgacoK5mom-2m6jUB0smQV61YN-VmK4ogJWiolTzS60
+1795302281756539	teapot-gyf0rt	itc:AQ		item.assign	bn-32p3	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:9jeApjO4CRSoHzVDm4XpBgxaM8o4Bjx170hQPeaGMbM
+1795302282262360	teapot-gyf0rt	itc:AQ		item.move	bn-k64x	{"state":"doing"}	blake3:KdpYPm3KVNRbddtJZykuE0H1qrJyBk5gC2EtREEefqY
+1795302282269266	teapot-gyf0rt	itc:AQ		item.assign	bn-k64x	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:K87ZJXMsBl6mmI4Zfc4BPOylUWHh3IFiDhHireB6gYI
+1795302414213046	teapot-gyf0rt	itc:AQ		item.comment	bn-k64x	{"body":"Lead decision 2026-11-21 (posted at start): (1) a state-changing request that got a logged-out answer is NOT retried automatically; the session is re-logged-in and the result says so with a Next line; macro steps follow the bone text if it says otherwise, else the same rule (worker reports which). (2) A session with no login macro is paused at the first logged-out answer inside a job, and only reported for a single command send. (3) A stop during login does not pause the session. (4) The job retry of an unknown-outcome GET/HEAD is an explicit per-send option, default off. (5) bn-32p3 leaves seams `// bn-k64x: retry once` and `// bn-k64x: re-login`; whichever of the two bones lands second fills them."}	blake3:ecY59NyoQLbYKL7x_L40eAhWStDz45WhG6X65g_yOs0
+1795302706351299	teapot-gyf0rt	itc:AQ		item.move	bn-1752	{"reason":"Merged aa64a604; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:MOKspWxegZrjnc023d2sy9vTlrATa_2kZG_1KVfFyFM
+1795302711417626	teapot-gyf0rt	itc:AQ		item.move	bn-25pv	{"state":"doing"}	blake3:nDUPw7gD424w9TquR8zasxdxhlYtYRduouktHa8C8JQ
+1795302711431149	teapot-gyf0rt	itc:AQ		item.assign	bn-25pv	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:UH4CgRIFdyyt-ODxt43_Uvkn1TBFlvgXMj4laOGCviw
