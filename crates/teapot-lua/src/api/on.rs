@@ -35,7 +35,7 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 
 use mlua::{AnyUserData, Function, Lua, MultiValue, Table, Value};
@@ -370,6 +370,93 @@ pub struct HookTable {
     /// The script whose hook the hook thread is running now, plus one; 0
     /// when none. Written by the [`ScriptDispatch`] around each hook.
     running: Arc<AtomicU32>,
+    /// bn-2eis: each script's switch, shared with the [`ScriptDispatch`].
+    switches: Arc<Switches>,
+}
+
+/// One script's switch (bn-2eis): whether it is disabled, and its failed
+/// calls in a row as the hook thread counts them.
+#[derive(Debug)]
+struct Switch {
+    name: String,
+    /// Set by a disabler (health, the watchdog, the trust watcher, or the
+    /// hook thread at the threshold); while set, the hook thread skips the
+    /// script in every call, queued before or after.
+    off: AtomicBool,
+    /// Failed calls in a row: the hook thread adds its errors and limits
+    /// and clears it on a call that ran clean; the engine adds the
+    /// timeouts and full queues it blames on the script
+    /// ([`HookTable::charge`]).
+    run: AtomicU32,
+}
+
+/// The switches of one set, by `HookRef::script` (bn-2eis).
+///
+/// Why on the hook thread: the engine counts a call's outcome after its
+/// reply, while the hook thread is already running the calls queued behind
+/// it. A disable decided only there reaches the queue late (F2 of the M3
+/// exit: 36 calls of a script disabled at 20). The hook thread counts the
+/// run itself and turns the script off at the threshold before it takes
+/// the next call, so the count is exact whatever the concurrency.
+#[derive(Debug)]
+struct Switches {
+    /// Failed calls in a row that disable a script; `u32::MAX` until the
+    /// engine arms the table ([`HookTable::arm`]).
+    after: AtomicU32,
+    scripts: Box<[Switch]>,
+}
+
+impl Switches {
+    fn new(names: &[String]) -> Self {
+        Self {
+            after: AtomicU32::new(u32::MAX),
+            scripts: names
+                .iter()
+                .map(|name| Switch {
+                    name: name.clone(),
+                    off: AtomicBool::new(false),
+                    run: AtomicU32::new(0),
+                })
+                .collect(),
+        }
+    }
+
+    fn at(&self, script: u32) -> Option<&Switch> {
+        self.scripts.get(usize::try_from(script).ok()?)
+    }
+
+    fn named(&self, name: &str) -> Option<&Switch> {
+        self.scripts.iter().find(|s| s.name == name)
+    }
+
+    /// Whether script `at` is off: one relaxed atomic load, no lock, no
+    /// allocation (the hook thread's per-script cost on every call). Relaxed
+    /// is enough: the flag publishes no other data, and a flag set on the
+    /// hook thread itself is seen by its next call in program order.
+    fn is_off(&self, at: u32) -> bool {
+        self.at(at).is_some_and(|s| s.off.load(Ordering::Relaxed))
+    }
+
+    /// One more failure in `switch`'s run; true when it turned the script
+    /// off (the run reached the threshold and it was on).
+    fn fail(&self, switch: &Switch) -> bool {
+        let run = switch
+            .run
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |r| {
+                Some(r.saturating_add(1))
+            })
+            .unwrap_or(u32::MAX)
+            .saturating_add(1);
+        run >= self.after.load(Ordering::Acquire) && !switch.off.swap(true, Ordering::AcqRel)
+    }
+
+    /// A call of `switch`'s script ran clean: the run starts again. No
+    /// write when it is already 0 (the common case).
+    fn clean(switch: &Switch) {
+        if switch.run.load(Ordering::Relaxed) != 0 {
+            switch.run.store(0, Ordering::Release);
+        }
+    }
 }
 
 /// A hook call the engine should send: the fields of the engine's
@@ -396,6 +483,105 @@ impl HookTable {
             handoffs: AtomicU64::new(0),
             runs: Arc::new(AtomicU64::new(0)),
             running: Arc::new(AtomicU32::new(0)),
+            switches: Arc::new(Switches::new(&[])),
+        }
+    }
+
+    /// Arms the hook thread's disable (bn-2eis): a script whose run of
+    /// failed calls reaches `after` is turned off on the hook thread, before
+    /// it takes the next call. A script whose run already reached it is
+    /// turned off now. Until armed a table never turns a script off itself.
+    pub fn arm(&self, after: u32) {
+        self.switches.after.store(after, Ordering::Release);
+        for s in &self.switches.scripts {
+            if s.run.load(Ordering::Acquire) >= after {
+                s.off.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    /// Turns the script called `name` off (bn-2eis: health, the watchdog,
+    /// the trust watcher): from now on the hook thread skips it in every
+    /// call of this set, those already queued included. False when the set
+    /// has no such script.
+    pub fn switch_off(&self, name: &str) -> bool {
+        self.switches.named(name).is_some_and(|s| {
+            s.off.store(true, Ordering::Release);
+            true
+        })
+    }
+
+    /// Turns every script of the set off (Lua is off).
+    pub fn switch_off_all(&self) {
+        for s in &self.switches.scripts {
+            s.off.store(true, Ordering::Release);
+        }
+    }
+
+    /// Turns every script on again with an empty run: what a reload does
+    /// (the only thing besides trusting again that enables a script; a
+    /// reload's table may have inherited a kept script's switch).
+    pub fn switch_all_on(&self) {
+        for s in &self.switches.scripts {
+            s.run.store(0, Ordering::Release);
+            s.off.store(false, Ordering::Release);
+        }
+    }
+
+    /// Whether the script called `name` is off in this set.
+    #[must_use]
+    pub fn is_switched_off(&self, name: &str) -> bool {
+        self.switches
+            .named(name)
+            .is_some_and(|s| s.off.load(Ordering::Acquire))
+    }
+
+    /// Failed calls in a row of the script called `name`, as the hook
+    /// thread and [`Self::charge`] counted them; `None` when the set has no
+    /// such script.
+    #[must_use]
+    pub fn failures_in_a_row(&self, name: &str) -> Option<u32> {
+        self.switches
+            .named(name)
+            .map(|s| s.run.load(Ordering::Acquire))
+    }
+
+    /// One failure the hook thread cannot see (a timeout or a full queue the
+    /// engine blames on the script called `name`) added to its run; true
+    /// when that turned it off.
+    pub fn charge(&self, name: &str) -> bool {
+        self.switches
+            .named(name)
+            .is_some_and(|s| self.switches.fail(s))
+    }
+
+    /// Makes the run of the script called `name` at least `run` (a record
+    /// kept across a set swap).
+    pub fn seed(&self, name: &str, run: u32) {
+        if let Some(s) = self.switches.named(name) {
+            s.run.fetch_max(run, Ordering::AcqRel);
+        }
+    }
+
+    /// Takes over `from`'s threshold, and its switch for each script that
+    /// `kept` says is the same revision in both sets (a swap that keeps it:
+    /// the trust watcher's, a reload's failed load): a disabled script stays
+    /// disabled across the swap, for the calls queued across it too.
+    pub fn inherit(&self, from: &Self, kept: impl Fn(&str) -> bool) {
+        self.switches.after.store(
+            from.switches.after.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+        for s in &self.switches.scripts {
+            if !kept(&s.name) {
+                continue;
+            }
+            if let Some(old) = from.switches.named(&s.name) {
+                s.run
+                    .store(old.run.load(Ordering::Acquire), Ordering::Release);
+                s.off
+                    .store(old.off.load(Ordering::Acquire), Ordering::Release);
+            }
         }
     }
 
@@ -572,6 +758,8 @@ pub struct ScriptDispatch {
     runs: Arc<AtomicU64>,
     /// Shared with the [`HookTable`] ([`HookTable::running_script`]).
     running: Arc<AtomicU32>,
+    /// bn-2eis: shared with the [`HookTable`].
+    switches: Arc<Switches>,
 }
 
 /// Clears the running marker when a call ends, however it ends.
@@ -612,10 +800,101 @@ impl Dispatch for ScriptDispatch {
         let HookCall {
             op,
             event,
-            hooks,
+            mut hooks,
             flow,
             ..
         } = call;
+        // bn-2eis: a script disabled since the call was planned is skipped.
+        let skipped = self.withhold(&mut hooks);
+        if hooks.is_empty() {
+            return Ok(FlowChange {
+                skipped,
+                ..FlowChange::default()
+            });
+        }
+        let ran = self.run_hooks(lua, (op, event), &hooks, flow);
+        self.tally(&hooks, &ran);
+        match ran {
+            Ok(mut change) => {
+                change.skipped = skipped;
+                Ok(change)
+            }
+            Err(mut failure) => {
+                failure.partial.skipped = skipped;
+                Err(failure)
+            }
+        }
+    }
+}
+
+impl ScriptDispatch {
+    /// Takes the hooks of the scripts that are off out of `hooks` and names
+    /// those scripts (bn-2eis). Each script's switch is read once per call:
+    /// its hooks are adjacent (load order), so a disable that lands mid-call
+    /// never cuts a script in half.
+    fn withhold(&self, hooks: &mut Vec<HookRef>) -> Vec<String> {
+        let mut skipped: Vec<String> = Vec::new();
+        let mut last: Option<(u32, bool)> = None;
+        hooks.retain(|at| {
+            let off = match last {
+                Some((script, off)) if script == at.script => off,
+                _ => {
+                    let off = self.switches.is_off(at.script);
+                    last = Some((at.script, off));
+                    if off
+                        && let Some(name) = self.switches.at(at.script).map(|s| &s.name)
+                        && !skipped.contains(name)
+                    {
+                        skipped.push(name.clone());
+                    }
+                    off
+                }
+            };
+            !off
+        });
+        skipped
+    }
+
+    /// Counts the call in each script's run (bn-2eis), as health will: a
+    /// script that raised (or hit a limit) fails, the scripts before a fatal
+    /// failure ran clean, those after it did not run. A script whose run
+    /// reaches the threshold is off before the next call is taken.
+    fn tally(&self, hooks: &[HookRef], ran: &Result<FlowChange, Box<HookFailure>>) {
+        let (failed, fatal): (&[ScriptError], Option<&str>) = match ran {
+            Ok(change) => (&change.failed, None),
+            Err(failure) => (&failure.partial.failed, Some(failure.script.as_str())),
+        };
+        let mut last = None;
+        for at in hooks {
+            if last == Some(at.script) {
+                continue;
+            }
+            last = Some(at.script);
+            let Some(switch) = self.switches.at(at.script) else {
+                continue;
+            };
+            let is_fatal = fatal == Some(switch.name.as_str());
+            if is_fatal || failed.iter().any(|e| e.script == switch.name) {
+                if self.switches.fail(switch) {
+                    tracing::debug!(script = %switch.name.escape_debug(), "a script reached its failures in a row; the hook thread skips it from now on");
+                }
+            } else {
+                Switches::clean(switch);
+            }
+            if is_fatal {
+                break;
+            }
+        }
+    }
+
+    /// The hooks of one call, in order, on one flow object.
+    fn run_hooks(
+        &self,
+        lua: &Lua,
+        (op, event): (crate::handoff::OpId, HookEvent),
+        hooks: &[HookRef],
+        flow: Option<Box<FlowSnapshot>>,
+    ) -> Result<FlowChange, Box<HookFailure>> {
         let first = hooks
             .first()
             .and_then(|&at| self.function(at))
@@ -737,6 +1016,7 @@ pub fn assemble(generation: Generation, scripts: Vec<ScriptHooks>) -> (HookTable
         names.push(hooks.name);
         functions.push(fns);
     }
+    let switches = Arc::new(Switches::new(&names));
     (
         HookTable {
             generation,
@@ -744,6 +1024,7 @@ pub fn assemble(generation: Generation, scripts: Vec<ScriptHooks>) -> (HookTable
             handoffs: AtomicU64::new(0),
             runs: Arc::clone(&runs),
             running: Arc::clone(&running),
+            switches: Arc::clone(&switches),
         },
         ScriptDispatch {
             generation,
@@ -751,6 +1032,7 @@ pub fn assemble(generation: Generation, scripts: Vec<ScriptHooks>) -> (HookTable
             functions,
             runs,
             running,
+            switches,
         },
     )
 }
@@ -1576,6 +1858,133 @@ mod tests {
             crate::api::reference::REFERENCE
                 .iter()
                 .any(|e| e.name == "t.on")
+        );
+    }
+
+    fn request_plans(table: &HookTable, n: usize) -> Vec<HookPlan> {
+        (0..n)
+            .map(|_| {
+                table
+                    .plan(
+                        HookEvent::Request,
+                        Some(snapshot("GET", "a.test", "/", None)),
+                    )
+                    .expect("matches")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_script_switched_off_after_the_plan_is_skipped_whole_and_the_others_run() {
+        // bn-2eis: `a` has two hooks; both are skipped, `b` still runs and
+        // its edit goes out.
+        let a = "local t = require('teapot')\nn = 0\nt.on('request', function() n = n + 1 end)\nt.on('request', function() n = n + 10 end)";
+        let b = "local t = require('teapot')\nt.on('request', function(flow) flow:tag('b') end)";
+        let (lua, loaded) = load(&[("a", a), ("b", b)]);
+        let mut loaded = loaded.expect("loads");
+        let [planned] = request_plans(&loaded.table, 1).try_into().expect("one");
+        assert_eq!(planned.hooks.len(), 3);
+        assert!(loaded.table.switch_off("a"));
+        assert!(!loaded.table.switch_off("nope"));
+        let change = loaded.dispatch.run(&lua, call_of(planned)).expect("runs");
+        assert_eq!(change.skipped, ["a"]);
+        assert_eq!(change.tags, ["b"]);
+        assert_eq!(change.failed, Vec::new());
+        let n: i64 = lua.load("return n").eval().expect("n");
+        assert_eq!(n, 0, "no hook of the skipped script ran");
+        // A call in which every script is off runs nothing and changes
+        // nothing.
+        assert!(loaded.table.switch_off("b"));
+        let [planned] = request_plans(&loaded.table, 1).try_into().expect("one");
+        let change = loaded.dispatch.run(&lua, call_of(planned)).expect("runs");
+        assert_eq!(change.skipped, ["a", "b"]);
+        assert!(change.is_empty(), "{change:?}");
+    }
+
+    #[test]
+    fn the_hook_thread_turns_a_script_off_at_the_threshold_before_the_next_queued_call() {
+        // bn-2eis: 8 calls planned before any ran (a full queue); the
+        // threshold is 3: exactly 3 errors, then the script is skipped and
+        // its neighbour runs on every call.
+        let a = "local t = require('teapot')\nt.on('request', function() error('boom') end)";
+        let b = "local t = require('teapot')\nseen = 0\nt.on('request', function() seen = seen + 1 end)";
+        let (lua, loaded) = load(&[("a", a), ("b", b)]);
+        let mut loaded = loaded.expect("loads");
+        loaded.table.arm(3);
+        let plans = request_plans(&loaded.table, 8);
+        let mut errors = 0;
+        let mut skips = 0;
+        for plan in plans {
+            let change = loaded.dispatch.run(&lua, call_of(plan)).expect("goes on");
+            errors += change.failed.len();
+            skips += usize::from(change.skipped == ["a"]);
+        }
+        assert_eq!((errors, skips), (3, 5));
+        assert!(loaded.table.is_switched_off("a"));
+        assert!(!loaded.table.is_switched_off("b"));
+        assert_eq!(loaded.table.failures_in_a_row("a"), Some(3));
+        assert_eq!(loaded.table.failures_in_a_row("b"), Some(0));
+        let seen: i64 = lua.load("return seen").eval().expect("seen");
+        assert_eq!(seen, 8);
+    }
+
+    #[test]
+    fn a_clean_call_restarts_the_run_and_a_charge_counts_in_it() {
+        let a = "local t = require('teapot')\nfail = true\nt.on('request', function() if fail then error('x') end end)";
+        let (lua, loaded) = load(&[("a", a)]);
+        let mut loaded = loaded.expect("loads");
+        loaded.table.arm(3);
+        for plan in request_plans(&loaded.table, 2) {
+            loaded.dispatch.run(&lua, call_of(plan)).expect("goes on");
+        }
+        assert_eq!(loaded.table.failures_in_a_row("a"), Some(2));
+        lua.load("fail = false").exec().expect("set");
+        for plan in request_plans(&loaded.table, 1) {
+            loaded.dispatch.run(&lua, call_of(plan)).expect("goes on");
+        }
+        assert_eq!(loaded.table.failures_in_a_row("a"), Some(0));
+        // Two timeouts the engine blames, then a third: off.
+        assert!(!loaded.table.charge("a"));
+        assert!(!loaded.table.charge("a"));
+        assert!(loaded.table.charge("a"));
+        assert!(loaded.table.is_switched_off("a"));
+        assert!(!loaded.table.charge("a"), "turned off once");
+        // A reload's table turns everything on again.
+        loaded.table.switch_all_on();
+        assert!(!loaded.table.is_switched_off("a"));
+        assert_eq!(loaded.table.failures_in_a_row("a"), Some(0));
+    }
+
+    #[test]
+    fn an_unarmed_table_never_turns_a_script_off_and_arming_catches_up() {
+        let a = "local t = require('teapot')\nt.on('request', function() error('boom') end)";
+        let (lua, loaded) = load(&[("a", a)]);
+        let mut loaded = loaded.expect("loads");
+        for plan in request_plans(&loaded.table, 4) {
+            loaded.dispatch.run(&lua, call_of(plan)).expect("goes on");
+        }
+        assert!(!loaded.table.is_switched_off("a"));
+        loaded.table.arm(4);
+        assert!(loaded.table.is_switched_off("a"));
+    }
+
+    #[test]
+    fn a_kept_script_inherits_its_switch_and_a_new_revision_does_not() {
+        let quiet = "local t = require('teapot')\nt.on('request', function() end)";
+        let (_lua, old) = load(&[("a", quiet), ("b", quiet)]);
+        let old = old.expect("loads");
+        old.table.arm(7);
+        old.table.switch_off("a");
+        old.table.switch_off("b");
+        let (_lua, new) = load(&[("b", quiet), ("a", quiet)]);
+        let new = new.expect("loads");
+        new.table.inherit(&old.table, |name| name == "a");
+        assert!(new.table.is_switched_off("a"));
+        assert!(!new.table.is_switched_off("b"));
+        assert_eq!(
+            new.table.switches.after.load(Ordering::Relaxed),
+            7,
+            "armed as the old one"
         );
     }
 }

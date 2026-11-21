@@ -780,6 +780,120 @@ fn a_full_hook_queue_is_busy_at_once_unedited_tagged_and_charged_to_nobody() {
     assert!(!after.any_script_tag(), "{:?}", after.tags);
 }
 
+/// bn-2eis (M3 exit, finding F2): a script that raises on every flow, with
+/// the hook queue full of calls that include it before the first one runs.
+/// Health's disable comes after a reply; the calls behind it were planned
+/// before. The hook thread turns the script off at its threshold and skips
+/// it in every call still queued: exactly the threshold of errors, the later
+/// flows go out without its edits and untagged by it, its neighbour's hook
+/// runs on every flow, and a skipped call counts as neither a call nor an
+/// error.
+#[test]
+fn a_script_disabled_with_a_full_queue_of_its_calls_fails_exactly_the_threshold() {
+    const RAISES: &str = "local t = require('teapot')\nt.on('request', function(flow)\n  flow.request.headers:set('X-Raises', '1')\n  error('boom')\nend)\n";
+    const SEEN: &str =
+        "local t = require('teapot')\nt.on('request', function(flow)\n  flow:tag('seen')\nend)\n";
+    const AFTER: u32 = 5;
+    const FLOWS: usize = 16;
+    let host = Host::load(
+        &[("a-raises", RAISES), ("b-seen", SEEN)],
+        &LuaConfig {
+            disable_after: AFTER,
+            ..tight()
+        },
+    );
+    let clean = unedited();
+    let mut blocker = Blocker::hold(&host.lua);
+    // Leave FLOWS places in the queue (1,024) behind the blocker.
+    for _ in 0..host.lua.limits().hook_queue - FLOWS {
+        let work: Work = Box::new(|_, _| {});
+        assert!(host.lua.hook().try_run(work).is_ok(), "queued");
+    }
+    // FLOWS + 1 flows at once: FLOWS calls fill the queue and one finds it
+    // full and returns at once. When it has, every other call is queued,
+    // planned before anything ran.
+    let (returned, first) = mpsc::channel();
+    #[allow(
+        clippy::needless_collect,
+        reason = "every flow must be started before the blocker is released"
+    )]
+    let flows: Vec<_> = (0..=FLOWS)
+        .map(|_| {
+            let lua = Arc::clone(&host.lua);
+            let returned = returned.clone();
+            std::thread::spawn(move || {
+                let flowed = exchanges(&lua, &[REQUEST.to_vec()], RESPONSE).remove(0);
+                let _ = returned.send(());
+                flowed
+            })
+        })
+        .collect();
+    first
+        .recv_timeout(HANG_GUARD)
+        .expect("one flow found the queue full");
+    assert_eq!(host.health("a-raises").total.errors, 0, "nothing ran yet");
+    assert!(!host.lua.health().is_disabled("a-raises"));
+    blocker.release();
+    let flowed: Vec<Exchanged> = flows
+        .into_iter()
+        .map(|f| f.join().expect("a flow"))
+        .collect();
+
+    let count = |tag: &str| flowed.iter().filter(|f| f.tagged(tag)).count();
+    assert_eq!(count(&format!("{BUSY_TAG}:a-raises")), 1);
+    assert_eq!(
+        count(&format!("{ERROR_TAG}:a-raises")),
+        AFTER as usize,
+        "exactly the threshold of failed calls"
+    );
+    assert_eq!(
+        count("seen"),
+        FLOWS,
+        "the neighbour ran on every queued call"
+    );
+    for (n, f) in flowed.iter().enumerate() {
+        assert_eq!(
+            text(&f.upstream),
+            text(&clean.upstream),
+            "flow {n}: unedited"
+        );
+        assert_eq!(f.client, RESPONSE, "flow {n}");
+    }
+    let raises = host.health("a-raises");
+    assert_eq!(raises.state, DISABLED, "{raises:?}");
+    // The busy call counts a call (bn-30oe), charged to nobody; the skipped
+    // ones count nothing.
+    assert_eq!(
+        (
+            raises.total.calls,
+            raises.total.errors,
+            raises.total.busy,
+            raises.consecutive_failures
+        ),
+        (u64::from(AFTER) + 1, u64::from(AFTER), 0, AFTER),
+        "{raises:?}"
+    );
+    assert!(
+        raises
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("5 failures in a row")),
+        "{raises:?}"
+    );
+    let seen = host.health("b-seen");
+    assert_eq!(
+        (seen.state.as_str(), seen.total.calls, seen.total.errors),
+        ("running", FLOWS as u64 + 1, 0),
+        "{seen:?}"
+    );
+    assert_eq!(host.lua.health().report().unattributed.busy, 1);
+    assert!(host.lua.scripts().table.is_switched_off("a-raises"));
+    // A reload enables it again: it runs (and fails) on the next flow.
+    host.reload();
+    assert!(!host.lua.scripts().table.is_switched_off("a-raises"));
+    assert!(host.flow().tagged(&format!("{ERROR_TAG}:a-raises")));
+}
+
 /// Never returns: with no instruction budget only the stop ends it.
 const SPIN: &str =
     "local t = require('teapot')\nt.on('request', function(flow)\n  while true do end\nend)\n";
@@ -966,8 +1080,9 @@ fn fifty_matching_flows_behind_a_stuck_hook_each_wait_one_deadline_and_only_the_
     );
     assert_eq!(report.unattributed.timeouts, 0);
 
-    // The thread is let go: the 51 calls queued behind the staller run it
-    // to its end (each returns at once now) and drain.
+    // The thread is let go: the staller's call ends, and the 50 calls
+    // queued behind it drain (each answers late; the staller, disabled
+    // meanwhile, is skipped in them: bn-2eis).
     std::fs::write(&go, "").expect("go");
     wait_until("the queue to drain", || {
         host.lua.scripts().table.running_script().is_none() && host.lua.hook().late_replies() >= 51

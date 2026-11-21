@@ -657,6 +657,15 @@ impl Store {
         let table = self.active.as_ref().map(|active| {
             let scripts = self.current.iter().map(|i| copy_hooks(&i.hooks)).collect();
             let (table, dispatch) = on::assemble(generation, scripts);
+            // bn-2eis: a kept revision keeps its switch (a disabled script
+            // stays off for the calls queued across the swap); the engine
+            // then sets them as its health says (a reload turns all on).
+            if let Some(old) = active.borrow().as_ref() {
+                table.inherit(&old.table, |name| {
+                    plan.iter()
+                        .any(|p| p.name == name && p.choice == Choice::Keep)
+                });
+            }
             let table = Arc::new(table);
             *active.borrow_mut() = Some(Active {
                 table: Arc::clone(&table),

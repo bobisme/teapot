@@ -531,6 +531,8 @@ impl super::Lua {
         } else {
             self.health.replace(set.generation, names);
         }
+        // bn-2eis: the new set's switches, as the record says.
+        self.health.adopt(&set.table, keep_previous);
     }
 
     /// Queues one step on both threads; the receivers of their answers
@@ -618,6 +620,13 @@ impl super::Lua {
     ) -> Result<Arc<ScriptSet>, LoadError> {
         let _guard = self.scripts.begin().ok_or(LoadError::Busy)?;
         let previous = self.scripts.current();
+        // bn-2eis: off at once on the hook thread, for the calls already
+        // queued and those queued while the swap below waits its turn (the
+        // new set leaves them out; a failed swap leaves them off until the
+        // next try or load).
+        for (name, _) in names {
+            previous.table.switch_off(name);
+        }
         let generation = previous.generation.next();
         let off = |name: &str| names.iter().any(|(n, _)| n == name);
         let none = Arc::new(Vec::new());
@@ -687,6 +696,7 @@ impl super::Lua {
         // bn-30oe: the other scripts keep their counters in the new generation.
         self.health
             .carry(generation, set.running.iter().map(|id| id.name.as_str()));
+        self.health.adopt(&set.table, false);
         // bn-17me: the disabled scripts' refusals counted are written.
         self.refusals.flush_all();
         for (name, changed) in names {

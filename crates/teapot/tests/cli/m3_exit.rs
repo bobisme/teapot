@@ -362,14 +362,15 @@ fn a_hook_calling_a_command_or_a_send_gets_the_error_and_50_concurrent_flows_com
             .unwrap_or_else(|| panic!("{name}: {scripts}"))
     };
     // The raising script failed 20 times in a row and was disabled
-    // (bn-30oe). The stage stops SENDING it calls from then on; calls
-    // already in the hook queue still run it (notes/m3-exit.md, finding
-    // F2: 36 of 50 in the first run), so the count is at least 20 and every
-    // failed call tagged its flow.
+    // (bn-30oe). The stage stops sending it calls from then on, and the
+    // hook thread skips it in the calls already queued (bn-2eis; before it,
+    // notes/m3-exit.md finding F2: 36 of 50 in the first run): exactly 20
+    // errors, each failed call tagged its flow, and a skipped call is not a
+    // call.
     let raises = row("a-raises");
     assert_eq!(raises["state"], "disabled", "{raises}");
     let errors = raises["errors"].as_u64().expect("errors");
-    assert!((20..=50).contains(&errors), "{raises}");
+    assert_eq!(errors, 20, "{raises}");
     assert_eq!(errors, failed as u64, "one tag per failed call: {raises}");
     assert_eq!(raises["calls"], errors, "{raises}");
     assert_eq!(raises["consecutive_failures"], errors, "{raises}");

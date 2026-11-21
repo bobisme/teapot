@@ -50,6 +50,10 @@ fn on_runtime<T>(scenario: impl AsyncFnOnce(&Cx) -> T) -> T {
 fn host() -> Lua {
     Lua::start(&LuaConfig {
         hook_deadline: HANG_GUARD,
+        // `zz-report` raises on every call on purpose (its error is the
+        // trace); the hook thread would turn it off after 20 failures in a
+        // row (bn-2eis), so the threshold is as high as the config allows.
+        disable_after: 1_000_000,
         ..LuaConfig::default()
     })
 }
