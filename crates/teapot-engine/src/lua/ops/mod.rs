@@ -70,6 +70,9 @@ pub async fn run(cx: &Cx, engine: Option<&EngineCtx>, job: JobId, request: OpReq
         },
         // bn-125r: `OpRequest::Cmd` (`cmd.rs`).
         // bn-2ps4: `OpRequest::FlowsList`, `OpRequest::FlowsGet` (`flows.rs`).
+        request @ (OpRequest::FlowsList { .. } | OpRequest::FlowsGet { .. }) => {
+            flows::run(cx, engine, request).await
+        }
         other => Err(OpError {
             code: 1,
             reason: "not-available".to_owned(),

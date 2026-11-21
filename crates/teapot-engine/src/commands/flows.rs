@@ -144,7 +144,7 @@ const ROW_FIELDS: &[&str] = &[
 
 // ---- Errors -------------------------------------------------------------------
 
-pub(super) fn query_error(error: QueryError) -> CommandError {
+pub(crate) fn query_error(error: QueryError) -> CommandError {
     match error {
         QueryError::BadCursor(_) => CommandError::usage("invalid-cursor", error.to_string())
             .with_fix("teapot flows list --json"),
@@ -163,7 +163,7 @@ pub(super) fn query_error(error: QueryError) -> CommandError {
     }
 }
 
-pub(super) fn selector_error(error: &SelectorError, verb: &str) -> CommandError {
+pub(crate) fn selector_error(error: &SelectorError, verb: &str) -> CommandError {
     match error {
         SelectorError::Invalid(_) => CommandError::usage("invalid-selector", error.to_string())
             .with_fix(format!("teapot flows {verb} @last")),
@@ -177,7 +177,7 @@ pub(super) fn selector_error(error: &SelectorError, verb: &str) -> CommandError 
     }
 }
 
-pub(super) fn open_reader(ctx: &impl ProjectCtx) -> Result<FlowReader, CommandError> {
+pub(crate) fn open_reader(ctx: &impl ProjectCtx) -> Result<FlowReader, CommandError> {
     let dir = existing(ctx)?;
     let mut reader = FlowReader::open(&dir).map_err(query_error)?;
     // bn-3hf: `in:scope` answers from the scope in force.
@@ -218,7 +218,7 @@ fn parse_filter(terms: &[String], verb: &str) -> Result<Filter, CommandError> {
     Filter::parse(&source).map_err(|e| filter_error(&source, &e, verb))
 }
 
-pub(super) fn filter_error(source: &str, error: &ParseError, verb: &str) -> CommandError {
+pub(crate) fn filter_error(source: &str, error: &ParseError, verb: &str) -> CommandError {
     let report = error.report(source);
     let mut message = format!(
         "invalid filter at column {}: {}",
@@ -2316,7 +2316,7 @@ macro_rules! flows_handlers {
 /// in a running engine, every record its store writers have accepted so far,
 /// so a flow whose client already has its answer is listed (at most one
 /// batch window). Offline there is nothing to wait for.
-trait Settle {
+pub(crate) trait Settle {
     fn settled(&self) -> impl Future<Output = ()> + Send;
 }
 

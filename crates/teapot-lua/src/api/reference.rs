@@ -370,6 +370,18 @@ pub const REFERENCE: &[ApiEntry] = &[
         summary: "Sends a request through teapot's replay client (origin `script`; scope, pass, window, stop; one request unit per request and per redirect hop) and waits for it inside a command: returns the response object and the new flow's id. A refusal or a send cut short raises {code, reason, message, fix}; in a hook it raises an error.",
     },
     // bn-2ps4: t.flows.list, t.flows.get.
+    ApiEntry {
+        name: "t.flows.list",
+        availability: Availability::CheckOnly,
+        signature: "t.flows.list(filter, {limit = 1000, after = cursor})",
+        summary: "flows matching a `teapot flows list` filter, newest first, as a list (#, map, filter, each) of flow objects without bodies; at most 10,000 (default 1,000); list.cut says more matched, list.next continues it",
+    },
+    ApiEntry {
+        name: "t.flows.get",
+        availability: Availability::CheckOnly,
+        signature: "t.flows.get(id)",
+        summary: "the flow with this number as a flow object with its bodies; raises no-such-flow when there is none",
+    },
     // bn-1gbx: t.store, t.log, t.scope.
     // bn-4z0j: t.util.
     ApiEntry {
