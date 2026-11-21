@@ -745,7 +745,16 @@ fn tail_over(
     let (filter, since) = tail_args(args).expect("args");
     let _ = bus;
     let mut sink = Collect(Vec::new());
-    let reply = block_on(run_tail(sub, p.reader(), args, &filter, since, &mut sink)).expect("tail");
+    let reply = block_on(run_tail(
+        sub,
+        p.reader(),
+        args,
+        &filter,
+        since,
+        &[],
+        &mut sink,
+    ))
+    .expect("tail");
     (reply, sink.0)
 }
 
@@ -913,6 +922,7 @@ fn tail_since_sends_a_flow_queued_before_it_subscribed_and_committed_after() {
         vec![p.writer.sender()],
         &p.dir,
         None,
+        None,
         args,
         &mut sink,
     ))
@@ -980,6 +990,7 @@ fn tail_since_racing_500_flows_loses_none_and_repeats_none() {
             &bus,
             vec![p.writer.sender()],
             &p.dir,
+            None,
             None,
             args,
             &mut sink,
@@ -1137,6 +1148,140 @@ fn tail_intercept_sends_a_notice_per_change_with_the_paused_row_and_no_body() {
     let (_, items) = tail_over(&bus, &mut sub, &p, &FlowsTailArgs::default());
     assert!(items.iter().all(|i| i["item"] == "flow"), "{items:#?}");
     assert_eq!(sent_ids(&items), [done.0]);
+}
+
+/// A paused request, as the driver hands it to the queue.
+fn paused_request() -> crate::intercept::queue::Snapshot {
+    let request = teapot_core::flow::Request {
+        line: None,
+        headers: teapot_core::flow::Headers::default(),
+        body: None,
+        trailers: None,
+        raw_head: teapot_core::flow::WireBytes::default(),
+        anomalies: Vec::new(),
+        timing: teapot_core::flow::Timing::starting(T0),
+    };
+    crate::intercept::queue::Snapshot {
+        direction: crate::intercept::queue::Direction::Request,
+        request,
+        request_body: None,
+        destination: teapot_core::flow::Destination {
+            scheme: teapot_core::flow::Scheme::Http,
+            host: "app.example.test".to_owned(),
+            port: 80,
+        },
+        facts: teapot_core::flow::ConnectionFacts::default(),
+        response: None,
+        response_body: None,
+    }
+}
+
+/// Collects items and closes the bus at the first intercept notice, so the
+/// tail ends there.
+struct CloseAtNotice {
+    items: Vec<Value>,
+    bus: EventBus,
+}
+
+impl TailOut for &mut CloseAtNotice {
+    fn put(&mut self, item: &TailItem) -> bool {
+        self.items.push(serde_json::to_value(item).expect("item"));
+        if matches!(item, TailItem::Intercept(_)) {
+            self.bus.close();
+        }
+        true
+    }
+}
+
+/// bn-1mdh: a flow paused before the tail subscribed published its `held`
+/// event to nobody, and a reader that listed the store just before (the TUI
+/// reloads, then tails) did not see it either. The tail starts with a
+/// notice for it, with its row, after the `--since` replay.
+#[test]
+fn tail_intercept_starts_with_the_flows_paused_before_it_subscribed() {
+    let p = Project::new();
+    let done = p.store(&plain("/done", 200));
+    let paused = store_paused(&p, "/paused");
+    let bus = EventBus::new(BusConfig::default(), Arc::new(Counters::default()));
+    let queue = crate::intercept::queue::InterceptQueue::new(
+        crate::clock::SystemClock::shared(),
+        Some(bus.clone()),
+    );
+    // Held while nobody subscribes: the event reaches no one.
+    let waiter = queue.hold(Some(paused), "posts", paused_request());
+    // Hang guard (30 s, not a bound): without the notice the tail would wait
+    // on the bus; closing it ends the tail and the assertions below fail.
+    let (finished, on_finished) = std::sync::mpsc::channel::<()>();
+    let guard = {
+        let bus = bus.clone();
+        thread::spawn(move || {
+            let _ = on_finished.recv_timeout(Duration::from_secs(30));
+            bus.close();
+        })
+    };
+    let args = FlowsTailArgs {
+        since: Some("0".to_owned()),
+        intercept: true,
+        ..FlowsTailArgs::default()
+    };
+    let mut sink = CloseAtNotice {
+        items: Vec::new(),
+        bus: bus.clone(),
+    };
+    let reply = block_on(tail_live(
+        &bus,
+        vec![p.writer.sender()],
+        &p.dir,
+        None,
+        Some(&queue),
+        args,
+        &mut sink,
+    ))
+    .expect("tail");
+    let _ = finished.send(());
+    guard.join().expect("guard");
+    let items = sink.items;
+    assert_eq!(sent_ids(&items), [done.0], "the replay first: {items:#?}");
+    let held = items.last().expect("a notice");
+    assert_eq!(held["item"], "intercept", "{items:#?}");
+    assert_eq!(held["change"], "held");
+    assert_eq!(held["hold"], waiter.id().0);
+    assert_eq!(held["flow"], paused.0);
+    assert_eq!(held["direction"], "request");
+    assert_eq!(held["row"]["id"], paused.0);
+    assert_eq!(held["row"]["state"], "intercepted");
+    assert_eq!(reply.value.ended, "engine-stopped");
+
+    // Without --intercept, no notice: the existing readers see flows only.
+    let bus = EventBus::new(BusConfig::default(), Arc::new(Counters::default()));
+    let (finished, on_finished) = std::sync::mpsc::channel::<()>();
+    let guard = {
+        let bus = bus.clone();
+        thread::spawn(move || {
+            let _ = on_finished.recv_timeout(Duration::from_secs(30));
+            bus.close();
+        })
+    };
+    let mut sink = Collect(Vec::new());
+    let args = FlowsTailArgs {
+        since: Some("0".to_owned()),
+        max: Some(1),
+        ..FlowsTailArgs::default()
+    };
+    block_on(tail_live(
+        &bus,
+        vec![p.writer.sender()],
+        &p.dir,
+        None,
+        Some(&queue),
+        args,
+        &mut sink,
+    ))
+    .expect("tail");
+    let _ = finished.send(());
+    guard.join().expect("guard");
+    assert!(sink.0.iter().all(|i| i["item"] == "flow"), "{:#?}", sink.0);
+    drop(waiter);
 }
 
 #[test]

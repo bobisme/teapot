@@ -25,7 +25,8 @@
 //! - **commands**: [`AttachedClient`], a [`CommandClient`] that opens one
 //!   connection per call (an idle connection would be closed by the engine)
 //!   and binds every bare `@sel` to this TUI (`@sel:tui-1`), so a key that
-//!   acts on `@sel` acts on this TUI's selection even with several attached.
+//!   acts on `@sel` acts on this TUI's selection even with several attached;
+//!   such a call first waits for the selection to reach the engine (bn-1mdh).
 //!
 //! Chosen for bn-1vd's question: both modes use the socket
 //! ([`AttachedClient`]), never `RegistryClient`, because engine handlers
@@ -202,19 +203,38 @@ impl Snapshot for SocketSnapshot {
     }
 }
 
+/// How long a command naming `@sel` waits for this TUI's selection to reach
+/// the engine. A hang guard: publishing is one call.
+pub const SELECTION_WAIT: Duration = Duration::from_secs(10);
+
 /// The TUI's command client: one connection per call, `@sel` bound to this
 /// TUI. See the module docs.
 #[derive(Debug, Clone)]
 pub struct AttachedClient {
     endpoint: Endpoint,
     client: String,
+    selection: Option<Selection>,
 }
 
 impl AttachedClient {
     /// Commands through `endpoint`, as client `client`.
     #[must_use]
     pub const fn new(endpoint: Endpoint, client: String) -> Self {
-        Self { endpoint, client }
+        Self {
+            endpoint,
+            client,
+            selection: None,
+        }
+    }
+
+    /// A command naming `@sel` first waits until the engine has `selection`'s
+    /// latest value (bn-1mdh): the selection is published by its own thread,
+    /// and a key pressed right after the cursor moved (`r` replays `@sel`)
+    /// would otherwise act on the flow selected before, or on none.
+    #[must_use]
+    pub fn with_selection(mut self, selection: Selection) -> Self {
+        self.selection = Some(selection);
+        self
     }
 }
 
@@ -225,7 +245,12 @@ impl CommandClient for AttachedClient {
         items: &mut (dyn ItemSink + Send),
     ) -> Result<Envelope, CommandError> {
         let mut args = call.args.clone();
-        clients_api::bind_selection(&mut args, &self.client);
+        if clients_api::bind_selection(&mut args, &self.client) > 0
+            && let Some(selection) = &self.selection
+            && !selection.wait_published(SELECTION_WAIT)
+        {
+            tracing::warn!("the selection did not reach the engine in time; sending anyway");
+        }
         self.endpoint
             .call(&call.command, &args, call.confirmation, items)
     }
@@ -469,13 +494,9 @@ impl Snapshot for TrackedSnapshot {
     }
 }
 
-/// Reloads the store from the engine, with no flow item committed in
-/// between (the tail's sink waits for the lock).
-fn reconcile(
-    feed: &Feed,
-    snapshot: &SocketSnapshot,
-    seen: &Mutex<Seen>,
-) -> Result<(), CommandError> {
+/// Reloads the store from the engine, with no flow item or intercept notice
+/// committed in between (the tail's sink waits for the lock).
+fn reconcile(feed: &Feed, snapshot: &dyn Snapshot, seen: &Mutex<Seen>) -> Result<(), CommandError> {
     let mut seen = lock(seen);
     let rows = snapshot.newest(SNAPSHOT_ROWS)?;
     seen.reset(&rows);
@@ -486,6 +507,11 @@ fn reconcile(
 
 /// The flow stream's sink: the feed, skipping flows already in the store.
 /// Flows finish, and so arrive, in any order of ID.
+///
+/// Every item but a gap is committed under the [`Seen`] lock, as a reload
+/// is: an intercept notice too, or a reload that read the engine before a
+/// flow was paused and replaced the store after its notice put the paused
+/// row there would drop the row (bn-1mdh).
 struct Follow {
     feed: Feed,
     seen: SharedSeen,
@@ -493,15 +519,18 @@ struct Follow {
 
 impl ItemSink for Follow {
     fn send(&mut self, item: Value) -> Result<(), StreamClosed> {
-        let flow = (item.get("item").and_then(Value::as_str) == Some("flow"))
-            .then(|| item.get("id").and_then(Value::as_u64))
-            .flatten();
-        let Some(id) = flow else {
+        let kind = item.get("item").and_then(Value::as_str);
+        if kind == Some("gap") {
             // A gap item reloads through the snapshot, which takes the lock.
             return self.feed.send(item);
-        };
+        }
+        let flow = (kind == Some("flow"))
+            .then(|| item.get("id").and_then(Value::as_u64))
+            .flatten();
         let mut seen = lock(&self.seen);
-        if !seen.insert(id) {
+        if let Some(id) = flow
+            && !seen.insert(id)
+        {
             drop(seen);
             return if self.feed.is_closed() {
                 Err(StreamClosed)
@@ -672,6 +701,7 @@ impl Attachment {
     #[must_use]
     pub fn command_client(&self) -> AttachedClient {
         AttachedClient::new(self.endpoint.clone(), self.client.clone())
+            .with_selection(self.selection.clone())
     }
 
     /// Detaches now (as dropping does).
@@ -794,7 +824,9 @@ fn follow_once(
     }
     // What is stored now, then everything after it. The engine's tail waits
     // for the writer's commits before it replays (bn-hg6e), so a flow that
-    // finished just before the connect is not lost and needs no second load.
+    // finished just before the connect is not lost and needs no second load;
+    // a flow paused between this load and the tail's subscription comes as
+    // a `held` notice at the tail's start (bn-1mdh).
     reconcile(feed, snapshot, seen)?;
     let args = FlowsTailArgs {
         filter: snapshot.terms(),
@@ -874,5 +906,141 @@ impl App {
         if let Some(selection) = &self.selection {
             selection.set(flow);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::Bridge;
+    use teapot_api::commands::flows::{TailIntercept, TailItem};
+
+    /// A snapshot that reads nothing, and returns only once released: a
+    /// reload that read the engine before the flow was paused.
+    struct Held {
+        entered: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl Snapshot for Held {
+        fn newest(&self, _limit: usize) -> Result<Vec<FlowRow>, CommandError> {
+            let _ = self.entered.send(());
+            let _ = lock(&self.release).recv();
+            Ok(Vec::new())
+        }
+    }
+
+    fn paused_notice(id: u64) -> Value {
+        let row: FlowRow = serde_json::from_value(json!({
+            "id": id, "state": "intercepted", "started_at": "2026-11-20T10:00:00Z",
+            "websocket": false, "method": "POST", "scheme": "http", "host": "127.0.0.1",
+            "port": 80, "path": "/v1/orders", "in_scope": false, "origin": "proxy",
+        }))
+        .expect("a row");
+        serde_json::to_value(TailItem::Intercept(TailIntercept {
+            hold: Some(1),
+            flow: Some(id),
+            change: "held".to_owned(),
+            direction: Some("request".to_owned()),
+            release: None,
+            row: Some(Box::new(row)),
+        }))
+        .expect("an item")
+    }
+
+    /// bn-1mdh: a command naming `@sel` is not sent before the engine has
+    /// the selection the TUI made last; one that names none is not held.
+    #[test]
+    fn a_command_on_sel_waits_for_the_selection_to_reach_the_engine() {
+        let endpoint = Endpoint {
+            socket: PathBuf::from("/nonexistent/teapot-bn-1mdh.sock"),
+            project: ProjectKey::parse("0123456789abcdef0123456789abcdef").expect("key"),
+            instance: "test".to_owned(),
+        };
+        let selection = Selection::default();
+        let client =
+            AttachedClient::new(endpoint, "tui-1".to_owned()).with_selection(selection.clone());
+        let call = |args: Value| Call {
+            command: "flows.replay".to_owned(),
+            args,
+            confirmation: Confirmation::None,
+        };
+        // Nothing to wait for: the call is made (and fails to connect).
+        selection.set(Some(5));
+        let mut other = client.clone();
+        assert!(
+            other
+                .invoke(&call(json!({"flow": "12"})), &mut NoItems)
+                .is_err()
+        );
+        let (sent, on_sent) = mpsc::channel();
+        let waiting = {
+            let mut client = client;
+            thread::spawn(move || {
+                let out = client.invoke(&call(json!({"flow": "@sel"})), &mut NoItems);
+                let _ = sent.send(());
+                out
+            })
+        };
+        // Not sent while unpublished (a look, not a bound: a call made
+        // early would be seen here nearly always).
+        assert!(on_sent.recv_timeout(Duration::from_millis(100)).is_err());
+        {
+            let mut slot = lock(&selection.shared.slot);
+            slot.published = slot.version;
+        }
+        selection.shared.changed.notify_all();
+        assert!(
+            waiting.join().expect("joined").is_err(),
+            "sent, then refused"
+        );
+    }
+
+    /// bn-1mdh: the scope watcher's reload read the engine before a flow was
+    /// paused; the paused flow's notice arrives on the stream while that read
+    /// is in flight. The notice waits for the reload, so the reload cannot
+    /// replace the store after the paused row went in.
+    #[test]
+    fn a_reload_in_flight_never_drops_a_paused_row_its_notice_brought() {
+        let (bridge, feed) = Bridge::new(10);
+        let seen = SharedSeen::default();
+        let (entered, on_enter) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let snapshot = Held {
+            entered,
+            release: Mutex::new(released),
+        };
+        let reload = {
+            let (feed, seen) = (feed.clone(), Arc::clone(&seen));
+            thread::spawn(move || reconcile(&feed, &snapshot, &seen))
+        };
+        on_enter.recv().expect("the reload reads");
+        let (sent, on_sent) = mpsc::channel();
+        let notice = {
+            let mut sink = Follow {
+                feed,
+                seen: Arc::clone(&seen),
+            };
+            thread::spawn(move || {
+                let out = sink.send(paused_notice(7));
+                let _ = sent.send(());
+                out
+            })
+        };
+        // Give the notice its chance to go in before the reload ends (as it
+        // did before the fix, when it did not wait); not a bound: the
+        // assertion below holds either way the threads are scheduled.
+        let _ = on_sent.recv_timeout(Duration::from_millis(100));
+        release.send(()).expect("release the reload");
+        reload.join().expect("reload").expect("reloaded");
+        notice.join().expect("notice").expect("sent");
+        let rows = bridge.rows();
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.id, r.state.as_str()))
+                .collect::<Vec<_>>(),
+            [(7, "intercepted")],
+            "the paused row is in the store"
+        );
     }
 }

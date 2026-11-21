@@ -218,6 +218,45 @@ fn snapshot_with_in_scope_replay_and_intercepted_rows() {
     assert_snapshot("flow_table_80x24", &screen);
 }
 
+/// bn-1mdh: a reload replaces the store (new sequence numbers) from the
+/// feed's thread at any time; a frame drawn before its Dirty arrives still
+/// shows the rows and the selection, not an empty table, and a key acts on
+/// those rows. Seen in the simulator against a real engine: the scope
+/// watcher's reload landed between the last Dirty and the draw (the table
+/// empty) or a key (the selection lost).
+#[test]
+fn between_a_reload_and_its_dirty_the_rows_are_drawn_and_keys_act_on_them() {
+    let (mut sim, feed) = sim(100);
+    arrive(&mut sim, &feed, (1..=3).map(|id| row(flow(id))).collect());
+    key(&mut sim, KeyCode::Up);
+    assert_eq!(sim.model().0.selected_flow(), Some(2));
+    // The reload, with no Dirty handled after it.
+    feed.replace((1..=3).map(|id| row(flow(id))).collect());
+    let screen = sim.screen(LARGE.0, LARGE.1);
+    assert_eq!(ids(&screen, LARGE.1), [1, 2, 3], "{}", screen.text());
+    assert!(!screen.contains("No flow selected"), "{}", screen.text());
+    // Its Dirty: the same rows, the same selection.
+    sim.event(&Event::Dirty);
+    let screen = sim.screen(LARGE.0, LARGE.1);
+    assert_eq!(ids(&screen, LARGE.1), [1, 2, 3], "{}", screen.text());
+    assert_eq!(sim.model().0.selected_flow(), Some(2));
+
+    // A key between a reload and its Dirty acts on the rows on screen: the
+    // selection moves from #2 to #1, it is not lost.
+    feed.replace((1..=3).map(|id| row(flow(id))).collect());
+    key(&mut sim, KeyCode::Up);
+    assert_eq!(sim.model().0.selected_flow(), Some(1));
+
+    // Sorted (`o`), the same: a reload with one more row, drawn before its
+    // Dirty.
+    sim.key(Key::char('o'));
+    feed.replace((1..=4).map(|id| row(flow(id))).collect());
+    let screen = sim.screen(LARGE.0, LARGE.1);
+    let mut shown = ids(&screen, LARGE.1);
+    shown.sort_unstable();
+    assert_eq!(shown, [1, 2, 3, 4], "{}", screen.text());
+}
+
 #[test]
 fn keys_and_the_wheel_move_the_selection_and_end_follows_again() {
     let (mut sim, feed) = sim(1_000);

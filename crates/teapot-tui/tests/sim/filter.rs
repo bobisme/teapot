@@ -227,11 +227,22 @@ fn f_opens_the_bar_and_host_completes_the_hosts_seen_in_the_project() {
     ] {
         assert!(screen.contains(host), "{host} offered\n{}", screen.text());
     }
-    // The list sits right above the filter line, under the value.
-    let (x, y) = screen.find("api.example.test").expect("listed");
+    // The list sits right above the filter line, under the value (the
+    // table above it shows the same hosts in its Host column).
     let (fx, fy) = screen.find("host:").expect("the typed text");
-    assert_eq!(y + 4, fy, "four hosts, just above the line");
-    assert_eq!(x, fx + 5, "under the value, after `host:`");
+    let under_value = |y: u16| {
+        screen
+            .row(y)
+            .chars()
+            .skip(usize::from(fx + 5))
+            .collect::<String>()
+    };
+    assert!(
+        under_value(fy - 4).starts_with("api.example.test"),
+        "four hosts, just above the line, under the value after `host:`\n{}",
+        screen.text()
+    );
+    assert!(under_value(fy - 1).starts_with("other.test"));
     assert_snapshot("filter_host_completion", &screen);
 
     // Narrow it, take one with Tab: the filter is applied at once.

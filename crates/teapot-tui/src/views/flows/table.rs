@@ -6,7 +6,12 @@
 //!   its lock. The table never copies a row: it keeps sequence numbers. Its
 //!   own window of the store (`first..end`, the epoch) moves only in
 //!   [`FlowTable::sync`], called on each Dirty, so keys and clicks act on the
-//!   rows the person saw, whatever the feed appended since.
+//!   rows the person saw, whatever the feed appended since. A store
+//!   **replaced** since the last sync (a reload: its rows have new sequence
+//!   numbers) or trimmed past the window is drawn from a copy of the table
+//!   synced to it, so the frame between the reload and its Dirty shows the
+//!   rows, not an empty table, and is taken in before a key or click acts
+//!   ([`FlowTable::sync_if_reloaded`]), so they act on those rows (bn-1mdh).
 //! - **Order.** By default rows are in arrival order, newest last, and the
 //!   table follows the tail: the newest row is selected as rows arrive. A
 //!   sort ([`Sort`]) is by a typed key ([`SortKey`]: id, status, size, time,
@@ -350,7 +355,49 @@ impl FlowTable {
     #[must_use]
     pub fn selected_row(&self, store: &ViewStore) -> Option<Row> {
         let sel = self.selected?;
-        store.get(sel.seq).filter(|r| r.id == sel.id).cloned()
+        let row = store.get(sel.seq).filter(|r| r.id == sel.id).cloned();
+        if row.is_some() || !self.is_stale(store) {
+            return row;
+        }
+        // bn-1mdh: replaced since the last sync, the flow has a new sequence
+        // number until the next Dirty; find it by id (rare: one frame).
+        store.rows().iter().rev().find(|r| r.id == sel.id).cloned()
+    }
+
+    /// Whether `store` was replaced, or trimmed past this table's window,
+    /// since the last [`Self::sync`]: the window's sequence numbers no
+    /// longer name its rows.
+    fn is_stale(&self, store: &ViewStore) -> bool {
+        self.epoch != Some(store.epoch()) || store.first_seq() > self.end
+    }
+
+    /// Takes `store` in if it was replaced or trimmed past the window since
+    /// the last [`Self::sync`] (what the screen shows then; module docs),
+    /// before a key or click acts on the table. Rows only appended wait for
+    /// the Dirty, so keys act on the rows the person saw.
+    pub fn sync_if_reloaded(&mut self, store: &ViewStore) {
+        if self.is_stale(store) {
+            self.sync(store);
+        }
+    }
+
+    /// A copy of this table synced to `store`, for drawing a stale table.
+    fn synced_copy(&self, store: &ViewStore) -> Self {
+        let mut copy = Self {
+            list: VirtualList::new(),
+            sort: self.sort,
+            order: self.order.clone(),
+            first: self.first,
+            end: self.end,
+            epoch: self.epoch,
+            changes: self.changes,
+            selected: self.selected,
+            follow: self.follow,
+            marked: self.marked.clone(),
+            suggested: self.suggested.clone(),
+        };
+        copy.sync(store);
+        copy
     }
 
     /// The marked flows' ids, smallest first.
@@ -634,6 +681,16 @@ impl FlowTable {
 
     /// Draws the header and the visible rows in `area`.
     pub fn draw(&self, surface: &mut Surface<'_, '_>, area: Rect, store: &ViewStore) {
+        // bn-1mdh: a reload landed after the last Dirty: draw what the next
+        // sync will show (module docs).
+        if self.is_stale(store) {
+            self.synced_copy(store).draw_synced(surface, area, store);
+        } else {
+            self.draw_synced(surface, area, store);
+        }
+    }
+
+    fn draw_synced(&self, surface: &mut Surface<'_, '_>, area: Rect, store: &ViewStore) {
         let [head, body] = layout::rows(area, &[Constraint::Fixed(1), Constraint::Fill])[..] else {
             return;
         };
