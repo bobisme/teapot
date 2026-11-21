@@ -434,6 +434,8 @@ pub struct EngineCtx {
     /// Both Lua states and what the engine keeps about them.
     pub lua: crate::lua::Lua,
     // bn-1wd5: the scope suggestion (`crate::scope_suggest`).
+    /// The hosts of the last `scope suggest`: a hint for views, read by no gate.
+    pub scope_suggest: Arc<crate::scope_suggest::SuggestedHosts>,
     // bn-272e: the noise settings (`crate::noise`), if commands need them.
 }
 
@@ -1010,6 +1012,7 @@ pub fn run(
         // bn-3pqx: the Lua host.
         lua,
         // bn-1wd5: the scope suggestion.
+        scope_suggest: Arc::default(),
         // bn-272e: the noise settings.
     });
     let registry = Arc::new(crate::commands::engine_registry(&engine_ctx)?);

@@ -714,6 +714,7 @@ fn real_output_validates_against_the_published_schema() {
     // bn-1s43: scripts trust|untrust.
     // bn-hnd4: lua eval.
     // bn-1wd5: scope suggest.
+    seen.case(&lab, &["scope", "suggest"], &[0]);
     // bn-6keo: script commands.
 
     // Which commands were checked how.
@@ -1299,6 +1300,7 @@ const SHOWS_CAPTURED: &[&str] = &[
     // bn-1s43: scripts trust|untrust.
     // bn-hnd4: lua eval.
     // bn-1wd5: scope suggest.
+    "scope.suggest",
     // bn-6keo: script commands.
 ];
 
@@ -1507,6 +1509,10 @@ const ESCAPE_TESTED_IN: &[(&str, &str)] = &[
     // bn-1s43: scripts trust|untrust.
     // bn-hnd4: lua eval.
     // bn-1wd5: scope suggest.
+    (
+        "scope.suggest",
+        "scope_suggest.rs: a_hostile_host_name_is_not_offered_or_printed_raw",
+    ),
     // bn-6keo: script commands.
 ];
 

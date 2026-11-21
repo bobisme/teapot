@@ -62,7 +62,9 @@
 //! mode readers do not block the writer.
 
 mod load;
+mod origins;
 mod values;
+pub use origins::{MAX_ORIGINS, OriginTraffic, Traffic};
 pub use values::{DistinctField, MAX_DISTINCT};
 #[cfg(test)]
 mod tests;

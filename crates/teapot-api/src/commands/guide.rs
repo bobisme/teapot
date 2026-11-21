@@ -238,6 +238,10 @@ pub const TOPICS: &[Topic] = &[
             step("What is in scope", "teapot scope list"),
             // bn-1wd5: scope suggest.
             step(
+                "Not sure what to add: offers from what you browsed and from the pass's hostnames, each with its exact command",
+                "teapot scope suggest",
+            ),
+            step(
                 "The fix it names: put the host in scope",
                 "teapot scope add app.example.test",
             ),

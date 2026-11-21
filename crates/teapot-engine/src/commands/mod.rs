@@ -173,6 +173,7 @@ pub const OFFLINE: &[Register<Offline>] = &[
     // bn-1s43: scripts trust|untrust.
     // bn-hnd4: lua eval.
     // bn-1wd5: scope suggest.
+    Registry::register::<teapot_api::commands::scope_suggest::ScopeSuggest>,
     // bn-6keo: script commands.
 ];
 
@@ -280,6 +281,7 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     // bn-1s43: scripts trust|untrust.
     // bn-hnd4: lua eval.
     // bn-1wd5: scope suggest.
+    Registry::register::<teapot_api::commands::scope_suggest::ScopeSuggest>,
     // bn-6keo: script commands.
 ];
 

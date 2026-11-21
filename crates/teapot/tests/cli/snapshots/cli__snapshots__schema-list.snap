@@ -588,6 +588,14 @@ expression: pretty(&listing)
       "name": "clients.list",
       "streaming": false,
       "summary": "List the attached TUIs and what each has selected"
+    },
+    {
+      "command": "scope suggest",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "scope.suggest",
+      "streaming": false,
+      "summary": "Offer what to put in scope, from recorded traffic and the pass"
     }
   ]
 }

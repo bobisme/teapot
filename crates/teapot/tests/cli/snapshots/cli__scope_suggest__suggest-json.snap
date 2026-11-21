@@ -1,0 +1,5 @@
+---
+source: crates/teapot/tests/cli/scope_suggest.rs
+expression: "text(&root, &[\"scope\", \"suggest\", \"--json\"], 0)"
+---
+{"suggestions":[{"add":"teapot scope add https://app.example.test","add_subdomains":"teapot scope add app.example.test --subdomains","entry":"https://app.example.test","flows":2,"host":"app.example.test","rank":1,"refused":null,"sources":["first-site","traffic"]},{"add":"teapot scope add https://api.example.test","add_subdomains":"teapot scope add api.example.test --subdomains","entry":"https://api.example.test","flows":3,"host":"api.example.test","rank":2,"refused":null,"sources":["traffic"]},{"add":"teapot scope add https://libs.example.test","add_subdomains":"teapot scope add libs.example.test --subdomains","entry":"https://libs.example.test","flows":1,"host":"libs.example.test","rank":3,"refused":null,"sources":["traffic"]}],"advice":[{"level":"info","type":"offer-only","message":"nothing was added: a suggestion is not scope, and a send to a host that is only suggested is still refused"},{"level":"info","type":"next","message":"teapot scope add https://app.example.test","command":"teapot scope add https://app.example.test"}]}

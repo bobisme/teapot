@@ -2,16 +2,17 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: help
 ---
-add, clear, list, remove
+add, clear, list, remove, suggest
 
 Usage: teapot scope [OPTIONS] <COMMAND>
 
 Commands:
-  add     Put a host, origin or pattern in scope
-  clear   Empty the scope
-  list    List the scope
-  remove  Take an entry out of scope
-  help    Print this message or the help of the given subcommand(s)
+  add      Put a host, origin or pattern in scope
+  clear    Empty the scope
+  list     List the scope
+  remove   Take an entry out of scope
+  suggest  Offer what to put in scope, from recorded traffic and the pass
+  help     Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help
