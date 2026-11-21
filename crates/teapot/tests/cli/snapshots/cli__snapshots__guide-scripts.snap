@@ -25,7 +25,7 @@ Extend teapot with Lua scripts
 7. The commands your scripts define (t.command), with their arguments. They are not in `teapot schema`: this is where an agent reads their shape. Each runs as `teapot orders count` (`--help` and `--json` work like a built-in's) while the engine that loaded it runs
    teapot commands list --json
 
-8. Try one line of Lua against the running engine (level 2: --yes off a terminal; refused while the policy is locked)
+8. Try one line of Lua against the running engine (level 2: --yes off a terminal; refused while the policy is locked, unless the engine was started with --allow-eval: then it runs in a Lua state of its own that can only read)
    teapot lua eval 'return 1 + 1' --yes
 
 9. Or run a file once as a job, without installing it as a script

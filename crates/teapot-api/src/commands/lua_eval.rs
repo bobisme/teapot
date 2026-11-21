@@ -70,7 +70,11 @@ impl Command for LuaEval {
          anything a script can, including change the project, so it needs \
          `--yes` when not at a terminal. Refused with exit 4 while the \
          engine's policy is locked, unless the engine was started with \
-         `--allow-eval`. Ctrl-C, or a closed connection, cancels the chunk. \
+         `--allow-eval`; then the chunk runs in a Lua state of its own, made \
+         for it and dropped after it, with no `io`, `os`, `debug`, `package`, \
+         `dofile` or `loadfile`, `load` of text only, and only the reading \
+         part of `t` (`t.flows`, `t.scope`, `t.util`), so nothing it does \
+         reaches the loaded scripts. Ctrl-C, or a closed connection, cancels the chunk. \
          The run is recorded in the audit log without the code: the row \
          holds its SHA-256 and byte length (the result has them too). The API is in `teapot guide lua-api`. Needs a running engine.",
     )

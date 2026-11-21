@@ -396,8 +396,9 @@ pub struct StartPolicy {
     pub enforce: bool,
     /// `--lock-policy`.
     pub lock_policy: bool,
-    /// `--allow-eval`: keep `lua eval` while locked (M3 removes Lua's `os`,
-    /// `io`, `debug` and native loading for it).
+    /// `--allow-eval`: keep `lua eval` while locked. The chunk then runs in
+    /// a Lua state of its own, without `os`, `io`, `debug`, `package` and
+    /// file loading, with only the reading part of `t` (bn-2mrh).
     pub allow_eval: bool,
 }
 

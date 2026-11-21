@@ -98,6 +98,28 @@ pub fn module(lua: &Lua, role: Role) -> mlua::Result<Table> {
     Ok(t)
 }
 
+/// bn-2mrh: the `t` of a `lua eval` on a locked engine (`--allow-eval`),
+/// built in that eval's own state (`check::locked`): only what reads.
+///
+/// `t.flows.list` and `t.flows.get` (they wait, as in the check state),
+/// `t.scope.contains` and `t.scope.list`, `t.util`, and the not-yet tables.
+/// Nothing that sends, writes, trusts, widens or registers: no `t.on`,
+/// `t.command`, `t.cmd`, `t.http`, `t.store` or `t.log`.
+///
+/// # Errors
+///
+/// A Lua error while making the tables (out of memory).
+pub fn read_only_module(lua: &Lua) -> mlua::Result<Table> {
+    let t = lua.create_table()?;
+    for name in NOT_YET {
+        t.set(*name, unavailable(lua, &format!("t.{name}"))?)?;
+    }
+    flows::install(lua, &t, Role::Check)?;
+    scope::install(lua, &t, Role::Check)?;
+    util::install(lua, &t)?;
+    Ok(t)
+}
+
 /// A table that raises "not available in this version" for `name` whatever
 /// is done with it: indexed (`t.check.passive`) or called (`t.lead{...}`).
 fn unavailable(lua: &Lua, name: &str) -> mlua::Result<Table> {

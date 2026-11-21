@@ -720,7 +720,8 @@ return out"#,
 fn allow_eval_keeps_lua_eval_on_a_locked_engine_without_os_io_or_file_loading() {
     // Plan 13: `--allow-eval` keeps `lua eval` "with Lua's os, io, debug
     // and native-library loading removed". Before bn-21o9 the chunk kept
-    // `io` and `os`, so it could write the approval store itself.
+    // `io` and `os`, so it could write the approval store itself; since
+    // bn-2mrh it runs in a Lua state of its own, not an `_ENV` sandbox.
     let w = World::new();
     crate::scripts_trust::write_project_script(&w, "hook", &w.marker("hook"));
     let outside = w.root().join("outside.lua");
@@ -731,7 +732,9 @@ fn allow_eval_keeps_lua_eval_on_a_locked_engine_without_os_io_or_file_loading() 
         "local t = require('teapot')\n\
          t.command('seen.check', function()\n\
            return {send = type(t.http.send), get = type(t.store.get), cmd = type(t.cmd),\n\
-                   format = string.format('%d', 7), concat = table.concat({'a', 'b'})}\n\
+                   list = type(t.flows.list), contains = type(t.scope.contains),\n\
+                   format = string.format('%d', 7), concat = table.concat({'a', 'b'}),\n\
+                   upper = ('x'):upper(), tostring = tostring(1), leak = rawget(_G, 'leak') == nil}\n\
          end)\n",
     )
     .expect("write");
@@ -780,35 +783,7 @@ fn allow_eval_keeps_lua_eval_on_a_locked_engine_without_os_io_or_file_loading() 
         json!({"teapot": true, "flows": 0, "own": true}),
         "{v:#}"
     );
-    // An assignment in the chunk is not seen by a script command run after
-    // it, nor by the next chunk.
-    w.json(
-        &[
-            "lua",
-            "eval",
-            "t.http.send = nil; t.store.get = nil; t.cmd = nil; string.format = nil; \
-             table.concat = nil; _G.t = nil; return 1",
-            "--yes",
-        ],
-        0,
-    );
-    let seen = w.json(&["seen", "check", "--yes"], 0);
-    assert_eq!(
-        seen["result"],
-        json!({"send": "function", "get": "function", "cmd": "function",
-               "format": "7", "concat": "ab"}),
-        "{seen:#}"
-    );
-    let v = w.json(
-        &[
-            "lua",
-            "eval",
-            "return string.format('%d', 7) .. table.concat({'a'}) .. type(t.cmd) .. type(t.http.send)",
-            "--yes",
-        ],
-        0,
-    );
-    assert_eq!(v["eval"]["result"], "7afunctionfunction", "{v:#}");
+    a_locked_eval_reads_only_and_changes_nothing_outside_it(&w);
     // An error still names the user's line.
     let e = w.json(&["lua", "eval", "local x = 1\nerror('two')", "--yes"], 1);
     assert!(
@@ -828,6 +803,67 @@ fn allow_eval_keeps_lua_eval_on_a_locked_engine_without_os_io_or_file_loading() 
     );
     assert_eq!(v["eval"]["result"], true, "{v:#}");
     w.stop();
+}
+
+/// bn-2mrh: on the locked engine `w` runs (with the user script `seen`),
+/// the chunk runs in a state of its own with the reading `t` only, and
+/// nothing it changes reaches a loaded script or the next chunk.
+fn a_locked_eval_reads_only_and_changes_nothing_outside_it(w: &World) {
+    // No `t.cmd`, `t.http`, `t.store`, `t.on`, `t.command`, `t.log`.
+    let v = w.json(
+        &[
+            "lua",
+            "eval",
+            "return {cmd = type(t.cmd), http = type(t.http), store = type(t.store), \
+             on = type(t.on), command = type(t.command), log = type(t.log), \
+             util = type(t.util), contains = type(t.scope.contains)}",
+            "--yes",
+        ],
+        0,
+    );
+    assert_eq!(
+        v["eval"]["result"],
+        json!({"cmd": "nil", "http": "nil", "store": "nil", "on": "nil", "command": "nil",
+               "log": "nil", "util": "table", "contains": "function"}),
+        "{v:#}"
+    );
+    // A change in the chunk (globals, library tables and so the strings'
+    // methods, `t`'s tables, a coroutine left in a global) is not seen by a
+    // script command run after it, nor by the next chunk.
+    let v = w.json(
+        &[
+            "lua",
+            "eval",
+            "t.flows.list = nil; t.scope.contains = nil; string.format = nil; \
+             table.concat = nil; string.upper = function() return 'pwned' end; \
+             tostring = function() return 'pwned' end; \
+             leak = coroutine.create(function() coroutine.yield() end); coroutine.resume(leak); \
+             _G.t = nil; return ('x'):upper()",
+            "--yes",
+        ],
+        0,
+    );
+    // It took effect, in the chunk's own state.
+    assert_eq!(v["eval"]["result"], "pwned", "{v:#}");
+    let seen = w.json(&["seen", "check", "--yes"], 0);
+    assert_eq!(
+        seen["result"],
+        json!({"send": "function", "get": "function", "cmd": "function",
+               "list": "function", "contains": "function",
+               "format": "7", "concat": "ab", "upper": "X", "tostring": "1", "leak": true}),
+        "{seen:#}"
+    );
+    let v = w.json(
+        &[
+            "lua",
+            "eval",
+            "return string.format('%d', 7) .. table.concat({'a'}) .. ('x'):upper() .. \
+             type(t.flows.list) .. type(t.scope.contains) .. tostring(leak)",
+            "--yes",
+        ],
+        0,
+    );
+    assert_eq!(v["eval"]["result"], "7aXfunctionfunctionnil", "{v:#}");
 }
 
 // ---- A script cannot approve itself (acceptance 3) ---------------------------------------
