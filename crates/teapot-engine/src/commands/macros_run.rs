@@ -106,7 +106,12 @@ fn last_step(mac: &Macro, until: Option<u32>) -> Result<usize, CommandError> {
     }
 }
 
-fn session_of(ctx: &EngineCtx, given: Option<&str>) -> Result<Option<SessionRef>, CommandError> {
+// bn-2ife: choose (`session_flag::choose` replaces this; `macros verify`
+// resolves through it too).
+pub(crate) fn session_of(
+    ctx: &EngineCtx,
+    given: Option<&str>,
+) -> Result<Option<SessionRef>, CommandError> {
     // bn-2ife: NAME / anon / none / the project default, as every sender.
     // The result keeps its own `session` field (the name, null for none).
     super::session_flag::choose(ctx.sessions.sessions(), given, false).map(|c| c.reference)

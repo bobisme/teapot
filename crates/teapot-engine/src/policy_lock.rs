@@ -445,6 +445,10 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
         "originated traffic: each step goes through the session sender, scope and the pass decide and a unit is spent per step; it changes no pass, scope or policy",
     ),
     // bn-1ocx: macros verify.
+    (
+        "macros.verify",
+        "originated traffic: the macro runs twice through the session sender, scope and the pass decide and a unit is spent per step in each run; it writes the macro's own verified marker, and changes no pass, scope or policy",
+    ),
     // bn-32p3: crawl start|stop.
 ];
 

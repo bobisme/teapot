@@ -152,10 +152,17 @@ type RunFuture<'a> = Pin<Box<dyn Future<Output = Result<Envelope, CommandError>>
 type ParseFn = fn(Value) -> Result<(Parsed, Destructive), serde_json::Error>;
 type RunFn<C> = for<'a> fn(&'a C, Parsed, &'a mut (dyn ItemSink + Send)) -> RunFuture<'a>;
 
+/// The advice type of a command's own confirmation text (bn-1ocx).
+pub const WILL_DO: &str = "will-do";
+
+/// bn-1ocx: what a command adds to its confirmation (`Handler::confirm_detail`).
+type DetailFn<C> = fn(&C, &Parsed) -> Option<String>;
+
 struct Entry<C> {
     info: CommandInfo,
     parse: ParseFn,
     run: RunFn<C>,
+    detail: DetailFn<C>,
 }
 
 /// The future a [`Dynamic`] command's run returns.
@@ -234,6 +241,7 @@ impl<C: Sync + 'static> Registry<C> {
             info,
             parse: parse::<K>,
             run: run::<C, K>,
+            detail: detail::<C, K>,
         })
     }
 
@@ -248,6 +256,7 @@ impl<C: Sync + 'static> Registry<C> {
             info,
             parse: parse::<K>,
             run: run_streaming::<C, K>,
+            detail: |_, _| None,
         })
     }
 
@@ -366,6 +375,9 @@ impl<C: Sync + 'static> Registry<C> {
             .try_for_each(|m| m.before(&invocation));
         let result = match before.and_then(|()| confirm(&entry.info, destructive, request)) {
             Ok(()) => (entry.run)(ctx, parsed, items).await,
+            Err(e) if e.reason() == reason::CONFIRMATION_REQUIRED => {
+                Err(explain(e, (entry.detail)(ctx, &parsed)))
+            }
             Err(e) => Err(e),
         };
         let outcome = match &result {
@@ -636,6 +648,32 @@ fn confirm(info: &CommandInfo, level: Destructive, request: &Request) -> Result<
         )
         .with_fix(format!("teapot {words} --yes")),
     })
+}
+
+/// bn-1ocx: the command's own words in a missing-confirmation error: in its
+/// message (an agent reads it) and as a `will-do` advice (a prompt shows it
+/// before it asks).
+fn explain(error: CommandError, detail: Option<String>) -> CommandError {
+    let Some(detail) = detail else {
+        return error;
+    };
+    let fix = error.fix().map(ToOwned::to_owned);
+    let mut out = CommandError::new(
+        error.class(),
+        reason::CONFIRMATION_REQUIRED,
+        format!("{}: {detail}", error.message()),
+    )
+    .with_advice(Advice::new(AdviceLevel::Info, WILL_DO, detail));
+    if let Some(fix) = fix {
+        out = out.with_fix(fix);
+    }
+    out
+}
+
+fn detail<C: Sync + 'static, K: Handler<C>>(ctx: &C, parsed: &Parsed) -> Option<String> {
+    parsed
+        .downcast_ref::<K::Args>()
+        .and_then(|args| K::confirm_detail(ctx, args))
 }
 
 fn parse<K: Command>(args: Value) -> Result<(Parsed, Destructive), serde_json::Error> {

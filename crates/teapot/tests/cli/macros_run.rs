@@ -35,9 +35,14 @@ use crate::json_schema::check;
 /// Hang guard for one read of an origin listener, and for the audit writer.
 const GUARD: Duration = Duration::from_secs(30);
 
+/// Held by every test that places orders or acts on `act-drop` and reads
+/// `orders_placed` or `act_drop`: the testbed's counters are one per
+/// process, and tests run in threads (`macros_verify.rs` does both too).
+pub static ORDERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// A secret value that must never be printed or stored outside the
 /// secrets table and the request it is put into.
-const SECRET_MARK: &str = "MARKER-macro-secret-5d1e0c93aa";
+pub const SECRET_MARK: &str = "MARKER-macro-secret-5d1e0c93aa";
 
 /// A value an origin answers, which the macro extracts into a variable: it
 /// must never be printed or stored either.
@@ -47,7 +52,7 @@ const VAR_MARK: &str = "MARKER-macro-variable-8b27f4e610";
 /// the login form's token, read the checkout page's tokens, add to the
 /// basket with them (a new checkout token comes back in the JSON, and a
 /// new CSRF token in the header), confirm with those.
-const CHECKOUT: &str = r#"format = 1
+pub const CHECKOUT: &str = r#"format = 1
 
 [[steps]]
 state_changing = false
@@ -148,11 +153,11 @@ t.command("macro.leak", { help = "Tries to send", mutates = false, level = 1 }, 
 end)
 "#;
 
-struct World {
+pub struct World {
     tmp: tempfile::TempDir,
     testbed: Testbed,
     /// An origin of this test (alice's second origin in some tests).
-    a: TcpListener,
+    pub(crate) a: TcpListener,
     /// Another origin, never one of alice's.
     b: TcpListener,
 }
@@ -162,7 +167,7 @@ impl World {
     /// `password` for the testbed and `token` = [`SECRET_MARK`]), bob
     /// (secret `password`), the user script, and an engine under a pass
     /// that lists the testbed and both listeners, everything in scope.
-    fn new(alice_origins: &[&str]) -> Self {
+    pub(crate) fn new(alice_origins: &[&str]) -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
         for dir in ["bin", "run", "config/teapot/scripts"] {
             fs::create_dir_all(tmp.path().join(dir)).expect("dir");
@@ -232,7 +237,7 @@ impl World {
         self.tmp.path()
     }
 
-    fn project(&self) -> PathBuf {
+    pub(crate) fn project(&self) -> PathBuf {
         self.root().join("p")
     }
 
@@ -290,7 +295,7 @@ impl World {
     }
 
     /// Writes `.teapot/macros/<name>.toml`, the authorities filled in.
-    fn macro_file(&self, name: &str, text: &str) {
+    pub(crate) fn macro_file(&self, name: &str, text: &str) {
         let dir = self.project().join(".teapot/macros");
         fs::create_dir_all(&dir).expect("macros dir");
         fs::write(dir.join(format!("{name}.toml")), self.expand(text)).expect("macro");
@@ -320,17 +325,18 @@ impl World {
         cmd
     }
 
-    fn run(&self, args: &[&str]) -> Output {
+    pub(crate) fn run(&self, args: &[&str]) -> Output {
         self.command(args).output().expect("teapot runs")
     }
 
     /// Runs with `--json`: the exit code and the envelope (stdout on
     /// success, stderr otherwise).
-    fn json(&self, args: &[&str]) -> (i32, Value) {
+    pub(crate) fn json(&self, args: &[&str]) -> (i32, Value) {
         let mut all = args.to_vec();
         all.push("--json");
         let out = self.run(&all);
-        let text = if code(&out) == 0 {
+        // A failed gate (exit 3) prints its result on standard output.
+        let text = if matches!(code(&out), 0 | 3) {
             stdout(&out)
         } else {
             stderr(&out)
@@ -356,11 +362,17 @@ impl World {
     fn run_macro(&self, name: &str, session: &str, extra: &[&str]) -> (i32, Value) {
         let mut args = vec!["macros", "run", name, "--session", session, "--yes"];
         args.extend_from_slice(extra);
-        let (exit, value) = self.json(&args);
+        self.checked(&args)
+    }
+
+    /// `args` as JSON, checked against the published schema of the command
+    /// (the result on exit 0 or 3, the error otherwise).
+    pub(crate) fn checked(&self, args: &[&str]) -> (i32, Value) {
+        let (exit, value) = self.json(args);
         let infos = all().expect("registry");
         let line = format!("teapot {}", args.join(" "));
         let info = command_of(&infos, &line).expect("macros run is a command");
-        let schema = if exit == 0 {
+        let schema = if matches!(exit, 0 | 3) {
             info.schema().result.clone()
         } else {
             error_schema()
@@ -370,14 +382,14 @@ impl World {
         (exit, value)
     }
 
-    fn store(&self) -> teapot_store::annotate::Connection {
+    pub(crate) fn store(&self) -> teapot_store::annotate::Connection {
         teapot_store::open::open_read(&ProjectDir::new(self.project())).expect("open")
     }
 
-    /// Every job row, newest first, once no `macro-run` row is `running`
-    /// (the end row is written by the job row thread after the command
-    /// answered; hang guard).
-    fn jobs(&self) -> Vec<teapot_store::jobs::JobRow> {
+    /// Every job row, newest first, once no `macro-run` or `macro-verify`
+    /// row is `running` (the end row is written by the job row thread after
+    /// the command answered; hang guard).
+    pub(crate) fn jobs(&self) -> Vec<teapot_store::jobs::JobRow> {
         let began = std::time::Instant::now();
         loop {
             let rows =
@@ -385,7 +397,7 @@ impl World {
                     .expect("jobs");
             if rows
                 .iter()
-                .all(|j| j.kind != "macro-run" || j.state != "running")
+                .all(|j| !j.kind.starts_with("macro-") || j.state != "running")
                 || began.elapsed() > GUARD
             {
                 return rows;
@@ -396,7 +408,11 @@ impl World {
 
     /// The audit rows, once there are `at_least` of `command` (the writer
     /// is asynchronous; hang guard).
-    fn audited(&self, command: &str, at_least: usize) -> Vec<teapot_store::audit::Event> {
+    pub(crate) fn audited(
+        &self,
+        command: &str,
+        at_least: usize,
+    ) -> Vec<teapot_store::audit::Event> {
         let began = std::time::Instant::now();
         loop {
             let rows = teapot_store::audit::recent(&self.store(), 1000).expect("rows");
@@ -410,7 +426,7 @@ impl World {
     }
 
     /// `flows show <id>` as JSON.
-    fn flow(&self, id: u64) -> Value {
+    pub(crate) fn flow(&self, id: u64) -> Value {
         let (exit, value) = self.json(&["flows", "show", &id.to_string()]);
         assert_eq!(exit, 0, "{value:#}");
         value
@@ -425,7 +441,7 @@ impl Drop for World {
 
 /// Serves `answers.len()` connections on `listener`, one answer each, and
 /// returns the requests read (head and `Content-Length` body).
-fn serve(listener: &TcpListener, answers: Vec<String>) -> JoinHandle<Vec<String>> {
+pub fn serve(listener: &TcpListener, answers: Vec<String>) -> JoinHandle<Vec<String>> {
     let listener = listener.try_clone().expect("clone");
     std::thread::spawn(move || {
         let mut seen = Vec::new();
@@ -483,7 +499,7 @@ fn nothing_connected(listener: &TcpListener) -> bool {
 }
 
 /// The first value under `key` anywhere in `value`.
-fn find<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+pub fn find<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
     match value {
         Value::Object(map) => map
             .get(key)
@@ -494,7 +510,7 @@ fn find<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
 }
 
 /// The run's step rows.
-fn steps(value: &Value) -> Vec<Value> {
+pub fn steps(value: &Value) -> Vec<Value> {
     find(value, "steps")
         .and_then(Value::as_array)
         .cloned()
@@ -502,7 +518,7 @@ fn steps(value: &Value) -> Vec<Value> {
 }
 
 /// The `X-Checkout-Token` a flow's request carried.
-fn checkout_token(flow: &Value) -> String {
+pub fn checkout_token(flow: &Value) -> String {
     let head = find(flow, "request_sent_head")
         .or_else(|| find(flow, "request_head"))
         .and_then(Value::as_str)
@@ -519,6 +535,9 @@ fn checkout_token(flow: &Value) -> String {
 
 #[test]
 fn the_testbed_checkout_runs_twice_with_new_tokens_and_one_order_each() {
+    let _orders = ORDERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let world = World::new(&[]);
     world.macro_file("checkout", CHECKOUT);
     let before = state::counter("orders_placed");
@@ -596,6 +615,9 @@ fn the_testbed_checkout_runs_twice_with_new_tokens_and_one_order_each() {
 
 #[test]
 fn an_unknown_outcome_stops_the_run_and_is_not_sent_again() {
+    let _counters = ORDERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let world = World::new(&[]);
     world.macro_file(
         "drop",

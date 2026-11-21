@@ -1,0 +1,555 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "MacrosVerifyArgs": {
+        "description": "Arguments of `teapot macros verify`.",
+        "properties": {
+          "dry_run": {
+            "default": false,
+            "description": "List the steps, those that change state and the requests the two\nruns need against the units left; send nothing.",
+            "type": "boolean"
+          },
+          "name": {
+            "description": "The macro: its file name without `.toml`.",
+            "type": "string"
+          },
+          "session": {
+            "default": null,
+            "description": "`NAME`: the session the steps are sent as. `anon`: no credentials.\n`none`: no session. Default: the project's default session\n(`sessions use`), else none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/MacrosVerifyArgs"
+  },
+  "command": "macros verify",
+  "destructive": 2,
+  "effect": "mutating",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "description": "The command that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "macros.verify",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "MacroVerified": {
+        "description": "What `macros verify` did, or with `--dry-run` would do.",
+        "properties": {
+          "dry_run": {
+            "description": "True when nothing was sent.",
+            "type": "boolean"
+          },
+          "findings": {
+            "description": "Everything wrong or not compared, by step.",
+            "items": {
+              "$ref": "#/$defs/VerifyFinding"
+            },
+            "type": "array"
+          },
+          "job": {
+            "description": "The job; null with `--dry-run`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "marker": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Marker"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The marker written; null when none was."
+          },
+          "name": {
+            "description": "The macro.",
+            "type": "string"
+          },
+          "outcome": {
+            "description": "`verified`, `findings` (see `findings`), or `planned`\n(`--dry-run`).",
+            "type": "string"
+          },
+          "run_failure": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunFailed"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The run that stopped early, when its failure is reported with the\nfindings that caused it; null otherwise."
+          },
+          "runs": {
+            "description": "How many times the macro runs: 2.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "runs_started": {
+            "description": "How many runs started.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session": {
+            "description": "The session the steps went as; null for none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state_changing": {
+            "description": "The steps marked state-changing (from 1): each is sent in every\nrun.",
+            "items": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "state_changing_sends": {
+            "description": "Sends of state-changing steps the verification makes: runs times\nthe steps above.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "steps": {
+            "description": "The steps, in both runs.",
+            "items": {
+              "$ref": "#/$defs/VerifyStep"
+            },
+            "type": "array"
+          },
+          "units": {
+            "description": "Requests the verification sent (with `--dry-run`: would send): one\nunit each, runs times the steps.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "units_left": {
+            "description": "Units of the pass's `requests` ceiling left; null when requests are\nnot metered.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "verified": {
+            "description": "True when the macro was verified and the marker written.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "dry_run",
+          "outcome",
+          "verified",
+          "runs",
+          "runs_started",
+          "state_changing",
+          "state_changing_sends",
+          "units",
+          "steps",
+          "findings"
+        ],
+        "type": "object"
+      },
+      "Marker": {
+        "description": "The marker a verification wrote.",
+        "properties": {
+          "at": {
+            "description": "When, as RFC 3339.",
+            "type": "string"
+          },
+          "digest": {
+            "description": "The digest the marker holds (`blake3:` and 64 hex digits): over the\nmacro without `[verified]`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "digest",
+          "at"
+        ],
+        "type": "object"
+      },
+      "RunFailed": {
+        "description": "The step a run stopped at.",
+        "properties": {
+          "message": {
+            "description": "The runner's message.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "The runner's reason word (`extract-missing`, ...).",
+            "type": "string"
+          },
+          "run": {
+            "description": "Which run: 1 or 2.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "step": {
+            "description": "The step, from 1; null for a failure before the first step.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "run",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "RunStep": {
+        "description": "How one step went in one run.",
+        "properties": {
+          "class": {
+            "description": "The response class: `2xx`, `3xx`, `4xx`, `5xx`, `1xx`, `blocked`;\nnull without a response.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "flow": {
+            "description": "The flow recorded for it; null when nothing was sent or capture is\noff.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "outcome": {
+            "description": "How it ended: `complete`, `unknown`, `stopped`, `refused`, `failed`,\n`planned` or `not-run` (as in `macros run`).",
+            "type": "string"
+          },
+          "status": {
+            "description": "The response status; null without one.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "outcome"
+        ],
+        "type": "object"
+      },
+      "VerifyFinding": {
+        "description": "One thing the verification found wrong or could not check.",
+        "properties": {
+          "detail": {
+            "description": "What is wrong, in one line. Never a credential value.",
+            "type": "string"
+          },
+          "fix": {
+            "description": "What to do about it, when teapot knows.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "description": "`unexplained`, `differs`, `class-changed`, `redirect-changed` or\n`incomplete`.",
+            "type": "string"
+          },
+          "location": {
+            "description": "Where: `form`, `query`, `json`, `header`, `path`, `cookie`, or\n`response` for a class. Null when there is none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "The parameter's name. A name, never a value.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "size": {
+            "description": "The size of the value (`<16 bytes>`). Never a byte of it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "step": {
+            "description": "The step, from 1; null for a finding about the whole macro.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "detail"
+        ],
+        "type": "object"
+      },
+      "VerifyStep": {
+        "description": "One step, in both runs.",
+        "properties": {
+          "first": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunStep"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The first run; null with `--dry-run`."
+          },
+          "method": {
+            "description": "The method.",
+            "type": "string"
+          },
+          "same_class": {
+            "description": "Both runs answered the same class (and the same redirect path);\nnull when either has no answer.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "second": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunStep"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The second run; null when it did not start or with `--dry-run`."
+          },
+          "state_changing": {
+            "description": "The step changes state on the target.",
+            "type": "boolean"
+          },
+          "step": {
+            "description": "The step, from 1.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "url": {
+            "description": "The URL as written in the file, references by name. Text from a\nfile: escaped before it reaches a terminal.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "step",
+          "method",
+          "url",
+          "state_changing"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "verification": {
+        "$ref": "#/$defs/MacroVerified"
+      }
+    },
+    "required": [
+      "verification",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Run a macro twice and confirm it still works the second time"
+}

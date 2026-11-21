@@ -30,3 +30,6 @@ Record and replay a multi-step action
 
 9. What a run would send and cost, then run it as a session
    teapot macros run checkout --session alice --dry-run
+
+10. Run it twice and compare: what would break tomorrow, state-changing steps sent twice (needs --yes off a terminal); success writes the verified marker
+   teapot macros verify checkout --session alice --yes

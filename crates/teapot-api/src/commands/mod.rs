@@ -218,6 +218,7 @@ pub const ALL: &[Describe] = &[
     // bn-3v8u: macros run.
     CommandInfo::of::<macros_run::MacrosRun>,
     // bn-1ocx: macros verify.
+    CommandInfo::of::<macros_verify::MacrosVerify>,
     // bn-32p3: crawl start|status|stop.
 ];
 

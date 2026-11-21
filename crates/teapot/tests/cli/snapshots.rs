@@ -470,6 +470,11 @@ const STRUCTURAL_ONLY: &[(&str, &str)] = &[
         "macros.stop",
         "needs a running engine and a recording; macros_record.rs stops one and reads its JSON, the same shape `macros create` is checked with here",
     ),
+    // bn-1ocx: macros verify.
+    (
+        "macros.verify",
+        "needs a running engine, sessions and an origin; macros_verify.rs checks every verification's real output against this schema",
+    ),
 ];
 
 impl Validated {
@@ -1169,6 +1174,11 @@ const NOT_RUN: &[(&str, &str)] = &[
         "macros.stop",
         "needs a running engine and a recording (macros_record.rs stops one)",
     ),
+    // bn-1ocx: macros verify.
+    (
+        "macros.verify",
+        "needs a running engine, a session and an origin (macros_verify.rs runs it against the testbed)",
+    ),
 ];
 
 /// Examples that exit with something other than 0 in a scratch project, and
@@ -1770,6 +1780,11 @@ const NO_CAPTURED: &[(&str, &str)] = &[
     (
         "macros.record",
         "the macro and session names the caller typed, a time and a flow ID",
+    ),
+    // bn-1ocx: macros verify.
+    (
+        "macros.verify",
+        "statuses, classes, flow IDs, steps, locations, parameter names and sizes of values (escaped), and the macro file's own method and URL; never a response's bytes or a value of a request",
     ),
 ];
 
