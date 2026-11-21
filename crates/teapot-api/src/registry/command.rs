@@ -500,6 +500,32 @@ pub struct CommandSpec {
     /// terminal), and the advice on stderr. JSON is not affected.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub document: Option<&'static str>,
+    /// bn-1s43: what the CLI shows a person before it asks them to confirm
+    /// (see [`Preview`]); `None` for most commands. Not in JSON.
+    #[serde(skip)]
+    pub preview: Option<Preview>,
+}
+
+/// bn-1s43: a look a command declares for its confirmation prompt.
+///
+/// When a person at a terminal is about to confirm the command (level 2 or
+/// 3), the CLI first runs the same call with the boolean argument `flag`
+/// set (a call that records nothing, level 1), prints every string of the
+/// `text` field of each result row (already escaped by the command), then
+/// asks for the confirmation, and sends the confirmed call with the
+/// `pin_field` value of each row in the list argument `pin_arg`, unless
+/// the caller gave that argument. The command refuses a pinned call whose
+/// thing changed since the look, so what is confirmed is what was shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Preview {
+    /// The argument that makes the call a look: `dry_run`.
+    pub flag: &'static str,
+    /// The field of each result row holding the lines to show: `preview`.
+    pub text: &'static str,
+    /// The field of each result row that pins the confirmed call: `digest`.
+    pub pin_field: &'static str,
+    /// The list argument the pins go in: `digest`.
+    pub pin_arg: &'static str,
 }
 
 impl CommandSpec {
@@ -520,6 +546,7 @@ impl CommandSpec {
             columns: &[],
             wide_as_blocks: false,
             document: None,
+            preview: None,
         }
     }
 
@@ -598,6 +625,13 @@ impl CommandSpec {
     #[must_use]
     pub const fn document(mut self, field: &'static str) -> Self {
         self.document = Some(field);
+        self
+    }
+
+    /// bn-1s43: declares the look shown before the confirmation prompt.
+    #[must_use]
+    pub const fn preview(mut self, preview: Preview) -> Self {
+        self.preview = Some(preview);
         self
     }
 

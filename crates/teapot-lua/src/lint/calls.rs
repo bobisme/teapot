@@ -117,6 +117,65 @@ pub struct Scan {
     pub commands: usize,
     /// `function` token index to the roles it is registered for.
     pub handlers: HashMap<usize, u8>,
+    /// bn-1s43: what each registration names, in source order: the line
+    /// and `on <event>` or `command <name>` (`?` when the name is not a
+    /// literal), escaped and bounded (`scripts trust` shows it).
+    pub registered: Vec<(u32, String)>,
+}
+
+/// bn-1s43: the longest name kept in [`Scan::registered`], in characters.
+const REGISTERED_NAME_MAX: usize = 80;
+
+/// bn-1s43: the most entries kept in [`Scan::registered`].
+pub const REGISTERED_MAX: usize = 64;
+
+/// bn-1s43: a registration's name for [`Scan::registered`]: the literal,
+/// escaped and cut to [`REGISTERED_NAME_MAX`], or `?`.
+fn registered_name(toks: &[Token], range: Option<&(usize, usize)>) -> String {
+    match range {
+        Some(&(s, e)) if e - s == 1 && toks[s].kind == Kind::Str => {
+            let name: String = toks[s].text.chars().take(REGISTERED_NAME_MAX).collect();
+            let cut = if toks[s].text.chars().count() > REGISTERED_NAME_MAX {
+                "..."
+            } else {
+                ""
+            };
+            format!("{}{cut}", shown_plain(&name))
+        }
+        _ => "?".to_owned(),
+    }
+}
+
+/// bn-1s43: `text` with every character that could make it display as
+/// something else escaped: controls, bidirectional controls, zero-width
+/// and other format characters, line separators.
+fn shown_plain(text: &str) -> String {
+    text.chars()
+        .flat_map(|c| {
+            let disguising = c.is_control()
+                || matches!(
+                    c,
+                    '\u{00ad}'
+                        | '\u{061c}'
+                        | '\u{180e}'
+                        | '\u{200b}'..='\u{200f}'
+                        | '\u{2028}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}'
+                        | '\u{feff}'
+                );
+            if disguising {
+                c.escape_unicode().collect::<Vec<_>>()
+            } else {
+                vec![c]
+            }
+        })
+        .collect()
+}
+
+fn register(found: &mut Scan, line: u32, what: String) {
+    if found.registered.len() < REGISTERED_MAX {
+        found.registered.push((line, what));
+    }
 }
 
 /// Scans every `alias.on(...)` and `alias.command(...)` call.
@@ -221,6 +280,11 @@ fn check_on(
 ) {
     let close = matching(toks, open);
     let args = split_top(toks, open + 1, close);
+    register(
+        found,
+        line,
+        format!("on {}", registered_name(toks, args.first())),
+    );
     let Some(&(s0, e0)) = args.first() else {
         let mut f = finding(
             line,
@@ -378,6 +442,11 @@ fn check_command(
     let close = matching(toks, open);
     let args = split_top(toks, open + 1, close);
     found.commands += 1;
+    register(
+        found,
+        line,
+        format!("command {}", registered_name(toks, args.first())),
+    );
     let Some(&(s0, e0)) = args.first() else {
         let mut f = finding(
             line,

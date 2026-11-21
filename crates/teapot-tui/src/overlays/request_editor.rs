@@ -1,7 +1,3 @@
-// base blob: 69edcd0ed59d4faaae2a00ae6af32371f2121b2b
-// side epoch blob: 6567559e44bc53bcb8655cb9a60da02c1e5c66a3
-// side bn-19hu blob: bb875dcd4bbc28bafba0ac338bdfcefc55f9fe0d
-
 //! The request editor: edit a captured request, send it, see the response
 //! under the editor and compare it with the original, without leaving the
 //! TUI (the Repeater of plan 3.2 in the TUI).

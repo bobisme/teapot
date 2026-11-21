@@ -8,6 +8,11 @@ expression: pretty(schema)
       "ScriptsTrustArgs": {
         "description": "Arguments of `teapot scripts trust`.",
         "properties": {
+          "changed": {
+            "default": false,
+            "description": "Re-trust scripts that changed since they were trusted (level 2:\n`--yes` works). Each must have an earlier trusted revision whose\ntext is kept, a diff shown in full by `--dry-run`, and be pinned\nwith `--digest`; otherwise refused (use the level-3 form).",
+            "type": "boolean"
+          },
           "digest": {
             "default": [],
             "description": "Trust only these digests (64 hex digits, from `--dry-run`): a script\nwhose file no longer has one of them is refused. Repeatable.",
@@ -21,7 +26,13 @@ expression: pretty(schema)
             "description": "Show what would be trusted (file, digest, size, modules, first\nlines) and trust nothing.",
             "type": "boolean"
           },
+          "follow": {
+            "default": false,
+            "description": "The running engine trusts the named scripts at whatever digest they\nare saved with, and loads each saved change, until it stops (level\n3; held in memory only; refused while the policy is locked).",
+            "type": "boolean"
+          },
           "names": {
+            "default": [],
             "description": "The project scripts to trust, by name (the file name in\n`.teapot/scripts/` without `.lua`).",
             "items": {
               "type": "string"
@@ -29,9 +40,6 @@ expression: pretty(schema)
             "type": "array"
           }
         },
-        "required": [
-          "names"
-        ],
         "type": "object"
       }
     },
@@ -200,12 +208,70 @@ expression: pretty(schema)
           }
         ]
       },
+      "DiffSummary": {
+        "description": "What changed in a script since the revision trusted before, line by\nline, over the script file and every module its digest covers.",
+        "properties": {
+          "added": {
+            "description": "Lines added (exact when `complete`; otherwise at most this many).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "against": {
+            "description": "The digest of the revision trusted before that the diff is against.",
+            "type": "string"
+          },
+          "complete": {
+            "description": "Every changed line is in `lines`, whole, and is plain printable\nASCII, so what is shown is all that changed. Level 2 (`--changed`)\nneeds it.",
+            "type": "boolean"
+          },
+          "files": {
+            "description": "Files that differ (the script and its modules).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "lines": {
+            "description": "The changed lines, as `+ file:line: text` or `- file:line: text`,\nescaped, at most 200 of at most 160 characters each.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "removed": {
+            "description": "Lines removed (exact when `complete`; otherwise at most this many).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "against",
+          "added",
+          "removed",
+          "files",
+          "lines",
+          "complete"
+        ],
+        "type": "object"
+      },
       "TrustRow": {
         "description": "One script `scripts trust` or `scripts untrust` looked at.",
         "properties": {
           "change": {
             "description": "What was done: `trusted`, `already-trusted`, `would-trust` (a dry\nrun), `untrusted` (approvals withdrawn) or `not-trusted` (nothing to\nwithdraw).",
             "type": "string"
+          },
+          "diff": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/DiffSummary"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What changed since the revision trusted before; null when it was\nnever trusted here or no text of that revision is kept."
           },
           "digest": {
             "description": "The digest of the file and its modules as read now (64 hex digits);\nempty when the file is gone.",
@@ -217,6 +283,24 @@ expression: pretty(schema)
               "type": "string"
             },
             "type": "array"
+          },
+          "followed": {
+            "description": "The running engine follows it (`--follow`): each saved change is\ntrusted and loaded until the engine stops.",
+            "type": "boolean"
+          },
+          "level": {
+            "description": "The confirmation level trusting it needs now: 2 for a re-trust that\n`--changed` can do (`--yes` works), 3 otherwise (a person types the\nconfirmation at a terminal), 0 when there is nothing to trust.",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "level_note": {
+            "description": "Why trusting it needs level 3 when it changed since trusted (no\nkept text of the earlier revision, a diff too large or not plain).",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "lines": {
             "description": "Its line count.",
@@ -238,6 +322,20 @@ expression: pretty(schema)
             "description": "The file.",
             "type": "string"
           },
+          "preview": {
+            "description": "What a person reads before trusting it, one line each, escaped and\nbounded: file, digest, size, what it registers, and the diff since\nthe revision trusted before (or the first lines of a script never\ntrusted). At a terminal the CLI prints it before the confirmation\nprompt and then trusts exactly this digest.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "registers": {
+            "description": "What it registers, from a static read of the file (`line 3: on\nrequest`, `line 9: command orders.dump`); names built at run time\nand code in modules are not seen. Nothing of the script runs.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "size": {
             "description": "Bytes the digest covers: the file and every module.",
             "format": "uint64",
@@ -258,7 +356,11 @@ expression: pretty(schema)
           "modules",
           "path",
           "first_lines",
-          "lines"
+          "lines",
+          "level",
+          "registers",
+          "followed",
+          "preview"
         ],
         "type": "object"
       }

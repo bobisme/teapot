@@ -30,11 +30,18 @@
 //! | `pass attach`, `pass detach` | always |
 //! | `config set`, `config unset` | when the key is in a locked section ([`LOCKED_SECTIONS`]: `pass`): the whole table, or any setting the section has |
 //! | `config reload` | when `config.toml` now holds other `pass.*` values than the engine started with |
-//! | `scripts trust` | always |
+//! | `scripts trust` | every form but `--dry-run` (which records nothing), so `--follow` too |
 //! | `lua eval` | unless the engine was started with `--allow-eval` |
 //!
 //! `teapot resume` is not refused: it widens nothing (plan 9.5). Reads are
 //! never refused.
+//!
+//! bn-1s43: whether locked or not, `scripts trust` in every form (a
+//! level-2 re-trust with `--yes`, `--follow`, even `--dry-run`) is refused
+//! from a script (a Lua client, `t.cmd`) with exit 4 and the reason
+//! [`NOT_FROM_SCRIPT`]: trust is the one thing between a copied project and
+//! code running, so only a person or an agent outside the scripts grants
+//! it, never a script for itself.
 //!
 //! A key is matched after it is folded ([`locked_key`]): ASCII case, `_` as
 //! `-`, surrounding spaces and quotes and empty parts dropped. So `PASS.Relay`,
@@ -78,7 +85,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use teapot_api::registry::{
-    CommandError, ErrorClass, Failure, Invocation, Middleware, PassInForce,
+    ClientKind, CommandError, ErrorClass, Failure, Invocation, Middleware, PassInForce,
 };
 use teapot_store::config::Config;
 use teapot_store::config::pass::Pass as PassConfig;
@@ -96,6 +103,9 @@ pub const REASON: &str = "policy-locked";
 /// The fix every refusal names: stop the engine, then start it again with the
 /// policy wanted.
 pub const FIX: &str = "teapot proxy stop";
+
+/// The reason `scripts trust` from a script is refused with (bn-1s43).
+pub const NOT_FROM_SCRIPT: &str = teapot_lua::api::cmd::REFUSED_REASON;
 
 /// The file a locked engine writes in `.teapot/` for other teapot processes.
 pub const MARKER_FILE: &str = "policy-lock.json";
@@ -126,6 +136,9 @@ pub enum Rule {
     /// command's argument means for the engine (`scripts run`: a file
     /// outside the engine's script directories, bn-3j1u).
     InHandler,
+    /// Unless its `dry_run` argument is true: a dry run records nothing
+    /// (`scripts trust --dry-run`, bn-1s43).
+    UnlessDryRun,
 }
 
 /// One entry of [`LOCKED`].
@@ -166,7 +179,11 @@ pub const LOCKED: &[Locked] = &[
         Rule::PolicyKeysChanged,
         "config reload of changed pass.*",
     ),
-    Locked::new("scripts.trust", Rule::Always, "scripts trust"),
+    Locked::new(
+        "scripts.trust",
+        Rule::UnlessDryRun,
+        "scripts trust (and --follow; --dry-run is allowed)",
+    ),
     Locked::new("lua.eval", Rule::UnlessAllowEval, "lua eval"),
     // M2 (notes/m2-layout.md): each bone adds its lines directly under its own slot.
     // bn-2us: rules approve (bn-1f9: refused while locked).
@@ -174,6 +191,8 @@ pub const LOCKED: &[Locked] = &[
     // M3 (notes/m3-layout.md): each bone adds its lines directly under its own slot.
     // (`scripts.trust` and `lua.eval` are above since M1.)
     // bn-1s43: scripts trust --follow (refused while locked; a flag of scripts.trust).
+    // (`scripts.trust` above is `Rule::UnlessDryRun` since bn-1s43: every form
+    // but `--dry-run`, so `--follow` too.)
     // bn-3j1u: scripts run of a file outside the script directories (refused while locked).
     Locked::new(
         "scripts.run",
@@ -973,6 +992,14 @@ fn check(locked: &Locked, invocation: &Invocation<'_>, f: &InForce) -> Result<()
             })
         }
         Rule::InHandler => Ok(()),
+        Rule::UnlessDryRun => {
+            let dry_run = invocation.args().get("dry_run").and_then(Value::as_bool);
+            if dry_run == Some(true) {
+                Ok(())
+            } else {
+                Err(PolicyLockError::Command { words, why })
+            }
+        }
         Rule::PolicyKeysChanged => {
             let changed = changed_keys(&f.start, &f.project);
             if changed.is_empty() {
@@ -997,10 +1024,18 @@ impl Middleware for PolicyLockMiddleware {
         if locked.rule == Rule::PolicyKey && locked_key(key_arg(invocation)).is_none() {
             return Ok(());
         }
-        let Some(in_force) = self.in_force()? else {
-            return Ok(());
-        };
-        check(locked, invocation, &in_force)?;
+        if let Some(in_force) = self.in_force()? {
+            check(locked, invocation, &in_force)?;
+        }
+        // bn-1s43: never from a script, locked or not (after the lock, so a
+        // locked engine answers every client alike).
+        if locked.command == "scripts.trust" && invocation.request.client.kind == ClientKind::Lua {
+            return Err(CommandError::refused(
+                NOT_FROM_SCRIPT,
+                "teapot scripts trust cannot be called from a script: a person, or an agent outside the scripts, trusts project scripts",
+            )
+            .with_fix("teapot scripts trust --help"));
+        }
         Ok(())
     }
 }

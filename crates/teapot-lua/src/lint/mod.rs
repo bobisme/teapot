@@ -106,6 +106,12 @@ pub struct Report {
     pub hooks: usize,
     /// `t.command` calls found.
     pub commands: usize,
+    /// bn-1s43: what the `t.on` and `t.command` calls written out in the
+    /// source register, in source order, as `line 3: on request` or `line
+    /// 9: command orders.dump` (`?` for a name that is not a literal; at
+    /// most `calls::REGISTERED_MAX`). A static read: names built at run time
+    /// and code in modules are not seen.
+    pub registered: Vec<String>,
 }
 
 impl Report {
@@ -169,6 +175,11 @@ pub fn check_with(source: &[u8], reference: &[ApiEntry]) -> Report {
         findings,
         hooks: scan.hooks,
         commands: scan.commands,
+        registered: scan
+            .registered
+            .iter()
+            .map(|(line, what)| format!("line {line}: {what}"))
+            .collect(),
     }
 }
 

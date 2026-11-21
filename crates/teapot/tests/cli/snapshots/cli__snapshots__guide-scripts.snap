@@ -13,26 +13,32 @@ Extend teapot with Lua scripts
 3. Check a script for syntax and API mistakes without running it (safe on an untrusted script)
    teapot scripts check
 
-4. See what a project script would run: file, digest, first lines (nothing runs until trusted)
+4. See what a project script would run: file, digest, first lines, what it registers, and the diff since it was trusted (nothing runs until trusted)
    teapot scripts trust add-debug-header --dry-run
 
-5. A person trusts exactly that digest at a terminal (an agent cannot)
+5. A person trusts exactly that digest at a terminal (an agent cannot trust a script the first time)
    teapot scripts trust add-debug-header --digest 3f1c...
 
-6. See what is trusted
+6. After it changed: re-trust exactly the diff you read (level 2, --yes off a terminal)
+   teapot scripts trust add-debug-header --changed --digest 3f1c... --yes
+
+7. While writing it, a person lets the engine load each saved change until it stops
+   teapot scripts trust add-debug-header --follow
+
+8. See what is trusted
    teapot scripts approvals
 
-7. Withdraw the trust
+9. Withdraw the trust
    teapot scripts untrust add-debug-header
 
-8. See what is loaded and what failed
+10. See what is loaded and what failed
    teapot scripts list
 
-9. After an edit, load the new revision
+11. After an edit, load the new revision
    teapot scripts reload
 
-10. Try a file once against the running engine
+12. Try a file once against the running engine
    teapot scripts run ./probe.lua
 
-11. See the commands the running engine's scripts define (t.command); each runs as `teapot <noun> <verb>` with --help like a built-in
+13. See the commands the running engine's scripts define (t.command); each runs as `teapot <noun> <verb>` with --help like a built-in
    teapot commands list

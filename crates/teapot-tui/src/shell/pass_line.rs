@@ -18,6 +18,12 @@
 //! until `teapot resume` lifts it (bn-1ih): the reason comes from the gate's
 //! latched stop, so it leaves with the latch.
 //!
+//! bn-1s43: while the engine follows project scripts (`scripts trust
+//! --follow`, `health.scripts_following`), the line says so, in the warning
+//! colour, with or without a pass: `scripts: following hook, sign (until
+//! the engine stops)`. A pass locks the policy, which refuses `--follow`,
+//! so the two meet only on an engine whose pass came later.
+//!
 //! Owner: bn-1i1.
 
 use std::fmt::Write as _;
@@ -29,6 +35,9 @@ use time::format_description::well_known::Rfc3339;
 
 use super::toasts::escape;
 use crate::render_backend::{Line, Rect, Role, Span, Surface};
+
+/// bn-1s43: the most followed names the line shows.
+const FOLLOWING_SHOWN: usize = 8;
 
 /// The last this much of the window is the warning colour.
 pub const WARN_WINDOW: Duration = Duration::from_secs(600);
@@ -84,6 +93,8 @@ pub struct PassLine {
     left: Option<Duration>,
     requests: Option<Units>,
     stop: Option<Stop>,
+    // bn-1s43: the project scripts the engine follows (`scripts trust --follow`).
+    following: Vec<String>,
 }
 
 fn s<'a>(value: &'a Value, path: &str) -> Option<&'a str> {
@@ -114,10 +125,17 @@ impl PassLine {
         &self.state
     }
 
-    /// Whether the line has a row (a pass is attached, or failed to load).
+    /// Whether the line has a row (a pass is attached, or failed to load,
+    /// or the engine follows project scripts).
     #[must_use]
     pub const fn has_row(&self) -> bool {
-        matches!(self.state, PassState::Attached | PassState::Invalid)
+        matches!(self.state, PassState::Attached | PassState::Invalid) || !self.following.is_empty()
+    }
+
+    /// The project scripts the engine follows (bn-1s43).
+    #[must_use]
+    pub fn following(&self) -> &[String] {
+        &self.following
     }
 
     /// Whether the header says `unbound`.
@@ -154,13 +172,25 @@ impl PassLine {
         let health = status.get("health").unwrap_or(&Value::Null);
         let gate = health.get("gate").unwrap_or(&Value::Null);
         *self = Self::default();
+        // bn-1s43.
+        self.following = health
+            .get("scripts_following")
+            .and_then(Value::as_array)
+            .map_or_else(Vec::new, |names| {
+                names
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .take(FOLLOWING_SHOWN)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            });
         self.state = match s(gate, "/state") {
             Some("unbound") => PassState::Unbound,
             Some("invalid") => PassState::Invalid,
             Some("bound" | "stopped") => PassState::Attached,
             _ => PassState::Unknown,
         };
-        if !self.has_row() {
+        if !matches!(self.state, PassState::Attached | PassState::Invalid) {
             return;
         }
         s(gate, "/pass/id").unwrap_or("?").clone_into(&mut self.id);
@@ -197,7 +227,32 @@ impl PassLine {
         self.left.is_some_and(|left| left <= WARN_WINDOW) || self.requests.is_some_and(|r| r.low())
     }
 
+    /// bn-1s43: the follow mark, when the engine follows scripts.
+    fn following_span(&self) -> Option<Span<'static>> {
+        if self.following.is_empty() {
+            return None;
+        }
+        let names: Vec<String> = self.following.iter().map(|n| escape(n)).collect();
+        Some(Span::role(
+            format!(
+                " scripts: following {} (until the engine stops)",
+                names.join(", ")
+            ),
+            Role::Warning,
+        ))
+    }
+
     fn spans(&self) -> Vec<Span<'static>> {
+        let mut spans = if matches!(self.state, PassState::Attached | PassState::Invalid) {
+            self.pass_spans()
+        } else {
+            Vec::new()
+        };
+        spans.extend(self.following_span());
+        spans
+    }
+
+    fn pass_spans(&self) -> Vec<Span<'static>> {
         let id = escape(&self.id);
         if let Some(stop) = &self.stop {
             let head = if self.state == PassState::Invalid {
@@ -286,6 +341,29 @@ mod tests {
         assert!(line.warning());
         line.apply_status(&status("2026-11-20T18:00:00Z", 51, Value::Null));
         assert!(!line.warning());
+    }
+
+    #[test]
+    fn following_scripts_get_a_row_with_or_without_a_pass() {
+        // bn-1s43.
+        let mut line = PassLine::default();
+        line.apply_status(&json!({"running": true, "health": {
+            "gate": {"state": "unbound"}, "scripts_following": ["hook", "s\u{1b}[2J"]}}));
+        assert!(line.unbound() && line.has_row());
+        let text: String = line.spans().iter().map(|s| s.text.to_string()).collect();
+        assert!(text.contains("scripts: following hook, "), "{text}");
+        assert!(!text.contains('\u{1b}'), "{text}");
+        let mut status = status("2026-11-20T18:00:00Z", 51, Value::Null);
+        status["health"]["scripts_following"] = json!(["hook"]);
+        line.apply_status(&status);
+        let text: String = line.spans().iter().map(|s| s.text.to_string()).collect();
+        assert!(text.starts_with(" pass p1"), "{text}");
+        assert!(
+            text.ends_with("following hook (until the engine stops)"),
+            "{text}"
+        );
+        line.apply_status(&json!({"running": true, "health": {"gate": {"state": "unbound"}}}));
+        assert!(!line.has_row());
     }
 
     #[test]

@@ -28,7 +28,7 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Withdraws every approval of the named project scripts (every revision trusted at this path), so they do not run until trusted again. A running engine stops them within a second. It only narrows what runs, so a locked engine accepts it. Recorded in the audit log.
+Withdraws every approval of the named project scripts (every revision trusted at this path), so they do not run until trusted again, and stops following them (--follow). A running engine stops them within a second. It only narrows what runs, so a locked engine accepts it. Recorded in the audit log.
 
 Examples:
   # Stop trusting one

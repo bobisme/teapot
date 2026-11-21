@@ -75,6 +75,9 @@ pub struct Lua {
     /// The trust watcher's stop flag (bn-2o5i).
     trust: trust::Watch,
     // bn-1s43: `--follow` (`follow.rs`).
+    /// The project script files this engine follows (`scripts trust
+    /// --follow`), in memory only (bn-1s43).
+    follow: Arc<follow::Follow>,
     // bn-30oe: per-script health (`health.rs`).
     // bn-1gbx: `t.store` and `t.scope` (`access.rs`).
     /// `t.store`, `t.scope` and `t.log`, shared by both states (bn-1gbx).
@@ -142,6 +145,7 @@ impl Lua {
             // bn-2o5i.
             trust: trust::Watch::new(),
             // bn-1s43.
+            follow: Arc::new(follow::Follow::new()),
             // bn-30oe.
             // bn-1gbx.
             access,
@@ -176,6 +180,8 @@ impl Lua {
         tracing::debug!(?report, "the scripts' stop hooks");
         // bn-2o5i: stop the trust watcher.
         self.trust.stop();
+        // bn-1s43: following ends with the engine.
+        self.follow.clear();
         // bn-1qnr: cancel the jobs, stop and join the check thread.
         if let Some(check) = &self.check {
             check.stop();

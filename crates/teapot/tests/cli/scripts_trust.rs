@@ -166,6 +166,75 @@ impl World {
         Some(child.wait_with_output().expect("script ran"))
     }
 
+    /// bn-1s43: as [`Self::at_terminal`], but waits until the terminal
+    /// shows `shown` (hang guard only), runs `between`, and only then
+    /// types `answer`. Returns everything the terminal showed and the exit
+    /// status; `None` without a `script` program.
+    fn at_terminal_after(
+        &self,
+        args: &[&str],
+        shown: &str,
+        between: impl FnOnce(),
+        answer: &str,
+    ) -> Option<(String, std::process::ExitStatus)> {
+        use std::io::Read as _;
+        use std::sync::{Arc, Mutex};
+        let script = ["/usr/bin/script", "/bin/script"]
+            .into_iter()
+            .find(|p| Path::new(p).exists())?;
+        let mut line = shell_word(env!("CARGO_BIN_EXE_teapot"));
+        for a in args.iter().copied().chain(["--project"]) {
+            line.push(' ');
+            line.push_str(&shell_word(a));
+        }
+        line.push(' ');
+        line.push_str(&shell_word(&self.project.to_string_lossy()));
+        let mut cmd = Command::new(script);
+        cmd.args(["-qec", &line, "/dev/null"]);
+        self.env(&mut cmd);
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let seen = Arc::new(Mutex::new(String::new()));
+        let mut out = child.stdout.take().expect("stdout");
+        let reader = {
+            let seen = Arc::clone(&seen);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = out.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    seen.lock()
+                        .expect("lock")
+                        .push_str(&String::from_utf8_lossy(&buf[..n]));
+                }
+            })
+        };
+        let began = Instant::now();
+        while !seen.lock().expect("lock").contains(shown) {
+            assert!(
+                began.elapsed() < GUARD,
+                "the terminal never showed {shown:?}: {}",
+                seen.lock().expect("lock")
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        between();
+        let mut stdin = child.stdin.take().expect("stdin");
+        stdin
+            .write_all(format!("{answer}\n").as_bytes())
+            .expect("answer");
+        drop(stdin);
+        let status = child.wait().expect("script ran");
+        reader.join().expect("reader");
+        let text = seen.lock().expect("lock").clone();
+        Some((text, status))
+    }
+
     fn start(&self) {
         self.start_in(&self.project);
     }
@@ -224,6 +293,41 @@ fn wait_for(path: &Path) {
         assert!(began.elapsed() < GUARD, "{} never appeared", path.display());
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+/// The advice of `kind` in an envelope.
+fn advice<'a>(envelope: &'a Value, kind: &str) -> Option<&'a Value> {
+    envelope["advice"]
+        .as_array()
+        .and_then(|a| a.iter().find(|x| x["code"] == kind || x["type"] == kind))
+}
+
+/// The `next` command of an envelope.
+fn next(envelope: &Value) -> String {
+    envelope["advice"]
+        .as_array()
+        .and_then(|a| a.iter().find(|x| x["type"] == "next"))
+        .and_then(|x| x["command"].as_str())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// One audit row: client, client id, confirmation, reason, arguments.
+type AuditRow = (String, Option<String>, String, Option<String>, String);
+
+/// The `scripts.trust` rows of the project's audit log: client, client
+/// id, confirmation, reason and arguments.
+fn trust_audit(project: &Path) -> Vec<AuditRow> {
+    let dir = teapot_store::project::ProjectDir::new(project);
+    let conn = teapot_store::open::open_read(&dir).expect("reader");
+    conn.prepare(
+        "SELECT client, client_id, confirmation, reason, args FROM events WHERE command = 'scripts.trust' ORDER BY id",
+    )
+    .expect("prepare")
+    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+    .expect("query")
+    .collect::<Result<_, _>>()
+    .expect("rows")
 }
 
 fn shell_word(word: &str) -> String {
@@ -394,7 +498,7 @@ fn a_one_byte_change_disables_a_running_script_and_untrust_works_while_running()
 }
 
 #[test]
-fn a_locked_engine_refuses_trust_and_allows_untrust() {
+fn a_locked_engine_refuses_trust_and_follow_and_allows_untrust_and_a_dry_run() {
     let w = World::new();
     write_project_script(&w, "hook", &w.marker("hook"));
     w.json(
@@ -408,15 +512,57 @@ fn a_locked_engine_refuses_trust_and_allows_untrust() {
         ],
         0,
     );
-    let refused = w.json(&["scripts", "trust", "hook", "--dry-run"], 4);
-    assert_eq!(refused["error"]["reason"], "policy-locked", "{refused}");
+    // bn-1s43: a dry run records nothing, so a locked engine answers it,
+    // says the policy is locked, and suggests no trust.
+    let dry = w.json(&["scripts", "trust", "hook", "--dry-run"], 0);
+    assert_eq!(dry["scripts"][0]["change"], "would-trust", "{dry}");
+    assert!(
+        advice(&dry, "policy-locked").is_some(),
+        "the dry run says the policy is locked: {dry}"
+    );
+    assert_eq!(next(&dry), "teapot proxy stop", "{dry}");
+    let digest = dry["scripts"][0]["digest"]
+        .as_str()
+        .expect("digest")
+        .to_owned();
+    // Every form that records or follows is refused over the socket, exit 4.
+    for args in [
+        vec!["scripts", "trust", "hook"],
+        vec!["scripts", "trust", "hook", "--yes"],
+        vec!["scripts", "trust", "hook", "--digest", &digest],
+        vec![
+            "scripts",
+            "trust",
+            "hook",
+            "--changed",
+            "--digest",
+            &digest,
+            "--yes",
+        ],
+        vec!["scripts", "trust", "hook", "--follow"],
+        vec!["scripts", "trust", "hook", "--follow", "--yes"],
+    ] {
+        let refused = w.json(&args, 4);
+        assert_eq!(
+            refused["error"]["reason"], "policy-locked",
+            "{args:?}: {refused}"
+        );
+    }
     let untrusted = w.json(&["scripts", "untrust", "hook"], 0);
     assert_eq!(
         untrusted["scripts"][0]["change"], "not-trusted",
         "{untrusted}"
     );
+    let status = w.json(&["proxy", "status"], 0);
+    assert_eq!(
+        status["proxy"]["health"]["scripts_following"],
+        serde_json::json!([]),
+        "{status}"
+    );
     w.stop();
     assert!(!w.marker("hook").exists());
+    let listed = w.json(&["scripts", "approvals"], 0);
+    assert_eq!(listed["approvals"], serde_json::json!([]), "{listed}");
 }
 
 #[test]
@@ -496,5 +642,450 @@ fn scripts_run_runs_a_trusted_project_script_and_refuses_it_once_changed() {
         "{listed:#}"
     );
     assert_eq!(project["fix"], "teapot scripts trust sum", "{listed:#}");
+    w.stop();
+}
+
+// ---- bn-1s43: re-trust at level 2, the diff, --follow ------------------------------
+
+/// A script that registers a hook and a command; `tag` changes one line.
+fn tagged(tag: &str) -> String {
+    format!(
+        "local t = require('teapot')\nt.on('request', function(flow)\n  flow.request.headers:set('X-Tag', '{tag}')\nend)\nt.command('hook.ping', function() return 1 end)\n"
+    )
+}
+
+#[test]
+fn a_changed_script_is_re_trusted_at_level_two_only_with_its_whole_diff_pinned() {
+    let w = World::new();
+    let path = w.scripts().join("hook.lua");
+    fs::write(&path, tagged("one")).expect("write");
+    let digest = first_trust_needs_a_person(&w);
+
+    // A person trusts it once, at a terminal.
+    let Some(out) = w.at_terminal(&["scripts", "trust", "hook"], "scripts trust") else {
+        eprintln!("skipped: no `script` program for a pseudo-terminal");
+        return;
+    };
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+
+    // One line changes: the dry run shows the diff of exactly these bytes
+    // and the level-2 command pinned to them.
+    fs::write(&path, tagged("two")).expect("write");
+    let dry = w.json(&["scripts", "trust", "hook", "--dry-run"], 0);
+    let row = &dry["scripts"][0];
+    assert_eq!(row["state"], "changed", "{dry}");
+    assert_eq!(row["level"], 2, "{dry}");
+    let diff = &row["diff"];
+    assert_eq!(
+        (diff["added"].as_u64(), diff["removed"].as_u64()),
+        (Some(1), Some(1)),
+        "{dry}"
+    );
+    assert_eq!(diff["complete"], true, "{dry}");
+    assert_eq!(
+        diff["lines"],
+        serde_json::json!([
+            "- hook.lua:3:   flow.request.headers:set('X-Tag', 'one')",
+            "+ hook.lua:3:   flow.request.headers:set('X-Tag', 'two')",
+        ]),
+        "{dry}"
+    );
+    let new_digest = row["digest"].as_str().expect("digest").to_owned();
+    assert_eq!(
+        next(&dry),
+        format!("teapot scripts trust hook --changed --digest {new_digest}")
+    );
+    // Off a terminal --changed needs --yes, a pin, and the pin must match.
+    let r = w.json(
+        &[
+            "scripts",
+            "trust",
+            "hook",
+            "--changed",
+            "--digest",
+            &new_digest,
+        ],
+        1,
+    );
+    assert_eq!(r["error"]["reason"], "confirmation-required", "{r}");
+    let r = w.json(&["scripts", "trust", "hook", "--changed", "--yes"], 1);
+    assert_eq!(r["error"]["reason"], "digest-required", "{r}");
+    let r = w.json(
+        &[
+            "scripts",
+            "trust",
+            "hook",
+            "--changed",
+            "--digest",
+            &digest,
+            "--yes",
+        ],
+        1,
+    );
+    assert_eq!(r["error"]["reason"], "digest-changed", "{r}");
+    // The plain form stays level 3: --yes does not skip it.
+    let r = w.json(&["scripts", "trust", "hook", "--yes"], 4);
+    assert_eq!(r["error"]["reason"], "human-confirmation-required", "{r}");
+    // The level-2 re-trust an agent can do.
+    let done = w.json(
+        &[
+            "scripts",
+            "trust",
+            "hook",
+            "--changed",
+            "--digest",
+            &new_digest,
+            "--yes",
+        ],
+        0,
+    );
+    assert_eq!(done["scripts"][0]["change"], "trusted", "{done}");
+    let listed = w.json(&["scripts", "approvals"], 0);
+    assert!(
+        listed["approvals"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .any(|a| a["digest"] == new_digest.as_str() && a["state"] == "current"),
+        "{listed}"
+    );
+
+    hostile_or_unkept_changes_need_a_person(&w, &path);
+
+    // Audit: the refusals and the trusts are rows, with the confirmation given.
+    let rows = trust_audit(&w.project);
+    assert!(
+        rows.iter()
+            .any(|(_, _, conf, reason, _)| conf == "yes" && reason.is_none()),
+        "the level-2 re-trust is audited: {rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|(_, _, _, reason, _)| reason.as_deref() == Some("first-trust-needs-a-person")),
+        "{rows:?}"
+    );
+}
+
+/// A never-trusted script: level 3, what it registers is read (not run),
+/// and `--changed` refuses it. Returns its digest.
+fn first_trust_needs_a_person(w: &World) -> String {
+    // Never trusted: level 3, and what it registers is read, not run.
+    let dry = w.json(&["scripts", "trust", "hook", "--dry-run"], 0);
+    let row = &dry["scripts"][0];
+    assert_eq!(row["level"], 3, "{dry}");
+    assert_eq!(row["diff"], Value::Null, "{dry}");
+    assert_eq!(
+        row["registers"],
+        serde_json::json!(["line 2: on request", "line 5: command hook.ping"]),
+        "{dry}"
+    );
+    // --changed cannot do a first trust, even pinned and with --yes.
+    let digest = row["digest"].as_str().expect("digest").to_owned();
+    let refused = w.json(
+        &[
+            "scripts",
+            "trust",
+            "hook",
+            "--changed",
+            "--digest",
+            &digest,
+            "--yes",
+        ],
+        4,
+    );
+    assert_eq!(
+        refused["error"]["reason"], "first-trust-needs-a-person",
+        "{refused}"
+    );
+    assert_eq!(
+        w.json(&["scripts", "approvals"], 0)["approvals"],
+        serde_json::json!([])
+    );
+
+    digest
+}
+
+/// After a level-2 re-trust: a change that does not show as it is, or one
+/// with no kept text of the revision before, needs the level-3 form.
+fn hostile_or_unkept_changes_need_a_person(w: &World, path: &Path) {
+    // A change with a right-to-left override: escaped, not complete, so
+    // level 3 and --changed refused.
+    fs::write(path, format!("{}-- \u{202e}evil\n", tagged("two"))).expect("write");
+    let dry = w.json(&["scripts", "trust", "hook", "--dry-run"], 0);
+    let row = &dry["scripts"][0];
+    assert_eq!(row["level"], 3, "{dry}");
+    assert_eq!(row["diff"]["complete"], false, "{dry}");
+    let shown = row["diff"]["lines"].to_string();
+    assert!(
+        !shown.contains('\u{202e}') && shown.contains("202e"),
+        "{shown}"
+    );
+    let hostile = row["digest"].as_str().expect("digest").to_owned();
+    let r = w.json(
+        &[
+            "scripts",
+            "trust",
+            "hook",
+            "--changed",
+            "--digest",
+            &hostile,
+            "--yes",
+        ],
+        4,
+    );
+    assert_eq!(r["error"]["reason"], "re-trust-needs-a-person", "{r}");
+
+    // With the kept text gone there is no diff: level 3 again.
+    fs::write(path, tagged("three")).expect("write");
+    fs::remove_dir_all(w.root().join("state/teapot/trusted-texts"))
+        .or_else(|_| fs::remove_dir_all(w.root().join("state/trusted-texts")))
+        .expect("the kept texts are in the user's state directory");
+    let dry = w.json(&["scripts", "trust", "hook", "--dry-run"], 0);
+    assert_eq!(dry["scripts"][0]["level"], 3, "{dry}");
+    assert_eq!(dry["scripts"][0]["diff"], Value::Null, "{dry}");
+    assert!(
+        !w.project
+            .join(".teapot")
+            .read_dir()
+            .expect("ls")
+            .flatten()
+            .any(|e| { e.file_name().to_string_lossy().contains("trusted") }),
+        "nothing of the trust is kept in the project"
+    );
+}
+
+#[test]
+fn follow_loads_each_saved_change_until_the_engine_stops_and_only_by_a_person() {
+    let w = World::new();
+    let path = w.scripts().join("hook.lua");
+    let first = w.marker("first");
+    let second = w.marker("second");
+    fs::write(&path, marking(&first)).expect("write");
+    let Some(out) = w.at_terminal(&["scripts", "trust", "hook"], "scripts trust") else {
+        eprintln!("skipped: no `script` program for a pseudo-terminal");
+        return;
+    };
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    let loaded = mark_loaded(&w, "user-loaded");
+    w.start();
+    wait_for(&first);
+    // An agent cannot start following: level 3 off a terminal.
+    let refused = w.json(&["scripts", "trust", "hook", "--follow", "--yes"], 4);
+    assert_eq!(
+        refused["error"]["reason"], "human-confirmation-required",
+        "{refused}"
+    );
+    let Some(out) = w.at_terminal(&["scripts", "trust", "hook", "--follow"], "scripts trust")
+    else {
+        return;
+    };
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    let status = w.json(&["proxy", "status"], 0);
+    assert_eq!(
+        status["proxy"]["health"]["scripts_following"],
+        serde_json::json!(["hook"]),
+        "{status}"
+    );
+
+    // A saved change is loaded within the watch interval (the new top
+    // level runs) and the script is listed as followed.
+    fs::write(&path, marking(&second)).expect("write");
+    wait_for(&second);
+    let listed = w.json(&["scripts", "list"], 0);
+    let row = listed["scripts"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .find(|r| r["name"] == "hook" && r["source"] == "project")
+        .cloned()
+        .expect("hook row");
+    assert_eq!(row["state"], "running", "{listed:#}");
+    assert!(
+        row["note"].as_str().is_some_and(|n| n.contains("followed")),
+        "{listed:#}"
+    );
+    // Nothing was stored: the approval of the saved revision is not there.
+    let approvals = w.json(&["scripts", "approvals"], 0);
+    assert_eq!(approvals["approvals"][0]["state"], "old", "{approvals}");
+    w.stop();
+
+    // After a restart the changed file is untrusted again.
+    fs::remove_file(&second).expect("rm");
+    fs::remove_file(&loaded).expect("rm");
+    w.start();
+    wait_for(&loaded);
+    let listed = w.json(&["scripts", "list"], 0);
+    let row = listed["scripts"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .find(|r| r["name"] == "hook" && r["source"] == "project")
+        .cloned()
+        .expect("hook row");
+    assert_eq!(row["state"], "untrusted", "{listed:#}");
+    assert!(
+        row["note"]
+            .as_str()
+            .is_some_and(|n| n.starts_with("changed since trusted")),
+        "{listed:#}"
+    );
+    let status = w.json(&["proxy", "status"], 0);
+    assert_eq!(
+        status["proxy"]["health"]["scripts_following"],
+        serde_json::json!([]),
+        "{status}"
+    );
+    w.stop();
+    assert!(
+        !second.exists(),
+        "the followed revision ran after the restart"
+    );
+
+    // Audit: the person's --follow (typed), and the engine's load of the
+    // saved change with its digest.
+    let rows = trust_audit(&w.project);
+    assert!(
+        rows.iter().any(|(client, _, conf, _, args)| client == "cli"
+            && conf == "typed"
+            && args.contains("\"follow\":true")),
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|(client, id, _, reason, args)| client == "engine"
+                && id.as_deref() == Some("follow")
+                && reason.as_deref() == Some("followed-change")
+                && args.contains("hook")),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn follow_needs_a_running_engine() {
+    let w = World::new();
+    write_project_script(&w, "hook", &w.marker("hook"));
+    let Some(out) = w.at_terminal(&["scripts", "trust", "hook", "--follow"], "scripts trust")
+    else {
+        eprintln!("skipped: no `script` program for a pseudo-terminal");
+        return;
+    };
+    assert_eq!(code(&out), 2, "{}{}", stdout(&out), stderr(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("engine-not-running")
+            || stderr(&out).contains("engine")
+            || stdout(&out).contains("engine"),
+        "{}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let listed = w.json(&["scripts", "approvals"], 0);
+    assert_eq!(listed["approvals"], serde_json::json!([]), "{listed}");
+}
+
+/// The prompt of a level-3 `scripts trust`.
+const PHRASE: &str = "Type 'scripts trust' to confirm";
+
+#[test]
+fn at_a_terminal_the_look_comes_before_the_phrase_and_pins_what_it_showed() {
+    let w = World::new();
+    let path = w.scripts().join("hook.lua");
+    fs::write(&path, tagged("one")).expect("write");
+    let Some((text, status)) = w.at_terminal_after(
+        &["scripts", "trust", "hook"],
+        PHRASE,
+        || {},
+        "scripts trust",
+    ) else {
+        eprintln!("skipped: no `script` program for a pseudo-terminal");
+        return;
+    };
+    assert!(status.success(), "{text}");
+    let prompt_at = text.find(PHRASE).expect("prompt");
+    let digest = w.json(&["scripts", "trust", "hook", "--dry-run"], 0)["scripts"][0]["digest"]
+        .as_str()
+        .expect("digest")
+        .to_owned();
+    for shown in [
+        "project script hook: ",
+        digest.as_str(),
+        "registers (read from the source, not run): line 2: on request; line 5: command hook.ping",
+        "never trusted here. First lines:",
+        "flow.request.headers:set('X-Tag', 'one')",
+    ] {
+        let at = text
+            .find(shown)
+            .unwrap_or_else(|| panic!("{shown:?} not shown: {text}"));
+        assert!(at < prompt_at, "{shown:?} came after the prompt: {text}");
+    }
+    let listed = w.json(&["scripts", "approvals"], 0);
+    assert_eq!(
+        listed["approvals"][0]["digest"],
+        digest.as_str(),
+        "{listed}"
+    );
+
+    // A re-trust at a terminal shows the diff first.
+    fs::write(&path, tagged("two")).expect("write");
+    let (text, status) = w
+        .at_terminal_after(
+            &["scripts", "trust", "hook"],
+            PHRASE,
+            || {},
+            "scripts trust",
+        )
+        .expect("script");
+    assert!(status.success(), "{text}");
+    let diff_at = text
+        .find("+ hook.lua:3:   flow.request.headers:set('X-Tag', 'two')")
+        .unwrap_or_else(|| panic!("no diff: {text}"));
+    assert!(diff_at < text.find(PHRASE).expect("prompt"), "{text}");
+}
+
+#[test]
+fn a_file_swapped_after_the_look_and_before_the_phrase_is_refused() {
+    let w = World::new();
+    let path = w.scripts().join("hook.lua");
+    fs::write(&path, tagged("seen")).expect("write");
+    let swap = || fs::write(&path, tagged("swapped")).expect("swap");
+    let Some((text, status)) =
+        w.at_terminal_after(&["scripts", "trust", "hook"], PHRASE, swap, "scripts trust")
+    else {
+        eprintln!("skipped: no `script` program for a pseudo-terminal");
+        return;
+    };
+    assert!(!status.success(), "{text}");
+    assert!(
+        text.contains("X-Tag', 'seen'"),
+        "the look showed the first bytes: {text}"
+    );
+    assert!(text.contains("changed since you looked"), "{text}");
+    let listed = w.json(&["scripts", "approvals"], 0);
+    assert_eq!(listed["approvals"], serde_json::json!([]), "{listed}");
+
+    // The same for --follow on a running engine: it shows what will be
+    // followed and for how long, then refuses a swapped file.
+    let loaded = mark_loaded(&w, "user-loaded");
+    w.start();
+    wait_for(&loaded);
+    let swap_back = || fs::write(&path, tagged("again")).expect("swap");
+    let (text, status) = w
+        .at_terminal_after(
+            &["scripts", "trust", "hook", "--follow"],
+            PHRASE,
+            swap_back,
+            "scripts trust",
+        )
+        .expect("script");
+    assert!(!status.success(), "{text}");
+    let follow_at = text
+        .find("will be trusted and loaded by the running engine until it stops")
+        .unwrap_or_else(|| panic!("follow not explained: {text}"));
+    assert!(follow_at < text.find(PHRASE).expect("prompt"), "{text}");
+    let status = w.json(&["proxy", "status"], 0);
+    assert_eq!(
+        status["proxy"]["health"]["scripts_following"],
+        serde_json::json!([]),
+        "nothing is followed: {status}"
+    );
     w.stop();
 }

@@ -77,7 +77,8 @@ stand_in!(
 );
 stand_in!(
     ScriptsTrust,
-    NoArgs,
+    // bn-1s43: the real arguments, which the lock reads (`dry_run`).
+    teapot_api::commands::scripts_trust::ScriptsTrustArgs,
     CommandSpec::new("scripts.trust", "Trust the scripts", "trusted")
         .mutating()
         .examples(&[Example::new("Trust", "teapot scripts trust")])
@@ -217,6 +218,55 @@ fn a_locked_engine_refuses_each_listed_command_from_every_client() {
     // Reads, and `resume`, are never refused.
     stage.call("pass.show", json!({})).expect("show");
     stage.call("resume", json!({})).expect("resume");
+}
+
+#[test]
+fn a_locked_engine_answers_a_trust_dry_run_and_refuses_follow() {
+    // bn-1s43: a dry run records nothing; every other form is refused.
+    let stage = stage(&locked_policy());
+    stage
+        .call("scripts.trust", json!({"dry_run": true}))
+        .expect("a dry run is answered");
+    stage
+        .call("scripts.trust", json!({"dry_run": true, "follow": true}))
+        .expect("a dry run of --follow is answered");
+    assert_locked(
+        stage.call("scripts.trust", json!({"follow": true})),
+        "follow",
+    );
+    assert_locked(
+        stage.call("scripts.trust", json!({"dry_run": false})),
+        "trust",
+    );
+}
+
+#[test]
+fn scripts_trust_is_never_callable_from_a_script() {
+    // bn-1s43 (and bn-125r's decision): every form, at every level, locked
+    // or not, is refused from a Lua client; other clients are not.
+    for policy in [StartPolicy::default(), locked_policy()] {
+        let stage = stage(&policy);
+        for args in [json!({}), json!({"dry_run": true}), json!({"follow": true})] {
+            for confirmation in [Confirmation::None, Confirmation::Yes, Confirmation::Typed] {
+                let err = stage
+                    .call_as(ClientKind::Lua, "scripts.trust", args.clone(), confirmation)
+                    .expect_err("from a script");
+                assert_eq!(err.exit(), Exit::Refused, "{err:?}");
+                let locked = policy.lock_policy && args["dry_run"] != json!(true);
+                let want = if locked { REASON } else { NOT_FROM_SCRIPT };
+                assert_eq!(err.reason(), want, "{args} {err:?}");
+            }
+        }
+    }
+    let stage = stage(&StartPolicy::default());
+    stage
+        .call_as(
+            ClientKind::Socket,
+            "scripts.trust",
+            json!({}),
+            Confirmation::Yes,
+        )
+        .expect("an agent over the socket is not a script");
 }
 
 #[test]
