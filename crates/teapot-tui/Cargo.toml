@@ -38,6 +38,9 @@ ftui-harness.workspace = true
 # TUI's log sink (tests/sim/backend.rs).
 tempfile.workspace = true
 teapot-engine.workspace = true
+# bn-2f2m: the `t.log` trait, to log through the engine's own `t.log`
+# (tests/sim/lua_log.rs).
+teapot-lua.workspace = true
 teapot-store.workspace = true
 # bn-14o: the request editor's end-to-end tests send to the testbed's
 # orders API on loopback through a real engine.

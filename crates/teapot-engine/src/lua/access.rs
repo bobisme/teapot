@@ -11,7 +11,11 @@
 //!   script loads; `scripts reload` does not touch the memory, so values
 //!   survive it; [`Access::stop`] writes what is left, after both Lua
 //!   threads have stopped and before capture drains, so values survive a
-//!   clean restart. A write the writer refused (capture paused) is kept and
+//!   clean restart. Across a crash (SIGKILL, power loss) a value survives
+//!   once its write reached the table (the flusher is woken by the change,
+//!   so normally within one store-writer batch); one changed just before
+//!   the crash may be lost, and the restart reads the last value written
+//!   (bn-2f2m, `crates/teapot/tests/cli/lua_faults.rs`). A write the writer refused (capture paused) is kept and
 //!   tried again with the next write or at stop. Caps: 256 bytes per key,
 //!   64 KiB per value, 1 MiB per script (`teapot_lua::api::store`).
 //! - [`ScopeAccess`] (`t.scope`): reads `ctx.scope`, the confirmed scope.

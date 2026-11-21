@@ -634,9 +634,7 @@ impl LuaEvents {
                 flow: plan.flow,
             },
             Box::new(move |outcome| {
-                if let HookOutcome::Failed { error, .. } = &outcome {
-                    tracing::warn!(script = %error.script, %error, "a flow_error hook failed");
-                }
+                log_flow_error(&outcome);
                 // No round trip: a notification is not waited for.
                 me.observe(HookEvent::FlowError, (generation, &names), None, &outcome);
             }),
@@ -786,6 +784,23 @@ fn live_flow(
 
 /// The change to use and the tags for how the call ended (as the stage tags
 /// them).
+/// Logs at warn each script whose `flow_error` hook failed: the call's
+/// fatal error, and (bn-2f2m) each ordinary error of a call that went on to
+/// the later scripts (bn-9lfc), as the flow stages do.
+fn log_flow_error(outcome: &HookOutcome) {
+    let soft = match outcome {
+        HookOutcome::Done(change) => change.failed.as_slice(),
+        HookOutcome::Failed { error, partial } => {
+            tracing::warn!(script = %error.script, %error, "a flow_error hook failed");
+            partial.failed.as_slice()
+        }
+        _ => &[],
+    };
+    for error in soft {
+        tracing::warn!(script = %error.script, %error, "a flow_error hook failed; the later scripts' hooks ran on");
+    }
+}
+
 fn outcome_tags(outcome: HookOutcome, names: &[String]) -> (FlowChange, Vec<String>) {
     let all = |prefix: &str| names.iter().map(|n| script_tag(prefix, n)).collect();
     match outcome {
@@ -906,5 +921,58 @@ mod tests {
         let (change, tags) = outcome_tags(done, &names);
         assert_eq!(change.message.as_deref(), Some(&b"from b"[..]));
         assert_eq!(tags, ["script-error:a"]);
+    }
+
+    /// A buffer the test subscriber writes to.
+    #[derive(Clone, Default)]
+    struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Buf {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_flow_error_hook_that_raised_in_a_call_that_went_on_is_logged_at_warn() {
+        // bn-2f2m: a plain error in a flow_error hook (bn-9lfc: the later
+        // scripts ran on) is logged at warn like the flow stages' errors.
+        let buf = Buf::default();
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let soft = HookOutcome::Done(FlowChange {
+            failed: vec![ScriptError::new(
+                "a-raises",
+                teapot_lua::error::ErrorKind::Runtime,
+                "boom",
+            )],
+            ..FlowChange::default()
+        });
+        tracing::subscriber::with_default(subscriber, || {
+            log_flow_error(&HookOutcome::Done(FlowChange::default()));
+            log_flow_error(&soft);
+        });
+        let text = String::from_utf8_lossy(
+            &buf.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+        .into_owned();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(text.contains("WARN"), "{text}");
+        assert!(text.contains("a-raises"), "{text}");
+        assert!(text.contains("a flow_error hook failed"), "{text}");
     }
 }

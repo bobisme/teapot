@@ -103,6 +103,9 @@ pub struct Lua {
     // bn-240q: the watchdog (`watchdog.rs`).
     /// Finds a stuck state; the replacement count; why Lua is off (bn-240q).
     watch: watchdog::Supervisor,
+    // bn-2f2m: hook calls matched again after a reload.
+    /// Counted by every hook state's dispatcher, kept across replacements.
+    rematched: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Lua {
@@ -117,13 +120,18 @@ impl Lua {
         // bn-30oe: the health record; `t.log` lines are counted in it.
         let health = Arc::new(health::Health::new(config.disable_after));
         access.count_lines_in(Arc::clone(&health));
+        // bn-2f2m: the re-match count, shared with every hook state.
+        let rematched: Arc<std::sync::atomic::AtomicU64> = Arc::default();
         // bn-2zkj: start the hook thread.
         let hook = call::HookCaller::start(
             &limits,
             // bn-3vtc: the loader's dispatcher; scripts arrive with the first load.
             with_access(
                 access.engine_access(),
-                teapot_lua::loader::hook_setup(teapot_lua::loader::bundled::LIBRARY),
+                teapot_lua::loader::hook_setup_counting(
+                    teapot_lua::loader::bundled::LIBRARY,
+                    Arc::clone(&rematched),
+                ),
             ),
         )
         .unwrap_or_else(|e| {
@@ -171,6 +179,8 @@ impl Lua {
             events: Arc::default(),
             // bn-240q.
             watch: watchdog::Supervisor::start(&limits, config.check_stuck_after),
+            // bn-2f2m.
+            rematched,
         };
         // bn-240q: watch both states from now on.
         lua.watch_states();
@@ -181,6 +191,15 @@ impl Lua {
     #[must_use]
     pub const fn limits(&self) -> &Limits {
         &self.limits
+    }
+
+    /// Hook calls the hook thread matched again in the current set because
+    /// they were planned against a set a reload replaced while they were
+    /// queued (`teapot_lua::loader`; bn-3vtc, bn-2f2m). Counted for the
+    /// engine's life, across replaced hook states.
+    #[must_use]
+    pub fn rematched_calls(&self) -> u64 {
+        self.rematched.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Stops both states: `stop` hooks run (bounded, bn-2nel), jobs are

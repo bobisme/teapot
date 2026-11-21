@@ -11,7 +11,10 @@
 //! its own queue (completions come back that way), so it ends only on the
 //! explicit stop message ([`CheckHost::stop`]). A yielding call outside a
 //! coroutine raises [`crate::error::OUTSIDE_COROUTINE`]
-//! (`coroutine.isyieldable()`).
+//! (`coroutine.isyieldable()`), and one inside a coroutine the script made
+//! (`coroutine.wrap`) raises [`crate::error::NESTED_COROUTINE`]: its yield
+//! would reach the script, not the host, so the operation would never start
+//! (bn-2f2m). A script may still use its own coroutines for anything else.
 //!
 //! # Queue
 //!
@@ -72,7 +75,7 @@ use mlua::thread::ThreadStatus;
 use mlua::{AnyUserData, Function, Lua, LuaSerdeExt, MultiValue, Table, Thread, UserData, Value};
 
 use crate::api::Role;
-use crate::error::{ErrorKind, ScriptError, outside_coroutine};
+use crate::error::{ErrorKind, ScriptError, nested_coroutine, outside_coroutine};
 use crate::handoff::OpId;
 use crate::limits::{Gauge, Limiter, Limits, TopLevel};
 use crate::ops::{
@@ -767,6 +770,9 @@ impl Scheduler {
         // bn-240q: the watchdog names the job's script if it gets stuck.
         self.gauge.set_label(script.as_deref());
         lua.set_app_data(CurrentScript(script));
+        // bn-2f2m: the job's own coroutine: an operation yields to the host
+        // only from it (`yielding`).
+        lua.set_app_data(JobThread(Some(thread.clone())));
         // bn-125r: and its call depth (`current_depth`).
         lua.set_app_data(CurrentDepth(self.jobs.get(&job).map_or(0, |r| r.depth)));
         // bn-240q: a stop or cancel of this job reaches the hook from now
@@ -1028,11 +1034,15 @@ struct OpOutcome(Option<OpResult>);
 
 impl UserData for OpOutcome {}
 
+/// The coroutine of the job being resumed (bn-2f2m).
+struct JobThread(Option<mlua::Thread>);
+
 const WRAPPER: &str = r"
-local make, finish, message = ...
+local make, finish, message, nested, on_job = ...
 local isyieldable, yield = coroutine.isyieldable, coroutine.yield
 return function(...)
   if not isyieldable() then error(message, 2) end
+  if not on_job() then error(nested, 2) end
   local ok, value = finish(yield(make(...)))
   if not ok then error(value, 2) end
   return value
@@ -1067,9 +1077,24 @@ where
             )),
         }
     })?;
-    lua.load(WRAPPER)
-        .set_name(format!("={api}"))
-        .call((make, finish, outside_coroutine(api)))
+    // bn-2f2m: inside a coroutine the script made (`coroutine.wrap`), a
+    // yield would go to the script, not the host: the operation would never
+    // start and the script would get its request back as a value. Refused.
+    let on_job = lua.create_function(|lua, ()| {
+        let current = lua.current_thread();
+        // No job thread recorded: no runner steps this state (a state
+        // resumed by hand), so there is nothing to compare against.
+        Ok(lua
+            .app_data_ref::<JobThread>()
+            .is_none_or(|job| job.0.as_ref() == Some(&current)))
+    })?;
+    lua.load(WRAPPER).set_name(format!("={api}")).call((
+        make,
+        finish,
+        outside_coroutine(api),
+        nested_coroutine(api),
+        on_job,
+    ))
 }
 
 /// The script of the job the check thread is running now (set before each

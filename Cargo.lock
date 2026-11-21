@@ -3039,6 +3039,7 @@ dependencies = [
  "teapot-api",
  "teapot-core",
  "teapot-engine",
+ "teapot-lua",
  "teapot-store",
  "teapot-testbed",
  "tempfile",
