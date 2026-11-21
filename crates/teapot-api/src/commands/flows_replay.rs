@@ -119,6 +119,14 @@ pub struct FlowsReplayArgs {
     /// needed against units left; send nothing.
     #[serde(default)]
     pub dry_run: bool,
+    /// `NAME`: send as that session. `anon`: send with no credentials
+    /// (Cookie, Authorization and every session's extra header names are
+    /// removed). `none`: no session, the flow as recorded, overriding the
+    /// project default. Without it the project default (`sessions use`) is
+    /// used, else none. Not with `--as-sent` or `--raw-file` (raw bytes go
+    /// as written).
+    #[serde(default)]
+    pub session: Option<String>,
 }
 
 /// The diff summary of a replay against its parent (plan 7.3): the
@@ -236,6 +244,14 @@ pub struct FlowReplayed {
     pub ended_by: Option<String>,
     /// With `--dry-run`, everything the send would check.
     pub plan: Option<ReplayPlan>,
+    /// The session it was sent as and where that choice came from
+    /// (`--session`, the project default, or none).
+    pub session: super::sessions::SessionUsed,
+    /// Header names the session's origin rule kept off the request (never
+    /// values); null when nothing was held back.
+    pub withheld: Option<super::sessions::WithheldHeaders>,
+    /// What CSRF tracking did (bn-1143); null when nothing.
+    pub csrf: Option<super::sessions::CsrfUsed>,
     /// The result as text for people: one `ID  status  length  time` line
     /// per flow, or the dry run. May hold captured bytes; the CLI escapes it.
     pub text: String,
@@ -286,11 +302,25 @@ impl Command for FlowsReplay {
              request, the scope verdict (`would_refuse`, with the `scope add` fix) \
              and the units needed against units left, \
              and sends and counts nothing (the pass is checked when it is sent: \
-             teapot pass check). The global --raw prints the output unescaped. Needs a running engine.",
+             teapot pass check). The global --raw prints the output unescaped. \
+             --session NAME sends it as that session: its cookies, and its headers \
+             only to the origins it names. `--session anon` sends it with NO \
+             credentials: Cookie, Authorization and every extra header name any \
+             session declares are removed (use it to test unauthenticated access). \
+             `--session none` sends the flow as recorded, with no session. Without --session the project default \
+             (`teapot sessions use`) applies, and a default replaces the flow's own \
+             Cookie header; PASS --session EXPLICITLY, so the result does not depend \
+             on what the project default is. The result names the session used and \
+             where the choice came from (`session.source`: flag, default, none), and \
+             the names of headers the session's origin rule kept off (`withheld`; \
+             never a value). A paused session exits 4 (session-paused), an unknown \
+             one exits 1 (no-such-session). Needs a running engine.",
         )
         .mutating()
+        .sends()
         .args(&[
             ArgHint::positional("flow").value_name("FLOW"),
+            ArgHint::flag("session").value_name("NAME|anon|none"),
             ArgHint::flag("set").value_name("LOCATION:PATH=VALUE"),
             ArgHint::flag("header").value_name("'NAME: VALUE'"),
             ArgHint::flag("body").value_name("TEXT|@FILE|-"),
@@ -313,6 +343,15 @@ impl Command for FlowsReplay {
             Example::new(
                 "Another header and query parameter",
                 "teapot flows replay @last --header 'X-Debug: 1' --set query:page=2",
+            ),
+            Example::new("As another user", "teapot flows replay 412 --session alice"),
+            Example::new(
+                "As recorded, whatever the project default is",
+                "teapot flows replay 412 --session none",
+            ),
+            Example::new(
+                "With no credentials: does it work without login?",
+                "teapot flows replay 412 --session anon",
             ),
             Example::new("Three copies, units reserved first", "teapot flows replay 412 --times 3"),
             Example::new("The stored bytes, exactly", "teapot flows replay 412 --as-sent"),

@@ -541,6 +541,12 @@ fn help_examples_of_the_engine_commands_run() {
             "teapot intercept queue resume 1 --response edited-response.http",
             1,
         ),
+        // bn-2ife: this testbed has no session `alice` (session_flag.rs runs them).
+        ("teapot flows replay 412 --session alice", 1),
+        (
+            "teapot requests send GET https://app.example.test/account --session alice",
+            1,
+        ),
         // Another host: refused by scope with the fix, and still paused.
         (
             "teapot intercept queue resume 1 --header 'Host: other.example.com' --dry-run",

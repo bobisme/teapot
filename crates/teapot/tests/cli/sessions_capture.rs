@@ -491,8 +491,10 @@ fn capture_from_the_testbed_login_makes_a_session_whose_jar_opens_the_account_pa
 
 /// `flows replay <id> --json` through the running engine: the new flow's
 /// status and response body, from `flows show`.
-fn replayed(world: &World, flow: &str) -> (u64, String) {
-    let (sent, _) = world.json(&["flows", "replay", flow], 0);
+fn replayed(world: &World, flow: &str, extra: &[&str]) -> (u64, String) {
+    let mut args = vec!["flows", "replay", flow];
+    args.extend_from_slice(extra);
+    let (sent, _) = world.json(&args, 0);
     let id = sent["flow"]["flows"][0]["id"]
         .as_u64()
         .unwrap_or_else(|| panic!("a replayed flow: {sent}"));
@@ -536,19 +538,27 @@ fn a_captured_session_replayed_through_the_engine_opens_the_account_page() {
     world.json(&["sessions", "use", "alice"], 0);
     world.json(&["scope", "add", "127.0.0.1"], 0);
 
-    // bn-2ife: --session alice on the replay, in place of the default.
+    // The default (a fresh engine reads it): as alice.
     let engine = world.start();
-    let (status, body) = replayed(&world, "1");
+    let (status, body) = replayed(&world, "1", &[]);
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("Signed in as alice"), "{body}");
-    world.stop(&engine);
-
-    // bn-2ife: --session anon on the replay, in place of the default.
-    world.json(&["sessions", "use", "anon"], 0);
-    let engine = world.start();
-    let (status, body) = replayed(&world, "1");
+    // bn-2ife: `--session anon` strips the credentials, whatever the default.
+    let (status, body) = replayed(&world, "1", &["--session", "anon"]);
     assert_eq!(status, 302, "{body}");
     assert!(!body.contains("Signed in as alice"), "{body}");
+    world.stop(&engine);
+
+    // `anon` cannot be the default; `none` clears it and the replay goes as
+    // recorded (a 302), while `--session alice` still opens the page.
+    world.json(&["sessions", "use", "anon"], 1);
+    world.json(&["sessions", "use", "none"], 0);
+    let engine = world.start();
+    let (status, body) = replayed(&world, "1", &[]);
+    assert_eq!(status, 302, "{body}");
+    let (status, body) = replayed(&world, "1", &["--session", "alice"]);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("Signed in as alice"), "{body}");
     world.stop(&engine);
     testbed.shutdown();
 }

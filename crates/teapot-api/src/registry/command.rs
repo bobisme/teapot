@@ -476,6 +476,12 @@ pub struct CommandSpec {
     /// a running engine unless this is set. See [`CommandSpec::runs_offline`].
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub offline: bool,
+    /// bn-2ife: the command originates traffic to a target (a replay, a
+    /// request, a probe, a crawl). Every such command takes `--session` (the
+    /// registry test in `teapot-engine` fails for one that does not), or is
+    /// listed there with the reason it does not.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sends: bool,
     /// The highest destructive level the command can reach; see
     /// [`Command::destructive`].
     pub destructive: Destructive,
@@ -559,6 +565,7 @@ impl CommandSpec {
             collection,
             effect: Effect::ReadOnly,
             offline: false,
+            sends: false,
             destructive: Destructive::Reversible,
             examples: &[],
             workflow: &[],
@@ -584,6 +591,14 @@ impl CommandSpec {
     #[must_use]
     pub const fn mutating(mut self) -> Self {
         self.effect = Effect::Mutating;
+        self
+    }
+
+    /// Marks the command as one that originates traffic to a target, so it
+    /// must take `--session` (see [`CommandSpec::sends`]).
+    #[must_use]
+    pub const fn sends(mut self) -> Self {
+        self.sends = true;
         self
     }
 

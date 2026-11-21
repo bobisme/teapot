@@ -21,6 +21,11 @@ Options:
       --raw-file <FILE>            Send the bytes of this file exactly as they are, with no correction
                                    (plan 6.2). The URL gives the destination. Not with `--body`,
                                    `--header` or `--set`.
+      --session <NAME|anon|none>   `NAME`: send as that session. `anon`: send with no credentials
+                                   (Cookie, Authorization and every session's extra header names are
+                                   removed). `none`: no session, overriding the project default.
+                                   Without it the project default (`sessions use`) is used, else none.
+                                   Not with `--raw-file` (raw bytes go as written).
       --set <LOCATION:PATH=VALUE>  An edit of the request, `LOCATION:PATH=VALUE`. Repeatable; see the
                                    list in `--help`.
       --timeout <SECS>             Seconds to wait for the response head and between body reads; the
@@ -57,6 +62,9 @@ Edits:
   header:Name=value       same as --header
 (also json+:, json-:, form-:, query-:, cookie-:; a value starting with @ is a file, @@ a literal @). Edits apply in this order: --body, each --set, each --header.
 
+Sessions:
+--session NAME sends the request as that session: its cookies, and its headers only to the origins it names. `--session anon` sends with NO credentials: Cookie, Authorization and every extra header name any session declares are removed. `--session none` sends no session at all. Without --session the project default (`teapot sessions use`) applies, then none: PASS --session EXPLICITLY, so the result does not depend on what the project default is. The result names the session used and where the choice came from (`session.source`: flag, default, none) and the names of headers the origin rule kept off (`withheld`; never a value). A paused session exits 4 (session-paused), an unknown one exits 1 (no-such-session).
+
 Examples:
   # A GET
   teapot requests send GET https://app.example.test/health
@@ -66,6 +74,9 @@ Examples:
 
   # A body from a file, one field changed
   teapot requests send POST https://app.example.test/api/items --body @item.json --set json:qty=2
+
+  # As a session
+  teapot requests send GET https://app.example.test/account --session alice
 
   # Exact bytes from a file
   teapot requests send --raw-file ./smuggle.http https://app.example.test

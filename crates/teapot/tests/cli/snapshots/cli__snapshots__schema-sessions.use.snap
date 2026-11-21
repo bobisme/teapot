@@ -15,7 +15,7 @@ expression: pretty(schema)
           },
           "name": {
             "default": null,
-            "description": "The session to use by default, or `anon` for none.",
+            "description": "The session to use by default, or `none` to clear the default.\n`anon` is refused: a default that strips credentials from every send\nis a trap; pass `--session anon` on the command.",
             "type": [
               "string",
               "null"

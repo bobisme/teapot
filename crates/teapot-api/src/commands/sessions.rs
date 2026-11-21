@@ -55,6 +55,90 @@ pub const CREATE: &str = "sessions.create";
 /// have (the largest the store keeps is a 64 KiB secret).
 pub const MAX_VALUE_BYTES: usize = 64 * 1024;
 
+// ---- What a sending command reports (bn-2ife) ---------------------------------
+
+/// Where a sending command's session came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum SessionSource {
+    /// `--session` on this command (`anon` included).
+    Flag,
+    /// The project default (`sessions use`, `[sessions] default`).
+    Default,
+    /// Neither: the request went without a session.
+    None,
+}
+
+impl SessionSource {
+    /// The word JSON and text show.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Flag => "flag",
+            Self::Default => "default",
+            Self::None => "none",
+        }
+    }
+}
+
+/// The session a send used and why: in every result of a command that
+/// sends (`session: { name, source }`). Never a value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionUsed {
+    /// The session's name, `anon` for `--session anon`; null when the
+    /// request went with no session.
+    pub name: Option<String>,
+    /// Where the choice came from.
+    pub source: SessionSource,
+}
+
+impl SessionUsed {
+    /// One line for text output: `session  alice (flag)`.
+    #[must_use]
+    pub fn line(&self) -> String {
+        format!(
+            "session  {} ({})",
+            self.name.as_deref().unwrap_or("none"),
+            self.source.as_str()
+        )
+    }
+}
+
+/// What the session's origin rule kept off the request: names, never values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WithheldHeaders {
+    /// The header names (and `{{secret}}` carriers) that were left off at
+    /// least one request of the send.
+    pub names: Vec<String>,
+    /// Always `session-origin`: the destination is not one of the session's
+    /// origins.
+    pub reason: String,
+}
+
+/// A CSRF token a send replaced: where, by name, never the value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CsrfEditUsed {
+    /// The name as the request wrote it.
+    pub name: String,
+    /// `form`, `header`, `json` or `query`.
+    pub location: String,
+}
+
+/// What CSRF tracking did in a send (bn-1143); null in a result when it did
+/// nothing. Never a token value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CsrfUsed {
+    /// Tokens replaced, in order.
+    pub refreshed: Vec<CsrfEditUsed>,
+    /// The source page flow fetched first, if one was.
+    pub fetched: Option<u64>,
+    /// `unknown-source` or `not-refreshed` when a token could not be
+    /// refreshed.
+    pub note: Option<String>,
+    /// Tokens learned from the responses.
+    pub learned: u64,
+}
+
 // ---- Results ------------------------------------------------------------------
 
 /// One cookie of a session, never its value.
@@ -235,7 +319,7 @@ pub struct SessionRemoved {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct SessionsCreateArgs {
     /// The session name: letters, digits, `_` and `-`, at most 64 bytes
-    /// (`anon` and `default` are reserved).
+    /// (`anon`, `none` and `default` are reserved).
     pub name: String,
     /// An origin its headers and secrets may go to, such as
     /// `https://app.example.test` or `https://*.example.test`. Repeatable.
@@ -521,7 +605,9 @@ impl Command for SessionsSet {
 /// Arguments of `teapot sessions use`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct SessionsUseArgs {
-    /// The session to use by default, or `anon` for none.
+    /// The session to use by default, or `none` to clear the default.
+    /// `anon` is refused: a default that strips credentials from every send
+    /// is a trap; pass `--session anon` on the command.
     #[serde(default)]
     pub name: Option<String>,
     /// Clear the default: no session unless a command names one.
@@ -548,13 +634,15 @@ impl Command for SessionsUse {
         "Writes `[sessions] default` in config.toml: the session that traffic teapot \
          originates is sent as when a command does not name one. It is declared state: \
          `config list` shows it, and every command that used it says so in its output. \
-         `--session NAME` on a sending command overrides it, and `--session anon` sends \
-         with none. Agents: pass --session explicitly instead of relying on the default. \
-         `use anon` and `--none` clear the default. The session must exist.",
+         `--session NAME` on a sending command overrides it, `--session none` sends \
+         with no session, and `--session anon` sends with no credentials. Agents: pass \
+         --session explicitly instead of relying on the default. `use none` and `--none` \
+         clear the default; `use anon` is refused, because a default that strips \
+         credentials from every send is a trap. The session must exist.",
     )
     .mutating()
     .offline()
-    .args(&[ArgHint::positional("name").value_name("NAME|anon")])
+    .args(&[ArgHint::positional("name").value_name("NAME|none")])
     .examples(&[
         Example::new(
             "Use alice for sends that name no session",

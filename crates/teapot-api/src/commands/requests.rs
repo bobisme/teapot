@@ -67,6 +67,13 @@ pub struct RequestsSendArgs {
     /// Show the request that would be sent and send nothing.
     #[serde(default)]
     pub dry_run: bool,
+    /// `NAME`: send as that session. `anon`: send with no credentials
+    /// (Cookie, Authorization and every session's extra header names are
+    /// removed). `none`: no session, overriding the project default.
+    /// Without it the project default (`sessions use`) is used, else none.
+    /// Not with `--raw-file` (raw bytes go as written).
+    #[serde(default)]
+    pub session: Option<String>,
 }
 
 /// One request of a send: the first, or a followed redirect.
@@ -129,6 +136,16 @@ pub struct RequestSent {
     /// would allow it (and for a real send). The pass and the request
     /// ceiling are not consulted by a dry run.
     pub would_refuse: Option<WouldRefuse>,
+    /// The session it was sent as and where that choice came from
+    /// (`--session`, the project default, or none).
+    pub session: super::sessions::SessionUsed,
+    /// Header names the session's origin rule kept off the request (never
+    /// values); null when nothing was held back.
+    pub withheld: Option<super::sessions::WithheldHeaders>,
+    /// What CSRF tracking did (bn-1143); null when nothing.
+    pub csrf: Option<super::sessions::CsrfUsed>,
+    /// The session line for text output (`session  alice (flag)`).
+    pub session_text: String,
 }
 
 /// `teapot requests send`.
@@ -178,11 +195,24 @@ impl Command for RequestsSend {
              header:Name=value       same as --header\n\
              (also json+:, json-:, form-:, query-:, cookie-:; a value starting with \
              @ is a file, @@ a literal @). Edits apply in this order: --body, each \
-             --set, each --header.",
+             --set, each --header.\n\n\
+             Sessions:\n\
+             --session NAME sends the request as that session: its cookies, and \
+             its headers only to the origins it names. `--session anon` sends with NO \
+             credentials: Cookie, Authorization and every extra header name any \
+             session declares are removed. `--session none` sends no session at all. Without --session the project default (`teapot sessions use`) \
+             applies, then none: PASS --session EXPLICITLY, so the result does not \
+             depend on what the project default is. The result names the session \
+             used and where the choice came from (`session.source`: flag, default, \
+             none) and the names of headers the origin rule kept off (`withheld`; \
+             never a value). A paused session exits 4 (session-paused), an unknown \
+             one exits 1 (no-such-session).",
         )
         .mutating()
+        .sends()
         .args(&[
             ArgHint::positional("method").value_name("METHOD"),
+            ArgHint::flag("session").value_name("NAME|anon|none"),
             ArgHint::positional("url")
                 .value_name("URL")
                 .hint(ValueHint::Url),
@@ -195,7 +225,13 @@ impl Command for RequestsSend {
             ArgHint::flag("follow").value_name("N"),
             ArgHint::flag("timeout").value_name("SECS"),
         ])
-        .columns(&["flow", "status", "destination", "request_bytes"])
+        .columns(&[
+            "flow",
+            "status",
+            "destination",
+            "request_bytes",
+            "session_text",
+        ])
         .examples(&[
             Example::new("A GET", "teapot requests send GET https://app.example.test/health"),
             Example::new(
@@ -207,6 +243,10 @@ impl Command for RequestsSend {
                 "A body from a file, one field changed",
                 "teapot requests send POST https://app.example.test/api/items \
                  --body @item.json --set json:qty=2",
+            ),
+            Example::new(
+                "As a session",
+                "teapot requests send GET https://app.example.test/account --session alice",
             ),
             Example::new(
                 "Exact bytes from a file",

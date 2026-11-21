@@ -62,6 +62,14 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "session": {
+            "default": null,
+            "description": "`NAME`: send as that session. `anon`: send with no credentials\n(Cookie, Authorization and every session's extra header names are\nremoved). `none`: no session, the flow as recorded, overriding the\nproject default. Without it the project default (`sessions use`) is\nused, else none. Not with `--as-sent` or `--raw-file` (raw bytes go\nas written).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "set": {
             "default": [],
             "description": "An edit of the request, `LOCATION:PATH=VALUE` (`json:items[0].qty=-1`).\nRepeatable; the locations are listed in the description below.",
@@ -249,9 +257,77 @@ expression: pretty(schema)
           }
         ]
       },
+      "CsrfEditUsed": {
+        "description": "A CSRF token a send replaced: where, by name, never the value.",
+        "properties": {
+          "location": {
+            "description": "`form`, `header`, `json` or `query`.",
+            "type": "string"
+          },
+          "name": {
+            "description": "The name as the request wrote it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "location"
+        ],
+        "type": "object"
+      },
+      "CsrfUsed": {
+        "description": "What CSRF tracking did in a send (bn-1143); null in a result when it did\nnothing. Never a token value.",
+        "properties": {
+          "fetched": {
+            "description": "The source page flow fetched first, if one was.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "learned": {
+            "description": "Tokens learned from the responses.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "note": {
+            "description": "`unknown-source` or `not-refreshed` when a token could not be\nrefreshed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "refreshed": {
+            "description": "Tokens replaced, in order.",
+            "items": {
+              "$ref": "#/$defs/CsrfEditUsed"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "refreshed",
+          "learned"
+        ],
+        "type": "object"
+      },
       "FlowReplayed": {
         "description": "`flows replay`: the replay of a flow (plan 7.3), or with `--dry-run` what\nit would send.",
         "properties": {
+          "csrf": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CsrfUsed"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What CSRF tracking did (bn-1143); null when nothing."
+          },
           "destination": {
             "description": "Where it goes: `scheme://host:port`.",
             "type": "string"
@@ -327,6 +403,10 @@ expression: pretty(schema)
             ],
             "description": "With `--dry-run`, everything the send would check."
           },
+          "session": {
+            "$ref": "#/$defs/SessionUsed",
+            "description": "The session it was sent as and where that choice came from\n(`--session`, the project default, or none)."
+          },
           "status": {
             "description": "The response status of the new flow; null without one.",
             "format": "uint16",
@@ -349,6 +429,17 @@ expression: pretty(schema)
               "integer",
               "null"
             ]
+          },
+          "withheld": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WithheldHeaders"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Header names the session's origin rule kept off the request (never\nvalues); null when nothing was held back."
           }
         },
         "required": [
@@ -357,6 +448,7 @@ expression: pretty(schema)
           "destination",
           "notes",
           "flows",
+          "session",
           "text"
         ],
         "type": "object"
@@ -533,6 +625,67 @@ expression: pretty(schema)
           "time_ms",
           "sent_bytes",
           "tags"
+        ],
+        "type": "object"
+      },
+      "SessionSource": {
+        "description": "Where a sending command's session came from.",
+        "oneOf": [
+          {
+            "const": "flag",
+            "description": "`--session` on this command (`anon` included).",
+            "type": "string"
+          },
+          {
+            "const": "default",
+            "description": "The project default (`sessions use`, `[sessions] default`).",
+            "type": "string"
+          },
+          {
+            "const": "none",
+            "description": "Neither: the request went without a session.",
+            "type": "string"
+          }
+        ]
+      },
+      "SessionUsed": {
+        "description": "The session a send used and why: in every result of a command that\nsends (`session: { name, source }`). Never a value.",
+        "properties": {
+          "name": {
+            "description": "The session's name, `anon` for `--session anon`; null when the\nrequest went with no session.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "$ref": "#/$defs/SessionSource",
+            "description": "Where the choice came from."
+          }
+        },
+        "required": [
+          "source"
+        ],
+        "type": "object"
+      },
+      "WithheldHeaders": {
+        "description": "What the session's origin rule kept off the request: names, never values.",
+        "properties": {
+          "names": {
+            "description": "The header names (and `{{secret}}` carriers) that were left off at\nleast one request of the send.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "description": "Always `session-origin`: the destination is not one of the session's\norigins.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "names",
+          "reason"
         ],
         "type": "object"
       },

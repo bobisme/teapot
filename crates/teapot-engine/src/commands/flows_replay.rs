@@ -60,8 +60,10 @@ use teapot_store::selector::{self, Selector, SelectorError};
 
 use super::flows::{open_reader, query_error, selector_error, shell_word};
 use super::flows_diff::StoreBodies;
+use super::session_flag::{Chosen, choose, csrf_used, withheld_advice, withheld_headers};
 use crate::engine::EngineCtx;
 use crate::replay::{Batch, Hop, Message, Outcome, Send as ReplaySend, SendError};
+use teapot_api::commands::sessions::{SessionSource, SessionUsed};
 
 /// Most bytes of the request text a dry run shows.
 const SHOWN_REQUEST: usize = 64 * 1024;
@@ -674,10 +676,12 @@ fn dry_run(
     built: Built,
     (id, sel): (FlowId, Selector),
     args: &FlowsReplayArgs,
+    chosen: &Chosen,
 ) -> Result<Reply<FlowReplayed>, CommandError> {
     let destination = origin_text(&built.destination);
     let plan = plan(ctx, &built, args)?;
-    let text = plan_text(&destination, &plan);
+    let mut text = plan_text(&destination, &plan);
+    let _ = writeln!(text, "{}", chosen.used.line());
     let fix = plan.would_refuse.as_ref().and_then(|r| r.fix.clone());
     let reply = Reply::new(FlowReplayed {
         id: None,
@@ -693,7 +697,11 @@ fn dry_run(
         ended_by: None,
         plan: Some(plan),
         text,
+        session: chosen.used.clone(),
+        withheld: None,
+        csrf: None,
     });
+    let reply = default_replaces_cookie(reply, request_has_cookie(&built.message), &chosen.used);
     let reply = resolved_advice(reply, sel, id);
     if let Some(fix) = fix {
         return Ok(reply
@@ -720,6 +728,9 @@ fn dry_run(
     }
     if args.times > 1 {
         let _ = write!(again, " --times {}", args.times);
+    }
+    if let Some(session) = &args.session {
+        let _ = write!(again, " --session {}", shell_word(session));
     }
     Ok(reply.next(again))
 }
@@ -771,8 +782,15 @@ async fn replay(
     let (id, flow, sel) = resolve(&reader, &args.flow)?;
     let built = build(&reader, id, &flow, &args)?;
     drop(reader);
+    // bn-2ife: `--session`, else the project default, else none; raw bytes
+    // take no default.
+    let chosen = choose(
+        ctx.sessions.sessions(),
+        args.session.as_deref(),
+        matches!(built.message, Message::Raw(_)),
+    )?;
     if args.dry_run {
-        return dry_run(ctx, built, (id, sel), &args);
+        return dry_run(ctx, built, (id, sel), &args, &chosen);
     }
     let destination = origin_text(&built.destination);
     let cx = Cx::current().ok_or_else(|| {
@@ -786,25 +804,29 @@ async fn replay(
         follow: args.follow,
         ..ReplaySend::replay(built.message, built.destination, Some(id))
     };
-    // bn-wef0: through `SessionSend`, as the project default session (none
-    // until `sessions use`, bn-4rt6); a raw replay goes as written.
-    // bn-2ife: `--session` comes first here.
-    let session = matches!(send.message, Message::Request { .. })
-        .then(|| ctx.sessions.sessions().default_session())
-        .flatten();
-    let request = crate::sessions::SessionRequest::new(send, session);
-    let batch = if args.times > 1 {
+    // bn-wef0: through `SessionSend`; a raw replay goes as written.
+    let had_cookie = request_has_cookie(&send.message);
+    let request = crate::sessions::SessionRequest::new(send, chosen.reference.clone());
+    let (batch, withheld, csrf) = if args.times > 1 {
         ctx.sessions
             .send_times(&cx, request, args.times)
             .await
-            .map(|sent| sent.batch)
+            .map(|sent| (sent.batch, sent.withheld, sent.csrf))
     } else {
-        ctx.sessions.send(&cx, request).await.map(|sent| Batch {
-            sent: vec![sent.replayed],
-            ended_by: None,
+        ctx.sessions.send(&cx, request).await.map(|sent| {
+            (
+                Batch {
+                    sent: vec![sent.replayed],
+                    ended_by: None,
+                },
+                sent.withheld,
+                sent.csrf,
+            )
         })
     }
     .map_err(|e| CommandError::from(&e))?;
+    let withheld = withheld.map(withheld_headers);
+    let csrf = csrf_used(&csrf);
 
     let flows = rows(&batch, id);
     let ended_by = batch
@@ -828,23 +850,67 @@ async fn replay(
         Some(new) if readable => summary(ctx, id, new),
         _ => None,
     };
+    let mut text = sent_text(&flows, diff.as_ref());
+    let _ = writeln!(text, "{}", chosen.used.line());
+    if let Some(w) = &withheld {
+        let _ = writeln!(text, "withheld  {} ({})", w.names.join(", "), w.reason);
+    }
     let reply = Reply::new(FlowReplayed {
         id: new.map(|n| n.0),
         parent: id.0,
         status: first.and_then(|f| f.status),
         length: first.and_then(|f| f.length),
         time_ms: first.map(|f| f.time_ms),
-        text: sent_text(&flows, diff.as_ref()),
+        text,
         diff,
+        session: chosen.used.clone(),
+        withheld: withheld.clone(),
+        csrf,
         dry_run: false,
-        destination,
+        destination: destination.clone(),
         notes: built.notes,
         ended_by: ended_by.map(ToString::to_string),
         plan: None,
         flows,
     });
+    let mut reply = default_replaces_cookie(reply, had_cookie, &chosen.used);
+    if let Some(w) = &withheld {
+        reply = reply.advise(withheld_advice(&chosen.used, w, &destination));
+    }
     let reply = challenge_advice(ctx, &batch, resolved_advice(reply, sel, id));
     Ok(send_advice(reply, ended_by, id))
+}
+
+/// Whether the request carries its own `Cookie` header.
+fn request_has_cookie(message: &Message) -> bool {
+    match message {
+        Message::Request { request, .. } => request.headers.contains(b"cookie"),
+        Message::Raw(_) => false,
+    }
+}
+
+/// The surprise a default causes: the request had its own `Cookie` (the
+/// flow's, as recorded) and the project default session replaces it. One
+/// advice line with the way back.
+fn default_replaces_cookie(
+    reply: Reply<FlowReplayed>,
+    had_cookie: bool,
+    used: &SessionUsed,
+) -> Reply<FlowReplayed> {
+    let parent = reply.value.parent;
+    match (&used.name, used.source) {
+        (Some(name), SessionSource::Default) if had_cookie => reply.advise(
+            Advice::new(
+                AdviceLevel::Warn,
+                "session-default",
+                format!(
+                    "the flow's own Cookie header is replaced: this was sent as session {name} (the project default); `--session none` sends the flow as recorded, `--session anon` sends it with no credentials"
+                ),
+            )
+            .with_command(format!("teapot flows replay {parent} --session none")),
+        ),
+        _ => reply,
+    }
 }
 
 /// bn-175c: on the first challenge from a host (per engine run), say the

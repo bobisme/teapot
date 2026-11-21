@@ -259,11 +259,14 @@ impl SessionName {
     /// [`SessionError::BadName`] for a reserved or malformed name.
     pub fn new(name: &str) -> Result<Self, SessionError> {
         check_name("session", name)?;
-        if name.eq_ignore_ascii_case(ANON) || name.eq_ignore_ascii_case("default") {
+        if name.eq_ignore_ascii_case(ANON)
+            || name.eq_ignore_ascii_case("none")
+            || name.eq_ignore_ascii_case("default")
+        {
             return Err(SessionError::BadName {
                 what: "session",
                 name: cut(name),
-                why: "`anon` and `default` are reserved",
+                why: "`anon`, `none` and `default` are reserved",
             });
         }
         Ok(Self(name.to_owned()))
