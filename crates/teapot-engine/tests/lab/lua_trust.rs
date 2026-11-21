@@ -34,7 +34,7 @@ use teapot_store::config::lua::LuaConfig;
 /// Only a hang guard (WORKER rule 11).
 const HANG_GUARD: Duration = Duration::from_secs(30);
 
-fn on_runtime<T>(scenario: impl AsyncFnOnce(&Cx) -> T) -> T {
+pub fn on_runtime<T>(scenario: impl AsyncFnOnce(&Cx) -> T) -> T {
     let rt = RuntimeBuilder::new()
         .worker_threads(2)
         .build()
@@ -45,7 +45,7 @@ fn on_runtime<T>(scenario: impl AsyncFnOnce(&Cx) -> T) -> T {
     })
 }
 
-fn host() -> Lua {
+pub fn host() -> Lua {
     Lua::start(&LuaConfig {
         hook_deadline: HANG_GUARD,
         ..LuaConfig::default()
@@ -53,14 +53,14 @@ fn host() -> Lua {
 }
 
 /// A user's config and state directories and one project, in a temp dir.
-struct World {
+pub struct World {
     tmp: tempfile::TempDir,
     user: PathBuf,
     state: PathBuf,
 }
 
 impl World {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
         let user = tmp.path().join("config/teapot/scripts");
         std::fs::create_dir_all(&user).expect("user");
@@ -69,21 +69,21 @@ impl World {
     }
 
     /// The scripts directory of the project at `rel`, created.
-    fn project(&self, rel: &str) -> PathBuf {
+    pub fn project(&self, rel: &str) -> PathBuf {
         let dir = self.tmp.path().join(rel).join(".teapot/scripts");
         std::fs::create_dir_all(&dir).expect("project");
         dir
     }
 
-    fn marker(&self, name: &str) -> PathBuf {
+    pub fn marker(&self, name: &str) -> PathBuf {
         self.tmp.path().join(format!("{name}.ran"))
     }
 
-    fn trust(&self, project_id: &str, scripts: &Path) -> ScriptTrust {
+    pub fn trust(&self, project_id: &str, scripts: &Path) -> ScriptTrust {
         ScriptTrust::new(ApprovalStore::new(&self.state), project_id, scripts)
     }
 
-    fn dirs(&self, project: &Path) -> ScriptDirs {
+    pub fn dirs(&self, project: &Path) -> ScriptDirs {
         ScriptDirs {
             user: Some(self.user.clone()),
             project: Some(project.to_owned()),
@@ -91,7 +91,7 @@ impl World {
     }
 }
 
-fn write(dir: &Path, name: &str, text: &str) {
+pub fn write(dir: &Path, name: &str, text: &str) {
     std::fs::write(dir.join(format!("{name}.lua")), text).expect("write");
 }
 
@@ -140,7 +140,7 @@ async fn trace(w: &World, lua: &Lua, cx: &Cx) -> String {
     std::fs::read_to_string(&file).unwrap_or_default()
 }
 
-fn status<'a>(set: &'a ScriptSet, name: &str, source: Source) -> &'a ScriptStatus {
+pub fn status<'a>(set: &'a ScriptSet, name: &str, source: Source) -> &'a ScriptStatus {
     &set.scripts
         .iter()
         .find(|e| e.id.name == name && e.id.source == source)
@@ -148,7 +148,7 @@ fn status<'a>(set: &'a ScriptSet, name: &str, source: Source) -> &'a ScriptStatu
         .status
 }
 
-fn running(set: &ScriptSet) -> Vec<String> {
+pub fn running(set: &ScriptSet) -> Vec<String> {
     set.running
         .iter()
         .map(|id| format!("{}:{}", id.source, id.name))
@@ -156,7 +156,7 @@ fn running(set: &ScriptSet) -> Vec<String> {
 }
 
 /// The project script `name` as discovery reads it now.
-fn read(project: &Path, name: &str) -> ScriptFile {
+pub fn read(project: &Path, name: &str) -> ScriptFile {
     teapot_lua::loader::discover(&teapot_lua::loader::Places {
         bundled: &[],
         user: None,
@@ -168,7 +168,7 @@ fn read(project: &Path, name: &str) -> ScriptFile {
     .unwrap_or_else(|| panic!("{name} not found"))
 }
 
-const UNTRUSTED: ScriptStatus = ScriptStatus::Untrusted {
+pub const UNTRUSTED: ScriptStatus = ScriptStatus::Untrusted {
     changed: false,
     would_override: None,
 };

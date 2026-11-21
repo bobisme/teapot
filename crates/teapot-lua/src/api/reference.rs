@@ -57,12 +57,6 @@ pub const REFERENCE: &[ApiEntry] = &[
         signature: "t.findings",
         summary: "findings",
     },
-    ApiEntry {
-        name: "t.sessions",
-        availability: Availability::Later("M4"),
-        signature: "t.sessions",
-        summary: "sessions",
-    },
     // M3 (notes/m3-layout.md): each bone adds its entries under its own slot.
     // bn-1px3: flow, flow.request, flow.response (read).
     crate::flow::read::entry(
@@ -515,8 +509,8 @@ pub const REFERENCE: &[ApiEntry] = &[
     ApiEntry {
         name: "t.http.send",
         availability: Availability::CheckOnly,
-        signature: "local response, id = t.http.send{method, url, headers, body, follow, timeout}",
-        summary: "Sends a request through teapot's replay client (origin `script`; scope, pass, window, stop; one request unit per request and per redirect hop) and waits for it inside a command: returns the response object and the new flow's id. A refusal or a send cut short raises {code, reason, message, fix}; in a hook it raises an error.",
+        signature: "local response, id, sent = t.http.send{method, url, headers, body, follow, timeout, session}",
+        summary: "Sends a request through teapot's replay client (origin `script`; scope, pass, window, stop; one request unit per request and per redirect hop) and waits for it inside a command: returns the response object and the new flow's id. `session = \"<name>\"` sends as a session exactly as `teapot requests send --session` does (its cookies by cookie matching, its extra headers only to its origins on every hop; the flow's session is that session; an unknown or paused session raises session-unknown or session-paused); `session = \"anon\"` sends no Cookie, no Authorization and none of any session's headers. With a session the third value is {session = name, withheld = {header names the origin rule left off}}, else nil. A script cannot set a session's cookies or headers. A refusal or a send cut short raises {code, reason, message, fix}; in a hook it raises an error.",
     },
     // bn-3adi: t.http.send_all.
     ApiEntry {
@@ -684,7 +678,9 @@ pub const REFERENCE: &[ApiEntry] = &[
     },
     // M4 (notes/m4-layout.md): each bone adds its rows directly under its own slot.
     // bn-1vwh: t.sessions (and the M3 "later" row of t.sessions above goes).
-
+    crate::api::sessions::REFERENCE[0],
+    crate::api::sessions::REFERENCE[1],
+    crate::api::sessions::REFERENCE[2],
     // bn-1jao: t.challenge.signature.
     crate::api::challenge::REFERENCE,
 ];

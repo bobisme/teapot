@@ -37,7 +37,9 @@ use std::time::Duration;
 use serde_json::Value;
 use teapot_core::flow::ConnectionFacts;
 use teapot_core::names::canonical::canonicalize_authority;
-use teapot_lua::access::{EngineAccess, LogLevel, ScopeView, ScriptLog, ScriptStore, StoreError};
+use teapot_lua::access::{
+    EngineAccess, LogLevel, ScopeView, ScriptLog, ScriptStore, SessionView, StoreError,
+};
 use teapot_lua::api::store::{SCRIPT_MAX, VALUE_MAX, check_key, entry_size};
 use teapot_store::budget::CaptureHandle;
 use teapot_store::script_store::{Change, Row};
@@ -114,9 +116,17 @@ pub struct Access {
     store: Arc<KvStore>,
     scope: Arc<ScopeAccess>,
     log: Arc<LogAccess>,
+    // bn-1vwh: the sessions a hook reads (`ops/sessions.rs`), bound in `attach`.
+    sessions: Arc<super::ops::sessions::SessionsAccess>,
 }
 
 impl Access {
+    /// The sessions `t.sessions` reads in a hook; bound by [`super::Lua::attach`].
+    #[must_use]
+    pub const fn sessions(&self) -> &Arc<super::ops::sessions::SessionsAccess> {
+        &self.sessions
+    }
+
     /// Services with nothing bound: an empty store kept in memory only, an
     /// empty scope, and a log with no rate limit, until [`Self::bind`].
     #[must_use]
@@ -136,6 +146,8 @@ impl Access {
             store: Arc::clone(&self.store) as Arc<dyn ScriptStore>,
             scope: Arc::clone(&self.scope) as Arc<dyn ScopeView>,
             log: Arc::clone(&self.log) as Arc<dyn ScriptLog>,
+            // bn-1vwh: what a hook reads of the sessions (no values).
+            sessions: Some(Arc::clone(&self.sessions) as Arc<dyn SessionView>),
         }
     }
 

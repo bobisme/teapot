@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use mlua::Lua;
 use serde_json::Value;
+use teapot_core::session::Secret;
 
 /// Why a `t.store` write was refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -112,6 +113,75 @@ pub trait ScriptLog: Send + Sync {
     fn log(&self, script: &str, level: LogLevel, message: &[u8]);
 }
 
+/// One cookie of a session as a script sees it (bn-1vwh): its identity, never
+/// its value unless the check state asked for values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CookieInfo {
+    /// The cookie's name.
+    pub name: String,
+    /// The domain it belongs to.
+    pub domain: String,
+    /// Its path.
+    pub path: String,
+    /// Sent only to exactly `domain`.
+    pub host_only: bool,
+    /// Sent only to secure origins.
+    pub secure: bool,
+    /// `HttpOnly`.
+    pub http_only: bool,
+    /// When it expires, in Unix seconds; `None` for a session cookie.
+    pub expires: Option<i64>,
+    /// The value, only in the check state with `values = true`. A
+    /// [`Secret`]: its `Debug` prints nothing of it.
+    pub value: Option<Secret>,
+}
+
+/// A named credential of a session (an extra header or a secret) as a script
+/// sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedInfo {
+    /// The header or secret name.
+    pub name: String,
+    /// The value, only in the check state with `values = true`.
+    pub value: Option<Secret>,
+}
+
+/// A session as `t.sessions.list()` and `t.sessions.get` give it (bn-1vwh).
+///
+/// Names, state and origins; cookie, header and secret NAMES. A value is in
+/// it only when the check state asked for values (and then every value is a
+/// [`Secret`], so a `Debug` of this prints none).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionInfo {
+    /// The session's name.
+    pub name: String,
+    /// `active` or `paused`.
+    pub state: String,
+    /// Why it is paused, in words (no secret value).
+    pub reason: Option<String>,
+    /// The flows that showed it, when paused.
+    pub evidence: Vec<u64>,
+    /// Where the headers and secrets may go (the origin rule), as text.
+    pub origins: Vec<String>,
+    /// The cookies in the jar.
+    pub cookies: Vec<CookieInfo>,
+    /// The extra headers.
+    pub headers: Vec<NamedInfo>,
+    /// The credential secrets; `None` where the names are not known
+    /// without waiting (the hook state).
+    pub secrets: Option<Vec<NamedInfo>>,
+}
+
+/// What `t.sessions` reads without waiting: the sessions in memory, in
+/// either state (bn-1vwh). Never a value. The engine implements it over its
+/// session registry.
+pub trait SessionView: Send + Sync {
+    /// Every session, sorted by name.
+    fn list(&self) -> Vec<SessionInfo>;
+    /// One session by name.
+    fn get(&self, name: &str) -> Option<SessionInfo>;
+}
+
 /// What both states are given at start: the engine's services.
 #[derive(Clone)]
 pub struct EngineAccess {
@@ -121,6 +191,10 @@ pub struct EngineAccess {
     pub scope: Arc<dyn ScopeView>,
     /// `t.log` (bn-1gbx).
     pub log: Arc<dyn ScriptLog>,
+    /// `t.sessions` in a hook, and the names it reads (bn-1vwh); `None`
+    /// where there is no engine (`scripts check`, unit tests): the list is
+    /// empty.
+    pub sessions: Option<Arc<dyn SessionView>>,
 }
 
 impl fmt::Debug for EngineAccess {

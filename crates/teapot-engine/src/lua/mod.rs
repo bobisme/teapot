@@ -113,7 +113,9 @@ pub struct Lua {
     refusals: Arc<refusals::Refusals>,
     // M4 (notes/m4-layout.md): one field per bone, under its own slot.
     // bn-1vwh: what `t.sessions` reads (bound in `attach`, beside `t.store`).
-
+    /// Reads of session VALUES by scripts, counted before each is given
+    /// (`ops/sessions.rs`; each is also an audit row).
+    session_value_reads: std::sync::atomic::AtomicU64,
     // bn-1jao: the loaded scripts' challenge signatures, for the matcher.
     /// What rebuilds the challenge matcher after each change of the script
     /// set; bound once at start-up (`bind_challenges`, `loader.rs`).
@@ -197,6 +199,8 @@ impl Lua {
             refusals: Arc::default(),
             // bn-1jao: bound after the registry (`bind_challenges`).
             challenge_signatures: std::sync::OnceLock::new(),
+            // bn-1vwh.
+            session_value_reads: std::sync::atomic::AtomicU64::new(0),
         };
         // bn-240q: watch both states from now on.
         lua.watch_states();
@@ -339,11 +343,30 @@ impl Lua {
             rows: stored_values(&engine.project),
             persist: Arc::new(access::WriterPersist(engine.capture.clone())),
         });
+        // bn-1vwh: what a hook reads of `t.sessions` (names, no values).
+        self.access
+            .sessions()
+            .bind(engine.sessions.sessions().clone(), engine.clock.clone());
         // bn-2o5i: project scripts are judged by the engine's approval
         // store from the first load on; the trust watcher starts.
         self.attach_trust(engine);
         // bn-240q: stuck states are replaced on the engine's runtime.
         self.spawn_recovery(engine);
+    }
+
+    /// Reads of session values by scripts so far (bn-1vwh): one per
+    /// `t.sessions.get(name, {values = true})` that gave values, each with
+    /// an audit row.
+    #[must_use]
+    pub fn session_value_reads(&self) -> u64 {
+        self.session_value_reads
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Counts one read of session values (bn-1vwh).
+    pub(crate) fn count_session_value_read(&self) {
+        self.session_value_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The services both states are given (bn-1gbx): tests read the store.

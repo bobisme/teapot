@@ -28,6 +28,7 @@ use std::time::Duration;
 use serde_json::Value;
 use teapot_core::flow::FlowId;
 
+use crate::access::SessionInfo;
 use crate::error::ScriptError;
 use crate::handoff::{FlowSnapshot, OpId};
 
@@ -196,6 +197,56 @@ pub enum OpRequest {
     /// Waits on the engine's clock and returns nothing: the fake op of the
     /// scheduler's tests (bn-1qnr), never reachable from a script.
     Sleep(Duration),
+    /// `t.sessions.list`, `get` and `check` in the check state (bn-1vwh).
+    Sessions(SessionsOp),
+}
+
+/// The three `t.sessions` operations of the check state (bn-1vwh).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SessionsOp {
+    /// `t.sessions.list()`: every session, names only (secret names read
+    /// from the project).
+    List,
+    /// `t.sessions.get(name, {values = bool})`.
+    Get {
+        /// The session.
+        name: String,
+        /// `values = true`: the cookie, header and secret values come back
+        /// (counted and audited by the engine).
+        values: bool,
+        /// The calling script ([`crate::check::current_script`]), for the
+        /// audit row of a values read.
+        script: Option<String>,
+    },
+    /// `t.sessions.check(name)`: the logged-out probe (bn-2pcb).
+    Check {
+        /// The session.
+        name: String,
+    },
+}
+
+/// What `t.sessions.check` found (bn-1vwh; the probe is bn-2pcb's).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionCheck {
+    /// `logged-in`, `logged-out` or `unknown`.
+    pub verdict: String,
+    /// For people: why, in words (never a credential value).
+    pub message: String,
+    /// The flow of the probe, when one was sent.
+    pub flow: Option<FlowId>,
+}
+
+/// A flow `t.http.send` sent as a session, with what the session did to it
+/// (bn-1vwh).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SentFlow {
+    /// The last hop's flow, as for a send with no session.
+    pub flow: FlowSnapshot,
+    /// The session it was sent as (`anon` for the pseudo-session).
+    pub session: String,
+    /// The header names the origin rule left off (names only, no values).
+    pub withheld: Vec<String>,
 }
 
 /// The fields of `t.http.send{method, url, headers, body, follow, timeout}`.
@@ -217,6 +268,9 @@ pub struct HttpSend {
     /// The script that sent it ([`crate::check::current_script`]): the
     /// flow is tagged `script:<name>` (bn-33ca).
     pub script: Option<String>,
+    /// `session = "<name>"` (or `"anon"`): sent through the session
+    /// (bn-1vwh); `None` sends the request as built.
+    pub session: Option<String>,
 }
 
 impl HttpSend {
@@ -266,6 +320,16 @@ pub enum OpValue {
     /// One outcome per request of a batch, in request order
     /// ([`OpRequest::HttpSendAll`]): a failed entry never fails the batch.
     Batch(Vec<OpResult>),
+    /// `t.http.send{session = ...}`: the flow, the session it was sent as
+    /// and what the origin rule withheld (bn-1vwh).
+    Sent(Box<SentFlow>),
+    /// `t.sessions.list()` (bn-1vwh).
+    SessionList(Vec<SessionInfo>),
+    /// `t.sessions.get(name)`: `None` when there is no such session
+    /// (bn-1vwh).
+    Session(Option<Box<SessionInfo>>),
+    /// `t.sessions.check(name)` (bn-1vwh).
+    SessionCheck(SessionCheck),
 }
 
 /// Why an operation failed. Raised in Lua as a table with these fields

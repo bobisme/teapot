@@ -20,7 +20,8 @@ use std::fmt;
 pub const NOT_IN_HOOK: &str = "$api is not available in hooks: a hook may not wait (it would stop every connection); call it from a command, or keep state in t.store";
 
 /// The text an API of a later milestone raises (`t.check`, `t.lead`,
-/// `t.findings`: M5; `t.sessions`: M4). Lead decision, bn-3pqx.
+/// `t.findings`: M5; `t.sessions` was here until M4, bn-1vwh). Lead
+/// decision, bn-3pqx.
 pub const NOT_AVAILABLE: &str = "$api is not available in this version of teapot";
 
 /// The text a yielding call raises outside a coroutine, for example at a
@@ -55,6 +56,15 @@ pub fn body_not_read(api: &str, response: bool) -> String {
 #[must_use]
 pub fn not_in_hook(api: &str) -> String {
     NOT_IN_HOOK.replace("$api", api)
+}
+
+/// The text `t.sessions.get(name, {values = true})` raises in a hook (bn-1vwh).
+///
+/// A hook sees session names and states only; values are read from a
+/// command, where the engine counts and audits each read.
+#[must_use]
+pub fn values_in_hook() -> String {
+    "t.sessions.get: values = true is not available in hooks: a hook sees session names and states only; read values from a command (t.command), where the engine counts and audits the read".to_owned()
 }
 
 /// [`NOT_AVAILABLE`] for `api` (`"t.check"`).

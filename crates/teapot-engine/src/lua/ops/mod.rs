@@ -58,9 +58,10 @@ pub async fn run(cx: &Cx, engine: Option<&EngineCtx>, job: JobId, request: OpReq
         OpRequest::HttpSend(send) => match engine {
             Some(engine) => {
                 // bn-17me: a refused send is recorded (`refusals.rs`).
-                let result = http::send_recorded(
+                // bn-1vwh: through `ctx.sessions`, as a CLI send is.
+                let result = http::send_with_sessions_recorded(
                     cx,
-                    &engine.replay,
+                    &engine.sessions,
                     &engine.clock,
                     job,
                     send,
@@ -77,9 +78,9 @@ pub async fn run(cx: &Cx, engine: Option<&EngineCtx>, job: JobId, request: OpReq
         // bn-3adi: `OpRequest::HttpSendAll` (`http.rs`).
         OpRequest::HttpSendAll(batch) => match engine {
             Some(engine) => {
-                let result = http::send_all_recorded(
+                let result = http::send_all_with_sessions_recorded(
                     cx,
-                    &engine.replay,
+                    &engine.sessions,
                     &engine.clock,
                     job,
                     batch,
@@ -103,7 +104,8 @@ pub async fn run(cx: &Cx, engine: Option<&EngineCtx>, job: JobId, request: OpReq
             flows::run(cx, engine, request).await
         }
         // M4 (notes/m4-layout.md): one arm per bone, under its own slot.
-        // bn-1vwh: `t.sessions.check` (`sessions.rs`).
+        // bn-1vwh: `t.sessions.list`, `get`, `check` (`sessions.rs`).
+        OpRequest::Sessions(op) => sessions::run(engine, op).await,
         other => Err(OpError {
             code: 1,
             reason: "not-available".to_owned(),
@@ -141,6 +143,7 @@ const fn name(request: &OpRequest) -> &'static str {
         OpRequest::Cmd { .. } => "t.cmd",
         OpRequest::FlowsList { .. } => "t.flows.list",
         OpRequest::FlowsGet { .. } => "t.flows.get",
+        OpRequest::Sessions(_) => "t.sessions",
         OpRequest::Sleep(_) => "sleep",
         _ => "operation",
     }

@@ -78,6 +78,7 @@ fn state(role: Role, fake: &Arc<Fake>) -> Lua {
             store: Arc::clone(fake) as Arc<dyn ScriptStore>,
             scope: Arc::clone(fake) as Arc<dyn ScopeView>,
             log: Arc::clone(fake) as Arc<dyn ScriptLog>,
+            sessions: None,
         },
     );
     lua

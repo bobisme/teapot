@@ -9,8 +9,10 @@
 //!
 //! In the hook state a waiting call (`t.http.send`, `t.cmd`, `t.flows`)
 //! raises [`crate::error::NOT_IN_HOOK`]. The APIs of later milestones
-//! (`t.check`, `t.lead`, `t.findings`: M5; `t.sessions`: M4) exist in M3
-//! only to raise [`crate::error::NOT_AVAILABLE`] (lead decision, bn-3pqx).
+//! (`t.check`, `t.lead`, `t.findings`: M5) exist only to raise
+//! [`crate::error::NOT_AVAILABLE`] (lead decision, bn-3pqx). `t.sessions`
+//! (M4, bn-1vwh) is real: `list` and `get` in both states (no values in a
+//! hook), `check` and `get` with values in the check state.
 //!
 //! Owner: bn-3pqx (this file, `reference.rs`'s type). The fields: see the
 //! slots.
@@ -61,7 +63,7 @@ impl Role {
 
 /// The APIs of later milestones: each raises [`crate::error::NOT_AVAILABLE`]
 /// when indexed or called.
-pub const NOT_YET: &[&str] = &["check", "lead", "findings", "sessions"];
+pub const NOT_YET: &[&str] = &["check", "lead", "findings"];
 
 /// Builds `t` for one state.
 ///
@@ -92,7 +94,8 @@ pub fn module(lua: &Lua, role: Role) -> mlua::Result<Table> {
     // bn-4z0j: t.util.
     util::install(lua, &t)?;
     // M4 (notes/m4-layout.md): one call per bone, under its own slot.
-    // bn-1vwh: t.sessions (and drop "sessions" from NOT_YET).
+    // bn-1vwh: t.sessions (list, get: both states; check: check state).
+    sessions::install(lua, &t, role)?;
 
     // bn-1jao: t.challenge.signature (data only).
     challenge::install(lua, &t, role)?;
@@ -105,7 +108,9 @@ pub fn module(lua: &Lua, role: Role) -> mlua::Result<Table> {
 /// `t.flows.list` and `t.flows.get` (they wait, as in the check state),
 /// `t.scope.contains` and `t.scope.list`, `t.util`, and the not-yet tables.
 /// Nothing that sends, writes, trusts, widens or registers: no `t.on`,
-/// `t.command`, `t.cmd`, `t.http`, `t.store` or `t.log`.
+/// `t.command`, `t.cmd`, `t.http`, `t.store` or `t.log`; and no
+/// `t.sessions` (bn-1vwh: credentials are not read from a locked engine's
+/// eval).
 ///
 /// # Errors
 ///

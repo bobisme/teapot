@@ -734,8 +734,9 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         // bn-1143: the session's turn and the CSRF source fetch, when the
         // request carries a token (`csrf.rs`). A refusal below drops the
         // turn with the error.
-        let before = csrf::before(self, cx, &request).await;
-        let mut prepared = self.prepare_plain(cx, request).await?;
+        // Boxed: clippy large_futures (callers embed this future in theirs).
+        let before = Box::pin(csrf::before(self, cx, &request)).await;
+        let mut prepared = Box::pin(self.prepare_plain(cx, request)).await?;
         prepared.csrf = before;
         Ok(prepared)
     }
@@ -769,8 +770,9 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         cx: &Cx,
         request: SessionRequest,
     ) -> Result<SessionSent, SessionSendError> {
-        let prepared = self.prepare_plain(cx, request).await?;
-        self.send_prepared(cx, prepared).await
+        // Boxed: clippy large_futures (callers embed this future in theirs).
+        let prepared = Box::pin(self.prepare_plain(cx, request)).await?;
+        Box::pin(self.send_prepared(cx, prepared)).await
     }
 
     /// Step two: writes a prepared send and follows its redirects (each hop
@@ -794,7 +796,8 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             csrf,
         } = prepared;
         let job = ready.send().job;
-        let replayed = self.replay.send_ready(cx, ready).await?;
+        // Boxed: clippy large_futures (callers embed this future in theirs).
+        let replayed = Box::pin(self.replay.send_ready(cx, ready)).await?;
         let report = csrf.report(applied.as_ref().map(|a| &a.csrf));
         // bn-1143: the turn ends once every hop was read.
         drop(csrf);
@@ -818,8 +821,10 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         cx: &Cx,
         request: SessionRequest,
     ) -> Result<SessionSent, SessionSendError> {
-        let prepared = self.prepare(cx, request).await?;
-        self.send_prepared(cx, prepared).await
+        // Boxed: clippy large_futures; callers embed this future in theirs,
+        // and one allocation per send is nothing next to a network request.
+        let prepared = Box::pin(self.prepare(cx, request)).await?;
+        Box::pin(self.send_prepared(cx, prepared)).await
     }
 
     /// `--times N` (`ReplayClient::send_times`): the window checked once for
@@ -836,14 +841,15 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         times: u32,
     ) -> Result<SessionBatch, SessionSendError> {
         // bn-1143: one turn and at most one source fetch for the batch.
-        let before = csrf::before(self, cx, &request).await;
+        // Boxed: clippy large_futures (callers embed this future in theirs).
+        let before = Box::pin(csrf::before(self, cx, &request)).await;
         let Attached {
             send,
             applied,
             session,
             ..
         } = self.attach(request)?;
-        let batch = self.replay.send_times(cx, &send, times).await?;
+        let batch = Box::pin(self.replay.send_times(cx, &send, times)).await?;
         let report = before.report(applied.as_ref().map(|a| &a.csrf));
         drop(before);
         Ok(SessionBatch {

@@ -133,6 +133,14 @@ impl SessionHost for EngineCtx {
         self.clock.clone()
     }
 
+    /// bn-1vwh: the running engine rereads the session the command wrote
+    /// (`Sessions::invalidate`), so the next send, `t.sessions.get` and
+    /// hook see it. Without this a session created while the engine runs was
+    /// unknown to it until the next start.
+    fn changed(&self, session: Option<&SessionName>) {
+        self.sessions.sessions().invalidate(session);
+    }
+
     fn write<R: Send + 'static>(
         &self,
         job: impl FnOnce(&mut Connection) -> R + Send + 'static,
