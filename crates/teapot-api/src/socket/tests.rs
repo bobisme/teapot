@@ -751,22 +751,22 @@ fn idle_and_connection_limits() {
     assert!(raw.recv().is_none());
     drop(raw);
 
+    // bn-1upi: a client that reconnects as soon as it sees the close is
+    // served at once: the server gives the place back before it closes the
+    // socket (`serve_connection`). With one place, both connections below
+    // would be refused `too-many-connections` otherwise; no wait, no retry.
     // A connection that never says hello is closed too.
     let mut silent = Raw::open(f.paths.socket());
     assert_eq!(error_reason(silent.recv()), reason::IDLE_TIMEOUT);
+    assert!(silent.recv().is_none());
     drop(silent);
 
     // One connection at a time: the second is refused while the first lives.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut first = loop {
-        // Wait for the closed connections' places to be given back.
-        let mut raw = Raw::open(f.paths.socket());
-        match raw.hello() {
-            ServerFrame::Welcome(_) => break raw,
-            _ => assert!(Instant::now() < deadline, "slot never freed"),
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
+    let mut first = Raw::open(f.paths.socket());
+    assert!(
+        matches!(first.hello(), ServerFrame::Welcome(_)),
+        "the closed connections' places were given back before they closed"
+    );
     let mut second = Raw::open(f.paths.socket());
     assert_eq!(error_reason(second.recv()), reason::TOO_MANY_CONNECTIONS);
     first.request(1, "test.echo", json!({"text": "x"}), Confirmation::None);
@@ -884,6 +884,34 @@ fn lock_probe(
     }
 }
 
+/// The Unix sockets bound to `path` (`/proc/net/unix`: flags `00010000`
+/// is a listening socket) and, for each, whether a descriptor of this
+/// process refers to it. For a failure message only.
+fn listeners_on(path: &Path) -> String {
+    let want = path.to_string_lossy();
+    let table = std::fs::read_to_string("/proc/net/unix").unwrap_or_default();
+    let ours: Vec<String> = std::fs::read_dir("/proc/self/fd").map_or_else(
+        |_| Vec::new(),
+        |dir| {
+            dir.flatten()
+                .filter_map(|e| std::fs::read_link(e.path()).ok())
+                .map(|l| l.to_string_lossy().into_owned())
+                .collect()
+        },
+    );
+    let found: Vec<String> = table
+        .lines()
+        .filter(|l| l.ends_with(want.as_ref()))
+        .map(|l| {
+            let fields: Vec<&str> = l.split_whitespace().collect();
+            let (flags, inode) = (fields.get(3), fields.get(6));
+            let held = inode.is_some_and(|i| ours.iter().any(|o| *o == format!("socket:[{i}]")));
+            format!("flags {flags:?} inode {inode:?} held by this process: {held}")
+        })
+        .collect();
+    format!("sockets bound to the path: {found:?}")
+}
+
 #[test]
 fn stale_socket_is_replaced_only_under_the_lock() {
     let f = fixture(PROJECT);
@@ -911,12 +939,21 @@ fn stale_socket_is_replaced_only_under_the_lock() {
     assert!(f.paths.socket().exists());
 
     // The next engine takes the lock, then replaces the socket.
+    //
+    // bn-1upi: this bind failed once with `AlreadyServed` (a whole-suite run
+    // on a machine at load 40 to 100) and never in 160 runs of this test
+    // alone at 8 copies on one CPU. `AlreadyServed` means a `connect` to the
+    // path succeeded, which the kernel allows only while a listening socket
+    // is bound to that inode: the listener dropped above was still open
+    // somewhere. Nothing in this crate's tests forks or duplicates a
+    // descriptor, so the cause is not known; if it fails again, the message
+    // says which socket listened on the path and whether this process held it.
     let lock = EngineLock::acquire(&lock_path, "fresh").expect("lock");
     let server = ControlServer::bind(
         &f.paths,
         EngineIdentity::this_process(key(PROJECT), "fresh"),
     )
-    .expect("bind");
+    .unwrap_or_else(|e| panic!("bind: {e}; {}", listeners_on(f.paths.socket())));
     assert!(server.replaced_stale());
     let engine = Engine::serve(server, "fresh", ServerConfig::default());
     let found = discover(

@@ -72,7 +72,7 @@ use std::time::Duration;
 use asupersync::Cx;
 use asupersync::cx::ChildRegionSpec;
 use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
-use asupersync::net::unix::{UnixListener, UnixStream};
+use asupersync::net::unix::{OwnedReadHalf, OwnedWriteHalf, UnixListener, UnixStream};
 use asupersync::signal::{ShutdownController, ShutdownReceiver};
 use asupersync::sync::Notify;
 use asupersync::types::CancelReason;
@@ -392,8 +392,7 @@ impl ControlServer {
             let conn = shared.next_conn.fetch_add(1, Ordering::Relaxed);
             let shared = Arc::clone(&shared);
             let spawned = region.cx().spawn(move |ccx| async move {
-                let _slot = slot;
-                Box::pin(serve_connection(&ccx, stream, &shared, conn, pid)).await;
+                Box::pin(serve_connection(&ccx, stream, slot, &shared, conn, pid)).await;
             });
             if spawned.is_err() {
                 break Ok(());
@@ -643,9 +642,20 @@ where
     Some(hello)
 }
 
+/// Serves one accepted connection, holding its place among the
+/// `max_connections`.
+///
+/// bn-1upi: the place is given back *before* the socket closes. A client
+/// sees the close (end of stream after an `idle-timeout` frame, say) only
+/// once the socket's last descriptor is closed, so a client that reconnects
+/// as soon as it sees the close is never refused `too-many-connections` for
+/// the connection that just ended. Before, the place was given back after
+/// the stream was dropped, and a connection task descheduled between the two
+/// (a loaded machine) refused that reconnect.
 async fn serve_connection<C: Send + Sync + 'static>(
     cx: &Cx,
     stream: UnixStream,
+    slot: Slot,
     shared: &Shared<C>,
     conn_no: u64,
     peer_pid: u32,
@@ -658,8 +668,22 @@ async fn serve_connection<C: Send + Sync + 'static>(
         scratch: vec![0u8; READ_CHUNK],
         stopping: shared.stopping.subscribe(),
     };
+    Box::pin(serve_conn(cx, &mut conn, shared, conn_no, peer_pid)).await;
+    drop(slot);
+    drop(conn);
+}
+
+/// The handshake, then requests until the connection ends. Leaves closing
+/// the socket to the caller ([`serve_connection`]).
+async fn serve_conn<C: Send + Sync + 'static>(
+    cx: &Cx,
+    conn: &mut Conn<OwnedReadHalf, OwnedWriteHalf>,
+    shared: &Shared<C>,
+    conn_no: u64,
+    peer_pid: u32,
+) {
     let config = &shared.config;
-    let Some(hello) = handshake(cx, &mut conn, shared).await else {
+    let Some(hello) = handshake(cx, conn, shared).await else {
         return;
     };
     let client = Client {
@@ -667,26 +691,26 @@ async fn serve_connection<C: Send + Sync + 'static>(
         id: Some(format!("socket-{conn_no}-pid-{peer_pid}")),
     };
     let Conn {
-        mut rd,
-        mut wr,
-        mut decoder,
-        mut scratch,
-        mut stopping,
+        rd,
+        wr,
+        decoder,
+        scratch,
+        stopping,
     } = conn;
 
     loop {
         let frame = match read_frame(
             cx,
-            (&mut rd, &mut stopping),
-            &mut decoder,
-            &mut scratch,
+            (&mut *rd, &mut *stopping),
+            decoder,
+            scratch,
             config.idle_timeout,
         )
         .await
         {
             Ok(frame) => frame,
             Err(end) => {
-                close_with(cx, &mut wr, config, None, end).await;
+                close_with(cx, wr, config, None, end).await;
                 return;
             }
         };
@@ -697,11 +721,11 @@ async fn serve_connection<C: Send + Sync + 'static>(
                     reason::HANDSHAKE_EXPECTED,
                     "a hello may be sent only once, as the first frame",
                 );
-                send_error(cx, &mut wr, config, None, &error).await;
+                send_error(cx, wr, config, None, &error).await;
                 return;
             }
             Err(e) => {
-                send_error(cx, &mut wr, config, None, &e.to_command_error()).await;
+                send_error(cx, wr, config, None, &e.to_command_error()).await;
                 return;
             }
         };
@@ -722,9 +746,9 @@ async fn serve_connection<C: Send + Sync + 'static>(
         .confirmed(confirmation);
         match run_request(
             cx,
-            (&mut rd, &mut wr),
-            &mut decoder,
-            &mut scratch,
+            (&mut *rd, &mut *wr),
+            decoder,
+            scratch,
             shared,
             id,
             &request,
@@ -734,7 +758,7 @@ async fn serve_connection<C: Send + Sync + 'static>(
             RunEnd::Finished => {}
             RunEnd::Gone => return,
             RunEnd::Frame(e) => {
-                send_error(cx, &mut wr, config, Some(id), &e.to_command_error()).await;
+                send_error(cx, wr, config, Some(id), &e.to_command_error()).await;
                 return;
             }
         }

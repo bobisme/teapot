@@ -255,6 +255,24 @@ fn a_sigkill_at_any_moment_of_capture_loses_nothing_committed() {
 /// one: before the temporary files are synced, before they are renamed,
 /// before the directories are synced, before the blob rows, and with every
 /// row inserted but no `COMMIT`.
+///
+/// bn-1upi: the three file steps (`before-file-sync`, `before-rename`,
+/// `before-dir-sync`) are passed only by a commit that has blob files to
+/// persist (`BlobStore::persist_files`); a commit whose bodies are all inline
+/// or not yet sent goes straight to `before-rows` and commits. So "pass 1" of
+/// a file step is the first commit *with files*, not the first commit: when
+/// the child's sending thread is descheduled for longer than the 3 ms batch
+/// window after a flow start (a loaded machine), an earlier commit holds that
+/// flow's start and head and commits correctly, and recovery then finds that
+/// flow (as interrupted). The product promise (`notes/plan.md`, "Write order") is that
+/// the batch that crashed is lost and that no row points at a missing file;
+/// it never promised that the crashed batch is the first commit. The test
+/// used to assert "no flow at all" and failed about once in 20 runs with 8
+/// copies pinned to one CPU. It now asserts exactly the promise: for a file
+/// step, no file-backed blob row exists (every commit with files was the
+/// crashed one, so none committed); for `before-rows` and `before-commit`,
+/// which every commit passes, pass 1 is the first commit and nothing at all
+/// is stored.
 #[test]
 fn a_crash_at_every_step_of_a_commit_loses_that_batch_only() {
     let steps = [
@@ -273,7 +291,18 @@ fn a_crash_at_every_step_of_a_commit_loses_that_batch_only() {
             let reported = crash_once(&root, seed, None, Some(&fault));
             let dir = ProjectDir::new(&root);
             let recovered = assert_recovers(&dir, Plan { seed }, &reported);
-            if pass == 1 {
+            let file_step = matches!(
+                *step,
+                "before-file-sync" | "before-rename" | "before-dir-sync"
+            );
+            if pass == 1 && file_step {
+                let conn = teapot_store::open::open_read(&dir).expect("reader");
+                assert_eq!(
+                    crate::support::count(&conn, "SELECT count(*) FROM blobs WHERE inline IS NULL"),
+                    0,
+                    "{fault}: the first batch with blob files is lost whole"
+                );
+            } else if pass == 1 {
                 assert_eq!(recovered.flows, 0, "{fault}: the first batch is lost whole");
             } else {
                 assert!(
