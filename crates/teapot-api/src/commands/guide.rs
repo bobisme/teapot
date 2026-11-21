@@ -680,6 +680,10 @@ pub const TOPICS: &[Topic] = &[
             // bn-ybs6: sitemap show.
 
             // bn-9y70: params list.
+            step(
+                "Every parameter seen, where it appears and sample values (credentials masked)",
+                "teapot params list --host app.example.test",
+            ),
         ],
     },
     Topic {

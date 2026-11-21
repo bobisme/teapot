@@ -1,0 +1,14 @@
+---
+source: crates/teapot/tests/cli/params.rs
+expression: stdout(&out)
+---
+location  name           nodes  count  example                              samples_shown
+query     id             4      4      GET https://app.example.test/orders  7; 9; 1
+cookie    sid            1      1      GET https://app.example.test/orders  [REDACTED]
+cookie    theme          1      1      GET https://app.example.test/orders  [REDACTED]
+header    authorization  1      1      GET https://app.example.test/orders  [REDACTED]
+query     note           1      1      GET https://app.example.test/items   hello
+query     password       1      1      GET https://app.example.test/orders  [REDACTED]
+query     q              1      1      GET https://app.example.test/orders  [REDACTED]
+query     view           1      1      GET https://app.example.test/orders  full
+Next: teapot flows show 1

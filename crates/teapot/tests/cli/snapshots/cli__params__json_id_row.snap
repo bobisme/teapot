@@ -1,0 +1,25 @@
+---
+source: crates/teapot/tests/cli/params.rs
+expression: "serde_json::to_string_pretty(&id).expect(\"json\")"
+---
+{
+  "count": 4,
+  "example": "GET https://app.example.test/orders",
+  "example_node": 1,
+  "first_flow": 1,
+  "location": "query",
+  "masked": false,
+  "name": "id",
+  "nodes": 4,
+  "samples": [
+    "7",
+    "9",
+    "1"
+  ],
+  "samples_shown": [
+    "7",
+    "9",
+    "1"
+  ],
+  "sensitive": false
+}

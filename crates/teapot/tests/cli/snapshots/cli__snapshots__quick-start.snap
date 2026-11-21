@@ -65,6 +65,7 @@ Commands:
   teapot macros list             List the project's macros and whether each is verified
   teapot macros remove           Delete a macro file
   teapot macros show             Show a macro: its steps, what each reads and substitutes, and its references
+  teapot params list             List every parameter seen, with where it appears and sample values
   teapot pass attach             Attach a hallpass pass to this project
   teapot pass check              Ask whether the pass would allow a destination
   teapot pass detach             Detach the pass from this project

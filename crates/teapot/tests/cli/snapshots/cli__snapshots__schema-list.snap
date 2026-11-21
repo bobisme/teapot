@@ -686,6 +686,14 @@ expression: pretty(&listing)
       "summary": "List the commands the running engine's scripts define (t.command)"
     },
     {
+      "command": "params list",
+      "destructive": 2,
+      "effect": "read-only",
+      "name": "params.list",
+      "streaming": false,
+      "summary": "List every parameter seen, with where it appears and sample values"
+    },
+    {
       "command": "sessions create",
       "destructive": 1,
       "effect": "mutating",

@@ -1,0 +1,369 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "Location": {
+        "description": "Where a parameter is.",
+        "oneOf": [
+          {
+            "const": "query",
+            "description": "The query string.",
+            "type": "string"
+          },
+          {
+            "const": "form",
+            "description": "An `application/x-www-form-urlencoded` body.",
+            "type": "string"
+          },
+          {
+            "const": "json",
+            "description": "A leaf of a JSON body.",
+            "type": "string"
+          },
+          {
+            "const": "multipart",
+            "description": "A part of a `multipart/form-data` body.",
+            "type": "string"
+          },
+          {
+            "const": "cookie",
+            "description": "A `Cookie` pair.",
+            "type": "string"
+          },
+          {
+            "const": "header",
+            "description": "One of [`INTERESTING_HEADERS`].",
+            "type": "string"
+          },
+          {
+            "const": "path",
+            "description": "A templated path segment.",
+            "type": "string"
+          }
+        ]
+      },
+      "ParamsListArgs": {
+        "description": "Arguments of `teapot params list`.",
+        "properties": {
+          "host": {
+            "default": null,
+            "description": "Only endpoints of this host (no case).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "default": 50,
+            "description": "Most rows, 1 to 500.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "location": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Location"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Only this location: `query`, `form`, `json`, `multipart`, `cookie`,\n`header` or `path`."
+          },
+          "name": {
+            "default": null,
+            "description": "Only names that contain this text (no case, no wildcards).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "offset": {
+            "default": 0,
+            "description": "Rows to skip first (the `more` line gives the next page's value).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "values": {
+            "default": false,
+            "description": "Show sensitive sample values (cookies, credentials, secret formats)\ntoo. They are credentials: the rows are marked sensitive, so do not\npaste the output into a report.",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/ParamsListArgs"
+  },
+  "command": "params list",
+  "destructive": 2,
+  "effect": "read-only",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "description": "The command that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "params.list",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ParamRow": {
+        "description": "One parameter over the whole site map.",
+        "properties": {
+          "count": {
+            "description": "Flows that carried it.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "example": {
+            "description": "The endpoint where it is seen most, as `METHOD scheme://host/template`.",
+            "type": "string"
+          },
+          "example_node": {
+            "description": "The row id of that endpoint (`sitemap show` names the same node).",
+            "format": "int64",
+            "type": "integer"
+          },
+          "first_flow": {
+            "description": "The first flow that carried it on the example endpoint; null once that\nflow was deleted.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "location": {
+            "description": "`query`, `form`, `json`, `multipart`, `cookie`, `header` or `path`.",
+            "type": "string"
+          },
+          "masked": {
+            "description": "At least one sample is a mask.",
+            "type": "boolean"
+          },
+          "name": {
+            "description": "The name as the inventory groups it: for `json` the path\n(`$.items[].qty`), for `path` the placeholder and segment (`{id}@3`),\nfor `header` the lower-case name. Text from the target: escaped\nbefore it reaches a terminal.",
+            "type": "string"
+          },
+          "nodes": {
+            "description": "Endpoints (site map nodes) that carry it.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "samples": {
+            "description": "Up to 5 distinct sample values, whole, masked as the module docs say\n(`••••(N)` or the store's `[REDACTED]`) unless `--values`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "samples_shown": {
+            "description": "`samples` for a terminal: each longer than 60 characters is cut and\nends in `...(N chars)`, `N` its whole length.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "sensitive": {
+            "description": "Always true when `samples` holds a credential (`--values`): do not\npaste it into a report, a ticket or a chat.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "location",
+          "name",
+          "nodes",
+          "count",
+          "example",
+          "example_node",
+          "samples",
+          "samples_shown",
+          "masked",
+          "sensitive"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "params": {
+        "items": {
+          "$ref": "#/$defs/ParamRow"
+        },
+        "type": "array"
+      }
+    },
+    "required": [
+      "params",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "List every parameter seen, with where it appears and sample values"
+}

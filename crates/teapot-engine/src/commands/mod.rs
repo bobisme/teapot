@@ -207,6 +207,7 @@ pub const OFFLINE: &[Register<Offline>] = &[
     // bn-19mi: jobs list (offline from the store).
     // bn-ybs6: sitemap show.
     // bn-9y70: params list.
+    Registry::register::<teapot_api::commands::params::ParamsList>,
     // bn-4rt6: sessions create|list|show|use|remove.
     Registry::register::<teapot_api::commands::sessions::SessionsCreate>,
     Registry::register::<teapot_api::commands::sessions::SessionsList>,
@@ -352,6 +353,7 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     // bn-19mi: jobs list|stop.
     // bn-ybs6: sitemap show.
     // bn-9y70: params list.
+    Registry::register::<teapot_api::commands::params::ParamsList>,
     // bn-4rt6: sessions create|list|show|use|remove.
     Registry::register::<teapot_api::commands::sessions::SessionsCreate>,
     Registry::register::<teapot_api::commands::sessions::SessionsList>,

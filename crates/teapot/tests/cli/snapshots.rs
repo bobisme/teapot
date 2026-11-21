@@ -762,6 +762,17 @@ fn real_output_validates_against_the_published_schema() {
     // Off a terminal without --yes: exit 1 and nothing removed.
     seen.case(&lab, &["macros", "remove", "checkout"], &[1]);
     seen.case(&lab, &["macros", "remove", "checkout", "--yes"], &[0]);
+    // bn-9y70: params list (a HAR with a query and a cookie, folded into the
+    // site map as the engine's follower would).
+    std::fs::write(lab.work().join("params.har"), crate::params::PARAMS_HAR).expect("har");
+    seen.case(&lab, &["flows", "import", "params.har"], &[0]);
+    crate::params::fold(&lab.project);
+    seen.case(&lab, &["params", "list"], &[0]);
+    seen.case(&lab, &["params", "list", "--location", "cookie"], &[0]);
+    seen.case(&lab, &["params", "list", "--values", "--yes"], &[0]);
+    // Off a terminal without --yes: exit 1 and nothing shown.
+    seen.case(&lab, &["params", "list", "--values"], &[1]);
+    seen.case(&lab, &["params", "list", "--limit", "0"], &[1]);
 
     // M4 (notes/m4-layout.md): each bone adds its lines under its own slot.
     // bn-4rt6: sessions create|list|show|set|use|remove.
@@ -1459,6 +1470,9 @@ const SHOWS_CAPTURED: &[&str] = &[
     "macros.list",
     "macros.show",
     "macros.remove",
+    // bn-9y70: params list (parameter names and sample values come from the
+    // target and from clients; params.rs tests the escaping).
+    "params.list",
 ];
 
 /// Every other command, and why it prints no captured bytes. A new command is
@@ -1746,6 +1760,11 @@ const ESCAPE_TESTED_IN: &[(&str, &str)] = &[
     (
         "macros.remove",
         "macros.rs: hostile_names_and_messages_are_escaped_in_text_and_intact_in_json",
+    ),
+    // bn-9y70: params list.
+    (
+        "params.list",
+        "params.rs: hostile_names_and_values_are_escaped_in_text_and_intact_in_json",
     ),
 ];
 

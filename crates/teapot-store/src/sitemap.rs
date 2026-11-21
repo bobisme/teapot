@@ -2066,3 +2066,137 @@ pub fn counts(conn: &Connection) -> rusqlite::Result<Counts> {
         params: u64_of(params),
     })
 }
+
+// ---------------------------------------------------------------------------
+// The parameter inventory by name (bn-9y70 `params list`).
+
+/// Most nodes whose samples [`param_groups`] merges into one group's
+/// samples, busiest first.
+pub const GROUP_SAMPLE_NODES: usize = 16;
+
+/// Which parameter groups [`param_groups`] returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupQuery<'a> {
+    /// Only nodes of this host (no case).
+    pub host: Option<&'a str>,
+    /// Only this location.
+    pub location: Option<Location>,
+    /// Only names that contain this text (ASCII case-insensitive; the text
+    /// is matched as is, no wildcards).
+    pub name_contains: Option<&'a str>,
+    /// Most groups.
+    pub limit: usize,
+    /// Groups to pass over first.
+    pub offset: usize,
+}
+
+impl Default for GroupQuery<'_> {
+    fn default() -> Self {
+        Self {
+            host: None,
+            location: None,
+            name_contains: None,
+            limit: 100,
+            offset: 0,
+        }
+    }
+}
+
+/// One parameter (location and name) over every node that carries it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParamGroup {
+    /// `query`, `form`, `json`, `multipart`, `cookie`, `header` or `path`.
+    pub location: String,
+    /// The name as the inventory groups it.
+    pub name: String,
+    /// Flows that carried it, over the nodes counted.
+    pub count: u64,
+    /// Nodes that carry it.
+    pub nodes: u64,
+    /// The node where it was seen most (the lowest id among equals).
+    pub example: Node,
+    /// The first flow that carried it on [`ParamGroup::example`] (NULL once
+    /// deleted).
+    pub first_flow: Option<FlowId>,
+    /// Distinct stored samples of the busiest [`GROUP_SAMPLE_NODES`] nodes,
+    /// busiest first, at most [`MAX_SAMPLES`]; [`SAMPLE_MASK`] stands for a
+    /// sensitive one.
+    pub samples: Vec<String>,
+}
+
+/// Parameters grouped by location and name, most carried first (then by
+/// location and name), one page.
+///
+/// One `GROUP BY` over the inventory for the page's groups, then for each
+/// group one read of its busiest nodes (at most [`GROUP_SAMPLE_NODES`]
+/// rows): the work is bounded by `limit`, not by the inventory's size in
+/// memory. A read only.
+///
+/// # Errors
+///
+/// SQLite errors.
+pub fn param_groups(
+    conn: &Connection,
+    query: &GroupQuery<'_>,
+) -> rusqlite::Result<Vec<ParamGroup>> {
+    let host = query.host.map(str::to_ascii_lowercase);
+    let location = query.location.map(Location::as_str);
+    let contains = query.name_contains.map(str::to_ascii_lowercase);
+    let mut stmt = conn.prepare_cached(
+        "SELECT p.location, p.name, sum(p.count), count(*) \
+         FROM params AS p JOIN sitemap_nodes AS n ON n.id = p.node \
+         WHERE (?1 IS NULL OR n.host = ?1) AND (?2 IS NULL OR p.location = ?2) \
+         AND (?3 IS NULL OR instr(lower(p.name), ?3) > 0) \
+         GROUP BY p.location, p.name \
+         ORDER BY sum(p.count) DESC, p.location, p.name LIMIT ?4 OFFSET ?5",
+    )?;
+    let heads: Vec<(String, String, i64, i64)> = stmt
+        .query_map(
+            params![
+                host,
+                location,
+                contains,
+                limit_of(query.limit),
+                limit_of(query.offset)
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut by_node = conn.prepare_cached(
+        "SELECT p.node, p.samples, p.first_flow \
+         FROM params AS p JOIN sitemap_nodes AS n ON n.id = p.node \
+         WHERE p.location = ?1 AND p.name = ?2 AND (?3 IS NULL OR n.host = ?3) \
+         ORDER BY p.count DESC, p.node LIMIT ?4",
+    )?;
+    let mut groups = Vec::with_capacity(heads.len());
+    for (location, name, count, nodes) in heads {
+        let rows: Vec<(i64, String, Option<i64>)> = by_node
+            .query_map(
+                params![location, name, host, limit_of(GROUP_SAMPLE_NODES)],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        let Some((first_node, _, first_flow)) = rows.first() else {
+            continue;
+        };
+        // The node was read a moment ago: a delete between the two reads
+        // drops the group from this page instead of failing it.
+        let Some(example) = node(conn, *first_node)? else {
+            continue;
+        };
+        let mut samples = Vec::new();
+        for (_, text, _) in &rows {
+            merge_samples(&mut samples, &parse_samples(text));
+        }
+        groups.push(ParamGroup {
+            location,
+            name,
+            count: u64_of(count),
+            nodes: u64_of(nodes),
+            example,
+            first_flow: first_flow.and_then(FlowId::from_rowid),
+            samples,
+        });
+    }
+    Ok(groups)
+}
