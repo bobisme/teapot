@@ -73,6 +73,8 @@ pub struct Lua {
     // bn-1s43: `--follow` (`follow.rs`).
     // bn-30oe: per-script health (`health.rs`).
     // bn-1gbx: `t.store` and `t.scope` (`access.rs`).
+    /// `t.store`, `t.scope` and `t.log`, shared by both states (bn-1gbx).
+    access: access::Access,
     // bn-6keo: the script commands (`commands.rs`).
 }
 
@@ -83,11 +85,16 @@ impl Lua {
     pub fn start(config: &LuaConfig) -> Self {
         let limits = limits(config);
         // M3 (notes/m3-layout.md): one step per bone, under its own slot.
+        // bn-1gbx: the services both states are given (bound in `attach`).
+        let access = access::Access::new();
         // bn-2zkj: start the hook thread.
         let hook = call::HookCaller::start(
             &limits,
             // bn-3vtc: the loader's dispatcher; scripts arrive with the first load.
-            teapot_lua::loader::hook_setup(teapot_lua::loader::bundled::LIBRARY),
+            with_access(
+                access.engine_access(),
+                teapot_lua::loader::hook_setup(teapot_lua::loader::bundled::LIBRARY),
+            ),
         )
         .unwrap_or_else(|e| {
             tracing::error!(error = %e, "Lua hooks are off: the hook thread did not start");
@@ -95,8 +102,13 @@ impl Lua {
         });
         // bn-1qnr: start the check thread.
         let runner = runner::Runner::new();
-        let check = start_check(limits, Arc::clone(&runner) as Arc<dyn OpRunner>);
-        // bn-1gbx: load `script_store` into memory.
+        let check = start_check(
+            limits,
+            Arc::clone(&runner) as Arc<dyn OpRunner>,
+            access.engine_access(),
+        );
+        // bn-1gbx: load `script_store` into memory: in `attach`, which has
+        // the project (`access::Access::bind`).
         // bn-3vtc: find, trust-check (bn-2o5i) and load the scripts: after
         // `attach`, in `engine.rs` (`Lua::load_scripts`); the set starts empty.
         // bn-2o5i: start the trust watcher.
@@ -114,6 +126,7 @@ impl Lua {
             // bn-1s43.
             // bn-30oe.
             // bn-1gbx.
+            access,
             // bn-6keo.
         }
     }
@@ -143,6 +156,8 @@ impl Lua {
         // bn-2zkj: stop and join the hook thread.
         let stopped = self.hook.stop();
         tracing::debug!(?stopped, "the Lua hook thread");
+        // bn-1gbx: write the `t.store` changes left, now that no state runs.
+        self.access.stop();
     }
 }
 
@@ -151,6 +166,19 @@ impl Lua {
     /// (bn-1qnr). Called once, after the registry (`engine.rs`).
     pub fn attach(&self, engine: &Arc<crate::engine::EngineCtx>) {
         self.runner.attach(engine, &engine.tasks.0);
+        // bn-1gbx: `t.store` (read from the project), `t.scope`, `t.log`'s clock.
+        self.access.bind(access::Binding {
+            clock: engine.clock.clone(),
+            scope: engine.scope.clone(),
+            rows: stored_values(&engine.project),
+            persist: Arc::new(access::WriterPersist(engine.capture.clone())),
+        });
+    }
+
+    /// The services both states are given (bn-1gbx): tests read the store.
+    #[must_use]
+    pub const fn access(&self) -> &access::Access {
+        &self.access
     }
 
     /// Queues a job in the check state (bn-6keo, bn-hnd4, bn-3j1u). Its
@@ -189,19 +217,52 @@ pub fn next_job_id() -> JobId {
 }
 
 /// Starts the check thread with `t` installed as `require("teapot")`.
-fn start_check(limits: Limits, runner: Arc<dyn OpRunner>) -> Option<CheckHost> {
-    match CheckHost::start(
-        limits,
-        runner,
-        // bn-3vtc: `t` plus the script store (`teapot_lua::loader`).
-        teapot_lua::loader::check_setup(teapot_lua::loader::bundled::LIBRARY),
-    ) {
+fn start_check(
+    limits: Limits,
+    runner: Arc<dyn OpRunner>,
+    access: teapot_lua::access::EngineAccess,
+) -> Option<CheckHost> {
+    // bn-3vtc: `t` plus the script store (`teapot_lua::loader`).
+    let loader = teapot_lua::loader::check_setup(teapot_lua::loader::bundled::LIBRARY);
+    // bn-1gbx: and the engine's services (`access.rs`), attached first.
+    let setup: teapot_lua::check::Setup = Box::new(move |lua| {
+        teapot_lua::access::attach(lua, access);
+        loader(lua)
+    });
+    match CheckHost::start(limits, runner, setup) {
         Ok(check) => Some(check),
         Err(e) => {
             tracing::error!(error = %e, "the check state did not start");
             None
         }
     }
+}
+
+/// `setup` for the hook state, with the engine's services attached first
+/// (bn-1gbx).
+fn with_access(
+    access: teapot_lua::access::EngineAccess,
+    setup: teapot_lua::hook::Setup,
+) -> teapot_lua::hook::Setup {
+    let wrapped: teapot_lua::hook::Setup = Box::new(move |lua| {
+        teapot_lua::access::attach(lua, access);
+        setup(lua)
+    });
+    wrapped
+}
+
+/// The `t.store` values of `project`, read once at start (bn-1gbx). A
+/// project that cannot be read starts with an empty store, and says so.
+fn stored_values(
+    project: &teapot_store::project::ProjectDir,
+) -> Vec<teapot_store::script_store::Row> {
+    let read = teapot_store::open::open_read(project)
+        .map_err(|e| e.to_string())
+        .and_then(|conn| teapot_store::script_store::load(&conn).map_err(|e| e.to_string()));
+    read.unwrap_or_else(|error| {
+        tracing::error!(%error, "t.store: the stored values could not be read; scripts start with an empty store");
+        Vec::new()
+    })
 }
 
 /// [`Limits`] from the `[lua]` section; the queue sizes are not settings.

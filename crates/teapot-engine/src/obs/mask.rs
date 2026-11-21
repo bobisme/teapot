@@ -83,6 +83,17 @@ pub const fn escaped(bytes: &[u8]) -> Escaped<'_> {
     }
 }
 
+/// `bytes` escaped as [`escaped`] does, bounded to `max` bytes: a longer
+/// text a line carries on purpose (a script's `t.log` line, bn-1gbx).
+#[must_use]
+pub const fn escaped_up_to(bytes: &[u8], max: usize) -> Escaped<'_> {
+    Escaped {
+        bytes,
+        max,
+        suffix: "",
+    }
+}
+
 /// A host name for a `debug` line: escaped, bounded to [`MAX_HOST_BYTES`].
 /// User information before an `@` is dropped (`user:pass@host` logs `host`).
 #[must_use]

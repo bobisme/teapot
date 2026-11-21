@@ -417,13 +417,15 @@ fn an_engine_classifies_as_it_captures_with_the_noise_config_and_a_rule_filter_c
 #[test]
 fn the_engine_classifies_a_project_from_before_noise_classes_once_at_start() {
     let (tmp, root) = project(mixed());
-    // Make it a schema 3 project: no column, no class on any flow.
+    // Make it a schema 3 project: no column, no class on any flow (and no
+    // v5 `script_store` table, bn-1gbx).
     {
         let dir = ProjectDir::new(&root);
         let lock = dir.acquire("test").expect("acquire");
         let conn = teapot_store::open::open_write(&dir, &lock.lock).expect("open");
         conn.execute_batch(
-            "DROP INDEX flows_noise; ALTER TABLE flows DROP COLUMN noise; PRAGMA user_version = 3;",
+            "DROP TABLE script_store; DROP INDEX flows_noise; ALTER TABLE flows DROP COLUMN noise; \
+             PRAGMA user_version = 3;",
         )
         .expect("downgrade");
     }
