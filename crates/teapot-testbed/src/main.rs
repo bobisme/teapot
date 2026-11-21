@@ -8,6 +8,7 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use teapot_testbed::endpoints::app;
 use teapot_testbed::routes;
 use teapot_testbed::server::{self, BindError, Options, Testbed};
 use teapot_testbed::tls::KeyAlg;
@@ -87,8 +88,14 @@ fn help_text() -> String {
          Loopback only: any --bind that is not a loopback address is refused.\n\
          One line per listener is printed to stdout, `plain http://ADDR` or `tls https://ADDR`.\n\
          \n\
-         PATHS (every path is served on both the plain and the TLS listener):\n{}",
-        routes::table_text()
+         PATHS (every path is served on both the plain and the TLS listener):\n{}\n\
+         APP GROUP (/app/, with path parameters; state is per process, in memory):\n{}\n\
+         APP USERS (fixed; the passwords are public on purpose):\n{}\n\
+         The [test-only] routes read and reset the state: POST /app/_reset puts users, orders\n\
+         and counters back, GET /app/_counters reads every counter.\n",
+        routes::table_text(),
+        app::router::table_text(),
+        app::state::users_help()
     )
 }
 
@@ -193,5 +200,21 @@ mod tests {
         for r in routes::ROUTES {
             assert!(help.contains(r.path), "{}", r.path);
         }
+    }
+
+    #[test]
+    fn help_lists_the_app_group_and_the_users() {
+        let help = help_text();
+        for r in app::router::groups().into_iter().flatten() {
+            assert!(help.contains(r.pattern), "{}", r.pattern);
+        }
+        for u in app::state::USERS {
+            assert!(
+                help.contains(u.name) && help.contains(u.password),
+                "{}",
+                u.name
+            );
+        }
+        assert!(help.contains("[test-only]"));
     }
 }

@@ -2,7 +2,9 @@
 //!
 //! A request whose `Host` is `other.testbed.test` is served by the same table, except that `/hello` answers with a different body (a stand-in for an out-of-scope host).
 //!
-//! Every path is exact (no prefix matching); parameters go in the query string.
+//! Every path in this table is exact (no prefix matching); parameters go in the
+//! query string. The one exception is the `/app/` group (part 2), which has path
+//! parameters and is routed by `endpoints::app::router`, not listed here.
 //! Unknown paths get a plain `404`. The same table is served at `/` and printed by
 //! `teapot-testbed --help`; a unit test checks that the rows below list exactly
 //! the paths in [`ROUTES`], in order. Both the plain and the TLS listener serve
@@ -53,6 +55,7 @@
 use std::fmt::Write as _;
 use std::io;
 
+use crate::endpoints::app;
 use crate::endpoints::{bomb, chunked, interop, malformed, orders, plain, slow, sse, websocket};
 use crate::server::{Conn, Next, Request, Stream};
 
@@ -402,6 +405,9 @@ where
 {
     // bn-11nm (M4, notes/m4-layout.md): `/app/...` goes to the routed group
     // (`endpoints::app::router`) before the exact table.
+    if req.path == "/app" || req.path.starts_with("/app/") {
+        return app::router::dispatch(conn, req).await;
+    }
     let Some(route) = find(&req.path) else {
         return conn
             .respond(req, 404, &[("Content-Type", "text/plain")], b"not found\n")
