@@ -944,7 +944,9 @@ fn the_script_file_and_the_rust_limits_agree() {
 
 // ------------------------------------------------- real Chromium (ignored)
 
-mod real {
+// bn-1gy3: `pub` so the exploration's real-Chromium test (crawl_explore)
+// reuses this SPA and launcher.
+pub mod real {
     use std::fs::File;
     use std::io::{Read as _, Write as _};
     use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -995,8 +997,8 @@ window.addEventListener('popstate', () => { view.textContent = 'back at ' + loca
     /// A loopback server that is also the browser's proxy: it serves the
     /// SPA for any page, JSON under `/api/` (`/api/items` after 300 ms),
     /// refuses `CONNECT`, and logs each request line with its cookies.
-    struct Spa {
-        addr: SocketAddr,
+    pub struct Spa {
+        pub addr: SocketAddr,
         log: Arc<Mutex<Vec<String>>>,
         stop: Arc<AtomicBool>,
         thread: Option<std::thread::JoinHandle<()>>,
@@ -1046,7 +1048,7 @@ window.addEventListener('popstate', () => { view.textContent = 'back at ' + loca
     }
 
     impl Spa {
-        fn start() -> Self {
+        pub fn start() -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
             let addr = listener.local_addr().expect("addr");
             let log = Arc::new(Mutex::new(Vec::new()));
@@ -1074,7 +1076,7 @@ window.addEventListener('popstate', () => { view.textContent = 'back at ' + loca
             }
         }
 
-        fn seen(&self, needle: &str) -> bool {
+        pub fn seen(&self, needle: &str) -> bool {
             self.log
                 .lock()
                 .expect("log")
@@ -1122,7 +1124,7 @@ window.addEventListener('popstate', () => { view.textContent = 'back at ' + loca
         let _ = child.wait();
     }
 
-    fn launch(cache: &Path, proxy: SocketAddr) -> (Child, Cdp, Profile) {
+    pub fn launch(cache: &Path, proxy: SocketAddr) -> (Child, Cdp, Profile) {
         let profile = Profile::create(cache).expect("profile");
         let args = flags::chromium_args(&FlagInput {
             profile: &profile.user_data_dir(),
@@ -1170,7 +1172,7 @@ window.addEventListener('popstate', () => { view.textContent = 'back at ' + loca
 
     /// Ends the browser and removes its profile even when an assertion
     /// fails.
-    struct Started(Child, Profile);
+    pub struct Started(pub Child, pub Profile);
 
     impl Drop for Started {
         fn drop(&mut self) {
