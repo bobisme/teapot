@@ -138,6 +138,15 @@ impl Running {
         sender
     }
 
+    /// Another client stops the engine (`proxy stop`), and the engine is
+    /// gone when this returns.
+    fn stop_elsewhere(&mut self) {
+        self.cli("proxy.stop", &json!({})).expect("proxy stop");
+        if let Some(thread) = self.thread.take() {
+            thread.join().expect("engine thread").expect("engine ran");
+        }
+    }
+
     fn paused(&self) -> u64 {
         self.cli("intercept.status", &json!({}))
             .expect("status")
@@ -326,4 +335,134 @@ fn a_lost_terminal_quits_without_asking() {
         assert_eq!(handle.choice(), None, "nothing was asked");
         assert_eq!(handle.lost(), hangup);
     }
+}
+
+// bn-dqg3: an engine stopped from another client.
+
+/// What the socket client says when nothing listens (a path and an OS error).
+fn raw_unreachable() -> CommandError {
+    CommandError::system(
+        "engine-unreachable",
+        "cannot connect to the engine's control socket /tmp/x/control.sock: \
+         No such file or directory (os error 2)",
+    )
+}
+
+/// Nothing raw reaches the screen, and nothing asks.
+fn assert_plain(screen: &teapot_tui::render_backend::Screen) {
+    for raw in ["os error", "No such file", "control.sock", "Leave running"] {
+        assert!(!screen.contains(raw), "{raw}: {}", screen.text());
+    }
+}
+
+/// Acceptance: an owner whose engine is gone quits at once, with no dialog
+/// and no raw error; the status line has said so since the poll.
+#[test]
+fn an_owner_whose_engine_is_gone_quits_at_once() {
+    let fake = FakeClient::new();
+    fake.reply(Err(raw_unreachable())); // the status poll
+    let (mut sim, handle) = owner(fake.handle());
+    sim.advance(Duration::from_millis(300));
+    let screen = support::small(&mut sim);
+    assert!(
+        screen.contains("the engine has stopped; q quits"),
+        "{}",
+        screen.text()
+    );
+    assert_plain(&screen);
+    let asked = fake.calls().len();
+
+    sim.key(Key::char('q'));
+    assert!(!sim.is_running(), "no question");
+    assert_eq!(handle.choice(), Some(Choice::Gone));
+    assert_eq!(
+        fake.calls().len(),
+        asked,
+        "nothing is asked of a dead engine"
+    );
+}
+
+/// `q` before the status poll noticed: the quit check finds it.
+#[test]
+fn an_owner_that_finds_the_engine_gone_while_quitting_quits_at_once() {
+    let fake = FakeClient::new();
+    fake.reply(Err(raw_unreachable())); // intercept.status in the quit check
+    let (mut sim, handle) = owner(fake.handle());
+    sim.key(Key::char('q'));
+    assert!(!sim.is_running(), "no question");
+    assert_eq!(handle.choice(), Some(Choice::Gone));
+    assert_plain(&support::small(&mut sim));
+}
+
+/// A command pressed with the engine gone says the sentence, not the error.
+#[test]
+fn a_command_with_the_engine_gone_says_a_sentence() {
+    let fake = FakeClient::new();
+    let (mut sim, _handle) = owner(fake.handle());
+    sim.advance(Duration::from_millis(300));
+    fake.reply(Err(raw_unreachable()));
+    sim.key(Key::ctrl('x'));
+    let screen = support::small(&mut sim);
+    assert!(
+        screen.contains("the engine has stopped"),
+        "{}",
+        screen.text()
+    );
+    assert_plain(&screen);
+}
+
+/// An attached (non-owner) TUI gets the same: the sentence, then quit at once
+/// with the binary told.
+#[test]
+fn an_attached_tui_whose_engine_is_gone_quits_at_once_and_says_so() {
+    let fake = FakeClient::new();
+    fake.reply(Err(raw_unreachable()));
+    let handle = QuitHandle::new();
+    let app = App::new(LogBuffer::default())
+        .with_client(fake.handle())
+        .with_quit_handle(handle.clone());
+    let mut sim = Simulator::new(app);
+    sim.advance(Duration::from_millis(300));
+    let screen = support::small(&mut sim);
+    assert!(screen.contains("the engine has stopped; q quits"));
+    assert_plain(&screen);
+    sim.key(Key::char('q'));
+    assert!(!sim.is_running());
+    assert_eq!(handle.choice(), Some(Choice::Gone));
+}
+
+/// With the real engine stopped by another client (`proxy stop` on the
+/// control socket) and gone: the real socket client's error becomes the
+/// sentence, `q` quits at once.
+#[test]
+fn a_real_engine_stopped_by_another_client_ends_the_tui_cleanly() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut engine = Running::start(tmp.path());
+    let (_attachment, client) = engine.attach();
+    let (mut sim, handle) = owner(client);
+    sim.advance(Duration::from_millis(300));
+    assert!(sim.is_running());
+
+    engine.stop_elsewhere();
+    // The next status poll finds nothing listening (its answer arrives from
+    // a worker thread, so keep the clock moving until it shows).
+    let began = Instant::now();
+    let mut screen = support::small(&mut sim);
+    while !screen.contains("the engine has stopped; q quits") {
+        assert!(began.elapsed() < HANG, "{}", screen.text());
+        sim.advance(Duration::from_secs(3));
+        thread::sleep(Duration::from_millis(20));
+        screen = support::small(&mut sim);
+    }
+    assert!(
+        screen.contains("the engine has stopped; q quits"),
+        "{}",
+        screen.text()
+    );
+    assert!(screen.contains("proxy offline"), "{}", screen.text());
+    assert_plain(&screen);
+
+    sim.key(Key::char('q'));
+    assert!(!sim.is_running(), "no question");
+    assert_eq!(handle.choice(), Some(Choice::Gone));
 }

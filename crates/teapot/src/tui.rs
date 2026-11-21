@@ -200,6 +200,27 @@ impl InProcess {
         self.join()
     }
 
+    /// The engine stopped before the TUI asked it to (another client ran
+    /// `proxy stop`, or it stopped itself): collects how it ended. Asks for
+    /// the shutdown first, which does nothing to an engine that is gone, so
+    /// a socket that vanished early cannot make this wait for good.
+    ///
+    /// # Errors
+    ///
+    /// The engine's own error when it stopped with one.
+    pub fn already_stopped(mut self) -> Result<Option<Stopped>, CommandError> {
+        self.started.shutdown.request();
+        match self.thread.take().map(JoinHandle::join) {
+            Some(Ok(Ok(stopped))) => Ok(Some(stopped)),
+            Some(Ok(Err(e))) => Err(CommandError::system("engine-failed", e.to_string())),
+            Some(Err(_)) => Err(CommandError::system(
+                "engine-failed",
+                "the engine thread panicked",
+            )),
+            None => Ok(None),
+        }
+    }
+
     fn join(&mut self) -> Result<(), CommandError> {
         match self.thread.take().map(JoinHandle::join) {
             Some(Ok(Err(e))) => Err(CommandError::system("engine-failed", e.to_string())),
@@ -442,10 +463,22 @@ fn run_inner(args: &TuiArgs, env: &Env, stderr: &mut dyn Write) -> Result<(), Co
     let Some(engine) = reached.engine else {
         // Attached: the engine and the other clients are untouched.
         if !signalled {
-            say_paused_stay(&reached.endpoint, stderr);
+            if answer.choice() == Some(Choice::Gone) {
+                // bn-dqg3: it was stopped from elsewhere; nobody is left to ask.
+                let _ = writeln!(stderr, "teapot: {ENGINE_HAD_STOPPED}");
+            } else {
+                say_paused_stay(&reached.endpoint, stderr);
+            }
         }
         return finish(shown, Ok(()));
     };
+    if !signalled && shown.is_ok() && answer.choice() == Some(Choice::Gone) {
+        // bn-dqg3: the engine was stopped from another client while the TUI
+        // ran. Nothing is active and nothing is left running: say so, quit.
+        let stopped = engine.already_stopped();
+        let _ = writeln!(stderr, "teapot: {}", already_stopped_line(&stopped));
+        return finish(shown, stopped.map(|_| ()));
+    }
     if answer.lost() {
         // The terminal is gone: nothing to ask or restore. The engine goes on.
         tracing::info!(
@@ -542,15 +575,38 @@ fn finish(
         .and(stopped)
 }
 
+/// What the TUI says on the way out when the engine was already gone.
+const ENGINE_HAD_STOPPED: &str = "the engine had already stopped";
+
+/// The line for an owner whose engine stopped before the TUI quit: it says
+/// who, as far as it is known (the engine's own reason when it stopped
+/// itself, else another client, since this TUI had not asked).
+fn already_stopped_line(stopped: &Result<Option<Stopped>, CommandError>) -> String {
+    match stopped {
+        Ok(Some(Stopped {
+            self_stop: Some(why),
+            ..
+        })) => format!("{ENGINE_HAD_STOPPED}: {why}"),
+        _ => format!("{ENGINE_HAD_STOPPED} (it was stopped by another client)"),
+    }
+}
+
 /// Says how many flows stay paused in the engine this TUI only attached to.
 fn say_paused_stay(endpoint: &Endpoint, stderr: &mut dyn Write) {
-    let paused = endpoint
-        .call(
-            "intercept.status",
-            &serde_json::json!({}),
-            Confirmation::None,
-            &mut NoItems,
-        )
+    let asked = endpoint.call(
+        "intercept.status",
+        &serde_json::json!({}),
+        Confirmation::None,
+        &mut NoItems,
+    );
+    if let Err(e) = &asked
+        && teapot_tui::app::attach::is_gone(e)
+    {
+        // Quit before the status poll noticed: still say it (bn-dqg3).
+        let _ = writeln!(stderr, "teapot: {ENGINE_HAD_STOPPED}");
+        return;
+    }
+    let paused = asked
         .ok()
         .and_then(|e| e.value.get("paused")?.as_u64())
         .unwrap_or(0);

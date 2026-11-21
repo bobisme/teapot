@@ -32,6 +32,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde_json::{Value, json};
 use teapot_api::registry::CommandError;
 
+use super::attach::is_gone;
 use super::client::Call;
 use super::{App, Msg};
 use crate::render_backend::{Cmd, Confirm};
@@ -43,6 +44,9 @@ pub enum Choice {
     Stop,
     /// Leave the engine running headless in this process.
     Leave,
+    /// The engine was already gone (stopped from another client): nothing
+    /// to stop or leave, and the binary says so on the way out (bn-dqg3).
+    Gone,
 }
 
 /// What the app shares with the binary that runs it: the answer to the quit
@@ -112,13 +116,19 @@ pub struct Active {
     pub browsers: u64,
     /// Set when the engine could not be asked: why.
     pub unknown: Option<String>,
+    /// The engine could not be reached because it is gone.
+    pub gone: bool,
 }
 
 impl Active {
     /// Nothing to lose by stopping.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.paused == 0 && self.in_flight == 0 && self.browsers == 0 && self.unknown.is_none()
+        self.paused == 0
+            && self.in_flight == 0
+            && self.browsers == 0
+            && self.unknown.is_none()
+            && !self.gone
     }
 
     /// The list for the dialog: `2 paused flows, 1 browser`.
@@ -159,6 +169,7 @@ impl Active {
                 .and_then(Value::as_array)
                 .map_or(0, |l| l.len() as u64),
             unknown: None,
+            gone: false,
         }
     }
 }
@@ -202,6 +213,10 @@ pub(super) fn on_tick(app: &App) -> Option<Cmd<Msg>> {
 
 /// The `app.quit` action: quits at once, or asks the engine what is active.
 pub(super) fn request(app: &mut App) -> Cmd<Msg> {
+    if app.shell.engine_gone() {
+        // Nothing is active and nothing can be asked: quit at once.
+        return quit_gone(app);
+    }
     let Some(client) = app.client.clone() else {
         return Cmd::Msg(Msg::Quit);
     };
@@ -216,6 +231,10 @@ pub(super) fn request(app: &mut App) -> Cmd<Msg> {
         let ask = |command: &str| client.call(&Call::new(command, json!({}))).map(|e| e.value);
         let active = match (ask("intercept.status"), ask("proxy.status")) {
             (Ok(intercept), Ok(proxy)) => Active::from_replies(&intercept, &proxy),
+            (Err(e), _) | (_, Err(e)) if is_gone(&e) => Active {
+                gone: true,
+                ..Active::default()
+            },
             (Err(e), _) | (_, Err(e)) => Active {
                 unknown: Some(failure(&e)),
                 ..Active::default()
@@ -229,6 +248,14 @@ fn failure(error: &CommandError) -> String {
     error.message().to_owned()
 }
 
+/// The engine is gone: say so to the binary and quit.
+fn quit_gone(app: &App) -> Cmd<Msg> {
+    if let Some(handle) = &app.quit.handle {
+        handle.set(Choice::Gone);
+    }
+    Cmd::Msg(Msg::Quit)
+}
+
 /// What is active arrived: quit, or ask.
 pub(super) fn on_active(app: &mut App, active: &Active) -> Cmd<Msg> {
     app.quit.checking = false;
@@ -237,6 +264,9 @@ pub(super) fn on_active(app: &mut App, active: &Active) -> Cmd<Msg> {
     };
     if handle.lost() || handle.terminated() {
         return Cmd::Msg(Msg::Quit);
+    }
+    if active.gone {
+        return quit_gone(app);
     }
     if active.is_empty() {
         handle.set(Choice::Stop);
@@ -274,6 +304,7 @@ mod tests {
             in_flight: 1,
             browsers: 0,
             unknown: None,
+            gone: false,
         };
         assert_eq!(active.describe(), "2 paused flows, 1 request in flight");
         assert!(!active.is_empty());
