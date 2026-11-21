@@ -2117,3 +2117,4 @@
 1795254270889745	teapot-gyf0rt	itc:AQ		item.move	bn-16cu	{"reason":"Merged 783accb1; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:DdX5ez6bRteiK396FAlNraD22cgv4g_fEnqjirN-oOA
 1795254271256417	teapot-gyf0rt	itc:AQ		item.move	bn-mn8z	{"state":"doing"}	blake3:tvbgXsqzl10E2AQWhH60_cYvEwux_9UXwZBPvqsJ-7A
 1795254271265823	teapot-gyf0rt	itc:AQ		item.assign	bn-mn8z	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:bE-FwYHYzD3Vv6bidxMF3OPsy-3DjqqESxqzpfvvdpA
+1795255014371963	teapot-gyf0rt	itc:AQ		item.move	bn-mn8z	{"reason":"Merged 0a73ea4e; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:bPkah-Lh79JK9DrI5a294ouOyJ5k31-5yPwsGPXBuOw
