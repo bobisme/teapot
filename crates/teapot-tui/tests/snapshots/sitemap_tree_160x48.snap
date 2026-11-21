@@ -1,0 +1,48 @@
+ teapot  proxy offline  intercept on  session -
+ Flows │ Sitemap │ Scripts
+ 2 hosts, 33 endpoints · 1 host out of scope hidden, 1 endpoint (o shows them) · the map is up to date
+Site map ▸ keys here                                         Method   Flows Blk/Ref Status     │ Reading the endpoint's flows…
+▾ http://new.test:8080 (1)                                                                     │
+    /health                                                  GET          1         200        │
+▾ https://shop.test (32)                                                                       │
+    /                                                        GET          1         200        │
+  ▾ /api (4)                                                                                   │
+      /cart                                                  GET          1         200        │
+    ▾ /orders                                                GET          1         200        │
+        /{id}                                                DELETE       1         200        │
+        /{id}                                                GET         12 1/2     200 404    │
+    /login                                                   GET          1         200        │
+    /login                                                   POST         1         200        │
+  ▸ /users (25)                                                                                │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+
+
+ q quit  Ctrl+c quit  Ctrl+x stop  : command  Ctrl+p palette  ? help  L log  i intercept  1 flows  2 scripts  ↑↓ move  l open  Right open  h close  Left close

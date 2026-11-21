@@ -98,6 +98,8 @@ pub const INTERCEPT: &str = "intercept";
 pub const SCRIPTS: &str = "scripts";
 // M4 (notes/m4-layout.md): each view bone adds its context under its slot.
 // bn-1ygk: the Sitemap view (`SITEMAP`).
+/// The Sitemap view (bn-1ygk).
+pub const SITEMAP: &str = "sitemap";
 
 // bn-1upj: the Sessions view (`SESSIONS`).
 
@@ -223,6 +225,13 @@ const SCRIPT_MOVE: ActionGroup = ActionGroup {
     chord: "↑↓",
     hint: "move",
     help: "Move between scripts: j/k or Up/Down",
+};
+
+/// The Sitemap view's navigation keys (bn-1ygk).
+const SITEMAP_MOVE: ActionGroup = ActionGroup {
+    chord: "↑↓",
+    hint: "move",
+    help: "Move in the tree or the flows pane: j/k or Up/Down, PageUp/PageDown",
 };
 
 /// Every action of the TUI. One marked slot per bone: put your lines under
@@ -652,7 +661,81 @@ pub const ACTIONS: &[ActionDef] = &[
     .help("Take in the scope suggestions a worker read"),
     // M4 (notes/m4-layout.md): each bone adds its lines directly under its own slot.
     // bn-1ygk: Sitemap view (show it, move, expand, filter Flows by the node).
-
+    ActionDef::ui(crate::views::sitemap::SHOW, crate::views::sitemap::show)
+        .keys(&[(FLOWS, "3"), (SCRIPTS, "3")])
+        .hint("sitemap")
+        .help("Show the Sitemap view"),
+    ActionDef::ui("sitemap.to-flows", crate::views::sitemap::show_flows)
+        .keys(&[(SITEMAP, "1")])
+        .hint("flows")
+        .help("Show the Flows view"),
+    ActionDef::ui("sitemap.to-scripts", crate::views::sitemap::show_scripts)
+        .keys(&[(SITEMAP, "2")])
+        .hint("scripts")
+        .help("Show the Scripts view"),
+    ActionDef::ui("sitemap.down", crate::views::sitemap::down)
+        .keys(&[(SITEMAP, "j"), (SITEMAP, "Down")])
+        .hint("down")
+        .help("Select the next row")
+        .group(SITEMAP_MOVE),
+    ActionDef::ui("sitemap.up", crate::views::sitemap::up)
+        .keys(&[(SITEMAP, "k"), (SITEMAP, "Up")])
+        .hint("up")
+        .help("Select the previous row")
+        .group(SITEMAP_MOVE),
+    ActionDef::ui("sitemap.page-down", crate::views::sitemap::page_down)
+        .keys(&[(SITEMAP, "PageDown")])
+        .hint("page")
+        .help("Move a page down")
+        .group(SITEMAP_MOVE),
+    ActionDef::ui("sitemap.page-up", crate::views::sitemap::page_up)
+        .keys(&[(SITEMAP, "PageUp")])
+        .hint("page")
+        .help("Move a page up")
+        .group(SITEMAP_MOVE),
+    ActionDef::ui("sitemap.expand", crate::views::sitemap::expand)
+        .keys(&[(SITEMAP, "l"), (SITEMAP, "Right")])
+        .hint("open")
+        .help("Open the selected host or directory (asks the engine for that branch)"),
+    ActionDef::ui("sitemap.collapse", crate::views::sitemap::collapse)
+        .keys(&[(SITEMAP, "h"), (SITEMAP, "Left")])
+        .hint("close")
+        .help("Close the selected branch, or go to its parent"),
+    ActionDef::ui("sitemap.enter", crate::views::sitemap::enter)
+        .keys(&[(SITEMAP, "Enter")])
+        .hint("open/close")
+        .help("Open or close the branch; in the flows pane, open the flow in Flows"),
+    ActionDef::ui("sitemap.pane", crate::views::sitemap::switch_pane)
+        .keys(&[(SITEMAP, "Tab")])
+        .hint("pane")
+        .help("Move the keys between the tree and the endpoint's flows"),
+    ActionDef::ui("sitemap.filter", crate::views::sitemap::filter_flows)
+        .keys(&[(SITEMAP, "f")])
+        .hint("filter flows")
+        .help("Show Flows filtered to the selected endpoint (shape:<key>)"),
+    ActionDef::ui(
+        "sitemap.out-of-scope",
+        crate::views::sitemap::toggle_out_of_scope,
+    )
+    .keys(&[(SITEMAP, "o")])
+    .hint("out of scope")
+    .help("Show or hide the hosts judged out of scope"),
+    ActionDef::ui("sitemap.reread", crate::views::sitemap::refresh_now)
+        .keys(&[(SITEMAP, "r")])
+        .hint("reread")
+        .help("Read the site map again"),
+    ActionDef::ui(
+        crate::views::sitemap::REFRESHED,
+        crate::views::sitemap::refreshed,
+    )
+    .hint("sitemap")
+    .help("Take in the part of the site map a worker read"),
+    ActionDef::ui(
+        crate::views::sitemap::FLOWS_READ,
+        crate::views::sitemap::flows_read,
+    )
+    .hint("flows")
+    .help("Take in the flows of the endpoint a worker read"),
     // bn-1upj: Sessions view (check, compare, macros run, use; the matrix cell's diff).
 
     // bn-31vi: the jobs count opens `crawl status`; the editor's session selector.

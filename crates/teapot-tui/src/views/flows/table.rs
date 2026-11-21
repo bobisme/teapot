@@ -643,6 +643,21 @@ impl FlowTable {
         }
     }
 
+    /// Selects the flow `id` when the table shows it (a click elsewhere that
+    /// names a flow: the Sitemap view's Enter, bn-1ygk). Stops following.
+    /// True when it was found.
+    pub fn select_id(&mut self, store: &ViewStore, id: u64) -> bool {
+        let found = (0..self.len()).find(|&pos| {
+            self.seq_at(pos)
+                .and_then(|seq| store.get(seq))
+                .is_some_and(|row| row.id == id)
+        });
+        found.is_some_and(|pos| {
+            self.select(store, pos);
+            true
+        })
+    }
+
     /// Marks the selected flow, or unmarks it.
     pub fn toggle_mark(&mut self) {
         if let Some(id) = self.selected_id()

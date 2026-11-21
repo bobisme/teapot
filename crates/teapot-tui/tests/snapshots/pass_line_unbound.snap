@@ -1,5 +1,5 @@
  teapot shop  proxy :8080  intercept -  session -  unbound
- Flows │ Scripts
+ Flows │ Sitemap │ Scripts
              # Host       Path               St│ Request   Response   Timing   N
                                                │No flow selected
                                                │
