@@ -1,0 +1,15 @@
+---
+source: crates/teapot/tests/cli/scripts_check.rs
+expression: text
+---
+<project>/.teapot/scripts/orders.lua  2
+  severity  error
+  code      bad-filter
+  message   t.on: bad filter: unknown field `hots`
+  detail    error: unknown field `hots`
+              |
+            1 | hots:api.example.com
+              | ^^^^
+              = help: did you mean `host`? To search for the text itself, put it in quotes
+Note: checked 1 script (1 hook, 0 commands written out in the source): 1 error, 0 warnings. Nothing was run: names built at run time, helper functions and required modules are not seen, and the shared-state warning is a heuristic
+Error: script-errors: 1 error in 1 script

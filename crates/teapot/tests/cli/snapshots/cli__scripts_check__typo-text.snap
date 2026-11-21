@@ -14,7 +14,10 @@ expression: "fx.text(&[\"scripts\", \"check\", \"orders\"], 3)"
   severity  error
   code      bad-filter
   message   t.on: bad filter: unknown field `hots`
-  detail    error: unknown field `hots`\x0a  |\x0a1 | hots:api.example.com\x0a  | ^^^^\x0a  = help:
-            did you mean `host`? To search for the text itself, put it in quotes
+  detail    error: unknown field `hots`
+              |
+            1 | hots:api.example.com
+              | ^^^^
+              = help: did you mean `host`? To search for the text itself, put it in quotes
 Note: checked 1 script (2 hooks, 0 commands written out in the source): 2 errors, 0 warnings. Nothing was run: names built at run time, helper functions and required modules are not seen, and the shared-state warning is a heuristic
 Error: script-errors: 2 errors in 1 script

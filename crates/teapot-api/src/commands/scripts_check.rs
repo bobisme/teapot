@@ -51,7 +51,8 @@ pub struct ScriptFinding {
     /// `bad-filter`, `filter-on-lifecycle-hook`, `missing-handler`,
     /// `unknown-api`, `not-available`, `check-api-in-hook`, `waits-at-load`,
     /// `hook-api-in-command`, `registration-after-load`, `bad-level`,
-    /// `bad-command-name`, `shared-state`, `unreadable`.
+    /// `body-read-in-headers-hook`, `intercept-in-headers-hook`,
+    /// `stream-in-body-hook`, `cmd-refused`, `bad-command-name`, `shared-state`, `unreadable`.
     pub code: String,
     /// What is wrong, in one line. Text quoted from the script is escaped.
     pub message: String,
@@ -82,10 +83,13 @@ impl Command for ScriptsCheck {
          a syntax error (file, line, Lua's message); a hook event that does not exist (with the nearest one); an unknown option or a bad filter in `t.on` \
          (the filter language's own error, with the mistake marked); a `t.` name that does not exist (with the nearest name); \
          a waiting call (`t.http.send`, `t.flows.*`, `t.cmd`) inside a hook, which raises when the hook runs, or at a script's top level; \
-         a hook-only method inside a `t.command` function; an API of a later version; a command level that cannot be declared. \
+         a hook-only method inside a `t.command` function; a body read or `flow:intercept()` inside a `request_headers` or `response_headers` hook, \
+         `flow:stream()` inside a `request` or `response` hook, and `t.cmd` of a command a script may never call, which raise when they run; \
+         an API of a later version; a command level that cannot be declared. \
          It also warns when a global or file-level variable is written by a hook and read by a command, or the other way round: hooks and commands run in two \
          separate Lua states that share no variables, so each sees its own copy; keep the value in `t.store`. \
-         How far it sees: names written out in the source, found through the variable that holds `require(\"teapot\")`. \
+         How far it sees: names written out in the source, found through the variable that holds `require(\"teapot\")` and through \
+         single-assignment aliases of it and its tables (`local on = t.on`); a name bound twice stays unknown. \
          It cannot see names built at run time (`t[name]`), a filter or an event held in a variable, helper functions (it does not know which role calls them), \
          `require`d modules or `load`ed strings, so a clean result is not a proof. The shared-state warning is a heuristic. \
          Errors are a failed gate: exit 3, with every finding still printed; warnings alone exit 0. \

@@ -189,7 +189,7 @@ expression: pretty(schema)
         "description": "One problem in one script.",
         "properties": {
           "code": {
-            "description": "A stable code: `syntax-error`, `unknown-event`, `unknown-option`,\n`bad-filter`, `filter-on-lifecycle-hook`, `missing-handler`,\n`unknown-api`, `not-available`, `check-api-in-hook`, `waits-at-load`,\n`hook-api-in-command`, `registration-after-load`, `bad-level`,\n`bad-command-name`, `shared-state`, `unreadable`.",
+            "description": "A stable code: `syntax-error`, `unknown-event`, `unknown-option`,\n`bad-filter`, `filter-on-lifecycle-hook`, `missing-handler`,\n`unknown-api`, `not-available`, `check-api-in-hook`, `waits-at-load`,\n`hook-api-in-command`, `registration-after-load`, `bad-level`,\n`body-read-in-headers-hook`, `intercept-in-headers-hook`,\n`stream-in-body-hook`, `cmd-refused`, `bad-command-name`, `shared-state`, `unreadable`.",
             "type": "string"
           },
           "detail": {

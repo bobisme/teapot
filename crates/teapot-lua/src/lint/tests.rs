@@ -378,3 +378,168 @@ fn registrations_are_listed_by_line_escaped_and_bounded() {
         .collect();
     assert_eq!(run(&script(&many)).registered.len(), calls::REGISTERED_MAX);
 }
+
+// bn-36rx: aliases of `t` and its tables.
+
+#[test]
+fn an_alias_of_t_on_is_checked_like_t_on() {
+    let report = run(&script(
+        "local on = t.on\non(\"reqeust\", function(flow) end)\non(\"response\", { filter = \"hots:x\" }, function(flow) end)\n",
+    ));
+    assert_eq!(codes(&report), ["unknown-event", "bad-filter"]);
+    assert_eq!(report.hooks, 2);
+}
+
+#[test]
+fn an_alias_of_a_table_gives_the_hook_findings() {
+    let report = run(&script(
+        "local h = t.http\nlocal send = h.send\nt.on(\"request\", function(flow)\n  h.send{ url = \"x\" }\n  send{ url = \"y\" }\n  h.snd{}\nend)\n",
+    ));
+    assert_eq!(
+        codes(&report),
+        ["check-api-in-hook", "check-api-in-hook", "unknown-api"]
+    );
+    let lines: Vec<_> = report.findings.iter().map(|f| f.line).collect();
+    assert_eq!(lines, [Some(5), Some(6), Some(7)]);
+}
+
+#[test]
+fn a_second_require_of_teapot_is_an_alias_too() {
+    let report = run("local teapot = require('teapot')\nteapot.on(\"reqeust\", function() end)\n");
+    assert_eq!(codes(&report), ["unknown-event"]);
+}
+
+#[test]
+fn a_reassigned_alias_gives_no_finding() {
+    for body in [
+        "local on = t.on\non = function() end\non(\"reqeust\", function() end)\n",
+        "local on = t.on\nlocal on = print\non(\"reqeust\", function() end)\n",
+        "local http = t.http\nfunction go(http) http.send{} end\nt.on(\"request\", function(flow) http.send{} end)\n",
+        "local on = t.on\nlocal function f(...) on, x = ... end\non(\"reqeust\", function() end)\n",
+        "local h = t.http\nfor h in pairs({}) do end\nt.on(\"request\", function(flow) h.send{} end)\n",
+        "local h = t.http or fake\nt.on(\"request\", function(flow) h.send{} end)\n",
+    ] {
+        let report = run(&script(body));
+        assert!(report.findings.is_empty(), "{body}: {:?}", report.findings);
+    }
+}
+
+// bn-36rx: what the reference says cannot work where it is written.
+
+#[test]
+fn a_body_read_in_a_headers_hook_raises_and_is_reported() {
+    let report = run(&script(
+        "t.on(\"request_headers\", function(flow)\n  local b = flow.request.body\n  local j = flow.request:json()\n  local r = flow.request.raw_body\nend)\nt.on(\"response_headers\", function(res)\n  local x = res.response:text()\nend)\n",
+    ));
+    assert_eq!(report.findings.len(), 4, "{:?}", report.findings);
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|f| f.code == "body-read-in-headers-hook")
+    );
+    assert!(
+        report.findings[0].message.contains("body not read yet"),
+        "{}",
+        report.findings[0].message
+    );
+}
+
+#[test]
+fn headers_hooks_that_do_not_read_the_body_are_clean() {
+    let report = run(&script(
+        "t.on(\"request_headers\", function(flow)\n  flow.request.headers:set('X', '1')\n  local s = flow.request.body_state\n  local ok = pcall(function() return flow.request.body end)\n  local fine = flow.response == nil and flow.request.path\n  flow.request.body = nil\nend)\nt.on(\"response_headers\", function(flow)\n  local b = flow.request.body\n  flow:stream()\nend)\nt.on(\"request\", function(flow)\n  local b = flow.request.body\n  local j = flow.request:json()\nend)\n",
+    ));
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn a_shadowed_flow_parameter_is_not_the_flow() {
+    let report = run(&script(
+        "t.on(\"request_headers\", function(flow)\n  local flow = { request = { body = 1 } }\n  local b = flow.request.body\nend)\nt.on(\"request_headers\", function(flow)\n  local function g(flow) return flow.request.body end\nend)\n",
+    ));
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn intercept_in_a_headers_hook_and_stream_in_a_body_hook_are_reported() {
+    let report = run(&script(
+        "t.on(\"request_headers\", function(flow) flow:intercept() end)\nt.on(\"response_headers\", function(flow) flow:intercept() end)\nt.on(\"request\", function(flow) flow:stream() end)\nt.on(\"response\", function(flow) flow:intercept() end)\nt.on(\"request_headers\", function(flow) flow:stream() end)\n",
+    ));
+    assert_eq!(
+        codes(&report),
+        [
+            "intercept-in-headers-hook",
+            "intercept-in-headers-hook",
+            "stream-in-body-hook"
+        ]
+    );
+}
+
+#[test]
+fn a_function_registered_for_two_kinds_of_hook_is_not_judged() {
+    let report = run(&script(
+        "local function both(flow) flow:intercept() local b = flow.request.body end\nt.on(\"request_headers\", both)\nt.on(\"request\", both)\n",
+    ));
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn t_cmd_of_a_command_a_script_may_not_call_is_reported() {
+    let report = run(&script(
+        "t.command(\"x.go\", {}, function(args)\n  t.cmd(\"scripts.trust\", { name = \"a\" })\n  t.cmd(\"browser\")\n  t.cmd(\"flows.list\", {})\n  local name = \"scope.add\"\n  t.cmd(name)\nend)\n",
+    ));
+    assert_eq!(codes(&report), ["cmd-refused", "cmd-refused"]);
+    assert!(report.findings[0].message.contains("scripts.trust"));
+    assert!(report.findings[0].message.contains("a person runs it"));
+    // Through an alias too.
+    let report = run(&script(
+        "local cmd = t.cmd\nt.command(\"x.go\", {}, function() cmd(\"rules.approve\") end)\n",
+    ));
+    assert_eq!(codes(&report), ["cmd-refused"]);
+}
+
+#[test]
+fn every_refused_command_is_found() {
+    for entry in crate::api::cmd::SCRIPT_REFUSED {
+        let report = run(&script(&format!(
+            "t.command(\"x.go\", {{}}, function() t.cmd(\"{}\") end)\n",
+            entry.command
+        )));
+        assert_eq!(codes(&report), ["cmd-refused"], "{}", entry.command);
+    }
+}
+
+#[test]
+fn t_cmd_in_a_hook_is_a_check_api_in_a_hook() {
+    let report = run(&script(
+        "t.on(\"request\", function(flow) t.cmd(\"flows.list\") end)\n",
+    ));
+    assert_eq!(codes(&report), ["check-api-in-hook"]);
+}
+
+#[test]
+fn every_hook_event_of_the_reference_is_known_to_the_lint() {
+    for event in crate::handoff::HookEvent::ALL {
+        let report = run(&script(&format!(
+            "t.on(\"{}\", function(flow) end)\n",
+            event.as_str()
+        )));
+        assert!(
+            report.findings.is_empty(),
+            "{}: {:?}",
+            event.as_str(),
+            report.findings
+        );
+    }
+}
+
+#[test]
+fn a_registration_through_an_alias_is_listed_for_scripts_trust() {
+    // bn-36rx with bn-1s43: an aliased `on` must not hide a hook from what
+    // `scripts trust` shows a person.
+    let report = run(&script(
+        "local on = t.on\non(\"request\", function() end)\n",
+    ));
+    assert_eq!(report.registered, ["line 3: on request"]);
+}

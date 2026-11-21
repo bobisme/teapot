@@ -220,8 +220,17 @@ fn table(out: &mut String, items: &[Value], style: &Style) {
         .map(|i| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0))
         .collect();
     let total = widths.iter().sum::<usize>() + 2 * widths.len().saturating_sub(1);
-    if style.blocks && total > WIDTH {
-        blocks(out, &columns, &rows[usize::from(header)..]);
+    // A multi-line string (a filter error with its caret line) only reads
+    // as lines, so a command that opted in to blocks gets blocks for it.
+    let multi_line = style.blocks
+        && items.iter().any(|v| {
+            v.as_object().is_some_and(|m| {
+                m.values()
+                    .any(|c| c.as_str().is_some_and(|s| s.contains('\n')))
+            })
+        });
+    if style.blocks && (total > WIDTH || multi_line) {
+        blocks(out, &columns, &rows[usize::from(header)..], items, style);
         return;
     }
     for (n, row) in rows.iter().enumerate() {
@@ -238,7 +247,13 @@ fn table(out: &mut String, items: &[Value], style: &Style) {
 }
 
 /// Lays rows out as blocks that fit [`WIDTH`]: see the module notes.
-fn blocks(out: &mut String, columns: &[String], rows: &[Vec<Cow<'_, str>>]) {
+fn blocks(
+    out: &mut String,
+    columns: &[String],
+    rows: &[Vec<Cow<'_, str>>],
+    items: &[Value],
+    style: &Style,
+) {
     let label = columns
         .iter()
         .skip(2)
@@ -258,6 +273,28 @@ fn blocks(out: &mut String, columns: &[String], rows: &[Vec<Cow<'_, str>>]) {
                 continue;
             }
             let gap = " ".repeat(label - name.chars().count() + 2);
+            // A multi-line string keeps its lines (and the columns of a caret
+            // under them): the first beside the name, the rest indented,
+            // each escaped in block mode so data cannot start a line.
+            if let Some(Value::String(raw)) = items
+                .iter()
+                .filter(|v| v.is_object())
+                .nth(n)
+                .and_then(|v| v.get(name.as_str()))
+                && raw.contains('\n')
+            {
+                let body = if style.raw {
+                    Cow::Borrowed(raw.as_str())
+                } else {
+                    escape_str(raw, Mode::Block)
+                };
+                let mut lines = body.trim_end_matches('\n').split('\n');
+                let _ = writeln!(out, "  {name}{gap}{}", lines.next().unwrap_or_default());
+                for line in lines {
+                    let _ = writeln!(out, "{}{line}", " ".repeat(indent));
+                }
+                continue;
+            }
             let mut lines = wrap(value, WIDTH.saturating_sub(indent).max(20)).into_iter();
             let _ = writeln!(out, "  {name}{gap}{}", lines.next().unwrap_or_default());
             for line in lines {
@@ -534,6 +571,23 @@ mod tests {
         assert_eq!(out, "complete  true\nmatched   2\n");
         let out = envelope(&env(json!([{"matched": 2}]), vec![]), &st);
         assert_eq!(out, "2\n");
+    }
+
+    #[test]
+    fn a_multi_line_cell_in_a_block_keeps_its_lines_escaped() {
+        let mut st = style(Format::Text);
+        st.blocks = true;
+        let out = envelope(
+            &env(
+                json!([{"a": "x", "b": "y", "detail": "one\n  ^^\n\u{1b}[2J"}]),
+                vec![],
+            ),
+            &st,
+        );
+        assert_eq!(
+            out,
+            "x  y\n  detail  one\n            ^^\n          \\x1b[2J\n"
+        );
     }
 
     #[test]

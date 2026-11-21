@@ -7,14 +7,6 @@ use teapot_core::filter::error::nearest;
 
 use crate::api::reference::{ApiEntry, Availability};
 
-/// Top-level fields of `t` that exist in M3 but have no row in the
-/// reference yet (their bones add the rows later). They are known, and
-/// nothing under them is checked, so a script that uses them is never
-/// reported as wrong.
-// bn-1gbx: `store`, `log` and `scope` have their rows now.
-// bn-6keo: so has `command` (its calls are checked in `calls.rs`).
-pub const OPAQUE_TOP: &[&str] = &["on", "cmd"];
-
 /// The names of `t`, as a tree.
 #[derive(Debug)]
 pub struct Known<'a> {
@@ -73,13 +65,6 @@ impl<'a> Known<'a> {
                     .insert(segment.to_owned());
                 parent = format!("{parent}.{segment}");
             }
-        }
-        for name in OPAQUE_TOP {
-            known
-                .children
-                .entry("t".to_owned())
-                .or_default()
-                .insert((*name).to_owned());
         }
         known
     }
