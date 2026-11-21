@@ -684,6 +684,30 @@ expression: pretty(&listing)
       "name": "commands.list",
       "streaming": false,
       "summary": "List the commands the running engine's scripts define (t.command)"
+    },
+    {
+      "command": "macros list",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "macros.list",
+      "streaming": false,
+      "summary": "List the project's macros and whether each is verified"
+    },
+    {
+      "command": "macros show",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "macros.show",
+      "streaming": false,
+      "summary": "Show a macro: its steps, what each reads and substitutes, and its references"
+    },
+    {
+      "command": "macros remove",
+      "destructive": 2,
+      "effect": "mutating",
+      "name": "macros.remove",
+      "streaming": false,
+      "summary": "Delete a macro file"
     }
   ]
 }

@@ -1,0 +1,70 @@
+---
+source: crates/teapot/tests/cli/macros.rs
+expression: steady
+---
+{
+  "advice": [
+    {
+      "level": "warn",
+      "message": "checkout: never verified; `teapot macros verify checkout --project <project>` runs it and marks it",
+      "type": "macro-unverified"
+    },
+    {
+      "command": "teapot macros list --project <project>",
+      "level": "info",
+      "message": "teapot macros list --project <project>",
+      "type": "next"
+    }
+  ],
+  "macro": {
+    "file": "<project>/.teapot/macros/checkout.toml",
+    "last_run": null,
+    "name": "checkout",
+    "reason": "never verified; `teapot macros verify checkout` runs it and marks it",
+    "references": [
+      "{{session.cookie.sid}}",
+      "{{secret:alice.password}}",
+      "{{csrf}}"
+    ],
+    "secrets": [
+      "alice.password"
+    ],
+    "state_changing": [
+      2
+    ],
+    "status": "unverified",
+    "step_count": 2,
+    "steps": [
+      {
+        "compute": null,
+        "extracts": [
+          "csrf <- css_selector input[name=csrf]"
+        ],
+        "method": "GET",
+        "references": [],
+        "state_changing": false,
+        "step": 1,
+        "substitutes": [],
+        "url": "https://shop.test/cart"
+      },
+      {
+        "compute": null,
+        "extracts": [],
+        "method": "POST",
+        "references": [
+          "{{session.cookie.sid}}",
+          "{{secret:alice.password}}",
+          "{{csrf}}"
+        ],
+        "state_changing": true,
+        "step": 2,
+        "substitutes": [
+          "form:csrf = {{csrf}}"
+        ],
+        "url": "https://shop.test/cart"
+      }
+    ],
+    "verified_at": null,
+    "verified_cleared": false
+  }
+}

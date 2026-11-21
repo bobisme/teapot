@@ -1,0 +1,40 @@
+---
+source: crates/teapot/tests/cli/macros.rs
+expression: v
+---
+{
+  "advice": [
+    {
+      "command": "teapot macros show checkout --project <project>",
+      "level": "info",
+      "message": "teapot macros show checkout --project <project>",
+      "type": "next"
+    }
+  ],
+  "macros": [
+    {
+      "column": null,
+      "error": null,
+      "last_run": null,
+      "line": null,
+      "name": "checkout",
+      "reason": null,
+      "state_changing": 1,
+      "status": "unverified",
+      "steps": 2,
+      "verified_cleared": false
+    },
+    {
+      "column": null,
+      "error": null,
+      "last_run": null,
+      "line": null,
+      "name": "ping",
+      "reason": null,
+      "state_changing": 0,
+      "status": "verified",
+      "steps": 1,
+      "verified_cleared": false
+    }
+  ]
+}

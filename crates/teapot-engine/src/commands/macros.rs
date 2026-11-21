@@ -3,3 +3,476 @@
 //!
 //! Owner: bn-2mm2 (M4, notes/m4-layout.md). Types:
 //! `teapot_api::commands::macros`.
+//!
+//! # Engine or not
+//!
+//! Macro files are plain files in the project, like the script files
+//! `scripts list` finds offline, and nothing here needs the engine's state
+//! (last run is recorded by `macros run`, bn-3v8u, not read here yet). So the
+//! same functions serve the engine and the CLI's own process, and the CLI
+//! runs them offline when no engine is up.
+//!
+//! # Hostile files
+//!
+//! A project can come from someone else. `list` never fails because one file
+//! is broken: the file is a row with `status: broken`, a reason word, line
+//! and column, and the command succeeds. Every text that comes from a file
+//! or a directory (names, messages) is escaped before it goes into a
+//! message; the table renderer escapes the cells. The loader refuses a
+//! literal credential value, so no output can hold one: a row says which
+//! step and field, never the value.
+
+use std::fs;
+use std::future::{Future, ready};
+use std::io;
+
+use teapot_api::commands::macros::{
+    BROKEN, MacroRemoved, MacroRow, MacroShown, MacrosList, MacrosListArgs, MacrosRemove,
+    MacrosRemoveArgs, MacrosShow, MacrosShowArgs, StepView, UNVERIFIED, VERIFIED,
+};
+use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply};
+use teapot_core::macros::{Macro, Step, check_name};
+use teapot_store::export::redact::Redactor;
+use teapot_store::macros::{Loaded, MacroDir, MacroError};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
+use super::Offline;
+use super::projects::{ProjectCtx, located};
+use crate::engine::EngineCtx;
+
+/// Longest message or name a message quotes, in characters.
+const CLIP: usize = 300;
+
+/// `text` fit for a message: control characters escaped, clipped.
+fn esc(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars().take(CLIP) {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    if text.chars().count() > CLIP {
+        out.push_str("...");
+    }
+    out
+}
+
+fn rfc3339(at: OffsetDateTime) -> Option<String> {
+    at.format(&Rfc3339).ok()
+}
+
+fn count(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// Why a file is broken: the reason word, where, and what.
+struct Broken {
+    reason: &'static str,
+    line: Option<u32>,
+    column: Option<u32>,
+    message: String,
+}
+
+fn describe(error: &MacroError) -> Broken {
+    let plain = |reason: &'static str| Broken {
+        reason,
+        line: None,
+        column: None,
+        message: esc(&error.to_string()),
+    };
+    match error {
+        MacroError::Syntax {
+            line,
+            column,
+            message,
+            ..
+        } => Broken {
+            reason: "syntax",
+            line: Some(count(*line)),
+            column: Some(count(*column)),
+            message: format!("line {line}, column {column}: {}", esc(message)),
+        },
+        MacroError::Invalid { problem, .. } => Broken {
+            reason: "invalid",
+            line: None,
+            column: None,
+            message: esc(&problem.to_string()),
+        },
+        MacroError::LiteralSecret { site, .. } => Broken {
+            reason: "literal-secret",
+            line: None,
+            column: None,
+            message: format!(
+                "{} holds a literal credential value (not shown); {}",
+                esc(&site.to_string()),
+                teapot_store::macros::LITERAL_FIX
+            ),
+        },
+        MacroError::Link { .. } => plain("link"),
+        MacroError::NotRegular { .. } => plain("not-regular"),
+        MacroError::Replaced { .. } => plain("replaced"),
+        MacroError::TooLarge { .. } => plain("too-large"),
+        MacroError::NotUtf8 { .. } => plain("not-utf8"),
+        MacroError::BadName(_) => plain("bad-name"),
+        _ => plain("io"),
+    }
+}
+
+const fn status(loaded: &Loaded) -> &'static str {
+    if loaded.mac.verified.is_some() {
+        VERIFIED
+    } else {
+        UNVERIFIED
+    }
+}
+
+fn row(name: &str, result: &Result<Loaded, MacroError>) -> MacroRow {
+    match result {
+        Ok(loaded) => MacroRow {
+            name: name.to_owned(),
+            status: status(loaded).to_owned(),
+            steps: Some(count(loaded.mac.steps.len())),
+            state_changing: Some(count(loaded.mac.state_changing_steps().len())),
+            last_run: None, // bn-3v8u: `macros run` records runs.
+            verified_cleared: loaded.verified_cleared,
+            reason: None,
+            line: None,
+            column: None,
+            error: None,
+        },
+        Err(error) => {
+            let broken = describe(error);
+            MacroRow {
+                name: name.to_owned(),
+                status: BROKEN.to_owned(),
+                steps: None,
+                state_changing: None,
+                last_run: None,
+                verified_cleared: false,
+                reason: Some(broken.reason.to_owned()),
+                line: broken.line,
+                column: broken.column,
+                error: Some(broken.message),
+            }
+        }
+    }
+}
+
+/// A directory-level failure: the directory is a link, unreadable, or holds
+/// too many files.
+fn dir_error(error: &MacroError) -> CommandError {
+    CommandError::refused("macros-directory", esc(&error.to_string()))
+        .with_fix("teapot projects verify")
+}
+
+/// A name that cannot be a macro's, or a macro that is not there.
+fn name_error(name: &str, error: &MacroError) -> CommandError {
+    match error {
+        MacroError::NotFound { .. } => CommandError::usage(
+            "no-such-macro",
+            format!(
+                "there is no macro named `{}`; `macros list` shows the macros",
+                esc(name)
+            ),
+        )
+        .with_fix("teapot macros list"),
+        MacroError::BadName(why) => CommandError::usage(
+            "bad-macro-name",
+            format!("`{}` is not a macro name: {}", esc(name), esc(why)),
+        )
+        .with_fix("teapot macros list"),
+        other => dir_error(other),
+    }
+}
+
+fn list(ctx: &impl ProjectCtx) -> Result<Reply<Vec<MacroRow>>, CommandError> {
+    let dir = MacroDir::of(&located(ctx)?.dir);
+    let listed = dir.list(&Redactor::standard()).map_err(|e| dir_error(&e))?;
+    let rows: Vec<MacroRow> = listed.iter().map(|l| row(&l.name, &l.result)).collect();
+    let mut reply = Reply::new(rows.clone());
+    if rows.is_empty() {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Info,
+            "no-macros",
+            "no macros: they are the .toml files in .teapot/macros/",
+        ));
+    }
+    for r in rows.iter().filter(|r| r.status == BROKEN) {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Warn,
+            "macro-broken",
+            format!(
+                "{}: {}: {}",
+                esc(&r.name),
+                r.reason.as_deref().unwrap_or("unreadable"),
+                r.error.as_deref().unwrap_or("")
+            ),
+        ));
+    }
+    if let Some(first) = rows.iter().find(|r| r.status != BROKEN) {
+        reply = reply.next(format!("teapot macros show {}", first.name));
+    }
+    Ok(reply)
+}
+
+// ---- show ---------------------------------------------------------------------
+
+fn step_view(index: usize, step: &Step) -> StepView {
+    let mut references: Vec<String> = Vec::new();
+    for (_, template) in step.templates(index) {
+        for reference in template.references() {
+            let text = reference.to_string();
+            if !references.contains(&text) {
+                references.push(text);
+            }
+        }
+    }
+    StepView {
+        step: count(index + 1),
+        method: step.request.method.clone(),
+        url: step.request.url.as_str().to_owned(),
+        state_changing: step.state_changing,
+        compute: step.compute.as_ref().map(|c| c.command.clone()),
+        extracts: step
+            .extract
+            .iter()
+            .map(|e| format!("{} <- {} {}", e.name, e.from.name(), e.expr))
+            .collect(),
+        substitutes: step
+            .substitute
+            .iter()
+            .map(|s| format!("{} = {}", s.at.as_str(), s.value.as_str()))
+            .collect(),
+        references,
+    }
+}
+
+fn shown(mac: &Macro, loaded: &Loaded, file: String) -> MacroShown {
+    let mut references: Vec<String> = Vec::new();
+    for (_, reference) in mac.references() {
+        let text = reference.to_string();
+        if !references.contains(&text) {
+            references.push(text);
+        }
+    }
+    let verified_at = mac.verified.as_ref().and_then(|v| rfc3339(v.at));
+    let reason = if mac.verified.is_some() {
+        None
+    } else if loaded.verified_cleared {
+        Some(format!(
+            "changed since it was verified; run `teapot macros verify {}` again",
+            mac.name
+        ))
+    } else {
+        Some(format!(
+            "never verified; `teapot macros verify {}` runs it and marks it",
+            mac.name
+        ))
+    };
+    MacroShown {
+        name: mac.name.clone(),
+        status: status(loaded).to_owned(),
+        verified_at,
+        verified_cleared: loaded.verified_cleared,
+        reason,
+        last_run: None, // bn-3v8u: `macros run` records runs.
+        step_count: count(mac.steps.len()),
+        state_changing: mac.state_changing_steps().into_iter().map(count).collect(),
+        references,
+        secrets: mac
+            .secret_references()
+            .into_iter()
+            .map(|(session, name)| format!("{session}.{name}"))
+            .collect(),
+        steps: mac
+            .steps
+            .iter()
+            .enumerate()
+            .map(|(i, s)| step_view(i, s))
+            .collect(),
+        file,
+    }
+}
+
+fn show(ctx: &impl ProjectCtx, args: &MacrosShowArgs) -> Result<Reply<MacroShown>, CommandError> {
+    let dir = MacroDir::of(&located(ctx)?.dir);
+    let name = args.name.as_str();
+    let loaded = match dir.load(name, &Redactor::standard()) {
+        Ok(loaded) => loaded,
+        Err(error @ (MacroError::NotFound { .. } | MacroError::BadName(_))) => {
+            return Err(name_error(name, &error));
+        }
+        Err(error) => {
+            let broken = describe(&error);
+            let at = match (broken.line, broken.column) {
+                (Some(l), Some(c)) => format!(" at line {l}, column {c}"),
+                _ => String::new(),
+            };
+            return Err(CommandError::usage(
+                "macro-broken",
+                format!(
+                    "macro `{}` cannot be used ({}{at}): {}",
+                    esc(name),
+                    broken.reason,
+                    broken.message
+                ),
+            )
+            .with_fix("teapot macros list"));
+        }
+    };
+    let file = dir
+        .path_of(name)
+        .map_or_else(|_| String::new(), |p| esc(&p.display().to_string()));
+    let view = shown(&loaded.mac, &loaded, file);
+    let mut reply = Reply::new(view.clone());
+    if view.status == UNVERIFIED {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Warn,
+            "macro-unverified",
+            format!(
+                "{}: {}",
+                esc(name),
+                view.reason.as_deref().unwrap_or("not verified")
+            ),
+        ));
+    }
+    Ok(reply.next("teapot macros list"))
+}
+
+// ---- remove -------------------------------------------------------------------
+
+/// The sessions whose login is the macro `name`: the refusal names them.
+///
+/// bn-4rt6 (sessions) fills this from `[sessions.<name>]` of `config.toml`
+/// once that section exists; none is declared before then.
+const fn sessions_using(_name: &str) -> Vec<String> {
+    Vec::new()
+}
+
+fn remove(
+    ctx: &impl ProjectCtx,
+    args: &MacrosRemoveArgs,
+) -> Result<Reply<MacroRemoved>, CommandError> {
+    let dir = MacroDir::of(&located(ctx)?.dir);
+    let name = args.name.as_str();
+    check_name(name).map_err(|why| name_error(name, &MacroError::BadName(why)))?;
+    let path = dir.path_of(name).map_err(|e| name_error(name, &e))?;
+    // Only a regular file directly in the macros directory goes: not the
+    // directory when it is a link, not a link (it is left for the person),
+    // not anything else.
+    match fs::symlink_metadata(dir.dir()) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+            return Err(CommandError::refused(
+                "macros-directory",
+                format!(
+                    "{} is not a plain directory; nothing was removed",
+                    esc(&dir.dir().display().to_string())
+                ),
+            )
+            .with_fix("teapot projects verify"));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(name_error(
+                name,
+                &MacroError::NotFound {
+                    name: name.to_owned(),
+                    path,
+                },
+            ));
+        }
+        Err(e) => {
+            return Err(CommandError::system(
+                "macros-directory",
+                esc(&e.to_string()),
+            ));
+        }
+    }
+    match fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(CommandError::refused(
+                "macro-is-link",
+                format!(
+                    "{} is a symbolic link, not a macro file; nothing was removed (look at where it points, then delete the link yourself)",
+                    esc(&path.display().to_string())
+                ),
+            )
+            .with_fix("teapot macros list"));
+        }
+        Ok(m) if !m.is_file() => {
+            return Err(CommandError::refused(
+                "macro-not-regular",
+                format!(
+                    "{} is not a regular file; nothing was removed",
+                    esc(&path.display().to_string())
+                ),
+            )
+            .with_fix("teapot macros list"));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(name_error(
+                name,
+                &MacroError::NotFound {
+                    name: name.to_owned(),
+                    path,
+                },
+            ));
+        }
+        Err(e) => {
+            return Err(CommandError::system(
+                "macro-unreadable",
+                esc(&e.to_string()),
+            ));
+        }
+    }
+    let sessions = sessions_using(name);
+    if !args.dry_run {
+        dir.remove(name).map_err(|e| name_error(name, &e))?;
+    }
+    Ok(Reply::new(MacroRemoved {
+        name: name.to_owned(),
+        dry_run: args.dry_run,
+        file: esc(&path.display().to_string()),
+        removed: !args.dry_run,
+        sessions,
+    })
+    .next("teapot macros list"))
+}
+
+macro_rules! handlers {
+    ($ctx:ty) => {
+        impl Handler<$ctx> for MacrosList {
+            fn run(
+                ctx: &$ctx,
+                _args: MacrosListArgs,
+            ) -> impl Future<Output = Result<Reply<Vec<MacroRow>>, CommandError>> + Send {
+                ready(list(ctx))
+            }
+        }
+
+        impl Handler<$ctx> for MacrosShow {
+            fn run(
+                ctx: &$ctx,
+                args: MacrosShowArgs,
+            ) -> impl Future<Output = Result<Reply<MacroShown>, CommandError>> + Send {
+                ready(show(ctx, &args))
+            }
+        }
+
+        impl Handler<$ctx> for MacrosRemove {
+            fn run(
+                ctx: &$ctx,
+                args: MacrosRemoveArgs,
+            ) -> impl Future<Output = Result<Reply<MacroRemoved>, CommandError>> + Send {
+                ready(remove(ctx, &args))
+            }
+        }
+    };
+}
+
+handlers!(Offline);
+handlers!(EngineCtx);

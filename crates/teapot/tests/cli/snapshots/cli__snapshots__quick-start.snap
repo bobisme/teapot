@@ -62,6 +62,9 @@ Commands:
   teapot intercept rules remove  Delete an intercept rule
   teapot intercept status        Is intercepting on
   teapot lua eval                Run a Lua chunk once in the running engine and print what it returns
+  teapot macros list             List the project's macros and whether each is verified
+  teapot macros remove           Delete a macro file
+  teapot macros show             Show a macro: its steps, what each reads and substitutes, and its references
   teapot pass attach             Attach a hallpass pass to this project
   teapot pass check              Ask whether the pass would allow a destination
   teapot pass detach             Detach the pass from this project
