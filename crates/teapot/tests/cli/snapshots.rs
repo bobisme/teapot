@@ -721,6 +721,9 @@ fn real_output_validates_against_the_published_schema() {
     // bn-26nu: scripts check.
     seen.case(&lab, &["scripts", "check"], &[0]);
     // bn-2wv9: scripts new.
+    seen.case(&lab, &["scripts", "new", "hook", "my-hook"], &[0]);
+    seen.case(&lab, &["scripts", "new", "hook", "my-hook"], &[1]);
+    seen.case(&lab, &["scripts", "new", "check", "x"], &[1]);
     // bn-1s43: scripts trust|untrust.
     // (bn-2o5i: the first form of scripts trust|untrust|approvals.)
     std::fs::create_dir_all(lab.project.join(".teapot/scripts")).expect("scripts");
@@ -1482,6 +1485,10 @@ const NO_CAPTURED: &[(&str, &str)] = &[
     // bn-3j1u: scripts list|reload|run.
     // bn-26nu: scripts check.
     // bn-2wv9: scripts new.
+    (
+        "scripts.new",
+        "prints the path it wrote and the template's own name; the name is validated to letters, digits, `-` and `_`",
+    ),
     // bn-1s43: scripts trust|untrust.
     // (bn-2o5i: the first form.)
     (

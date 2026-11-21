@@ -332,6 +332,10 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
         "loads the scripts the user and the project keep in their script directories; a project script runs only at an approved digest, and approving is locked",
     ),
     // bn-2wv9: scripts new.
+    (
+        "scripts.new",
+        "writes a template file into a script directory and runs nothing; a project script still needs an approved digest, and approving is locked",
+    ),
     // bn-1s43: scripts untrust (it only narrows).
     // (bn-2o5i: the first form of scripts untrust.)
     (
