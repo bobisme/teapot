@@ -1,0 +1,6 @@
+---
+source: crates/teapot/tests/cli/script_commands.rs
+expression: "stdout(&lab.run(&[\"orders.dump\"]))"
+---
+/v1/orders/3
+/v1/orders/1

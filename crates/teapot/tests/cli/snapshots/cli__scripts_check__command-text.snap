@@ -1,0 +1,19 @@
+---
+source: crates/teapot/tests/cli/scripts_check.rs
+expression: "fx.text(&[\"scripts\", \"check\", \"orders\"], 3)"
+---
+<project>/.teapot/scripts/orders.lua  3
+  severity  error
+  code      unknown-option
+  message   t.command: unknown option `hepl`. Did you mean `help`? Known options: help, args,
+            mutates, level
+  fix       { help = ... }
+
+<project>/.teapot/scripts/orders.lua  4
+  severity  error
+  code      bad-arg-type
+  message   t.command: `flwo` is not an argument type. Did you mean `flow`? Types: string, integer,
+            number, boolean, flow
+  fix       type = "flow"
+Note: checked 1 script (0 hooks, 1 command written out in the source): 2 errors, 0 warnings. Nothing was run: names built at run time, helper functions and required modules are not seen, and the shared-state warning is a heuristic
+Error: script-errors: 2 errors in 1 script

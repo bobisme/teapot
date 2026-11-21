@@ -18,3 +18,6 @@ Extend teapot with Lua scripts
 
 5. Try a file once against the running engine
    teapot scripts run ./probe.lua
+
+6. See the commands the running engine's scripts define (t.command); each runs as `teapot <noun> <verb>` with --help like a built-in
+   teapot commands list

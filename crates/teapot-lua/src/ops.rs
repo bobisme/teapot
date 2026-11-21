@@ -125,6 +125,15 @@ pub enum JobError {
     /// The check thread is stopping or its queue is full.
     #[error("the check state is not accepting jobs: {0}")]
     Unavailable(String),
+    /// bn-6keo: an operation inside the job refused (out of scope, policy
+    /// locked, ...) and the script did not catch it: the operation's own
+    /// code, reason and fix.
+    #[error("{0}")]
+    Refused(OpError),
+    /// bn-6keo: no running script has the command a
+    /// [`JobKind::Command`] names (a reload removed it).
+    #[error("no script command named {0}")]
+    NoCommand(String),
 }
 
 /// A waiting operation a job yielded.

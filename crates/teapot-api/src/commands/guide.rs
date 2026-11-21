@@ -442,6 +442,10 @@ pub const TOPICS: &[Topic] = &[
                 "teapot scripts run ./probe.lua",
             ),
             // bn-6keo: script commands.
+            step(
+                "See the commands the running engine's scripts define (t.command); each runs as `teapot <noun> <verb>` with --help like a built-in",
+                "teapot commands list",
+            ),
             // bn-hnd4: lua eval.
         ],
     },

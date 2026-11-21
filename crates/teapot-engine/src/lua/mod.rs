@@ -76,6 +76,8 @@ pub struct Lua {
     /// `t.store`, `t.scope` and `t.log`, shared by both states (bn-1gbx).
     access: access::Access,
     // bn-6keo: the script commands (`commands.rs`).
+    /// The running set's script commands and the job ids (bn-6keo).
+    commands: commands::ScriptCommands,
 }
 
 impl Lua {
@@ -128,6 +130,7 @@ impl Lua {
             // bn-1gbx.
             access,
             // bn-6keo.
+            commands: commands::ScriptCommands::new(),
         }
     }
 
@@ -224,10 +227,14 @@ fn start_check(
 ) -> Option<CheckHost> {
     // bn-3vtc: `t` plus the script store (`teapot_lua::loader`).
     let loader = teapot_lua::loader::check_setup(teapot_lua::loader::bundled::LIBRARY);
+    // bn-6keo: and the names a script command may not take.
+    let reserved = commands::reserved();
     // bn-1gbx: and the engine's services (`access.rs`), attached first.
     let setup: teapot_lua::check::Setup = Box::new(move |lua| {
         teapot_lua::access::attach(lua, access);
-        loader(lua)
+        loader(lua)?;
+        teapot_lua::api::command::set_reserved(lua, reserved);
+        Ok(())
     });
     match CheckHost::start(limits, runner, setup) {
         Ok(check) => Some(check),

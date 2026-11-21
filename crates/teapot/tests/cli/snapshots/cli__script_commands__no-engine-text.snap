@@ -1,0 +1,6 @@
+---
+source: crates/teapot/tests/cli/script_commands.rs
+expression: "stderr(&lab.run(&[\"orders.dump\"]))"
+---
+Error: teapot orders dump is not a built-in command; if a script defines it (t.command), it needs a running engine that loaded the script, and none runs for this project (engine-not-running)
+Fix: teapot proxy start

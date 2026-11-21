@@ -1,0 +1,46 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+List the commands the running engine's scripts define (t.command)
+
+Usage: teapot commands list [OPTIONS]
+
+Options:
+  -h, --help  Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Each command a loaded script registered with t.command: its name, help, script and line, whether it changes state, its confirmation level and its arguments. Run one as `teapot <its words>` (or its dotted name as one word); `teapot <its words> --help` shows its arguments. Script commands exist only while an engine that loaded the script runs: with no engine this lists nothing. The built-in commands are in `teapot --help` and `teapot schema`. Read-only.
+
+Examples:
+  # The script commands
+  teapot commands list
+
+  # As JSON, with their arguments
+  teapot commands list --json
+
+Agent workflow:
+  # See what the scripts define
+  teapot commands list --json
+  {"commands":[{"name":"orders.dump","summary":"List order IDs seen","script":"orders","line":12,"mutates":false,"level":1,"args":[]}],"advice":[]}
+
+  # Read a command's arguments and help
+  teapot help
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

@@ -158,6 +158,7 @@ pub const ALL: &[Describe] = &[
     // bn-1wd5: scope suggest.
     CommandInfo::of::<scope_suggest::ScopeSuggest>,
     // bn-6keo: script commands (Lua-defined commands are not here: they live in the engine).
+    CommandInfo::of::<script_commands::CommandsList>,
 ];
 
 /// The descriptions of every public command.

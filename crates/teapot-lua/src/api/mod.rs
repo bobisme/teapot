@@ -74,6 +74,7 @@ pub fn module(lua: &Lua, role: Role) -> mlua::Result<Table> {
     // bn-2430: t.on (hook registration).
     on::install(lua, &t, role)?;
     // bn-6keo: t.command (registration).
+    command::install(lua, &t, role)?;
     // bn-125r: t.cmd (check: yields; hook: raises NOT_IN_HOOK).
     // bn-33ca: t.http.send (check: yields; hook: raises NOT_IN_HOOK).
     http::install(lua, &t, role)?;

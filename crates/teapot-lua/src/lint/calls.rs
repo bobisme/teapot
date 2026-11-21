@@ -15,10 +15,12 @@ pub const HOOK: u8 = 1;
 /// Handler role bit: registered with `t.command`.
 pub const COMMAND: u8 = 2;
 
-/// The keys the options table of `t.command` takes. The loader of
-/// `t.command` (bn-6keo) is the authority; an unknown key is only a warning
-/// here so that a key added later is not called an error.
-pub const COMMAND_OPTIONS: &[&str] = &["help", "args", "level", "mutates"];
+/// The keys the options table of `t.command` takes: the loader's own list
+/// (bn-6keo), so an unknown key here is the error the load gives.
+pub const COMMAND_OPTIONS: &[&str] = crate::api::command::OPTIONS;
+
+/// The keys of one argument of `t.command`'s `args` (the loader's list).
+pub const ARG_KEYS: &[&str] = crate::api::command::ARG_KEYS;
 
 /// The index of the token that closes the bracket opened at `open`
 /// (`(`, `{` or `[`), or the end when it never closes.
@@ -441,7 +443,7 @@ fn check_command_options(toks: &[Token], range: (usize, usize), out: &mut Vec<Fi
             let suggestion = nearest(key, COMMAND_OPTIONS.iter().copied());
             let mut f = finding(
                 toks[fs].line,
-                Severity::Warning,
+                Severity::Error,
                 "unknown-option",
                 format!(
                     "t.command: unknown option `{}`.{} Known options: {}",
@@ -454,18 +456,75 @@ fn check_command_options(toks: &[Token], range: (usize, usize), out: &mut Vec<Fi
             out.push(f);
         } else if key == "level" && fe - fs == 3 && toks[fs + 2].kind == Kind::Number {
             let text = &toks[fs + 2].text;
-            if !matches!(text.as_str(), "0" | "1" | "2") {
+            if !matches!(text.as_str(), "1" | "2") {
                 let mut f = finding(
                     toks[fs + 2].line,
                     Severity::Error,
                     "bad-level",
                     format!(
-                        "t.command: level `{}` cannot be declared: a script command is level 0, 1 or 2 (level 3 is never allowed)",
+                        "t.command: level `{}` cannot be declared: a script command is level 1 or 2 (level 3 is never allowed)",
                         shown(text)
                     ),
                 );
                 f.fix = Some("level = 2".to_owned());
                 out.push(f);
+            }
+        } else if key == "args" && toks[fs + 2].is("{") {
+            check_command_args(toks, fs + 2, out);
+        }
+    }
+}
+
+/// The `args` list of `t.command`: each written-out argument's keys and
+/// its `type`, as the loader checks them.
+fn check_command_args(toks: &[Token], open: usize, out: &mut Vec<Finding>) {
+    let close = matching(toks, open);
+    for (as_, ae) in split_top(toks, open + 1, close) {
+        if !toks[as_].is("{") {
+            continue;
+        }
+        let end = matching(toks, as_).min(ae);
+        for (fs, fe) in split_top(toks, as_ + 1, end) {
+            if fe - fs < 3 || !toks[fs].is_name() || !toks[fs + 1].is("=") {
+                continue;
+            }
+            let key = &toks[fs].text;
+            if !ARG_KEYS.contains(&key.as_str()) {
+                let suggestion = nearest(key, ARG_KEYS.iter().copied());
+                let mut f = finding(
+                    toks[fs].line,
+                    Severity::Error,
+                    "unknown-arg-key",
+                    format!(
+                        "t.command: an argument has no key `{}`.{} Its keys: {}",
+                        shown(key),
+                        suggestion.map_or_else(String::new, |n| format!(" Did you mean `{n}`?")),
+                        ARG_KEYS.join(", ")
+                    ),
+                );
+                f.fix = suggestion.map(|n| format!("{{ {n} = ... }}"));
+                out.push(f);
+            } else if key == "type" && fe - fs == 3 && toks[fs + 2].kind == Kind::Str {
+                let kind = &toks[fs + 2].text;
+                if crate::registrations::ArgKind::parse(kind).is_none() {
+                    let kinds = crate::registrations::ArgKind::ALL
+                        .map(crate::registrations::ArgKind::as_str);
+                    let suggestion = nearest(kind, kinds);
+                    let mut f = finding(
+                        toks[fs + 2].line,
+                        Severity::Error,
+                        "bad-arg-type",
+                        format!(
+                            "t.command: `{}` is not an argument type.{} Types: {}",
+                            shown(kind),
+                            suggestion
+                                .map_or_else(String::new, |n| format!(" Did you mean `{n}`?")),
+                            kinds.join(", ")
+                        ),
+                    );
+                    f.fix = suggestion.map(|n| format!("type = \"{n}\""));
+                    out.push(f);
+                }
             }
         }
     }

@@ -453,8 +453,8 @@ impl Scheduler {
                 done(Err(JobError::Script(script_error(&script, &e))));
                 return;
             }
-            Err(Resolve::Unavailable(why)) => {
-                done(Err(JobError::Unavailable(why)));
+            Err(Resolve::NoCommand(name)) => {
+                done(Err(JobError::NoCommand(name)));
                 return;
             }
         };
@@ -570,6 +570,12 @@ impl Scheduler {
     }
 
     fn fail(&mut self, job: JobId, error: &mlua::Error) {
+        // bn-6keo: an operation's refusal the script did not catch keeps its
+        // own code, reason and fix.
+        if let Some(refused) = crate::api::command::refusal(error) {
+            self.finish(job, Err(JobError::Refused(refused)));
+            return;
+        }
         let script = self.jobs.get(&job).map(|r| r.script.clone());
         let error = script_error(&script.unwrap_or_default(), error);
         self.finish(job, Err(JobError::Script(error)));
@@ -630,7 +636,8 @@ impl Scheduler {
 
 enum Resolve {
     Lua(mlua::Error),
-    Unavailable(String),
+    /// bn-6keo: the command is not in the running set.
+    NoCommand(String),
 }
 
 /// The function a job's coroutine runs.
@@ -641,11 +648,14 @@ fn resolve(lua: &Lua, kind: &JobKind) -> Result<Function, Resolve> {
             .set_name(format!("={EVAL_NAME}"))
             .into_function()
             .map_err(Resolve::Lua),
-        // bn-6keo: `JobKind::Command`, the function `t.command` registered.
         JobKind::RunFile { path, args, source } => run_file(lua, path, args, source),
-        other => Err(Resolve::Unavailable(format!(
-            "this kind of job is not available yet: {other:?}"
-        ))),
+        // bn-6keo: `JobKind::Command`, the function `t.command` registered.
+        JobKind::Command { name, args } => {
+            let Some((_, handler)) = crate::loader::command_handler(lua, name) else {
+                return Err(Resolve::NoCommand(name.clone()));
+            };
+            crate::api::command::job(lua, name, handler, args).map_err(Resolve::Lua)
+        }
     }
 }
 

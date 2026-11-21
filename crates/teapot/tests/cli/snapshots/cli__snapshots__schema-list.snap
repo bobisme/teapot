@@ -628,6 +628,14 @@ expression: pretty(&listing)
       "name": "scope.suggest",
       "streaming": false,
       "summary": "Offer what to put in scope, from recorded traffic and the pass"
+    },
+    {
+      "command": "commands list",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "commands.list",
+      "streaming": false,
+      "summary": "List the commands the running engine's scripts define (t.command)"
     }
   ]
 }

@@ -77,6 +77,40 @@ pub fn write_envelope(out: &mut dyn Write, env: &Envelope, style: &Style) -> io:
     out.flush()
 }
 
+/// bn-6keo: writes a script command's result in text or pretty
+/// ([`text::script_result`]); JSON is the envelope as for every command.
+///
+/// # Errors
+///
+/// An I/O error from `out` (a closed pipe).
+pub fn write_script_result(out: &mut dyn Write, env: &Envelope, style: &Style) -> io::Result<()> {
+    let text = match style.format {
+        Format::Json => line(env)?,
+        Format::Text | Format::Pretty => text::script_result(env, style),
+    };
+    out.write_all(text.as_bytes())?;
+    out.flush()
+}
+
+/// bn-6keo: [`write_script_result`] for a script command's result,
+/// [`write_envelope`] for any other.
+///
+/// # Errors
+///
+/// An I/O error from `out` (a closed pipe).
+pub fn write_result(
+    out: &mut dyn Write,
+    env: &Envelope,
+    style: &Style,
+    script: bool,
+) -> io::Result<()> {
+    if script {
+        write_script_result(out, env, style)
+    } else {
+        write_envelope(out, env, style)
+    }
+}
+
 /// Writes the result of a command that makes a document (`flows export`'s
 /// `content`, bn-30v): the document alone on `out`, as a file would hold
 /// it, and the advice on `err`, so `> file` keeps only the document. To a

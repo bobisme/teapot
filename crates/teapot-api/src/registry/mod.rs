@@ -157,12 +157,40 @@ struct Entry<C> {
     run: RunFn<C>,
 }
 
+/// The future a [`Dynamic`] command's run returns.
+pub type DynamicFuture<'a> = RunFuture<'a>;
+
+/// bn-6keo: commands that exist at run time beside the static ones.
+///
+/// A script's `t.command`. The registry asks it for a name it does not
+/// know; such a command goes through the same argument checks, middleware
+/// (policy lock, audit) and confirmation as a static one.
+pub trait Dynamic<C>: Send + Sync {
+    /// The command called `name`, if there is one now.
+    fn get(&self, ctx: &C, name: &str) -> Option<CommandInfo>;
+
+    /// Every name there is now, for the nearest-name suggestion.
+    fn names(&self, ctx: &C) -> Vec<String>;
+
+    /// Runs `info` with `args`, which the registry has checked against
+    /// `info`'s arguments. Dropping the future cancels the command.
+    fn run<'a>(
+        &'a self,
+        ctx: &'a C,
+        info: &'a CommandInfo,
+        request: &'a Request,
+        args: Value,
+    ) -> DynamicFuture<'a>;
+}
+
 /// The command registry for handlers with context `C`.
 pub struct Registry<C> {
     commands: BTreeMap<&'static str, Entry<C>>,
     middleware: Vec<Box<dyn Middleware>>,
     // bn-1nb: the argument hook (`@sel`).
     prepare: Option<Box<dyn Prepare>>,
+    // bn-6keo: run-time commands (scripts).
+    dynamic: Option<Box<dyn Dynamic<C>>>,
 }
 
 impl<C> Default for Registry<C> {
@@ -171,6 +199,7 @@ impl<C> Default for Registry<C> {
             commands: BTreeMap::new(),
             middleware: Vec::new(),
             prepare: None,
+            dynamic: None,
         }
     }
 }
@@ -181,6 +210,7 @@ impl<C> std::fmt::Debug for Registry<C> {
             .field("commands", &self.commands.keys().collect::<Vec<_>>())
             .field("middleware", &self.middleware.len())
             .field("prepare", &self.prepare.is_some())
+            .field("dynamic", &self.dynamic.is_some())
             .finish()
     }
 }
@@ -241,6 +271,21 @@ impl<C: Sync + 'static> Registry<C> {
         self.prepare = Some(Box::new(prepare));
     }
 
+    /// bn-6keo: sets the layer of run-time commands; see [`Dynamic`].
+    pub fn set_dynamic(&mut self, dynamic: impl Dynamic<C> + 'static) {
+        self.dynamic = Some(Box::new(dynamic));
+    }
+
+    /// bn-6keo: a run-time command's description, as the [`Dynamic`]
+    /// layer gives it now (`None` for static names and unknown ones).
+    #[must_use]
+    pub fn get_dynamic(&self, ctx: &C, name: &str) -> Option<CommandInfo> {
+        if self.commands.contains_key(name) {
+            return None;
+        }
+        self.dynamic.as_ref()?.get(ctx, name)
+    }
+
     /// One command's description.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&CommandInfo> {
@@ -296,13 +341,13 @@ impl<C: Sync + 'static> Registry<C> {
         request: &Request,
         items: &mut (dyn ItemSink + Send),
     ) -> Result<Envelope, CommandError> {
-        let entry = self.commands.get(request.command.as_str()).ok_or_else(|| {
-            CommandError::usage(
-                reason::UNKNOWN_COMMAND,
-                format!("no command named {}", request.command),
-            )
-            .with_fix("teapot --help")
-        })?;
+        let Some(entry) = self.commands.get(request.command.as_str()) else {
+            // bn-6keo: a run-time command, or the nearest name.
+            if let Some(info) = self.get_dynamic(ctx, &request.command) {
+                return self.invoke_dynamic(ctx, &info, request).await;
+            }
+            return Err(self.unknown(ctx, &request.command));
+        };
         let args = check_args(&entry.info, &request.args)?;
         let help = format!("teapot {} --help", entry.info.spec().words());
         let (parsed, destructive) = (entry.parse)(args).map_err(|e| {
@@ -331,6 +376,126 @@ impl<C: Sync + 'static> Registry<C> {
         }
         result
     }
+}
+
+impl<C: Sync + 'static> Registry<C> {
+    /// bn-6keo: the error for a name no command has, with the nearest name
+    /// (static or run-time) as the fix.
+    fn unknown(&self, ctx: &C, name: &str) -> CommandError {
+        let dynamic = self
+            .dynamic
+            .as_ref()
+            .map_or_else(Vec::new, |d| d.names(ctx));
+        let names = self
+            .commands
+            .keys()
+            .copied()
+            .chain(dynamic.iter().map(String::as_str));
+        teapot_core::filter::error::nearest(name, names).map_or_else(
+            || {
+                CommandError::usage(reason::UNKNOWN_COMMAND, format!("no command named {name}"))
+                    .with_fix("teapot --help")
+            },
+            |near| {
+                CommandError::usage(
+                    reason::UNKNOWN_COMMAND,
+                    format!("no command named {name}; did you mean {near}?"),
+                )
+                .with_fix(format!("teapot {} --help", near.replace('.', " ")))
+            },
+        )
+    }
+
+    /// bn-6keo: one run-time command through the same steps as a static
+    /// one: arguments, middleware, confirmation, handler, middleware.
+    async fn invoke_dynamic(
+        &self,
+        ctx: &C,
+        info: &CommandInfo,
+        request: &Request,
+    ) -> Result<Envelope, CommandError> {
+        let dynamic = self
+            .dynamic
+            .as_ref()
+            .ok_or_else(|| CommandError::system(reason::INTERNAL, "no run-time command layer"))?;
+        let args = check_args(info, &request.args)?;
+        let args = check_values(info, args)?;
+        let destructive = info.spec().destructive;
+        let invocation = Invocation {
+            command: info,
+            request,
+            destructive,
+        };
+        let before = self
+            .middleware
+            .iter()
+            .try_for_each(|m| m.before(&invocation));
+        let result = match before.and_then(|()| confirm(info, destructive, request)) {
+            Ok(()) => dynamic.run(ctx, info, request, args).await,
+            Err(e) => Err(e),
+        };
+        let outcome = match &result {
+            Ok(envelope) => Outcome::Done(envelope),
+            Err(error) => Outcome::Failed(error),
+        };
+        for m in self.middleware.iter().rev() {
+            m.after(&invocation, outcome);
+        }
+        result
+    }
+}
+
+/// bn-6keo: checks the values of a run-time command's arguments against
+/// its argument list (its handler has no Rust type to parse them into):
+/// required ones present, each of its declared type. `null` counts as
+/// absent and is dropped.
+fn check_values(info: &CommandInfo, args: Value) -> Result<Value, CommandError> {
+    let help = format!("teapot {} --help", info.spec().words());
+    let mut map = match args {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+    map.retain(|_, v| !v.is_null());
+    for arg in info.args() {
+        let Some(value) = map.get(&arg.name) else {
+            if arg.required {
+                return Err(CommandError::usage(
+                    reason::INVALID_ARGUMENTS,
+                    format!("{} needs --{}", info.name(), arg.long),
+                )
+                .with_fix(help));
+            }
+            continue;
+        };
+        let fits = match &arg.value {
+            ValueType::Boolean => value.is_boolean(),
+            ValueType::String => value.is_string(),
+            ValueType::Integer => value.is_i64() || value.is_u64(),
+            ValueType::Number => value.is_number(),
+            ValueType::Choice(choices) => value
+                .as_str()
+                .is_some_and(|v| choices.iter().any(|c| c == v)),
+        };
+        if !fits {
+            return Err(CommandError::usage(
+                reason::INVALID_ARGUMENTS,
+                format!(
+                    "{}: --{} takes {}, not {value}",
+                    info.name(),
+                    arg.long,
+                    match &arg.value {
+                        ValueType::Boolean => "true or false",
+                        ValueType::String => "text",
+                        ValueType::Integer => "a whole number",
+                        ValueType::Number => "a number",
+                        ValueType::Choice(_) => "one of its choices",
+                    }
+                ),
+            )
+            .with_fix(help));
+        }
+    }
+    Ok(Value::Object(map))
 }
 
 /// Rejects arguments that are not an object or name an argument the command

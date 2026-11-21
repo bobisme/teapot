@@ -60,6 +60,40 @@ pub fn envelope(env: &Envelope, style: &Style) -> String {
     out
 }
 
+/// bn-6keo: renders a script command's result, whose shape no declaration
+/// gives: a list of scalars one per line, a list of flat objects as a table,
+/// a flat object as key/value lines, a scalar alone, anything else as indented JSON (escaped as a block, so
+/// newlines stay and control bytes do not). Then the advice.
+#[must_use]
+pub fn script_result(env: &Envelope, style: &Style) -> String {
+    let scalar = |v: &Value| !v.is_array() && !v.is_object();
+    let flat = |v: &Value| v.as_object().is_some_and(|m| m.values().all(scalar));
+    let mut out = String::new();
+    match &env.value {
+        Value::Array(items) if items.iter().all(scalar) => table(&mut out, items, style),
+        Value::Array(items) if items.iter().all(flat) => table(&mut out, items, style),
+        Value::Object(map) if map.values().all(scalar) => record(&mut out, map, style),
+        Value::Null => {}
+        value if scalar(value) => {
+            out.push_str(&cell(value, style));
+            out.push('\n');
+        }
+        value => {
+            let json = serde_json::to_string_pretty(value).unwrap_or_default();
+            if style.raw {
+                out.push_str(&json);
+            } else {
+                out.push_str(&escape_str(&json, Mode::Block));
+            }
+            out.push('\n');
+        }
+    }
+    for advice in &env.advice {
+        advice_line(&mut out, advice, style);
+    }
+    out
+}
+
 /// Renders one streamed item as one line (no padding: later widths are not
 /// known yet).
 #[must_use]

@@ -126,6 +126,153 @@ fn read_inputs(command: &str, args: &mut serde_json::Value) -> Result<(), Comman
     Ok(())
 }
 
+/// bn-6keo: the index and text of the first command word of `args` (after
+/// the program; global flags and their values skipped), up to `--`.
+fn first_word(args: &[OsString]) -> Option<(usize, String)> {
+    let mut skip_value = false;
+    for (at, arg) in args.iter().enumerate().skip(1) {
+        let word = arg.to_string_lossy();
+        if skip_value {
+            skip_value = false;
+            continue;
+        }
+        if word == "--" {
+            return None;
+        }
+        if let Some(flag) = word.strip_prefix("--") {
+            skip_value = !flag.contains('=')
+                && teapot_api::registry::argv::global_flag(flag).is_some_and(|g| g.takes_value);
+            continue;
+        }
+        if word.starts_with('-') {
+            continue;
+        }
+        return Some((at, word.into_owned()));
+    }
+    None
+}
+
+/// bn-6keo: the `--project` of `args`, if given.
+fn project_arg(args: &[OsString]) -> Option<std::path::PathBuf> {
+    let mut words = args.iter().skip(1);
+    while let Some(w) = words.next() {
+        if w == "--" {
+            return None;
+        }
+        if w == "--project" {
+            return words.next().map(std::path::PathBuf::from);
+        }
+        if let Some(dir) = w.to_str().and_then(|w| w.strip_prefix("--project=")) {
+            return Some(dir.into());
+        }
+    }
+    None
+}
+
+/// bn-6keo: the running engine's script commands, as the CLI describes
+/// commands; `None` when no engine runs.
+fn engine_script_commands(
+    project: Option<&std::path::Path>,
+    engines: &dyn Engines,
+) -> Result<Option<Vec<teapot_api::commands::script_commands::ScriptCommand>>, CommandError> {
+    use teapot_api::commands::script_commands::LIST;
+    let Some(mut engine) = engines.connect(project)? else {
+        return Ok(None);
+    };
+    let call = Call {
+        command: LIST.to_owned(),
+        args: serde_json::json!({}),
+        confirmation: Confirmation::None,
+    };
+    let envelope = engine.invoke(&call, &mut teapot_api::registry::NoItems)?;
+    serde_json::from_value(envelope.value)
+        .map(Some)
+        .map_err(|e| {
+            CommandError::system(
+                "engine-reply",
+                format!("the engine's list of script commands did not parse: {e}"),
+            )
+        })
+}
+
+/// bn-6keo: script commands on the command line.
+///
+/// When the first command word is not a built-in noun or command, or the
+/// line asks for the root help (`teapot help`, `teapot --help`), the CLI
+/// asks the running engine for its script commands (`commands list`) and
+/// adds them to `catalog`, so they parse, show `--help` and list in the
+/// root help like built-ins. A dotted first word under a script noun
+/// (`orders.dump`) is split into its words. With no engine running, a
+/// first word that could only be a script command (no built-in is near it)
+/// is exit 2 with the command that starts one.
+///
+/// # Errors
+///
+/// Exit 2 when no engine runs for such a word, or the engine cannot be
+/// asked.
+fn script_commands(
+    args: &[OsString],
+    catalog: Catalog,
+    engines: &dyn Engines,
+) -> Result<(Vec<OsString>, Catalog), CommandError> {
+    let mut args = args.to_vec();
+    let first = first_word(&args);
+    let help_only = || args.iter().skip(1).any(|a| a == "--help" || a == "-h");
+    let unknown = match &first {
+        Some((_, word)) if word == "help" => false,
+        Some((_, word)) => {
+            let noun = word.split('.').next().unwrap_or_default();
+            !catalog.knows(noun)
+        }
+        None => false,
+    };
+    let root_help = match &first {
+        Some((_, word)) => word == "help",
+        None => help_only(),
+    };
+    if !unknown && !root_help {
+        return Ok((args, catalog));
+    }
+    let project = project_arg(&args);
+    let listed = match engine_script_commands(project.as_deref(), engines) {
+        Ok(listed) => listed,
+        // The root help does not need the engine.
+        Err(_) if root_help => None,
+        Err(e) => return Err(e),
+    };
+    let Some(listed) = listed else {
+        if let Some((_, word)) = first.filter(|_| unknown)
+            && teapot_api::commands::script_commands::is_name(&word)
+            && catalog.suggest(&cli::words(&args)).is_empty()
+        {
+            let words = word.replace('.', " ");
+            return Err(CommandError::system(
+                "engine-not-running",
+                format!(
+                    "teapot {words} is not a built-in command; if a script defines it (t.command), it needs a running engine that loaded the script, and none runs for this project"
+                ),
+            )
+            .with_fix("teapot proxy start"));
+        }
+        return Ok((args, catalog));
+    };
+    let extra =
+        teapot_api::commands::script_commands::infos(&listed, &|name| catalog.get(name).is_some());
+    let catalog = catalog
+        .with(extra)
+        .map_err(|e| CommandError::system(teapot_api::registry::reason::INTERNAL, e.to_string()))?;
+    // A dotted word under a script noun is its words, so a misspelt verb
+    // gets clap's nearest-verb suggestion as a built-in's does.
+    if let Some((at, word)) = first
+        && word.contains('.')
+        && catalog.knows(word.split('.').next().unwrap_or_default())
+    {
+        let words: Vec<OsString> = word.split('.').map(OsString::from).collect();
+        args.splice(at..=at, words);
+    }
+    Ok((args, catalog))
+}
+
 /// Runs one command line and returns the exit code.
 fn run(
     args: &[OsString],
@@ -152,6 +299,12 @@ fn run(
             Exit::System
         };
     }
+    // bn-6keo: an unknown name may be a script command of the running engine.
+    let (args, catalog) = match script_commands(args, catalog, engines) {
+        Ok(found) => found,
+        Err(e) => return errors::report(stderr, &e, &early),
+    };
+    let args = args.as_slice();
     let mut parsed = match catalog.parse(args) {
         Ok(p) => p,
         Err(e) => {
@@ -225,8 +378,10 @@ fn run(
                 .map(|field| {
                     format::write_document(stdout, stderr, &envelope, field, &style, env.stdout_tty)
                 });
+            // bn-6keo: a script command's result is laid out by its shape.
+            let script = info.is_dynamic();
             let written =
-                document.unwrap_or_else(|| format::write_envelope(stdout, &envelope, &style));
+                document.unwrap_or_else(|| format::write_result(stdout, &envelope, &style, script));
             if written.is_err() {
                 // The reader went away (a closed pipe); nothing to report to.
                 return Exit::System;

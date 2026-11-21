@@ -1,0 +1,5 @@
+---
+source: crates/teapot/tests/cli/script_commands.rs
+expression: "stderr(&lab.run(&[\"orders.boom\"]))"
+---
+Error: orders.boom: orders:22: attempt to index a nil value (local 'orders') (script-error)
