@@ -14,4 +14,5 @@ request 154 bytes:
   content-length: 51
   
   {"id":7,"items":[{"sku":"a1","qty":2}],"note":"ok"}
+session  none (none)
 Next: teapot flows replay 1 --times 3

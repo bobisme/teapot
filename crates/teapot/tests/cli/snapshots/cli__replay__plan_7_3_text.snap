@@ -4,5 +4,6 @@ expression: steady_text(&text)
 ---
 3  200  51  0ms
 diff  status same  body_similarity 1.00  identical yes
+session  none (none)
 Note: @-2 is flow 1
 Next: teapot flows diff 1 3

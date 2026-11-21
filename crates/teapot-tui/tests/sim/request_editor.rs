@@ -162,6 +162,7 @@ fn replayed(id: u64, status: u16) -> Value {
         "diff": {"status": "changed", "body_similarity": 0.25, "identical": false},
         "dry_run": false, "destination": "http://shop.example.test:80", "notes": [],
         "flows": [], "ended_by": null, "plan": null, "text": "",
+        "session": {"name": null, "source": "none"}, "withheld": null,
     })
 }
 

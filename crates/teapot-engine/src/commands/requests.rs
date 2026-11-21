@@ -36,10 +36,12 @@ use teapot_core::flow::{
 use teapot_core::names::canonical::{WireHost, canonicalize_authority};
 use teapot_core::scope::entry::explicit_port;
 
+use super::session_flag::{Chosen, choose, csrf_used, withheld_advice, withheld_headers};
 use crate::engine::EngineCtx;
 use crate::gate::scope::check_originated;
 use crate::replay::{Message, Replayed, Send as Sending};
 use crate::stop::WorkKind;
+use teapot_api::commands::sessions::{SessionUsed, WithheldHeaders};
 
 /// The work label on the stop path; never request bytes.
 const LABEL: &str = "requests send";
@@ -390,10 +392,23 @@ fn outcome_exit(replayed: &Replayed) -> Result<(), CommandError> {
     Err(error)
 }
 
-fn reply(destination: &Destination, request: &[u8], replayed: &Replayed) -> Reply<RequestSent> {
+fn reply(
+    destination: &Destination,
+    request: &[u8],
+    replayed: &Replayed,
+    used: &SessionUsed,
+    withheld: Option<&WithheldHeaders>,
+) -> Reply<RequestSent> {
     let hops: Vec<SentHop> = replayed.hops.iter().map(hop_of).collect();
     let first = hops.first().and_then(|h| h.flow);
     let last = hops.last();
+    let mut session_text = used.line();
+    if let Some(w) = withheld {
+        let _ = std::fmt::Write::write_fmt(
+            &mut session_text,
+            format_args!("; withheld {} ({})", w.names.join(", "), w.reason),
+        );
+    }
     let mut out = Reply::new(RequestSent {
         dry_run: false,
         destination: show(destination),
@@ -403,7 +418,14 @@ fn reply(destination: &Destination, request: &[u8], replayed: &Replayed) -> Repl
         status: last.and_then(|h| h.status),
         hops,
         would_refuse: None,
+        session: used.clone(),
+        withheld: withheld.cloned(),
+        csrf: None,
+        session_text,
     });
+    if let Some(w) = withheld {
+        out = out.advise(withheld_advice(used, w, &show(destination)));
+    }
     for hop in &replayed.hops {
         if let crate::replay::Outcome::Unknown { .. } | crate::replay::Outcome::Stopped { .. } =
             &hop.outcome
@@ -439,6 +461,13 @@ impl Handler<EngineCtx> for RequestsSend {
         let built = build(ctx, &args);
         async move {
             let built = built?;
+            // bn-2ife: `--session`, else the project default, else none; raw
+            // bytes take no default.
+            let chosen: Chosen = choose(
+                ctx.sessions.sessions(),
+                args.session.as_deref(),
+                matches!(built.message, Message::Raw(_)),
+            )?;
             if args.dry_run {
                 let bytes = dry_bytes(&built.message)?;
                 let would_refuse = scope_verdict(ctx, &built);
@@ -451,6 +480,10 @@ impl Handler<EngineCtx> for RequestsSend {
                     status: None,
                     hops: Vec::new(),
                     would_refuse: would_refuse.clone(),
+                    session_text: chosen.used.line(),
+                    session: chosen.used.clone(),
+                    withheld: None,
+                    csrf: None,
                 })
                 .advise(Advice::new(
                     AdviceLevel::Info,
@@ -494,20 +527,28 @@ impl Handler<EngineCtx> for RequestsSend {
                 Message::Raw(bytes) => bytes.clone(),
                 other @ Message::Request { .. } => dry_bytes(other)?,
             };
-            // bn-wef0: through `SessionSend`, as the project default
-            // session (none until `sessions use`, bn-4rt6); raw bytes go as
-            // written. bn-2ife: `--session` comes first here.
-            let session = matches!(send.message, Message::Request { .. })
-                .then(|| ctx.sessions.sessions().default_session())
-                .flatten();
-            let replayed = client
-                .send(&cx, crate::sessions::SessionRequest::new(send, session))
+            // bn-wef0: through `SessionSend`; raw bytes go as written.
+            let answered = client
+                .send(
+                    &cx,
+                    crate::sessions::SessionRequest::new(send, chosen.reference.clone()),
+                )
                 .await
-                .map_err(|e| CommandError::from(&e))?
-                .replayed;
+                .map_err(|e| CommandError::from(&e))?;
+            let withheld = answered.withheld.map(withheld_headers);
+            let csrf = csrf_used(&answered.csrf);
+            let replayed = answered.replayed;
             client.committed().await;
             outcome_exit(&replayed)?;
-            Ok(reply(&built.destination, &bytes, &replayed))
+            let mut out = reply(
+                &built.destination,
+                &bytes,
+                &replayed,
+                &chosen.used,
+                withheld.as_ref(),
+            );
+            out.value.csrf = csrf;
+            Ok(out)
         }
     }
 }

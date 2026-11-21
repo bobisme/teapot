@@ -107,8 +107,7 @@ pub(super) trait SessionHost: ProjectCtx {
     /// A session was created, changed or removed (`None`: the default
     /// session changed). A running engine learns of it here.
     fn changed(&self, _session: Option<&SessionName>) {
-        // bn-wef0: session changed. The engine drops its in-memory copy of
-        // the session (and rereads `[sessions] default`) here.
+        // Offline there is no engine holding a copy: nothing to tell.
     }
 }
 
@@ -135,10 +134,27 @@ impl SessionHost for EngineCtx {
 
     /// bn-1vwh: the running engine rereads the session the command wrote
     /// (`Sessions::invalidate`), so the next send, `t.sessions.get` and
-    /// hook see it. Without this a session created while the engine runs was
-    /// unknown to it until the next start.
+    /// hook see it (bn-2ife: and `[sessions] default`). The engine drops its in-memory copy of the session (or rereads
+    /// `[sessions] default`). `invalidate` waits for the store writer, so it
+    /// runs on a short-lived thread of its own (the pattern of
+    /// `lua::stop_off_worker`) and is joined before the command answers:
+    /// the next send already sees the change.
     fn changed(&self, session: Option<&SessionName>) {
-        self.sessions.sessions().invalidate(session);
+        let sessions = self.sessions.sessions().clone();
+        let name = session.cloned();
+        let spawned = std::thread::Builder::new()
+            .name("teapot-sessions-changed".to_owned())
+            .spawn(move || sessions.invalidate(name.as_ref()));
+        match spawned {
+            Ok(handle) => {
+                if handle.join().is_err() {
+                    tracing::error!("sessions: the change was not taken up (the thread panicked)");
+                }
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "sessions: no thread to take up a session change; a restart picks it up");
+            }
+        }
     }
 
     fn write<R: Send + 'static>(
@@ -761,15 +777,22 @@ fn use_session(
         (None, false) => {
             return Err(CommandError::usage(
                 "session-needed",
-                "name the session to use, or pass --none (or `anon`) for no default",
+                "name the session to use, or pass --none (or `none`) for no default",
             )
             .with_fix("teapot sessions list"));
         }
         (None, true) => None,
+        (Some(text), false) if text.eq_ignore_ascii_case("none") => None,
         (Some(text), false) => match SessionRef::parse(text).map_err(|e| {
             CommandError::usage("bad-session-name", e.to_string()).with_fix("teapot sessions list")
         })? {
-            SessionRef::Anon => None,
+            SessionRef::Anon => {
+                return Err(CommandError::usage(
+                    "default-anon",
+                    "`anon` cannot be the default: a default that strips credentials from every send is a trap; pass `--session anon` on the command instead",
+                )
+                .with_fix("teapot sessions use --none"));
+            }
             SessionRef::Named(name) => Some(name),
         },
     };
@@ -837,6 +860,10 @@ fn remove(
         save_config(&mut config, &sessions)?;
     }
     ctx.changed(Some(&name));
+    if default_cleared {
+        // bn-2ife: the project default went with it.
+        ctx.changed(None);
+    }
     Ok(Reply::new(result).next("teapot sessions list"))
 }
 

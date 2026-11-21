@@ -6,4 +6,5 @@ flow           1
 status         200
 destination    http://127.0.0.1:PORT
 request_bytes  137
+session_text   session  none (none)
 Next: teapot flows show 1 --project <root>/p

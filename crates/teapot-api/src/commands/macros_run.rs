@@ -56,8 +56,9 @@ pub const MACRO_SETTING: &str = "macro";
 pub struct MacrosRunArgs {
     /// The macro: its file name without `.toml`.
     pub name: String,
-    /// The session the steps are sent as; default: the project's default
-    /// session (`sessions use`), else none.
+    /// `NAME`: the session the steps are sent as. `anon`: no credentials.
+    /// `none`: no session. Default: the project's default session
+    /// (`sessions use`), else none.
     #[serde(default)]
     pub session: Option<String>,
     /// Stop after this step (from 1): the steps after it are not sent.
@@ -180,16 +181,23 @@ impl Command for MacrosRun {
          against the units left, and sends nothing. A run's steps are real \
          actions, so it is level 2: off a terminal it needs --yes. The run \
          is a job (`jobs list`); `macros list` shows its end as the macro's \
-         last run. Needs a running engine.",
+         last run. --session NAME runs as that session; `--session anon` sends \
+         with no credentials (Cookie, Authorization and every session's extra \
+         header names are removed); `--session none` sends no session, \
+         overriding the project default; without it the project default \
+         (`teapot sessions use`) applies. A macro that names `{{secret:...}}` or \
+         `{{session...}}` needs a real session: anon and none refuse it \
+         (`macro-needs-session`). Pass --session explicitly. Needs a running engine.",
     )
     .mutating()
+    .sends()
     .destructive(Destructive::Confirm)
     .rows_field("steps")
     .columns(&["step", "method", "url", "outcome", "status", "class", "flow", "set"])
     .ascii_text()
     .args(&[
         ArgHint::positional("name").value_name("NAME"),
-        ArgHint::flag("session").value_name("SESSION"),
+        ArgHint::flag("session").value_name("NAME|anon|none"),
         ArgHint::flag("until").value_name("STEP"),
     ])
     .examples(&[

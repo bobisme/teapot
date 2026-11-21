@@ -612,6 +612,14 @@ pub const TOPICS: &[Topic] = &[
             // bn-2pcb: sessions check.
 
             // bn-2ife: --session on flows replay and requests send.
+            step(
+                "Send a new request as a session (agents: always pass --session, so the result does not depend on the project default); the result names the session and any header its origins kept off",
+                "teapot requests send GET https://app.example.test/account --session alice",
+            ),
+            step(
+                "Replay a captured flow as a session, or as recorded with `--session anon`",
+                "teapot flows replay 412 --session alice",
+            ),
         ],
     },
     Topic {

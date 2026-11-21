@@ -107,15 +107,9 @@ fn last_step(mac: &Macro, until: Option<u32>) -> Result<usize, CommandError> {
 }
 
 fn session_of(ctx: &EngineCtx, given: Option<&str>) -> Result<Option<SessionRef>, CommandError> {
-    given.map_or_else(
-        || Ok(ctx.sessions.sessions().default_session()),
-        |text| {
-            SessionRef::parse(text).map(Some).map_err(|e| {
-                CommandError::usage("bad-session-name", e.to_string())
-                    .with_advice(Advice::next("teapot sessions list"))
-            })
-        },
-    )
+    // bn-2ife: NAME / anon / none / the project default, as every sender.
+    // The result keeps its own `session` field (the name, null for none).
+    super::session_flag::choose(ctx.sessions.sessions(), given, false).map(|c| c.reference)
 }
 
 fn base_run(mac: &Macro, session: Option<&SessionRef>, last: usize) -> MacroRun {

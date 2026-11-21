@@ -8,7 +8,7 @@ Usage: teapot sessions create [OPTIONS] <NAME>
 
 Arguments:
   <NAME>  The session name: letters, digits, `_` and `-`, at most 64 bytes
-          (`anon` and `default` are reserved).
+          (`anon`, `none` and `default` are reserved).
 
 Options:
       --cookie <NAME=@FILE>     A cookie, `NAME=VALUE`. A value that starts with `@` is always read as

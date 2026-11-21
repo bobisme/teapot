@@ -19,7 +19,7 @@ expression: pretty(schema)
           },
           "session": {
             "default": null,
-            "description": "The session the steps are sent as; default: the project's default\nsession (`sessions use`), else none.",
+            "description": "`NAME`: the session the steps are sent as. `anon`: no credentials.\n`none`: no session. Default: the project's default session\n(`sessions use`), else none.",
             "type": [
               "string",
               "null"

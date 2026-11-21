@@ -537,8 +537,10 @@ fn use_sets_clears_and_checks_the_default() {
     assert_eq!(used["default"]["saved"], true, "{used}");
     let swapped = json(&root, &["sessions", "use", "alice"], 0);
     assert_eq!(swapped["default"]["previous"], "bob", "{swapped}");
-    // `anon` and `--none` clear it.
-    let cleared = json(&root, &["sessions", "use", "anon"], 0);
+    // bn-2ife: `anon` cannot be the default; `none` and `--none` clear it.
+    let refused = json(&root, &["sessions", "use", "anon"], 1);
+    assert_eq!(refused["error"]["reason"], "default-anon", "{refused}");
+    let cleared = json(&root, &["sessions", "use", "none"], 0);
     assert_eq!(cleared["default"]["default"], Value::Null, "{cleared}");
     assert!(!config(&root).contains("default"), "{}", config(&root));
     json(&root, &["sessions", "use", "bob"], 0);

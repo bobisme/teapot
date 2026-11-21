@@ -54,6 +54,7 @@ pub mod scripts;
 pub mod scripts_check;
 pub mod scripts_new;
 pub mod scripts_trust;
+pub mod session_flag;
 pub mod sessions;
 pub mod sessions_capture;
 pub mod sessions_check;
