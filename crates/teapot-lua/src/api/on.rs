@@ -49,7 +49,7 @@ use teapot_core::noise::NoiseClass;
 use crate::api::Role;
 use crate::api::reference::{ApiEntry, Availability};
 use crate::error::{ErrorKind, ScriptError};
-use crate::flow::edit::{change_of, hook_flow_object_for};
+use crate::flow::edit::{change_of, checkpoint_of, hook_flow_object_for, restore};
 use crate::handoff::{BodyState, FlowChange, FlowSnapshot, HookCall, HookEvent, HookRef};
 use crate::hook::{Dispatch, HOST_SCRIPT, HookFailure, Setup, script_error, spent};
 use crate::registrations::{HookReg, Registrations};
@@ -635,10 +635,21 @@ impl Dispatch for ScriptDispatch {
         let mut so_far = FlowChange::default();
         let running = Arc::clone(&self.running);
         let _marker = Running(&running);
-        for &at in &hooks {
+        let mut failed: Vec<ScriptError> = Vec::new();
+        for (n, &at) in hooks.iter().enumerate() {
             let Some((script, function)) = self.function(at) else {
                 tracing::warn!(%op, ?at, "a hook call names a hook this set does not have");
                 continue;
+            };
+            // bn-9lfc: a script that already failed in this call runs no
+            // more hooks of it (its edits are gone; one error per script).
+            if failed.iter().any(|e| e.script == script) {
+                continue;
+            }
+            // bn-9lfc: taken only when a later hook could see the object.
+            let before = match &flow {
+                Some(object) if n + 1 < hooks.len() => checkpoint_of(object).ok(),
+                _ => None,
             };
             // bn-1gbx: `t.store` and `t.log` act for this hook's script.
             crate::api::store::running_hook(lua, script);
@@ -650,13 +661,34 @@ impl Dispatch for ScriptDispatch {
                 |object| function.call::<()>(object.clone()),
             );
             // A hook that caught the limit error and returned spent the
-            // call's budget: it fails, not the next hook (bn-39op).
-            if let Some(cause) = ran.err().or_else(|| spent(lua)) {
+            // call's budget: it fails, not the next hook (bn-39op). A spent
+            // budget or a stop ends the call (bn-9lfc).
+            if let Some(cause) = spent(lua) {
                 return Err(Box::new(HookFailure {
                     script: script.to_owned(),
-                    cause,
-                    partial: so_far,
+                    cause: ran.err().unwrap_or(cause),
+                    partial: FlowChange { failed, ..so_far },
                 }));
+            }
+            if let Err(cause) = ran {
+                let error = script_error(script, &cause);
+                // bn-9lfc: an ordinary error leaves the state and the budget
+                // fine: this hook's edits go, the later scripts run on. Any
+                // other kind (memory) ends the call as before.
+                if error.kind != ErrorKind::Runtime {
+                    return Err(Box::new(HookFailure {
+                        script: script.to_owned(),
+                        cause,
+                        partial: FlowChange { failed, ..so_far },
+                    }));
+                }
+                if let (Some(object), Some(point)) = (&flow, before) {
+                    restore(object, point)
+                        .map_err(|cause| Box::new(HookFailure::new(script, cause)))?;
+                }
+                tracing::debug!(%op, script, %error, "a hook raised; the later scripts' hooks go on");
+                failed.push(error);
+                continue;
             }
             if let Some(object) = &flow {
                 let now =
@@ -669,6 +701,7 @@ impl Dispatch for ScriptDispatch {
                 so_far = FlowChange { action_by, ..now };
             }
         }
+        so_far.failed = failed;
         Ok(so_far)
     }
 }
@@ -1049,16 +1082,12 @@ mod tests {
                 Some(snapshot("GET", "a.test", "/", None)),
             )
             .expect("matches");
-        let failure = loaded
-            .dispatch
-            .run(&lua, call_of(plan))
-            .expect_err("t.on in a hook raises");
-        assert_eq!(failure.script, "late");
-        assert!(
-            failure.cause.to_string().contains(NOT_LOADING),
-            "{}",
-            failure.cause
-        );
+        let change = loaded.dispatch.run(&lua, call_of(plan)).expect("goes on");
+        let [error] = change.failed.as_slice() else {
+            panic!("t.on in a hook raises: {change:?}");
+        };
+        assert_eq!(error.script, "late");
+        assert!(error.message.contains(NOT_LOADING), "{}", error.message);
     }
 
     #[test]
@@ -1194,7 +1223,9 @@ mod tests {
     }
 
     #[test]
-    fn a_failing_hook_names_its_script_and_stops_the_rest() {
+    fn an_erroring_hook_is_named_and_the_later_scripts_run_on() {
+        // bn-9lfc: `b` raises an ordinary error; `c` still runs. The change
+        // names `b` (with its line) in `failed`.
         let (lua, loaded) = load(&[
             (
                 "a",
@@ -1217,14 +1248,114 @@ mod tests {
                 Some(snapshot("GET", "a.test", "/", None)),
             )
             .expect("matches");
-        let failure = loaded
-            .dispatch
-            .run(&lua, call_of(plan))
-            .expect_err("b fails");
-        let error = script_error(&failure.script, &failure.cause);
+        let change = loaded.dispatch.run(&lua, call_of(plan)).expect("goes on");
+        let [error] = change.failed.as_slice() else {
+            panic!("one failed script: {:?}", change.failed);
+        };
         assert_eq!((error.script.as_str(), error.line), ("b", Some(3)));
+        assert_eq!(error.kind, ErrorKind::Runtime);
         let ran: Vec<String> = lua.load("return ran").eval().expect("ran");
-        assert_eq!(ran, ["a"]);
+        assert_eq!(ran, ["a", "c"]);
+        // Nothing was edited: the request is not handed over (byte-identical).
+        assert!(change.request.is_none() && change.tags.is_empty());
+    }
+
+    #[test]
+    fn a_failing_hooks_partial_edits_are_gone_and_the_others_stay() {
+        // bn-9lfc: `a` edits, `b` edits then raises, `c` edits and reads
+        // what `a` set. Only `b`'s edits (header, tag, note, action) go.
+        let a = "local t = require('teapot')\nt.on('request', function(flow)\n  flow.request.headers:set('X-A', '1')\n  flow:tag('a')\nend)";
+        let b = "local t = require('teapot')\nt.on('request', function(flow)\n  flow.request.headers:set('X-B', '1')\n  flow.request.headers:set('X-A', 'clobbered')\n  flow:tag('b')\n  flow.note = 'b'\n  flow:drop()\n  error('late')\nend)";
+        let c = "local t = require('teapot')\nt.on('request', function(flow)\n  seen_b = flow.request.headers:get('X-B')\n  flow.request.headers:set('X-C', flow.request.headers:get('X-A'))\n  flow:tag('c')\nend)";
+        let (lua, loaded) = load(&[("a", a), ("b", b), ("c", c)]);
+        let mut loaded = loaded.expect("loads");
+        let plan = loaded
+            .table
+            .plan(
+                HookEvent::Request,
+                Some(snapshot("GET", "a.test", "/", None)),
+            )
+            .expect("matches");
+        let change = loaded.dispatch.run(&lua, call_of(plan)).expect("goes on");
+        assert_eq!(change.failed.len(), 1);
+        assert_eq!(change.failed[0].script, "b");
+        let request = change.request.expect("an edited request").request;
+        assert_eq!(request.headers.get(b"x-a"), Some(&b"1"[..]));
+        assert_eq!(request.headers.get(b"x-b"), None);
+        assert_eq!(request.headers.get(b"x-c"), Some(&b"1"[..]));
+        assert_eq!(change.tags, ["a", "c"]);
+        assert_eq!((change.note, change.action), (None, None));
+        let seen: Option<String> = lua.load("return seen_b").eval().expect("seen");
+        assert_eq!(seen, None, "c does not see b's edit");
+    }
+
+    #[test]
+    fn a_script_that_failed_runs_no_more_hooks_in_the_call() {
+        // bn-9lfc: one error per script per call.
+        let a = "local t = require('teapot')\nn = 0\nt.on('request', function() n = n + 1; error('x') end)\nt.on('request', function() n = n + 10 end)";
+        let (lua, loaded) = load(&[("a", a)]);
+        let mut loaded = loaded.expect("loads");
+        let plan = loaded
+            .table
+            .plan(
+                HookEvent::Request,
+                Some(snapshot("GET", "a.test", "/", None)),
+            )
+            .expect("matches");
+        let change = loaded.dispatch.run(&lua, call_of(plan)).expect("goes on");
+        assert_eq!(change.failed.len(), 1);
+        let n: i64 = lua.load("return n").eval().expect("n");
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn a_limit_failure_still_ends_the_call_after_an_earlier_error() {
+        // bn-9lfc: `a` raises (goes on), `b` spins out the budget (ends the
+        // call, blamed on `b`), `c` never runs. `a`'s failure travels in
+        // `partial`.
+        let a = "local t = require('teapot')\nt.on('request', function() error('x') end)";
+        let b = "local t = require('teapot')\nt.on('request', function(flow)\n  flow:tag('b')\n  while true do end\nend)";
+        let c = "local t = require('teapot')\nt.on('request', function(flow) flow:tag('c') end)";
+        let (setup, tables) = setup(
+            Generation(1),
+            vec![
+                ScriptText::new("a", a),
+                ScriptText::new("b", b),
+                ScriptText::new("c", c),
+            ],
+        );
+        let limits = Limits {
+            hook_instructions: 50_000,
+            ..Limits::default()
+        };
+        let host = HookHost::start(&limits, setup).expect("start");
+        let table = tables.recv_timeout(HANG_GUARD).expect("table");
+        let plan = table
+            .plan(
+                HookEvent::Request,
+                Some(snapshot("GET", "a.test", "/", None)),
+            )
+            .expect("matches");
+        let (tx, rx) = mpsc::channel();
+        host.try_call(HookCall {
+            reply: Box::new(move |r| {
+                let _ = tx.send(r);
+            }),
+            ..call_of(plan)
+        })
+        .expect("queued");
+        let reply = rx.recv_timeout(HANG_GUARD).expect("answered");
+        let HookOutcome::Failed { error, partial } = reply.outcome else {
+            panic!("expected a failure: {:?}", reply.outcome);
+        };
+        assert_eq!(
+            (error.script.as_str(), error.kind),
+            ("b", ErrorKind::InstructionLimit)
+        );
+        assert!(partial.tags.is_empty(), "b's edits and c are not in it");
+        assert_eq!(partial.failed.len(), 1);
+        assert_eq!(partial.failed[0].script, "a");
+        host.stop();
     }
 
     #[test]
@@ -1315,13 +1446,10 @@ mod tests {
                 Some(snapshot("GET", "a.test", "/", None)),
             )
             .expect("matches");
-        let failure = loaded
-            .dispatch
-            .run(&lua, call_of(plan))
-            .expect_err("b fails");
-        assert_eq!(failure.script, "b");
-        assert_eq!(failure.partial.tags, ["a"], "b's own tag is not kept");
-        let request = failure.partial.request.expect("a's edit").request;
+        let change = loaded.dispatch.run(&lua, call_of(plan)).expect("goes on");
+        assert_eq!(change.failed[0].script, "b");
+        assert_eq!(change.tags, ["a"], "b's own tag is not kept");
+        let request = change.request.expect("a's edit").request;
         assert_eq!(request.headers.get(b"x-a"), Some(&b"1"[..]));
     }
 

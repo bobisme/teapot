@@ -173,8 +173,8 @@ impl EventCounters {
     fn outcome(&self, event: HookEvent, outcome: &HookOutcome) {
         self.bump(event, 0);
         match outcome {
-            HookOutcome::Done(_) => {}
-            HookOutcome::Failed { .. } => self.bump(event, 1),
+            HookOutcome::Done(change) if change.failed.is_empty() => {}
+            HookOutcome::Done(_) | HookOutcome::Failed { .. } => self.bump(event, 1),
             HookOutcome::TimedOut => self.bump(event, 2),
             HookOutcome::Busy => self.bump(event, 3),
             _ => self.bump(event, 4),
@@ -783,15 +783,25 @@ fn live_flow(
 fn outcome_tags(outcome: HookOutcome, names: &[String]) -> (FlowChange, Vec<String>) {
     let all = |prefix: &str| names.iter().map(|n| script_tag(prefix, n)).collect();
     match outcome {
-        HookOutcome::Done(change) => (change, Vec::new()),
-        HookOutcome::Failed { error, .. } => {
+        HookOutcome::Done(mut change) => {
+            // bn-9lfc: a script raised, the later ones ran on.
+            let tags = std::mem::take(&mut change.failed)
+                .iter()
+                .map(|e| script_tag(ERROR_TAG, &e.script))
+                .collect();
+            (change, tags)
+        }
+        HookOutcome::Failed { error, partial } => {
             // A failed call changes nothing here: a message goes on as it
             // came (its partial edits are not half-applied).
             tracing::warn!(script = %error.script, %error, "a hook failed; nothing changes");
-            (
-                FlowChange::default(),
-                vec![script_tag(ERROR_TAG, &error.script)],
-            )
+            let mut tags: Vec<String> = partial
+                .failed
+                .iter()
+                .map(|e| script_tag(ERROR_TAG, &e.script))
+                .collect();
+            tags.push(script_tag(ERROR_TAG, &error.script));
+            (FlowChange::default(), tags)
         }
         HookOutcome::TimedOut => (FlowChange::default(), all(TIMEOUT_TAG)),
         HookOutcome::Busy => (FlowChange::default(), all(BUSY_TAG)),
@@ -872,5 +882,23 @@ mod tests {
         );
         assert!(change.is_empty());
         assert_eq!(tags, ["script-error:b"]);
+    }
+
+    #[test]
+    fn a_call_that_went_on_past_an_error_keeps_the_change_and_tags_the_script() {
+        // bn-9lfc (websocket_message and the notification hooks too).
+        let names = vec!["a".to_owned(), "b".to_owned()];
+        let done = HookOutcome::Done(FlowChange {
+            message: Some(b"from b".to_vec()),
+            failed: vec![ScriptError::new(
+                "a",
+                teapot_lua::error::ErrorKind::Runtime,
+                "x",
+            )],
+            ..FlowChange::default()
+        });
+        let (change, tags) = outcome_tags(done, &names);
+        assert_eq!(change.message.as_deref(), Some(&b"from b"[..]));
+        assert_eq!(tags, ["script-error:a"]);
     }
 }

@@ -305,3 +305,57 @@ fn a_staller_is_disabled_and_its_healthy_neighbour_is_not() {
     );
     assert_eq!(host.lua.health().report().disabled, 1);
 }
+
+#[test]
+fn a_script_that_errors_every_call_does_not_stop_the_later_scripts() {
+    // bn-9lfc: "a-fails" runs first and raises on every request; "b-fine"
+    // runs after it. Its edit reaches the peer on every flow, the flow is
+    // tagged for the first only, only the first is charged, the first is
+    // disabled at the threshold and the second never is.
+    let host = host(&[("a-fails", FAILS), ("b-fine", FINE)]);
+    for n in 1..=20 {
+        let flowed = flow_through(&host);
+        assert!(
+            text(&flowed.upstream).contains("X-Fine: 1"),
+            "flow {n}: the second script's edit reaches the peer"
+        );
+        assert!(
+            flowed.tags.contains(&format!("{ERROR_TAG}:a-fails")),
+            "flow {n}: {:?}",
+            flowed.tags
+        );
+        assert!(
+            !flowed.tags.contains(&format!("{ERROR_TAG}:b-fine")),
+            "flow {n}: {:?}",
+            flowed.tags
+        );
+        let fine = health_of(&host, "b-fine");
+        assert_eq!((fine.total.errors, fine.consecutive_failures), (0, 0));
+        assert_eq!(fine.total.calls, n);
+    }
+    let fails = health_of(&host, "a-fails");
+    assert_eq!((fails.total.calls, fails.total.errors), (20, 20));
+    assert_eq!(fails.state, DISABLED);
+    assert_eq!(health_of(&host, "b-fine").state, "running");
+    // Disabled: no more tag, the second script still edits.
+    let after = flow_through(&host);
+    assert!(!after.tags.iter().any(|t| t.starts_with(ERROR_TAG)));
+    assert!(text(&after.upstream).contains("X-Fine: 1"));
+    assert_eq!(health_of(&host, "b-fine").state, "running");
+}
+
+#[test]
+fn a_failing_scripts_edits_do_not_reach_the_peer_but_the_later_ones_do() {
+    // bn-9lfc: the first script edits, then raises; the second edits.
+    const EDITS_THEN_FAILS: &str = "local t = require('teapot')\n\
+t.on('request', function(f)\n\
+  f.request.headers:set('X-Half', '1')\n\
+  error('late')\n\
+end)\n";
+    let host = host(&[("a-half", EDITS_THEN_FAILS), ("b-fine", FINE)]);
+    let flowed = flow_through(&host);
+    let upstream = text(&flowed.upstream);
+    assert!(upstream.contains("X-Fine: 1"), "{upstream}");
+    assert!(!upstream.contains("X-Half"), "{upstream}");
+    assert!(flowed.tags.contains(&format!("{ERROR_TAG}:a-half")));
+}
