@@ -1015,7 +1015,14 @@ pub fn run(
         scope_suggest: Arc::default(),
         // bn-272e: the noise settings.
     });
-    let registry = Arc::new(crate::commands::engine_registry(&engine_ctx)?);
+    // The Lua threads run from here on: a failure now stops them (bn-2rim).
+    let registry = match crate::commands::engine_registry(&engine_ctx) {
+        Ok(registry) => Arc::new(registry),
+        Err(e) => {
+            engine_ctx.lua.stop();
+            return Err(e.into());
+        }
+    };
     // M3 (notes/m3-layout.md): what needs the finished context or registry.
     // bn-1qnr: hand the check state's runner the context (`crate::lua::runner`).
     engine_ctx.lua.attach(&engine_ctx);
