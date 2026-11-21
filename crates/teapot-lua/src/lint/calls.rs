@@ -1,0 +1,496 @@
+//! Token helpers, and the check of `t.on(...)` and `t.command(...)` calls
+//! whose arguments are written out in the source (literals).
+
+use std::collections::{HashMap, HashSet};
+
+use teapot_core::filter::error::nearest;
+
+use super::lex::{Kind, Token};
+use super::{Finding, Severity, shown};
+use crate::api::on::{OPTIONS, event_names};
+use crate::handoff::HookEvent;
+
+/// Handler role bit: registered with `t.on` for a flow event.
+pub const HOOK: u8 = 1;
+/// Handler role bit: registered with `t.command`.
+pub const COMMAND: u8 = 2;
+
+/// The keys the options table of `t.command` takes. The loader of
+/// `t.command` (bn-6keo) is the authority; an unknown key is only a warning
+/// here so that a key added later is not called an error.
+pub const COMMAND_OPTIONS: &[&str] = &["help", "args", "level", "mutates"];
+
+/// The index of the token that closes the bracket opened at `open`
+/// (`(`, `{` or `[`), or the end when it never closes.
+#[must_use]
+pub fn matching(toks: &[Token], open: usize) -> usize {
+    let mut depth = 0usize;
+    for (at, tok) in toks.iter().enumerate().skip(open) {
+        if tok.kind != Kind::Sym {
+            continue;
+        }
+        match tok.text.as_str() {
+            "(" | "{" | "[" => depth += 1,
+            ")" | "}" | "]" => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return at;
+                }
+            }
+            _ => {}
+        }
+    }
+    toks.len()
+}
+
+/// The index of the `end` of the function whose `function` keyword is at
+/// `start`, or the end of the tokens.
+#[must_use]
+pub fn block_end(toks: &[Token], start: usize) -> usize {
+    let mut depth = 0usize;
+    let mut awaiting_do = 0usize;
+    for (at, tok) in toks.iter().enumerate().skip(start) {
+        if tok.kind != Kind::Keyword {
+            continue;
+        }
+        match tok.text.as_str() {
+            "function" | "if" | "repeat" => depth += 1,
+            "for" | "while" => {
+                depth += 1;
+                awaiting_do += 1;
+            }
+            "do" => {
+                if awaiting_do > 0 {
+                    awaiting_do -= 1;
+                } else {
+                    depth += 1;
+                }
+            }
+            "end" | "until" => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return at;
+                }
+            }
+            _ => {}
+        }
+    }
+    toks.len()
+}
+
+/// Splits the tokens `from..to` at top-level `,` and `;` (function bodies
+/// and brackets are skipped over). Empty pieces are dropped.
+#[must_use]
+pub fn split_top(toks: &[Token], from: usize, to: usize) -> Vec<(usize, usize)> {
+    let mut pieces = Vec::new();
+    let mut start = from;
+    let mut at = from;
+    let to = to.min(toks.len());
+    while at < to {
+        let tok = &toks[at];
+        if tok.is("function") {
+            at = block_end(toks, at);
+        } else if tok.is("(") || tok.is("{") || tok.is("[") {
+            at = matching(toks, at);
+        } else if tok.is(",") || tok.is(";") {
+            if at > start {
+                pieces.push((start, at));
+            }
+            start = at + 1;
+        }
+        at += 1;
+    }
+    if to > start {
+        pieces.push((start, to));
+    }
+    pieces
+}
+
+/// What the registration scan found.
+#[derive(Debug, Default)]
+pub struct Scan {
+    /// `t.on` calls with a literal event.
+    pub hooks: usize,
+    /// `t.command` calls.
+    pub commands: usize,
+    /// `function` token index to the roles it is registered for.
+    pub handlers: HashMap<usize, u8>,
+}
+
+/// Scans every `alias.on(...)` and `alias.command(...)` call.
+#[must_use]
+pub fn scan(toks: &[Token], aliases: &HashSet<String>, out: &mut Vec<Finding>) -> Scan {
+    let mut found = Scan::default();
+    let named = named_functions(toks);
+    let mut at = 0;
+    while at < toks.len() {
+        let tok = &toks[at];
+        let is_alias = tok.is_name()
+            && aliases.contains(&tok.text)
+            && !(at > 0 && (toks[at - 1].is(".") || toks[at - 1].is(":")));
+        if is_alias
+            && toks.get(at + 1).is_some_and(|t| t.is("."))
+            && toks.get(at + 3).is_some_and(|t| t.is("("))
+            && let Some(field) = toks.get(at + 2)
+        {
+            match field.text.as_str() {
+                "on" => check_on(toks, at + 3, tok.line, &named, &mut found, out),
+                "command" => check_command(toks, at + 3, tok.line, &named, &mut found, out),
+                _ => {}
+            }
+        }
+        at += 1;
+    }
+    found
+}
+
+/// `name` to the index of its `function` keyword, for `local function f`,
+/// `function f`, and `f = function`.
+fn named_functions(toks: &[Token]) -> HashMap<String, usize> {
+    let mut map = HashMap::new();
+    for (at, tok) in toks.iter().enumerate() {
+        if tok.is("function")
+            && let Some(name) = toks.get(at + 1)
+            && name.is_name()
+            && toks.get(at + 2).is_some_and(|t| t.is("("))
+        {
+            map.entry(name.text.clone()).or_insert(at);
+        }
+        if tok.is_name()
+            && toks.get(at + 1).is_some_and(|t| t.is("="))
+            && toks.get(at + 2).is_some_and(|t| t.is("function"))
+            && !(at > 0 && (toks[at - 1].is(".") || toks[at - 1].is(":")))
+        {
+            map.entry(tok.text.clone()).or_insert(at + 2);
+        }
+    }
+    map
+}
+
+const fn finding(line: u32, severity: Severity, code: &'static str, message: String) -> Finding {
+    Finding {
+        line: Some(line),
+        severity,
+        code,
+        message,
+        detail: None,
+        fix: None,
+    }
+}
+
+/// Records `range` as the handler of a registration, when it is a function
+/// literal or the name of a function defined in the file. Returns false when
+/// the argument is plainly not a function.
+fn handler(
+    toks: &[Token],
+    range: (usize, usize),
+    role: u8,
+    named: &HashMap<String, usize>,
+    found: &mut Scan,
+) -> bool {
+    let (s, e) = range;
+    let first = &toks[s];
+    if first.is("function") {
+        *found.handlers.entry(s).or_default() |= role;
+        return true;
+    }
+    if e - s == 1 {
+        if first.is_name() {
+            if let Some(&at) = named.get(&first.text) {
+                *found.handlers.entry(at).or_default() |= role;
+            }
+            return true;
+        }
+        return !matches!(first.kind, Kind::Str | Kind::Number)
+            && !first.is("nil")
+            && !first.is("true")
+            && !first.is("false");
+    }
+    !first.is("{")
+}
+
+fn check_on(
+    toks: &[Token],
+    open: usize,
+    line: u32,
+    named: &HashMap<String, usize>,
+    found: &mut Scan,
+    out: &mut Vec<Finding>,
+) {
+    let close = matching(toks, open);
+    let args = split_top(toks, open + 1, close);
+    let Some(&(s0, e0)) = args.first() else {
+        let mut f = finding(
+            line,
+            Severity::Error,
+            "missing-event",
+            format!("t.on needs an event name first (one of {})", event_names()),
+        );
+        f.fix = Some(r#"t.on("request", function(flow) ... end)"#.to_owned());
+        out.push(f);
+        return;
+    };
+    let mut event = None;
+    if e0 - s0 == 1 && toks[s0].kind == Kind::Str {
+        let name = &toks[s0].text;
+        found.hooks += 1;
+        event = HookEvent::parse(name);
+        if event.is_none() {
+            {
+                let suggestion = nearest(name, HookEvent::ALL.map(HookEvent::as_str));
+                let mut f = finding(
+                    toks[s0].line,
+                    Severity::Error,
+                    "unknown-event",
+                    format!(
+                        "t.on: unknown event `{}`.{} Valid events are: {}",
+                        shown(name),
+                        suggestion.map_or_else(String::new, |n| format!(" Did you mean `{n}`?")),
+                        event_names()
+                    ),
+                );
+                f.fix = suggestion.map(|n| format!("t.on(\"{n}\", ...)"));
+                out.push(f);
+            }
+        }
+    }
+    let lifecycle = matches!(event, Some(HookEvent::Start | HookEvent::Stop));
+    let Some(&last) = args.last().filter(|_| args.len() >= 2) else {
+        let mut f = finding(
+            line,
+            Severity::Error,
+            "missing-handler",
+            "t.on needs a function after the event name".to_owned(),
+        );
+        f.fix = Some(r#"t.on("request", function(flow) ... end)"#.to_owned());
+        out.push(f);
+        return;
+    };
+    let role = if lifecycle { 0 } else { HOOK };
+    if !handler(toks, last, role, named, found) {
+        out.push(finding(
+            toks[last.0].line,
+            Severity::Error,
+            "handler-not-function",
+            "t.on: the last argument must be a function".to_owned(),
+        ));
+    }
+    if args.len() >= 3 {
+        check_on_options(toks, args[1], event, out);
+    }
+}
+
+fn check_on_options(
+    toks: &[Token],
+    range: (usize, usize),
+    event: Option<HookEvent>,
+    out: &mut Vec<Finding>,
+) {
+    let (s, e) = range;
+    if !toks[s].is("{") {
+        if matches!(toks[s].kind, Kind::Str | Kind::Number) {
+            out.push(finding(
+                toks[s].line,
+                Severity::Error,
+                "bad-options",
+                format!(
+                    "t.on: the options are a table ({{filter = \"...\"}}), not {}",
+                    if toks[s].kind == Kind::Str {
+                        "a string"
+                    } else {
+                        "a number"
+                    }
+                ),
+            ));
+        }
+        return;
+    }
+    let end = matching(toks, s).min(e);
+    for (fs, fe) in split_top(toks, s + 1, end) {
+        if fe - fs < 3 || !toks[fs].is_name() || !toks[fs + 1].is("=") {
+            continue;
+        }
+        let key = &toks[fs].text;
+        if !OPTIONS.contains(&key.as_str()) {
+            let suggestion = nearest(key, OPTIONS.iter().copied());
+            let mut f = finding(
+                toks[fs].line,
+                Severity::Error,
+                "unknown-option",
+                format!(
+                    "t.on: unknown option `{}`.{} Options are: {}",
+                    shown(key),
+                    suggestion.map_or_else(String::new, |n| format!(" Did you mean `{n}`?")),
+                    OPTIONS.join(", ")
+                ),
+            );
+            f.fix = suggestion.map(|n| format!("{{ {n} = ... }}"));
+            out.push(f);
+            continue;
+        }
+        if fe - fs == 3 && toks[fs + 2].kind == Kind::Str {
+            let text = &toks[fs + 2].text;
+            let line = toks[fs + 2].line;
+            if matches!(event, Some(HookEvent::Start | HookEvent::Stop)) {
+                out.push(finding(
+                    line,
+                    Severity::Error,
+                    "filter-on-lifecycle-hook",
+                    "t.on: the start and stop hooks have no flow, so they take no filter"
+                        .to_owned(),
+                ));
+            } else if let Err(error) = teapot_core::filter::parse(text) {
+                let rendered = error.render(text);
+                let message = rendered
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .trim_start_matches("error: ")
+                    .to_owned();
+                let mut f = finding(
+                    line,
+                    Severity::Error,
+                    "bad-filter",
+                    format!("t.on: bad filter: {}", shown(&message)),
+                );
+                f.detail = Some(shown_block(rendered.trim_end()));
+                out.push(f);
+            }
+        }
+    }
+}
+
+/// Multi-line text with control characters (other than newlines) escaped.
+fn shown_block(text: &str) -> String {
+    text.lines().map(shown).collect::<Vec<_>>().join("\n")
+}
+
+fn check_command(
+    toks: &[Token],
+    open: usize,
+    line: u32,
+    named: &HashMap<String, usize>,
+    found: &mut Scan,
+    out: &mut Vec<Finding>,
+) {
+    let close = matching(toks, open);
+    let args = split_top(toks, open + 1, close);
+    found.commands += 1;
+    let Some(&(s0, e0)) = args.first() else {
+        let mut f = finding(
+            line,
+            Severity::Error,
+            "missing-command-name",
+            "t.command needs a name first".to_owned(),
+        );
+        f.fix = Some(
+            r#"t.command("script.name", { help = "..." }, function(args) ... end)"#.to_owned(),
+        );
+        out.push(f);
+        return;
+    };
+    if e0 - s0 == 1 && toks[s0].kind == Kind::Str {
+        let name = &toks[s0].text;
+        let bad = name.is_empty()
+            || name.chars().any(|c| c.is_whitespace() || c.is_control())
+            || name.starts_with('.')
+            || name.ends_with('.');
+        if bad {
+            out.push(finding(
+                toks[s0].line,
+                Severity::Error,
+                "bad-command-name",
+                format!(
+                    "t.command: `{}` is not a command name: use dotted words such as `orders.dump`",
+                    shown(name)
+                ),
+            ));
+        }
+    }
+    let Some(&last) = args.last().filter(|_| args.len() >= 2) else {
+        out.push(finding(
+            line,
+            Severity::Error,
+            "missing-handler",
+            "t.command needs a function after the name".to_owned(),
+        ));
+        return;
+    };
+    if !handler(toks, last, COMMAND, named, found) {
+        out.push(finding(
+            toks[last.0].line,
+            Severity::Error,
+            "handler-not-function",
+            "t.command: the last argument must be a function".to_owned(),
+        ));
+    }
+    if args.len() >= 3 && toks[args[1].0].is("{") {
+        check_command_options(toks, args[1], out);
+    }
+}
+
+fn check_command_options(toks: &[Token], range: (usize, usize), out: &mut Vec<Finding>) {
+    let (s, e) = range;
+    let end = matching(toks, s).min(e);
+    for (fs, fe) in split_top(toks, s + 1, end) {
+        if fe - fs < 3 || !toks[fs].is_name() || !toks[fs + 1].is("=") {
+            continue;
+        }
+        let key = &toks[fs].text;
+        if !COMMAND_OPTIONS.contains(&key.as_str()) {
+            let suggestion = nearest(key, COMMAND_OPTIONS.iter().copied());
+            let mut f = finding(
+                toks[fs].line,
+                Severity::Warning,
+                "unknown-option",
+                format!(
+                    "t.command: unknown option `{}`.{} Known options: {}",
+                    shown(key),
+                    suggestion.map_or_else(String::new, |n| format!(" Did you mean `{n}`?")),
+                    COMMAND_OPTIONS.join(", ")
+                ),
+            );
+            f.fix = suggestion.map(|n| format!("{{ {n} = ... }}"));
+            out.push(f);
+        } else if key == "level" && fe - fs == 3 && toks[fs + 2].kind == Kind::Number {
+            let text = &toks[fs + 2].text;
+            if !matches!(text.as_str(), "0" | "1" | "2") {
+                let mut f = finding(
+                    toks[fs + 2].line,
+                    Severity::Error,
+                    "bad-level",
+                    format!(
+                        "t.command: level `{}` cannot be declared: a script command is level 0, 1 or 2 (level 3 is never allowed)",
+                        shown(text)
+                    ),
+                );
+                f.fix = Some("level = 2".to_owned());
+                out.push(f);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::lex::tokens;
+    use super::*;
+
+    #[test]
+    fn splits_arguments_around_function_bodies() {
+        let toks = tokens(b"f(1, function(a, b) local x, y = 1, 2 end, {a = 1, b = 2})");
+        let close = matching(&toks, 1);
+        let parts = split_top(&toks, 2, close);
+        assert_eq!(parts.len(), 3);
+        assert!(toks[parts[1].0].is("function"));
+    }
+
+    #[test]
+    fn block_end_matches_loops_and_repeat() {
+        let toks = tokens(
+            b"function() for i = 1, 2 do if x then y() end end repeat z() until q while a do end do end end tail",
+        );
+        let end = block_end(&toks, 0);
+        assert_eq!(toks[end + 1].text, "tail");
+    }
+}

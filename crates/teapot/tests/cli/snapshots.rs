@@ -710,6 +710,7 @@ fn real_output_validates_against_the_published_schema() {
     // that reason.
     // bn-3j1u: scripts list|reload|run.
     // bn-26nu: scripts check.
+    seen.case(&lab, &["scripts", "check"], &[0]);
     // bn-2wv9: scripts new.
     // bn-1s43: scripts trust|untrust.
     // bn-hnd4: lua eval.
@@ -1080,6 +1081,8 @@ const EXAMPLE_EXITS: &[(&str, i32)] = &[
     // M3 (notes/m3-layout.md): each bone adds its lines directly under its own slot.
     // bn-3j1u: scripts list|reload|run.
     // bn-26nu: scripts check.
+    ("teapot scripts check orders", 1),
+    ("teapot scripts check ./draft.lua --json", 3),
     // bn-2wv9: scripts new.
     // bn-1s43: scripts trust|untrust.
     // bn-hnd4: lua eval.
@@ -1296,6 +1299,7 @@ const SHOWS_CAPTURED: &[&str] = &[
     // M3 (notes/m3-layout.md): each bone adds its lines directly under its own slot.
     // bn-3j1u: scripts list|reload|run.
     // bn-26nu: scripts check.
+    "scripts.check",
     // bn-2wv9: scripts new.
     // bn-1s43: scripts trust|untrust.
     // bn-hnd4: lua eval.
@@ -1505,6 +1509,10 @@ const ESCAPE_TESTED_IN: &[(&str, &str)] = &[
     // M3 (notes/m3-layout.md): each bone adds its lines directly under its own slot.
     // bn-3j1u: scripts list|reload|run.
     // bn-26nu: scripts check.
+    (
+        "scripts.check",
+        "scripts_check.rs: a_hostile_script_is_reported_without_raw_control_bytes",
+    ),
     // bn-2wv9: scripts new.
     // bn-1s43: scripts trust|untrust.
     // bn-hnd4: lua eval.

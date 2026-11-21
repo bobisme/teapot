@@ -1,0 +1,13 @@
+---
+source: crates/teapot/tests/cli/scripts_check.rs
+expression: "fx.text(&[\"scripts\", \"check\", \"shared\"], 0)"
+---
+<project>/.teapot/scripts/shared.lua  4
+  severity  warning
+  code      shared-state
+  message   the global `seen` is written in a hook (line 4) and read in a command (line 8), but
+            hooks and commands run in two separate Lua states that share no variables: each has its
+            own copy, so a command never sees the value (heuristic: found by reading the source)
+  fix       keep `seen` in t.store, which both states read and write
+Note: checked 1 script (1 hook, 1 command written out in the source): 0 errors, 1 warning. Nothing was run: names built at run time, helper functions and required modules are not seen, and the shared-state warning is a heuristic
+Warn: 1 warning (they do not fail the check)

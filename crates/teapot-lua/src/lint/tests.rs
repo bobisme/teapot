@@ -1,0 +1,321 @@
+use super::*;
+use crate::api::reference::Availability;
+
+fn run(src: &str) -> Report {
+    check(src.as_bytes())
+}
+
+fn codes(report: &Report) -> Vec<&'static str> {
+    report.findings.iter().map(|f| f.code).collect()
+}
+
+const HEAD: &str = "local t = require(\"teapot\")\n";
+
+fn script(body: &str) -> String {
+    format!("{HEAD}{body}")
+}
+
+#[test]
+fn syntax_error_has_a_line_and_lua_message() {
+    let report = run("local t = require(\"teapot\")\nlocal x = = 1\n");
+    assert_eq!(codes(&report), ["syntax-error"]);
+    let f = &report.findings[0];
+    assert_eq!(f.line, Some(2));
+    assert!(f.message.contains("unexpected symbol"), "{}", f.message);
+}
+
+#[test]
+fn precompiled_chunks_are_refused_not_loaded() {
+    let report = check(b"\x1bLua\x54\x00garbage");
+    assert_eq!(report.errors(), 1);
+}
+
+#[test]
+fn clean_script_has_no_findings() {
+    let report = run(&script(
+        r#"
+t.on("request", { filter = "in:scope method:post" }, function(flow)
+  flow.request.headers:set("X-Debug", "1")
+end)
+t.on("response", { filter = "type:json" }, function(flow) end)
+t.on("start", function() end)
+t.command("orders.dump", { help = "List orders", level = 0 }, function(args)
+  return t.flows.list("path:/v1/orders/*"):map(function(f) return f.id end)
+end)
+local ok = t.util.json.encode({})
+"#,
+    ));
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert_eq!((report.hooks, report.commands), (3, 1));
+}
+
+#[test]
+fn misspelled_event_gets_the_nearest_event() {
+    let report = run(&script("t.on(\"reqeust\", function(flow) end)\n"));
+    assert_eq!(codes(&report), ["unknown-event"]);
+    let f = &report.findings[0];
+    assert_eq!(f.line, Some(2));
+    assert!(
+        f.message.contains("Did you mean `request`?"),
+        "{}",
+        f.message
+    );
+    assert_eq!(f.fix.as_deref(), Some("t.on(\"request\", ...)"));
+}
+
+#[test]
+fn bad_filter_reports_the_filters_own_error_with_a_caret() {
+    let report = run(&script(
+        "t.on(\"request\", { filter = \"hots:example.com\" }, function(flow) end)\n",
+    ));
+    assert_eq!(codes(&report), ["bad-filter"]);
+    let f = &report.findings[0];
+    assert!(f.message.contains("hots"), "{}", f.message);
+    let detail = f.detail.as_deref().expect("detail");
+    assert!(detail.contains("^^^^"), "{detail}");
+    assert!(detail.contains("did you mean `host`?"), "{detail}");
+}
+
+#[test]
+fn filter_on_lifecycle_hook_and_unknown_option() {
+    let report = run(&script(
+        "t.on(\"start\", { filter = \"host:a\" }, function() end)\nt.on(\"request\", { fliter = \"host:a\" }, function(f) end)\n",
+    ));
+    assert_eq!(
+        codes(&report),
+        ["filter-on-lifecycle-hook", "unknown-option"]
+    );
+    assert!(
+        report.findings[1]
+            .message
+            .contains("Did you mean `filter`?")
+    );
+}
+
+#[test]
+fn missing_handler_is_reported() {
+    let report = run(&script("t.on(\"request\")\nt.on(\"response\", \"nope\")\n"));
+    assert_eq!(codes(&report), ["missing-handler", "handler-not-function"]);
+}
+
+#[test]
+fn unknown_api_names_get_the_nearest_name() {
+    let report = run(&script(
+        "local function f() return t.flwos.list(\"x\") end\nlocal s = t.http.snd\nlocal j = t.util.jsno\n",
+    ));
+    assert_eq!(
+        codes(&report),
+        ["unknown-api", "unknown-api", "unknown-api"]
+    );
+    assert_eq!(report.findings[0].fix.as_deref(), Some("t.flows"));
+    assert_eq!(report.findings[1].fix.as_deref(), Some("t.http.send"));
+    assert_eq!(report.findings[2].fix.as_deref(), Some("t.util.json"));
+}
+
+#[test]
+fn known_top_level_fields_without_a_reference_row_are_not_flagged() {
+    let report = run(&script("local v = t.store.get(\"k\")\nt.log.info(\"x\")\n"));
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn waiting_call_in_a_hook_is_an_error_and_in_a_command_is_fine() {
+    let report = run(&script(
+        r#"
+t.on("request", function(flow)
+  local r = t.http.send{ url = "http://x" }
+  local nested = function() return t.flows.get(1) end
+end)
+t.command("a.b", {}, function(args)
+  return t.http.send{ url = "http://x" }
+end)
+"#,
+    ));
+    assert_eq!(codes(&report), ["check-api-in-hook", "check-api-in-hook"]);
+    assert_eq!(report.findings[0].line, Some(4));
+    assert!(
+        report.findings[0]
+            .message
+            .contains("not available in hooks")
+    );
+}
+
+#[test]
+fn waiting_call_in_a_named_handler_is_found_too() {
+    let report = run(&script(
+        "local function on_req(flow) return t.flows.list('x') end\nt.on('request', on_req)\n",
+    ));
+    assert_eq!(codes(&report), ["check-api-in-hook"]);
+}
+
+#[test]
+fn waiting_call_at_top_level_raises_outside_a_coroutine() {
+    let report = run(&script("local r = t.http.send{ url = 'http://x' }\n"));
+    assert_eq!(codes(&report), ["waits-at-load"]);
+    assert!(
+        report.findings[0]
+            .message
+            .contains("cannot run at a script's top level")
+    );
+}
+
+#[test]
+fn later_apis_are_reported() {
+    let report = run(&script("t.check.passive{ id = 'x' }\n"));
+    assert_eq!(codes(&report), ["not-available"]);
+    assert!(
+        report.findings[0]
+            .message
+            .contains("t.check is not available")
+    );
+}
+
+#[test]
+fn registering_inside_a_hook_is_reported() {
+    let report = run(&script(
+        "t.on('request', function(f) t.on('response', function(g) end) end)\n",
+    ));
+    assert_eq!(codes(&report), ["registration-after-load"]);
+}
+
+#[test]
+fn level_three_cannot_be_declared_and_bad_names_are_refused() {
+    let report = run(&script(
+        "t.command('a b', { level = 3 }, function() end)\nt.command('ok.x', { levle = 1 }, function() end)\n",
+    ));
+    assert_eq!(
+        codes(&report),
+        ["bad-command-name", "bad-level", "unknown-option"]
+    );
+    assert_eq!(report.findings[2].severity, Severity::Warning);
+}
+
+#[test]
+fn global_written_in_a_hook_and_read_in_a_command_names_t_store() {
+    let report = run(&script(
+        r#"
+seen = {}
+t.on("response", function(flow)
+  seen[flow.id] = true
+  count = (count or 0) + 1
+end)
+t.command("a.seen", {}, function(args)
+  return seen
+end)
+"#,
+    ));
+    assert_eq!(codes(&report), ["shared-state"]);
+    let f = &report.findings[0];
+    assert_eq!(f.severity, Severity::Warning);
+    assert_eq!(f.line, Some(5));
+    assert!(f.message.contains("`seen`"), "{}", f.message);
+    assert!(f.message.contains("heuristic"));
+    assert!(f.fix.as_deref().is_some_and(|x| x.contains("t.store")));
+}
+
+#[test]
+fn file_level_local_shared_between_roles_is_found_and_the_other_way_round() {
+    let report = run(&script(
+        r#"
+local total = 0
+local label = "x"
+t.command("a.bump", {}, function() total = total + 1 end)
+t.on("response", function(flow) flow:tag(label .. total) end)
+"#,
+    ));
+    assert_eq!(codes(&report), ["shared-state"]);
+    assert!(
+        report.findings[0]
+            .message
+            .contains("local variable `total`")
+    );
+    assert!(report.findings[0].message.contains("written in a command"));
+}
+
+#[test]
+fn no_warning_for_locals_inside_the_function_constants_or_table_keys() {
+    let report = run(&script(
+        r#"
+local LIMIT = 10
+local seen = {}
+t.on("response", function(flow)
+  local seen = {}
+  seen[1] = flow.id
+  local x = { LIMIT = 1 }
+  table.insert(seen, 2)
+end)
+t.command("a.b", {}, function(args)
+  return LIMIT, seen, string.rep("a", 2)
+end)
+"#,
+    ));
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn table_insert_counts_as_a_write() {
+    let report = run(&script(
+        "local log = {}\nt.on('request', function(f) table.insert(log, f.id) end)\nt.command('a.b', {}, function() return #log end)\n",
+    ));
+    assert_eq!(codes(&report), ["shared-state"]);
+}
+
+#[test]
+fn hook_only_method_in_a_command_uses_the_reference() {
+    let mut reference = REFERENCE.to_vec();
+    reference.push(ApiEntry {
+        name: "flow:tag",
+        availability: Availability::HookOnly,
+        signature: "flow:tag(name)",
+        summary: "tag",
+    });
+    let src = script(
+        "t.command('a.b', {}, function(args) local f = t.flows.get(1); f:tag('x') end)\nt.on('request', function(f) f:tag('y') end)\n",
+    );
+    let report = check_with(src.as_bytes(), &reference);
+    assert_eq!(codes(&report), ["hook-api-in-command"]);
+    assert_eq!(report.findings[0].line, Some(2));
+}
+
+#[test]
+fn text_from_the_script_is_escaped_in_messages() {
+    let report = run(&script("t.on(\"re\\27[31mq\", function() end)\n"));
+    assert_eq!(codes(&report), ["unknown-event"]);
+    assert!(!report.findings[0].message.contains('\u{1b}'));
+    assert!(report.findings[0].message.contains("\\u{1b}"));
+}
+
+#[test]
+fn checking_runs_nothing() {
+    // The top level would write a file and loop forever if it ran.
+    let dir = std::env::temp_dir().join(format!("teapot-lint-{}", std::process::id()));
+    let target = dir.join("written");
+    let src = script(&format!(
+        "local f = io.open({:?}, 'w')\nos.execute('touch {}')\nwhile true do end\n",
+        target.display().to_string(),
+        target.display()
+    ));
+    let report = run(&src);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert!(!target.exists());
+}
+
+#[test]
+fn every_installed_t_field_is_known_to_the_check() {
+    // A name the check calls unknown must not be one the module installs.
+    for role in [crate::api::Role::Hook, crate::api::Role::Check] {
+        let lua = Lua::new();
+        let t = crate::api::module(&lua, role).expect("module");
+        let known = known::Known::new(REFERENCE);
+        for pair in t.pairs::<String, mlua::Value>() {
+            let (name, _) = pair.expect("pair");
+            assert!(
+                !matches!(
+                    known.resolve(std::slice::from_ref(&name)),
+                    known::Resolution::Unknown { .. }
+                ),
+                "t.{name} is installed but missing from REFERENCE"
+            );
+        }
+    }
+}

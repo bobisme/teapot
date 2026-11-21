@@ -1,8 +1,107 @@
-//! `scripts check [name...]`: types (plan 8.3; bn-26nu).
+//! `scripts check [TARGET...]`: types (plan 8.3; bn-26nu).
 //!
-//! Offline and read-only: syntax and API errors per file (file, line,
-//! message, a suggestion), the registrations found, and the warnings of the
-//! global-sharing heuristic. Exit 1 on any error. Handler:
-//! `teapot-engine::commands::scripts_check` over `teapot_lua::lint`.
+//! Offline and read-only: syntax and API errors per file (file, line, code,
+//! message, a fix), and the warnings of the shared-state heuristic. It reads
+//! the source and never runs it, so checking an untrusted project script has
+//! no side effect. Exit 3 (a failed gate) when any finding is an error.
+//! Handler: `teapot-engine::commands::scripts_check` over `teapot_lua::lint`.
 //!
 //! Owner: bn-26nu.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::registry::{ArgHint, Command, CommandSpec, Example};
+
+/// The dotted name of `scripts check`.
+pub const NAME: &str = "scripts.check";
+
+/// Reasons `scripts check` fails with (kebab-case, stable).
+pub mod reasons {
+    /// A target names no script and no file.
+    pub const NO_SUCH_SCRIPT: &str = "no-such-script";
+    /// A relative path was given to an engine, which runs elsewhere.
+    pub const ABSOLUTE_PATH_NEEDED: &str = "absolute-path-needed";
+    /// The gate reason: at least one script has an error.
+    pub const SCRIPT_ERRORS: &str = "script-errors";
+}
+
+/// Arguments of `teapot scripts check`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ScriptsCheckArgs {
+    /// Scripts to check: a script's name (the file stem, as `scripts list`
+    /// shows it) or the path of a `.lua` file. Without any, every script of
+    /// the user and the project directories is checked.
+    #[serde(default)]
+    pub targets: Vec<String>,
+}
+
+/// One problem in one script.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScriptFinding {
+    /// The script's name.
+    pub script: String,
+    /// The file.
+    pub file: String,
+    /// The 1-based line, when there is one.
+    pub line: Option<u32>,
+    /// `error` (the script fails to load or fails there) or `warning`.
+    pub severity: String,
+    /// A stable code: `syntax-error`, `unknown-event`, `unknown-option`,
+    /// `bad-filter`, `filter-on-lifecycle-hook`, `missing-handler`,
+    /// `unknown-api`, `not-available`, `check-api-in-hook`, `waits-at-load`,
+    /// `hook-api-in-command`, `registration-after-load`, `bad-level`,
+    /// `bad-command-name`, `shared-state`, `unreadable`.
+    pub code: String,
+    /// What is wrong, in one line. Text quoted from the script is escaped.
+    pub message: String,
+    /// More lines (a filter with a caret under the mistake), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// What to write instead, when teapot knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<String>,
+}
+
+const EXAMPLE_JSON: &str = r#"{"findings":[{"script":"orders","file":".teapot/scripts/orders.lua","line":4,"severity":"error","code":"unknown-event","message":"t.on: unknown event `reqeust`. Did you mean `request`? Valid events are: request_headers, request, ...","fix":"t.on(\"request\", ...)"}],"advice":[...]}"#;
+
+/// `teapot scripts check`.
+#[derive(Debug)]
+pub struct ScriptsCheck;
+
+impl Command for ScriptsCheck {
+    type Args = ScriptsCheckArgs;
+    type Output = Vec<ScriptFinding>;
+    const SPEC: CommandSpec = CommandSpec::new(
+        NAME,
+        "Find syntax and API mistakes in scripts without running them",
+        "findings",
+    )
+    .about(
+        "Reads each script and reports what is wrong without running a line of it, so it is safe on a script you have not trusted: \
+         a syntax error (file, line, Lua's message); a hook event that does not exist (with the nearest one); an unknown option or a bad filter in `t.on` \
+         (the filter language's own error, with the mistake marked); a `t.` name that does not exist (with the nearest name); \
+         a waiting call (`t.http.send`, `t.flows.*`, `t.cmd`) inside a hook, which raises when the hook runs, or at a script's top level; \
+         a hook-only method inside a `t.command` function; an API of a later version; a command level that cannot be declared. \
+         It also warns when a global or file-level variable is written by a hook and read by a command, or the other way round: hooks and commands run in two \
+         separate Lua states that share no variables, so each sees its own copy; keep the value in `t.store`. \
+         How far it sees: names written out in the source, found through the variable that holds `require(\"teapot\")`. \
+         It cannot see names built at run time (`t[name]`), a filter or an event held in a variable, helper functions (it does not know which role calls them), \
+         `require`d modules or `load`ed strings, so a clean result is not a proof. The shared-state warning is a heuristic. \
+         Errors are a failed gate: exit 3, with every finding still printed; warnings alone exit 0. \
+         Read-only; works with no engine running.",
+    )
+    .args(&[ArgHint::positional("targets").value_name("NAME|FILE")])
+    .columns(&["file", "line", "severity", "code", "message", "detail", "fix"])
+    .wide_as_blocks()
+    .examples(&[
+        Example::new("Check every script of the project and the user", "teapot scripts check"),
+        Example::new("One script by name", "teapot scripts check orders"),
+        Example::new("A file, as JSON for an agent", "teapot scripts check ./draft.lua --json"),
+    ])
+    .workflow(&[
+        Example::new("Check what you wrote", "teapot scripts check orders --json")
+            .output(EXAMPLE_JSON),
+        Example::new("Fix the finding, check again", "teapot scripts check orders"),
+    ]);
+}
