@@ -328,7 +328,7 @@ pub static SECTIONS: &[SectionEntry] = &[
     entry::<noise::Noise>(),
     // M4 (notes/m4-layout.md): each bone adds its line directly under its own slot.
     // bn-1woy: jobs::Jobs.
-
+    entry::<jobs::Jobs>(),
     // bn-39r3: sessions::Sessions (bn-4rt6 adds `default` inside it).
     entry::<sessions::Sessions>(),
     // bn-3n26: crawl::Crawl (bn-1gy3 adds `quiet-max` inside it).

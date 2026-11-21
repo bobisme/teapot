@@ -2,3 +2,781 @@
 //! does not start; the request budget stops at exactly N sends (`budget`);
 //! the time budget on virtual time; `teapot stop` cuts a job waiting on a
 //! silent peer; two jobs share the allocator without stranding units.
+//!
+//! The job here is a fake one written the way the jobs API asks (start,
+//! admit per request, send under the admission's ticket, settle it,
+//! finish), sending bare HTTP/1.1 over the virtual network: no crawl, no
+//! replay client. Bytes are counted at the peer. Rows go to
+//! `MemoryRecords`, except in the last two tests, which run the real engine
+//! (a job row in `project.db`, `proxy status`, engine stop, and a kill -9
+//! then restart).
+
+use std::io::{BufRead, Write};
+use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use asupersync::Cx;
+use asupersync::io::{AsyncReadExt, AsyncWriteExt};
+use asupersync::time::sleep;
+use hallpass::StateDir;
+use serde_json::json;
+use teapot_core::dirs::Env;
+use teapot_engine::allocator::{Allocator, SpendOn, StateDirSpender};
+use teapot_engine::clock::SharedClock;
+use teapot_engine::engine::{self, EngineOptions};
+use teapot_engine::gate::load::{self, PassLocation, PassSource};
+use teapot_engine::gate::window::{RequestTime, Window};
+use teapot_engine::gate::{Gate, GateSettings, RelayPolicy};
+use teapot_engine::jobs::{
+    JobHandle, JobRecords, JobSpec, JobState, Jobs, JobsParts, MemoryRecords, RequestTarget,
+};
+use teapot_engine::stop::{Interruption, StopController, StopReason, Ticket};
+use teapot_engine::upstream::dial::Dial;
+use teapot_lab::clock::LabClock;
+use teapot_lab::driver::Lab;
+use teapot_lab::peer::{HttpPeer, Peer};
+use teapot_lab::vnet::VirtualNet;
+use teapot_store::config::jobs::JobLimits;
+use teapot_store::project::ProjectDir;
+
+const HTTP: &str = "192.0.2.30:80";
+const SILENT: &str = "192.0.2.30:81";
+const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nhost: app.example\r\n\r\n";
+const OK: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+const MAX_STEPS: u64 = 2_000_000;
+
+fn addr(s: &str) -> SocketAddr {
+    s.parse().expect("addr")
+}
+
+fn target() -> RequestTarget {
+    RequestTarget::new("http", "app.example", 80)
+}
+
+/// A pass around the lab clock's base date (2030-01-01), or one whose
+/// window is over, with an optional `[ceilings]` body.
+fn pass_text(valid_until: &str, ceilings: Option<&str>) -> String {
+    let mut text = format!(
+        r#"format = 1
+id = "jobs-lab"
+name = "jobs lab"
+
+[approval]
+owner = "Owner"
+reference = "lab"
+operator = "tester"
+valid_from = "2029-12-31T00:00:00Z"
+valid_until = "{valid_until}"
+revoked = false
+
+[[destination]]
+label = "app"
+address = "192.0.2.30"
+protocol = "tcp"
+ports = [80, 81]
+"#
+    );
+    if let Some(body) = ceilings {
+        text.push_str("\n[ceilings]\n");
+        text.push_str(body);
+        text.push('\n');
+    }
+    text
+}
+
+const OPEN: &str = "2030-01-02T00:00:00Z";
+const ENDED: &str = "2029-12-31T12:00:00Z";
+
+/// A gate, stop path, window, allocator and jobs over a pass in `dir`.
+struct World {
+    gate: Gate,
+    stop: StopController,
+    jobs: Jobs,
+    records: Arc<MemoryRecords>,
+    allocator: Allocator,
+}
+
+fn world(dir: &Path, text: &str, limits: JobLimits, metered: bool) -> World {
+    let clock: SharedClock = LabClock::default().shared();
+    let path = dir.join("engagement.pass.toml");
+    std::fs::write(&path, text).expect("write pass");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    let gate = load::open(
+        Some(&PassLocation {
+            path,
+            source: PassSource::Flag,
+        }),
+        GateSettings {
+            relay: RelayPolicy::Block,
+            required: false,
+        },
+        clock.clone(),
+    );
+    let stop = StopController::new(gate.clone(), clock.clone());
+    let window = Window::new(
+        gate.clone(),
+        stop.clone(),
+        clock.clone(),
+        RequestTime::default(),
+    );
+    let allocator = if metered {
+        let state = StateDir::new(dir.join("state").join("hallpass"));
+        Allocator::with(
+            &gate,
+            &stop,
+            &clock,
+            Arc::new(StateDirSpender(state)),
+            SpendOn::Caller,
+        )
+    } else {
+        Allocator::off()
+    };
+    let records = MemoryRecords::new();
+    let jobs = Jobs::new(JobsParts {
+        stop: stop.clone(),
+        window,
+        allocator: allocator.clone(),
+        clock,
+        gate: gate.clone(),
+        scope: gate.scope().clone(),
+        instance: "lab".to_owned(),
+        limits,
+        records: Arc::clone(&records) as Arc<dyn JobRecords>,
+    });
+    World {
+        gate,
+        stop,
+        jobs,
+        records,
+        allocator,
+    }
+}
+
+fn net() -> VirtualNet {
+    let net = VirtualNet::new();
+    net.peer(addr(HTTP), Peer::http(HttpPeer::new().respond(OK)));
+    net.peer(addr(SILENT), Peer::silent());
+    net
+}
+
+/// One request as a job sends it: dial, write, read the answer, every wait
+/// cut by the admission's ticket.
+async fn send(
+    cx: &Cx,
+    net: &VirtualNet,
+    ticket: &Ticket,
+    to: SocketAddr,
+) -> Result<(), Interruption> {
+    let mut stream = ticket
+        .cut(cx, net.dial(cx, to, Duration::from_secs(5)))
+        .await?
+        .expect("dial");
+    ticket.check()?;
+    ticket
+        .cut(cx, stream.write_all(REQUEST))
+        .await?
+        .expect("write");
+    ticket.sent(REQUEST.len() as u64);
+    let mut got = Vec::new();
+    let mut buf = [0_u8; 256];
+    while got.len() < OK.len() {
+        let n = ticket.cut(cx, stream.read(&mut buf)).await?.expect("read");
+        if n == 0 {
+            break;
+        }
+        got.extend_from_slice(&buf[..n]);
+    }
+    Ok(())
+}
+
+/// Sends to `to` up to `n` times, one request after another, `every` apart:
+/// the fake job's loop, drawing a unit per request from `units` when given.
+/// Returns why it stopped admitting, if it did.
+async fn run_job(
+    cx: &Cx,
+    net: &VirtualNet,
+    job: &JobHandle,
+    n: usize,
+    to: impl Fn(usize) -> SocketAddr,
+    every: Duration,
+    units: Option<&Allocator>,
+) -> Option<JobState> {
+    for i in 0..n {
+        if i > 0 && !every.is_zero() {
+            sleep(cx.now(), every).await;
+        }
+        let admission = match job.admit(cx, format!("request {i}"), &target()).await {
+            Ok(a) => a,
+            Err(ended) => return Some(ended.state),
+        };
+        if let Some(allocator) = units {
+            let mut drawn = allocator.reserve(cx, job.draw()).await.expect("units");
+            drawn.use_one().expect("one");
+        }
+        let cut = send(cx, net, admission.ticket(), to(i)).await.is_err();
+        // Written either way: a cut request was sent up to the cut.
+        admission.sent();
+        if cut {
+            return job.ending();
+        }
+    }
+    None
+}
+
+// ---- A job outside the window does not start ------------------------------------------
+
+#[test]
+fn a_job_outside_the_window_does_not_start() {
+    // The window is over; and the window ends 10 s after the lab clock's
+    // base date, less than one request's time.
+    for (until, want) in [
+        (ENDED, "pass-expired"),
+        ("2030-01-01T00:00:10Z", "window-too-short"),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().to_owned();
+        let run = Lab::new("jobs window").run(1, move |cx| async move {
+            let w = world(&path, &pass_text(until, None), JobLimits::default(), false);
+            let refused = w
+                .jobs
+                .start(&cx, JobSpec::new("crawl", json!({})))
+                .await
+                .expect_err("refused");
+            let started = w.jobs.status().started;
+            (
+                refused.to_string(),
+                teapot_api::registry::Failure::reason(&refused),
+                started,
+                w.records.all().len(),
+            )
+        });
+        let (message, reason, started, rows) = run.output;
+        assert_eq!(reason, want, "{message}");
+        assert_eq!(started, 0);
+        assert_eq!(rows, 0, "no row for a job that did not start");
+    }
+}
+
+// ---- The request budget stops the job at exactly N sends ------------------------------
+
+#[test]
+fn the_request_budget_stops_the_job_at_exactly_n_sends() {
+    for seed in 0..3 {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().to_owned();
+        let net = net();
+        let run = Lab::new("jobs request budget")
+            .workers(2)
+            .max_steps(MAX_STEPS)
+            .run(seed, move |cx| async move {
+                let peers = net.start(&cx).expect("peers");
+                let w = world(&path, &pass_text(OPEN, None), JobLimits::default(), false);
+                let job = w
+                    .jobs
+                    .start(
+                        &cx,
+                        JobSpec::new("crawl", json!({"urls": 20})).max_requests(5),
+                    )
+                    .await
+                    .expect("start");
+                let id = job.id().0;
+                let stopped =
+                    run_job(&cx, &net, &job, 20, |_| addr(HTTP), Duration::ZERO, None).await;
+                let outcome = job.finish(json!({"pages": 5}));
+                let bytes = net.handle(addr(HTTP)).bytes_received();
+                peers.stop(&cx).await;
+                (stopped, outcome, bytes, w.records.get(id).expect("row"))
+            });
+        let (stopped, outcome, bytes, row) = run.output;
+        assert_eq!(stopped, Some(JobState::Budget));
+        assert_eq!(outcome.state, JobState::Budget);
+        assert_eq!(outcome.reason.as_deref(), Some("budget-requests"));
+        assert_eq!(outcome.counters.sent, 5);
+        assert_eq!(
+            bytes,
+            5 * REQUEST.len() as u64,
+            "the peer saw exactly five requests"
+        );
+        // The row: budget, counters, settings, unbound or pass, budgets.
+        let end = row.end.as_ref().expect("ended");
+        assert_eq!(end.state, JobState::Budget);
+        assert_eq!(end.counters.sent, 5);
+        assert_eq!(row.job.max_requests, Some(5));
+        assert_eq!(row.job.settings, json!({"urls": 20}));
+        assert_eq!(row.job.kind, "crawl");
+        let pass = row.job.pass.as_ref().expect("bound");
+        assert_eq!(pass.id, "jobs-lab");
+        assert_ne!(pass.digest, "", "the digest of the pass in force");
+        assert!(row.job.scope.is_array());
+    }
+}
+
+// ---- The time budget, on virtual time -------------------------------------------------
+
+#[test]
+fn the_time_budget_cuts_the_job_at_its_deadline_on_virtual_time() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().to_owned();
+    let net = net();
+    let run = Lab::new("jobs time budget")
+        .workers(2)
+        .max_steps(MAX_STEPS)
+        .run(3, move |cx| async move {
+            let peers = net.start(&cx).expect("peers");
+            let w = world(&path, &pass_text(OPEN, None), JobLimits::default(), false);
+            let started = cx.now();
+            let job = w
+                .jobs
+                .start(
+                    &cx,
+                    JobSpec::new("crawl", json!({})).max_time(Duration::from_secs(3)),
+                )
+                .await
+                .expect("start");
+            // Two requests a second apart, then one to a silent peer that
+            // only the time budget can end.
+            let to = |i: usize| if i < 2 { addr(HTTP) } else { addr(SILENT) };
+            let stopped = run_job(&cx, &net, &job, 10, to, Duration::from_secs(1), None).await;
+            let elapsed = Duration::from_nanos(cx.now().duration_since(started));
+            let silent_at_cut = net.handle(addr(SILENT)).bytes_received();
+            sleep(cx.now(), Duration::from_secs(2)).await;
+            let silent_later = net.handle(addr(SILENT)).bytes_received();
+            let outcome = job.finish(json!({}));
+            let history = w.stop.status().history;
+            peers.stop(&cx).await;
+            (
+                stopped,
+                outcome,
+                elapsed,
+                silent_at_cut,
+                silent_later,
+                history,
+            )
+        });
+    let (stopped, outcome, elapsed, at_cut, later, history) = run.output;
+    assert_eq!(stopped, Some(JobState::Budget));
+    assert_eq!(outcome.state, JobState::Budget);
+    assert_eq!(outcome.reason.as_deref(), Some("budget-time"));
+    assert_eq!(outcome.counters.sent, 3);
+    assert_eq!(
+        elapsed,
+        Duration::from_secs(3),
+        "cut at the deadline, in virtual time"
+    );
+    assert_eq!(at_cut, REQUEST.len() as u64);
+    assert_eq!(later, at_cut, "nothing more reached the peer");
+    assert!(
+        history.iter().any(|r| r.reason == StopReason::JobBudget
+            && r.job == Some(teapot_engine::stop::JobId(outcome.id))),
+        "the job-scoped stop is in the history: {history:?}"
+    );
+}
+
+// ---- teapot stop cuts a job waiting on a silent peer -----------------------------------
+
+#[test]
+fn teapot_stop_cuts_a_job_waiting_on_a_silent_peer_within_one_second() {
+    for seed in 0..3 {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().to_owned();
+        let net = net();
+        let run = Lab::new("jobs operator stop")
+            .workers(2)
+            .max_steps(MAX_STEPS)
+            .run(seed, move |cx| async move {
+                let peers = net.start(&cx).expect("peers");
+                let w = world(&path, &pass_text(OPEN, None), JobLimits::default(), false);
+                let job = w
+                    .jobs
+                    .start(&cx, JobSpec::new("crawl", json!({})))
+                    .await
+                    .expect("start");
+                let job_ref = job.job_ref();
+                // The job's request runs in its region, on another task.
+                let task_net = net.clone();
+                let mut sender = job
+                    .spawn(move |tcx| async move {
+                        let admission = job_ref
+                            .admit(&tcx, "wait on silent", &target())
+                            .await
+                            .expect("admit");
+                        let cut = send(&tcx, &task_net, admission.ticket(), addr(SILENT)).await;
+                        admission.sent();
+                        (cut.err().map(|i| i.reason), tcx.now())
+                    })
+                    .expect("spawn");
+                sleep(cx.now(), Duration::from_millis(500)).await;
+                let stop_at = cx.now();
+                let record = w.stop.stop(StopReason::Operator, "teapot stop");
+                let (cut, cut_at) = sender.join(&cx).await.unwrap_or((None, stop_at));
+                let at_stop = net.handle(addr(SILENT)).bytes_received();
+                sleep(cx.now(), Duration::from_secs(1)).await;
+                let later = net.handle(addr(SILENT)).bytes_received();
+                let ending = job.ending();
+                let refused_after = job
+                    .admit(&cx, "after", &target())
+                    .await
+                    .err()
+                    .map(|e| e.state);
+                let outcome = job.finish(json!({}));
+                peers.stop(&cx).await;
+                (
+                    cut,
+                    Duration::from_nanos(cut_at.duration_since(stop_at)),
+                    at_stop,
+                    later,
+                    ending,
+                    refused_after,
+                    outcome,
+                    record.cancelled.len(),
+                )
+            });
+        let (cut, cut_after, at_stop, later, ending, refused_after, outcome, cancelled) =
+            run.output;
+        assert!(
+            cut.is_none() || cut == Some(StopReason::Operator),
+            "cut by the stop: {cut:?}"
+        );
+        assert!(
+            cut_after <= Duration::from_secs(1),
+            "within 1 virtual second: {cut_after:?}"
+        );
+        assert_eq!(at_stop, REQUEST.len() as u64);
+        assert_eq!(later, at_stop, "no byte after the stop");
+        assert_eq!(ending, Some(JobState::Stopped));
+        assert_eq!(refused_after, Some(JobState::Stopped));
+        assert_eq!(outcome.state, JobState::Stopped);
+        assert_eq!(outcome.reason.as_deref(), Some("operator"));
+        assert!(cancelled >= 2, "the job's life ticket and its request");
+    }
+}
+
+// ---- Refusals cost nothing and are capped ---------------------------------------------
+
+#[test]
+fn refusals_cost_no_unit_and_no_budget_and_max_refused_ends_the_job() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().to_owned();
+    let run = Lab::new("jobs refusals").run(2, move |cx| async move {
+        let limits = JobLimits {
+            max_refused: 3,
+            ..JobLimits::default()
+        };
+        let w = world(
+            &path,
+            &pass_text(OPEN, Some("requests = 100")),
+            limits,
+            true,
+        );
+        let job = w
+            .jobs
+            .start(&cx, JobSpec::new("crawl", json!({})).max_requests(2))
+            .await
+            .expect("start");
+        let mut ends = Vec::new();
+        for i in 0..5 {
+            match job.admit(&cx, "x", &target()).await {
+                Ok(a) => a.refused("out-of-scope", &format!("https://cdn.example/{i}")),
+                Err(e) => ends.push(e.state),
+            }
+        }
+        let left = w.allocator.left();
+        let outcome = job.finish(json!({}));
+        (ends, left, outcome)
+    });
+    let (ends, left, outcome) = run.output;
+    assert_eq!(ends, [JobState::RefusedLimit, JobState::RefusedLimit]);
+    assert_eq!(left, Some(100), "no unit spent");
+    assert_eq!(outcome.state, JobState::RefusedLimit);
+    assert_eq!(outcome.counters.refused, 3);
+    assert_eq!(outcome.counters.sent, 0);
+    assert_eq!(outcome.counters.units, 0);
+    let listed = outcome.result["refused"].as_array().expect("listed");
+    assert_eq!(listed.len(), 3);
+    assert_eq!(listed[0]["reason"], "out-of-scope");
+}
+
+// ---- Two jobs share the allocator without stranding units -----------------------------
+
+#[test]
+fn two_jobs_share_the_allocator_without_stranding_units() {
+    for seed in 0..3 {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().to_owned();
+        let net = net();
+        let run = Lab::new("jobs share units")
+            .workers(2)
+            .max_steps(MAX_STEPS)
+            .run(seed, move |cx| async move {
+                let peers = net.start(&cx).expect("peers");
+                let w = world(
+                    &path,
+                    &pass_text(OPEN, Some("requests = 1000")),
+                    JobLimits::default(),
+                    true,
+                );
+                let mut tasks = Vec::new();
+                for name in ["a", "b"] {
+                    let jobs = w.jobs.clone();
+                    let net = net.clone();
+                    let allocator = w.allocator.clone();
+                    tasks.push(
+                        cx.spawn(move |tcx| async move {
+                            let job = jobs
+                                .start(&tcx, JobSpec::new("crawl", json!({"name": name})))
+                                .await
+                                .expect("start");
+                            run_job(
+                                &tcx,
+                                &net,
+                                &job,
+                                30,
+                                |_| addr(HTTP),
+                                Duration::from_millis(3),
+                                Some(&allocator),
+                            )
+                            .await;
+                            job.finish(json!({}))
+                        })
+                        .expect("spawn"),
+                    );
+                }
+                let mut outcomes = Vec::new();
+                for mut task in tasks {
+                    outcomes.push(task.join(&cx).await.expect("job"));
+                }
+                peers.stop(&cx).await;
+                (
+                    outcomes,
+                    w.allocator.status().expect("metered"),
+                    w.gate.status().state,
+                )
+            });
+        let (outcomes, status, _) = run.output;
+        for outcome in &outcomes {
+            assert_eq!(outcome.state, JobState::Completed);
+            assert_eq!(outcome.counters.sent, 30);
+            assert_eq!(outcome.counters.units, 30, "a job's units are on its row");
+        }
+        assert_eq!(status.handed, 60, "{status:?}");
+        assert_eq!(
+            status.handed + status.in_hand,
+            status.drawn + status.carried
+        );
+        assert_eq!(
+            status.left,
+            Some(1000 - 60),
+            "units in hand are still usable: {status:?}"
+        );
+        assert_eq!(
+            status.spent.map(|s| s + status.left.unwrap_or(0)),
+            Some(1000)
+        );
+    }
+}
+
+// ---- The real engine: proxy status, engine stop, kill -9 and restart ------------------
+
+/// Runtime, data and state directories under `dir`.
+fn scratch_env(dir: &Path) -> Env {
+    Env::new()
+        .with("XDG_RUNTIME_DIR", dir.join("run"))
+        .with("XDG_DATA_HOME", dir.join("data"))
+        .with("XDG_STATE_HOME", dir.join("state"))
+        .with("XDG_CONFIG_HOME", dir.join("config"))
+}
+
+fn scratch() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let project = dir.path().join("p");
+    std::fs::create_dir_all(project.join(".teapot")).expect("project");
+    std::fs::create_dir_all(dir.path().join("run")).expect("run");
+    std::fs::write(project.join(".teapot/config.toml"), "[proxy]\nport = 0\n").expect("config");
+    (dir, project)
+}
+
+fn options(dir: &Path, project: &Path) -> EngineOptions {
+    let mut options = EngineOptions::new(ProjectDir::new(project), scratch_env(dir));
+    options.handle_signals = false;
+    options.log = None;
+    options
+}
+
+/// Starts a job on the engine's runtime that holds until the job is ended,
+/// and returns its id once its row is written.
+fn start_held_job(engine: &Arc<teapot_engine::engine::EngineCtx>) -> u64 {
+    let (tx, rx) = mpsc::channel();
+    let ctx = Arc::clone(engine);
+    engine
+        .tasks
+        .0
+        .try_spawn_with_cx(move |cx| async move {
+            let job = ctx
+                .jobs
+                .start(
+                    &cx,
+                    JobSpec::new("crawl", json!({"seed": "https://app.example/"})),
+                )
+                .await
+                .expect("start");
+            let _ = tx.send(job.id().0);
+            while job.ending().is_none() {
+                sleep(cx.now(), Duration::from_millis(20)).await;
+            }
+            drop(job);
+        })
+        .expect("spawn");
+    rx.recv_timeout(Duration::from_secs(30))
+        .expect("job started")
+}
+
+fn row(project: &Path, id: u64) -> teapot_store::jobs::JobRow {
+    let conn = teapot_store::open::open_read(&ProjectDir::new(project)).expect("open");
+    teapot_store::jobs::get(&conn, id)
+        .expect("get")
+        .expect("row")
+}
+
+/// Waits (a 30 s hang guard) for the job row of `id` to be committed.
+fn wait_for_row(project: &Path, id: u64) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Ok(conn) = teapot_store::open::open_read(&ProjectDir::new(project))
+            && teapot_store::jobs::get(&conn, id).ok().flatten().is_some()
+        {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the job row was not written");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn proxy_status_lists_active_jobs_and_an_engine_stop_ends_them_stopped() {
+    let (dir, project) = scratch();
+    let (tx, rx) = mpsc::channel();
+    let opts = options(dir.path(), &project);
+    let thread = std::thread::spawn(move || {
+        engine::run(opts, |started| {
+            tx.send(started.clone()).expect("send");
+        })
+    });
+    let started = rx.recv_timeout(Duration::from_secs(30)).expect("started");
+    let id = start_held_job(&started.engine);
+    wait_for_row(&project, id);
+    let health = serde_json::to_value(started.engine.health()).expect("json");
+    let active = &health["jobs"]["active"];
+    assert_eq!(active[0]["id"], id, "{health}");
+    assert_eq!(active[0]["kind"], "crawl");
+    assert_eq!(active[0]["counters"]["sent"], 0);
+    assert_eq!(health["pending"]["active_jobs"], 1);
+    let running = row(&project, id);
+    assert_eq!(running.state, "running");
+    assert_eq!(running.pass, None, "unbound");
+    assert_eq!(running.settings, json!({"seed": "https://app.example/"}));
+    started.shutdown.request();
+    thread.join().expect("thread").expect("engine stopped");
+    let ended = row(&project, id);
+    assert_eq!(ended.state, "stopped");
+    assert_eq!(ended.end_reason.as_deref(), Some("engine-stopping"));
+}
+
+const CHILD_VAR: &str = "TEAPOT_JOBS_CRASH_CHILD";
+
+/// The child: an engine with one job running, killed by the parent.
+#[test]
+#[ignore = "run by the kill -9 test in a child process"]
+fn jobs_crash_child() {
+    let Some(dir) = std::env::var_os(CHILD_VAR) else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let opts = options(&dir, &dir.join("p"));
+    let _ = engine::run(opts, |started| {
+        let engine = Arc::clone(&started.engine);
+        std::thread::spawn(move || {
+            let id = start_held_job(&engine);
+            wait_for_row(&dir.join("p"), id);
+            println!("READY {id}");
+            std::io::stdout().flush().expect("flush");
+        });
+    });
+}
+
+#[test]
+fn a_job_left_running_by_kill_9_is_interrupted_at_restart_and_the_project_verifies() {
+    let (dir, project) = scratch();
+    let mut child = Command::new(std::env::current_exe().expect("exe"))
+        .args([
+            "--exact",
+            "jobs::jobs_crash_child",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CHILD_VAR, dir.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn child");
+    let stdout = child.stdout.take().expect("stdout");
+    let (tx, lines) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout)
+            .lines()
+            .map_while(Result::ok)
+        {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let id: u64 = loop {
+        let Ok(line) = lines.recv_timeout(Duration::from_secs(60)) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the child engine did not start a job");
+        };
+        if let Some((_, rest)) = line.split_once("READY ") {
+            break rest.trim().parse().expect("id");
+        }
+    };
+    // kill -9.
+    child.kill().expect("kill");
+    let _ = child.wait();
+    assert_eq!(row(&project, id).state, "running", "what a crash leaves");
+    // Restart: the row is interrupted and new ids are above it.
+    let (tx, rx) = mpsc::channel();
+    let opts = options(dir.path(), &project);
+    let thread = std::thread::spawn(move || {
+        engine::run(opts, |started| {
+            tx.send(started.clone()).expect("send");
+        })
+    });
+    let started = rx.recv_timeout(Duration::from_secs(30)).expect("restarted");
+    let next = teapot_engine::lua::next_job_id().0;
+    started.shutdown.request();
+    thread.join().expect("thread").expect("engine stopped");
+    assert!(
+        next > id,
+        "the job counter starts above the stored ids: {next} > {id}"
+    );
+    let interrupted = row(&project, id);
+    assert_eq!(interrupted.state, "interrupted");
+    assert_eq!(
+        interrupted.end_reason.as_deref(),
+        Some(teapot_store::jobs::ENGINE_CRASHED)
+    );
+    let report = teapot_store::verify::verify(
+        &ProjectDir::new(&project),
+        &teapot_store::verify::VerifyOptions::default(),
+        &mut |_| {},
+    )
+    .expect("verify");
+    assert!(report.is_clean(), "{report:?}");
+}

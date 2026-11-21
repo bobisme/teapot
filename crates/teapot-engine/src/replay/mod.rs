@@ -517,11 +517,11 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         let ticket = self.window.admit(work, self.settings.time.needed())?;
         let permit = self.permit(leg.prepared, leg.destination, leg.provenance)?;
         if units.as_ref().is_none_or(|u| u.left() == 0) {
-            *units = Some(
-                self.allocator
-                    .reserve(cx, Draw::units(u64::from(reserve)))
-                    .await?,
-            );
+            let draw = Draw::units(u64::from(reserve));
+            // bn-1woy: a job's send draws in the job, so an exhausted
+            // ceiling stops that job.
+            let draw = send.job.map_or(draw, |job| draw.in_job(job));
+            *units = Some(self.allocator.reserve(cx, draw).await?);
         }
         Ok((ticket, permit))
     }

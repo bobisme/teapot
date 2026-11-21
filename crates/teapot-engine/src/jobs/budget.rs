@@ -6,4 +6,359 @@
 //! the allocator (`Draw::in_job`); refusals are counted apart, cost nothing,
 //! and end the job at `[jobs] max-refused` (`refused-limit`).
 //!
+//! This file is the pure part: the numbers and the decisions, no I/O, so
+//! every rule is a unit test. [`Account::admit`] lets a request in only
+//! while `sent + in_flight < max_requests` and the time budget is not spent,
+//! so concurrent requests never pass the budget: a job with budget N sends
+//! at most N. A refusal releases its slot and spends nothing.
+//!
 //! Owner: bn-1woy (M4, notes/m4-layout.md).
+
+use std::time::Duration;
+
+use serde::Serialize;
+use teapot_store::config::jobs::JobLimits;
+use teapot_store::jobs::JobCounters;
+
+use crate::allocator::Allocator;
+
+/// Refused requests listed by URL in a job's result; the rest are counted.
+pub const REFUSED_LISTED: usize = 100;
+/// The longest refused URL kept in a job's result, in bytes.
+pub const REFUSED_WHAT_MAX: usize = 512;
+
+/// One job's budgets, after the command's flags and `[jobs]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Budget {
+    /// Requests it may send.
+    pub max_requests: u64,
+    /// How long it may run.
+    #[serde(serialize_with = "secs")]
+    pub max_time: Duration,
+    /// Refusals that end it.
+    pub max_refused: u64,
+}
+
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's serialize_with passes a reference"
+)]
+fn secs<S: serde::Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_u64(d.as_secs())
+}
+
+impl Budget {
+    /// The budget of a job whose command asked for `max_requests` and
+    /// `max_time` (`None`: the `[jobs]` default). A 0 asked for is 1: a
+    /// job may always try one request.
+    #[must_use]
+    pub fn of(limits: &JobLimits, max_requests: Option<u64>, max_time: Option<Duration>) -> Self {
+        Self {
+            max_requests: max_requests.unwrap_or(limits.max_requests).max(1),
+            max_time: max_time
+                .unwrap_or(limits.max_time)
+                .max(Duration::from_millis(1)),
+            max_refused: limits.max_refused.max(1),
+        }
+    }
+}
+
+/// Why a job's budget ended it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exhausted {
+    /// It sent `max_requests` requests.
+    Requests,
+    /// It ran `max_time`.
+    Time,
+    /// It reached `max_refused` refusals.
+    Refused,
+}
+
+impl Exhausted {
+    /// The stable `end_reason`.
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Requests => "budget-requests",
+            Self::Time => "budget-time",
+            Self::Refused => "refused-limit",
+        }
+    }
+}
+
+/// The `--dry-run` estimate (plan 7.2): what a job would send, beside what
+/// is left of the pass ceiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct JobPlan {
+    /// The command's own estimate of the requests it needs.
+    pub estimated_requests: u64,
+    /// The job's request budget.
+    pub max_requests: u64,
+    /// What it would send: the estimate, capped by the budget.
+    pub would_send: u64,
+    /// Units the pass's `requests` ceiling has left; `None` when requests
+    /// are not metered (no pass, or no ceiling) or the ledger is unread.
+    pub ceiling_left: Option<u64>,
+    /// Whether `would_send` fits in `ceiling_left` (`None` when not metered).
+    pub within_ceiling: Option<bool>,
+}
+
+impl JobPlan {
+    /// The estimate for `estimated_requests` under `budget`, beside what
+    /// `allocator` has left.
+    #[must_use]
+    pub fn new(estimated_requests: u64, budget: &Budget, allocator: &Allocator) -> Self {
+        let would_send = estimated_requests.min(budget.max_requests);
+        let ceiling_left = allocator.left();
+        Self {
+            estimated_requests,
+            max_requests: budget.max_requests,
+            would_send,
+            ceiling_left,
+            within_ceiling: ceiling_left.map(|left| would_send <= left),
+        }
+    }
+}
+
+/// One refused request, as a job's result lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RefusedRequest {
+    /// The refusal's reason (`out-of-scope`, `not-on-pass`, ...).
+    pub reason: String,
+    /// What was refused (a URL), cut at [`REFUSED_WHAT_MAX`] bytes.
+    pub what: String,
+}
+
+/// One job's live numbers (module docs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Account {
+    budget: Budget,
+    /// The engine clock's monotonic reading at the start.
+    started: Duration,
+    counters: JobCounters,
+    in_flight: u64,
+    refused_listed: Vec<RefusedRequest>,
+}
+
+impl Account {
+    /// A fresh account, started at `started` (`Clock::monotonic`).
+    #[must_use]
+    pub const fn new(budget: Budget, started: Duration) -> Self {
+        Self {
+            budget,
+            started,
+            counters: JobCounters {
+                sent: 0,
+                refused: 0,
+                blocked: 0,
+                errors: 0,
+                units: 0,
+                own_traffic_refused: 0,
+            },
+            in_flight: 0,
+            refused_listed: Vec::new(),
+        }
+    }
+
+    /// The budget.
+    #[must_use]
+    pub const fn budget(&self) -> &Budget {
+        &self.budget
+    }
+
+    /// The counters.
+    #[must_use]
+    pub const fn counters(&self) -> JobCounters {
+        self.counters
+    }
+
+    /// Requests admitted and not yet sent, refused or dropped.
+    #[must_use]
+    pub const fn in_flight(&self) -> u64 {
+        self.in_flight
+    }
+
+    /// The refused requests listed so far (at most [`REFUSED_LISTED`]).
+    #[must_use]
+    pub fn refused_listed(&self) -> &[RefusedRequest] {
+        &self.refused_listed
+    }
+
+    /// When the time budget runs out, on the monotonic clock.
+    #[must_use]
+    pub const fn deadline(&self) -> Duration {
+        self.started.saturating_add(self.budget.max_time)
+    }
+
+    /// Lets one request in at `now` (monotonic), or says which budget is
+    /// spent.
+    ///
+    /// # Errors
+    ///
+    /// [`Exhausted::Time`] from the deadline on; [`Exhausted::Requests`]
+    /// when the sent and in-flight requests already fill the budget.
+    pub fn admit(&mut self, now: Duration) -> Result<(), Exhausted> {
+        if now >= self.deadline() {
+            return Err(Exhausted::Time);
+        }
+        if self.counters.sent.saturating_add(self.in_flight) >= self.budget.max_requests {
+            return Err(Exhausted::Requests);
+        }
+        self.in_flight += 1;
+        Ok(())
+    }
+
+    /// An admitted request was written: it counts against the request
+    /// budget, with the pass units it used.
+    pub const fn sent(&mut self, units: u64) {
+        self.in_flight = self.in_flight.saturating_sub(1);
+        self.counters.sent = self.counters.sent.saturating_add(1);
+        self.counters.units = self.counters.units.saturating_add(units);
+    }
+
+    /// An admitted request was not sent (nothing written): its slot is free
+    /// again; nothing is counted.
+    pub const fn released(&mut self) {
+        self.in_flight = self.in_flight.saturating_sub(1);
+    }
+
+    /// An admitted request was refused (scope, pass): its slot is free
+    /// again, no unit and no request budget are spent, the refusal is
+    /// counted and listed. True when this refusal reaches `max_refused`.
+    pub fn refused(&mut self, reason: &str, what: &str) -> bool {
+        self.released();
+        self.counters.refused = self.counters.refused.saturating_add(1);
+        if self.refused_listed.len() < REFUSED_LISTED {
+            self.refused_listed.push(RefusedRequest {
+                reason: reason.to_owned(),
+                what: cut(what, REFUSED_WHAT_MAX).to_owned(),
+            });
+        }
+        self.counters.refused >= self.budget.max_refused
+    }
+
+    /// A response classed as blocked (a challenge).
+    pub const fn blocked(&mut self) {
+        self.counters.blocked = self.counters.blocked.saturating_add(1);
+    }
+
+    /// A request that failed (no connection, an unknown outcome).
+    pub const fn error(&mut self) {
+        self.counters.errors = self.counters.errors.saturating_add(1);
+    }
+
+    /// The browser's own request, refused before `admit()` (bn-241n): no
+    /// budget, no unit, not a refusal of the job's work.
+    pub const fn own_traffic_refused(&mut self) {
+        self.counters.own_traffic_refused = self.counters.own_traffic_refused.saturating_add(1);
+    }
+}
+
+/// `s` cut to at most `max` bytes on a character boundary.
+fn cut(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn budget(max_requests: u64, secs: u64, max_refused: u64) -> Budget {
+        Budget {
+            max_requests,
+            max_time: Duration::from_secs(secs),
+            max_refused,
+        }
+    }
+
+    #[test]
+    fn the_request_budget_counts_sends_and_in_flight_never_passes_it() {
+        let mut a = Account::new(budget(3, 60, 10), Duration::ZERO);
+        let t = Duration::from_secs(1);
+        // Three in flight at once fill the budget.
+        for _ in 0..3 {
+            a.admit(t).expect("admit");
+        }
+        assert_eq!(a.admit(t), Err(Exhausted::Requests));
+        // One is not sent after all: its slot comes back.
+        a.released();
+        a.sent(1);
+        a.sent(1);
+        a.admit(t).expect("the freed slot");
+        a.sent(0);
+        assert_eq!(a.admit(t), Err(Exhausted::Requests));
+        assert_eq!(a.counters().sent, 3);
+        assert_eq!(a.counters().units, 2);
+        assert_eq!(a.in_flight(), 0);
+    }
+
+    #[test]
+    fn refusals_spend_no_request_budget_and_end_the_job_at_the_cap() {
+        let mut a = Account::new(budget(2, 60, 3), Duration::ZERO);
+        let t = Duration::ZERO;
+        for i in 0..2 {
+            a.admit(t).expect("admit");
+            assert!(!a.refused("out-of-scope", &format!("https://cdn.example/{i}")));
+        }
+        // Two refusals and still the whole request budget.
+        a.admit(t).expect("admit");
+        a.sent(1);
+        a.admit(t).expect("admit");
+        assert!(
+            a.refused("not-on-pass", "https://x.example/"),
+            "the third ends it"
+        );
+        assert_eq!(a.counters().refused, 3);
+        assert_eq!(a.counters().sent, 1);
+        assert_eq!(a.counters().units, 1);
+        assert_eq!(a.refused_listed().len(), 3);
+    }
+
+    #[test]
+    fn the_time_budget_ends_at_the_deadline() {
+        let mut a = Account::new(budget(100, 5, 10), Duration::from_secs(10));
+        a.admit(Duration::from_millis(14_999)).expect("before");
+        assert_eq!(a.admit(Duration::from_secs(15)), Err(Exhausted::Time));
+        assert_eq!(a.deadline(), Duration::from_secs(15));
+    }
+
+    #[test]
+    fn the_refused_list_is_bounded() {
+        let mut a = Account::new(budget(1, 60, 1_000_000), Duration::ZERO);
+        let long = "é".repeat(REFUSED_WHAT_MAX);
+        for _ in 0..(REFUSED_LISTED + 50) {
+            a.admit(Duration::ZERO).expect("admit");
+            a.refused("out-of-scope", &long);
+        }
+        assert_eq!(a.refused_listed().len(), REFUSED_LISTED);
+        assert!(a.refused_listed()[0].what.len() <= REFUSED_WHAT_MAX);
+        assert_eq!(a.counters().refused, REFUSED_LISTED as u64 + 50);
+    }
+
+    #[test]
+    fn flags_override_the_defaults_and_zero_is_one() {
+        let limits = JobLimits::default();
+        let b = Budget::of(&limits, Some(0), Some(Duration::from_secs(9)));
+        assert_eq!(b.max_requests, 1);
+        assert_eq!(b.max_time, Duration::from_secs(9));
+        assert_eq!(b.max_refused, 1_000);
+        let d = Budget::of(&limits, None, None);
+        assert_eq!(d.max_requests, limits.max_requests);
+    }
+
+    #[test]
+    fn the_plan_caps_by_the_budget_and_compares_with_the_ceiling() {
+        let b = budget(50, 60, 10);
+        let plan = JobPlan::new(80, &b, &Allocator::off());
+        assert_eq!(plan.would_send, 50);
+        assert_eq!(plan.ceiling_left, None, "not metered");
+        assert_eq!(plan.within_ceiling, None);
+    }
+}

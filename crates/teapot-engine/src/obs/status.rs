@@ -91,6 +91,10 @@ pub struct HealthSnapshot {
     /// since the engine started, the audit rows written for them, and the
     /// counts not written yet; set by the engine, `None` in a bare snapshot.
     pub script_refusals: Option<crate::lua::refusals::RefusalsStatus>,
+    /// The jobs (bn-1woy): each running job's id, kind, counters, budgets
+    /// and in-flight requests, and the jobs started and ended; set by the
+    /// engine, `None` in a bare snapshot.
+    pub jobs: Option<crate::jobs::JobsStatus>,
 }
 
 /// Numbers whose source is not built yet; each is `null` until its bone
@@ -379,6 +383,7 @@ impl HealthSnapshot {
             scripts_following: Vec::new(),
             scripts: None,
             script_refusals: None,
+            jobs: None,
         }
     }
 }

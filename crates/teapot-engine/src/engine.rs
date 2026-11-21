@@ -443,7 +443,9 @@ pub struct EngineCtx {
     // bn-272e: the noise settings (`crate::noise`), if commands need them.
     // M4 fields (notes/m4-layout.md), one per bone under its slot.
     // bn-1woy: the jobs (`crate::jobs`): running jobs, their handles and counters.
-
+    /// The jobs (bn-1woy): every crawl, `authz compare` and macro run starts
+    /// here ([`crate::jobs::Jobs::start`]); `proxy status` lists them.
+    pub jobs: crate::jobs::Jobs,
     // bn-wef0: the sessions (`crate::sessions`): `SessionSend` and the loaded sessions.
 
     // bn-17hn: a waiting `sessions capture` (`crate::sessions::capture`).
@@ -551,6 +553,9 @@ impl EngineCtx {
             .map(|s| s.backlog_flows);
         // M4 (notes/m4-layout.md): status fields, one slot per bone.
         // bn-1woy: `pending.active_jobs` and the active jobs (id, kind, counters).
+        let jobs = self.jobs.status();
+        health.pending.active_jobs = Some(u64::try_from(jobs.active.len()).unwrap_or(u64::MAX));
+        health.jobs = Some(jobs);
 
         // bn-2de1: the site-map follower's backlog.
 
@@ -1032,6 +1037,30 @@ pub fn run(
     // M4 start-up steps (notes/m4-layout.md): one call per bone under its slot.
     // bn-1woy: mark jobs left `running` as `interrupted` and raise the job
     // counter (`crate::lua::next_job_id`) above the largest stored id.
+    let _ = crate::jobs::record::at_start(&capture, &project, clock.now_utc());
+    let jobs = crate::jobs::Jobs::new(crate::jobs::JobsParts {
+        stop: stop.clone(),
+        window: window.clone(),
+        allocator: allocator.clone(),
+        clock: clock.clone(),
+        gate: gate.clone(),
+        scope: gate.scope().clone(),
+        instance: instance.clone(),
+        // `[jobs]` was range-checked when the file was read.
+        limits: config
+            .section::<teapot_store::config::jobs::Jobs>()?
+            .resolve()
+            .unwrap_or_default(),
+        records: match crate::jobs::WriterRecords::start(capture.clone()) {
+            Ok(records) => Arc::new(records) as Arc<dyn crate::jobs::JobRecords>,
+            Err(e) => {
+                tracing::warn!(error = %e, "the job row thread did not start: no job can start");
+                let records = crate::jobs::MemoryRecords::new();
+                records.set_not_ready(Some("the job row thread did not start"));
+                records
+            }
+        },
+    });
 
     // bn-wef0: load the sessions (`teapot_store::sessions`, `config::sessions`).
 
@@ -1098,7 +1127,7 @@ pub fn run(
         // bn-272e: the noise settings.
         // M4 fields (notes/m4-layout.md), as in the struct.
         // bn-1woy: the jobs.
-
+        jobs,
         // bn-wef0: the sessions.
 
         // bn-17hn: a waiting `sessions capture`.
@@ -1374,6 +1403,10 @@ pub fn run(
                 // connections are cancelled, one slot per bone.
                 // bn-1woy: end every running job (`stopped`), close job
                 // listeners, write their rows.
+                let ended = stop_ctx.jobs.shutdown("the engine is stopping");
+                if ended > 0 {
+                    tracing::info!(jobs = ended, "running jobs were stopped with the engine");
+                }
 
                 // bn-2de1: stop the site-map follower (it resumes from its watermark).
             },

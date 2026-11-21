@@ -17,7 +17,8 @@
 //!   by a [`Ticket`] admitted under one generation;
 //! - **one-shot stops** that latch nothing: `operator` (`teapot stop`, the
 //!   TUI stop key), `window-ending` (bn-33l), and the job-scoped
-//!   `ceiling-reached` (bn-ppz). From the `window-ending` stop on,
+//!   `ceiling-reached` (bn-ppz) and `job-budget` (a job's time budget,
+//!   bn-1woy). From the `window-ending` stop on,
 //!   admission and `teapot resume` are refused until the gate latches the
 //!   window's end (`crate::gate::window::ending`);
 //! - the stop **history** for `proxy status` and an **audit row** per stop
@@ -113,6 +114,8 @@ pub const OPERATOR_STOPPED_TAG: &str = "operator-stopped";
 pub const WINDOW_ENDING_TAG: &str = "window-ending";
 /// The flow tag of a job's work cut at its exhausted ceiling.
 pub const CEILING_REACHED_TAG: &str = "ceiling-reached";
+/// The flow tag of a job's work cut when its time budget ran out (bn-1woy).
+pub const JOB_BUDGET_TAG: &str = "job-budget";
 
 /// Why originated traffic stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -136,11 +139,14 @@ pub enum StopReason {
     WindowEnding,
     /// A job's ceiling is exhausted (bn-ppz): that job only.
     CeilingReached,
+    /// A job's own time budget ran out (bn-1woy, `crate::jobs`): that job
+    /// only.
+    JobBudget,
 }
 
 impl StopReason {
     /// Every reason.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Operator,
         Self::PassRevoked,
         Self::PassExpired,
@@ -149,6 +155,7 @@ impl StopReason {
         Self::PassInvalid,
         Self::WindowEnding,
         Self::CeilingReached,
+        Self::JobBudget,
     ];
 
     /// The stable spelling (audit `reason`, `proxy status`, exit-4 `reason`).
@@ -163,6 +170,7 @@ impl StopReason {
             Self::PassInvalid => "pass-invalid",
             Self::WindowEnding => "window-ending",
             Self::CeilingReached => "ceiling-reached",
+            Self::JobBudget => "job-budget",
         }
     }
 
@@ -191,6 +199,7 @@ impl StopReason {
             }
             Self::WindowEnding => WINDOW_ENDING_TAG,
             Self::CeilingReached => CEILING_REACHED_TAG,
+            Self::JobBudget => JOB_BUDGET_TAG,
         }
     }
 
