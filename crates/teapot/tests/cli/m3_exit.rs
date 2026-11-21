@@ -82,12 +82,16 @@ fn origin(ip: &str) -> (SocketAddr, Seen) {
                 };
                 let debug = head.lines().next().is_some_and(|l| l.contains("debug"));
                 let answer = format!("{{\"debug\": {debug}, \"ok\": true}}");
+                // bn-1upi: kept before the answer, so a client that has its
+                // answer finds its request counted. Kept after it, a thread
+                // descheduled between the write and the push left the count
+                // short when the test read it at once (a loaded machine).
+                kept.lock().expect("lock").push((head, body));
                 let _ = write!(
                     s,
                     "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
                     answer.len()
                 );
-                kept.lock().expect("lock").push((head, body));
             });
         }
     });
@@ -340,6 +344,14 @@ fn a_hook_calling_a_command_or_a_send_gets_the_error_and_50_concurrent_flows_com
             "a flow did not complete"
         );
     }
+    // bn-1upi: the origin counts a request before it answers (see `origin`),
+    // so every client that has its 200 is counted here. The store reads
+    // below need no wait: `flows list` first waits for every record the
+    // writers have accepted (`commands::flows::Settle`), and a flow's request
+    // hook tags and its response head as received (the status) are handed to
+    // the writer before the pipeline writes the response to the client (the
+    // relay performs the driver's actions in order). Only the flow's end
+    // follows the write, and nothing below reads the state.
     assert_eq!(at_app.lock().expect("lock").len(), 50);
 
     let all = w.json(&["flows", "list", "--limit", "100"], 0);

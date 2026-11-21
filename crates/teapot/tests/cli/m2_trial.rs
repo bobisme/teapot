@@ -571,6 +571,17 @@ fn the_trial_session_reads_true_and_a_refused_request_costs_no_unit() {
     );
     let (exit, value) = w.json(&["intercept", "queue", "drop", &queued]);
     assert_eq!(exit, 0, "{value:#}");
+    // bn-1upi: this wait timed out once (8 copies of the whole binary, the
+    // machine at load 40 to 100) and never in 48 runs of this test alone at
+    // 8 copies on one CPU. GUARD is a hang guard only (45 s for a local
+    // 502). The client thread reads with a 45 s per-read timeout that
+    // started when it sent, before this wait: had no byte ever come, it
+    // would have handed over an empty reply before this wait ran out (and
+    // the 502 check would fail instead). `Timeout` here therefore means the
+    // client was still reading 45 s after the drop: bytes came after the
+    // drop and the connection was then left open, or the client thread was
+    // starved for most of a minute. `Disconnected` means the client thread
+    // panicked (its message is above). A repeat names which.
     let reply = client.recv_timeout(GUARD).expect("reply");
     assert!(reply.starts_with("HTTP/1.1 502"), "{reply}");
     assert_eq!(
