@@ -16,7 +16,7 @@
 //!
 //! Owner: bn-1he.
 
-use teapot_core::filter::eval::{DefaultContext, ScopedContext, Scratch};
+use teapot_core::filter::eval::{ScopedContext, Scratch};
 use teapot_core::flow::{
     Annotations, ConnectionFacts, Destination, Flow, FlowId, FlowState, Origin, Provenance,
     Request, Response,
@@ -30,13 +30,30 @@ use crate::pipeline::stage::{RequestEdit, ResponseEdit, Stage, StageOutcome};
 #[derive(Debug, Clone)]
 pub struct InterceptStage {
     intercept: Intercept,
+    /// Answers `noise:` in intercept filters (bn-272e); none reads the
+    /// flow's own.
+    noise: Option<std::sync::Arc<dyn teapot_core::noise::NoiseSource>>,
 }
 
 impl InterceptStage {
     /// The stage over `intercept`'s rules and queue.
     #[must_use]
     pub const fn new(intercept: Intercept) -> Self {
-        Self { intercept }
+        Self {
+            intercept,
+            noise: None,
+        }
+    }
+
+    /// Answers `noise:` and `is:noise` in intercept filters with `noise`
+    /// (bn-272e).
+    #[must_use]
+    pub fn with_noise(
+        mut self,
+        noise: std::sync::Arc<dyn teapot_core::noise::NoiseSource>,
+    ) -> Self {
+        self.noise = Some(noise);
+        self
     }
 
     /// The first rule of `rules` that matches `view`.
@@ -45,7 +62,8 @@ impl InterceptStage {
             return None;
         }
         let scope = self.intercept.scope().current();
-        let ctx = ScopedContext::new(&scope, &DefaultContext);
+        let noise = crate::noise::FlowNoise(self.noise.as_deref());
+        let ctx = ScopedContext::new(&scope, &noise);
         let mut scratch = Scratch::new();
         rules
             .iter()

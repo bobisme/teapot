@@ -1,6 +1,10 @@
 //! Tags, note, session name.
 //!
-//! What a person or agent adds to a flow, as opposed to what was observed.
+//! What a person or agent adds to a flow, as opposed to what was observed,
+//! and the noise class teapot gave it at capture (bn-272e: the one field of
+//! this struct that teapot writes; it lives here so that adding it did not
+//! change every `Flow { .. }` literal, and `Annotations::default()` is
+//! `none`).
 //! Matched rules and findings (plan 6.1) arrive with the features that make
 //! them (M2 and later).
 //!
@@ -11,6 +15,8 @@ use std::collections::BTreeSet;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::noise::NoiseClass;
+
 /// Annotations on a flow.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Annotations {
@@ -20,4 +26,9 @@ pub struct Annotations {
     pub note: Option<String>,
     /// The session the request was sent as (`session:admin`), when one applied.
     pub session: Option<String>,
+    /// The noise class given at capture (`noise:` and `is:noise` in the filter
+    /// language). `none` for a flow captured before noise classification that
+    /// was never classified.
+    #[serde(default)]
+    pub noise: NoiseClass,
 }

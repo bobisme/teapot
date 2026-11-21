@@ -109,6 +109,8 @@ pub enum Term {
     Has(HasFlag),
     /// `state:live`, `state:complete`: the flow's state, not an HTTP status.
     State(crate::flow::FlowState),
+    /// `noise:static`, `noise:any`: the noise class given at capture.
+    Noise(NoiseTerm),
     /// `tag:todo`. Tags arrive in a later milestone; the node is final.
     Tag(Pattern),
     /// `session:admin`. Sessions arrive in a later milestone; the node is final.
@@ -333,6 +335,26 @@ impl PartialEq for RegexTest {
 }
 
 impl Eq for RegexTest {}
+
+/// The value of a `noise:` term (bn-272e).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoiseTerm {
+    /// `noise:any`: every class but `none` (what `is:noise` means).
+    Any,
+    /// `noise:none`, `noise:static`, `noise:telemetry`, `noise:browser`.
+    Class(crate::noise::NoiseClass),
+}
+
+impl NoiseTerm {
+    /// True when a flow of class `class` matches.
+    #[must_use]
+    pub const fn matches(self, class: crate::noise::NoiseClass) -> bool {
+        match self {
+            Self::Any => class.is_noise(),
+            Self::Class(want) => want as u8 == class as u8,
+        }
+    }
+}
 
 /// `is:` flags: facts about how a flow came to be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

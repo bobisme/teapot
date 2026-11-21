@@ -552,6 +552,7 @@ fn random_flow(rng: &mut Rng) -> Flow {
             tags,
             note: None,
             session,
+            noise: teapot_core::noise::NoiseClass::None,
         },
     }
 }
@@ -601,6 +602,26 @@ fn world(seed: u64, indexed_flows: usize, unindexed_flows: usize) -> World {
         flows.push((store(&tx, &flow), flow));
     }
     committed(&writer);
+    // The writer classified each flow as it stored it (bn-272e); the model
+    // holds that class, so the differential tests check the filter plumbing
+    // (column, SQL, evaluator) against one source of truth. What the class
+    // should be is tested in `teapot_core::noise` and `writer::tests`.
+    {
+        let conn = crate::open::open_read(&dir).expect("read connection");
+        for (id, flow) in &mut flows {
+            let name: Option<String> = conn
+                .query_row(
+                    "SELECT noise FROM flows WHERE id = ?1",
+                    [id.to_rowid().expect("rowid")],
+                    |r| r.get(0),
+                )
+                .expect("noise column");
+            flow.annotations.noise = name
+                .expect("every stored flow has a class")
+                .parse()
+                .expect("a class name");
+        }
+    }
     World {
         _tmp: tmp,
         dir,

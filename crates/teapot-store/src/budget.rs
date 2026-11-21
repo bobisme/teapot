@@ -120,6 +120,7 @@ use crate::open;
 use crate::project::ProjectDir;
 use crate::queue::Sender;
 use crate::recovery::{self, RecoveryError, RecoveryReport};
+use crate::writer::noise::NoiseSlot;
 use crate::writer::{
     ShutdownReport, StartError, Supervision, WriteError, Writer, WriterConfig, WriterState,
     WriterStats,
@@ -764,6 +765,8 @@ struct Inner {
     gate: GcGate,
     guard: Arc<BudgetGuard>,
     start_writer: StartWriter,
+    /// The classifier every writer it starts uses (bn-272e).
+    noise: NoiseSlot,
     core: Mutex<Core>,
     /// Wakes the monitor early (stop, deletions).
     wake: Condvar,
@@ -1183,6 +1186,7 @@ impl CaptureSupervisor {
         parts.writer.validate().map_err(StartError::Config)?;
         parts.budget.validate()?;
         let guard = Arc::new(BudgetGuard::new(parts.budget));
+        let noise = NoiseSlot::default();
         let inner = Arc::new(Inner {
             dir: parts.dir,
             budget: parts.budget,
@@ -1191,6 +1195,7 @@ impl CaptureSupervisor {
             gate: parts.gate,
             guard: Arc::clone(&guard),
             start_writer,
+            noise,
             core: Mutex::new(Core {
                 state: CaptureState::Capturing,
                 writer: None,
@@ -1227,6 +1232,7 @@ impl CaptureSupervisor {
                 let supervision = Supervision {
                     flow_floor: 0,
                     guard: Some(guard),
+                    noise: inner.noise.clone(),
                 };
                 core.writer = Some((inner.start_writer)(&inner.dir, lock, supervision)?);
             }
@@ -1240,6 +1246,14 @@ impl CaptureSupervisor {
             inner,
             monitor: Some(monitor),
         })
+    }
+
+    /// Where to put the noise classifier the writer uses (bn-272e). Set it
+    /// before connections are accepted; flows recorded before are classified
+    /// with the bundled list and no scope.
+    #[must_use]
+    pub fn noise_slot(&self) -> NoiseSlot {
+        self.inner.noise.clone()
     }
 
     /// A handle for connection tasks and status.
@@ -1369,6 +1383,7 @@ impl CaptureSupervisor {
         let supervision = Supervision {
             flow_floor: last_flow,
             guard: Some(Arc::clone(&inner.guard)),
+            noise: inner.noise.clone(),
         };
         let writer = (inner.start_writer)(&inner.dir, lock, supervision)?;
         tracing::info!(last_flow, "capture resumed");

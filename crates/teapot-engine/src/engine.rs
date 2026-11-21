@@ -615,6 +615,12 @@ pub enum EngineError {
     /// Section `lua` is unusable (bn-3pqx).
     #[error(transparent)]
     LuaConfig(#[from] teapot_store::config::lua::BadLuaConfig),
+    /// Section `noise` is unusable (bn-272e).
+    #[error("config.toml: {0}")]
+    NoiseConfig(#[from] teapot_core::noise::NoiseError),
+    /// Flows from before schema version 4 could not be classified (bn-272e).
+    #[error(transparent)]
+    NoiseBackfill(#[from] teapot_store::writer::noise::BackfillError),
     /// An `ignore-hosts` entry is invalid (bn-1v0).
     #[error(transparent)]
     IgnoreHosts(#[from] IgnoreError),
@@ -773,6 +779,28 @@ pub fn run(
 
     // 6. Recovery, before any writer.
     let recovery = recovery::recover(&project, control.lock())?;
+    // bn-272e: flows written before schema version 4 get their noise class
+    // once, before any writer; new flows are classified by the writer with
+    // the same rules (`crate::noise`).
+    let noise_rules = config
+        .section::<teapot_store::config::noise::Noise>()?
+        .resolve()?;
+    {
+        let at_start = crate::noise::EngineNoise::new(
+            noise_rules.clone(),
+            crate::gate::scope::ScopeSnapshot::new(
+                config.section::<teapot_store::config::scope::Scope>()?.0,
+            ),
+        );
+        let classified =
+            teapot_store::writer::noise::backfill(&project, control.lock(), &at_start)?;
+        if classified > 0 {
+            tracing::info!(
+                flows = classified,
+                "classified flows captured before noise classes"
+            );
+        }
+    }
 
     // 7. Capture: the supervisor owns the store writer. Dropped on any later
     // failure, which stops its threads before the lock goes.
@@ -793,6 +821,14 @@ pub fn run(
         control.lock(),
     )?;
     let capture = supervisor.handle();
+    // bn-272e: the live classifier, over the scope in force. The writer
+    // classifies with it as it records; the rules and intercept stages answer
+    // `noise:` with it.
+    let noise_source = Arc::new(crate::noise::EngineNoise::new(
+        noise_rules,
+        gate.scope().clone(),
+    ));
+    supervisor.noise_slot().set(noise_source.clone());
     control.adopt_capture(supervisor);
     let watched_capture = capture.clone();
     // bn-6vy (for bn-2r0): full-text indexing off the commit path.
@@ -907,9 +943,10 @@ pub fn run(
         },
     );
     let installed = crate::pipeline::installed::Installed {
-        rules: crate::rules::stage::RulesStage::new(rules.clone(), gate.scope().clone()),
+        rules: crate::rules::stage::RulesStage::new(rules.clone(), gate.scope().clone())
+            .with_noise(noise_source.clone()),
         // bn-1he: the intercept stage.
-        intercept: intercept.stage(),
+        intercept: intercept.stage().with_noise(noise_source),
     };
     // bn-1f9: the approval store (`crate::approval`).
     let approvals = Arc::new(crate::approval::ApprovalStore::new(dirs::state_dir(&env)?));

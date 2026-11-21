@@ -52,7 +52,8 @@
 //! | `url:`, `header:`, `has:cookie` | FTS5 superset (lower-cased text); not covered is the backlog only, never a body | case-sensitive or name/value structure the index does not keep: always checked in memory |
 //! | any `~/regex/` | unknown (narrowed where cheap: a body regex needs a body) | SQLite has no regex |
 //! | `in:scope` | compiled with [`compile_with_scope`] and a non-empty scope: `maybe` is "has a destination", `sure` is false, so the evaluator decides each row in memory with the same scope (bn-1dh, no column); with [`compile`] or an empty scope: false, exact | scope changes at any time and every wire name of the row decides, so a stored flag would need a recompute on each change; narrowing `maybe` by the entries' hosts is a later step |
-//! | `is:noise`, `has:finding` | false, as the evaluator's context answers in M1 | M3 adds the columns (bn-55p seam) |
+//! | `noise:`, `is:noise` | `flows.noise`, the class the writer stored at capture; `none` also matches NULL (not classified yet): exact | |
+//! | `has:finding` | false, as the evaluator's context answers in M1 | M3 adds the column (bn-55p seam) |
 //!
 //! # Index-backed terms are one set
 //!
@@ -69,11 +70,12 @@ use std::fmt::Write as _;
 use rusqlite::types::Value;
 use teapot_core::filter::Filter;
 use teapot_core::filter::ast::{
-    BodyTerm, BodyTest, CmpOp, Compare, Expr, ExprKind, HasFlag, HeaderTerm, IsFlag, Pattern, Side,
-    SizeTerm, StatusTest, StrField, StrTerm, StrTest, Term, TextTerm,
+    BodyTerm, BodyTest, CmpOp, Compare, Expr, ExprKind, HasFlag, HeaderTerm, IsFlag, NoiseTerm,
+    Pattern, Side, SizeTerm, StatusTest, StrField, StrTerm, StrTest, Term, TextTerm,
 };
 use teapot_core::filter::fields::REFUSED_PREFIX;
 use teapot_core::flow::{FlowState, Origin, Scheme};
+use teapot_core::noise::NoiseClass;
 use teapot_core::scope::Scope;
 
 use crate::index::{BACKLOG_SQL, NOT_COVERED_SQL, fts_is_exact, fts_match, fts_match_in};
@@ -412,6 +414,7 @@ impl Builder {
                 let p = self.param(state.as_str().to_owned());
                 Cond::exact(Sql::expr(format!("flows.state = {p}")))
             }
+            Term::Noise(term) => Cond::exact(self.noise(*term)),
             Term::Tag(pattern) => {
                 let p = self.param(like_pattern(&pattern.text));
                 Cond::exact(Sql::expr(format!(
@@ -832,8 +835,8 @@ impl Builder {
                 let p = self.param(format!("{REFUSED_PREFIX}%"));
                 Cond::exact(Sql::expr(format!("flows.error LIKE {p}")))
             }
-            // M3: noise comes from the context, which answers "no" (bn-55p seam).
-            IsFlag::Noise => Cond::exact(Sql::False),
+            // The class stored at capture (bn-272e), as `noise:any`.
+            IsFlag::Noise => Cond::exact(self.noise(NoiseTerm::Any)),
             IsFlag::Tls => {
                 let p = self.param(Scheme::Https.as_str().to_owned());
                 let sure = Sql::expr(format!("flows.scheme IS {p}"));
@@ -849,6 +852,33 @@ impl Builder {
                     ]),
                     sure,
                 }
+            }
+        }
+    }
+
+    /// `noise:` from the column the writer fills. NULL (a flow not yet
+    /// classified) reads as `none`, as the loader does.
+    fn noise(&mut self, term: NoiseTerm) -> Sql {
+        match term {
+            NoiseTerm::Any => {
+                let classes = [
+                    NoiseClass::Static,
+                    NoiseClass::Telemetry,
+                    NoiseClass::Browser,
+                ];
+                let params: Vec<String> = classes
+                    .iter()
+                    .map(|c| self.param(c.as_str().to_owned()))
+                    .collect();
+                Sql::expr(format!("flows.noise IN ({})", params.join(", ")))
+            }
+            NoiseTerm::Class(NoiseClass::None) => {
+                let p = self.param(NoiseClass::None.as_str().to_owned());
+                Sql::expr(format!("(flows.noise IS NULL OR flows.noise = {p})"))
+            }
+            NoiseTerm::Class(class) => {
+                let p = self.param(class.as_str().to_owned());
+                Sql::expr(format!("flows.noise = {p}"))
             }
         }
     }
@@ -963,7 +993,7 @@ mod tests {
             assert!(!compiled(src).is_exact(), "{src}");
         }
         assert!(compiled("in:scope").matches_nothing());
-        assert!(compiled("status:200 is:noise").matches_nothing());
+        assert!(compiled("status:200 has:finding").matches_nothing());
     }
 
     #[test]

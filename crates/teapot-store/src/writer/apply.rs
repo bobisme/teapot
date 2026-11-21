@@ -6,9 +6,10 @@ use std::borrow::Cow;
 use teapot_core::flow::{
     BodyHash, Completeness, ConnectionFacts, Delivery, FlowId, FlowState, Headers, Provenance,
 };
+use teapot_core::noise::NoiseInput;
 use time::OffsetDateTime;
 
-use super::{BlobSink, BodyKey, Fault, Run};
+use super::{BlobSink, BodyKey, Fault, Run, noise};
 use crate::filter_sql::host_key;
 use crate::queue::Item;
 use crate::record::{
@@ -151,9 +152,9 @@ impl<S: BlobSink> Run<S> {
         self.conn
             .prepare_cached(
                 "INSERT INTO flows (id, state, origin, provenance, parent, started_at, \
-                 scheme, host, port, connection, server_chain_hash, host_rev) \
+                 scheme, host, port, connection, server_chain_hash, host_rev, noise) \
                  VALUES (?1, 'live', ?2, ?3, (SELECT id FROM flows WHERE id = ?4), ?5, \
-                 ?6, ?7, ?8, ?9, ?10, ?11)",
+                 ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             )?
             .execute((
                 int(id.0)?,
@@ -167,6 +168,13 @@ impl<S: BlobSink> Run<S> {
                 connection,
                 chain.as_ref().map(|h| &h.0[..]),
                 dest.map(|d| host_key(&d.host)),
+                // By host alone: the heads refine it (writer::noise).
+                self.noise
+                    .classify(&NoiseInput {
+                        host: dest.map(|d| d.host.as_str()),
+                        ..NoiseInput::default()
+                    })
+                    .as_str(),
             ))?;
         Ok(())
     }
@@ -208,6 +216,9 @@ impl<S: BlobSink> Run<S> {
             ))?;
         if changed == 0 {
             return Err(RecordError::UnknownFlow(update.flow).into());
+        }
+        if dest.is_some() {
+            noise::reclassify(&self.conn, &self.noise, int(update.flow.0)?)?;
         }
         Ok(())
     }
@@ -276,6 +287,7 @@ impl<S: BlobSink> Run<S> {
                         media_type(&head.headers),
                     ))?;
                 self.set_duration(flow)?;
+                noise::reclassify(&self.conn, &self.noise, flow)?;
             }
             MessageKind::Response => {
                 self.conn
@@ -283,6 +295,7 @@ impl<S: BlobSink> Run<S> {
                         "UPDATE flows SET status = ?2, res_content_type = ?3 WHERE id = ?1",
                     )?
                     .execute((flow, status, media_type(&head.headers)))?;
+                noise::reclassify(&self.conn, &self.noise, flow)?;
             }
             MessageKind::RequestSent | MessageKind::ResponseSent => {}
         }

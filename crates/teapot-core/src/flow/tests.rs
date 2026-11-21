@@ -124,7 +124,7 @@ fn flow_json_shape() {
         "tunnel": null,
         "websocket": null,
         "error": null,
-        "annotations": {"tags": [], "note": null, "session": null},
+        "annotations": {"tags": [], "note": null, "session": null, "noise": "none"},
     });
     assert_eq!(value, expected);
 }

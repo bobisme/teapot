@@ -44,7 +44,7 @@
 
 use std::sync::Arc;
 
-use teapot_core::filter::eval::{DefaultContext, ScopedContext, Scratch};
+use teapot_core::filter::eval::{ScopedContext, Scratch};
 use teapot_core::flow::{
     Annotations, Body, ConnectionFacts, Destination, Flow, FlowId, FlowState, Headers, Origin,
     Provenance, Request, Response,
@@ -73,6 +73,8 @@ pub struct RulesStage {
     rules: Rules,
     scope: ScopeSnapshot,
     files: Arc<dyn LocalFiles>,
+    /// Answers `noise:` in rule filters (bn-272e); none reads the flow's own.
+    noise: Option<Arc<dyn teapot_core::noise::NoiseSource>>,
 }
 
 impl std::fmt::Debug for RulesStage {
@@ -92,6 +94,7 @@ impl RulesStage {
             rules,
             scope,
             files: Arc::new(Disk),
+            noise: None,
         }
     }
 
@@ -99,6 +102,13 @@ impl RulesStage {
     #[must_use]
     pub fn with_files(mut self, files: Arc<dyn LocalFiles>) -> Self {
         self.files = files;
+        self
+    }
+
+    /// Answers `noise:` and `is:noise` in rule filters with `noise` (bn-272e).
+    #[must_use]
+    pub fn with_noise(mut self, noise: Arc<dyn teapot_core::noise::NoiseSource>) -> Self {
+        self.noise = Some(noise);
         self
     }
 
@@ -119,7 +129,8 @@ impl RulesStage {
             Some(edit.destination()),
             edit.facts(),
         );
-        let ctx = ScopedContext::new(&scope, &DefaultContext);
+        let noise = crate::noise::FlowNoise(self.noise.as_deref());
+        let ctx = ScopedContext::new(&scope, &noise);
         let mut scratch = Scratch::new();
         for rule in rules {
             if !rule.matcher.matches_with(&mut scratch, &view, &ctx) {
@@ -159,7 +170,8 @@ impl RulesStage {
             edit.destination(),
             edit.facts(),
         );
-        let ctx = ScopedContext::new(&scope, &DefaultContext);
+        let noise = crate::noise::FlowNoise(self.noise.as_deref());
+        let ctx = ScopedContext::new(&scope, &noise);
         let mut scratch = Scratch::new();
         for rule in rules {
             if !rule.matcher.matches_with(&mut scratch, &view, &ctx) {

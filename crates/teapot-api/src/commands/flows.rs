@@ -170,6 +170,12 @@ pub struct FlowRow {
     /// destination, not only the Host header). Absent when no scope is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_scope: Option<bool>,
+    /// The noise class given at capture: `none`, `static` (images, fonts,
+    /// stylesheets, media), `telemetry` (analytics and ad beacons) or
+    /// `browser` (the browser's own background services). Filter with
+    /// `noise:` and `is:noise`.
+    #[serde(default)]
+    pub noise: teapot_core::noise::NoiseClass,
 }
 
 /// How many flows match.
@@ -219,8 +225,8 @@ impl Command for FlowsList {
              searches the URL, headers and bodies; `field:value` tests one field; \
              `field~/regex/i` is a regular expression (`i`: ignore case). Fields: host, \
              status, method, path, url, scheme, port, type, size, req.size, res.size, time, \
-             header, req.header, res.header, body, req.body, res.body, is, has, state, tag, \
-             session, in. `host:example.com` includes its subdomains. `path:/admin` is a \
+             header, req.header, res.header, body, req.body, res.body, is, has, state, noise, \
+             tag, session, in. `host:example.com` includes its subdomains. `path:/admin` is a \
              prefix on a segment boundary (/admin, /admin/x; not /administrator) and \
              `path:/api/*` is a glob over the whole path. `status:` is the HTTP status \
              (`404`, `5xx`, `>=400`), never the flow's state: use `state:` (live, \
@@ -229,7 +235,25 @@ impl Command for FlowsList {
              `has:` takes finding, response, body, cookie. `tag:` takes a tag name or glob: \
              the browser's own service calls that teapot refused carry `tag:browser-own`; \
              every refused flow, with its code in the `refused` field, matches \
-             `is:refused`. Sizes take kb/mb, times take ms/s (`size:>1mb time:>2s`).",
+             `is:refused`. Sizes take kb/mb, times take ms/s (`size:>1mb time:>2s`).\n\n\
+             Noise: every flow has a noise class, given when it was captured: `static` \
+             (images, fonts, stylesheets and media, by content type or file extension; a \
+             script is never static), `telemetry` (analytics and ad beacons), `browser` \
+             (the browser's own updates, Safe Browsing, connectivity and captive-portal \
+             checks), or `none`. `noise:none`, `noise:static`, `noise:telemetry`, \
+             `noise:browser` and `noise:any` (every class but `none`, the same as \
+             `is:noise`) filter on it; `--fields noise` shows it. This command never \
+             hides noise: every flow is listed, and when some of the rows shown are \
+             noise an advice line (`noise-shown`) gives how many and the command that \
+             leaves them out. (The TUI hides noise by default.) Traffic to a host in \
+             scope is never noise, except static assets (a stylesheet of the target \
+             is `static`). The bundled list can be extended and overridden in \
+             `config.toml` (`[noise] extra`, `never`; read when the engine starts). A \
+             flow captured before noise classes existed (project schema 3) has no class \
+             until the engine first starts over the project: it classifies each such flow \
+             once, with the `[noise]` and scope of that start, and until then the flow \
+             reads as `none`. Stored classes are not recomputed when the config or scope \
+             changes later.",
         )
         .args(&[
             ArgHint::positional("filter").value_name("FILTER"),

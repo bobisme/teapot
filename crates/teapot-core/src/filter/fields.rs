@@ -12,8 +12,9 @@
 //! so they can be tested on their own.
 
 use crate::flow::FlowState;
+use crate::noise::NoiseClass;
 
-use super::ast::{CmpOp, Compare, HasFlag, IsFlag, Side, StatusTest};
+use super::ast::{CmpOp, Compare, HasFlag, IsFlag, NoiseTerm, Side, StatusTest};
 
 /// What kind of term a field name produces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -48,6 +49,9 @@ pub enum FieldKind {
     Has,
     /// `state:`: the flow's state (`live`, `complete`, ...), not a status.
     State,
+    /// `noise:`: the noise class given at capture (`none`, `static`,
+    /// `telemetry`, `browser`, `any`).
+    Noise,
     /// `tag:`.
     Tag,
     /// `session:`.
@@ -345,6 +349,12 @@ pub static FIELDS: &[FieldInfo] = &[
         "the flow's own state (live, intercepted, complete, error, passthrough, malformed, interrupted); not the HTTP status",
         "live",
     ),
+    field(
+        "noise",
+        FieldKind::Noise,
+        "the noise class given at capture: none, static, telemetry, browser, or any (every class but none; same as is:noise)",
+        "telemetry",
+    ),
     field("tag", FieldKind::Tag, "the flow has a tag, glob", "todo"),
     field(
         "session",
@@ -389,6 +399,15 @@ pub static STATE_VALUES: &[(&str, FlowState)] = &[
     ("passthrough", FlowState::Passthrough),
     ("malformed", FlowState::Malformed),
     ("interrupted", FlowState::Interrupted),
+];
+
+/// The `noise:` values: every class, and `any`.
+pub static NOISE_VALUES: &[(&str, NoiseTerm)] = &[
+    ("any", NoiseTerm::Any),
+    ("none", NoiseTerm::Class(NoiseClass::None)),
+    ("static", NoiseTerm::Class(NoiseClass::Static)),
+    ("telemetry", NoiseTerm::Class(NoiseClass::Telemetry)),
+    ("browser", NoiseTerm::Class(NoiseClass::Browser)),
 ];
 
 /// The `has:` values.

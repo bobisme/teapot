@@ -174,6 +174,8 @@
 mod apply;
 pub mod blob_store;
 mod live;
+// bn-272e: noise classes in the writer.
+pub mod noise;
 pub mod sink;
 #[cfg(test)]
 mod tests;
@@ -411,6 +413,7 @@ impl Sender {
 /// "Shutdown" in the module docs).
 #[derive(Debug)]
 pub struct Writer {
+    noise: noise::NoiseSlot,
     shared: Arc<Shared>,
     thread: Option<JoinHandle<Result<ShutdownReport, Arc<WriteError>>>>,
 }
@@ -507,6 +510,7 @@ impl Writer {
         let wal = conn
             .path()
             .map(|db| open::side_files(std::path::Path::new(db))[0].clone());
+        let noise_slot = supervision.noise.clone();
         let run = Run {
             conn,
             wal,
@@ -518,6 +522,7 @@ impl Writer {
             uncommitted: 0,
             uncommitted_bytes: 0,
             guard: supervision.guard,
+            noise: supervision.noise,
         };
         let guard_shared = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
@@ -530,9 +535,17 @@ impl Writer {
             })
             .map_err(StartError::Spawn)?;
         Ok(Self {
+            noise: noise_slot,
             shared,
             thread: Some(thread),
         })
+    }
+
+    /// Where the noise classifier this writer uses is set (bn-272e). A
+    /// supervised writer shares its supervisor's slot.
+    #[must_use]
+    pub fn noise_slot(&self) -> noise::NoiseSlot {
+        self.noise.clone()
     }
 
     /// A sender for connection tasks.
@@ -685,6 +698,8 @@ pub(crate) struct Supervision {
     pub(crate) flow_floor: u64,
     /// Checked before every `COMMIT`.
     pub(crate) guard: Option<Arc<BudgetGuard>>,
+    /// The noise classifier the engine fills in (bn-272e).
+    pub(crate) noise: noise::NoiseSlot,
 }
 
 /// A function the writer thread runs between batches, on its own connection
@@ -801,6 +816,8 @@ struct Run<S> {
     uncommitted_bytes: u64,
     /// The budget guard (bn-ndu), when supervised.
     guard: Option<Arc<BudgetGuard>>,
+    /// Where noise classes come from (bn-272e).
+    noise: noise::NoiseSlot,
 }
 
 impl<S: BlobSink> Run<S> {

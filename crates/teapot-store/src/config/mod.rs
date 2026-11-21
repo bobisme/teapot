@@ -166,6 +166,7 @@ pub static SECTIONS: &[SectionEntry] = &[
     // bn-3pqx: lua::Lua (read by bn-2zkj, bn-2zqg, bn-3tp9).
     entry::<lua::Lua>(),
     // bn-272e: noise::Noise.
+    entry::<noise::Noise>(),
     entry::<proxy::Proxy>(),        // bn-1kw
     entry::<hosts::Hosts>(),        // bn-3as
     entry::<pass::Pass>(),          // bn-3e1

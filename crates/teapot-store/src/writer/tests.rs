@@ -1400,6 +1400,7 @@ fn the_budget_guard_counts_wal_bytes() {
         Supervision {
             flow_floor: 0,
             guard: Some(Arc::clone(&guard)),
+            ..Supervision::default()
         },
     )
     .expect("start");

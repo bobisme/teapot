@@ -436,6 +436,8 @@ fn values_for(
         FieldKind::Is => fields::IS_FLAGS.iter().map(|(n, _)| *n).collect(),
         FieldKind::Has => fields::HAS_FLAGS.iter().map(|(n, _)| *n).collect(),
         FieldKind::State => fields::STATE_VALUES.iter().map(|(n, _)| *n).collect(),
+        // bn-272e: `noise:` values.
+        FieldKind::Noise => fields::NOISE_VALUES.iter().map(|(n, _)| *n).collect(),
         FieldKind::In => vec![fields::IN_SCOPE],
         FieldKind::Status => STATUS_VALUES.to_vec(),
         FieldKind::Method => METHOD_VALUES.to_vec(),

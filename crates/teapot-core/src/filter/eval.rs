@@ -91,8 +91,8 @@ use memchr::memchr2;
 use regex::Regex;
 
 use super::ast::{
-    BodyTerm, BodyTest, Compare, Expr, ExprKind, Filter, HasFlag, HeaderTerm, IsFlag, Pattern,
-    Side, SizeTerm, StatusTest, StrField, StrTerm, StrTest, Term, TextTerm,
+    BodyTerm, BodyTest, Compare, Expr, ExprKind, Filter, HasFlag, HeaderTerm, IsFlag, NoiseTerm,
+    Pattern, Side, SizeTerm, StatusTest, StrField, StrTerm, StrTest, Term, TextTerm,
 };
 use super::fields::REFUSED_PREFIX;
 use super::fields::{
@@ -100,6 +100,7 @@ use super::fields::{
 };
 use super::glob::Glob;
 use crate::flow::{Body, BodyRef, Flow, FlowState, Headers, Origin, Request, Response, Scheme};
+use crate::noise::NoiseClass;
 
 /// Most body bytes one body term looks at, per body per flow: the plan's
 /// decode output limit (6.2).
@@ -152,10 +153,10 @@ pub trait FlowContext {
         false
     }
 
-    /// `is:noise`. Default: false.
-    fn is_noise(&self, flow: &Flow) -> bool {
-        let _ = flow;
-        false
+    /// The flow's noise class, for `noise:` and `is:noise`. Default: the one
+    /// stored on the flow at capture (`flow.annotations.noise`).
+    fn noise(&self, flow: &Flow) -> NoiseClass {
+        flow.annotations.noise
     }
 
     /// Decoded text of a body, at most `max` bytes (a longer answer is cut by
@@ -220,8 +221,8 @@ impl<C: FlowContext + ?Sized> FlowContext for ScopedContext<'_, C> {
         self.inner.has_finding(flow)
     }
 
-    fn is_noise(&self, flow: &Flow) -> bool {
-        self.inner.is_noise(flow)
+    fn noise(&self, flow: &Flow) -> NoiseClass {
+        self.inner.noise(flow)
     }
 
     fn body_text<'a>(&'a self, flow: &'a Flow, side: BodySide, max: usize) -> BodyText<'a> {
@@ -398,6 +399,7 @@ enum Leaf {
     Is(IsFlag),
     Has(HasFlag),
     State(FlowState),
+    Noise(NoiseTerm),
     Tag(StrCheck),
     Session(StrCheck),
     InScope,
@@ -445,7 +447,7 @@ fn cost(node: &Node) -> u8 {
         Node::Leaf(leaf) => match leaf {
             Leaf::Text(_) | Leaf::Body { .. } => 3,
             Leaf::Str(..) | Leaf::Header { .. } | Leaf::Tag(_) | Leaf::Session(_) => 2,
-            Leaf::InScope | Leaf::Is(_) | Leaf::Has(_) | Leaf::State(_) => 1,
+            Leaf::InScope | Leaf::Is(_) | Leaf::Has(_) | Leaf::State(_) | Leaf::Noise(_) => 1,
             Leaf::Method(_) | Leaf::Port(_) | Leaf::Status(_) | Leaf::Size(_) | Leaf::Time(_) => 0,
         },
     }
@@ -484,6 +486,7 @@ fn lower_term(term: &Term) -> Leaf {
         Term::Is(flag) => Leaf::Is(*flag),
         Term::Has(flag) => Leaf::Has(*flag),
         Term::State(state) => Leaf::State(*state),
+        Term::Noise(noise) => Leaf::Noise(*noise),
         Term::Tag(pattern) => Leaf::Tag(lower_pattern(pattern, NAME_RULES)),
         Term::Session(pattern) => Leaf::Session(lower_pattern(pattern, NAME_RULES)),
         Term::InScope => Leaf::InScope,
@@ -782,6 +785,7 @@ fn eval_leaf<C: FlowContext + ?Sized>(leaf: &Leaf, view: &mut View<'_, C>) -> bo
         Leaf::Is(flag) => eval_is(*flag, view),
         Leaf::Has(flag) => eval_has(*flag, view),
         Leaf::State(state) => view.flow.state == *state,
+        Leaf::Noise(term) => term.matches(view.ctx.noise(flow)),
         Leaf::Tag(check) => flow
             .annotations
             .tags
@@ -864,7 +868,7 @@ fn eval_is<C: FlowContext + ?Sized>(flag: IsFlag, view: &View<'_, C>) -> bool {
             .error
             .as_deref()
             .is_some_and(|e| e.starts_with(REFUSED_PREFIX)),
-        IsFlag::Noise => view.ctx.is_noise(flow),
+        IsFlag::Noise => view.ctx.noise(flow).is_noise(),
         IsFlag::Tls => {
             flow.destination
                 .as_ref()
