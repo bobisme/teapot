@@ -106,6 +106,7 @@ use crate::render_backend::text_area::{Pos, TextArea};
 use crate::render_backend::{
     Cmd, Event, Handled, KeyCode, Line, Modal, Rect, Role, Span, Style, Surface,
 };
+use crate::shell::session_state::Brief;
 use crate::shell::toasts::Level;
 use crate::views::flows::body;
 use crate::views::flows::message::{self, Prepared};
@@ -557,6 +558,31 @@ struct Session {
     keys: Keys<ActionId>,
     footer: Vec<(String, &'static str)>,
     inbox: Inbox,
+    /// bn-31vi: the sessions read when the editor opened, the project
+    /// default among them, and which choice the selector is on.
+    sessions: Vec<Brief>,
+    choice: usize,
+}
+
+impl Session {
+    /// bn-31vi: the choices, the first being the project default.
+    fn choices(&self) -> Vec<SessionChoice> {
+        choices_of(&self.sessions)
+    }
+
+    /// bn-31vi: what the next send goes as.
+    fn chosen(&self) -> SessionChoice {
+        self.choices()
+            .into_iter()
+            .nth(self.choice)
+            .unwrap_or(SessionChoice::Default)
+    }
+
+    /// bn-31vi: the selector's text.
+    fn session_label(&self) -> String {
+        let default = self.sessions.iter().find(|b| b.default);
+        choice_label(&self.chosen(), default)
+    }
 }
 
 impl std::fmt::Debug for Session {
@@ -595,15 +621,76 @@ fn fetch(client: &SharedClient, id: u64) -> Result<FlowDetail, CommandError> {
     })
 }
 
-/// The `flows.replay` call that sends `text` as flow `flow`'s request: the
-/// same call `teapot flows replay <flow> --request FILE` makes once the CLI
-/// has read the file.
+/// The `flows.replay` call that sends `text` as flow `flow`'s request.
+///
+/// The same call `teapot flows replay <flow> --request FILE` makes once the
+/// CLI has read the file. No `session` argument: the project default applies.
 #[must_use]
 pub fn send_call(flow: u64, text: &str) -> Call {
-    Call::new(
-        "flows.replay",
-        json!({ "flow": flow.to_string(), "request": text }),
-    )
+    send_call_as(flow, text, &SessionChoice::Default)
+}
+
+/// [`send_call`] with the editor's session choice (bn-31vi): `--session
+/// <choice>` for a session, `anon` or `none`, and nothing at all for the
+/// project default, so the result's `source` says `default`.
+#[must_use]
+pub fn send_call_as(flow: u64, text: &str, choice: &SessionChoice) -> Call {
+    let mut args = json!({ "flow": flow.to_string(), "request": text });
+    if let Some(session) = choice.arg() {
+        args["session"] = json!(session);
+    }
+    Call::new("flows.replay", args)
+}
+
+/// What the editor's send goes as (bn-31vi): the `--session` of the send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionChoice {
+    /// The project default (no `--session`).
+    Default,
+    /// This session.
+    Named(String),
+    /// The anonymous identity: credentials stripped.
+    Anon,
+    /// No session: the request as written.
+    None,
+}
+
+impl SessionChoice {
+    /// The `--session` value; `None` for the project default.
+    #[must_use]
+    pub fn arg(&self) -> Option<&str> {
+        match self {
+            Self::Default => None,
+            Self::Named(name) => Some(name),
+            Self::Anon => Some("anon"),
+            Self::None => Some("none"),
+        }
+    }
+}
+
+/// The choices the selector steps through, in order: the default, each
+/// session by name, `anon`, `none`.
+fn choices_of(names: &[Brief]) -> Vec<SessionChoice> {
+    let mut out = vec![SessionChoice::Default];
+    out.extend(names.iter().map(|b| SessionChoice::Named(b.name.clone())));
+    out.push(SessionChoice::Anon);
+    out.push(SessionChoice::None);
+    out
+}
+
+/// What the selector shows for a choice; the default says which session
+/// that is.
+fn choice_label(choice: &SessionChoice, default: Option<&Brief>) -> String {
+    match choice {
+        SessionChoice::Default => match default {
+            Some(b) if b.paused => format!("default ({}, paused)", b.name),
+            Some(b) => format!("default ({})", b.name),
+            None => "default (no session)".to_owned(),
+        },
+        SessionChoice::Named(name) => name.clone(),
+        SessionChoice::Anon => "anon".to_owned(),
+        SessionChoice::None => "none".to_owned(),
+    }
 }
 
 /// The host of a scope refusal's fix when it is `teapot scope add <host>`
@@ -680,17 +767,20 @@ impl Session {
         let client = self.client.clone();
         let inbox = Arc::clone(&self.inbox);
         let flow = self.flow;
+        let choice = self.chosen();
         Cmd::task(move || {
-            let result = client.call(&send_call(flow, &text)).and_then(|envelope| {
-                serde_json::from_value::<FlowReplayed>(envelope.value)
-                    .map(Box::new)
-                    .map_err(|e| {
-                        CommandError::system(
-                            "bad-reply",
-                            format!("flows.replay answered something else: {e}"),
-                        )
-                    })
-            });
+            let result = client
+                .call(&send_call_as(flow, &text, &choice))
+                .and_then(|envelope| {
+                    serde_json::from_value::<FlowReplayed>(envelope.value)
+                        .map(Box::new)
+                        .map_err(|e| {
+                            CommandError::system(
+                                "bad-reply",
+                                format!("flows.replay answered something else: {e}"),
+                            )
+                        })
+                });
             lock(&inbox).push(Arrival::Sent { text, result });
             Msg::Action(REFRESH)
         })
@@ -760,6 +850,28 @@ impl Session {
             Ok(replayed) => {
                 let line = summary(&replayed);
                 self.banner = vec![(Role::Success, line.clone())];
+                // bn-31vi: the session the engine used and why, and the
+                // header names its origin rule kept off (names only).
+                self.banner.push((
+                    Role::Muted,
+                    format!(
+                        "session: {} (source: {})",
+                        replayed.session.name.as_deref().unwrap_or("none"),
+                        replayed.session.source.as_str()
+                    ),
+                ));
+                if let Some(withheld) = &replayed.withheld
+                    && !withheld.names.is_empty()
+                {
+                    self.banner.push((
+                        Role::Warning,
+                        format!(
+                            "kept off ({}): {}",
+                            withheld.reason,
+                            withheld.names.join(", ")
+                        ),
+                    ));
+                }
                 for note in &replayed.notes {
                     self.banner.push((Role::Muted, note.clone()));
                 }
@@ -976,12 +1088,18 @@ impl Modal<Msg> for RequestEditor {
         s.text.draw(surface, editor, s.focus == Focus::Request);
 
         let rule_y = body.y + editor_rows;
+        // bn-31vi: the session selector sits in the rule: what a send goes as.
+        let mut rule = vec![Span::role("── session: ", Role::Border)];
+        rule.extend(escaped(&s.session_label(), Role::Accent));
+        rule.push(Span::role(" ", Role::Border));
+        let used: usize = rule.iter().map(Span::width).sum();
+        rule.push(Span::role(
+            "─".repeat(usize::from(body.width).saturating_sub(used)),
+            Role::Border,
+        ));
         surface.line(
             Rect::new(body.x, rule_y, body.width, 1),
-            &Line::from_spans([Span::role(
-                "─".repeat(usize::from(body.width)),
-                Role::Border,
-            )]),
+            &Line::from_spans(rule),
         );
         for (i, (role, text)) in s.banner.iter().take(usize::from(banner_rows)).enumerate() {
             let Ok(i) = u16::try_from(i) else { break };
@@ -1144,6 +1262,8 @@ pub fn open(app: &mut App) -> Cmd<Msg> {
         keys,
         footer,
         inbox: Arc::clone(&inbox),
+        sessions: app.session_state.sessions(),
+        choice: 0,
     }));
     CURRENT.with(|c| *c.borrow_mut() = Rc::downgrade(&session));
     app.open(RequestEditor { session });
@@ -1286,6 +1406,22 @@ pub fn switch_focus(_app: &mut App) -> Cmd<Msg> {
         };
     }
     Cmd::None
+}
+
+/// `Ctrl+T`: the next session choice: default, each session, `anon`, `none`.
+pub fn next_session(_app: &mut App) -> Cmd<Msg> {
+    if let Some(session) = current() {
+        let mut s = session.borrow_mut();
+        let n = s.choices().len();
+        s.choice = (s.choice + 1) % n.max(1);
+    }
+    Cmd::None
+}
+
+/// The label of the selector in the open editor, if one is open (for tests).
+#[must_use]
+pub fn open_session_label() -> Option<String> {
+    current().map(|s| s.borrow().session_label())
 }
 
 /// `F1`: the editor's keys and the matching CLI commands.

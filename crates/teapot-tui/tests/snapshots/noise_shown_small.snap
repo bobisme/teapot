@@ -1,4 +1,4 @@
- teapot  proxy offline  intercept -  session -
+ teapot  proxy offline  intercept -
  Flows │ Sitemap │ Scripts
              # Host       Path               St│ Request   Response   Timing   N
              1 app.test   /p/1              200│#4 GET ?://app.test/p/4 → 200

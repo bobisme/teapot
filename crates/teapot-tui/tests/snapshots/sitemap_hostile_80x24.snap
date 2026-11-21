@@ -1,4 +1,4 @@
- teapot  proxy offline  intercept on  session -
+ teapot  proxy offline  intercept on  session: none
  Flows │ Sitemap │ Scripts
  1 host, 4 endpoints · the map is up to date
 Site map ▸ keys here     Method   Flows Blk/Ref│ 1 flow of POST /graphql

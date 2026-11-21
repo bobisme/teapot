@@ -1,4 +1,4 @@
- teapot  proxy offline  intercept on, 1 held  session -
+ teapot  proxy offline  intercept on, 1 held
  ┌Help────────────────────────────────────────────────────────────────────────┐
  │ Intercept queue                                                            │N
  │ Enter   Edit the paused request or response, then forward it               │t

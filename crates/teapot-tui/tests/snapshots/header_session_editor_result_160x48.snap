@@ -1,0 +1,48 @@
+ teapot shop  proxy :8080  intercept -  session: alice
+ ┌Edit request #1 · http://shop.example.test/v1/orders────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+ │ POST /v1/orders HTTP/1.1                                                                                                                                   │
+ │ Host: shop.example.test                                                                                                                                    │
+ │ Content-Length: 2                                                                                                                                          │
+ │                                                                                                                                                            │
+ │ {}                                                                                                                                                         │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │ ── session: default (alice) ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── │
+ │ Sent as #2 · 200 · 2 B · 9 ms                                                                                                                              │
+ │ session: alice (source: default)                                                                                                                           │
+ │ kept off (session-origin): Authorization, X-Api-Key                                                                                                        │
+ │ Response of #2  send 1 of 1                                                                                                                                │
+ │ HTTP/1.1 200 OK                                                                                                                                            │
+ │ Content-Length: 2                                                                                                                                          │
+ │                                                                                                                                                            │
+ │ body: json · 2 bytes · application/json                                                                                                                    │
+ │ {}                                                                                                                                                         │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │                                                                                                                                                            │
+ │ Ctrl+s send (1 unit) to http://shop.example.test:80  Ctrl+d diff  Ctrl+p older  Ctrl+n newer  Ctrl+r original  Ctrl+o focus  F1 help  Ctrl+t session  Esc  │
+ └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  : command  Ctrl+p palette  ? help  L log  e edit  i intercept  ↑↓ move  Space mark  o sort

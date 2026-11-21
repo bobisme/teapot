@@ -1,4 +1,4 @@
- teapot shop  proxy :8080  intercept -  session -
+ teapot shop  proxy :8080  intercept -
  pass example-2026-11 (not enforced)  7 h left  412 of 500 requests left
  Flows │ Sitemap │ Scripts
              # Host       Path               St│ Request   Response   Timing   N

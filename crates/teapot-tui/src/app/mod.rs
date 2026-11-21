@@ -116,6 +116,7 @@ pub struct App {
     // bn-1upj: the Sessions view.
 
     // bn-31vi: the default session and the running jobs count for the header.
+    pub(crate) session_state: crate::shell::session_state::SessionsHandle,
 }
 
 impl App {
@@ -175,6 +176,7 @@ impl App {
             // bn-1upj.
 
             // bn-31vi.
+            session_state: crate::shell::session_state::SessionsHandle::default(),
         }
     }
 
@@ -274,6 +276,17 @@ impl App {
     /// Sets the intercept state the header shows (bn-317).
     pub const fn set_intercept(&mut self, intercept: Option<crate::shell::header::Intercept>) {
         self.shell.header_mut().set_intercept(intercept);
+    }
+
+    /// The sessions the header last read (bn-31vi); a test sets its period.
+    #[must_use]
+    pub const fn sessions_read(&self) -> &crate::shell::session_state::SessionsHandle {
+        &self.session_state
+    }
+
+    /// Sets what the header says of the default session (bn-31vi).
+    pub fn set_default_session(&mut self, state: crate::shell::header::SessionState) {
+        self.shell.header_mut().set_session(state);
     }
 
     /// Ages toasts and the status timer by `dt` without asking the engine
@@ -389,6 +402,14 @@ impl App {
                     self.set_context(&context);
                 }
 
+                // bn-31vi: a click on `jobs: N` in the header opens the jobs.
+                if mouse.kind == MouseKind::Down(MouseButton::Left)
+                    && let Some(hit) = mouse.hit
+                    && hit.target == crate::shell::header::JOBS
+                {
+                    return crate::shell::session_state::open_jobs(self);
+                }
+
                 // bn-3gx: the Flows view (divider drag, header, rows, wheel);
                 // bn-2un: the message pane fetches a flow a click selected.
                 if self.shell.view() == crate::views::View::Scripts {
@@ -432,8 +453,12 @@ impl App {
 
                 // bn-1upj: the Sessions view.
 
-                // bn-31vi: the default session and running jobs, now and then.
-                return Cmd::Batch(vec![shell, intercept, noise, offer, scripts, sitemap]);
+                // bn-31vi: the default session, now and then (at most every 2 s
+                // of tick time); the running jobs ride on the status poll.
+                let session = crate::shell::session_state::on_tick(self, dt);
+                return Cmd::Batch(vec![
+                    shell, intercept, noise, offer, scripts, sitemap, session,
+                ]);
             }
 
             Event::Dirty => {

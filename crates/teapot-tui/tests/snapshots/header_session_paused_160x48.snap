@@ -1,0 +1,48 @@
+ teapot shop  proxy :8080  intercept -  session: alice (paused)
+ Flows │ Sitemap │ Scripts
+             # Method  Host              Path                         St    Size Type      Time│ Request   Response   Timing   Notes
+             1 POST    shop.example.test /v1/orders                  200      2b json       8ms│#1 POST http://shop.example.test/v1/orders → 200 OK · 8 ms
+                                                                                               │POST /v1/orders HTTP/1.1
+                                                                                               │Host: shop.example.test
+                                                                                               │Content-Length: 2
+                                                                                               │
+                                                                                               │body: json · 2 bytes · application/json
+                                                                                               │{}
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+
+ noise count failed: missing field `matched`                                                                                      noise count unknown · n shows
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  : command  Ctrl+p palette  ? help  L log  e edit  i intercept  ↑↓ move  Space mark  o sort

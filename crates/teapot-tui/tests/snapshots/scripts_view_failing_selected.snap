@@ -1,4 +1,4 @@
- teapot  proxy offline  intercept -  session -
+ teapot  proxy offline  intercept -
  Flows │ Sitemap │ Scripts
  name               source   state       hooks  cmds   last error
  orders             user     running     1      1
@@ -45,4 +45,4 @@
 
 
 
- q quit  Ctrl+c quit  Ctrl+x stop  : command  Ctrl+p palette  ? help  L log  i intercept  1 flows  ↑↓ move  r reload  t trust  3 sitemap
+ q quit  Ctrl+c quit  Ctrl+x stop  : command  Ctrl+p palette  ? help  L log  i intercept  1 flows  ↑↓ move  r reload  t trust  3 sitemap  B jobs

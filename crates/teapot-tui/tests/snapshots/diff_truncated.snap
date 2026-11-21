@@ -1,4 +1,4 @@
- teapot  proxy ?  intercept -  session -
+ teapot  proxy ?  intercept -
  ┌Diff #1 and #2 · side by side───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
  │ A #1 200   B #2 200   status same                                                                                                                          │
 *│ body 100% similar · response time 83 ms · not fully compared                                                                                               │
