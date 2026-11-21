@@ -12,8 +12,10 @@
 //! `User-Agent`, then the script's headers in order (a script `Host` or
 //! `User-Agent` replaces teapot's), and the serializer's `Content-Length`
 //! for the body. The flow is tagged `script:<name>` on every hop, and its
-//! work on the stop path is `send`, labelled `t.http.send (<name>)`, so
-//! `teapot stop` cuts it like every other originated send.
+//! work on the stop path is `send`, labelled `t.http.send (<name>)`, in the
+//! job's stop-path job ([`crate::replay::Send::job`], bn-pba0), so `teapot
+//! stop` cuts it like every other originated send and a job-scoped stop
+//! cuts just that job's sends.
 //!
 //! What the script gets back: the last hop's flow, built from the messages
 //! the replay client kept for it ([`crate::replay::Send::keep_answer`]),
@@ -50,7 +52,7 @@ use teapot_core::flow::{
     Annotations, Completeness, ConnectionFacts, Flow, FlowId, Origin, Provenance,
 };
 use teapot_lua::handoff::{BodyState, FlowSnapshot};
-use teapot_lua::ops::{HttpSend, HttpSendAll, OpError, OpResult, OpValue};
+use teapot_lua::ops::{HttpSend, HttpSendAll, JobId, OpError, OpResult, OpValue};
 
 use crate::clock::SharedClock;
 use crate::commands::requests::{base_request, parse_url};
@@ -77,6 +79,7 @@ pub async fn send<R: Resolve + 'static, D: Dial>(
     cx: &Cx,
     client: &ReplayClient<R, D>,
     clock: &SharedClock,
+    job: JobId,
     request: HttpSend,
 ) -> OpResult {
     let script = request.script.as_deref().unwrap_or(UNNAMED);
@@ -114,6 +117,8 @@ pub async fn send<R: Resolve + 'static, D: Dial>(
     send.follow = request.follow;
     send.tags = vec![format!("{SCRIPT_TAG_PREFIX}{script}")];
     send.keep_answer = true;
+    // bn-pba0: the send is the job's work on the stop path.
+    send.job = Some(crate::lua::runner::stop_job(job));
     let client = request
         .timeout
         .map_or_else(|| client.clone(), |wait| client.with_response_timeout(wait));
@@ -137,6 +142,7 @@ pub async fn send_all<R: Resolve + 'static, D: Dial>(
     cx: &Cx,
     client: &ReplayClient<R, D>,
     clock: &SharedClock,
+    job: JobId,
     batch: HttpSendAll,
 ) -> OpResult {
     let HttpSendAll {
@@ -163,7 +169,7 @@ pub async fn send_all<R: Resolve + 'static, D: Dial>(
                 scope.spawn(async move {
                     let mut out = Vec::new();
                     while let Some((at, request)) = next() {
-                        out.push((at, send(cx, client, clock, request).await));
+                        out.push((at, send(cx, client, clock, job, request).await));
                     }
                     out
                 })

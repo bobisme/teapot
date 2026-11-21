@@ -514,10 +514,10 @@ where
                             let _ = region.cx().spawn(move |ocx| async move {
                                 let result = match request {
                                     OpRequest::HttpSend(op) => {
-                                        http::send(&ocx, &client, &clock, op).await
+                                        http::send(&ocx, &client, &clock, job, op).await
                                     }
                                     OpRequest::HttpSendAll(batch) => {
-                                        http::send_all(&ocx, &client, &clock, batch).await
+                                        http::send_all(&ocx, &client, &clock, job, batch).await
                                     }
                                     other => Err(OpError {
                                         code: 1,

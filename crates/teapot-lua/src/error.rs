@@ -119,6 +119,13 @@ pub struct ScriptError {
     pub kind: ErrorKind,
     /// Lua's message, or teapot's for the kinds Lua does not raise.
     pub message: String,
+    /// bn-pba0: for [`ErrorKind::Stopped`] by the engine's stop path
+    /// (`teapot stop`, a pass stop, a job's ceiling), the stop as a refusal:
+    /// exit code 4, `reason` the stop reason (`operator`, `pass-revoked`,
+    /// ...), and the fix when there is one. `None` for every other error,
+    /// and for a job ended because the check state itself stopped. Boxed:
+    /// every `Result` carrying a script error stays small.
+    pub stop: Option<Box<crate::ops::OpError>>,
 }
 
 impl ScriptError {
@@ -130,7 +137,15 @@ impl ScriptError {
             line: None,
             kind,
             message: message.into(),
+            stop: None,
         }
+    }
+
+    /// The same, stopped by the engine's stop path (bn-pba0, [`Self::stop`]).
+    #[must_use]
+    pub fn with_stop(mut self, stop: crate::ops::OpError) -> Self {
+        self.stop = Some(Box::new(stop));
+        self
     }
 
     /// The same, at `line`.

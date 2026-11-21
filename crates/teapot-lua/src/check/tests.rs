@@ -418,3 +418,61 @@ fn a_run_file_error_names_the_file_and_line() {
     assert_eq!((e.script.as_str(), e.kind), ("syntax", ErrorKind::Syntax));
     host.stop();
 }
+
+// bn-pba0: a Canceller ends a job with the caller's error.
+
+fn stop_error() -> JobError {
+    JobError::Script(ScriptError::new(
+        "eval",
+        ErrorKind::Stopped,
+        "stopped (operator)",
+    ))
+}
+
+#[test]
+fn a_canceller_ends_a_parked_job_with_its_error_and_cancels_its_op() {
+    let fake = Arc::new(Fake::default());
+    let host = host(&fake);
+    let canceller = host.canceller();
+    let (tx, rx) = mpsc::channel();
+    host.submit(eval(1, "sleep(60); return 'never'", &tx))
+        .expect("queued");
+    fake.wait_started(1);
+    canceller.cancel_with(JobId(1), stop_error());
+    assert_eq!(
+        rx.recv_timeout(HANG).expect("ended"),
+        (JobId(1), Err(stop_error()))
+    );
+    fake.wait_cancelled(JobId(1));
+    // A plain cancel of a finished job, and of an unknown one, does nothing.
+    host.cancel(JobId(1));
+    canceller.cancel_with(JobId(9), stop_error());
+    let stats = host.stats().expect("stats");
+    assert_eq!((stats.jobs, stats.cancelled), (0, 1), "{stats:?}");
+    assert_eq!(host.stop(), Stopped::Joined);
+}
+
+#[test]
+fn a_job_a_canceller_ended_before_it_began_never_runs() {
+    let fake = Arc::new(Fake::default());
+    let host = host(&fake);
+    let canceller = host.canceller();
+    // Hold the thread, so the job is still queued when it is ended.
+    let (hold_tx, hold_rx) = mpsc::channel::<()>();
+    host.run(Box::new(move |_, _| {
+        let _ = hold_rx.recv_timeout(HANG);
+    }))
+    .unwrap_or_else(|_| panic!("queued"));
+    let (tx, rx) = mpsc::channel();
+    host.submit(eval(1, "sleep(1); return 'ran'", &tx))
+        .expect("queued");
+    canceller.cancel_with(JobId(1), stop_error());
+    hold_tx.send(()).expect("release");
+    assert_eq!(
+        rx.recv_timeout(HANG).expect("ended"),
+        (JobId(1), Err(stop_error()))
+    );
+    let stats = host.stats().expect("stats");
+    assert_eq!(stats.ops_started, 0, "the job ran: {stats:?}");
+    assert_eq!(host.stop(), Stopped::Joined);
+}

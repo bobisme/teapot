@@ -254,3 +254,254 @@ fn stop_ends_the_thread_with_jobs_in_flight() {
         "{ended:?}"
     );
 }
+
+// bn-pba0: every job is work on the stop path.
+
+mod stop_path {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    use teapot_engine::gate::load::{self, PassLocation, PassSource};
+    use teapot_engine::gate::{Gate, GateSettings, RelayPolicy};
+    use teapot_engine::lua::runner::{stop_job, submit};
+    use teapot_engine::stop::{Resumed, StopController, StopReason, WorkKind};
+    use teapot_lab::clock::LabClock;
+    use teapot_lua::ScriptError;
+    use teapot_lua::ops::OpError;
+
+    use super::*;
+
+    fn pass_text(revoked: bool) -> String {
+        format!(
+            r#"format = 1
+id = "lua-stop"
+name = "lua stop lab"
+
+[approval]
+owner = "Owner"
+reference = "lab"
+operator = "tester"
+valid_from = "2029-12-31T00:00:00Z"
+valid_until = "2030-01-01T01:00:00Z"
+revoked = {revoked}
+
+[[destination]]
+label = "open"
+address = "192.0.2.20"
+protocol = "tcp"
+ports = [80]
+"#
+        )
+    }
+
+    fn write_pass(path: &Path, text: &str) {
+        std::fs::write(path, text).expect("write pass");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+
+    /// A gate over a valid pass file in `dir`, on the lab clock.
+    fn bound_gate(dir: &Path) -> (Gate, PathBuf) {
+        let path = dir.join("engagement.pass.toml");
+        write_pass(&path, &pass_text(false));
+        let gate = load::open(
+            Some(&PassLocation {
+                path: path.clone(),
+                source: PassSource::Flag,
+            }),
+            GateSettings {
+                relay: RelayPolicy::Block,
+                required: false,
+            },
+            LabClock::default().shared(),
+        );
+        (gate, path)
+    }
+
+    fn stopped(result: &JobResult) -> &ScriptError {
+        match result {
+            Err(JobError::Script(e)) if e.kind == ErrorKind::Stopped => e,
+            other => panic!("not stopped: {other:?}"),
+        }
+    }
+
+    /// Acceptance (bn-pba0): a job sleeping 60 virtual seconds ends at once
+    /// on `teapot stop` (the stop the command and the TUI stop key both
+    /// call); the stop's report counts it; its result is kind `Stopped`
+    /// with the reason. A job looping over waits ends the same way.
+    #[test]
+    fn teapot_stop_ends_a_sleeping_job_at_once_and_reports_it() {
+        let run = Lab::new("lua_stop_operator").run(4, |cx| async move {
+            let (runner, recording, host, mut serve) = start(&cx);
+            let stop = StopController::new(
+                Gate::unbound(GateSettings::default(), LabClock::default().shared()),
+                LabClock::default().shared(),
+            );
+            let (tx, rx) = mpsc::channel();
+            submit(&stop, &host, job(1, "sleep(60) return 'woke'", &tx)).expect("queued");
+            submit(&stop, &host, job(2, "while true do sleep(1) end", &tx)).expect("queued");
+            recording.wait_started(2);
+            let in_flight: Vec<_> = stop.in_flight().into_iter().map(|(_, w)| w).collect();
+            let before = cx.now().as_nanos();
+            let record = stop.stop(StopReason::Operator, "teapot stop");
+            // The scenario holds the virtual clock: the results come with no
+            // virtual time passing.
+            let mut results: Vec<_> = (0..2)
+                .map(|_| rx.recv_timeout(HANG).expect("answered"))
+                .collect();
+            results.sort_by_key(|(id, _)| *id);
+            let after = cx.now().as_nanos();
+            let left = stop.in_flight().len();
+            // A job submitted after a one-shot stop runs.
+            submit(&stop, &host, job(3, "return 3", &tx)).expect("queued");
+            let third = rx.recv_timeout(HANG).expect("job 3");
+            let stats = host.stats().expect("stats");
+            assert_eq!(host.stop(), Stopped::Joined);
+            runner.shutdown();
+            serve.join(&cx).await.expect("runner ended");
+            (
+                in_flight, before, after, record, results, left, third, stats,
+            )
+        });
+        let (in_flight, before, after, record, results, left, third, stats) = run.output;
+        assert_eq!(in_flight.len(), 2, "{in_flight:?}");
+        assert!(in_flight.iter().all(|w| w.kind == WorkKind::Job));
+        assert_eq!(in_flight[0].job, Some(stop_job(JobId(1))));
+        assert_eq!(before, after, "the jobs waited on virtual time");
+        // The stop's report counts both jobs.
+        let mut cancelled: Vec<_> = record
+            .cancelled
+            .iter()
+            .map(|c| (c.work.kind, c.work.job, c.work.label.clone()))
+            .collect();
+        cancelled.sort_by_key(|c| c.1);
+        assert_eq!(
+            cancelled,
+            [
+                (
+                    WorkKind::Job,
+                    Some(stop_job(JobId(1))),
+                    "lua job 1 (eval)".to_owned()
+                ),
+                (
+                    WorkKind::Job,
+                    Some(stop_job(JobId(2))),
+                    "lua job 2 (eval)".to_owned()
+                ),
+            ]
+        );
+        for (_, result) in &results {
+            let e = stopped(result);
+            assert!(e.message.contains("stopped (operator)"), "{e}");
+            let stop = e.stop.as_ref().expect("the stop as a refusal");
+            assert_eq!((stop.code, stop.reason.as_str()), (4, "operator"));
+            assert_eq!(stop.fix, None, "an operator stop is one-shot");
+        }
+        assert_eq!(left, 0, "an ended job leaves the stop path");
+        assert_eq!(third, (JobId(3), Ok(serde_json::json!(3))));
+        assert_eq!(stats.cancelled, 2, "{stats:?}");
+    }
+
+    /// Acceptance (bn-pba0): a pass stop ends a running job with its
+    /// reason and the resume fix; while it is latched a new job is refused
+    /// (exit 4, the reason, `teapot resume`) and never runs; after the
+    /// owner lifts it and `teapot resume`, jobs run again.
+    #[test]
+    fn a_pass_stop_ends_jobs_and_refuses_new_ones_until_resume() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().to_owned();
+        let run = Lab::new("lua_stop_pass").run(5, move |cx| async move {
+            let (runner, recording, host, mut serve) = start(&cx);
+            let (gate, pass) = bound_gate(&path);
+            let stop = StopController::new(gate.clone(), LabClock::default().shared());
+            let (tx, rx) = mpsc::channel();
+            submit(&stop, &host, job(1, "sleep(60) return 'woke'", &tx)).expect("queued");
+            recording.wait_started(1);
+            write_pass(&pass, &pass_text(true));
+            let _ = gate.recheck();
+            // What the stop watch does every second.
+            let record = stop.sync().expect("the revocation acted on");
+            let first = rx.recv_timeout(HANG).expect("job 1");
+            let refused = submit(&stop, &host, job(2, "_G.ran = true return 2", &tx));
+            let refused_done = rx.recv_timeout(HANG).expect("job 2's done");
+            write_pass(&pass, &pass_text(false));
+            let resumed = matches!(stop.resume(), Ok(Resumed::Lifted(_)));
+            submit(&stop, &host, job(3, "return _G.ran == nil", &tx)).expect("queued");
+            let third = rx.recv_timeout(HANG).expect("job 3");
+            assert_eq!(host.stop(), Stopped::Joined);
+            runner.shutdown();
+            serve.join(&cx).await.expect("runner ended");
+            (record, first, refused, refused_done, resumed, third)
+        });
+        let (record, first, refused, refused_done, resumed, third) = run.output;
+        assert_eq!(record.reason, StopReason::PassRevoked);
+        assert_eq!(record.cancelled.len(), 1);
+        assert_eq!(record.cancelled[0].work.kind, WorkKind::Job);
+        let e = stopped(&first.1);
+        let stop = e.stop.as_ref().expect("the stop as a refusal");
+        assert_eq!((stop.code, stop.reason.as_str()), (4, "pass-revoked"));
+        assert!(
+            stop.fix
+                .as_deref()
+                .is_some_and(|f| f.contains("teapot resume")),
+            "{stop:?}"
+        );
+        let Err(JobError::Refused(OpError {
+            code, reason, fix, ..
+        })) = &refused
+        else {
+            panic!("not refused: {refused:?}");
+        };
+        assert_eq!((*code, reason.as_str()), (4, "pass-revoked"));
+        assert!(
+            fix.as_deref().is_some_and(|f| f.ends_with("teapot resume")),
+            "{fix:?}"
+        );
+        assert_eq!(
+            refused_done,
+            (JobId(2), refused.clone().map(|()| serde_json::Value::Null))
+        );
+        assert!(resumed);
+        assert_eq!(
+            third,
+            (JobId(3), Ok(serde_json::json!(true))),
+            "job 2 never ran"
+        );
+    }
+
+    /// A job-scoped stop (`ceiling-reached`) ends that job only.
+    #[test]
+    fn a_job_scoped_stop_ends_only_that_job() {
+        let run = Lab::new("lua_stop_job").run(6, |cx| async move {
+            let (runner, recording, host, mut serve) = start(&cx);
+            let stop = StopController::new(
+                Gate::unbound(GateSettings::default(), LabClock::default().shared()),
+                LabClock::default().shared(),
+            );
+            let (tx, rx) = mpsc::channel();
+            submit(&stop, &host, job(1, "return sleep(5)", &tx)).expect("queued");
+            submit(&stop, &host, job(2, "return sleep(5)", &tx)).expect("queued");
+            recording.wait_started(2);
+            let record = stop.stop_job(
+                stop_job(JobId(1)),
+                StopReason::CeilingReached,
+                "the requests ceiling is exhausted",
+            );
+            let first = rx.recv_timeout(HANG).expect("job 1");
+            sleep(cx.now(), Duration::from_secs(6)).await;
+            let second = rx.recv_timeout(HANG).expect("job 2");
+            assert_eq!(host.stop(), Stopped::Joined);
+            runner.shutdown();
+            serve.join(&cx).await.expect("runner ended");
+            (record, first, second)
+        });
+        let (record, first, second) = run.output;
+        assert_eq!(record.cancelled.len(), 1);
+        assert_eq!(first.0, JobId(1));
+        let e = stopped(&first.1);
+        assert_eq!(
+            e.stop.as_ref().map(|s| s.reason.as_str()),
+            Some("ceiling-reached")
+        );
+        assert_eq!(second, (JobId(2), Ok(serde_json::json!("slept"))));
+    }
+}
