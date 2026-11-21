@@ -56,7 +56,8 @@ fn count(conn: &Connection, sql: &str) -> i64 {
 
 #[test]
 fn version_six_is_the_latest_and_adds_the_m4_tables() {
-    assert_eq!(LATEST, 6);
+    // Version 7 (tests/schema_v7.rs, bn-39r3) follows it.
+    const { assert!(LATEST >= 6) };
     assert_eq!(MIGRATIONS[5].version, 6);
 }
 
@@ -66,7 +67,13 @@ fn a_version_five_project_migrates_keeps_its_data_and_verifies_clean() {
     let dir = version_five_project(tmp.path());
 
     let acquired = dir.acquire("m4").expect("acquire migrates");
-    assert_eq!(acquired.migrated, Migrated { from: 5, to: 6 });
+    assert_eq!(
+        acquired.migrated,
+        Migrated {
+            from: 5,
+            to: LATEST
+        }
+    );
     {
         let conn = open_write(&dir, &acquired.lock).expect("write open checks the schema");
         // The old data is all there, and the new column is empty.

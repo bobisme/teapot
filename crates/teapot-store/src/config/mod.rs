@@ -330,7 +330,7 @@ pub static SECTIONS: &[SectionEntry] = &[
     // bn-1woy: jobs::Jobs.
 
     // bn-39r3: sessions::Sessions (bn-4rt6 adds `default` inside it).
-
+    entry::<sessions::Sessions>(),
     // bn-3n26: crawl::Crawl (bn-1gy3 adds `quiet-max` inside it).
 
     // bn-175c: challenge::Challenge (bn-1jao adds `signatures` inside it).
