@@ -1,0 +1,48 @@
+ teapot p  proxy :18536  intercept on  session -  unbound
+ Flows │ Scripts
+ name               source   state       hooks  cmds   last error
+ flaky              user     running     1      0
+ add-debug-header   project  running     2      1
+ cloned             project  untrusted   0      0
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ flaky  user / running
+ file: <scratch>/config/teapot/scripts/flaky.lua
+ hooks: request path:/boom* (line 3)
+
+
+
+
+
+
+ scripts.reload: done                                                                                                               11 hidden (noise) · n shows
+ q quit  Ctrl+c quit  Ctrl+x stop  : command  Ctrl+p palette  ? help  L log  i intercept  1 flows  ↑↓ move  r reload  t trust

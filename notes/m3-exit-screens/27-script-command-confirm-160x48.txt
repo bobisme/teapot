@@ -1,0 +1,68 @@
+ teapot p  proxy :18536  intercept on  session -  unbound
+ Flows │ Scripts
+             # Method  Host                Path                           St    Size Type      Time│ Request   Response   Timing   Notes
+ ●           1 GET     127.0.0.1           /                             200      33 html       1ms│#42 GET http://127.0.0.1:18535/boom-after → 404 File not found · 2
+ ●           2 GET     127.0.0.1           /v1/orders.json               200      34 json       1ms│[as the client sent it]  u: as sent upstream
+ ●           7 GET     127.0.0.1           /v1/orders.json               200      34 json       0ms│GET http://127.0.0.1:18535/boom-after HTTP/1.1
+ ●          10 GET     127.0.0.1           /v1/orders.json               200      34 json       1ms│Host: 127.0.0.1:18535
+ ●          12 GET     127.0.0.1           /v1/orders.json               200      34 json       1ms│User-Agent: curl/8.22.0
+ ●          14 GET     127.0.0.1           /v1/orders.json               200      34 json       1ms│Accept: */*
+ ●          16 GET     127.0.0.1           /v1/orders.json               200      34 json       0ms│Proxy-Connection: Keep-Alive
+ ●          18 GET     127.0.0.1           /v1/orders.json               200      34 json       0ms│
+ ●          20 GET     127.0.0.1           /v1/orders.json               200      34 json       1ms│body: none · 0 bytes
+ ●          21 GET     127.0.0.1           /boom1                        404     460 html       3ms│no body captured (state complete: the request carried no body byte
+ ●          22 GET     127.0.0.1           /boom2                        404     460 html       1ms│s)
+ ●          23 GET     127.0.0.1           /boom3                        404     460 html       1ms│
+ ●          24 GET     127.0.0.1           /boom4                        404     460 html       1ms│
+ ●          25 GET     127.0.0.1           /boom5                        404     460 html       1ms│
+ ●          26 GET     127.0.0.1           /boom6                        404     460 html       1ms│
+ ●          27 GET     127.0.0.1           /boom7                        404     460 html       1ms│
+ ●          28 GET     127.0.0.1           /boom8                        404     460 html       0ms│
+ ●          29 GET     127.0.0.1           /boom9                        404     460 html       0ms│
+ ●          30 GET     127.0.0.1           /boom10                       404     460 html       0ms│
+ ●          31 GET     127.0.0.1           /boom11                       404     460 html       1ms│
+ ●          32 GET     127.0.0.1           /boom12                       404     460 html       1ms│
+ ●          33 GET     127.0.0.1           /boom13                       404     460 html       1ms│
+ ●          34 GET     127.0.0.1           /boom14                       404     460 html       0ms│
+ ●          35 GET     127.0.0.1           /boom15                       404     460 html       1ms│
+ ●          36 GET     127.0.0.1           /boom16                       404     460 html       1ms│
+ ●          37 GET     127.0.0.1           /boom17                       404     460 html       1ms│
+ ●          38 GET     127.0.0.1           /boom18                       404     460 html       1ms│
+ ●          39 GET     127.0.0.1           /boom19                       404     460 html       1ms│
+ ●          40 GET     127.0.0.1           ┌Confirm──────────────────────────────────────────────────────────────────────┐
+ ●          41 GET     127.0.0.1           │                                                                             │
+ ●          42 GET     127.0.0.1           │ teapot orders dump is destructive; confirm it with --yes Run `orders dump`? │
+                                           │                                                                             │
+                                           │ [ Run ]  [ Cancel ]                                                         │
+                                           └─────────────────────────────────────────────────────────────────────────────┘
+                                                                                                   │
+                                                                                                   │
+                                                                                                   │
+                                                                                                   │
+                                                                                                   │
+                                                                                                   │
+                                                                                                   │
+                                                                                                   │
+                                                                                                   │
+                                                                                                   │
+                                                                                                   │
+                                                                                                   │
+                                                                                                   │
+                                                                                                   │
+                                                                                                   │
+                                                                                                   │
+                                                                                                   │
+                                                                                                   │
+                                                                                                   │
+                                                                                                   │
+                                                                                                   │
+                                                                                                   │
+                                                                                                   │
+                                                                                                   │
+                                                                                                   │
+                                                                                                   │
+                                                                                                   │
+                                                                                                   │
+
+ scripts.reload: done                                                                                                                     11 hidden (noise) · n shows
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  : command  Ctrl+p palette  ? help  L log  e edit  i intercept  ↑↓ move  Space mark  o sort  O reverse

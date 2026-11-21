@@ -1,0 +1,48 @@
+ teapot p  proxy :18536  intercept on  session -  unbound
+ Flows │ Scripts
+             # Method  Host              Path                         St    Size Type      Time│ Request   Response   Timing   Notes
+ ◇           1 GET     127.0.0.1         /                           200      33 html       1ms│#8 GET http://127.0.0.1:18535/static/site.css?v=3 → 200 OK · 0 m
+ ◇           2 GET     127.0.0.1         /v1/orders.json             200      34 json       1ms│[as the client sent it]  u: as sent upstream
+ ◇           3 GET     127.0.0.1         /static/logo.png            200      15 png        0ms│GET http://127.0.0.1:18535/static/site.css?v=3 HTTP/1.1
+ ◇           4 GET     127.0.0.1         /static/site.css            200       8 css        0ms│Host: 127.0.0.1:18535
+ ◇           5 GET     127.0.0.1         /g/collect                  200       3 bin        1ms│User-Agent: curl/8.22.0
+ ◇           6 GET     127.0.0.1         /static/logo.png            200      15 png        0ms│Accept: */*
+ ◇           7 GET     127.0.0.1         /v1/orders.json             200      34 json       0ms│Proxy-Connection: Keep-Alive
+ ◇           8 GET     127.0.0.1         /static/site.css            200       8 css        0ms│
+                                                                                               │body: none · 0 bytes
+                                                                                               │no body captured (state complete: the request carried no body by
+                                                                                               │tes)
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+ Scope is empty. Add http://127.0.0.1:18535? S opens   X dismisses
+
+                                                                                                                                       noise shown · n hides it
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  : command  Ctrl+p palette  ? help  L log  e edit  i intercept  ↑↓ move  Space mark  o sort

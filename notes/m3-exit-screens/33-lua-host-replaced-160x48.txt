@@ -1,0 +1,48 @@
+ teapot p  proxy :18536  intercept on  session -  unbound
+ Flows │ Scripts
+ Lua: the Lua hook state was replaced 1 time(s) of 3 after script `sticky` got stuck; 1 abandoned Lua thread(s) still run until the engine stops
+ name               source   state       hooks  cmds   last error
+ flaky              user     running     1      0
+ add-debug-header   project  running     2      1
+ cloned             project  untrusted   0      0
+ sticky             user     disabled    0      0      sticky.lua: it ran more than 1200 ms where the instruction limit cannot stop it (a __close handler or a …
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ flaky  user / running
+ file: <scratch>/config/teapot/scripts/flaky.lua
+ hooks: request path:/boom* (line 3)
+
+
+
+
+                                                                                           script sticky was disabled: <scratch path, cut at the edge>
+
+ scripts.reload: done                                                                                                               11 hidden (noise) · n shows
+ q quit  Ctrl+c quit  Ctrl+x stop  : command  Ctrl+p palette  ? help  L log  i intercept  1 flows  ↑↓ move  r reload  t trust

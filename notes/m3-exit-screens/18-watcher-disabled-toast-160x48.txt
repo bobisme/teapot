@@ -1,0 +1,48 @@
+ teapot p  proxy :18536  intercept on  session -  unbound
+ Flows │ Scripts
+ name               source   state       hooks  cmds   last error
+ flaky              user     running     1      0
+ add-debug-header   project  untrusted   0      0
+ cloned             project  untrusted   0      0
+
+
+
+
+
+
+
+
+
+
+
+
+                                         ┌ trust a script ────────────────────────────────────────────────────────────┐
+                                         │ cloned is not approved, so none of it runs.                                │
+                                         │                                                                            │
+                                         │ File:                                                                      │
+                                         │ <scratch> │
+                                         │ /scratchpad/m2/35lx-tui/p/.teapot/scripts/cloned.lua                       │
+                                         │ Read the script, then trust it in a terminal:                              │
+                                         │   teapot scripts trust cloned                                              │
+                                         │                                                                            │
+                                         │ Esc close                                                                  │
+                                         └────────────────────────────────────────────────────────────────────────────┘
+
+
+
+
+
+
+
+
+ cloned  project / untrusted
+ file: <scratch>/p/.teapot/scripts/cloned.lua
+ not trusted, so nothing of it runs
+ trust: teapot scripts trust cloned  (in a terminal; it asks you to type a confirmation)
+
+
+
+                                                                                           script add-debug-header was disabled: its file changed since it was t
+
+                                                                                                                                    11 hidden (noise) · n shows
+ q quit  Ctrl+c quit  Ctrl+x stop  : command  Ctrl+p palette  ? help  L log  i intercept  1 flows  ↑↓ move  r reload  t trust

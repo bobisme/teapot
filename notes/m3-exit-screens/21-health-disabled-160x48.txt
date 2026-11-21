@@ -1,0 +1,48 @@
+ teapot p  proxy :18536  intercept on  session -  unbound
+ Flows │ Scripts
+ name               source   state       hooks  cmds   last error
+ flaky              user     disabled    1      0      flaky.lua:5: attempt to index a nil value (local 'missing')
+ add-debug-header   project  untrusted   0      0
+ cloned             project  untrusted   0      0
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ flaky  user / disabled
+ error: flaky.lua:5: attempt to index a nil value (local 'missing')
+ file: <scratch>/config/teapot/scripts/flaky.lua
+ hooks: request path:/boom* (line 3)
+ disabled: 20 failures in a row, the last in its request hook at line 5: attempt to index a nil value (local 'missing'); its hooks are not called. Fix the
+script, then run `teapot scripts reload` (a reload enables it again)
+ last failure: request hook, line 5: attempt to index a nil value (local 'missing')
+ fix: teapot scripts reload  (after fixing the script)                                     script flaky was disabled: <scratch path, cut at the edge>
+
+                                                                                                                                    11 hidden (noise) · n shows
+ q quit  Ctrl+c quit  Ctrl+x stop  : command  Ctrl+p palette  ? help  L log  i intercept  1 flows  ↑↓ move  r reload  t trust

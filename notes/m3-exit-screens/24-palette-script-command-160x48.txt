@@ -1,0 +1,48 @@
+ teapot p  proxy :18536  intercept on  session -  unbound
+ Flows │ Scripts
+             # Method  Host              Path                         St    Size Type      Time│ Request   Response   Timing   Notes
+ ●           1 GET     127.0.0.1         /                           200      33 html       1ms│#42 GET http://127.0.0.1:18535/boom-after → 404 File not found ·
+ ●           2 GET     127.0.0.1         /v1/orders.json             200      34 json       1ms│[as the client sent it]  u: as sent upstream
+ ●           7 GET     127.0.0.1         /v1/orders.json             200      34 json       0ms│GET http://127.0.0.1:18535/boom-after HTTP/1.1
+ ●          10 GET     127.0.0.1         /v1/orders.json             200      34 json       1ms│Host: 127.0.0.1:18535
+ ●          12 GET     127.0.0.1         /v1/orders.json             200      34 json       1ms│User-Agent: curl/8.22.0
+ ●          14 GET     127.0.0.1╭────────────────────────────────────────── Commands ──────────────────────────────────────────╮
+ ●          16 GET     127.0.0.1│>orders                                                                                       │
+ ●          18 GET     127.0.0.1│> [script] orders dump  List order IDs seen                                                   │
+ ●          20 GET     127.0.0.1│  [key] Forward every paused flow unchanged (asks first)  F                                   │
+ ●          21 GET     127.0.0.1│  [key] Forward every paused flow the dialog asked about                                      │: the request carried no body by
+ ●          22 GET     127.0.0.1│  [key] Fold or unfold the first JSON object or array on screen  z                            │
+ ●          23 GET     127.0.0.1│  [key] Open the intercept queue: paused flows, the rules and the switch                      │
+ ●          24 GET     127.0.0.1│  [key] Move the keys between the request and the response (arrows scroll it)  Ctrl+o         │
+ ●          25 GET     127.0.0.1│  [key] Show the previous send: its text and its response  Ctrl+p                             │
+ ●          26 GET     127.0.0.1│  [key] Copy the flow as a curl command (complete: it holds credentials)  y c                 │
+ ●          27 GET     127.0.0.1╰──────────────────────────────────────────────────────────────────────────────────────────────╯
+ ●          28 GET     127.0.0.1         /boom8                      404     460 html       0ms│
+ ●          29 GET     127.0.0.1         /boom9                      404     460 html       0ms│
+ ●          30 GET     127.0.0.1         /boom10                     404     460 html       0ms│
+ ●          31 GET     127.0.0.1         /boom11                     404     460 html       1ms│
+ ●          32 GET     127.0.0.1         /boom12                     404     460 html       1ms│
+ ●          33 GET     127.0.0.1         /boom13                     404     460 html       1ms│
+ ●          34 GET     127.0.0.1         /boom14                     404     460 html       0ms│
+ ●          35 GET     127.0.0.1         /boom15                     404     460 html       1ms│
+ ●          36 GET     127.0.0.1         /boom16                     404     460 html       1ms│
+ ●          37 GET     127.0.0.1         /boom17                     404     460 html       1ms│
+ ●          38 GET     127.0.0.1         /boom18                     404     460 html       1ms│
+ ●          39 GET     127.0.0.1         /boom19                     404     460 html       1ms│
+ ●          40 GET     127.0.0.1         /boom20                     404     460 html       1ms│
+ ●          41 GET     127.0.0.1         /boom21                     404     460 html       0ms│
+ ●          42 GET     127.0.0.1         /boom-after                 404     460 html       2ms│
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+                                                                                               │
+
+ scripts.reload: done                                                                                                               11 hidden (noise) · n shows
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  : command  Ctrl+p palette  ? help  L log  e edit  i intercept  ↑↓ move  Space mark  o sort

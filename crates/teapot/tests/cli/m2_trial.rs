@@ -782,9 +782,22 @@ fn the_help_says_unused_units_go_to_the_next_engine() {
 /// Waits (hang guard) until process `pid` has exited (gone or a zombie).
 fn wait_gone(pid: u64) {
     let deadline = std::time::Instant::now() + GUARD;
+    // bn-35lx: gone means every thread is gone, not the leader alone. After
+    // a SIGKILL the leader can read `Z` while other threads still tear down
+    // and still hold the process's files, the engine lock among them; a
+    // `pass attach` then can find the lock held and no socket (exit 2). The
+    // lead saw `pass attach` fail here 2 runs in 48 under load; this is the
+    // likely cause, not a proven one (the error value was not kept).
+    let dead = |stat: &str| {
+        stat.rsplit(") ")
+            .next()
+            .is_some_and(|r| r.starts_with('Z') || r.starts_with('X'))
+    };
     loop {
-        let gone = fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
-            stat.rsplit(") ").next().is_some_and(|r| r.starts_with('Z'))
+        let gone = fs::read_dir(format!("/proc/{pid}/task")).map_or(true, |tasks| {
+            tasks
+                .flatten()
+                .all(|task| fs::read_to_string(task.path().join("stat")).map_or(true, |s| dead(&s)))
         });
         if gone {
             return;

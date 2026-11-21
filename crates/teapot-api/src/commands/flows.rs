@@ -79,7 +79,7 @@ const fn default_list_limit() -> u32 {
 }
 
 /// Arguments of `teapot flows list`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct FlowsListArgs {
     /// Filter terms (`host:api.example.com status:5xx`); every term must
     /// match. No filter lists every flow. The grammar is in this command's
@@ -106,6 +106,39 @@ pub struct FlowsListArgs {
     /// row's fields.
     #[serde(default)]
     pub fields: Vec<String>,
+}
+
+/// What an empty argument object deserializes to (`limit` 50, not 0): a
+/// client that builds its call with `..Default::default()` sends arguments
+/// the command accepts (bn-35lx: the TUI's hidden-noise count was refused
+/// with `--limit must be 1 to 1000` and never shown).
+impl Default for FlowsListArgs {
+    fn default() -> Self {
+        Self {
+            filter: Vec::new(),
+            sort: SortBy::default(),
+            order: Order::default(),
+            limit: default_list_limit(),
+            after: None,
+            count: false,
+            fields: Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod list_args_tests {
+    use super::FlowsListArgs;
+
+    #[test]
+    fn the_default_is_what_an_empty_object_deserializes_to() {
+        let empty: FlowsListArgs = serde_json::from_str("{}").expect("empty args");
+        assert_eq!(
+            serde_json::to_value(FlowsListArgs::default()).expect("json"),
+            serde_json::to_value(empty).expect("json")
+        );
+        assert_eq!(FlowsListArgs::default().limit, 50);
+    }
 }
 
 /// One flow in a list: what `flows list` and `flows tail` print.

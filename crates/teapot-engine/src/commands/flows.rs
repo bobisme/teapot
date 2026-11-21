@@ -825,6 +825,20 @@ const fn part_word(kind: MessageKind) -> &'static str {
     }
 }
 
+/// bn-35lx: the flow (`body`, so the info shown) and its bytes are two reads,
+/// each its own read transaction; a body still arriving can have grown
+/// between them. Its pieces are only ever appended, so the bytes as of the
+/// flow's read are a prefix of what was read: cut them there, so the body
+/// shown and its `captured` come from the same commit.
+fn as_the_flow_saw_it(got: &mut teapot_store::query::BodyBytes, body: &Body, offset: u64) {
+    if body.completeness == Completeness::Partial && matches!(got.decoding, Decoding::AsStored) {
+        let upto = usize::try_from(body.captured_len.saturating_sub(offset)).unwrap_or(usize::MAX);
+        got.bytes.truncate(upto);
+        got.stored_len = got.stored_len.min(body.captured_len);
+        got.cut = offset.saturating_add(got.bytes.len() as u64) < got.stored_len;
+    }
+}
+
 fn body_view(
     reader: &FlowReader,
     id: FlowId,
@@ -852,7 +866,7 @@ fn body_view(
     let mut advice = capture_advice(id, side, body);
     let max = usize::try_from(args.max_body).unwrap_or(MAX_BODY_READ);
     // bn-1ti: `--offset` reads a window of a long body.
-    let Some(got) = reader
+    let Some(mut got) = reader
         .read_body_at(
             id,
             kind,
@@ -872,6 +886,7 @@ fn body_view(
             advice,
         });
     };
+    as_the_flow_saw_it(&mut got, body, args.offset);
     info.decoding = decoding_text(&got.decoding);
     let verdict = sniff::sniff_message(headers, &got.bytes);
     verdict.kind.name().clone_into(&mut info.kind);
