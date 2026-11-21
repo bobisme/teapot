@@ -16,9 +16,15 @@
 //! - **The hidden count** is one `flows list --count` of `is:noise (<user
 //!   filter>)`: the flows the hiding keeps out. Flows hidden never reach the
 //!   store, so no event says one arrived. The count is read again on a toggle,
-//!   when the filter in force changes and every [`POLL_EVERY`] on the tick, so
-//!   it follows flows that stream in. A reply for a filter that is no longer
-//!   in force is dropped.
+//!   when the filter in force changes, on the first tick after flows changed
+//!   (one read per tick however many flows stream in) and every
+//!   [`POLL_EVERY`] on the tick. A reply for a filter that is no longer in
+//!   force is dropped.
+//! - **One count, one place** (bn-2w4y). The noise line is the only place the
+//!   hidden count lives, and only in the flows view; the filter line says how
+//!   many flows match and nothing about hidden. A count that fails puts
+//!   `noise count failed: <reason>` on the status line (once per distinct
+//!   reason) and the noise line says the count is unknown, not an old number.
 //! - **Kept per project.** The choice is written to a small file in the
 //!   project directory ([`App::with_noise_file`]); a file that is missing or
 //!   unreadable means the default (hidden).
@@ -82,6 +88,10 @@ struct Counted {
 }
 
 #[derive(Debug)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "four independent flags: the choice, a read running, one wanted after it, flows changed"
+)]
 struct State {
     /// Noise is hidden (the choice; the default).
     hide: bool,
@@ -96,7 +106,12 @@ struct State {
     counting: bool,
     again: bool,
     file: Option<PathBuf>,
+    /// Why the last count failed; `None` after one that worked.
     failure: Option<String>,
+    /// The reason the status line already said, so it says each once.
+    said: Option<String>,
+    /// Flows changed since the count started: the next tick reads it again.
+    stale: bool,
     inbox: Arc<Mutex<Vec<Counted>>>,
 }
 
@@ -113,6 +128,8 @@ impl Default for State {
             again: false,
             file: None,
             failure: None,
+            said: None,
+            stale: false,
             inbox: Arc::default(),
         }
     }
@@ -133,6 +150,12 @@ impl NoiseHandle {
     #[must_use]
     pub fn hidden(&self) -> Option<u64> {
         self.0.borrow().hidden.map(|c| c.matched)
+    }
+
+    /// Why the last count failed; `None` when it worked (or none ran).
+    #[must_use]
+    pub fn failure(&self) -> Option<String> {
+        self.0.borrow().failure.clone()
     }
 
     fn save(&self) -> Result<(), String> {
@@ -268,6 +291,7 @@ fn start_count(app: &App) -> Cmd<Msg> {
     };
     let mut s = app.noise.0.borrow_mut();
     s.since_poll = Some(Duration::ZERO);
+    s.stale = false;
     s.generation = app.filter().generation();
     if !s.hide || names_noise(&user) {
         s.hidden = None;
@@ -318,6 +342,7 @@ pub fn refresh(app: &mut App) -> Cmd<Msg> {
         std::mem::take(&mut *lock(&s.inbox))
     };
     let user = app.user_filter();
+    let mut say = None;
     let again = {
         let mut s = app.noise.0.borrow_mut();
         s.counting = false;
@@ -332,12 +357,25 @@ pub fn refresh(app: &mut App) -> Cmd<Msg> {
                     s.hidden = Some(count);
                     s.counted_for = Some(counted.user);
                     s.failure = None;
+                    s.said = None;
                 }
-                Err(e) => s.failure = Some(e),
+                Err(e) => {
+                    // No old number stands in for a count that failed.
+                    s.hidden = None;
+                    s.counted_for = None;
+                    if s.said.as_deref() != Some(e.as_str()) {
+                        say = Some(format!("noise count failed: {e}"));
+                        s.said = Some(e.clone());
+                    }
+                    s.failure = Some(e);
+                }
             }
         }
         std::mem::take(&mut s.again)
     };
+    if let Some(text) = say {
+        app.set_status(Role::Error, &text);
+    }
     if again { start_count(app) } else { Cmd::None }
 }
 
@@ -356,11 +394,17 @@ pub(crate) fn on_tick(app: &App, dt: Duration) -> Cmd<Msg> {
             Some(since) => {
                 let since = since.saturating_add(dt);
                 s.since_poll = Some(since);
-                since >= s.poll_every && !s.counting
+                (since >= s.poll_every || s.stale) && !s.counting
             }
         }
     };
     if due { start_count(app) } else { Cmd::None }
+}
+
+/// Flows arrived or changed: the next tick reads the count again. One read
+/// per tick at most, however many flows stream in.
+pub(crate) fn on_flows_changed(app: &App) {
+    app.noise.0.borrow_mut().stale = true;
 }
 
 /// `1234567` as `1,234,567`.
@@ -397,6 +441,9 @@ pub fn status_text(app: &App) -> Option<(Role, String)> {
     if !s.hide {
         return Some((Role::Warning, format!("noise shown · {key} hides it")));
     }
+    if s.failure.is_some() {
+        return Some((Role::Warning, format!("noise count unknown · {key} shows")));
+    }
     let hidden = s.hidden?;
     let more = if hidden.complete { "" } else { "+" };
     let n = grouped(hidden.matched);
@@ -410,8 +457,12 @@ pub fn status_text(app: &App) -> Option<(Role, String)> {
     ))
 }
 
-/// Draws the noise line at the right of the status line `area`.
+/// Draws the noise line at the right of the status line `area`, in the flows
+/// view only (the toggle is a flows key; bn-2w4y).
 pub fn draw(app: &App, surface: &mut Surface<'_, '_>, area: crate::render_backend::Rect) {
+    if app.shell().view() != crate::views::View::Flows {
+        return;
+    }
     let Some((role, text)) = status_text(app) else {
         return;
     };

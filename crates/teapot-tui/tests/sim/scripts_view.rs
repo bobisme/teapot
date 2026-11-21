@@ -104,6 +104,9 @@ impl CommandClient for Engine {
     ) -> Result<Envelope, CommandError> {
         let mut s = self.0.lock().expect("lock");
         s.calls.push(call.clone());
+        if let Some(count) = super::support::noise_count_reply(call) {
+            return Ok(count);
+        }
         match call.command.as_str() {
             "scripts.list" => {
                 let mut list = envelope("scripts", Value::Array(s.scripts.clone()));

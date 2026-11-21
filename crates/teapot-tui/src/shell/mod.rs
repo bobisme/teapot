@@ -232,6 +232,18 @@ impl Shell {
         self.status.as_ref().map(|(_, text)| text.as_str())
     }
 
+    /// Puts `text` on the status line (escaped), until the next thing that
+    /// sets it (bn-2w4y: a failed noise count).
+    /// An error already there (a refused command, "the engine has stopped")
+    /// stays: it says more than a note about a count.
+    pub fn set_status(&mut self, role: Role, text: &str) {
+        if matches!(&self.status, Some((Role::Error, old)) if !old.starts_with("noise count failed"))
+        {
+            return;
+        }
+        self.status = Some((role, escape(text)));
+    }
+
     /// Ages the toasts and the status poll timer by `dt`.
     pub fn age(&mut self, dt: Duration) {
         self.toasts.tick(dt);

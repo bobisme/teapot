@@ -68,9 +68,15 @@ fn matches(text: &str, row: &FlowRow) -> bool {
 struct Engine {
     rows: Arc<Mutex<Vec<FlowRow>>>,
     calls: Arc<Mutex<Vec<FlowsListArgs>>>,
+    /// When set, a `--count` call is refused with this reason (bn-2w4y).
+    refuse_count: Arc<Mutex<Option<String>>>,
 }
 
 impl Engine {
+    fn refuse_count(&self, reason: Option<&str>) {
+        *self.refuse_count.lock().expect("lock") = reason.map(str::to_owned);
+    }
+
     fn lists(&self) -> Vec<FlowsListArgs> {
         self.calls.lock().expect("lock").clone()
     }
@@ -107,6 +113,10 @@ impl CommandClient for Engine {
                 "invalid-arguments",
                 "--limit must be 1 to 1000",
             ));
+        }
+        let refusal = self.refuse_count.lock().expect("lock").clone();
+        if let (true, Some(reason)) = (args.count, refusal) {
+            return Err(CommandError::usage("invalid-arguments", &reason));
         }
         let text = args.filter.join(" ");
         let hits: Vec<FlowRow> = self
@@ -281,6 +291,127 @@ fn the_hidden_count_follows_flows_that_stream_in() {
     assert_eq!(ids(&r.sim), [1, 4, 8]);
     assert_eq!(r.sim.model().noise().hidden(), Some(5));
     assert!(status_line(&mut r.sim, SMALL).contains("5 hidden (noise)"));
+}
+
+/// The filter line (the row above the status line's neighbours): the row
+/// that starts with `filter:`.
+fn filter_line(sim: &mut Simulator<App>, size: (u16, u16)) -> String {
+    sim.screen(size.0, size.1).row(size.1 - 3)
+}
+
+#[test]
+fn a_flow_that_streams_in_refreshes_the_count_on_the_next_tick_without_the_poll() {
+    let mut r = rig();
+    // The fallback poll is far off: only the arriving flow can cause a read.
+    noise::set_poll_every(r.sim.model(), Duration::from_secs(3_600));
+    r.sim.event(&Event::Tick);
+    r.engine.add(row(6, "t.test", "telemetry"));
+    let real = row(7, "app.test", "none");
+    r.engine.add(real.clone());
+    r.feed.commit(vec![real]);
+    r.sim.event(&Event::Dirty);
+    let before = r.engine.lists().iter().filter(|a| a.count).count();
+    // Many dirty events, one tick: one count.
+    for _ in 0..5 {
+        r.sim.event(&Event::Dirty);
+    }
+    r.sim.event(&Event::Tick);
+    let after = r.engine.lists().iter().filter(|a| a.count).count();
+    assert_eq!(after, before + 1, "one read per tick, not one per flow");
+    assert_eq!(r.sim.model().noise().hidden(), Some(4));
+    assert!(status_line(&mut r.sim, SMALL).contains("4 hidden (noise)"));
+    // Nothing changed: the next tick reads nothing.
+    r.sim.event(&Event::Tick);
+    assert_eq!(r.engine.lists().iter().filter(|a| a.count).count(), after);
+}
+
+#[test]
+fn the_filter_line_never_says_hidden_and_the_noise_line_is_the_one_count() {
+    let mut r = rig();
+    for size in [SMALL, LARGE] {
+        let line = filter_line(&mut r.sim, size);
+        assert!(!line.contains("hidden"), "{line}");
+        assert!(status_line(&mut r.sim, size).contains("3 hidden (noise)"));
+    }
+    // With a filter: how many match, nothing about hidden; the noise line
+    // counts the noise this filter would have shown.
+    r.sim.key(Key::char('f'));
+    r.sim.type_text("host:app");
+    r.sim.key(Key::new(KeyCode::Enter));
+    r.sim.event(&Event::Dirty);
+    r.sim.event(&Event::Tick);
+    for size in [SMALL, LARGE] {
+        let line = filter_line(&mut r.sim, size);
+        assert!(line.contains("filter: host:app"), "{line}");
+        assert!(line.contains("2 shown"), "{line}");
+        assert!(!line.contains("hidden"), "{line}");
+        assert!(status_line(&mut r.sim, size).contains("0 hidden (noise)"));
+    }
+    assert_snapshot("noise_with_filter_large", &r.sim.screen(LARGE.0, LARGE.1));
+}
+
+#[test]
+fn the_noise_line_shows_in_the_flows_view_only() {
+    let mut r = rig();
+    assert!(status_line(&mut r.sim, SMALL).contains("3 hidden (noise)"));
+    r.sim.key(Key::char('2'));
+    assert_eq!(
+        r.sim.model().shell().view(),
+        teapot_tui::views::View::Scripts
+    );
+    for size in [SMALL, LARGE] {
+        let line = status_line(&mut r.sim, size);
+        assert!(!line.contains("noise"), "{line}");
+        assert!(!line.contains("hidden"), "{line}");
+    }
+    r.sim.key(Key::char('1'));
+    assert!(status_line(&mut r.sim, SMALL).contains("3 hidden (noise)"));
+}
+
+#[test]
+fn a_count_the_engine_refuses_says_why_once_and_the_noise_line_says_unknown() {
+    let mut r = rig();
+    assert_eq!(r.sim.model().noise().hidden(), Some(3));
+    r.engine.refuse_count(Some("--limit must be 1 to 1000"));
+    r.sim.event(&Event::Tick);
+    assert_eq!(r.sim.model().noise().hidden(), None, "no old number");
+    assert_eq!(
+        r.sim.model().noise().failure().as_deref(),
+        Some("--limit must be 1 to 1000")
+    );
+    for size in [SMALL, LARGE] {
+        let line = status_line(&mut r.sim, size);
+        assert!(
+            line.contains("noise count failed: --limit must be 1 to 1000"),
+            "{line}"
+        );
+        assert!(line.contains("noise count unknown"), "{line}");
+        assert!(!line.contains("3 hidden"), "{line}");
+    }
+    assert_eq!(
+        r.sim.model().shell().status(),
+        Some("noise count failed: --limit must be 1 to 1000")
+    );
+    // The same reason again does not set the status line again: something
+    // else that wrote it stays.
+    r.sim
+        .model_mut()
+        .set_status(teapot_tui::render_backend::Role::Muted, "something else");
+    r.sim.event(&Event::Tick);
+    r.sim.event(&Event::Tick);
+    assert_eq!(r.sim.model().shell().status(), Some("something else"));
+    // Another reason is said.
+    r.engine.refuse_count(Some("engine busy"));
+    r.sim.event(&Event::Tick);
+    assert_eq!(
+        r.sim.model().shell().status(),
+        Some("noise count failed: engine busy")
+    );
+    // A count that works again shows its number.
+    r.engine.refuse_count(None);
+    r.sim.event(&Event::Tick);
+    assert_eq!(r.sim.model().noise().hidden(), Some(3));
+    assert!(status_line(&mut r.sim, SMALL).contains("3 hidden (noise)"));
 }
 
 #[test]

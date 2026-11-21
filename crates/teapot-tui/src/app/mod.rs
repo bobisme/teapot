@@ -244,6 +244,11 @@ impl App {
         self.shell.toast_with_path(level, text, path);
     }
 
+    /// Puts `text` on the status line (the text is escaped).
+    pub fn set_status(&mut self, role: crate::render_backend::Role, text: &str) {
+        self.shell.set_status(role, text);
+    }
+
     /// Sets the intercept state the header shows (bn-317).
     pub const fn set_intercept(&mut self, intercept: Option<crate::shell::header::Intercept>) {
         self.shell.header_mut().set_intercept(intercept);
@@ -403,6 +408,8 @@ impl App {
                 // bn-3gx: the flow table takes in the new rows; bn-2un: the
                 // message pane fetches a flow the follow selected.
                 let flows = crate::views::flows::on_dirty(self);
+                // bn-2w4y: the hidden-noise count is read again on the next tick.
+                crate::views::flows::noise::on_flows_changed(self);
 
                 // bn-13v: the filter bar learns hosts and the shown count.
                 crate::overlays::filter_bar::on_dirty(self);

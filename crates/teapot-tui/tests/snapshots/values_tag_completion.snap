@@ -19,6 +19,6 @@
              flows tag                         │
              login                             │
              todo                              │
- filter: tag:                                                0 shown · 3 hidden
+ filter: tag:                                                           0 shown
          ^^^^ `tag:` needs a value
    help: write the value right after the colon, like `tag:todo`

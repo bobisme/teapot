@@ -107,18 +107,6 @@ pub struct AppliedFilter {
     pub loaded: usize,
 }
 
-impl AppliedFilter {
-    /// Flows the filter hides, when both counts are exact.
-    #[must_use]
-    pub const fn hidden(&self) -> Option<u64> {
-        if self.matched.complete && self.total.complete {
-            Some(self.total.matched.saturating_sub(self.matched.matched))
-        } else {
-            None
-        }
-    }
-}
-
 /// Where the filter's query is.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 enum Query {
@@ -331,8 +319,8 @@ fn grouped(n: u64) -> String {
     out
 }
 
-/// The right side of the filter line: `142 shown · 1,208 hidden`, the
-/// query's state, or its failure.
+/// The right side of the filter line: `142 shown` (`100 shown of 142` when
+/// more flows match than the table holds), the query's state, or its failure.
 fn counts_text(state: &State) -> String {
     if let Some(failure) = &state.failure {
         return format!("filter failed: {failure} ");
@@ -349,9 +337,7 @@ fn counts_text(state: &State) -> String {
         let more = if applied.matched.complete { "" } else { "+" };
         out = format!("{out} of {}{more}", grouped(applied.matched.matched));
     }
-    if let Some(hidden) = applied.hidden() {
-        out = format!("{out} · {} hidden", grouped(hidden));
-    }
+    // bn-2w4y: nothing about hidden flows here; the noise line owns that count.
     out.push(' ');
     out
 }
@@ -1072,7 +1058,7 @@ mod tests {
     }
 
     #[test]
-    fn the_counts_say_shown_and_hidden() {
+    fn the_counts_say_shown_and_how_many_match_and_nothing_about_hidden() {
         let count = |n| FlowCount {
             matched: n,
             at_most: n,
@@ -1090,9 +1076,9 @@ mod tests {
             total: count(1_350),
             loaded: 142,
         });
-        assert_eq!(counts_text(&state), "142 shown · 1,208 hidden ");
+        assert_eq!(counts_text(&state), "142 shown ");
         state.shown = 100;
-        assert_eq!(counts_text(&state), "100 shown of 142 · 1,208 hidden ");
+        assert_eq!(counts_text(&state), "100 shown of 142 ");
         state.query = Query::Running(2);
         assert_eq!(counts_text(&state), "filtering… ");
     }

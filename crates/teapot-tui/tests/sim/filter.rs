@@ -332,7 +332,8 @@ fn each_change_rebuilds_the_store_through_flows_list_with_counts() {
     let screen = r.sim.screen(SMALL.0, SMALL.1);
     let line = filter_row(&screen, SMALL.1);
     assert!(line.contains("filter: host:api.example.test"), "{line}");
-    assert!(line.contains("2 shown · 3 hidden"), "{line}");
+    assert!(line.contains("2 shown"), "{line}");
+    assert!(!line.contains("hidden"), "{line}");
     assert_eq!(r.sim.model().filter().history(), ["host:api.example.test"]);
     let applied = r.sim.model().filter().applied().expect("applied");
     assert_eq!((applied.matched.matched, applied.total.matched), (2, 5));
@@ -403,7 +404,7 @@ fn a_filter_is_loaded_page_by_page_up_to_the_store_capacity_newest_kept() {
     r.sim.event(&Event::Dirty);
     let screen = r.sim.screen(LARGE.0, LARGE.1);
     assert!(
-        filter_row(&screen, LARGE.1).contains("2,000 shown of 2,500 · 0 hidden"),
+        filter_row(&screen, LARGE.1).contains("2,000 shown of 2,500"),
         "{}",
         filter_row(&screen, LARGE.1)
     );
