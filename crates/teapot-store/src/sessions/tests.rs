@@ -49,6 +49,8 @@ fn full_session() -> Session {
                 value: Secret::new(format!("{MARKER}-csrf")),
                 source: "form:csrf_token".to_owned(),
                 seen_at: T0 + Duration::seconds(3),
+                url: "https://app.example/profile".to_owned(),
+                spent: true,
             },
         )
         .expect("csrf");

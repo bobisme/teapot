@@ -192,6 +192,20 @@ pub struct Send {
 pub trait HopSession: std::marker::Send + Sync {
     /// Edits `request` for `destination`: its cookies and extra headers.
     fn apply(&self, request: &mut Request, destination: &Destination);
+    /// bn-1143: what the replay client calls for each hop: [`Self::apply`],
+    /// and an edit of the body too (a CSRF token in a form or JSON body).
+    /// Returns tags for the hop's flow that record the edit (names, never
+    /// values). The default is [`Self::apply`] and no tag.
+    fn apply_hop(
+        &self,
+        request: &mut Request,
+        body: &mut Option<Vec<u8>>,
+        destination: &Destination,
+    ) -> Vec<String> {
+        let _ = body;
+        self.apply(request, destination);
+        Vec::new()
+    }
     /// Reads the response head to `request` (as given) at `destination`.
     fn learn(
         &self,
@@ -199,6 +213,18 @@ pub trait HopSession: std::marker::Send + Sync {
         response: &teapot_core::flow::Response,
         destination: &Destination,
     );
+    /// bn-1143: after [`Self::learn`], the response body as it was read
+    /// (content-coded as on the wire, at most the capture cap; empty when
+    /// there was none). The default reads nothing.
+    fn learn_body(
+        &self,
+        request: &Request,
+        response: &teapot_core::flow::Response,
+        body: &[u8],
+        destination: &Destination,
+    ) {
+        let _ = (request, response, body, destination);
+    }
     /// The session's name, for the flow's `session` column (`anon` for
     /// the pseudo-session).
     fn name(&self) -> &str;
@@ -399,6 +425,9 @@ pub struct Ready {
     base: Prepared,
     /// The first request as it will be written.
     prepared: Prepared,
+    /// [`Send::tags`] and the session's tags for the first request
+    /// (bn-1143: the CSRF edit record).
+    tags: Vec<String>,
     ticket: Ticket,
     permit: Permit,
     units: Option<Units>,
@@ -499,7 +528,8 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
     /// [`SendError`] when a check refused (nothing spent).
     pub async fn ready(&self, cx: &Cx, send: Send) -> Result<Ready, SendError> {
         let base = self.prepare(&send)?;
-        let prepared = self.applied(send.session.as_ref(), &base, &send.destination)?;
+        let (prepared, hop_tags) = self.applied(send.session.as_ref(), &base, &send.destination)?;
+        let tags: Vec<String> = send.tags.iter().cloned().chain(hop_tags).collect();
         let provenance = FlowProvenance::originated(send.origin, send.parent);
         let mut units = None;
         let (ticket, permit) = {
@@ -507,7 +537,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 prepared: &prepared,
                 destination: &send.destination,
                 provenance: &provenance,
-                tags: &send.tags,
+                tags: &tags,
                 keep: send.keep_answer,
                 job: send.job,
                 session: send.session.as_ref(),
@@ -518,6 +548,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             send,
             base,
             prepared,
+            tags,
             ticket,
             permit,
             units,
@@ -536,6 +567,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             send,
             base,
             prepared,
+            tags,
             ticket,
             permit,
             mut units,
@@ -545,7 +577,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             prepared: &prepared,
             destination: &send.destination,
             provenance: &provenance,
-            tags: &send.tags,
+            tags: &tags,
             keep: send.keep_answer,
             job: send.job,
             session: send.session.as_ref(),
@@ -563,18 +595,18 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         session: Option<&SessionHook>,
         prepared: &Prepared,
         destination: &Destination,
-    ) -> Result<Prepared, SendError> {
+    ) -> Result<(Prepared, Vec<String>), SendError> {
         match session {
             Some(hook) if !prepared.raw => {
                 let mut request = prepared.given.clone();
-                hook.0.apply(&mut request, destination);
-                prepare_request(
-                    &request,
-                    prepared.given_body.as_deref(),
-                    self.clock.now_utc(),
-                )
+                // bn-1143: the body too (CSRF tokens), and the tags that
+                // record the edit on this hop's flow.
+                let mut body = prepared.given_body.clone();
+                let tags = hook.0.apply_hop(&mut request, &mut body, destination);
+                let prepared = prepare_request(&request, body.as_deref(), self.clock.now_utc())?;
+                Ok((prepared, tags))
             }
-            _ => Ok(prepared.clone()),
+            _ => Ok((prepared.clone(), Vec::new())),
         }
     }
 
@@ -738,9 +770,11 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
     ) -> Result<Hop, SendError> {
         // bn-wef0: the session goes on before any check, so the scope and
         // the pass judge the request as it will be written.
-        let applied = self.applied(leg.session, leg.prepared, leg.destination)?;
+        let (applied, hop_tags) = self.applied(leg.session, leg.prepared, leg.destination)?;
+        let tags: Vec<String> = leg.tags.iter().cloned().chain(hop_tags).collect();
         let leg = Leg {
             prepared: &applied,
+            tags: &tags,
             ..*leg
         };
         let (ticket, permit) = self.admit(cx, send, &leg, units, reserve).await?;

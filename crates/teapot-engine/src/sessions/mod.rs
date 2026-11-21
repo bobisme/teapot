@@ -40,7 +40,11 @@
 //!   carried under that name never goes to a destination the session's
 //!   origins leave out either. What was left out is reported once per send
 //!   as names only: [`Withheld`] `{ names, reason: "session-origin" }`.
-//! - (bn-1143 adds CSRF tokens here, under the same origin rule.)
+//! - **CSRF tokens** (bn-1143, `csrf.rs`) under the same origin rule: a
+//!   token the request already carries gets the session's latest value,
+//!   each replacement tagged `csrf:<location>:<name>` on the hop's flow; a
+//!   send that carries a token takes the session's turn and may fetch the
+//!   source page once first ([`SessionSent::csrf`]).
 //!
 //! On every response head that arrives (any hop, whatever happened to the
 //! body) the `Set-Cookie`s are learned into the jar with the cookie
@@ -186,6 +190,7 @@ use teapot_api::registry::{Advice, CommandError};
 use teapot_core::flow::{Destination, FlowId, Request, Response};
 use teapot_core::session::{ANON, ORIGIN_REFUSAL, SessionName, SessionRef};
 
+pub use csrf::{CsrfEdit, CsrfReport};
 pub use registry::{
     JarChange, ListenerUse, Persist, Sessions, SessionsStatus, WriterPersist, merge_jar,
 };
@@ -201,12 +206,56 @@ use crate::upstream::system_resolver::ProductionResolver;
 /// The engine's [`SessionSend`]: the production resolver and TCP.
 pub type EngineSessionSend = SessionSend<ProductionResolver, TcpDialer>;
 
-/// Options of one send. Empty in bn-wef0; bn-k64x adds "retry an
-/// unknown-outcome GET or HEAD of a job once" here, so no signature
-/// changes.
+/// Options of one send. bn-k64x adds "retry an unknown-outcome GET or HEAD
+/// of a job once" here, so no signature changes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct SendOptions {}
+pub struct SendOptions {
+    /// bn-1143: names (form fields, headers, JSON keys, query parameters,
+    /// matched without case) whose value the caller set itself in this
+    /// send: CSRF tracking neither replaces them nor fetches a source page
+    /// for them. The macro runner (bn-3v8u) puts here every name a step
+    /// set from a macro variable, so its own extraction wins.
+    pub set_by_caller: BTreeSet<String>,
+    /// bn-1143: the job the send belongs to, for the requests the send
+    /// makes on its own (the CSRF source fetch): each is admitted through
+    /// `JobRef::admit` first and settled as sent or refused. `None` outside
+    /// a job (and for a job that admits only its own requests).
+    pub job: Option<JobAdmit>,
+}
+
+impl SendOptions {
+    /// With [`Self::set_by_caller`] as `names`.
+    #[must_use]
+    pub fn set_by_caller<I, S>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.set_by_caller = names.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// With [`Self::job`] as `job`.
+    #[must_use]
+    pub fn in_job(mut self, job: crate::jobs::JobRef) -> Self {
+        self.job = Some(JobAdmit(job));
+        self
+    }
+}
+
+/// A job's [`crate::jobs::JobRef`] in [`SendOptions`]: equal when it is the
+/// same job.
+#[derive(Debug, Clone)]
+pub struct JobAdmit(pub crate::jobs::JobRef);
+
+impl PartialEq for JobAdmit {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.id() == other.0.id()
+    }
+}
+
+impl Eq for JobAdmit {}
 
 /// One send through a session.
 #[derive(Debug, Clone)]
@@ -235,7 +284,7 @@ impl SessionRequest {
 
     /// With `options`.
     #[must_use]
-    pub const fn with_options(mut self, options: SendOptions) -> Self {
+    pub fn with_options(mut self, options: SendOptions) -> Self {
         self.options = options;
         self
     }
@@ -278,6 +327,9 @@ pub struct SessionSent {
     pub job: Option<JobId>,
     /// What the session learned.
     pub learned: Learned,
+    /// bn-1143: what CSRF tracking did (tokens replaced, the source fetch,
+    /// `unknown-source` or `not-refreshed`); names only.
+    pub csrf: CsrfReport,
 }
 
 /// `--times N` through a session: each send gets the jar as it is then.
@@ -293,6 +345,9 @@ pub struct SessionBatch {
     pub job: Option<JobId>,
     /// As [`SessionSent::learned`], over every send.
     pub learned: Learned,
+    /// As [`SessionSent::csrf`], over every send (at most one source fetch,
+    /// before the first).
+    pub csrf: CsrfReport,
 }
 
 /// A send that cannot go: nothing was written and no unit was spent.
@@ -390,6 +445,8 @@ struct Applied {
     /// Names left off by the origin rule, over every hop.
     withheld: Mutex<BTreeSet<String>>,
     learned: Mutex<Learned>,
+    /// bn-1143: CSRF tokens of this send.
+    csrf: csrf::PerSend,
 }
 
 enum Who {
@@ -440,6 +497,36 @@ impl HopSession for Applied {
         }
     }
 
+    fn apply_hop(
+        &self,
+        request: &mut Request,
+        body: &mut Option<Vec<u8>>,
+        destination: &Destination,
+    ) -> Vec<String> {
+        self.apply(request, destination);
+        let Who::Named(name) = &self.who else {
+            return Vec::new();
+        };
+        // bn-1143: CSRF tokens, under the same origin rule, on this hop.
+        let mut withheld = Vec::new();
+        let tags = csrf::apply(
+            &self.sessions,
+            name,
+            &self.csrf,
+            request,
+            body,
+            destination,
+            &mut withheld,
+        );
+        if !withheld.is_empty() {
+            self.withheld
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(withheld);
+        }
+        tags
+    }
+
     fn learn(&self, request: &Request, response: &Response, destination: &Destination) {
         let Who::Named(name) = &self.who else {
             return;
@@ -451,6 +538,20 @@ impl HopSession for Applied {
         learned.stored += report.stored;
         learned.deleted += report.deleted;
         learned.ignored += report.ignored.len() + report.skipped;
+    }
+
+    fn learn_body(
+        &self,
+        request: &Request,
+        response: &Response,
+        body: &[u8],
+        destination: &Destination,
+    ) {
+        let Who::Named(name) = &self.who else {
+            return;
+        };
+        let stored = csrf::learn(&self.sessions, name, request, response, body, destination);
+        self.csrf.learned(stored);
     }
 
     fn name(&self) -> &str {
@@ -467,6 +568,9 @@ pub struct PreparedSend {
     applied: Option<Arc<Applied>>,
     session: Option<String>,
     options: SendOptions,
+    /// bn-1143: the session's turn (held until the send is read) and the
+    /// source fetch made before it.
+    csrf: csrf::Before,
 }
 
 impl std::fmt::Debug for Applied {
@@ -603,6 +707,7 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             name: name.clone(),
             withheld: Mutex::default(),
             learned: Mutex::default(),
+            csrf: csrf::PerSend::new(&options.set_by_caller),
         });
         send.session = Some(SessionHook(Arc::clone(&applied) as Arc<dyn HopSession>));
         Ok(Attached {
@@ -626,6 +731,21 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         cx: &Cx,
         request: SessionRequest,
     ) -> Result<PreparedSend, SessionSendError> {
+        // bn-1143: the session's turn and the CSRF source fetch, when the
+        // request carries a token (`csrf.rs`). A refusal below drops the
+        // turn with the error.
+        let before = csrf::before(self, cx, &request).await;
+        let mut prepared = self.prepare_plain(cx, request).await?;
+        prepared.csrf = before;
+        Ok(prepared)
+    }
+
+    /// [`Self::prepare`] without the CSRF step.
+    async fn prepare_plain(
+        &self,
+        cx: &Cx,
+        request: SessionRequest,
+    ) -> Result<PreparedSend, SessionSendError> {
         let Attached {
             send,
             applied,
@@ -638,7 +758,19 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             applied,
             session,
             options,
+            csrf: csrf::Before::default(),
         })
+    }
+
+    /// bn-1143: one send with no CSRF step before it (the source fetch, so
+    /// it never fetches again).
+    pub(crate) async fn send_plain(
+        &self,
+        cx: &Cx,
+        request: SessionRequest,
+    ) -> Result<SessionSent, SessionSendError> {
+        let prepared = self.prepare_plain(cx, request).await?;
+        self.send_prepared(cx, prepared).await
     }
 
     /// Step two: writes a prepared send and follows its redirects (each hop
@@ -659,15 +791,20 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             applied,
             session,
             options: _,
+            csrf,
         } = prepared;
         let job = ready.send().job;
         let replayed = self.replay.send_ready(cx, ready).await?;
+        let report = csrf.report(applied.as_ref().map(|a| &a.csrf));
+        // bn-1143: the turn ends once every hop was read.
+        drop(csrf);
         Ok(SessionSent {
             replayed,
             session,
             withheld: applied.as_ref().and_then(|a| a.withheld()),
             job,
             learned: applied.as_ref().map_or_default(|a| a.learned()),
+            csrf: report,
         })
     }
 
@@ -698,6 +835,8 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         request: SessionRequest,
         times: u32,
     ) -> Result<SessionBatch, SessionSendError> {
+        // bn-1143: one turn and at most one source fetch for the batch.
+        let before = csrf::before(self, cx, &request).await;
         let Attached {
             send,
             applied,
@@ -705,12 +844,15 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
             ..
         } = self.attach(request)?;
         let batch = self.replay.send_times(cx, &send, times).await?;
+        let report = before.report(applied.as_ref().map(|a| &a.csrf));
+        drop(before);
         Ok(SessionBatch {
             batch,
             session,
             withheld: applied.as_ref().and_then(|a| a.withheld()),
             job: send.job,
             learned: applied.as_ref().map_or_default(|a| a.learned()),
+            csrf: report,
         })
     }
 }
