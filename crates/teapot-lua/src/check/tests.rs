@@ -1,0 +1,351 @@
+//! The scheduler against a fake runner and a fake clock (no runtime).
+
+use std::sync::Condvar;
+use std::time::Duration;
+
+use super::*;
+use crate::ops::{Caller, CompletionFn, JobResult};
+
+/// Hang guard only (rule 11): every wait here ends in microseconds.
+const HANG: Duration = Duration::from_secs(30);
+
+struct Started {
+    job: JobId,
+    op: OpId,
+    request: OpRequest,
+    done: Option<CompletionFn>,
+}
+
+/// Records every start; the test completes ops by hand, on a fake clock.
+#[derive(Default)]
+struct Fake {
+    started: Mutex<Vec<Started>>,
+    cancelled: Mutex<Vec<JobId>>,
+    changed: Condvar,
+    cancel_changed: Condvar,
+}
+
+impl Fake {
+    fn wait_started(&self, n: usize) {
+        let (guard, timeout) = self
+            .changed
+            .wait_timeout_while(self.started.lock().expect("lock"), HANG, |s| s.len() < n)
+            .expect("lock");
+        let len = guard.len();
+        drop(guard);
+        assert!(!timeout.timed_out(), "only {len} ops started");
+    }
+
+    fn wait_cancelled(&self, job: JobId) {
+        let (guard, timeout) = self
+            .cancel_changed
+            .wait_timeout_while(self.cancelled.lock().expect("lock"), HANG, |c| {
+                !c.contains(&job)
+            })
+            .expect("lock");
+        drop(guard);
+        assert!(!timeout.timed_out(), "job {job} was never cancelled");
+    }
+
+    /// Completes the ops whose sleep ends by `now`, as a clock at `now`
+    /// would; returns how many.
+    fn advance_to(&self, now: Duration) -> usize {
+        let mut done = Vec::new();
+        for s in self.started.lock().expect("lock").iter_mut() {
+            if let (OpRequest::Sleep(d), Some(_)) = (&s.request, &s.done)
+                && *d <= now
+            {
+                done.extend(s.done.take());
+            }
+        }
+        let n = done.len();
+        for d in done {
+            d(Ok(OpValue::Unit));
+        }
+        n
+    }
+}
+
+impl OpRunner for Fake {
+    fn start(&self, job: JobId, op: OpId, request: OpRequest, done: CompletionFn) {
+        self.started.lock().expect("lock").push(Started {
+            job,
+            op,
+            request,
+            done: Some(done),
+        });
+        self.changed.notify_all();
+    }
+
+    fn cancel(&self, job: JobId) {
+        self.cancelled.lock().expect("lock").push(job);
+        self.cancel_changed.notify_all();
+    }
+}
+
+fn setup() -> Setup {
+    install_test_sleep()
+}
+
+fn host(runner: &Arc<Fake>) -> CheckHost {
+    let runner: Arc<dyn OpRunner> = Arc::clone(runner) as Arc<dyn OpRunner>;
+    CheckHost::start(Limits::default(), runner, setup()).expect("start")
+}
+
+fn eval(id: u64, chunk: &str, results: &mpsc::Sender<(JobId, JobResult)>) -> Job {
+    let results = results.clone();
+    let id = JobId(id);
+    Job {
+        id,
+        kind: JobKind::Eval {
+            chunk: chunk.to_owned(),
+        },
+        caller: Caller {
+            script: None,
+            depth: 0,
+        },
+        done: Box::new(move |r| {
+            let _ = results.send((id, r));
+        }),
+    }
+}
+
+#[test]
+fn fifty_jobs_wait_together_not_in_sequence() {
+    let fake = Arc::new(Fake::default());
+    let host = host(&fake);
+    let (tx, rx) = mpsc::channel();
+    for i in 0..50 {
+        host.submit(eval(i, &format!("return {{ i = {i}, r = sleep(5) }}"), &tx))
+            .expect("queued");
+    }
+    // All fifty are parked on their op before the clock moves at all.
+    fake.wait_started(50);
+    assert_eq!(host.stats().expect("stats").waiting, 50);
+    {
+        let started = fake.started.lock().expect("lock");
+        let mut jobs: Vec<u64> = started.iter().map(|s| s.job.0).collect();
+        let mut ops: Vec<u64> = started.iter().map(|s| s.op.0).collect();
+        drop(started);
+        jobs.sort_unstable();
+        ops.sort_unstable();
+        ops.dedup();
+        assert_eq!(jobs, (0..50).collect::<Vec<_>>());
+        assert_eq!(ops.len(), 50, "op ids are unique");
+    }
+    assert_eq!(fake.advance_to(Duration::from_secs(4)), 0);
+    // One step of the clock to 5 s ends every one of them.
+    assert_eq!(fake.advance_to(Duration::from_secs(5)), 50);
+    let mut seen = Vec::new();
+    for _ in 0..50 {
+        let (id, r) = rx.recv_timeout(HANG).expect("result");
+        let v = r.expect("job ok");
+        assert_eq!(v["r"], "slept");
+        assert_eq!(v["i"], id.0);
+        seen.push(id.0);
+    }
+    seen.sort_unstable();
+    assert_eq!(seen, (0..50).collect::<Vec<_>>());
+    let stats = host.stats().expect("stats");
+    assert_eq!((stats.jobs, stats.waiting, stats.finished), (0, 0, 50));
+    assert_eq!(host.stop(), Stopped::Joined);
+}
+
+#[test]
+fn cancel_ends_the_op_and_a_late_completion_is_ignored() {
+    let fake = Arc::new(Fake::default());
+    let host = host(&fake);
+    let (tx, rx) = mpsc::channel();
+    host.submit(eval(1, "sleep(5); return 'never'", &tx))
+        .expect("queued");
+    host.submit(eval(2, "return sleep(5)", &tx))
+        .expect("queued");
+    fake.wait_started(2);
+    host.cancel(JobId(1));
+    let (id, r) = rx.recv_timeout(HANG).expect("cancelled");
+    assert_eq!((id, r), (JobId(1), Err(JobError::Cancelled)));
+    fake.wait_cancelled(JobId(1));
+    // The cancelled op's completion arrives anyway: ignored, nothing resumes.
+    assert_eq!(fake.advance_to(Duration::from_secs(5)), 2);
+    let (id, r) = rx.recv_timeout(HANG).expect("job 2");
+    assert_eq!((id, r), (JobId(2), Ok(serde_json::json!("slept"))));
+    let stats = host.stats().expect("stats");
+    assert_eq!(stats.late_ignored, 1);
+    assert_eq!((stats.cancelled, stats.finished, stats.jobs), (1, 1, 0));
+    assert!(rx.try_recv().is_err(), "job 1 answered twice");
+    host.stop();
+}
+
+#[test]
+fn stop_ends_the_thread_with_jobs_in_flight() {
+    let fake = Arc::new(Fake::default());
+    let host = host(&fake);
+    let (tx, rx) = mpsc::channel();
+    for i in 0..10 {
+        host.submit(eval(i, "return sleep(5)", &tx))
+            .expect("queued");
+    }
+    fake.wait_started(10);
+    // `Joined` means the thread ended within `STOP_WITHIN` (1 s).
+    assert_eq!(host.stop(), Stopped::Joined);
+    for _ in 0..10 {
+        let (_, r) = rx.recv_timeout(HANG).expect("answered");
+        match r {
+            Err(JobError::Script(e)) => assert_eq!(e.kind, ErrorKind::Stopped),
+            other => panic!("{other:?}"),
+        }
+    }
+    // Every job's ops were cancelled; completions now go nowhere.
+    assert_eq!(fake.cancelled.lock().expect("lock").len(), 10);
+    assert_eq!(fake.advance_to(Duration::from_secs(5)), 10);
+    assert_eq!(host.stop(), Stopped::Already);
+    assert!(host.stats().is_none());
+    let refused = host.submit(eval(99, "return 1", &tx));
+    assert!(matches!(refused, Err(JobError::Unavailable(_))));
+    assert!(matches!(rx.recv_timeout(HANG), Ok((JobId(99), Err(_)))));
+}
+
+#[test]
+fn yield_outside_a_coroutine_raises_the_defined_error() {
+    let lua = Lua::new();
+    setup()(&lua).expect("setup");
+    let (ok, message): (bool, String) = lua
+        .load("local ok, e = pcall(sleep, 1); return ok, tostring(e)")
+        .eval()
+        .expect("runs");
+    assert!(!ok);
+    assert!(message.contains(&outside_coroutine("sleep")), "{message}");
+    assert!(!message.contains("spawn"), "{message}");
+    // At a script's top level, uncaught, it is a load error naming the line.
+    let error = lua
+        .load("local x = 1\nsleep(1)")
+        .set_name("=orders")
+        .exec()
+        .expect_err("raises");
+    let error = script_error("orders", &error);
+    assert_eq!(error.line, Some(2));
+    assert_eq!(error.message, outside_coroutine("sleep"));
+}
+
+#[test]
+fn an_op_error_is_raised_as_a_table_pcall_catches() {
+    let fake = Arc::new(Fake::default());
+    let host = host(&fake);
+    let (tx, rx) = mpsc::channel();
+    let chunk = "local ok, e = pcall(sleep, 1)\n\
+                 assert(not ok and e.code == 4 and e.reason == 'out-of-scope')\n\
+                 assert(e.fix == nil and tostring(e) == 'example.test is not in scope')\n\
+                 sleep(1)";
+    host.submit(eval(1, chunk, &tx)).expect("queued");
+    fake.wait_started(1);
+    let done = fake.started.lock().expect("lock")[0]
+        .done
+        .take()
+        .expect("done");
+    done(Err(OpError {
+        code: 4,
+        reason: "out-of-scope".into(),
+        message: "example.test is not in scope".into(),
+        fix: None,
+    }));
+    // The second op fails too, uncaught: the job fails with the message.
+    fake.wait_started(2);
+    let done = fake.started.lock().expect("lock")[1]
+        .done
+        .take()
+        .expect("done");
+    done(Err(OpError {
+        code: 1,
+        reason: "boom".into(),
+        message: "it broke".into(),
+        fix: None,
+    }));
+    let (_, r) = rx.recv_timeout(HANG).expect("result");
+    match r {
+        Err(JobError::Script(e)) => {
+            assert_eq!(e.script, "eval");
+            assert_eq!(e.kind, ErrorKind::Runtime);
+            assert!(e.message.contains("it broke"), "{e}");
+        }
+        other => panic!("{other:?}"),
+    }
+    host.stop();
+}
+
+#[test]
+fn errors_name_script_and_line_and_bad_yields_fail_the_job() {
+    let fake = Arc::new(Fake::default());
+    let host = host(&fake);
+    let (tx, rx) = mpsc::channel();
+    host.submit(eval(1, "local a = 1\nerror('boom')", &tx))
+        .expect("queued");
+    host.submit(eval(2, "coroutine.yield(42)", &tx))
+        .expect("queued");
+    host.submit(eval(3, "return function() end", &tx))
+        .expect("queued");
+    host.submit(eval(4, "return (", &tx)).expect("queued");
+    let mut got: Vec<(JobId, JobResult)> = (0..4)
+        .map(|_| rx.recv_timeout(HANG).expect("result"))
+        .collect();
+    got.sort_by_key(|(id, _)| *id);
+    let kinds: Vec<_> = got
+        .iter()
+        .map(|(_, r)| match r {
+            Err(JobError::Script(e)) => (e.kind, e.line, e.message.clone()),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(kinds[0], (ErrorKind::Runtime, Some(2), "boom".to_owned()));
+    assert_eq!(kinds[1].0, ErrorKind::Runtime);
+    assert!(kinds[1].2.contains("not an operation"), "{:?}", kinds[1]);
+    assert_eq!(kinds[2].0, ErrorKind::BadResult);
+    assert_eq!(kinds[3].0, ErrorKind::Syntax);
+    assert!(fake.started.lock().expect("lock").is_empty());
+    host.stop();
+}
+
+#[test]
+fn a_full_queue_refuses_at_once() {
+    let fake: Arc<dyn OpRunner> = Arc::new(Fake::default());
+    let limits = Limits {
+        check_queue: 0,
+        ..Limits::default()
+    };
+    let host = CheckHost::start(limits, fake, setup()).expect("start");
+    let (tx, rx) = mpsc::channel();
+    let r = host.submit(eval(1, "return 1", &tx));
+    assert!(
+        matches!(r, Err(JobError::Unavailable(ref m)) if m.contains("full")),
+        "{r:?}"
+    );
+    assert!(matches!(rx.recv_timeout(HANG), Ok((JobId(1), Err(_)))));
+    host.stop();
+}
+
+#[test]
+fn split_position_reads_lua_positions() {
+    assert_eq!(split_position("eval:3: boom"), Some((3, "boom")));
+    assert_eq!(
+        split_position("[string \"x\"]:12: a: b"),
+        Some((12, "a: b"))
+    );
+    assert_eq!(split_position("no position: here"), None);
+}
+
+#[test]
+fn the_host_is_shareable() {
+    const fn shareable<T: Send + Sync>() {}
+    shareable::<CheckHost>();
+}
+
+#[test]
+fn the_engine_setup_installs_t() {
+    let fake: Arc<dyn OpRunner> = Arc::new(Fake::default());
+    let host = CheckHost::start(Limits::default(), fake, install_module()).expect("start");
+    let (tx, rx) = mpsc::channel();
+    host.submit(eval(1, "return type(require('teapot'))", &tx))
+        .expect("queued");
+    let (_, r) = rx.recv_timeout(HANG).expect("result");
+    assert_eq!(r, Ok(serde_json::json!("table")));
+    host.stop();
+}

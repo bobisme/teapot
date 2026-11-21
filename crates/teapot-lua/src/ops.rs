@@ -222,5 +222,7 @@ pub trait OpRunner: Send + Sync {
 
     /// Stops every operation of `job` (its region is cancelled; its sockets
     /// close). Completions already on their way are dropped by the host.
+    /// The host also calls it once when a job ends any other way, so the
+    /// runner can release the job's region (bn-1qnr).
     fn cancel(&self, job: JobId);
 }

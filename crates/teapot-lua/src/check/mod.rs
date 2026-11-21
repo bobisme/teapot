@@ -1,17 +1,677 @@
 //! The check state: a coroutine scheduler (plan 5.4, 8; spike 3; bn-1qnr).
 //!
-//! `CheckHost::start(limits, runner, ...)` spawns a std thread with a second
-//! `mlua::Lua` and a blocking receive loop over one queue carrying jobs
-//! ([`crate::ops::Job`]), completions, cancels and stop. Each job is a
-//! coroutine driven with `Thread::resume` and `Thread::status`. A yielding
-//! call is a Lua wrapper around `coroutine.yield(op)`: the host gives it an
-//! [`crate::handoff::OpId`], hands it to the [`crate::ops::OpRunner`], parks
-//! the coroutine and resumes it with the completion. A completion for an
-//! unknown op is ignored; a cancelled or stopped job drops its coroutines.
-//! The thread holds a sender to its own queue, so it ends only on the
-//! explicit stop message. A yielding call outside a coroutine raises
-//! [`crate::error::OUTSIDE_COROUTINE`] (`coroutine.isyieldable()`).
+//! [`CheckHost::start`] spawns a std thread with a second `mlua::Lua` and a
+//! blocking receive loop over one queue carrying jobs ([`crate::ops::Job`]),
+//! completions, cancels and stop. Each job is a coroutine driven with
+//! `Thread::resume` and `Thread::status`. A yielding call ([`yielding`]) is a
+//! Lua wrapper around `coroutine.yield(op)`: the host gives the operation an
+//! [`OpId`], hands it to the [`OpRunner`], parks the coroutine and resumes it
+//! with the completion. A completion for an unknown op is ignored; a
+//! cancelled or stopped job drops its coroutine. The thread holds a sender to
+//! its own queue (completions come back that way), so it ends only on the
+//! explicit stop message ([`CheckHost::stop`]). A yielding call outside a
+//! coroutine raises [`crate::error::OUTSIDE_COROUTINE`]
+//! (`coroutine.isyieldable()`).
+//!
+//! # Queue
+//!
+//! One std channel, unbounded, so a completion never blocks the asupersync
+//! task that delivers it (completions are bounded anyway: one per parked
+//! coroutine). New jobs are counted against [`Limits::check_queue`]: a job
+//! submitted while that many wait is refused at once
+//! ([`JobError::Unavailable`]), never queued. Stop sets a flag before it
+//! queues its message, so the thread ends after the message it is handling,
+//! not behind the ones queued (plan 5.4: stop is never queued behind data).
+//!
+//! # What the op bones use
+//!
+//! An API that waits (`t.http.send` bn-33ca, `t.cmd` bn-125r, `t.flows`
+//! bn-2ps4) is made with [`yielding`]: a function from the Lua arguments to
+//! an [`OpRequest`], and one from the [`OpValue`] back to a Lua value. An
+//! [`OpError`] is raised as a table `{code, reason, message, fix}` whose
+//! `tostring` is the message, so `pcall` catches it.
 //!
 //! Owner: bn-1qnr. `budget` (the per-resume instruction limit) is bn-3tp9's.
 
 pub mod budget;
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use mlua::thread::ThreadStatus;
+use mlua::{AnyUserData, Function, Lua, LuaSerdeExt, MultiValue, Table, Thread, UserData, Value};
+
+use crate::api::Role;
+use crate::error::{ErrorKind, ScriptError, outside_coroutine};
+use crate::handoff::OpId;
+use crate::limits::Limits;
+use crate::ops::{Job, JobError, JobId, JobKind, OpError, OpRequest, OpResult, OpRunner, OpValue};
+
+/// How long [`CheckHost::stop`] waits for the thread to end (plan 5.4).
+pub const STOP_WITHIN: Duration = Duration::from_secs(1);
+
+/// The name a `lua eval` chunk runs under (errors read `eval:3: ...`).
+pub const EVAL_NAME: &str = "eval";
+
+/// Runs once on the check thread, after the state is made and before the
+/// first job: installs `t` and loads the scripts.
+pub type Setup = Box<dyn FnOnce(&Lua) -> mlua::Result<()> + Send>;
+
+/// The engine's [`Setup`]: `require("teapot")` gives the check state's
+/// `t` ([`crate::api::module`] with [`Role::Check`]).
+pub fn install_module() -> Setup {
+    Box::new(|lua: &Lua| {
+        let t = crate::api::module(lua, Role::Check)?;
+        let loaded: Table = lua.globals().get::<Table>("package")?.get("loaded")?;
+        loaded.set("teapot", t)
+    })
+}
+
+/// A [`Setup`] for tests of the scheduler only (the engine never installs
+/// it): a global `sleep(seconds)` that yields [`OpRequest::Sleep`] and
+/// returns `"slept"`, plus `t` as in [`install_module`].
+pub fn install_test_sleep() -> Setup {
+    Box::new(|lua: &Lua| {
+        install_module()(lua)?;
+        let sleep = yielding(
+            lua,
+            "sleep",
+            |_, args| {
+                let secs = match args.into_iter().next() {
+                    Some(Value::Integer(n)) => u64::try_from(n).unwrap_or(0),
+                    _ => 0,
+                };
+                Ok(OpRequest::Sleep(Duration::from_secs(secs)))
+            },
+            |lua, _| Ok(Value::String(lua.create_string("slept")?)),
+        )?;
+        lua.globals().set("sleep", sleep)
+    })
+}
+
+/// Counters of the check state, for tests and `proxy status`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CheckStats {
+    /// Jobs running (parked or not).
+    pub jobs: usize,
+    /// Coroutines parked on an operation.
+    pub waiting: usize,
+    /// Operations handed to the runner.
+    pub ops_started: u64,
+    /// Jobs that returned a value.
+    pub finished: u64,
+    /// Jobs that ended in an error.
+    pub failed: u64,
+    /// Jobs cancelled.
+    pub cancelled: u64,
+    /// Completions that arrived for an op the host no longer knows.
+    pub late_ignored: u64,
+}
+
+/// How [`CheckHost::stop`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stopped {
+    /// The thread ended within [`STOP_WITHIN`] and was joined.
+    Joined,
+    /// The thread was already stopped (a second call).
+    Already,
+    /// The thread did not end in time (a native call that does not return);
+    /// it is left to end on its own.
+    TimedOut,
+}
+
+/// Why the check thread could not start.
+#[derive(Debug, thiserror::Error)]
+#[error("cannot start the check thread: {0}")]
+pub struct StartError(#[from] std::io::Error);
+
+enum Msg {
+    Job(Job),
+    Completion { op: OpId, result: OpResult },
+    Cancel(JobId),
+    Stats(mpsc::SyncSender<CheckStats>),
+    Stop,
+}
+
+/// The engine's handle on the check thread. `Send + Sync`: it holds no Lua
+/// value, only the queue.
+pub struct CheckHost {
+    tx: Mutex<Sender<Msg>>,
+    queued: Arc<AtomicUsize>,
+    stopping: Arc<AtomicBool>,
+    limit: usize,
+    thread: Mutex<Option<(JoinHandle<()>, Receiver<()>)>>,
+}
+
+impl fmt::Debug for CheckHost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CheckHost")
+            .field("queued", &self.queued.load(Ordering::Relaxed))
+            .field("stopping", &self.stopping.load(Ordering::Relaxed))
+            .field("limit", &self.limit)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CheckHost {
+    /// Starts the check thread. `setup` runs on it first; a setup error is
+    /// logged and the thread serves anyway (jobs then fail on their own).
+    /// Returns at once: nothing here waits on the Lua thread.
+    ///
+    /// # Errors
+    ///
+    /// The OS refused the thread.
+    pub fn start(
+        limits: Limits,
+        runner: Arc<dyn OpRunner>,
+        setup: Setup,
+    ) -> Result<Self, StartError> {
+        let (tx, rx) = mpsc::channel::<Msg>();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let stopping = Arc::new(AtomicBool::new(false));
+        let (exit_tx, exit_rx) = mpsc::channel::<()>();
+        let self_tx = tx.clone();
+        let thread_queued = Arc::clone(&queued);
+        let thread_stopping = Arc::clone(&stopping);
+        let join = std::thread::Builder::new()
+            .name("lua-check".into())
+            .spawn(move || {
+                // Made here: it holds Lua values, which never cross a thread.
+                let state = Scheduler {
+                    limits,
+                    runner,
+                    self_tx,
+                    queued: thread_queued,
+                    stopping: thread_stopping,
+                    jobs: HashMap::new(),
+                    pending: HashMap::new(),
+                    next_op: 1,
+                    stats: CheckStats::default(),
+                };
+                state.run(&rx, setup);
+                let _ = exit_tx.send(());
+            })?;
+        Ok(Self {
+            tx: Mutex::new(tx),
+            queued,
+            stopping,
+            limit: limits.check_queue,
+            thread: Mutex::new(Some((join, exit_rx))),
+        })
+    }
+
+    fn send(&self, msg: Msg) -> Result<(), Msg> {
+        self.tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .send(msg)
+            .map_err(|e| e.0)
+    }
+
+    /// Queues `job`. Its `done` is called exactly once: with the result, or
+    /// at once with the refusal when the state is stopping or
+    /// [`Limits::check_queue`] jobs already wait (also returned here).
+    ///
+    /// # Errors
+    ///
+    /// [`JobError::Unavailable`] when refused.
+    pub fn submit(&self, job: Job) -> Result<(), JobError> {
+        let refuse = |job: Job, why: &str| {
+            let error = JobError::Unavailable(why.to_owned());
+            (job.done)(Err(error.clone()));
+            Err(error)
+        };
+        if self.stopping.load(Ordering::Acquire) {
+            return refuse(job, "the check state is stopping");
+        }
+        if self.queued.fetch_add(1, Ordering::AcqRel) >= self.limit {
+            self.queued.fetch_sub(1, Ordering::AcqRel);
+            return refuse(job, "the check queue is full");
+        }
+        match self.send(Msg::Job(job)) {
+            Err(Msg::Job(job)) => {
+                self.queued.fetch_sub(1, Ordering::AcqRel);
+                refuse(job, "the check thread has ended")
+            }
+            Ok(()) | Err(_) => Ok(()),
+        }
+    }
+
+    /// Cancels `job`: its coroutine is dropped, its operations are cancelled
+    /// ([`OpRunner::cancel`]), its `done` gets [`JobError::Cancelled`], and a
+    /// completion that comes later is ignored. Unknown or finished jobs are
+    /// ignored.
+    pub fn cancel(&self, job: JobId) {
+        let _ = self.send(Msg::Cancel(job));
+    }
+
+    /// The counters, asked of the thread; `None` once it has ended or when it
+    /// does not answer within [`STOP_WITHIN`].
+    #[must_use]
+    pub fn stats(&self) -> Option<CheckStats> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Msg::Stats(tx)).ok()?;
+        rx.recv_timeout(STOP_WITHIN).ok()
+    }
+
+    /// Stops the thread: jobs in flight are cancelled (their `done` gets
+    /// [`ErrorKind::Stopped`]), jobs still queued are refused, and the thread
+    /// is joined within [`STOP_WITHIN`]. Safe to call more than once.
+    pub fn stop(&self) -> Stopped {
+        self.stopping.store(true, Ordering::Release);
+        let _ = self.send(Msg::Stop);
+        let Some((join, exited)) = self
+            .thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        else {
+            return Stopped::Already;
+        };
+        match exited.recv_timeout(STOP_WITHIN) {
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => {
+                let _ = join.join();
+                Stopped::Joined
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                tracing::warn!("the check thread did not stop within 1 s");
+                Stopped::TimedOut
+            }
+        }
+    }
+}
+
+impl Drop for CheckHost {
+    fn drop(&mut self) {
+        // Never join here: a drop may run on an async worker.
+        self.stopping.store(true, Ordering::Release);
+        let _ = self.send(Msg::Stop);
+    }
+}
+
+struct Running {
+    thread: Thread,
+    done: Option<crate::ops::JobDoneFn>,
+    script: String,
+    op: Option<OpId>,
+}
+
+struct Scheduler {
+    limits: Limits,
+    runner: Arc<dyn OpRunner>,
+    self_tx: Sender<Msg>,
+    queued: Arc<AtomicUsize>,
+    stopping: Arc<AtomicBool>,
+    jobs: HashMap<JobId, Running>,
+    pending: HashMap<OpId, JobId>,
+    next_op: u64,
+    stats: CheckStats,
+}
+
+impl Scheduler {
+    fn run(mut self, rx: &Receiver<Msg>, setup: Setup) {
+        let lua = Lua::new();
+        if let Err(e) = lua.set_memory_limit(self.limits.memory) {
+            tracing::warn!(error = %e, "the check state has no memory limit");
+        }
+        if let Err(e) = setup(&lua) {
+            tracing::error!(error = %e, "setting up the check state failed");
+        }
+        // bn-3vtc: (re)loading scripts into this state arrives as a message here.
+        while let Ok(msg) = rx.recv() {
+            if self.stopping.load(Ordering::Acquire) || matches!(msg, Msg::Stop) {
+                if let Msg::Job(job) = msg {
+                    self.refuse_queued(job);
+                }
+                break;
+            }
+            self.handle(&lua, msg);
+        }
+        self.stop_all(rx);
+    }
+
+    fn handle(&mut self, lua: &Lua, msg: Msg) {
+        match msg {
+            Msg::Job(job) => {
+                self.queued.fetch_sub(1, Ordering::AcqRel);
+                self.begin(lua, job);
+            }
+            Msg::Completion { op, result } => {
+                let Some(job) = self.pending.remove(&op) else {
+                    self.stats.late_ignored += 1;
+                    tracing::trace!(%op, "late completion ignored");
+                    return;
+                };
+                let resumed = self.jobs.get_mut(&job).map(|r| {
+                    r.op = None;
+                    r.thread.clone()
+                });
+                if let Some(thread) = resumed {
+                    let arg = lua.create_userdata(OpOutcome(Some(result)));
+                    match arg {
+                        Ok(arg) => self.step(lua, job, &thread, Value::UserData(arg)),
+                        Err(e) => self.fail(job, &e),
+                    }
+                }
+            }
+            Msg::Cancel(job) => {
+                if let Some(mut running) = self.end(job) {
+                    self.stats.cancelled += 1;
+                    if let Some(done) = running.done.take() {
+                        done(Err(JobError::Cancelled));
+                    }
+                }
+            }
+            Msg::Stats(reply) => {
+                let mut stats = self.stats;
+                stats.jobs = self.jobs.len();
+                stats.waiting = self.pending.len();
+                let _ = reply.try_send(stats);
+            }
+            Msg::Stop => {}
+        }
+    }
+
+    fn begin(&mut self, lua: &Lua, job: Job) {
+        let Job {
+            id,
+            kind,
+            caller,
+            done,
+        } = job;
+        if self.jobs.contains_key(&id) {
+            done(Err(JobError::Unavailable(format!(
+                "job {id} is already running"
+            ))));
+            return;
+        }
+        let script = caller.script.unwrap_or_else(|| EVAL_NAME.to_owned());
+        let body = match resolve(lua, &kind) {
+            Ok(body) => body,
+            Err(Resolve::Lua(e)) => {
+                self.stats.failed += 1;
+                done(Err(JobError::Script(script_error(&script, &e))));
+                return;
+            }
+            Err(Resolve::Unavailable(why)) => {
+                done(Err(JobError::Unavailable(why)));
+                return;
+            }
+        };
+        let thread = match lua.create_thread(body) {
+            Ok(thread) => thread,
+            Err(e) => {
+                self.stats.failed += 1;
+                done(Err(JobError::Script(script_error(&script, &e))));
+                return;
+            }
+        };
+        self.jobs.insert(
+            id,
+            Running {
+                thread: thread.clone(),
+                done: Some(done),
+                script,
+                op: None,
+            },
+        );
+        self.step(lua, id, &thread, Value::Nil);
+    }
+
+    /// Resumes `thread` with `arg` and handles what it does next: wait on an
+    /// operation, finish, or fail.
+    fn step(&mut self, lua: &Lua, job: JobId, thread: &Thread, arg: Value) {
+        // bn-3tp9: reset the per-resume instruction budget here (`budget`).
+        let resumed = thread.resume::<MultiValue>(arg);
+        match (resumed, thread.status()) {
+            (Ok(values), ThreadStatus::Resumable) => {
+                let request = values.front().and_then(|v| match v {
+                    Value::UserData(ud) => ud.take::<OpYield>().ok(),
+                    _ => None,
+                });
+                match request {
+                    Some(OpYield(request)) => self.park(job, request),
+                    None => self.fail(
+                        job,
+                        &mlua::Error::runtime(
+                            "a job yielded a value that is not an operation (coroutine.yield at a job's top level)",
+                        ),
+                    ),
+                }
+            }
+            (Ok(values), _) => {
+                let value = values.into_iter().next().unwrap_or(Value::Nil);
+                match lua.from_value::<serde_json::Value>(value) {
+                    Ok(json) => self.finish(job, Ok(json)),
+                    Err(e) => {
+                        let script = self.jobs.get(&job).map(|r| r.script.clone());
+                        let error = ScriptError::new(
+                            script.unwrap_or_default(),
+                            ErrorKind::BadResult,
+                            format!("the job's result is not JSON: {e}"),
+                        );
+                        self.finish(job, Err(JobError::Script(error)));
+                    }
+                }
+            }
+            (Err(e), _) => self.fail(job, &e),
+        }
+    }
+
+    fn park(&mut self, job: JobId, request: OpRequest) {
+        let op = OpId(self.next_op);
+        self.next_op += 1;
+        if let Some(running) = self.jobs.get_mut(&job) {
+            running.op = Some(op);
+        }
+        self.pending.insert(op, job);
+        self.stats.ops_started += 1;
+        let tx = self.self_tx.clone();
+        self.runner.start(
+            job,
+            op,
+            request,
+            Box::new(move |result| {
+                let _ = tx.send(Msg::Completion { op, result });
+            }),
+        );
+    }
+
+    fn fail(&mut self, job: JobId, error: &mlua::Error) {
+        let script = self.jobs.get(&job).map(|r| r.script.clone());
+        let error = script_error(&script.unwrap_or_default(), error);
+        self.finish(job, Err(JobError::Script(error)));
+    }
+
+    fn finish(&mut self, job: JobId, result: crate::ops::JobResult) {
+        if let Some(mut running) = self.end(job) {
+            if result.is_ok() {
+                self.stats.finished += 1;
+            } else {
+                self.stats.failed += 1;
+            }
+            if let Some(done) = running.done.take() {
+                done(result);
+            }
+        }
+    }
+
+    /// Forgets `job`: its coroutine is dropped, its op is no longer awaited,
+    /// and the runner releases (or cancels) its region.
+    fn end(&mut self, job: JobId) -> Option<Running> {
+        let running = self.jobs.remove(&job)?;
+        if let Some(op) = running.op {
+            self.pending.remove(&op);
+        }
+        self.runner.cancel(job);
+        Some(running)
+    }
+
+    fn refuse_queued(&self, job: Job) {
+        self.queued.fetch_sub(1, Ordering::AcqRel);
+        (job.done)(Err(JobError::Unavailable(
+            "the check state is stopping".to_owned(),
+        )));
+    }
+
+    fn stop_all(&mut self, rx: &Receiver<Msg>) {
+        let ids: Vec<JobId> = self.jobs.keys().copied().collect();
+        for id in ids {
+            if let Some(mut running) = self.end(id) {
+                let error = ScriptError::new(
+                    running.script.clone(),
+                    ErrorKind::Stopped,
+                    "the check state stopped",
+                );
+                if let Some(done) = running.done.take() {
+                    done(Err(JobError::Script(error)));
+                }
+            }
+        }
+        while let Ok(msg) = rx.try_recv() {
+            if let Msg::Job(job) = msg {
+                self.refuse_queued(job);
+            }
+        }
+    }
+}
+
+enum Resolve {
+    Lua(mlua::Error),
+    Unavailable(String),
+}
+
+/// The function a job's coroutine runs.
+fn resolve(lua: &Lua, kind: &JobKind) -> Result<Function, Resolve> {
+    match kind {
+        JobKind::Eval { chunk } => lua
+            .load(chunk.as_str())
+            .set_name(format!("={EVAL_NAME}"))
+            .into_function()
+            .map_err(Resolve::Lua),
+        // bn-6keo: `JobKind::Command`, the function `t.command` registered.
+        // bn-3j1u: `JobKind::RunFile`, the file's chunk with its arguments.
+        other => Err(Resolve::Unavailable(format!(
+            "this kind of job is not available yet: {other:?}"
+        ))),
+    }
+}
+
+/// A [`ScriptError`] of `script` from a Lua error: the kind from the error,
+/// the line and message from Lua's `name:line: message` text.
+#[must_use]
+pub fn script_error(script: &str, error: &mlua::Error) -> ScriptError {
+    let (kind, text) = match error {
+        mlua::Error::SyntaxError { message, .. } => (ErrorKind::Syntax, message.clone()),
+        mlua::Error::MemoryError(message) => (ErrorKind::MemoryLimit, message.clone()),
+        mlua::Error::RuntimeError(message) => (ErrorKind::Runtime, message.clone()),
+        mlua::Error::CallbackError { cause, .. } => return script_error(script, cause),
+        other => (ErrorKind::Runtime, other.to_string()),
+    };
+    let first = text.split("\nstack traceback:").next().unwrap_or("");
+    match split_position(first) {
+        Some((line, message)) => ScriptError::new(script, kind, message).at_line(line),
+        None => ScriptError::new(script, kind, first),
+    }
+}
+
+/// `("eval:3: boom")` gives `(3, "boom")`: the first `:<digits>: ` in the
+/// text, as Lua writes a position.
+fn split_position(text: &str) -> Option<(u32, &str)> {
+    let mut rest = text;
+    let mut offset = 0;
+    while let Some(i) = rest.find(':') {
+        let after = &rest[i + 1..];
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 && after[digits..].starts_with(": ") {
+            let line = after[..digits].parse().ok()?;
+            return Some((line, &text[offset + i + 1 + digits + 2..]));
+        }
+        offset += i + 1;
+        rest = after;
+    }
+    None
+}
+
+/// The value a yielding call yields: the request, taken by the host.
+struct OpYield(OpRequest);
+
+impl UserData for OpYield {}
+
+/// The value the host resumes a parked coroutine with.
+struct OpOutcome(Option<OpResult>);
+
+impl UserData for OpOutcome {}
+
+const WRAPPER: &str = r"
+local make, finish, message = ...
+local isyieldable, yield = coroutine.isyieldable, coroutine.yield
+return function(...)
+  if not isyieldable() then error(message, 2) end
+  local ok, value = finish(yield(make(...)))
+  if not ok then error(value, 2) end
+  return value
+end
+";
+
+/// Makes the Lua function `api` (`"t.http.send"`) of the check state.
+///
+/// A call turns its arguments into an [`OpRequest`] with `make`, yields it to the
+/// host, and turns the outcome back into a Lua value with `finish`. An
+/// [`OpError`] is raised as a table (see the module doc). Called outside a
+/// coroutine it raises [`crate::error::OUTSIDE_COROUTINE`] for `api`.
+///
+/// # Errors
+///
+/// A Lua error while making the function (out of memory).
+pub fn yielding<M, F>(lua: &Lua, api: &str, make: M, finish: F) -> mlua::Result<Function>
+where
+    M: Fn(&Lua, MultiValue) -> mlua::Result<OpRequest> + 'static,
+    F: Fn(&Lua, OpValue) -> mlua::Result<Value> + 'static,
+{
+    let make = lua.create_function(move |lua, args: MultiValue| {
+        lua.create_userdata(OpYield(make(lua, args)?))
+    })?;
+    let finish = lua.create_function(move |lua, outcome: AnyUserData| {
+        let OpOutcome(result) = outcome.take::<OpOutcome>()?;
+        match result {
+            Some(Ok(value)) => Ok((true, finish(lua, value)?)),
+            Some(Err(error)) => Ok((false, Value::Table(error_table(lua, &error)?))),
+            None => Err(mlua::Error::runtime(
+                "the operation's outcome was already read",
+            )),
+        }
+    })?;
+    lua.load(WRAPPER)
+        .set_name(format!("={api}"))
+        .call((make, finish, outside_coroutine(api)))
+}
+
+/// The table an [`OpError`] is raised as: `code`, `reason`, `message`,
+/// `fix` (nil when none), and a `__tostring` that gives the message.
+///
+/// # Errors
+///
+/// A Lua error while making the table (out of memory).
+pub fn error_table(lua: &Lua, error: &OpError) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    table.set("code", error.code)?;
+    table.set("reason", error.reason.as_str())?;
+    table.set("message", error.message.as_str())?;
+    table.set("fix", error.fix.as_deref())?;
+    let meta = lua.create_table()?;
+    meta.set(
+        "__tostring",
+        lua.create_function(|_, t: Table| t.get::<String>("message"))?,
+    )?;
+    table.set_metatable(Some(meta))?;
+    Ok(table)
+}
+
+#[cfg(test)]
+mod tests;
