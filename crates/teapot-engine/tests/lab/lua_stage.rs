@@ -200,6 +200,9 @@ pub const EVENTS_IP: &str = "192.0.2.30";
 pub const THIRD_IP: &str = "198.51.100.9";
 
 const MAX_STEPS: u64 = 5_000_000;
+/// Trace events kept: far above what any run here pushes, because the count
+/// grows with wall time while a real Lua thread works.
+const TRACE: usize = 1_000_000;
 
 pub const OK: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
 pub const STAGED: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 6\r\n\r\nstaged";
@@ -478,75 +481,79 @@ where
     let lab_gate = Arc::clone(&gate);
     let lab_allocator = allocator.clone();
     let lab_bus = bus.clone();
-    let lab =
-        Lab::new("lua-stage")
-            .workers(2)
-            .max_steps(MAX_STEPS)
-            .run(seed, move |cx| async move {
-                let net = lab_net;
-                let peers = net.start(&cx).expect("peers");
-                let main = net.listen(addr(PROXY));
-                let mut ctx = ConnContext {
-                    capture,
-                    bus: lab_bus,
-                    minter: Arc::new(MinterSlot::default()),
-                    relay: RelayTimeouts {
-                        upstream_response: Duration::from_secs(11),
-                        upstream_idle: Duration::from_secs(13),
-                        capture_give_up: Duration::from_secs(30),
+    let lab = Lab::new("lua-stage")
+        .workers(2)
+        .max_steps(MAX_STEPS)
+        // Lua work runs on a real thread here, so how many times the lab
+        // polls while it waits depends on wall time: a slow machine
+        // pushes more trace events than the default buffer holds (CI
+        // failed at 4,389 of 4,096; bn-szv6).
+        .trace_capacity(TRACE)
+        .run(seed, move |cx| async move {
+            let net = lab_net;
+            let peers = net.start(&cx).expect("peers");
+            let main = net.listen(addr(PROXY));
+            let mut ctx = ConnContext {
+                capture,
+                bus: lab_bus,
+                minter: Arc::new(MinterSlot::default()),
+                relay: RelayTimeouts {
+                    upstream_response: Duration::from_secs(11),
+                    upstream_idle: Duration::from_secs(13),
+                    capture_give_up: Duration::from_secs(30),
+                },
+                allocator: lab_allocator,
+                stop: Some(stop),
+                ..ConnContext::new(
+                    LabClock::default().shared(),
+                    Arc::new(resolver),
+                    Arc::new(net.clone()),
+                    ConnSettings {
+                        upstream_timeout: Duration::from_secs(9),
+                        ..ConnSettings::new(Duration::from_secs(5), Duration::from_secs(120))
                     },
-                    allocator: lab_allocator,
-                    stop: Some(stop),
-                    ..ConnContext::new(
-                        LabClock::default().shared(),
-                        Arc::new(resolver),
-                        Arc::new(net.clone()),
-                        ConnSettings {
-                            upstream_timeout: Duration::from_secs(9),
-                            ..ConnSettings::new(Duration::from_secs(5), Duration::from_secs(120))
-                        },
+                )
+            }
+            .with_relay(RelayParts::new(Arc::clone(&lab_gate), vec![addr(PROXY)]));
+            ctx.streaming.stages = installed_stages;
+            if let Some(limits) = limits {
+                ctx.streaming.limits = limits;
+            }
+            let ctx = Arc::new(ctx);
+            let shutdown = Arc::new(ShutdownController::new());
+            let mut rx = shutdown.subscribe();
+            let serve_ctx = Arc::clone(&ctx);
+            let mut serve = cx
+                .spawn(move |scx| async move {
+                    name_task(&scx, "serve");
+                    let config = ServeConfig {
+                        max_connections: 128,
+                        shutdown_grace: Duration::from_secs(1),
+                        regions: RegionMode::Shared,
+                    };
+                    let stats = Arc::new(ListenerStats::default());
+                    let stop = async move { rx.wait().await };
+                    listener::serve(
+                        &scx,
+                        main,
+                        Arc::new(Dispatcher),
+                        serve_ctx,
+                        config,
+                        stats,
+                        stop,
                     )
-                }
-                .with_relay(RelayParts::new(Arc::clone(&lab_gate), vec![addr(PROXY)]));
-                ctx.streaming.stages = installed_stages;
-                if let Some(limits) = limits {
-                    ctx.streaming.limits = limits;
-                }
-                let ctx = Arc::new(ctx);
-                let shutdown = Arc::new(ShutdownController::new());
-                let mut rx = shutdown.subscribe();
-                let serve_ctx = Arc::clone(&ctx);
-                let mut serve = cx
-                    .spawn(move |scx| async move {
-                        name_task(&scx, "serve");
-                        let config = ServeConfig {
-                            max_connections: 128,
-                            shutdown_grace: Duration::from_secs(1),
-                            regions: RegionMode::Shared,
-                        };
-                        let stats = Arc::new(ListenerStats::default());
-                        let stop = async move { rx.wait().await };
-                        listener::serve(
-                            &scx,
-                            main,
-                            Arc::new(Dispatcher),
-                            serve_ctx,
-                            config,
-                            stats,
-                            stop,
-                        )
-                        .await
-                    })
-                    .expect("spawn serve");
-                let out = scenario(cx.clone(), net.clone()).await;
-                sleep(cx.now(), Duration::from_millis(50)).await;
-                shutdown.shutdown();
-                let report = serve.join(&cx).await.expect("serve task").expect("serve");
-                assert!(report.quiescent, "{report:?}");
-                drop(ctx);
-                peers.stop(&cx).await;
-                out
-            });
+                    .await
+                })
+                .expect("spawn serve");
+            let out = scenario(cx.clone(), net.clone()).await;
+            sleep(cx.now(), Duration::from_millis(50)).await;
+            shutdown.shutdown();
+            let report = serve.join(&cx).await.expect("serve task").expect("serve");
+            assert!(report.quiescent, "{report:?}");
+            drop(ctx);
+            peers.stop(&cx).await;
+            out
+        });
     let out = lab.output;
     let ledger = hallpass::load(&pass)
         .ok()
