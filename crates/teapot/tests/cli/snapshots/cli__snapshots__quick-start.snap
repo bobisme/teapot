@@ -60,6 +60,7 @@ Commands:
   teapot intercept rules list    List the intercept rules
   teapot intercept rules remove  Delete an intercept rule
   teapot intercept status        Is intercepting on
+  teapot lua eval                Run a Lua chunk once in the running engine and print what it returns
   teapot pass attach             Attach a hallpass pass to this project
   teapot pass check              Ask whether the pass would allow a destination
   teapot pass detach             Detach the pass from this project

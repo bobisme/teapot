@@ -439,6 +439,10 @@ const STRUCTURAL_ONLY: &[(&str, &str)] = &[
     // bn-2wv9: scripts new.
     // bn-1s43: scripts trust|untrust.
     // bn-hnd4: lua eval.
+    (
+        "lua.eval",
+        "needs a running engine; lua_eval.rs runs it against one",
+    ),
     // bn-1wd5: scope suggest.
     // bn-6keo: script commands.
 ];
@@ -1021,6 +1025,10 @@ const NOT_RUN: &[(&str, &str)] = &[
     // bn-2wv9: scripts new.
     // bn-1s43: scripts trust|untrust.
     // bn-hnd4: lua eval.
+    (
+        "lua.eval",
+        "needs a running engine (lua_eval.rs runs its examples against one)",
+    ),
     // bn-1wd5: scope suggest.
     // bn-6keo: script commands.
 ];
@@ -1349,6 +1357,7 @@ const SHOWS_CAPTURED: &[&str] = &[
     // bn-2wv9: scripts new.
     // bn-1s43: scripts trust|untrust.
     // bn-hnd4: lua eval.
+    "lua.eval",
     // bn-1wd5: scope suggest.
     "scope.suggest",
     // bn-6keo: script commands.
@@ -1595,6 +1604,10 @@ const ESCAPE_TESTED_IN: &[(&str, &str)] = &[
     // bn-2wv9: scripts new.
     // bn-1s43: scripts trust|untrust.
     // bn-hnd4: lua eval.
+    (
+        "lua.eval",
+        "lua_eval.rs: a_hostile_result_is_escaped_in_text",
+    ),
     // bn-1wd5: scope suggest.
     (
         "scope.suggest",

@@ -160,6 +160,7 @@ pub const ALL: &[Describe] = &[
     CommandInfo::of::<scripts_trust::ScriptsUntrust>,
     CommandInfo::of::<scripts_trust::ScriptsApprovals>,
     // bn-hnd4: lua eval.
+    CommandInfo::of::<lua_eval::LuaEval>,
     // bn-1wd5: scope suggest.
     CommandInfo::of::<scope_suggest::ScopeSuggest>,
     // bn-6keo: script commands (Lua-defined commands are not here: they live in the engine).

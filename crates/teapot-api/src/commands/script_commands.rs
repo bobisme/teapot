@@ -274,6 +274,7 @@ impl ScriptCommand {
                 required: a.required,
                 default: switch.then_some(Value::Bool(false)),
                 secret: false,
+                digest: false,
                 position: (a.positional && !switch).then(|| {
                     position += 1;
                     position - 1

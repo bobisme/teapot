@@ -297,6 +297,7 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     Registry::register::<teapot_api::commands::scripts_trust::ScriptsUntrust>,
     Registry::register::<teapot_api::commands::scripts_trust::ScriptsApprovals>,
     // bn-hnd4: lua eval.
+    Registry::register::<teapot_api::commands::lua_eval::LuaEval>,
     // bn-1wd5: scope suggest.
     Registry::register::<teapot_api::commands::scope_suggest::ScopeSuggest>,
     // bn-6keo: script commands.

@@ -474,6 +474,10 @@ pub const TOPICS: &[Topic] = &[
                 "teapot commands list",
             ),
             // bn-hnd4: lua eval.
+            step(
+                "Try one line against the running engine (level 2: --yes off a terminal; refused while the policy is locked)",
+                "teapot lua eval 'return 1 + 1' --yes",
+            ),
         ],
     },
     Topic {

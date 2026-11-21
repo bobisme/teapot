@@ -103,6 +103,10 @@ fn read_inputs(command: &str, args: &mut serde_json::Value) -> Result<(), Comman
     ) {
         teapot_api::commands::decode::resolve_input(args, &mut std::io::stdin().lock())?;
     }
+    // bn-hnd4: `lua eval -` reads the chunk from standard input.
+    if command == teapot_api::commands::lua_eval::NAME {
+        teapot_api::commands::lua_eval::resolve_input(args, &mut std::io::stdin().lock())?;
+    }
     // bn-2bn: `intercept queue resume --request FILE|-` and `--body -`, read
     // in the caller's directory.
     if command == teapot_api::commands::intercept::QUEUE_RESUME {

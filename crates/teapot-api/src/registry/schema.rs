@@ -7,12 +7,17 @@
 //! name and hint, help) is in [`ArgSpec`], so this crate does not depend on
 //! clap.
 
+use std::fmt::Write as _;
+
 use schemars::generate::SchemaSettings;
 use schemars::{JsonSchema, Schema};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use sha2::{Digest as _, Sha256};
 
-use super::command::{ArgHint, Command, CommandSpec, SECRET_MARK, Streaming, ValueHint};
+use super::command::{
+    ArgHint, Command, CommandSpec, DIGEST_MARK, SECRET_MARK, Streaming, ValueHint,
+};
 use super::envelope::Advice;
 use super::error::{ErrorBody, RegistryError, is_kebab};
 
@@ -47,6 +52,8 @@ pub enum ValueType {
 /// One argument, derived from the argument struct and the command's
 /// [`ArgHint`]s.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+// Four flags (secret, digest, required, trailing) describe one argument; a state enum would only hide them.
+#[allow(clippy::struct_excessive_bools)]
 #[non_exhaustive]
 pub struct ArgSpec {
     /// The field name, as it appears in the JSON arguments.
@@ -68,6 +75,10 @@ pub struct ArgSpec {
     /// Declared [`Secret`](super::Secret): never logged, recorded in the audit
     /// log as a reference.
     pub secret: bool,
+    /// Declared [`Digested`](super::Digested): the audit reference also holds
+    /// the SHA-256 and length of the text.
+    #[serde(skip)]
+    pub digest: bool,
     /// Position among the positional arguments (0 first), `None` for flags.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<usize>,
@@ -253,8 +264,25 @@ impl CommandInfo {
             for (key, value) in map {
                 match self.arg(key) {
                     Some(arg) if arg.secret => {
-                        if !value.is_null() {
-                            out.insert(key.clone(), json!({ "secret": key }));
+                        match value {
+                            Value::Null => {}
+                            // bn-hnd4: which text, never the text.
+                            Value::String(text) if arg.digest => {
+                                let sum: String = Sha256::digest(text.as_bytes()).iter().fold(
+                                    String::new(),
+                                    |mut hex, b| {
+                                        let _ = write!(hex, "{b:02x}");
+                                        hex
+                                    },
+                                );
+                                out.insert(
+                                    key.clone(),
+                                    json!({ "secret": key, "sha256": sum, "length": text.len() }),
+                                );
+                            }
+                            _ => {
+                                out.insert(key.clone(), json!({ "secret": key }));
+                            }
                         }
                     }
                     Some(_) => {
@@ -484,7 +512,8 @@ fn derive_one(
     in_required: bool,
 ) -> Result<ArgSpec, RegistryError> {
     let unsupported = || RegistryError::UnsupportedArgument(command, field.to_owned());
-    let secret = has_mark(schema);
+    let secret = has_mark(schema, SECRET_MARK);
+    let digest = has_mark(schema, DIGEST_MARK);
     let help = schema
         .get("description")
         .and_then(Value::as_str)
@@ -524,6 +553,7 @@ fn derive_one(
         required,
         default,
         secret,
+        digest,
         position: None,
         trailing: false,
         short: None,
@@ -531,16 +561,16 @@ fn derive_one(
     })
 }
 
-fn has_mark(schema: &Value) -> bool {
+fn has_mark(schema: &Value, mark: &str) -> bool {
     match schema {
         Value::Object(map) => {
-            map.get(SECRET_MARK) == Some(&Value::Bool(true))
+            map.get(mark) == Some(&Value::Bool(true))
                 || ["anyOf", "oneOf", "allOf"].iter().any(|k| {
                     map.get(*k)
                         .and_then(Value::as_array)
-                        .is_some_and(|v| v.iter().any(has_mark))
+                        .is_some_and(|v| v.iter().any(|s| has_mark(s, mark)))
                 })
-                || map.get("items").is_some_and(has_mark)
+                || map.get("items").is_some_and(|s| has_mark(s, mark))
         }
         _ => false,
     }
