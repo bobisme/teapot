@@ -7,7 +7,7 @@
 //! | File | What | Bone |
 //! |---|---|---|
 //! | `router.rs` | the `/app/` route group with path parameters | bn-11nm |
-//! | `state.rs` | per-run state, the counters and `/app/__reset` | bn-11nm |
+//! | `state.rs` | per-run state, the counters and the reset behind `POST /app/_reset` | bn-11nm |
 //! | `auth.rs` | login, logout, the authenticated area, rotating CSRF tokens | bn-3gfk |
 //! | `spa.rs` | the single-page section whose API only a browser crawl reaches | bn-1lww |
 //! | `planted.rs` | the IDOR, checkout with a rotating token, act-then-drop, the challenge page | bn-3qy7 |
