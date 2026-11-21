@@ -955,7 +955,7 @@ pub fn handle(call: &Call, req: &Request, body: &[u8]) -> Out {
         "account" => authed_page(call, req, "Account", |u, _| {
             let name = state::with(|s| s.auth.name(u.name));
             format!(
-                "<h1>Account</h1>\n<p>Welcome, {}. Role: {}.</p>\n<ul>\n<li><a href=\"/app/account/settings\">Settings</a></li>\n<li><a href=\"/app/messages\">Messages</a></li>\n<li><a href=\"/app/profile\">Edit profile</a></li>\n<li><a href=\"/app/api/me\">Who am I (API)</a></li>\n<li><a href=\"/app/account/delete\">Delete my account</a></li>\n</ul>",
+                "<h1>Account</h1>\n<p>Welcome, {}. Role: {}.</p>\n<ul>\n<li><a href=\"/app/account/settings\">Settings</a></li>\n<li><a href=\"/app/messages\">Messages</a></li>\n<li><a href=\"/app/profile\">Edit profile</a></li>\n<li><a href=\"/app/api/me\">Who am I (API)</a></li>\n<li><a href=\"/app/spa\">Single-page app</a></li>\n<li><a href=\"/app/account/delete\">Delete my account</a></li>\n</ul>",
                 esc(&name),
                 esc(u.role)
             )

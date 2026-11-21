@@ -62,6 +62,7 @@ mod session_stage;
 mod setup_page;
 mod stop;
 mod streaming;
+mod testbed_spa;
 mod upstream_proxy;
 mod websocket;
 mod window;
