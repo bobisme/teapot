@@ -1,0 +1,60 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Run a Lua file once in the running engine and print what it returns
+
+Usage: teapot scripts run [OPTIONS] <FILE> [ARGS]...
+
+Arguments:
+  <FILE>     The Lua file. A file in `.teapot/scripts/` must have an approved
+             digest; a file in `~/.config/teapot/scripts/` runs; a file anywhere
+             else must be yours, and is refused while the policy is locked. An
+             engine takes an absolute path (the CLI makes it absolute).
+  [ARGS]...  Arguments for the file, which sees them as `...`. Put `--` before
+             any that starts with a dash.
+
+Options:
+  -h, --help  Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Runs the file once, as a job in the engine's check state (the one script commands and `lua eval` run in), with `t` available through `require("teapot")` and the arguments as `...`. The job may wait on `t.http.send`, `t.flows` and the like; what it sends is originated traffic and meets the scope, the pass and the ceiling like any other, tagged `script:<name>`. The file's return value is the result; an error in it is an error here with its file and line, and exit 1. A file in the project's scripts directory must be approved first (`scripts trust`); a file outside the script directories must belong to you, and is refused while the policy is locked (the file would run unreviewed). Ctrl-C, or a closed connection, cancels the job. The run is recorded in the audit log. Needs a running engine.
+
+Examples:
+  # Run a file
+  teapot scripts run ./probe.lua
+
+  # Give it arguments
+  teapot scripts run ./probe.lua -- https://app.example.test/health
+
+  # As JSON for an agent
+  teapot scripts run ./probe.lua --json
+
+Agent workflow:
+  # See what is loaded
+  teapot scripts list
+
+  # Run it
+  teapot scripts run ./probe.lua --json
+  {"run":{"file":"/work/probe.lua","result":{"status":200}},"advice":[...]}
+
+  # Look at what it sent
+  teapot flows list --limit 20
+
+Changes state; needs a running engine.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

@@ -1,0 +1,96 @@
+---
+source: crates/teapot/tests/cli/scripts.rs
+expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
+---
+{
+  "advice": [
+    {
+      "level": "info",
+      "message": "no engine is running: these are the files found, none is loaded; start one with `teapot proxy start`",
+      "type": "engine-not-running"
+    },
+    {
+      "command": "teapot proxy start",
+      "level": "info",
+      "message": "teapot proxy start",
+      "type": "next"
+    }
+  ],
+  "scripts": [
+    {
+      "commands": [],
+      "error": null,
+      "error_kind": null,
+      "error_line": null,
+      "file": "<root>/config/teapot/scripts/broken.lua",
+      "generation": null,
+      "hooks": [],
+      "name": "broken",
+      "note": "no engine is running, so nothing is loaded",
+      "overridden_by": null,
+      "previous_running": false,
+      "source": "user",
+      "state": "not-loaded"
+    },
+    {
+      "commands": [],
+      "error": null,
+      "error_kind": null,
+      "error_line": null,
+      "file": "<root>/config/teapot/scripts/tagger.lua",
+      "generation": null,
+      "hooks": [],
+      "name": "tagger",
+      "note": "no engine is running, so nothing is loaded",
+      "overridden_by": null,
+      "previous_running": false,
+      "source": "user",
+      "state": "not-loaded"
+    },
+    {
+      "commands": [],
+      "error": null,
+      "error_kind": null,
+      "error_line": null,
+      "file": "<root>/p/.teapot/scripts/dup.lua",
+      "generation": null,
+      "hooks": [],
+      "name": "dup",
+      "note": "no engine is running; a project script runs only once approved",
+      "overridden_by": null,
+      "previous_running": false,
+      "source": "project",
+      "state": "not-loaded"
+    },
+    {
+      "commands": [],
+      "error": null,
+      "error_kind": null,
+      "error_line": null,
+      "file": "<root>/p/.teapot/scripts/theirs.lua",
+      "generation": null,
+      "hooks": [],
+      "name": "theirs",
+      "note": "no engine is running; a project script runs only once approved",
+      "overridden_by": null,
+      "previous_running": false,
+      "source": "project",
+      "state": "not-loaded"
+    },
+    {
+      "commands": [],
+      "error": null,
+      "error_kind": null,
+      "error_line": null,
+      "file": "<root>/config/teapot/scripts/dup.lua",
+      "generation": null,
+      "hooks": [],
+      "name": "dup",
+      "note": "a script of the same name from project wins",
+      "overridden_by": "project",
+      "previous_running": false,
+      "source": "user",
+      "state": "overridden"
+    }
+  ]
+}

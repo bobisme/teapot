@@ -1,9 +1,609 @@
 //! Handlers of `scripts list`, `scripts reload` and `scripts run` (bn-3j1u).
 //!
-//! `list` runs offline too (files and the approval store; no counters);
-//! `reload` calls `crate::lua::loader`; `run` starts a
-//! `teapot_lua::ops::JobKind::RunFile` job (a project file must be trusted;
-//! a file outside the script directories is allowed for user-owned files
-//! and refused while the policy is locked). Audit rows for reload and run.
+//! `list` runs offline too (files only; no counters): it finds the scripts
+//! with `teapot_lua::loader::discover` and says none is loaded. With an
+//! engine it shows `Lua::scripts()` (what the last load did). `reload` calls
+//! `Lua::reload_scripts`; the directory scan runs on a thread of its own,
+//! not on an async worker. `run` starts a `teapot_lua::ops::JobKind::RunFile`
+//! job (a project file must be trusted; a file outside the script
+//! directories must be the user's own, and is refused while the policy is
+//! locked). Audit rows for reload and run come from the registry's audit
+//! middleware (both are mutating); `list` is read-only and has none.
 //!
 //! Owner: bn-3j1u. Types: `teapot_api::commands::scripts`.
+
+use std::fmt::Write as _;
+use std::fs;
+use std::future::{Future, ready};
+use std::io::Read as _;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
+
+use asupersync::Cx;
+use asupersync::channel::oneshot;
+use teapot_api::commands::scripts::{
+    ReloadResult, RunResult, ScriptRow, ScriptsList, ScriptsListArgs, ScriptsReload,
+    ScriptsReloadArgs, ScriptsRun, ScriptsRunArgs, state,
+};
+use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply};
+use teapot_core::dirs::Env;
+use teapot_lua::error::ScriptError;
+use teapot_lua::loader::{Places, ScriptFile, bundled, discover};
+use teapot_lua::ops::{Caller, Job, JobError, JobId, JobKind, JobResult};
+use teapot_lua::registrations::Registrations;
+use teapot_lua::script::{ScriptId, Source};
+
+use super::Offline;
+use super::projects::{ProjectCtx, located};
+use crate::engine::EngineCtx;
+use crate::lua::loader::{LoadError, ScriptDirs, ScriptEntry, ScriptSet, ScriptStatus, off_worker};
+
+/// The most rows `scripts list` returns; scripts are files in two
+/// directories, and a directory holding more is a mistake worth saying so.
+const MAX_ROWS: usize = 1_000;
+
+// ---- Rows ---------------------------------------------------------------------
+
+/// The place of a script as a word.
+fn place(source: Source) -> String {
+    source.as_str().to_owned()
+}
+
+/// `at:line: message`, or `at: message` when Lua gave no line.
+fn at_line(at: &str, line: Option<u32>, message: &str) -> String {
+    line.map_or_else(
+        || format!("{at}: {message}"),
+        |line| format!("{at}:{line}: {message}"),
+    )
+}
+
+fn located_error(id: &ScriptId, error: &ScriptError) -> String {
+    let at = id
+        .path
+        .as_ref()
+        .map_or_else(|| id.name.clone(), |p| p.display().to_string());
+    at_line(&at, error.line, &error.message)
+}
+
+fn hooks_of(registrations: &Registrations) -> Vec<String> {
+    registrations
+        .hooks
+        .iter()
+        .map(|h| {
+            let mut text = h.event.as_str().to_owned();
+            if let Some(filter) = &h.filter {
+                text.push(' ');
+                text.push_str(filter);
+            }
+            if let Some(line) = h.line {
+                let _ = write!(text, " (line {line})");
+            }
+            text
+        })
+        .collect()
+}
+
+/// A row with nothing but identity; the callers fill in the state.
+fn blank(id: &ScriptId, state: &str, generation: Option<u64>) -> ScriptRow {
+    ScriptRow {
+        name: id.name.clone(),
+        source: place(id.source),
+        state: state.to_owned(),
+        file: id.path.as_ref().map(|p| p.display().to_string()),
+        generation,
+        hooks: Vec::new(),
+        commands: Vec::new(),
+        error: None,
+        error_line: None,
+        error_kind: None,
+        previous_running: false,
+        overridden_by: None,
+        note: None,
+    }
+}
+
+/// One row of what the engine loaded.
+fn engine_row(entry: &ScriptEntry, generation: u64) -> ScriptRow {
+    let mut row = blank(&entry.id, state::RUNNING, Some(generation));
+    row.hooks = hooks_of(&entry.registrations);
+    row.commands = entry
+        .registrations
+        .commands
+        .iter()
+        .map(|c| c.name.clone())
+        .collect();
+    match &entry.status {
+        ScriptStatus::Loaded => {}
+        ScriptStatus::Failed {
+            error,
+            previous_running,
+        } => {
+            // After a failed reload the older revision may run on:
+            // `previous_running` says so; the state is about the file.
+            state::ERROR.clone_into(&mut row.state);
+            row.error = Some(located_error(&entry.id, error));
+            row.error_line = error.line;
+            row.error_kind = Some(error.kind.to_string());
+            row.previous_running = *previous_running;
+            row.note = Some(if *previous_running {
+                "the previous revision is still running".to_owned()
+            } else {
+                "nothing of this script runs".to_owned()
+            });
+        }
+        ScriptStatus::Untrusted => {
+            state::UNTRUSTED.clone_into(&mut row.state);
+            row.note = Some(
+                "its digest is not approved, so nothing of it runs (teapot scripts trust)"
+                    .to_owned(),
+            );
+        }
+        ScriptStatus::Overridden { by } => {
+            state::OVERRIDDEN.clone_into(&mut row.state);
+            row.overridden_by = Some(place(*by));
+            row.note = Some(format!("a script of the same name from {by} runs instead"));
+        }
+    }
+    row
+}
+
+/// The rows of a loaded set, in load order.
+fn rows_of(set: &ScriptSet) -> Vec<ScriptRow> {
+    set.scripts
+        .iter()
+        .take(MAX_ROWS)
+        .map(|e| engine_row(e, set.generation.0))
+        .collect()
+}
+
+/// The rows of the files on disk, for a process with no engine.
+fn offline_rows(dirs: &ScriptDirs) -> Vec<ScriptRow> {
+    let found = discover(&Places {
+        bundled: bundled::ALL,
+        user: dirs.user.clone(),
+        project: dirs.project.clone(),
+    });
+    let mut rows: Vec<ScriptRow> = Vec::new();
+    for file in &found.scripts {
+        let mut row = blank(&file.id, state::NOT_LOADED, None);
+        row.note = Some(
+            if file.id.source.needs_trust() {
+                "no engine is running; a project script runs only once approved"
+            } else {
+                "no engine is running, so nothing is loaded"
+            }
+            .to_owned(),
+        );
+        rows.push(row);
+    }
+    for (id, error) in &found.problems {
+        let mut row = blank(id, state::ERROR, None);
+        row.error = Some(located_error(id, error));
+        row.error_line = error.line;
+        row.error_kind = Some(error.kind.to_string());
+        rows.push(row);
+    }
+    for id in &found.overridden {
+        let by = found
+            .scripts
+            .iter()
+            .find(|f| f.id.name == id.name)
+            .map_or(Source::Project, |f| f.id.source);
+        let mut row = blank(id, state::OVERRIDDEN, None);
+        row.overridden_by = Some(place(by));
+        row.note = Some(format!("a script of the same name from {by} wins"));
+        rows.push(row);
+    }
+    rows.truncate(MAX_ROWS);
+    rows
+}
+
+/// The script directories of an offline process.
+fn offline_dirs(ctx: &Offline) -> Result<ScriptDirs, CommandError> {
+    let found = located(ctx)?;
+    let env: Env = std::env::vars_os().collect();
+    Ok(ScriptDirs::of(&env, &found.dir))
+}
+
+fn counts(rows: &[ScriptRow]) -> (u64, u64, u64) {
+    let count = |s: &str| rows.iter().filter(|r| r.state == s).count() as u64;
+    (
+        count(state::RUNNING),
+        count(state::ERROR),
+        count(state::UNTRUSTED),
+    )
+}
+
+// ---- list ---------------------------------------------------------------------
+
+fn list_offline(ctx: &Offline) -> Result<Reply<Vec<ScriptRow>>, CommandError> {
+    let rows = offline_rows(&offline_dirs(ctx)?);
+    let mut reply = Reply::new(rows.clone());
+    reply = reply.advise(Advice::new(
+        AdviceLevel::Info,
+        "engine-not-running",
+        "no engine is running: these are the files found, none is loaded; start one with `teapot proxy start`",
+    ));
+    for row in rows.iter().filter(|r| r.state == state::ERROR) {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Warn,
+            "script-unreadable",
+            format!(
+                "{}: {}",
+                row.name,
+                row.error.as_deref().unwrap_or("unreadable")
+            ),
+        ));
+    }
+    Ok(reply.next("teapot proxy start"))
+}
+
+fn list_engine(ctx: &EngineCtx) -> Reply<Vec<ScriptRow>> {
+    let set = ctx.lua.scripts();
+    let rows = rows_of(&set);
+    let mut reply = Reply::new(rows.clone());
+    if rows.is_empty() {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Info,
+            "no-scripts",
+            "no scripts found: add a .lua file to .teapot/scripts/ or ~/.config/teapot/scripts/ (`teapot scripts new` writes one)",
+        ));
+    }
+    for row in rows.iter().filter(|r| r.state == state::ERROR) {
+        reply = reply.advise(script_error_advice(row));
+    }
+    for row in rows.iter().filter(|r| r.state == state::UNTRUSTED) {
+        reply = reply.advise(untrusted_advice(row));
+    }
+    reply.next(if rows.iter().any(|r| r.state == state::ERROR) {
+        "teapot scripts reload"
+    } else {
+        "teapot scripts run <file>"
+    })
+}
+
+fn script_error_advice(row: &ScriptRow) -> Advice {
+    Advice::new(
+        AdviceLevel::Warn,
+        "script-error",
+        format!(
+            "{}: {}{}",
+            row.name,
+            row.error.as_deref().unwrap_or("did not load"),
+            if row.previous_running {
+                " (the previous revision is still running)"
+            } else {
+                ""
+            }
+        ),
+    )
+}
+
+fn untrusted_advice(row: &ScriptRow) -> Advice {
+    Advice::new(
+        AdviceLevel::Warn,
+        "script-untrusted",
+        format!(
+            "{}: a project script runs only once its digest is approved: teapot scripts trust {}",
+            row.name, row.name
+        ),
+    )
+}
+
+macro_rules! list_handler {
+    ($ctx:ty, $body:expr) => {
+        impl Handler<$ctx> for ScriptsList {
+            fn run(
+                ctx: &$ctx,
+                _args: ScriptsListArgs,
+            ) -> impl Future<Output = Result<Reply<Vec<ScriptRow>>, CommandError>> + Send {
+                ready($body(ctx))
+            }
+        }
+    };
+}
+
+list_handler!(Offline, list_offline);
+list_handler!(EngineCtx, |ctx: &EngineCtx| Ok(list_engine(ctx)));
+
+// ---- reload -------------------------------------------------------------------
+
+fn load_error(error: &LoadError) -> CommandError {
+    match error {
+        LoadError::Busy => {
+            CommandError::system("reload-busy", error.to_string()).with_fix("teapot scripts reload")
+        }
+        other => CommandError::system("reload-failed", other.to_string()),
+    }
+}
+
+impl Handler<EngineCtx> for ScriptsReload {
+    async fn run(
+        ctx: &EngineCtx,
+        args: ScriptsReloadArgs,
+    ) -> Result<Reply<ReloadResult>, CommandError> {
+        let cx = Cx::current().ok_or_else(|| {
+            CommandError::system(
+                "no-runtime",
+                "the command runs outside the engine's runtime",
+            )
+        })?;
+        let set = ctx
+            .lua
+            .reload_scripts(&cx, Some(&ctx.bus))
+            .await
+            .map_err(|e| load_error(&e))?;
+        let all = rows_of(&set);
+        let (running, failed, untrusted) = counts(&all);
+        let rows: Vec<ScriptRow> = match &args.name {
+            None => all,
+            Some(name) => {
+                let one: Vec<ScriptRow> = all.iter().filter(|r| &r.name == name).cloned().collect();
+                if one.is_empty() {
+                    return Err(CommandError::usage(
+                        "no-such-script",
+                        format!(
+                            "no script called `{}` was found",
+                            name.chars().take(128).collect::<String>()
+                        ),
+                    )
+                    .with_fix("teapot scripts list"));
+                }
+                one
+            }
+        };
+        let mut reply = Reply::new(ReloadResult {
+            generation: set.generation.0,
+            running,
+            failed,
+            untrusted,
+            hooks: set.table.len() as u64,
+            scripts: rows.clone(),
+        });
+        for row in rows.iter().filter(|r| r.state == state::ERROR) {
+            reply = reply.advise(script_error_advice(row));
+        }
+        for row in rows.iter().filter(|r| r.state == state::UNTRUSTED) {
+            reply = reply.advise(untrusted_advice(row));
+        }
+        Ok(reply.next("teapot scripts list"))
+    }
+}
+
+// ---- run ----------------------------------------------------------------------
+
+/// Where a file to run is, and what was read of it.
+struct Found {
+    /// The file with symbolic links resolved.
+    path: PathBuf,
+    /// Its bytes.
+    text: Vec<u8>,
+    /// Which script directory it is in; `None` for neither.
+    inside: Option<Source>,
+    /// Whether its owner owns the project too (the user's own file).
+    own: bool,
+}
+
+/// Why a file could not be taken.
+enum Unreadable {
+    Missing(String),
+    NotAFile,
+    TooLarge,
+    Io(String),
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+}
+
+/// Reads `file` and says where it is; blocking, so it runs off the async
+/// workers.
+fn find_file(file: &Path, dirs: &ScriptDirs, project_root: &Path) -> Result<Found, Unreadable> {
+    use teapot_lua::loader::discover::MAX_SCRIPT_BYTES;
+    let path = fs::canonicalize(file).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            Unreadable::Missing(file.display().to_string())
+        } else {
+            Unreadable::Io(e.to_string())
+        }
+    })?;
+    let meta = fs::metadata(&path).map_err(|e| Unreadable::Io(e.to_string()))?;
+    if !meta.is_file() {
+        return Err(Unreadable::NotAFile);
+    }
+    if meta.len() > MAX_SCRIPT_BYTES {
+        return Err(Unreadable::TooLarge);
+    }
+    let mut text = Vec::new();
+    fs::File::open(&path)
+        .and_then(|f| f.take(MAX_SCRIPT_BYTES + 1).read_to_end(&mut text))
+        .map_err(|e| Unreadable::Io(e.to_string()))?;
+    if text.len() as u64 > MAX_SCRIPT_BYTES {
+        return Err(Unreadable::TooLarge);
+    }
+    let within = |dir: &Option<PathBuf>| {
+        dir.as_deref()
+            .is_some_and(|d| path.starts_with(canonical(d)))
+    };
+    let inside = if within(&dirs.project) {
+        Some(Source::Project)
+    } else if within(&dirs.user) {
+        Some(Source::User)
+    } else {
+        None
+    };
+    let own = fs::metadata(project_root).is_ok_and(|p| p.uid() == meta.uid());
+    Ok(Found {
+        path,
+        text,
+        inside,
+        own,
+    })
+}
+
+fn unreadable(error: Unreadable, arg: &str) -> CommandError {
+    let shown: String = arg.chars().take(256).collect();
+    match error {
+        Unreadable::Missing(path) => CommandError::usage(
+            "no-such-file",
+            format!(
+                "no file at `{}`",
+                path.chars().take(256).collect::<String>()
+            ),
+        )
+        .with_fix("teapot scripts list"),
+        Unreadable::NotAFile => {
+            CommandError::usage("not-a-file", format!("`{shown}` is not a regular file"))
+        }
+        Unreadable::TooLarge => CommandError::usage(
+            "file-too-large",
+            format!(
+                "`{shown}` is larger than {} bytes, the most a script may be",
+                teapot_lua::loader::discover::MAX_SCRIPT_BYTES
+            ),
+        ),
+        Unreadable::Io(why) => CommandError::system("file-unreadable", why),
+    }
+}
+
+/// Cancels the job when the command ends before the job does: the caller
+/// went away (Ctrl-C, a closed connection) and the future was dropped.
+struct CancelOnDrop<'a> {
+    ctx: &'a EngineCtx,
+    job: JobId,
+    done: bool,
+}
+
+impl Drop for CancelOnDrop<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.ctx.lua.cancel_job(self.job);
+        }
+    }
+}
+
+fn job_error(error: &JobError, file: &str) -> CommandError {
+    match error {
+        JobError::Script(e) => {
+            CommandError::usage("script-error", at_line(file, e.line, &e.message))
+        }
+        JobError::Cancelled => CommandError::system("job-cancelled", error.to_string()),
+        other => CommandError::system("check-state-unavailable", other.to_string()),
+    }
+}
+
+/// Whether `found` may run: a project file at an approved digest, a user
+/// file, or an own file outside the script directories while the policy is
+/// not locked.
+fn admit(ctx: &EngineCtx, found: &Found, stem: &str) -> Result<(), CommandError> {
+    match found.inside {
+        Some(Source::Project) => {
+            let script = ScriptFile {
+                id: ScriptId::new(stem.to_owned(), Source::Project, Some(found.path.clone())),
+                text: found.text.clone(),
+            };
+            if !ctx.lua.script_trusted(&script) {
+                return Err(CommandError::refused(
+                    "script-not-trusted",
+                    format!(
+                        "`{}` is a project script and its digest is not approved, so it does not run",
+                        found.path.display()
+                    ),
+                )
+                .with_fix(format!("teapot scripts trust {stem}")));
+            }
+        }
+        Some(_) => {}
+        None => {
+            ctx.policy.refuse_outside_script()?;
+            if !found.own {
+                return Err(CommandError::refused(
+                    "file-not-yours",
+                    format!(
+                        "`{}` belongs to another user than the project; only your own files run outside the script directories",
+                        found.path.display()
+                    ),
+                )
+                .with_fix("teapot scripts run ~/.config/teapot/scripts/<file>.lua"));
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Handler<EngineCtx> for ScriptsRun {
+    async fn run(ctx: &EngineCtx, args: ScriptsRunArgs) -> Result<Reply<RunResult>, CommandError> {
+        let cx = Cx::current().ok_or_else(|| {
+            CommandError::system(
+                "no-runtime",
+                "the command runs outside the engine's runtime",
+            )
+        })?;
+        let file = Path::new(&args.file);
+        if !file.is_absolute() {
+            return Err(CommandError::usage(
+                "absolute-path-needed",
+                format!(
+                    "`{}` is relative, and the engine runs in another directory",
+                    args.file.chars().take(256).collect::<String>()
+                ),
+            )
+            .with_fix("teapot scripts run /absolute/path/to/file.lua"));
+        }
+        let dirs = ctx.lua.script_dirs().unwrap_or_default();
+        let root = ctx.explicit().map_or_default(Path::to_owned);
+        let wanted = file.to_owned();
+        let found = off_worker(&cx, move || find_file(&wanted, &dirs, &root))
+            .await
+            .ok_or_else(|| {
+                CommandError::system("file-unreadable", "the file could not be read in time")
+            })?
+            .map_err(|e| unreadable(e, &args.file))?;
+
+        let stem = found
+            .path
+            .file_stem()
+            .map_or_else(|| "script".to_owned(), |s| s.to_string_lossy().into_owned());
+        admit(ctx, &found, &stem)?;
+
+        let (tx, mut rx) = oneshot::channel::<JobResult>();
+        let id = crate::lua::next_job_id();
+        let job = Job {
+            id,
+            kind: JobKind::RunFile {
+                path: found.path.clone(),
+                args: args.args.clone().into_boxed_slice(),
+                source: found.text.into_boxed_slice(),
+            },
+            caller: Caller {
+                script: Some(stem),
+                depth: 0,
+            },
+            done: Box::new(move |result| {
+                let _ = tx.send_blocking(result);
+            }),
+        };
+        let mut guard = CancelOnDrop {
+            ctx,
+            job: id,
+            done: false,
+        };
+        let shown = found.path.display().to_string();
+        let outcome = match ctx.lua.submit(job) {
+            Ok(()) => rx
+                .recv(&cx)
+                .await
+                .map_err(|_| CommandError::system("job-lost", "the job ended without a result")),
+            Err(e) => Ok(Err(e)),
+        };
+        guard.done = true;
+        match outcome? {
+            Ok(result) => Ok(Reply::new(RunResult {
+                file: shown,
+                result,
+            })
+            .next("teapot flows list --limit 20")),
+            Err(e) => Err(job_error(&e, &shown)),
+        }
+    }
+}

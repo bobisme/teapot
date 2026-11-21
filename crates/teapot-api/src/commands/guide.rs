@@ -432,6 +432,15 @@ pub const TOPICS: &[Topic] = &[
             ),
             // bn-1s43: scripts trust|untrust.
             // bn-3j1u: scripts list|reload|run.
+            step("See what is loaded and what failed", "teapot scripts list"),
+            step(
+                "After an edit, load the new revision",
+                "teapot scripts reload",
+            ),
+            step(
+                "Try a file once against the running engine",
+                "teapot scripts run ./probe.lua",
+            ),
             // bn-6keo: script commands.
             // bn-hnd4: lua eval.
         ],

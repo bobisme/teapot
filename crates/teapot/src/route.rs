@@ -212,6 +212,17 @@ fn call_engine(
         {
             *output = cwd.join(output.as_str()).to_string_lossy().into_owned();
         }
+        // bn-3j1u: likewise `scripts run FILE`: the engine takes the file
+        // as the caller's directory names it.
+        if call.command
+            == <teapot_api::commands::scripts::ScriptsRun as teapot_api::registry::Command>::SPEC
+                .name
+            && let Some(Value::String(file)) = args.get_mut("file")
+            && Path::new(file.as_str()).is_relative()
+            && let Ok(cwd) = std::env::current_dir()
+        {
+            *file = cwd.join(file.as_str()).to_string_lossy().into_owned();
+        }
         // bn-2tc: `requests send` reads files and standard input here, in the
         // caller's directory, not in the engine's.
         if call.command

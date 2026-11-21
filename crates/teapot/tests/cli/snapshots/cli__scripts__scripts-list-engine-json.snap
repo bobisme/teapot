@@ -1,0 +1,108 @@
+---
+source: crates/teapot/tests/cli/scripts.rs
+expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
+---
+{
+  "advice": [
+    {
+      "level": "warn",
+      "message": "broken: <root>/config/teapot/scripts/broken.lua:2: syntax error near 'is'",
+      "type": "script-error"
+    },
+    {
+      "level": "warn",
+      "message": "dup: a project script runs only once its digest is approved: teapot scripts trust dup",
+      "type": "script-untrusted"
+    },
+    {
+      "level": "warn",
+      "message": "theirs: a project script runs only once its digest is approved: teapot scripts trust theirs",
+      "type": "script-untrusted"
+    },
+    {
+      "command": "teapot scripts reload",
+      "level": "info",
+      "message": "teapot scripts reload",
+      "type": "next"
+    }
+  ],
+  "scripts": [
+    {
+      "commands": [],
+      "error": "<root>/config/teapot/scripts/broken.lua:2: syntax error near 'is'",
+      "error_kind": "syntax",
+      "error_line": 2,
+      "file": "<root>/config/teapot/scripts/broken.lua",
+      "generation": 1,
+      "hooks": [],
+      "name": "broken",
+      "note": "nothing of this script runs",
+      "overridden_by": null,
+      "previous_running": false,
+      "source": "user",
+      "state": "error"
+    },
+    {
+      "commands": [],
+      "error": null,
+      "error_kind": null,
+      "error_line": null,
+      "file": "<root>/config/teapot/scripts/tagger.lua",
+      "generation": 1,
+      "hooks": [
+        "request (line 2)"
+      ],
+      "name": "tagger",
+      "note": null,
+      "overridden_by": null,
+      "previous_running": false,
+      "source": "user",
+      "state": "running"
+    },
+    {
+      "commands": [],
+      "error": null,
+      "error_kind": null,
+      "error_line": null,
+      "file": "<root>/p/.teapot/scripts/dup.lua",
+      "generation": 1,
+      "hooks": [],
+      "name": "dup",
+      "note": "its digest is not approved, so nothing of it runs (teapot scripts trust)",
+      "overridden_by": null,
+      "previous_running": false,
+      "source": "project",
+      "state": "untrusted"
+    },
+    {
+      "commands": [],
+      "error": null,
+      "error_kind": null,
+      "error_line": null,
+      "file": "<root>/p/.teapot/scripts/theirs.lua",
+      "generation": 1,
+      "hooks": [],
+      "name": "theirs",
+      "note": "its digest is not approved, so nothing of it runs (teapot scripts trust)",
+      "overridden_by": null,
+      "previous_running": false,
+      "source": "project",
+      "state": "untrusted"
+    },
+    {
+      "commands": [],
+      "error": null,
+      "error_kind": null,
+      "error_line": null,
+      "file": "<root>/config/teapot/scripts/dup.lua",
+      "generation": 1,
+      "hooks": [],
+      "name": "dup",
+      "note": "a script of the same name from project runs instead",
+      "overridden_by": "project",
+      "previous_running": false,
+      "source": "user",
+      "state": "overridden"
+    }
+  ]
+}

@@ -349,3 +349,72 @@ fn the_engine_setup_installs_t() {
     assert_eq!(r, Ok(serde_json::json!("table")));
     host.stop();
 }
+
+fn run_file_job(
+    id: u64,
+    name: &str,
+    source: &str,
+    args: &[&str],
+    results: &mpsc::Sender<(JobId, JobResult)>,
+) -> Job {
+    let mut job = eval(id, "", results);
+    job.kind = JobKind::RunFile {
+        path: std::path::PathBuf::from(format!("/scripts/{name}.lua")),
+        args: args.iter().map(|a| (*a).to_owned()).collect(),
+        source: source.as_bytes().into(),
+    };
+    job.caller.script = Some(name.to_owned());
+    job
+}
+
+#[test]
+fn a_run_file_job_gets_its_arguments_and_t_and_may_wait() {
+    let fake = Arc::new(Fake::default());
+    let host = host(&fake);
+    let (tx, rx) = mpsc::channel();
+    host.submit(run_file_job(
+        1,
+        "probe",
+        "local t = require('teapot'); local a, b = ...; return { a = a, b = b, n = select('#', ...), t = type(t), s = sleep(1) }",
+        &["x", "y"],
+        &tx,
+    ))
+    .expect("queued");
+    fake.wait_started(1);
+    fake.advance_to(Duration::from_secs(1));
+    let (_, r) = rx.recv_timeout(HANG).expect("result");
+    assert_eq!(
+        r,
+        Ok(serde_json::json!({"a": "x", "b": "y", "n": 2, "t": "table", "s": "slept"}))
+    );
+    host.stop();
+}
+
+#[test]
+fn a_run_file_error_names_the_file_and_line() {
+    let fake: Arc<dyn OpRunner> = Arc::new(Fake::default());
+    let host = CheckHost::start(Limits::default(), fake, install_module()).expect("start");
+    let (tx, rx) = mpsc::channel();
+    host.submit(run_file_job(
+        1,
+        "broken",
+        "local x = 1\nerror('boom')",
+        &[],
+        &tx,
+    ))
+    .expect("queued");
+    let (_, r) = rx.recv_timeout(HANG).expect("result");
+    let Err(JobError::Script(e)) = r else {
+        panic!("{r:?}");
+    };
+    assert_eq!((e.script.as_str(), e.line), ("broken", Some(2)));
+    assert!(e.message.contains("boom"), "{}", e.message);
+    host.submit(run_file_job(2, "syntax", "x = = 1", &[], &tx))
+        .expect("queued");
+    let (_, r) = rx.recv_timeout(HANG).expect("result");
+    let Err(JobError::Script(e)) = r else {
+        panic!("{r:?}");
+    };
+    assert_eq!((e.script.as_str(), e.kind), ("syntax", ErrorKind::Syntax));
+    host.stop();
+}

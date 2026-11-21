@@ -168,6 +168,7 @@ pub const OFFLINE: &[Register<Offline>] = &[
     Registry::register::<teapot_api::commands::clients::ClientsList>,
     // M3 (notes/m3-layout.md): each bone adds its lines directly under its own slot.
     // bn-3j1u: scripts list|reload|run.
+    Registry::register::<teapot_api::commands::scripts::ScriptsList>,
     // bn-26nu: scripts check.
     Registry::register::<teapot_api::commands::scripts_check::ScriptsCheck>,
     // bn-2wv9: scripts new.
@@ -277,6 +278,9 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     Registry::register::<teapot_api::commands::clients::ClientsList>,
     // M3 (notes/m3-layout.md): each bone adds its lines directly under its own slot.
     // bn-3j1u: scripts list|reload|run.
+    Registry::register::<teapot_api::commands::scripts::ScriptsList>,
+    Registry::register::<teapot_api::commands::scripts::ScriptsReload>,
+    Registry::register::<teapot_api::commands::scripts::ScriptsRun>,
     // bn-26nu: scripts check.
     Registry::register::<teapot_api::commands::scripts_check::ScriptsCheck>,
     // bn-2wv9: scripts new.

@@ -1,0 +1,7 @@
+---
+source: crates/teapot/tests/cli/scripts.rs
+expression: text
+---
+file    <root>/work/r.lua
+result  ["a","b"]
+Next: teapot flows list --limit 20

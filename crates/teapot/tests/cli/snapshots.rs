@@ -427,6 +427,14 @@ const STRUCTURAL_ONLY: &[(&str, &str)] = &[
     ),
     // M3 (notes/m3-layout.md): each bone adds its lines directly under its own slot.
     // bn-3j1u: scripts list|reload|run.
+    (
+        "scripts.reload",
+        "needs a running engine; scripts.rs runs it against one, with a script added, broken and fixed",
+    ),
+    (
+        "scripts.run",
+        "needs a running engine; scripts.rs runs it against one",
+    ),
     // bn-26nu: scripts check.
     // bn-2wv9: scripts new.
     // bn-1s43: scripts trust|untrust.
@@ -709,6 +717,7 @@ fn real_output_validates_against_the_published_schema() {
     // checked in m3_surface.rs (bn-61zf) and listed in STRUCTURAL_ONLY with
     // that reason.
     // bn-3j1u: scripts list|reload|run.
+    seen.case(&lab, &["scripts", "list"], &[0]);
     // bn-26nu: scripts check.
     seen.case(&lab, &["scripts", "check"], &[0]);
     // bn-2wv9: scripts new.
@@ -984,6 +993,14 @@ const NOT_RUN: &[(&str, &str)] = &[
     ),
     // M3 (notes/m3-layout.md): each bone adds its lines directly under its own slot.
     // bn-3j1u: scripts list|reload|run.
+    (
+        "scripts.reload",
+        "needs a running engine (scripts.rs runs its examples against one)",
+    ),
+    (
+        "scripts.run",
+        "needs a running engine and a file (scripts.rs runs its examples against one)",
+    ),
     // bn-26nu: scripts check.
     // bn-2wv9: scripts new.
     // bn-1s43: scripts trust|untrust.
@@ -1298,6 +1315,9 @@ const SHOWS_CAPTURED: &[&str] = &[
     // bn-1nb: clients (provisional).
     // M3 (notes/m3-layout.md): each bone adds its lines directly under its own slot.
     // bn-3j1u: scripts list|reload|run.
+    "scripts.list",
+    "scripts.reload",
+    "scripts.run",
     // bn-26nu: scripts check.
     "scripts.check",
     // bn-2wv9: scripts new.
@@ -1508,6 +1528,18 @@ const ESCAPE_TESTED_IN: &[(&str, &str)] = &[
     ("intercept.queue.drop", "m2_surface.rs"),
     // M3 (notes/m3-layout.md): each bone adds its lines directly under its own slot.
     // bn-3j1u: scripts list|reload|run.
+    (
+        "scripts.list",
+        "scripts.rs: hostile_script_names_and_errors_are_escaped_everywhere",
+    ),
+    (
+        "scripts.reload",
+        "scripts.rs: hostile_script_names_and_errors_are_escaped_everywhere",
+    ),
+    (
+        "scripts.run",
+        "scripts.rs: hostile_script_names_and_errors_are_escaped_everywhere",
+    ),
     // bn-26nu: scripts check.
     (
         "scripts.check",

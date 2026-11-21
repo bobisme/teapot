@@ -1,0 +1,11 @@
+---
+source: crates/teapot/tests/cli/scripts.rs
+expression: text
+---
+broken  user     not-loaded  []  []  no engine is running, so nothing is loaded
+tagger  user     not-loaded  []  []  no engine is running, so nothing is loaded
+dup     project  not-loaded  []  []  no engine is running; a project script runs only once approved
+theirs  project  not-loaded  []  []  no engine is running; a project script runs only once approved
+dup     user     overridden  []  []  a script of the same name from project wins
+Note: no engine is running: these are the files found, none is loaded; start one with `teapot proxy start`
+Next: teapot proxy start

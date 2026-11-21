@@ -147,6 +147,9 @@ pub const ALL: &[Describe] = &[
     CommandInfo::of::<clients::ClientsList>,
     // M3 (notes/m3-layout.md): each bone adds its lines directly under its own slot.
     // bn-3j1u: scripts list|reload|run.
+    CommandInfo::of::<scripts::ScriptsList>,
+    CommandInfo::of::<scripts::ScriptsReload>,
+    CommandInfo::of::<scripts::ScriptsRun>,
     // bn-26nu: scripts check.
     CommandInfo::of::<scripts_check::ScriptsCheck>,
     // bn-2wv9: scripts new.

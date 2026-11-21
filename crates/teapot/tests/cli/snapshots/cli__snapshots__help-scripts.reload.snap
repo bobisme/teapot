@@ -1,0 +1,54 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Find the scripts again and load the new revisions
+
+Usage: teapot scripts reload [OPTIONS] [NAME]
+
+Arguments:
+  [NAME]  Show only this script in the result. The whole set is loaded either
+          way: scripts load together, so that one flow never meets half of a
+          reload.
+
+Options:
+  -h, --help  Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Reads the script directories again and loads what changed into both Lua states at once: a flow meets the old set or the new one, never half of each. A script that fails to load keeps its previous revision running (the result and `scripts list` show the error with file and line); a new project script, or one whose file changed, does not run until `scripts trust` approves its digest. `name` limits the rows shown, not what is loaded. Needs a running engine; an engine reads the scripts once at start-up, and when a reload is already running this one is refused at once. The change is recorded in the audit log.
+
+Examples:
+  # Load the scripts again
+  teapot scripts reload
+
+  # Reload and look at one script
+  teapot scripts reload add-debug-header
+
+Agent workflow:
+  # Reload after an edit
+  teapot scripts reload --json
+  {"reload":{"generation":3,"running":2,"failed":1,"untrusted":0,"hooks":4,"scripts":[...]},"advice":[...]}
+
+  # Read the error of the one that failed
+  teapot scripts list --json
+
+  # Fix the file, then reload again
+  teapot scripts reload
+
+Changes state; needs a running engine.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.
