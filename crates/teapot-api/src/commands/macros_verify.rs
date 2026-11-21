@@ -245,6 +245,8 @@ impl Command for MacrosVerify {
          --session NAME runs as that session; `--session anon` sends with no credentials; `--session none` sends no session, \
          overriding the project default (`teapot sessions use`), which applies without the flag; a macro that names `{{secret:...}}` or \
          `{{session...}}` needs a real session (`macro-needs-session`). \
+         The comparison holds at most 32 MiB of bodies in all (1 MiB each, both runs); once that is spent, later bodies count as cut and the result has an `incomplete` finding (exit 3) saying how many bytes were read and at which step the budget ended, and no marker is written. \
+         On success the macro file is rewritten in canonical form (hand formatting and comments are not kept). \
          Exit 0 verified; exit 3 findings. Needs a running engine.",
     )
     .mutating()

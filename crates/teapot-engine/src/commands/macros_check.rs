@@ -44,8 +44,8 @@ use std::fmt::Write as _;
 use std::future::{Future, ready};
 
 use teapot_api::commands::macros_check::{
-    CheckFinding, MAX_FLOWS, MacroChecked, MacrosCheck, MacrosCheckArgs, StateChangingStep, kinds,
-    reasons,
+    BODY_BUDGET, CheckFinding, MAX_FLOWS, MacroChecked, MacrosCheck, MacrosCheckArgs,
+    StateChangingStep, kinds, reasons,
 };
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply};
 use teapot_core::correlate::{self, Exchange, MAX_BODY, Reply as Recorded, Unexplained, Why};
@@ -128,27 +128,85 @@ pub(crate) enum Read {
     Gone(String),
 }
 
+/// The total of body bytes one `macros check` or `macros verify` call may
+/// hold (bn-2pgl): counted as bodies are read; once spent, later bodies are
+/// read as cut.
+#[derive(Debug, Clone)]
+pub(crate) struct Budget {
+    total: usize,
+    left: usize,
+    /// The step (from 1) at which the budget first cut a body.
+    pub(crate) ended_at: Option<usize>,
+}
+
+impl Budget {
+    /// A budget of `total` bytes.
+    pub(crate) const fn new(total: usize) -> Self {
+        Self {
+            total,
+            left: total,
+            ended_at: None,
+        }
+    }
+
+    /// Bytes read so far.
+    pub(crate) const fn read(&self) -> usize {
+        self.total - self.left
+    }
+
+    /// The `incomplete` text for a budget that ended: how much was read and
+    /// where.
+    pub(crate) fn note(&self) -> Option<String> {
+        self.ended_at.map(|step| {
+            format!(
+                "the budget of {} bytes of bodies per call was spent ({} read) and later bodies are not read: it ended at step {step}",
+                self.total,
+                self.read()
+            )
+        })
+    }
+}
+
 fn read_body(
     reader: &FlowReader,
     id: FlowId,
     kind: MessageKind,
     cut: &mut bool,
+    budget: &mut Budget,
+    step: usize,
 ) -> Result<Vec<u8>, CommandError> {
+    let max_bytes = MAX_BODY.min(budget.left);
+    let limited = max_bytes < MAX_BODY;
+    if max_bytes == 0 {
+        *cut = true;
+        budget.ended_at.get_or_insert(step);
+        return Ok(Vec::new());
+    }
     let read = BodyRead {
         decode: true,
-        max_bytes: MAX_BODY,
+        max_bytes,
     };
     match reader.read_body(id, kind, read).map_err(query_error)? {
         Some(body) => {
+            if body.cut && limited {
+                budget.ended_at.get_or_insert(step);
+            }
             *cut |= body.cut;
+            budget.left = budget.left.saturating_sub(body.bytes.len());
             Ok(body.bytes)
         }
         None => Ok(Vec::new()),
     }
 }
 
-/// Also what `macros verify` (bn-1ocx) reads its runs' flows with.
-pub(crate) fn read_flow(reader: &FlowReader, id: FlowId) -> Result<Read, CommandError> {
+/// Also what `macros verify` (bn-1ocx) reads its runs' flows with. `step`
+/// (from 1) names the step in the budget's note.
+pub(crate) fn read_flow(
+    reader: &FlowReader,
+    id: FlowId,
+    budget: &mut Budget,
+    step: usize,
+) -> Result<Read, CommandError> {
     let Some(flow) = reader.get(id).map_err(query_error)? else {
         return Ok(Read::Gone(format!(
             "flow {} is not in the store (deleted or never there)",
@@ -168,9 +226,16 @@ pub(crate) fn read_flow(reader: &FlowReader, id: FlowId) -> Result<Read, Command
         )));
     }
     let mut cut = false;
-    let request_body = read_body(reader, id, MessageKind::Request, &mut cut)?;
+    let request_body = read_body(reader, id, MessageKind::Request, &mut cut, budget, step)?;
     let response_body = if flow.response.is_some() {
-        Some(read_body(reader, id, MessageKind::Response, &mut cut)?)
+        Some(read_body(
+            reader,
+            id,
+            MessageKind::Response,
+            &mut cut,
+            budget,
+            step,
+        )?)
     } else {
         None
     };
@@ -577,11 +642,13 @@ fn check_recording(
     mac: &Macro,
     ids: &[FlowId],
     findings: &mut Vec<CheckFinding>,
+    budget_total: usize,
 ) -> Result<bool, CommandError> {
     let reader = open_reader(ctx)?;
     let mut flows: Vec<(FlowId, Read)> = Vec::new();
-    for id in ids {
-        flows.push((*id, read_flow(&reader, *id)?));
+    let mut budget = Budget::new(budget_total);
+    for (i, id) in ids.iter().enumerate() {
+        flows.push((*id, read_flow(&reader, *id, &mut budget, i + 1)?));
     }
     check_methods(mac, &flows)?;
     let mut complete = true;
@@ -604,14 +671,19 @@ fn check_recording(
             }
             Read::Ok(loaded) if loaded.cut => {
                 complete = false;
-                findings.push(finding(
-                    Some(i + 1),
-                    kinds::INCOMPLETE,
-                    format!(
-                        "step {}: a recorded body is longer than the {MAX_BODY} bytes the check reads",
-                        i + 1
-                    ),
-                ));
+                let detail = budget
+                    .note()
+                    .filter(|_| budget.ended_at == Some(i + 1))
+                    .map_or_else(
+                        || {
+                            format!(
+                                "step {}: a recorded body is longer than the {MAX_BODY} bytes the check reads",
+                                i + 1
+                            )
+                        },
+                        |note| format!("step {}: {note}", i + 1),
+                    );
+                findings.push(finding(Some(i + 1), kinds::INCOMPLETE, detail));
             }
             Read::Ok(_) => {}
         }
@@ -742,7 +814,7 @@ fn check(
     let mut findings: Vec<CheckFinding> = Vec::new();
     let responses_checked = !ids.is_empty();
     let mut complete = if responses_checked {
-        check_recording(ctx, mac, &ids, &mut findings)?
+        check_recording(ctx, mac, &ids, &mut findings, BODY_BUDGET)?
     } else {
         true
     };

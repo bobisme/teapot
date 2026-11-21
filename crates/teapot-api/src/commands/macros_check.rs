@@ -38,6 +38,13 @@ pub const NAME: &str = "macros.check";
 /// Most flow ids `--flows` takes: a macro has at most 64 steps.
 pub const MAX_FLOWS: usize = 64;
 
+/// Most body bytes one `macros check` or `macros verify` call holds (32 MiB).
+///
+/// Request and response bodies together, after decoding. When it is spent, later bodies are read as cut and the result has an
+/// `incomplete` finding (exit 3) saying how much was read and at which
+/// step the budget ended. The help of both commands says "32 MiB".
+pub const BODY_BUDGET: usize = 32 * 1024 * 1024;
+
 /// Reason words of a finding's `kind` (kebab-case, stable).
 pub mod kinds {
     /// A value of a recorded request that no earlier response explains.
@@ -180,6 +187,7 @@ impl Command for MacrosCheck {
          (the ids `macros create --from` takes). Without --flows the check looked at no response, so it fails (exit 3, `incomplete`, `responses-not-checked`). \
          --no-responses says you want only what the file alone can tell (sessions, secrets, origins, state-changing steps): exit 0 when those are clean, `responses_checked` false, and an advice says what was not checked. \
          A recorded flow that is gone from the store is reported for its step: the check cannot vouch for it. \
+         The check holds at most 32 MiB of bodies in all (1 MiB each); once that is spent, later bodies count as cut and the result has an `incomplete` finding (exit 3) saying how many bytes were read and at which step the budget ended. \
          Nothing is sent: no connection is made, and it works with or without a running engine. \
          Exit 0 when nothing is wrong; exit 3 (a failed gate) when anything is unexplained, broken, unchecked or incomplete (a bound was reached), \
          with every finding still printed. A macro that cannot be read is exit 1.",

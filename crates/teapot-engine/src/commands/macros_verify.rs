@@ -33,6 +33,7 @@ use std::future::Future;
 
 use asupersync::Cx;
 use serde_json::json;
+use teapot_api::commands::macros_check::BODY_BUDGET;
 use teapot_api::commands::macros_verify::{
     FINDINGS_REASON, JOB_KIND, MacroVerified, MacrosVerify, MacrosVerifyArgs, Marker, RUNS,
     RunFailed, RunStep, VerifyFinding, VerifyStep, kinds,
@@ -49,7 +50,7 @@ use time::format_description::well_known::Rfc3339;
 
 use super::flows::open_reader;
 use super::macros::{esc, load_error};
-use super::macros_check::{Read, read_flow};
+use super::macros_check::{Budget, Read, read_flow};
 use super::macros_run::session_of;
 use crate::engine::EngineCtx;
 use crate::jobs::JobSpec;
@@ -219,14 +220,27 @@ fn dry_run(
 }
 
 /// One run's flows, read back.
-fn view(reader: &FlowReader, outcome: &MacroOutcome) -> Result<RunView, CommandError> {
+fn view(
+    reader: &FlowReader,
+    outcome: &MacroOutcome,
+    budget: &mut Budget,
+) -> Result<RunView, CommandError> {
     let mut out = RunView::default();
     for report in &outcome.steps {
         out.classes.push(report.class);
         let answered = matches!(report.outcome, StepOutcome::Complete | StepOutcome::Failed);
         if let Some(id) = report.flow {
-            match read_flow(reader, id)? {
-                Read::Ok(loaded) => out.steps.push(Some(*loaded)),
+            let before = budget.ended_at;
+            match read_flow(reader, id, budget, report.step)? {
+                Read::Ok(loaded) => {
+                    if before.is_none()
+                        && budget.ended_at == Some(report.step)
+                        && let Some(note) = budget.note()
+                    {
+                        out.missing.push((report.step, note));
+                    }
+                    out.steps.push(Some(*loaded));
+                }
                 Read::Gone(why) => {
                     out.steps.push(None);
                     out.missing.push((report.step, why));
@@ -354,8 +368,10 @@ async fn verify(
 
     let reader = open_reader(ctx)?;
     let mut views = Vec::new();
+    // One budget for both runs: what a call holds, not what a run holds.
+    let mut budget = Budget::new(BODY_BUDGET);
     for o in &outcomes {
-        views.push(view(&reader, o)?);
+        views.push(view(&reader, o, &mut budget)?);
     }
     // A run that stopped for any reason but a missing extract is the
     // runner's own error: nothing about the macro's text explains it.
