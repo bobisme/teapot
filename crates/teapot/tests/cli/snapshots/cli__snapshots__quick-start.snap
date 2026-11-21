@@ -88,5 +88,6 @@ Commands:
   teapot scope list              List the scope
   teapot scope remove            Take an entry out of scope
   teapot scope suggest           Offer what to put in scope, from recorded traffic and the pass
+  teapot scripts check           Find syntax and API mistakes in scripts without running them
   teapot stop                    Halt every job and all traffic teapot originates, now
   teapot version                 Show the version and build details for bug reports

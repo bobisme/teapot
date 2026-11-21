@@ -148,6 +148,7 @@ pub const ALL: &[Describe] = &[
     // M3 (notes/m3-layout.md): each bone adds its lines directly under its own slot.
     // bn-3j1u: scripts list|reload|run.
     // bn-26nu: scripts check.
+    CommandInfo::of::<scripts_check::ScriptsCheck>,
     // bn-2wv9: scripts new.
     // bn-1s43: scripts trust|untrust.
     // bn-hnd4: lua eval.

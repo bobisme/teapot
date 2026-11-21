@@ -426,6 +426,10 @@ pub const TOPICS: &[Topic] = &[
             ),
             // bn-2wv9: scripts new.
             // bn-26nu: scripts check.
+            step(
+                "Check a script for syntax and API mistakes without running it (safe on an untrusted script)",
+                "teapot scripts check",
+            ),
             // bn-1s43: scripts trust|untrust.
             // bn-3j1u: scripts list|reload|run.
             // bn-6keo: script commands.

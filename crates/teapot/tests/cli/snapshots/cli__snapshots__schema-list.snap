@@ -590,6 +590,14 @@ expression: pretty(&listing)
       "summary": "List the attached TUIs and what each has selected"
     },
     {
+      "command": "scripts check",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "scripts.check",
+      "streaming": false,
+      "summary": "Find syntax and API mistakes in scripts without running them"
+    },
+    {
       "command": "scope suggest",
       "destructive": 1,
       "effect": "read-only",

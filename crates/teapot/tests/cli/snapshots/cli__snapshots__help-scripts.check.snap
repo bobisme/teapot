@@ -1,0 +1,54 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Find syntax and API mistakes in scripts without running them
+
+Usage: teapot scripts check [OPTIONS] [NAME|FILE]...
+
+Arguments:
+  [NAME|FILE]...  Scripts to check: a script's name (the file stem, as `scripts list`
+                  shows it) or the path of a `.lua` file. Without any, every script of
+                  the user and the project directories is checked.
+
+Options:
+  -h, --help  Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Reads each script and reports what is wrong without running a line of it, so it is safe on a script you have not trusted: a syntax error (file, line, Lua's message); a hook event that does not exist (with the nearest one); an unknown option or a bad filter in `t.on` (the filter language's own error, with the mistake marked); a `t.` name that does not exist (with the nearest name); a waiting call (`t.http.send`, `t.flows.*`, `t.cmd`) inside a hook, which raises when the hook runs, or at a script's top level; a hook-only method inside a `t.command` function; an API of a later version; a command level that cannot be declared. It also warns when a global or file-level variable is written by a hook and read by a command, or the other way round: hooks and commands run in two separate Lua states that share no variables, so each sees its own copy; keep the value in `t.store`. How far it sees: names written out in the source, found through the variable that holds `require("teapot")`. It cannot see names built at run time (`t[name]`), a filter or an event held in a variable, helper functions (it does not know which role calls them), `require`d modules or `load`ed strings, so a clean result is not a proof. The shared-state warning is a heuristic. Errors are a failed gate: exit 3, with every finding still printed; warnings alone exit 0. Read-only; works with no engine running.
+
+Examples:
+  # Check every script of the project and the user
+  teapot scripts check
+
+  # One script by name
+  teapot scripts check orders
+
+  # A file, as JSON for an agent
+  teapot scripts check ./draft.lua --json
+
+Agent workflow:
+  # Check what you wrote
+  teapot scripts check orders --json
+  {"findings":[{"script":"orders","file":".teapot/scripts/orders.lua","line":4,"severity":"error","code":"unknown-event","message":"t.on: unknown event `reqeust`. Did you mean `request`? Valid events are: request_headers, request, ...","fix":"t.on(\"request\", ...)"}],"advice":[...]}
+
+  # Fix the finding, check again
+  teapot scripts check orders
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

@@ -1,0 +1,38 @@
+---
+source: crates/teapot/tests/cli/scripts_check.rs
+expression: "serde_json::to_string_pretty(&fx.json(&[\"scripts\", \"check\", \"orders\"],\n3)).map(|s| fx.redact(&s)).expect(\"json\")"
+---
+{
+  "advice": [
+    {
+      "level": "info",
+      "message": "checked 1 script (2 hooks, 0 commands written out in the source): 2 errors, 0 warnings. Nothing was run: names built at run time, helper functions and required modules are not seen, and the shared-state warning is a heuristic",
+      "type": "static-check"
+    },
+    {
+      "level": "error",
+      "message": "script-errors: 2 errors in 1 script",
+      "type": "gate-failed"
+    }
+  ],
+  "findings": [
+    {
+      "code": "unknown-event",
+      "file": "<project>/.teapot/scripts/orders.lua",
+      "fix": "t.on(\"request\", ...)",
+      "line": 2,
+      "message": "t.on: unknown event `reqeust`. Did you mean `request`? Valid events are: request_headers, request, response_headers, response, websocket_message, flow_error, tls_connect, start, stop",
+      "script": "orders",
+      "severity": "error"
+    },
+    {
+      "code": "bad-filter",
+      "detail": "error: unknown field `hots`\n  |\n1 | hots:api.example.com\n  | ^^^^\n  = help: did you mean `host`? To search for the text itself, put it in quotes",
+      "file": "<project>/.teapot/scripts/orders.lua",
+      "line": 3,
+      "message": "t.on: bad filter: unknown field `hots`",
+      "script": "orders",
+      "severity": "error"
+    }
+  ]
+}
