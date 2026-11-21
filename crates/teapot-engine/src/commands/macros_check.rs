@@ -2,3 +2,870 @@
 //!
 //! Owner: bn-211n (M4, notes/m4-layout.md). Types:
 //! `teapot_api::commands::macros_check`.
+//!
+//! # What it reads
+//!
+//! The macro, through `MacroDir::load` (the loader that refuses a hostile
+//! file); the flows named by `--flows`, through `FlowReader` (a read-only
+//! connection: with or without a running engine); and `project.db`'s
+//! sessions and secret names, through a read-only connection. It holds no
+//! sender, no socket and no clock: a check cannot send, and the same code
+//! serves the engine and the CLI's own process.
+//!
+//! # What "the recorded responses" are
+//!
+//! A macro file does not record which flows its steps came from, and this
+//! module invents no second storage for responses: the flows are the ids
+//! `--flows` names, one per step in step order (the ids `macros create
+//! --from` takes). The seam where a recorded list of ids would be read is
+//! [`recorded_flow_ids`].
+//!
+//! # What it reports
+//!
+//! By step and location, never by value. Correlation runs on the recorded
+//! exchanges ([`teapot_core::correlate::correlate`]). A value it cannot
+//! explain is reported unless the file already deals with it: the step has a
+//! substitution at that location (a `compute` step or a secret fills it) or
+//! the value is no longer written in the step's request (a reference took
+//! its place). Each rule of the file is read back against its recorded
+//! response with [`teapot_core::correlate::extract_value`]; a rule that
+//! reads nothing is broken. Variables used before they are defined are
+//! refused by `MacroDir::load` already (a usage error naming the step), so
+//! no finding exists for them.
+//!
+//! The check fails (gate, exit 3) with anything found, with a recorded flow
+//! that is gone, and when it is incomplete (a bound of correlation was
+//! reached or a body was cut at the read limit): an incomplete check must
+//! not pass a gate. Nothing in a finding is a credential value: values are
+//! shown as `<N bytes>`, names are escaped and clipped.
+
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::future::{Future, ready};
+
+use teapot_api::commands::macros_check::{
+    CheckFinding, MAX_FLOWS, MacroChecked, MacrosCheck, MacrosCheckArgs, StateChangingStep, kinds,
+    reasons,
+};
+use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply};
+use teapot_core::correlate::{self, Exchange, MAX_BODY, Reply as Recorded, Unexplained, Why};
+use teapot_core::flow::{Destination, Flow, FlowId};
+use teapot_core::macros::{Body, Macro, Reference, Step, decode_base64};
+use teapot_core::session::{Session, SessionName};
+use teapot_store::open::{OpenError, open_read};
+use teapot_store::query::{BodyRead, FlowReader};
+use teapot_store::record::MessageKind;
+use teapot_store::sessions;
+
+use super::Offline;
+use super::flows::{open_reader, query_error};
+use super::macros::{esc, load_macro};
+use super::projects::{ProjectCtx, existing};
+use crate::engine::EngineCtx;
+
+/// The macro file's recorded flow ids.
+///
+/// bn-1752: recorded flow ids. `teapot_core::macros` has no field for the
+/// flows a step came from, so none can be read here; `--flows` is the only
+/// source. When `macros create` records them in the file, return them here
+/// and `--flows` becomes an override.
+const fn recorded_flow_ids(_mac: &Macro) -> Option<Vec<FlowId>> {
+    None
+}
+
+fn count(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+fn finding(step: Option<usize>, kind: &str, detail: String) -> CheckFinding {
+    CheckFinding {
+        step: step.map(count),
+        kind: kind.to_owned(),
+        location: None,
+        name: None,
+        why: None,
+        size: None,
+        detail,
+        fix: None,
+    }
+}
+
+// ---- flows ----------------------------------------------------------------------
+
+/// The ids of `--flows`: numbers, separated by commas or repeated.
+fn parse_flows(args: &MacrosCheckArgs) -> Result<Vec<FlowId>, CommandError> {
+    let mut ids = Vec::new();
+    for item in &args.flows {
+        for word in item.split(',').map(str::trim).filter(|w| !w.is_empty()) {
+            let id = word.parse::<u64>().ok().filter(|n| *n > 0).ok_or_else(|| {
+                CommandError::usage(
+                    reasons::BAD_FLOW_ID,
+                    format!("`{}` is not a flow id (a number from 1)", esc(word)),
+                )
+                .with_fix("teapot flows list")
+            })?;
+            if ids.len() >= MAX_FLOWS {
+                return Err(CommandError::usage(
+                    reasons::FLOWS_MISMATCH,
+                    format!("more than {MAX_FLOWS} flows: a macro has at most {MAX_FLOWS} steps"),
+                )
+                .with_fix("teapot macros show"));
+            }
+            ids.push(FlowId(id));
+        }
+    }
+    Ok(ids)
+}
+
+/// One recorded flow, read: its request and response with bodies decoded
+/// and bounded.
+struct Loaded {
+    flow: Flow,
+    destination: Destination,
+    request_body: Vec<u8>,
+    response_body: Option<Vec<u8>>,
+    /// A body was longer than the read limit.
+    cut: bool,
+}
+
+/// What reading one flow gave.
+enum Read {
+    Ok(Box<Loaded>),
+    /// Not in the store, or not usable; why.
+    Gone(String),
+}
+
+fn read_body(
+    reader: &FlowReader,
+    id: FlowId,
+    kind: MessageKind,
+    cut: &mut bool,
+) -> Result<Vec<u8>, CommandError> {
+    let read = BodyRead {
+        decode: true,
+        max_bytes: MAX_BODY,
+    };
+    match reader.read_body(id, kind, read).map_err(query_error)? {
+        Some(body) => {
+            *cut |= body.cut;
+            Ok(body.bytes)
+        }
+        None => Ok(Vec::new()),
+    }
+}
+
+fn read_flow(reader: &FlowReader, id: FlowId) -> Result<Read, CommandError> {
+    let Some(flow) = reader.get(id).map_err(query_error)? else {
+        return Ok(Read::Gone(format!(
+            "flow {} is not in the store (deleted or never there)",
+            id.0
+        )));
+    };
+    let Some(destination) = flow.destination.clone() else {
+        return Ok(Read::Gone(format!(
+            "flow {} has no destination: it was never sent anywhere",
+            id.0
+        )));
+    };
+    if flow.request.line.is_none() {
+        return Ok(Read::Gone(format!(
+            "flow {} has no parsable request line",
+            id.0
+        )));
+    }
+    let mut cut = false;
+    let request_body = read_body(reader, id, MessageKind::Request, &mut cut)?;
+    let response_body = if flow.response.is_some() {
+        Some(read_body(reader, id, MessageKind::Response, &mut cut)?)
+    } else {
+        None
+    };
+    Ok(Read::Ok(Box::new(Loaded {
+        flow,
+        destination,
+        request_body,
+        response_body,
+        cut,
+    })))
+}
+
+/// The flow's method must be the step's: a flow list in the wrong order or
+/// of another macro is a usage error, not a finding.
+fn check_methods(mac: &Macro, flows: &[(FlowId, Read)]) -> Result<(), CommandError> {
+    for (i, ((id, read), step)) in flows.iter().zip(&mac.steps).enumerate() {
+        let Read::Ok(loaded) = read else { continue };
+        let method = loaded
+            .flow
+            .request
+            .line
+            .as_ref()
+            .map_or_else(String::new, |l| {
+                String::from_utf8_lossy(&l.method.0).into_owned()
+            });
+        if !method.eq_ignore_ascii_case(&step.request.method) {
+            return Err(CommandError::usage(
+                reasons::FLOWS_MISMATCH,
+                format!(
+                    "step {} is a {} but flow {} is a {}: --flows names one flow per step, in step order",
+                    i + 1,
+                    esc(&step.request.method),
+                    id.0,
+                    esc(&method)
+                ),
+            )
+            .with_fix(format!("teapot macros show {}", esc(&mac.name))));
+        }
+    }
+    Ok(())
+}
+
+// ---- values the file already deals with ------------------------------------------
+
+/// `text` with every byte outside the unreserved set as `%XX`.
+fn percent_encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// The literal text a step sends: URL, header values, body.
+fn literal_text(step: &Step) -> Vec<u8> {
+    let mut out = step.request.url.literal_text().into_bytes();
+    for header in &step.request.headers {
+        out.push(b'\n');
+        out.extend_from_slice(header.1.literal_text().as_bytes());
+    }
+    match &step.request.body {
+        Some(Body::Text(t)) => {
+            out.push(b'\n');
+            out.extend_from_slice(t.literal_text().as_bytes());
+        }
+        Some(Body::Base64(b)) => {
+            out.push(b'\n');
+            if let Ok(bytes) = decode_base64(b) {
+                out.extend(bytes);
+            }
+        }
+        None => {}
+    }
+    out
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// The name of a JSON leaf as a substitution writes it: without the root.
+fn plain_name(name: &str) -> &str {
+    name.strip_prefix("$.").unwrap_or(name)
+}
+
+/// Whether the step's file already fills `u`'s location with a
+/// substitution.
+fn substituted(step: &Step, u: &Unexplained) -> bool {
+    step.substitute.iter().any(|s| {
+        let at = s.at.location().name();
+        let same_kind =
+            at == u.location.as_str() || (at == "json+" && u.location.as_str() == "json");
+        same_kind && s.at.path().eq_ignore_ascii_case(plain_name(&u.name))
+    })
+}
+
+/// Whether the file still writes the value itself in the step's request: a
+/// value a reference or a substitution replaced is dealt with; one left
+/// literal is sent as recorded and goes stale.
+fn written_literally(step: &Step, value: &str) -> bool {
+    let text = literal_text(step);
+    contains(&text, value.as_bytes()) || contains(&text, percent_encode(value).as_bytes())
+}
+
+// ---- reporting ---------------------------------------------------------------------
+
+const fn why_word(why: Why) -> &'static str {
+    match why {
+        Why::NotFound => "not-found",
+        Why::Encoded { .. } => "encoded",
+        Why::NoRule { .. } => "no-rule",
+        Why::NoSubstitution => "no-substitution",
+        Why::Limit => "limit",
+        _ => "other",
+    }
+}
+
+fn why_text(why: Why) -> String {
+    match why {
+        Why::NotFound => {
+            "appeared in no earlier response (usually a value made by script in the browser)"
+                .to_owned()
+        }
+        Why::Encoded { step, encoding } => format!(
+            "appears in the response of step {} only {} (no extract rule decodes it)",
+            step + 1,
+            match encoding {
+                correlate::Encoding::UrlEncoded => "url-encoded",
+                correlate::Encoding::Base64 => "base64-encoded",
+                correlate::Encoding::JsonEscaped => "JSON-escaped",
+            }
+        ),
+        Why::NoRule { step } => format!(
+            "is in the response of step {} where no rule reads it exactly",
+            step + 1
+        ),
+        Why::NoSubstitution => "is in a place no substitution can write".to_owned(),
+        Why::Limit => "was not reached before a bound of the check".to_owned(),
+        _ => "could not be explained".to_owned(),
+    }
+}
+
+const fn why_fix(why: Why) -> &'static str {
+    match why {
+        Why::NotFound => {
+            "make the value with a `compute` step (a Lua command that returns it) and put {{name}} in its place; a credential belongs in a session secret, written {{secret:<session>.<name>}}"
+        }
+        Why::Encoded { .. } => "add a `compute` step that decodes it: no extract rule can",
+        Why::NoRule { .. } => "add an extract rule by hand that reads it from that response",
+        Why::NoSubstitution => "set it with a `compute` step",
+        Why::Limit => "check fewer steps at once",
+        _ => "look at the step",
+    }
+}
+
+fn unexplained_finding(u: &Unexplained) -> CheckFinding {
+    let size = u.preview();
+    let name = esc(&u.name);
+    CheckFinding {
+        step: Some(count(u.step + 1)),
+        kind: kinds::UNEXPLAINED.to_owned(),
+        location: Some(u.location.as_str().to_owned()),
+        name: Some(name.clone()),
+        why: Some(why_word(u.why).to_owned()),
+        size: Some(size.clone()),
+        detail: format!(
+            "step {} sends {} `{name}` ({size}), which {}",
+            u.step + 1,
+            u.location.as_str(),
+            why_text(u.why)
+        ),
+        fix: Some(why_fix(u.why).to_owned()),
+    }
+}
+
+// ---- sessions ------------------------------------------------------------------------
+
+/// `scheme`, `host` (as on the wire) and port of the step's literal URL.
+fn origin_of(step: &Step) -> Option<(&'static str, String, u16)> {
+    let url = step.request.url.as_str();
+    let (scheme, rest, default) = if let Some(r) = url.strip_prefix("https://") {
+        ("https", r, 443)
+    } else {
+        ("http", url.strip_prefix("http://")?, 80)
+    };
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let (host, port) = if authority.starts_with('[') {
+        let end = authority.find(']')?;
+        let port = authority[end + 1..].strip_prefix(':');
+        (&authority[..=end], port)
+    } else {
+        match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        }
+    };
+    if host.is_empty() || host.contains("{{") {
+        return None;
+    }
+    let port = match port {
+        Some(p) => p.parse::<u16>().ok()?,
+        None => default,
+    };
+    Some((scheme, host.to_owned(), port))
+}
+
+/// The origin as `sessions set --origin` writes it.
+fn origin_text(scheme: &str, host: &str, port: u16) -> String {
+    let default = if scheme == "https" { 443 } else { 80 };
+    if port == default {
+        format!("{scheme}://{host}")
+    } else {
+        format!("{scheme}://{host}:{port}")
+    }
+}
+
+fn session_error(error: &impl std::fmt::Display) -> CommandError {
+    CommandError::system("sessions-unreadable", esc(&error.to_string()))
+        .with_fix("teapot projects verify")
+}
+
+/// The static checks of every credential reference: session, secret,
+/// header, origin.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one pass over the references, one finding per rule"
+)]
+fn check_references(
+    ctx: &impl ProjectCtx,
+    mac: &Macro,
+    session: Option<&str>,
+    out: &mut Vec<CheckFinding>,
+) -> Result<usize, CommandError> {
+    let references = mac.references();
+    let wants_db = session.is_some()
+        || references
+            .iter()
+            .any(|(_, r)| matches!(r, Reference::Secret { .. } | Reference::SessionHeader(_)));
+    if !wants_db {
+        return Ok(0);
+    }
+    let conn = open_read(&existing(ctx)?).map_err(|e| match e {
+        OpenError::NotFound { .. } => CommandError::usage(
+            "no-project",
+            "there is no project database to look sessions up in".to_owned(),
+        )
+        .with_fix("teapot projects init"),
+        other => session_error(&other),
+    })?;
+    // The named session, for session.header references.
+    let named: Option<(String, Option<Session>)> = match session {
+        None => None,
+        Some(text) => {
+            let found = SessionName::new(text)
+                .ok()
+                .map(|n| sessions::load(&conn, &n))
+                .transpose()
+                .map_err(|e| session_error(&e))?
+                .flatten();
+            if found.is_none() {
+                return Err(CommandError::usage(
+                    "no-such-session",
+                    format!("there is no session named `{}`", esc(text)),
+                )
+                .with_fix("teapot sessions list"));
+            }
+            Some((text.to_owned(), found))
+        }
+    };
+    let mut seen: BTreeSet<(usize, String, String)> = BTreeSet::new();
+    let mut unchecked = 0usize;
+    let mut loaded: Vec<(String, Option<Session>)> = Vec::new();
+    for (site, reference) in references {
+        let Some(step_no) = site.step else { continue };
+        let step = &mac.steps[step_no - 1];
+        let (session_name, secret, header) = match reference {
+            Reference::Secret { session, name } => (session.clone(), Some(name.clone()), None),
+            Reference::SessionHeader(h) => {
+                if let Some((n, _)) = &named {
+                    (n.clone(), None, Some(h.clone()))
+                } else {
+                    unchecked += 1;
+                    continue;
+                }
+            }
+            _ => continue,
+        };
+        if !seen.insert((step_no, session_name.clone(), reference.to_string())) {
+            continue;
+        }
+        let shown = esc(&reference.to_string());
+        let found = if let Some(pos) = loaded.iter().position(|(n, _)| *n == session_name) {
+            loaded[pos].1.clone()
+        } else {
+            let value = SessionName::new(&session_name)
+                .ok()
+                .map(|n| sessions::load(&conn, &n))
+                .transpose()
+                .map_err(|e| session_error(&e))?
+                .flatten();
+            loaded.push((session_name.clone(), value.clone()));
+            value
+        };
+        let Some(found) = found else {
+            let mut f = finding(
+                Some(step_no),
+                kinds::NO_SUCH_SESSION,
+                format!(
+                    "step {step_no}: {shown} names the session `{}`, which does not exist in the project",
+                    esc(&session_name)
+                ),
+            );
+            f.location = Some(esc(&site.field));
+            f.name = Some(esc(&session_name));
+            f.fix = Some("create the session, or take the reference out of the macro".to_owned());
+            out.push(f);
+            continue;
+        };
+        if let Some(secret) = &secret {
+            let held = sessions::secret_names(&conn, &found.name).map_err(|e| session_error(&e))?;
+            if !held.iter().any(|n| n.as_str() == secret) {
+                let mut f = finding(
+                    Some(step_no),
+                    kinds::NO_SUCH_SECRET,
+                    format!(
+                        "step {step_no}: {shown}: the session `{}` has no secret named `{}`",
+                        found.name.as_str(),
+                        esc(secret)
+                    ),
+                );
+                f.location = Some(esc(&site.field));
+                f.name = Some(esc(secret));
+                f.fix = Some(
+                    "add the secret to the session, or take the reference out of the macro"
+                        .to_owned(),
+                );
+                out.push(f);
+            }
+        }
+        if let Some(header) = &header
+            && !found
+                .headers()
+                .iter()
+                .any(|h| h.name().eq_ignore_ascii_case(header))
+        {
+            let mut f = finding(
+                Some(step_no),
+                kinds::NO_SUCH_HEADER,
+                format!(
+                    "step {step_no}: {shown}: the session `{}` has no extra header `{}`",
+                    found.name.as_str(),
+                    esc(header)
+                ),
+            );
+            f.location = Some(esc(&site.field));
+            f.name = Some(esc(header));
+            f.fix = Some("set the header on the session, or take the reference out".to_owned());
+            out.push(f);
+        }
+        if let Some((scheme, host, port)) = origin_of(step)
+            && !found.sends_credentials_to(scheme, &host, port)
+        {
+            let origin = origin_text(scheme, &host, port);
+            let mut f = finding(
+                Some(step_no),
+                kinds::SESSION_ORIGIN,
+                format!(
+                    "step {step_no}: {shown} would go to {}, which the session `{}` does not send credentials to (reason session-origin)",
+                    esc(&origin),
+                    found.name.as_str()
+                ),
+            );
+            f.location = Some(esc(&site.field));
+            f.name = Some(esc(&session_name));
+            f.fix = Some(format!(
+                "teapot sessions set {} --add-origin {}, or remove the reference",
+                found.name.as_str(),
+                esc(&origin)
+            ));
+            out.push(f);
+        }
+    }
+    Ok(unchecked)
+}
+
+// ---- the command -----------------------------------------------------------------------
+
+/// Reads the recorded responses and compares them with the file.
+#[allow(
+    clippy::too_many_lines,
+    reason = "read, rules, correlation: one sequence"
+)]
+fn check_recording(
+    ctx: &impl ProjectCtx,
+    mac: &Macro,
+    ids: &[FlowId],
+    findings: &mut Vec<CheckFinding>,
+) -> Result<bool, CommandError> {
+    let reader = open_reader(ctx)?;
+    let mut flows: Vec<(FlowId, Read)> = Vec::new();
+    for id in ids {
+        flows.push((*id, read_flow(&reader, *id)?));
+    }
+    check_methods(mac, &flows)?;
+    let mut complete = true;
+    let mut all_there = true;
+    for (i, (_, read)) in flows.iter().enumerate() {
+        match read {
+            Read::Gone(why) => {
+                all_there = false;
+                complete = false;
+                let mut f = finding(
+                    Some(i + 1),
+                    kinds::FLOW_GONE,
+                    format!(
+                        "step {}: {why}; the check cannot vouch for this step",
+                        i + 1
+                    ),
+                );
+                f.fix = Some("record the macro again from flows that are still there".to_owned());
+                findings.push(f);
+            }
+            Read::Ok(loaded) if loaded.cut => {
+                complete = false;
+                findings.push(finding(
+                    Some(i + 1),
+                    kinds::INCOMPLETE,
+                    format!(
+                        "step {}: a recorded body is longer than the {MAX_BODY} bytes the check reads",
+                        i + 1
+                    ),
+                ));
+            }
+            Read::Ok(_) => {}
+        }
+    }
+    // The rules of the file against their recorded responses.
+    for (i, ((_, read), step)) in flows.iter().zip(&mac.steps).enumerate() {
+        let Read::Ok(loaded) = read else { continue };
+        let reply = loaded
+            .flow
+            .response
+            .as_ref()
+            .zip(loaded.response_body.as_deref())
+            .map(|(r, body)| Recorded {
+                headers: &r.headers,
+                body,
+            });
+        for rule in &step.extract {
+            let reads = reply
+                .as_ref()
+                .is_some_and(|r| correlate::extract_value(rule, r).is_some());
+            if reads {
+                continue;
+            }
+            let mut f = finding(
+                Some(i + 1),
+                kinds::BROKEN_RULE,
+                format!(
+                    "step {}: the rule `{}` ({}) reads nothing from the recorded response{}",
+                    i + 1,
+                    esc(&rule.name),
+                    rule.from.name(),
+                    if reply.is_none() {
+                        " (the flow has no response)"
+                    } else {
+                        ""
+                    }
+                ),
+            );
+            f.location = Some(rule.from.name().to_owned());
+            f.name = Some(esc(&rule.name));
+            f.fix = Some("record the step again, or write the rule by hand".to_owned());
+            findings.push(f);
+        }
+    }
+    // Correlation over exchanges that are all there: a missing one would
+    // shift every later step.
+    if !all_there {
+        return Ok(complete);
+    }
+    let mut exchanges: Vec<Exchange<'_>> = Vec::new();
+    for (i, (id, read)) in flows.iter().enumerate() {
+        let Read::Ok(loaded) = read else { continue };
+        let response = loaded
+            .flow
+            .response
+            .as_ref()
+            .zip(loaded.response_body.as_deref());
+        let Some(exchange) = Exchange::from_flow(
+            &loaded.destination,
+            &loaded.flow.request,
+            &loaded.request_body,
+            response,
+        ) else {
+            findings.push(finding(
+                Some(i + 1),
+                kinds::FLOW_GONE,
+                format!("step {}: flow {} cannot be read as a request", i + 1, id.0),
+            ));
+            return Ok(false);
+        };
+        exchanges.push(exchange);
+    }
+    let correlation = correlate::correlate(&exchanges);
+    if correlation.stats.limited {
+        complete = false;
+        findings.push(finding(
+            None,
+            kinds::INCOMPLETE,
+            "a bound of correlation was reached (too many exchanges, candidates or bytes): the check did not look at everything".to_owned(),
+        ));
+    }
+    for u in &correlation.unexplained {
+        let Some(step) = mac.steps.get(u.step) else {
+            continue;
+        };
+        if substituted(step, u) {
+            continue;
+        }
+        if !written_literally(step, u.value().expose_secret()) {
+            continue;
+        }
+        findings.push(unexplained_finding(u));
+    }
+    Ok(complete)
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "the command: checks, then the reply's advice"
+)]
+fn check(
+    ctx: &impl ProjectCtx,
+    args: &MacrosCheckArgs,
+) -> Result<Reply<MacroChecked>, CommandError> {
+    let name = args.name.as_str();
+    let (_, loaded) = load_macro(ctx, name)?;
+    let mac = &loaded.mac;
+    let mut ids = parse_flows(args)?;
+    if ids.is_empty() {
+        ids = recorded_flow_ids(mac).unwrap_or_default();
+    }
+    if !ids.is_empty() && ids.len() != mac.steps.len() {
+        return Err(CommandError::usage(
+            reasons::FLOWS_MISMATCH,
+            format!(
+                "macro `{}` has {} steps and {} flows were named: --flows takes one flow per step, in step order",
+                esc(name),
+                mac.steps.len(),
+                ids.len()
+            ),
+        )
+        .with_fix(format!("teapot macros show {}", esc(name))));
+    }
+    if args.no_responses && !ids.is_empty() {
+        return Err(CommandError::usage(
+            reasons::FLOWS_MISMATCH,
+            "--no-responses and --flows contradict each other: name flows to check responses, or none to skip them".to_owned(),
+        )
+        .with_fix(format!("teapot macros check {}", esc(name))));
+    }
+    let mut findings: Vec<CheckFinding> = Vec::new();
+    let responses_checked = !ids.is_empty();
+    let mut complete = if responses_checked {
+        check_recording(ctx, mac, &ids, &mut findings)?
+    } else {
+        true
+    };
+    let unchecked = check_references(ctx, mac, args.session.as_deref(), &mut findings)?;
+    if !responses_checked && !args.no_responses {
+        // No response was looked at: that is not a pass.
+        let mut f = finding(
+            None,
+            kinds::INCOMPLETE,
+            "no recorded responses were available, so no extraction was tried and no value was compared".to_owned(),
+        );
+        f.why = Some("responses-not-checked".to_owned());
+        f.fix = Some(
+            "name the recorded flows, one per step: --flows <ids>; or --no-responses to check only the file".to_owned(),
+        );
+        findings.push(f);
+    }
+    findings.sort_by_key(|f| f.step.unwrap_or(0));
+    let state_changing: Vec<StateChangingStep> = mac
+        .steps
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.state_changing)
+        .map(|(i, s)| StateChangingStep {
+            step: count(i + 1),
+            method: esc(&s.request.method),
+            url: esc(s.request.url.as_str()),
+        })
+        .collect();
+    complete &= !findings.iter().any(|f| f.kind == kinds::INCOMPLETE);
+    let ok = findings.is_empty() && complete;
+    let checked = MacroChecked {
+        name: mac.name.clone(),
+        step_count: count(mac.steps.len()),
+        responses_checked,
+        complete,
+        ok,
+        findings,
+        state_changing,
+    };
+    let mut reply = Reply::new(checked.clone());
+    if !responses_checked && args.no_responses {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Info,
+            "responses-not-checked",
+            "--no-responses: only the file was checked (sessions, secrets, origins, state-changing steps); unexplained values and broken rules were not looked for",
+        ));
+    }
+    if mac
+        .references()
+        .iter()
+        .any(|(_, r)| matches!(r, Reference::SessionCookie(_)))
+    {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Info,
+            "cookie-references-not-checked",
+            "{{session.cookie.<name>}} references were not checked: cookies are resolved at send time by cookie matching, and `macros verify` checks them, not this command",
+        ));
+    }
+    if unchecked > 0 {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Info,
+            "session-headers-unchecked",
+            format!(
+                "{unchecked} {{{{session.header.<name>}}}} reference{} not checked: name the session the macro runs in with --session",
+                if unchecked == 1 { " was" } else { "s were" }
+            ),
+        ));
+    }
+    if !checked.state_changing.is_empty() {
+        let steps: Vec<String> = checked
+            .state_changing
+            .iter()
+            .map(|s| s.step.to_string())
+            .collect();
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Info,
+            "state-changing",
+            format!(
+                "step{} {} change{} state on the target: running the macro repeats them",
+                if steps.len() == 1 { "" } else { "s" },
+                steps.join(", "),
+                if steps.len() == 1 { "s" } else { "" }
+            ),
+        ));
+    }
+    if !checked.ok {
+        let n = checked.findings.len();
+        reply = reply.fail_gate(
+            reasons::FINDINGS,
+            format!(
+                "{n} finding{}{}",
+                if n == 1 { "" } else { "s" },
+                if checked.complete {
+                    ""
+                } else {
+                    "; the check is incomplete"
+                }
+            ),
+        );
+    }
+    Ok(reply.next(format!("teapot macros show {}", esc(name))))
+}
+
+impl Handler<Offline> for MacrosCheck {
+    fn run(
+        ctx: &Offline,
+        args: MacrosCheckArgs,
+    ) -> impl Future<Output = Result<Reply<MacroChecked>, CommandError>> + Send {
+        ready(check(ctx, &args))
+    }
+}
+
+impl Handler<EngineCtx> for MacrosCheck {
+    fn run(
+        ctx: &EngineCtx,
+        args: MacrosCheckArgs,
+    ) -> impl Future<Output = Result<Reply<MacroChecked>, CommandError>> + Send {
+        ready(check(ctx, &args))
+    }
+}

@@ -2,11 +2,12 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: help
 ---
-list, remove, show
+check, list, remove, show
 
 Usage: teapot macros [OPTIONS] <COMMAND>
 
 Commands:
+  check   Check a macro against its recorded responses, sending nothing
   list    List the project's macros and whether each is verified
   remove  Delete a macro file
   show    Show a macro: its steps, what each reads and substitutes, and its references

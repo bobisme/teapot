@@ -227,6 +227,7 @@ pub const OFFLINE: &[Register<Offline>] = &[
     Registry::register::<teapot_api::commands::macros::MacrosRemove>,
     // bn-1752: macros create --from.
     // bn-211n: macros check.
+    Registry::register::<teapot_api::commands::macros_check::MacrosCheck>,
     // bn-3v8u: macros run (needs an engine: no line).
     // bn-1ocx: macros verify (needs an engine: no line).
     // bn-32p3: crawl status (from the store, if offline).
@@ -375,6 +376,7 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     Registry::register::<teapot_api::commands::macros::MacrosRemove>,
     // bn-1752: macros record|stop|create.
     // bn-211n: macros check.
+    Registry::register::<teapot_api::commands::macros_check::MacrosCheck>,
     // bn-3v8u: macros run.
     // bn-1ocx: macros verify.
     // bn-32p3: crawl start|status|stop.
