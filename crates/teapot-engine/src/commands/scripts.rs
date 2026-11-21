@@ -20,7 +20,6 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use asupersync::Cx;
-use asupersync::channel::oneshot;
 use teapot_api::commands::scripts::{
     ReloadResult, RunResult, ScriptRow, ScriptsList, ScriptsListArgs, ScriptsReload,
     ScriptsReloadArgs, ScriptsRun, ScriptsRunArgs, state,
@@ -29,13 +28,14 @@ use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply};
 use teapot_core::dirs::Env;
 use teapot_lua::error::ScriptError;
 use teapot_lua::loader::{Places, bundled, discover_opened};
-use teapot_lua::ops::{Caller, Job, JobError, JobId, JobKind, JobResult, OpError};
+use teapot_lua::ops::{Caller, JobError, JobKind, OpError};
 use teapot_lua::registrations::Registrations;
 use teapot_lua::script::{ScriptId, Source};
 
 use super::Offline;
 use super::projects::{ProjectCtx, located};
 use crate::engine::EngineCtx;
+use crate::lua::commands::run_job;
 use crate::lua::health::{self, HealthReport, ScriptHealth};
 use crate::lua::loader::{
     LoadError, ScriptDirs, ScriptEntry, ScriptSet, ScriptStatus, TrustCheck, off_worker,
@@ -580,22 +580,6 @@ fn unreadable(error: Unreadable, arg: &str) -> CommandError {
     }
 }
 
-/// Cancels the job when the command ends before the job does: the caller
-/// went away (Ctrl-C, a closed connection) and the future was dropped.
-struct CancelOnDrop<'a> {
-    ctx: &'a EngineCtx,
-    job: JobId,
-    done: bool,
-}
-
-impl Drop for CancelOnDrop<'_> {
-    fn drop(&mut self) {
-        if !self.done {
-            self.ctx.lua.cancel_job(self.job);
-        }
-    }
-}
-
 fn job_error(error: &JobError, file: &str) -> CommandError {
     match error {
         // bn-pba0: stopped by the stop path, or refused while a pass stop
@@ -754,38 +738,22 @@ impl Handler<EngineCtx> for ScriptsRun {
             found.text
         };
 
-        let (tx, mut rx) = oneshot::channel::<JobResult>();
-        let id = crate::lua::next_job_id();
-        let job = Job {
-            id,
-            kind: JobKind::RunFile {
+        let shown = found.path.display().to_string();
+        let outcome = run_job(
+            &ctx.lua,
+            &cx,
+            JobKind::RunFile {
                 path: found.path.clone(),
                 args: args.args.clone().into_boxed_slice(),
                 source: source.into_boxed_slice(),
             },
-            caller: Caller {
+            Caller {
                 script: Some(stem),
                 depth: 0,
             },
-            done: Box::new(move |result| {
-                let _ = tx.send_blocking(result);
-            }),
-        };
-        let mut guard = CancelOnDrop {
-            ctx,
-            job: id,
-            done: false,
-        };
-        let shown = found.path.display().to_string();
-        let outcome = match ctx.lua.submit(job) {
-            Ok(()) => rx
-                .recv(&cx)
-                .await
-                .map_err(|_| CommandError::system("job-lost", "the job ended without a result")),
-            Err(e) => Ok(Err(e)),
-        };
-        guard.done = true;
-        match outcome? {
+        )
+        .await;
+        match outcome {
             Ok(result) => Ok(Reply::new(RunResult {
                 file: shown,
                 result,

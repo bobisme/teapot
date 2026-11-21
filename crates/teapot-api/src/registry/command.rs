@@ -664,6 +664,63 @@ impl<'de> Deserialize<'de> for NoArgs {
 /// The schema extension key that marks a secret argument.
 pub const SECRET_MARK: &str = "x-teapot-secret";
 
+/// The schema extension key that marks a secret argument whose audit
+/// reference also carries the SHA-256 and byte length of its text.
+pub const DIGEST_MARK: &str = "x-teapot-digest";
+/// A secret text argument that the audit log identifies by content.
+///
+/// The reference holds the text's SHA-256 and byte length, never the text
+/// reference holds the text's SHA-256 and byte length, never the text
+/// (bn-hnd4: `lua eval`'s code). Only for text of enough variety that a
+/// digest does not reveal it; a password is a [`Secret`], not this.
+///
+/// Everything said of [`Secret`] holds here as well.
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Digested(String);
+
+impl Digested {
+    /// Wraps the text.
+    #[must_use]
+    pub const fn new(value: String) -> Self {
+        Self(value)
+    }
+
+    /// The text. Name the use at the call site; never log it.
+    #[must_use]
+    pub const fn expose(&self) -> &String {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Digested {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Digested(<redacted>)")
+    }
+}
+
+impl JsonSchema for Digested {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        "Digested".into()
+    }
+
+    fn schema_id() -> Cow<'static, str> {
+        "teapot_api::Digested".into()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let mut schema = generator.subschema_for::<String>();
+        schema.insert("writeOnly".to_owned(), Value::Bool(true));
+        schema.insert(SECRET_MARK.to_owned(), Value::Bool(true));
+        schema.insert(DIGEST_MARK.to_owned(), Value::Bool(true));
+        schema
+    }
+}
+
 /// A secret argument value: a password, token, cookie or key.
 ///
 /// Using this type is how an argument is declared secret. Its schema carries

@@ -654,6 +654,14 @@ expression: pretty(&listing)
       "summary": "List the trusted digests of this project's scripts"
     },
     {
+      "command": "lua eval",
+      "destructive": 2,
+      "effect": "mutating",
+      "name": "lua.eval",
+      "streaming": false,
+      "summary": "Run a Lua chunk once in the running engine and print what it returns"
+    },
+    {
       "command": "scope suggest",
       "destructive": 1,
       "effect": "read-only",

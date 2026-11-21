@@ -42,3 +42,6 @@ Extend teapot with Lua scripts
 
 13. See the commands the running engine's scripts define (t.command); each runs as `teapot <noun> <verb>` with --help like a built-in
    teapot commands list
+
+14. Try one line against the running engine (level 2: --yes off a terminal; refused while the policy is locked)
+   teapot lua eval 'return 1 + 1' --yes

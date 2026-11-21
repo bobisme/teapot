@@ -284,6 +284,46 @@ async fn run(lua: &super::Lua, info: &CommandInfo, args: Value) -> Result<Envelo
     })?;
     // bn-125r: one deeper than the job whose `t.cmd` called it, bounded.
     let depth = super::ops::cmd::job_depth(name)?;
+    let result = run_job(
+        lua,
+        &cx,
+        JobKind::Command {
+            name: name.to_owned(),
+            args,
+        },
+        Caller {
+            script,
+            // bn-125r: a command called by `t.cmd` from a job is one deeper.
+            depth,
+        },
+    )
+    .await;
+    match result {
+        Ok(value) => Ok(Envelope {
+            key: Cow::Borrowed(RESULT_KEY),
+            value,
+            advice: Vec::new(),
+            exit: Exit::Success,
+        }),
+        Err(e) => Err(job_error(name, e)),
+    }
+}
+
+/// Submits `kind` as a job in the check state and waits for its result.
+///
+/// The one path of script commands, `scripts run` and `lua eval` (bn-hnd4).
+/// Dropping the returned future (the client went away) cancels the job.
+///
+/// # Errors
+///
+/// The job's own [`JobError`]; [`JobError::Unavailable`] when the check
+/// state refused it or ended before the job did.
+pub async fn run_job(
+    lua: &super::Lua,
+    cx: &Cx,
+    kind: JobKind,
+    caller: Caller,
+) -> Result<Value, JobError> {
     let (tx, mut rx) = oneshot::channel::<JobResult>();
     let job = super::next_job_id();
     let mut guard = CancelOnDrop {
@@ -293,38 +333,22 @@ async fn run(lua: &super::Lua, info: &CommandInfo, args: Value) -> Result<Envelo
     };
     let submitted = lua.submit(Job {
         id: job,
-        kind: JobKind::Command {
-            name: name.to_owned(),
-            args,
-        },
-        caller: Caller {
-            script,
-            // bn-125r: a command called by `t.cmd` from a job is one deeper.
-            depth,
-        },
+        kind,
+        caller,
         done: Box::new(move |result| {
             let _ = tx.send_blocking(result);
         }),
     });
-    if let Err(e) = submitted {
-        guard.armed = false;
-        return Err(job_error(name, e));
-    }
-    let result = rx.recv(&cx).await;
-    guard.armed = false;
-    match result {
-        Ok(Ok(value)) => Ok(Envelope {
-            key: Cow::Borrowed(RESULT_KEY),
-            value,
-            advice: Vec::new(),
-            exit: Exit::Success,
+    let result = match submitted {
+        Ok(()) => rx.recv(cx).await.unwrap_or_else(|_| {
+            Err(JobError::Unavailable(
+                "the check state ended before the job finished".to_owned(),
+            ))
         }),
-        Ok(Err(e)) => Err(job_error(name, e)),
-        Err(_) => Err(CommandError::system(
-            "lua-unavailable",
-            format!("the check state ended before {name} finished"),
-        )),
-    }
+        Err(e) => Err(e),
+    };
+    guard.armed = false;
+    result
 }
 
 /// A job's failure as the command's error (module doc, "Errors").
