@@ -46,29 +46,56 @@ pub fn tabs(
     }
 }
 
-/// Draws `toasts` (role, text) one per row, the newest at the bottom, each
-/// right-aligned in `area` and no wider than `max_width`. Nothing is drawn
-/// outside `area`.
+/// Draws a stack of toasts, the newest at the bottom.
+///
+/// `toasts` are (role, lines), already wrapped by `shell::toasts::layout` to
+/// fit `max_width` less the two padding columns. Each is right-aligned in `area`, its lines padded to one
+/// width. When the stack is taller than `area`, the oldest toasts go first (a toast
+/// is never drawn in part, unless it alone is taller than `area`). Nothing is
+/// drawn outside `area`.
 pub fn toast_stack(
     surface: &mut Surface<'_, '_>,
     area: Rect,
-    toasts: &[(Role, &str)],
+    toasts: &[(Role, Vec<String>)],
     max_width: u16,
 ) {
-    let shown = toasts.len().min(usize::from(area.height));
-    let skip = toasts.len() - shown;
-    let Ok(rows) = u16::try_from(shown) else {
-        return;
-    };
-    for (n, (role, text)) in toasts.iter().skip(skip).enumerate() {
-        let Ok(n) = u16::try_from(n) else { break };
-        let want = u16::try_from(text.chars().count() + 2).unwrap_or(u16::MAX);
+    let height = usize::from(area.height);
+    // Keep the newest toasts that fit.
+    let mut rows = 0;
+    let mut first = toasts.len();
+    while first > 0 {
+        let take = toasts[first - 1].1.len();
+        if rows + take > height && rows > 0 {
+            break;
+        }
+        rows += take.min(height);
+        first -= 1;
+    }
+    let mut y = area.bottom();
+    for (role, lines) in toasts[first..].iter().rev() {
+        let lines = &lines[..lines.len().min(height)];
+        let widest = lines
+            .iter()
+            .map(|l| Span::raw(l.as_str()).width())
+            .max()
+            .unwrap_or(0);
+        let want = u16::try_from(widest + 2).unwrap_or(u16::MAX);
         let width = want.min(max_width).min(area.width);
-        let y = area.bottom() - rows + n;
-        let rect = Rect::new(area.right() - width, y, width, 1);
-        surface.line(
-            rect,
-            &Line::from_spans([Span::styled(format!(" {text} "), role.style().reverse())]),
-        );
+        for text in lines.iter().rev() {
+            if y <= area.y {
+                return;
+            }
+            y -= 1;
+            let pad = usize::from(width.saturating_sub(2))
+                .saturating_sub(Span::raw(text.as_str()).width());
+            let rect = Rect::new(area.right() - width, y, width, 1);
+            surface.line(
+                rect,
+                &Line::from_spans([Span::styled(
+                    format!(" {text}{} ", " ".repeat(pad)),
+                    role.style().reverse(),
+                )]),
+            );
+        }
     }
 }
