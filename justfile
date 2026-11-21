@@ -8,6 +8,12 @@ check:
     cargo clippy --workspace --all-targets --locked -- -D warnings
     cargo test --workspace --locked
 
+# Hook throughput benchmark (bn-26qc, notes/m3-exit.md): slow, never part of `check`. Needs `oha`.
+# Knobs: LUA_BENCH_SECS, LUA_BENCH_ROUNDS, LUA_BENCH_ONLY, LUA_BENCH_CALLS; run it on a quiet machine.
+lua-bench:
+    cargo test -p teapot-lua --release --locked --test limiter_bench -- --ignored --nocapture
+    cargo test -p teapot-engine --release --locked --test lab lua_bench -- --ignored --nocapture --test-threads=1
+
 # Build every fuzz target (stable toolchain, no sanitizer) so they cannot rot. Needs cargo-fuzz.
 fuzz-build:
     cd crates/teapot-core && cargo fuzz build -s none --target "$(rustc -vV | sed -n 's/^host: //p')"
