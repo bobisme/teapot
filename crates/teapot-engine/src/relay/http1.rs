@@ -196,9 +196,11 @@ impl InnerHttp for Http1Loop {
             first: Vec::new(),
             inside_tunnel: true,
         };
+        // bn-2nel: the `tls_connect` hooks' tags, for every flow of the stream.
+        let tags = conn.tags;
         async move {
             // Boxed: this loop runs inside `connect::serve`'s future.
-            match Box::pin(serve_requests(cx, ctx, stream, info)).await {
+            match Box::pin(serve_requests(cx, ctx, stream, info, tags)).await {
                 Served::Ended(ended) => ended,
                 // `inside_tunnel` answers a `CONNECT` itself; never here.
                 Served::Connect(_) => Ended::Failed(Failure::Unusable("connect-inside-tunnel")),
@@ -344,7 +346,7 @@ where
     R: Resolve + 'static,
     D: Dial,
 {
-    match serve_requests(cx, ctx, client, info).await {
+    match serve_requests(cx, ctx, client, info, Vec::new()).await {
         Served::Ended(ended) => ended,
         Served::Connect(c) => {
             let ConnectHead {
@@ -378,12 +380,14 @@ struct ConnectHead<S> {
 
 /// The request loop without the `CONNECT` hand-off. The tunnel's inner loop
 /// enters here: calling [`serve_http1`] from inside `connect::serve` would
-/// instantiate it for ever-deeper stream types.
+/// instantiate it for ever-deeper stream types. `tags` go on every flow
+/// read (bn-2nel: an intercepted `CONNECT`'s `tls_connect` tags).
 async fn serve_requests<S, R, D>(
     cx: &Cx,
     ctx: &ConnContext<R, D>,
     client: S,
     info: ConnInfo,
+    tags: Vec<String>,
 ) -> Served<S>
 where
     S: ConnStream,
@@ -401,6 +405,7 @@ where
         client_ended: false,
         inside_tunnel: info.inside_tunnel,
         shut: false,
+        tags,
     };
     match conn.run().await {
         RunEnd::Ended(Ended::Clean) if conn.shut => Served::Ended(Ended::Clean),
@@ -613,6 +618,8 @@ struct Http1<'a, S, R, D: Dial> {
     inside_tunnel: bool,
     /// The client stream was already shut down (a lingering close).
     shut: bool,
+    /// bn-2nel: tags for every flow of the connection (`serve_requests`).
+    tags: Vec<String>,
 }
 
 impl<S, R, D> Http1<'_, S, R, D>
@@ -1366,7 +1373,8 @@ where
         for action in actions {
             match action {
                 Action::Capture(event) => {
-                    Self::capture(self.cx, self.ctx.relay.capture_give_up, fl, event).await;
+                    let conn = (&self.facts, self.tags.as_slice());
+                    Self::capture_event(self.cx, self.ctx, conn, fl, event).await;
                 }
                 Action::Dial(dial) => fl.dial = Some(*dial),
                 Action::WriteUpstream { bytes, body } => {
@@ -1697,6 +1705,30 @@ where
         })
     }
 
+    /// Records a capture event of the exchange; bn-2nel: sends `flow_error`
+    /// for an error end, and puts the connection's `tls_connect` tags on the
+    /// flow after its start.
+    async fn capture_event(
+        cx: &Cx,
+        ctx: &ConnContext<R, D>,
+        conn: (&ConnectionFacts, &[String]),
+        fl: &mut Flight<D::Stream>,
+        event: CaptureEvent,
+    ) {
+        let (facts, tags) = conn;
+        let id = fl
+            .recorder
+            .flow()
+            .and_then(crate::capture::bus::FlowRef::stored);
+        ctx.lua.exchange_ended(&fl.ex, &event, id, facts);
+        let start = matches!(event, CaptureEvent::Start(_));
+        Self::capture(cx, ctx.relay.capture_give_up, fl, event).await;
+        for tag in tags.iter().filter(|_| start) {
+            let tag = CaptureEvent::Tag(tag.clone());
+            Self::capture(cx, ctx.relay.capture_give_up, fl, tag).await;
+        }
+    }
+
     /// Records one capture event, waiting at most the give-up time for room.
     async fn capture(cx: &Cx, give_up: Duration, fl: &mut Flight<D::Stream>, event: CaptureEvent) {
         if let CaptureEvent::End(end) = &event
@@ -1905,6 +1937,23 @@ where
             }
             _ => websocket::handshake::Switch::OtherProtocol,
         };
+        // bn-2nel: the flow's `websocket_message` hooks, if a script has one.
+        let hooks = match (fl.ex.sent_request(), fl.ex.received_response()) {
+            (Some(request), Some(response)) => {
+                self.ctx.lua.websocket(&crate::lua::events::Upgrade {
+                    id: fl
+                        .recorder
+                        .flow()
+                        .and_then(crate::capture::bus::FlowRef::stored),
+                    request,
+                    response,
+                    destination: fl.ex.destination(),
+                    facts: &self.facts,
+                    tags: fl.ex.tags(),
+                })
+            }
+            _ => None,
+        };
         let report = websocket::relay(
             self.cx,
             &mut self.client,
@@ -1919,6 +1968,7 @@ where
                 recorder: &mut fl.recorder,
                 clock: self.ctx.clock.clone(),
                 give_up: self.ctx.relay.capture_give_up,
+                hooks,
             },
             &leg.lease,
         )

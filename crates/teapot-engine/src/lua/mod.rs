@@ -1,7 +1,3 @@
-// base blob: d0eb99a9a935d6d2f24255f971314b449ee2ae1c
-// side epoch blob: b61fc7273ea786f5dd7ac1838faf68e6cf972241
-// side bn-2o5i blob: 41e182974c0a6c2b1afa16fcc7704592ac565e61
-
 //! The engine's side of Lua (plan 5.4, 8).
 //!
 //! It starts the two states of `teapot_lua`, sends them hook calls and
@@ -92,6 +88,10 @@ pub struct Lua {
     // bn-125r: the registry `t.cmd` runs commands in (`ops/cmd.rs`).
     /// Set once after the registry is built (bn-125r).
     cmd: ops::cmd::CmdRegistry,
+    // bn-2nel: what the non-stage hooks did (`events.rs`).
+    /// Counts of `websocket_message`, `flow_error`, `tls_connect`, `start`
+    /// and `stop` calls and failures (bn-2nel).
+    events: Arc<events::EventCounters>,
 }
 
 impl Lua {
@@ -151,6 +151,8 @@ impl Lua {
             stop: std::sync::OnceLock::new(),
             // bn-125r.
             cmd: ops::cmd::CmdRegistry::default(),
+            // bn-2nel.
+            events: Arc::default(),
         }
     }
 
@@ -170,6 +172,8 @@ impl Lua {
         );
         // M3 (notes/m3-layout.md): one step per bone, under its own slot.
         // bn-2nel: run the `stop` hooks in both states.
+        let report = self.run_stop_hooks();
+        tracing::debug!(?report, "the scripts' stop hooks");
         // bn-2o5i: stop the trust watcher.
         self.trust.stop();
         // bn-1qnr: cancel the jobs, stop and join the check thread.

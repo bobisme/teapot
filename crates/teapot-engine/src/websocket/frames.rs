@@ -136,6 +136,20 @@ pub fn close_code_and_reason(payload: &[u8]) -> Option<(u16, String)> {
     ))
 }
 
+/// Where one frame lies in the stream fed to an observer (bn-2nel: the
+/// relay holds a message's frames while a `websocket_message` hook decides).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameSpan {
+    /// Offset of the frame's first header byte, from the first byte fed.
+    pub start: u64,
+    /// Offset just past its last payload byte.
+    pub end: u64,
+    /// A control frame (close, ping, pong).
+    pub control: bool,
+    /// FIN was set.
+    pub fin: bool,
+}
+
 /// What the observer found in the bytes it was fed, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Observed {
@@ -238,6 +252,12 @@ pub struct Observer {
     data: Option<Assembly>,
     control: Option<Assembly>,
     closed: bool,
+    /// Bytes fed so far.
+    pos: u64,
+    /// Where the frame being read began.
+    frame_start: u64,
+    /// bn-2nel: the frames completed, when asked for ([`Observer::track`]).
+    spans: Option<Vec<FrameSpan>>,
 }
 
 impl Observer {
@@ -254,7 +274,24 @@ impl Observer {
             data: None,
             control: None,
             closed: false,
+            pos: 0,
+            frame_start: 0,
+            spans: None,
         }
+    }
+
+    /// bn-2nel: from now on, record where each completed frame lies
+    /// ([`Observer::take_spans`]), in the order they complete. Call before
+    /// the first `feed`.
+    #[must_use]
+    pub fn track(mut self) -> Self {
+        self.spans = Some(Vec::new());
+        self
+    }
+
+    /// The frames completed since the last call (empty when not tracking).
+    pub fn take_spans(&mut self) -> Vec<FrameSpan> {
+        self.spans.as_mut().map_or_else(Vec::new, std::mem::take)
     }
 
     /// True once a violation stopped capture.
@@ -269,11 +306,15 @@ impl Observer {
             match &mut self.state {
                 State::Stopped => return,
                 State::Header { buf, have } => {
+                    if *have == 0 {
+                        self.frame_start = self.pos;
+                    }
                     let need = header_len(&buf[..*have]);
                     let take = (need - *have).min(bytes.len());
                     buf[*have..*have + take].copy_from_slice(&bytes[..take]);
                     *have += take;
                     bytes = &bytes[take..];
+                    self.pos += take as u64;
                     // Two bytes tell the full length; take the rest next turn.
                     if *have == need && header_len(&buf[..*have]) == need {
                         let head = parse_head(&buf[..need]);
@@ -301,6 +342,7 @@ impl Observer {
                     *remaining -= take as u64;
                     *at += take as u64;
                     bytes = &bytes[take..];
+                    self.pos += take as u64;
                     if *remaining == 0 {
                         self.end_frame(out);
                     }
@@ -398,6 +440,14 @@ impl Observer {
             return;
         };
         self.state = fresh_header();
+        if let Some(spans) = self.spans.as_mut() {
+            spans.push(FrameSpan {
+                start: self.frame_start,
+                end: self.pos,
+                control,
+                fin,
+            });
+        }
         if control {
             if let Some(message) = self.control.take() {
                 if message.opcode == WsOpcode::Close {

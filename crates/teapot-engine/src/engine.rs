@@ -960,8 +960,10 @@ pub fn run(
         lua: lua
             .stage(gate.scope().clone())
             .with_intercept(intercept.clone())
-            .with_noise(noise_source),
+            .with_noise(noise_source.clone()),
     };
+    // bn-2nel: the same classifier for the non-stage hooks' flows.
+    let noise_events = noise_source;
     // bn-1f9: the approval store (`crate::approval`).
     let approvals = Arc::new(crate::approval::ApprovalStore::new(dirs::state_dir(&env)?));
     // bn-1nb: attached clients and `@sel`.
@@ -1091,6 +1093,11 @@ pub fn run(
             stop: Some(engine_ctx.stop.clone()),
             // M3 (notes/m3-layout.md): connection-context fields.
             // bn-272e: the noise classifier, if capture needs it here.
+            // bn-2nel: websocket_message, tls_connect, flow_error (`crate::lua::events`).
+            lua: engine_ctx
+                .lua
+                .events(engine_ctx.scope.clone())
+                .with_noise(noise_events),
             ..ConnContext::new(
                 clock.clone(),
                 resolver,

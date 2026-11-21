@@ -18,7 +18,28 @@
 //! M6: intercept and edit of messages go here, between the
 //! observer and the write; M1 never changes a byte.
 //!
-//! Owner: bn-qap.
+//! # `websocket_message` hooks (bn-2nel)
+//!
+//! When a script has a `websocket_message` hook as the relay starts (and
+//! the switch is a WebSocket without a negotiated extension), each
+//! direction holds what it read instead of writing it on at once: bytes
+//! are released in stream order up to the end of the last whole frame that
+//! is not inside a data message, and a data message is held until its last
+//! frame is in, together with the control frames that came between its
+//! fragments. Then its hooks run ([`crate::lua::events::WsHooks`], at most
+//! the hook deadline) and the relay writes, in the message's place: the
+//! held bytes unchanged (forward), the control frames and one new frame
+//! with the new payload and the same opcode (an edit: masked with a fresh
+//! key toward the server), or the control frames alone (a drop). So frame
+//! order is kept, and a message nobody changed goes on byte for byte. A
+//! data message longer than the capture cap (plus [`HOLD_SLACK`]) is not
+//! held whole: its bytes are released as they come, its hooks do not run,
+//! and the flow is tagged `script-ws-skipped`; so is a direction whose
+//! parsing stopped at a protocol violation (it is relayed raw from there).
+//! The store keeps each message as it was received; edits and drops are
+//! tagged on the flow.
+//!
+//! Owner: bn-qap; the hook hold: bn-2nel.
 
 use std::future::poll_fn;
 use std::io;
@@ -29,20 +50,26 @@ use std::time::Duration;
 use asupersync::Cx;
 use asupersync::io::{AsyncRead, AsyncWrite, ReadBuf};
 use teapot_core::flow::{
-    Body, BodyRef, Delivery, TunnelSummary, WireBytes, WsDirection, WsMessage,
+    Body, BodyRef, Completeness, Delivery, TunnelSummary, WireBytes, WsDirection, WsMessage,
+    WsOpcode,
 };
 
 use super::WsLimits;
-use super::frames::{Captured, Observed, Observer};
+use super::frames::{Captured, FrameSpan, Observed, Observer};
 use super::handshake::{COMPRESSED_TAG, HANDSHAKE_TAG_PREFIX, RAW_UPGRADE_TAG, Switch};
 use crate::capture::flow::{FlowCapture, Marks};
 use crate::clock::SharedClock;
 use crate::gate::{Lease, RevokeReason};
+use crate::lua::events::{WS_SKIPPED_TAG, WsAction, WsHooks};
 use crate::pipeline::capture::{CaptureEvent, FlowChange, RecordSink};
 use crate::stream::is_cancelled;
 
 /// Bytes moved per read.
 const CHUNK: usize = 16 * 1024;
+/// bn-2nel: bytes a held data message may take beyond the capture cap (its
+/// frame headers and the control frames between its fragments) before it is
+/// let through unheld.
+pub const HOLD_SLACK: u64 = 64 * 1024;
 /// Prefix of the tag naming why capture stopped for one direction
 /// (`websocket-capture-stopped:<direction>:<code>`).
 pub const STOPPED_TAG_PREFIX: &str = "websocket-capture-stopped:";
@@ -68,6 +95,9 @@ pub struct WsCapture<'a, S> {
     /// How long one record may wait for room before capture is dropped for
     /// the rest of the flow (`RelayTimeouts::capture_give_up`).
     pub give_up: Duration,
+    /// bn-2nel: the flow's `websocket_message` hooks; `None` relays every
+    /// byte as it comes.
+    pub hooks: Option<WsHooks>,
 }
 
 /// How a WebSocket relay ended.
@@ -105,6 +135,58 @@ enum Side {
     To,
 }
 
+/// bn-2nel: what a direction holds while its hooks may change a message
+/// (module docs).
+#[derive(Debug)]
+struct Hold {
+    /// Bytes read and not yet released, from stream offset `from`.
+    held: Vec<u8>,
+    from: u64,
+    /// A data message has begun (a first fragment without FIN).
+    open: bool,
+    /// The control frames inside the open message, in order.
+    controls: Vec<FrameSpan>,
+    /// The open message is too long to hold: it goes through as it comes.
+    passing: bool,
+    /// The most an open message may hold before it passes.
+    limit: u64,
+}
+
+impl Hold {
+    /// The held bytes of `span` (empty when they were released already).
+    fn bytes(&self, span: &FrameSpan) -> &[u8] {
+        let at = |offset: u64| {
+            usize::try_from(offset.saturating_sub(self.from))
+                .unwrap_or(usize::MAX)
+                .min(self.held.len())
+        };
+        &self.held[at(span.start)..at(span.end)]
+    }
+
+    /// Moves the held bytes before stream offset `end` to `out`.
+    fn release_to(&mut self, end: u64, out: &mut Vec<u8>) {
+        let n = usize::try_from(end.saturating_sub(self.from))
+            .unwrap_or(usize::MAX)
+            .min(self.held.len());
+        out.extend(self.held.drain(..n));
+        self.from += n as u64;
+    }
+
+    /// Drops the held bytes before stream offset `end`.
+    fn discard_to(&mut self, end: u64) {
+        let n = usize::try_from(end.saturating_sub(self.from))
+            .unwrap_or(usize::MAX)
+            .min(self.held.len());
+        self.held.drain(..n);
+        self.from += n as u64;
+    }
+
+    fn release_all(&mut self, out: &mut Vec<u8>) {
+        self.from += self.held.len() as u64;
+        out.append(&mut self.held);
+    }
+}
+
 /// One direction: read from one side, observe, write to the other.
 struct Pump {
     direction: WsDirection,
@@ -117,10 +199,32 @@ struct Pump {
     moved: u64,
     observer: Option<Observer>,
     found: Vec<Observed>,
+    /// bn-2nel: holding for hooks; `None` relays as read.
+    hold: Option<Hold>,
+    /// bn-2nel: bytes released by the hold, to write next.
+    out: Vec<u8>,
+    out_at: usize,
+    /// bn-2nel: frames completed and not yet looked at.
+    spans: Vec<FrameSpan>,
 }
 
 impl Pump {
-    fn new(direction: WsDirection, early: Vec<u8>, observer: Option<Observer>) -> Self {
+    fn new(
+        direction: WsDirection,
+        early: Vec<u8>,
+        observer: Option<Observer>,
+        hold: Option<u64>,
+    ) -> Self {
+        // bn-2nel: a hold needs the frames' places.
+        let hold = hold.filter(|_| observer.is_some()).map(|limit| Hold {
+            held: Vec::new(),
+            from: 0,
+            open: false,
+            controls: Vec::new(),
+            passing: false,
+            limit,
+        });
+        let observer = observer.map(|o| if hold.is_some() { o.track() } else { o });
         let mut pump = Self {
             direction,
             filled: early.len(),
@@ -132,14 +236,37 @@ impl Pump {
             moved: 0,
             observer,
             found: Vec::new(),
+            hold,
+            out: Vec::new(),
+            out_at: 0,
+            spans: Vec::new(),
         };
         if let Some(observer) = &mut pump.observer {
             observer.feed(&pump.buf, &mut pump.found);
+            pump.spans.extend(observer.take_spans());
+        }
+        if let Some(hold) = &mut pump.hold {
+            hold.held.extend_from_slice(&pump.buf);
+            pump.filled = 0;
+            pump.flush = false;
         }
         if pump.buf.len() < CHUNK {
             pump.buf.resize(CHUNK, 0);
         }
         pump
+    }
+
+    /// bn-2nel: true when the recorder must look at this direction before it
+    /// reads more: messages found, frames to place, or held bytes to let go.
+    fn needs_drain(&self) -> bool {
+        if !self.found.is_empty() {
+            return true;
+        }
+        self.hold.as_ref().is_some_and(|h| {
+            !self.spans.is_empty()
+                || (!h.held.is_empty()
+                    && (self.eof || h.passing || (h.open && h.held.len() as u64 > h.limit)))
+        })
     }
 
     /// The stream ended or failed: an open message is captured as
@@ -169,6 +296,27 @@ impl Pump {
             if self.done {
                 return Poll::Ready(Ok(()));
             }
+            // bn-2nel: what the hold released goes first.
+            if self.out_at < self.out.len() {
+                match Pin::new(&mut *to).poll_write(task, &self.out[self.out_at..]) {
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err((Side::To, io::ErrorKind::WriteZero.into())));
+                    }
+                    Poll::Ready(Ok(n)) => {
+                        self.out_at += n;
+                        self.moved += n as u64;
+                        self.flush = true;
+                        *progressed = true;
+                        if self.out_at == self.out.len() {
+                            self.out.clear();
+                            self.out_at = 0;
+                        }
+                        continue;
+                    }
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err((Side::To, e))),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
             if self.written < self.filled {
                 match Pin::new(&mut *to).poll_write(task, &self.buf[self.written..self.filled]) {
                     Poll::Ready(Ok(0)) => {
@@ -191,6 +339,11 @@ impl Pump {
                     Poll::Pending => return Poll::Pending,
                 }
             }
+            if self.needs_drain() {
+                // The caller records them before anything more is read; it
+                // returns `Ready` itself, so no wake-up is needed here.
+                return Poll::Pending;
+            }
             if self.eof {
                 return match Pin::new(&mut *to).poll_shutdown(task) {
                     // A side already gone cannot be shut down; the direction
@@ -202,11 +355,6 @@ impl Pump {
                     }
                     Poll::Pending => Poll::Pending,
                 };
-            }
-            if !self.found.is_empty() {
-                // The caller records them before anything more is read; it
-                // returns `Ready` itself, so no wake-up is needed here.
-                return Poll::Pending;
             }
             self.filled = 0;
             self.written = 0;
@@ -223,6 +371,13 @@ impl Pump {
                         *progressed = true;
                         if let Some(observer) = &mut self.observer {
                             observer.feed(&self.buf[..n], &mut self.found);
+                            self.spans.extend(observer.take_spans());
+                        }
+                        // bn-2nel: held, not written; the recorder releases it.
+                        if let Some(hold) = &mut self.hold {
+                            hold.held.extend_from_slice(&self.buf[..n]);
+                            self.filled = 0;
+                            self.flush = false;
                         }
                     }
                 }
@@ -247,7 +402,7 @@ pub async fn relay<C, U, S>(
     early: Early,
     switch: Switch,
     limits: WsLimits,
-    capture: WsCapture<'_, S>,
+    mut capture: WsCapture<'_, S>,
     lease: &Lease,
 ) -> WsReport
 where
@@ -255,10 +410,13 @@ where
     U: AsyncRead + AsyncWrite + Unpin,
     S: RecordSink + Marks + Clone,
 {
+    let hooks = capture.hooks.take();
     let mut rec = Recorder {
         cx,
         capture,
         seq: 0,
+        hooks,
+        tagged: std::collections::BTreeSet::new(),
     };
     let observers = match switch {
         Switch::WebSocket { extensions } => {
@@ -289,9 +447,7 @@ where
             None
         }
     };
-    let (up_observer, down_observer) = observers.map_or((None, None), |(a, b)| (Some(a), Some(b)));
-    let mut up = Pump::new(WsDirection::ClientToServer, early.to_server, up_observer);
-    let mut down = Pump::new(WsDirection::ServerToClient, early.to_client, down_observer);
+    let (mut up, mut down) = pumps(observers, early, switch, &limits, rec.hooks.is_some());
     let idle = limits.idle;
     let mut timer = pin!(asupersync::time::sleep(cx.now(), idle));
     let mut revoked = pin!(lease.revoked(cx));
@@ -313,7 +469,7 @@ where
             if let Poll::Ready(Err((side, e))) = down_state {
                 return Poll::Ready(Some(failed(side, &e, false)));
             }
-            if !up.found.is_empty() || !down.found.is_empty() {
+            if up.needs_drain() || down.needs_drain() {
                 return Poll::Ready(None);
             }
             if up_state.is_ready() && down_state.is_ready() {
@@ -358,6 +514,9 @@ struct Recorder<'a, S> {
     cx: &'a Cx,
     capture: WsCapture<'a, S>,
     seq: u64,
+    /// bn-2nel: the flow's hooks, and the tags they already put on it.
+    hooks: Option<WsHooks>,
+    tagged: std::collections::BTreeSet<String>,
 }
 
 impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
@@ -370,14 +529,37 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
         self.record(CaptureEvent::Tag(tag)).await;
     }
 
-    /// Records everything `pump` found, in order.
+    /// bn-2nel: a tag a hook asked for, once per flow.
+    async fn tag_once(&mut self, tag: String) {
+        if self.tagged.insert(tag.clone()) {
+            self.tag(tag).await;
+        }
+    }
+
+    /// Records everything `pump` found, in order; with a hold, runs the
+    /// hooks of each whole data message and releases what goes on (module
+    /// docs).
     async fn drain(&mut self, pump: &mut Pump) {
         let direction = pump.direction;
+        let mut spans = std::mem::take(&mut pump.spans).into_iter();
         for observed in std::mem::take(&mut pump.found) {
             match observed {
                 Observed::Message(captured) => {
+                    // The frames up to the one that completed this message.
+                    let completing = loop {
+                        match spans.next() {
+                            Some(span) if !span.control && !span.fin => fragment(pump, span),
+                            other => break other,
+                        }
+                    };
+                    let holdable = captured.completeness == Completeness::Complete
+                        && !captured.compressed
+                        && matches!(captured.opcode, WsOpcode::Text | WsOpcode::Binary);
                     let message = self.message(direction, captured);
                     self.seq += 1;
+                    if let Some(span) = completing {
+                        self.place(pump, span, &message, holdable).await;
+                    }
                     self.record(CaptureEvent::WebSocket(Box::new(message)))
                         .await;
                 }
@@ -389,8 +571,93 @@ impl<S: RecordSink + Marks + Clone> Recorder<'_, S> {
                         violation.code()
                     ))
                     .await;
+                    // bn-2nel: nothing more is parsed: relay raw from here.
+                    if let Some(mut hold) = pump.hold.take() {
+                        hold.release_all(&mut pump.out);
+                        self.tag_once(WS_SKIPPED_TAG.to_owned()).await;
+                    }
                 }
             }
+        }
+        for span in spans {
+            fragment(pump, span);
+        }
+        // bn-2nel: a message too long to hold, and the end of the stream,
+        // let the held bytes go as they are.
+        let mut skipped = false;
+        if let Some(hold) = &mut pump.hold {
+            if hold.open && !hold.passing && hold.held.len() as u64 > hold.limit {
+                hold.passing = true;
+                hold.controls.clear();
+                skipped = true;
+            }
+            if hold.passing || pump.eof {
+                hold.release_all(&mut pump.out);
+            }
+        }
+        if skipped {
+            self.tag_once(WS_SKIPPED_TAG.to_owned()).await;
+        }
+    }
+
+    /// bn-2nel: what goes on for the message (or control frame) that `span`
+    /// completed: held with an open message, released, or replaced by what
+    /// its hooks decided.
+    async fn place(
+        &mut self,
+        pump: &mut Pump,
+        span: FrameSpan,
+        message: &WsMessage,
+        holdable: bool,
+    ) {
+        let Some(hold) = pump.hold.as_mut() else {
+            return;
+        };
+        if span.control {
+            // Inside an open message it waits for the message; else it goes.
+            if hold.open && !hold.passing {
+                hold.controls.push(span);
+            } else if !hold.open {
+                hold.release_to(span.end, &mut pump.out);
+            }
+            return;
+        }
+        let passing = std::mem::replace(&mut hold.passing, false);
+        hold.open = false;
+        let controls = std::mem::take(&mut hold.controls);
+        let verdict = match &self.hooks {
+            Some(hooks) if holdable && !passing => Some(hooks.message(self.cx, message).await),
+            _ => None,
+        };
+        if !holdable && !passing {
+            self.tag_once(WS_SKIPPED_TAG.to_owned()).await;
+        }
+        let (action, tags) =
+            verdict.map_or((WsAction::Forward, Vec::new()), |v| (v.action, v.tags));
+        let Some(hold) = pump.hold.as_mut() else {
+            return;
+        };
+        match action {
+            WsAction::Forward => hold.release_to(span.end, &mut pump.out),
+            WsAction::Replace(payload) => match frame(message, &payload) {
+                Some(bytes) => {
+                    for c in &controls {
+                        pump.out.extend_from_slice(hold.bytes(c));
+                    }
+                    pump.out.extend_from_slice(&bytes);
+                    hold.discard_to(span.end);
+                }
+                None => hold.release_to(span.end, &mut pump.out),
+            },
+            WsAction::Drop => {
+                for c in &controls {
+                    pump.out.extend_from_slice(hold.bytes(c));
+                }
+                hold.discard_to(span.end);
+            }
+        }
+        for tag in tags {
+            self.tag_once(tag).await;
         }
     }
 
@@ -422,5 +689,160 @@ fn failed(side: Side, error: &io::Error, upward: bool) -> WsEnd {
         WsEnd::ClientFailed(error.kind())
     } else {
         WsEnd::ServerFailed(error.kind())
+    }
+}
+
+/// The two directions' pumps; bn-2nel: holding for hooks only on a plain
+/// (uncompressed) WebSocket with hooks.
+fn pumps(
+    observers: Option<(Observer, Observer)>,
+    early: Early,
+    switch: Switch,
+    limits: &WsLimits,
+    hooks: bool,
+) -> (Pump, Pump) {
+    let (up_observer, down_observer) = observers.map_or((None, None), |(a, b)| (Some(a), Some(b)));
+    let plain = matches!(switch, Switch::WebSocket { extensions: false });
+    let hold = (plain && hooks).then(|| limits.message_cap.saturating_add(HOLD_SLACK));
+    (
+        Pump::new(
+            WsDirection::ClientToServer,
+            early.to_server,
+            up_observer,
+            hold,
+        ),
+        Pump::new(
+            WsDirection::ServerToClient,
+            early.to_client,
+            down_observer,
+            hold,
+        ),
+    )
+}
+
+/// bn-2nel: a data frame without FIN opens a message the hold keeps whole.
+const fn fragment(pump: &mut Pump, span: FrameSpan) {
+    if let Some(hold) = &mut pump.hold
+        && !span.control
+        && !span.fin
+    {
+        hold.open = true;
+    }
+}
+
+/// bn-2nel: one whole frame carrying `payload` in `message`'s place: its
+/// opcode, FIN, and toward the server masked with a fresh key (RFC 6455
+/// section 5.3). `None` when no key could be drawn (the message then goes
+/// on as it came).
+fn frame(message: &WsMessage, payload: &[u8]) -> Option<Vec<u8>> {
+    let opcode: u8 = match message.opcode {
+        WsOpcode::Text => 1,
+        WsOpcode::Binary => 2,
+        _ => return None,
+    };
+    let masked = message.direction == WsDirection::ClientToServer;
+    let mask_bit = if masked { 0x80 } else { 0 };
+    let mut out = Vec::with_capacity(payload.len() + 14);
+    out.push(0x80 | opcode);
+    match (u8::try_from(payload.len()), u16::try_from(payload.len())) {
+        (Ok(short), _) if short < 0x7e => out.push(mask_bit | short),
+        (_, Ok(medium)) => {
+            out.push(mask_bit | 0x7e);
+            out.extend_from_slice(&medium.to_be_bytes());
+        }
+        _ => {
+            out.push(mask_bit | 0x7f);
+            out.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        }
+    }
+    if masked {
+        let mut key = [0_u8; 4];
+        if let Err(e) = getrandom::fill(&mut key) {
+            tracing::warn!(error = %e, "no random mask key: the edited WebSocket message goes on unedited");
+            return None;
+        }
+        out.extend_from_slice(&key);
+        out.extend(payload.iter().zip(key.iter().cycle()).map(|(b, k)| b ^ k));
+    } else {
+        out.extend_from_slice(payload);
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod hold_tests {
+    use super::*;
+
+    fn message(direction: WsDirection, opcode: WsOpcode) -> WsMessage {
+        WsMessage {
+            seq: 0,
+            direction,
+            opcode,
+            payload: Body {
+                captured_len: 0,
+                content: BodyRef::Bytes(WireBytes(Vec::new())),
+                observed_len: Some(0),
+                completeness: Completeness::Complete,
+                delivery: Delivery::Streamed { from: 0 },
+            },
+            at: time::OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("a time"),
+        }
+    }
+
+    /// The frame the relay writes for an edit parses back to the payload,
+    /// masked toward the server and plain toward the client, at each
+    /// length form.
+    #[test]
+    fn an_edited_frame_parses_back_to_its_payload() {
+        for len in [0_usize, 5, 125, 126, 65_535, 65_536] {
+            let payload: Vec<u8> = (0..len)
+                .map(|i| u8::try_from(i % 251).expect("small"))
+                .collect();
+            for direction in [WsDirection::ClientToServer, WsDirection::ServerToClient] {
+                let bytes = frame(&message(direction, WsOpcode::Binary), &payload).expect("frame");
+                let mut observer = Observer::new(direction, u64::MAX, false).track();
+                let mut found = Vec::new();
+                observer.feed(&bytes, &mut found);
+                let spans = observer.take_spans();
+                assert_eq!(spans.len(), 1, "{len}");
+                assert_eq!(spans[0].end, bytes.len() as u64);
+                match found.as_slice() {
+                    [Observed::Message(m)] => {
+                        assert_eq!(m.opcode, WsOpcode::Binary);
+                        assert_eq!(m.payload, payload, "{len} {direction:?}");
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+        assert!(frame(&message(WsDirection::ClientToServer, WsOpcode::Ping), b"x").is_none());
+    }
+
+    #[test]
+    fn the_hold_releases_and_discards_by_stream_offset() {
+        let mut hold = Hold {
+            held: b"abcdef".to_vec(),
+            from: 10,
+            open: false,
+            controls: Vec::new(),
+            passing: false,
+            limit: 100,
+        };
+        let span = FrameSpan {
+            start: 11,
+            end: 13,
+            control: true,
+            fin: true,
+        };
+        assert_eq!(hold.bytes(&span), b"bc");
+        let mut out = Vec::new();
+        hold.release_to(12, &mut out);
+        assert_eq!(out, b"ab");
+        hold.discard_to(14);
+        assert_eq!(hold.held, b"ef");
+        assert_eq!(hold.from, 14);
+        // Released already: nothing, and no panic.
+        hold.release_to(5, &mut out);
+        assert_eq!(hold.bytes(&span), b"");
     }
 }
