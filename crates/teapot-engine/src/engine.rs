@@ -1383,7 +1383,13 @@ pub fn run(
         // M3 (notes/m3-layout.md): the Lua states stop here, after the
         // connections and before capture drains, so hook tags and `t.store`
         // writes still reach the store. Steps: `crate::lua::Lua::stop`.
-        lua_ctx.lua.stop();
+        // bn-2k43: it joins threads (up to about 3 s), so it runs on its own
+        // thread and this task waits for it without holding a worker; the
+        // order is the same: it has returned before capture drains.
+        {
+            let ctx = Arc::clone(&lua_ctx);
+            crate::lua::stop_off_worker(&cx, move || ctx.lua.stop()).await;
+        }
         if let Some(linger) = linger {
             asupersync::time::sleep(cx.now(), linger).await;
         }

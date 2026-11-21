@@ -969,6 +969,68 @@ fn a_hook_thread_stuck_in_a_native_call_is_detached_at_stop_and_stop_returns() {
     blocker.release();
 }
 
+/// bn-2k43: while `Lua::stop` waits on a hook thread stuck in a native
+/// call, the runtime's only worker is free: a ticker task on the same
+/// one-worker runtime advances (counted, not timed), it is still ticking
+/// when stop returns, and stop has finished (hook thread `Detached`, the
+/// states stopped) before the awaiting task goes on.
+#[test]
+fn stop_with_a_stuck_hook_thread_does_not_hold_the_runtime_worker() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    const TICKS: usize = 20;
+    let host = Host::load(&[("a-fine", FINE)], &tight());
+    let mut blocker = Blocker::hold(&host.lua);
+    let runtime = asupersync::runtime::RuntimeBuilder::new()
+        .worker_threads(1)
+        .build()
+        .expect("runtime");
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let quit = Arc::new(AtomicBool::new(false));
+    let lua = Arc::clone(&host.lua);
+    let (at_stop_end, ticked_while_stopping) = runtime.block_on({
+        let ticks = Arc::clone(&ticks);
+        let quit = Arc::clone(&quit);
+        async move {
+            let cx = asupersync::Cx::current().expect("cx");
+            let ticker = {
+                let ticks = Arc::clone(&ticks);
+                let quit = Arc::clone(&quit);
+                cx.spawn(move |tcx| async move {
+                    while !quit.load(Ordering::SeqCst) {
+                        asupersync::time::sleep(tcx.now(), Duration::from_millis(1)).await;
+                        ticks.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+                .expect("ticker")
+            };
+            let mut ticker = ticker;
+            // The ticker has started before stop begins.
+            while ticks.load(Ordering::SeqCst) < 1 {
+                asupersync::time::sleep(cx.now(), Duration::from_millis(1)).await;
+            }
+            let before = ticks.load(Ordering::SeqCst);
+            let began = Instant::now();
+            let stopping = Arc::clone(&lua);
+            teapot_engine::lua::stop_off_worker(&cx, move || stopping.stop()).await;
+            // A hang guard only (rule 11): the bound is about 3 s.
+            assert!(began.elapsed() < HANG_GUARD, "stop outran its bound");
+            let after = ticks.load(Ordering::SeqCst);
+            // Stop has finished: the hook thread is gone (detached).
+            assert_eq!(lua.hook().stop(), StopOutcome::AlreadyStopped);
+            quit.store(true, Ordering::SeqCst);
+            let _ = ticker.join(&cx).await;
+            (after, after - before)
+        }
+    });
+    assert!(
+        ticked_while_stopping >= TICKS,
+        "the ticker advanced only {ticked_while_stopping} times while stop waited \
+         (a blocked worker would not tick at all); total {at_stop_end}"
+    );
+    blocker.release();
+}
+
 // ---- past the deadline: 50 matching flows behind a stuck hook ------------------------
 
 /// bn-39op: what 50 MATCHING flows see behind a hook that holds the one
