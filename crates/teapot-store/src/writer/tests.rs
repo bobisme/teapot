@@ -1824,3 +1824,323 @@ fn a_large_live_body_is_kept_in_bounded_pieces() {
     assert!(got.bytes == sent[..1024 * 1024], "the first MiB, in order");
     writer.shutdown().expect("shutdown");
 }
+
+// ---------------------------------------------------------------------------
+// bn-1y28: a final flow's status, sizes, time and state do not change.
+
+/// Builds one hostile record for a flow.
+type Make = fn(FlowId) -> Record;
+
+/// The columns paging sorts and filters by, and the state, as one text.
+fn final_row(conn: &Connection, id: FlowId) -> String {
+    conn.query_row(
+        "SELECT state || '|' || coalesce(status, '-') || '|' || coalesce(req_size, '-') \
+         || '|' || coalesce(res_size, '-') || '|' || coalesce(duration_ns, '-') \
+         || '|' || coalesce(ended_at, '-') || '|' || coalesce(error, '-') FROM flows \
+         WHERE id = ?1",
+        [i64::try_from(id.0).expect("small")],
+        |r| r.get(0),
+    )
+    .expect("row")
+}
+
+fn with_kind(record: Record, kind: MessageKind) -> Record {
+    match record {
+        Record::Head(mut head) => {
+            head.kind = kind;
+            Record::Head(head)
+        }
+        other => other,
+    }
+}
+
+/// Acceptance: each record that would change a final flow is refused alone,
+/// counted, and the rest of its batch is applied.
+#[test]
+fn a_record_that_would_change_a_final_flow_is_refused_and_counted() {
+    let (_tmp, dir, acquired) = project();
+    let writer =
+        Writer::start(&dir, &acquired.lock, config(), BlobConfig::default()).expect("start");
+    let tx = writer.sender();
+    let reader = open_read(&dir).expect("reader");
+    let mut refused = 0;
+    let mut tagged = 0;
+    let hostile: [(&str, Make); 8] = [
+        ("request head", request_head),
+        ("response head", |id| response_head(id, 500)),
+        ("response body", |id| {
+            body(id, MessageKind::Response, vec![b'x'; 9])
+        }),
+        ("request body", |id| {
+            body(id, MessageKind::Request, vec![b'x'; 9])
+        }),
+        ("response message done", |id| {
+            Record::MessageDone(MessageDone {
+                flow: id,
+                kind: MessageKind::Response,
+                done_at: at(900),
+            })
+        }),
+        ("response chunk", |id| {
+            chunk(id, MessageKind::Response, b"late bytes")
+        }),
+        ("state back to intercepted", |id| {
+            let mut update = FlowUpdate::new(id);
+            update.state = Some(FlowState::Intercepted);
+            Record::FlowUpdate(Box::new(update))
+        }),
+        ("second end", |id| {
+            Record::FlowEnd(FlowEnd {
+                flow: id,
+                state: FlowState::Error,
+                ended_at: at(901),
+                error: Some("late".to_owned()),
+                tunnel: None,
+            })
+        }),
+    ];
+    for (what, make) in hostile {
+        let id = send_flow(&tx);
+        committed(&tx);
+        let before = final_row(&reader, id);
+        assert!(before.starts_with("complete|"), "{what}: {before}");
+        // Twice, with a good record between and after: the batch goes on.
+        tx.send_blocking(make(id)).expect("queued");
+        tx.send_blocking(Record::Annotate(Annotation {
+            flow: id,
+            change: AnnotationChange::AddTag("between".to_owned()),
+        }))
+        .expect("queued");
+        tx.send_blocking(make(id)).expect("queued");
+        committed(&tx);
+        refused += 2;
+        tagged += 1;
+        assert_eq!(final_row(&reader, id), before, "{what}: the flow changed");
+        assert_eq!(
+            writer.stats().refused_late_records,
+            refused,
+            "{what}: not counted"
+        );
+        assert_eq!(count(&reader, "SELECT count(*) FROM flow_tags"), tagged);
+    }
+    let stats = writer.stats();
+    assert_eq!(stats.rejected_records, 0, "refused is not rejected");
+    writer.shutdown().expect("shutdown");
+}
+
+/// Acceptance: what still works after the end, because none of it changes the
+/// status, sizes, time or state: tags, notes, the session, WebSocket messages
+/// and the upgrade mark, the sent messages' heads and bodies, a destination, a
+/// replay linked to the ended flow.
+#[test]
+fn records_that_do_not_change_a_final_flow_still_apply_after_its_end() {
+    let (_tmp, dir, acquired) = project();
+    let writer =
+        Writer::start(&dir, &acquired.lock, config(), BlobConfig::default()).expect("start");
+    let tx = writer.sender();
+    let reader = open_read(&dir).expect("reader");
+    let id = send_flow(&tx);
+    committed(&tx);
+    let before = final_row(&reader, id);
+    let sql_id = i64::try_from(id.0).expect("small");
+    for (what, records, check) in harmless_after_end(id) {
+        let committed_before = writer.stats().committed_records;
+        let n = records.len() as u64;
+        for record in records {
+            tx.send_blocking(record).expect("queued");
+        }
+        committed(&tx);
+        let stats = writer.stats();
+        assert_eq!(stats.refused_late_records, 0, "{what}: refused");
+        assert_eq!(stats.rejected_records, 0, "{what}: rejected");
+        assert_eq!(stats.committed_records, committed_before + n, "{what}");
+        assert!(count(&reader, check) >= 1, "{what}: not applied");
+        assert_eq!(final_row(&reader, id), before, "{what}: the flow changed");
+    }
+    // A replay of the ended flow is a new flow that names it as its parent.
+    let mut replay = start();
+    replay.origin = Origin::Replay;
+    replay.parent = Some(id);
+    let child = tx.start_flow_blocking(replay).expect("start");
+    tx.send_blocking(request_head(child)).expect("head");
+    tx.send_blocking(end(child, FlowState::Complete))
+        .expect("end");
+    committed(&tx);
+    assert_eq!(
+        count(
+            &reader,
+            &format!("SELECT count(*) FROM flows WHERE parent = {sql_id}")
+        ),
+        1
+    );
+    assert_eq!(writer.stats().refused_late_records, 0);
+    writer.shutdown().expect("shutdown");
+}
+
+/// Records for an ended flow that the writer keeps applying: a name, the
+/// records, and a count query that is at least 1 once they are applied.
+fn harmless_after_end(id: FlowId) -> Vec<(&'static str, Vec<Record>, &'static str)> {
+    let ws = |seq| {
+        Record::WebSocket(Box::new(WsRecord {
+            flow: id,
+            seq,
+            direction: WsDirection::ServerToClient,
+            opcode: WsOpcode::Text,
+            at: at(60),
+            payload: BodyContent::Bytes(b"hello".to_vec()),
+            observed_len: Some(5),
+            completeness: Completeness::Complete,
+            delivery: Delivery::Buffered,
+        }))
+    };
+    let annotate = |change| Record::Annotate(Annotation { flow: id, change });
+    let mut upgraded = FlowUpdate::new(id);
+    upgraded.websocket = true;
+    let mut moved = FlowUpdate::new(id);
+    moved.destination = Some(Destination {
+        scheme: Scheme::Https,
+        host: "other.example".to_owned(),
+        port: 8443,
+    });
+    vec![
+        (
+            "a tag",
+            vec![annotate(AnnotationChange::AddTag("hook".to_owned()))],
+            "SELECT count(*) FROM flow_tags WHERE tag = 'hook'",
+        ),
+        (
+            "a note",
+            vec![annotate(AnnotationChange::Note(Some("n".to_owned())))],
+            "SELECT count(*) FROM flows WHERE note = 'n'",
+        ),
+        (
+            "a session",
+            vec![annotate(AnnotationChange::Session(Some("s".to_owned())))],
+            "SELECT count(*) FROM flows WHERE session = 's'",
+        ),
+        (
+            "the WebSocket upgrade mark",
+            vec![Record::FlowUpdate(Box::new(upgraded))],
+            "SELECT count(*) FROM flows WHERE websocket = 1",
+        ),
+        (
+            "WebSocket messages",
+            vec![ws(0), ws(1)],
+            "SELECT count(*) FROM ws_messages",
+        ),
+        (
+            "a destination",
+            vec![Record::FlowUpdate(Box::new(moved))],
+            "SELECT count(*) FROM flows WHERE host = 'other.example'",
+        ),
+        (
+            "a request_sent head and body",
+            vec![
+                with_kind(request_head(id), MessageKind::RequestSent),
+                body(id, MessageKind::RequestSent, b"sent".to_vec()),
+            ],
+            "SELECT count(*) FROM messages WHERE kind = 'request_sent' AND body_hash IS NOT NULL",
+        ),
+        (
+            "a response_sent head and body",
+            vec![
+                with_kind(response_head(id, 200), MessageKind::ResponseSent),
+                body(id, MessageKind::ResponseSent, b"sent".to_vec()),
+            ],
+            "SELECT count(*) FROM messages WHERE kind = 'response_sent' AND body_hash IS NOT NULL",
+        ),
+    ]
+}
+
+/// bn-1y28: how many SQL statements the writer runs for each kind of record
+/// (not counting the savepoint and transaction control statements, which
+/// are per record or per batch whatever the record is). A deterministic
+/// count from SQLite's own trace, no clock. A change that adds a read to the
+/// capture hot path moves a number here and has to say so.
+#[test]
+fn the_writer_runs_a_fixed_number_of_statements_per_record_kind() {
+    use std::sync::Mutex;
+
+    let (_tmp, dir, acquired) = project();
+    let log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let mut conn = crate::open::open_write(&dir, &acquired.lock).expect("open");
+    let sink = Arc::clone(&log);
+    conn.trace_v2(
+        rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+        Some(move |event: rusqlite::trace::TraceEvent<'_>| {
+            if let rusqlite::trace::TraceEvent::Stmt(_, sql) = event {
+                let control = ["--", "SAVEPOINT", "RELEASE", "ROLLBACK", "BEGIN", "COMMIT"];
+                if !control.iter().any(|c| sql.starts_with(c)) {
+                    sink.lock().expect("log").push(sql.to_owned());
+                }
+            }
+        }),
+    )
+    .expect("trace");
+    let checkpoint = crate::open::open_write(&dir, &acquired.lock).expect("open");
+    let writer = Writer::spawn(conn, checkpoint, config(), store_blobs(&dir)).expect("spawn");
+    let tx = writer.sender();
+    let measure = |what: &str, send: &dyn Fn()| {
+        log.lock().expect("log").clear();
+        send();
+        committed(&tx);
+        let log = log.lock().expect("log");
+        eprintln!("{what}: {} {log:#?}", log.len());
+        log.len()
+    };
+    let started = std::cell::Cell::new(FlowId(0));
+    let mut counts = vec![measure("start", &|| {
+        started.set(tx.start_flow_blocking(start()).expect("start"));
+    })];
+    let id = started.get();
+    let mut one = |what: &str, record: Record| {
+        counts.push(measure(what, &|| {
+            tx.send_blocking(record.clone()).expect("send");
+        }));
+    };
+    one("request head", request_head(id));
+    one("response head", response_head(id, 200));
+    one(
+        "response body",
+        body(id, MessageKind::Response, vec![b'x'; 100]),
+    );
+    one(
+        "request body",
+        body(id, MessageKind::Request, vec![b'y'; 10]),
+    );
+    one(
+        "tag",
+        Record::Annotate(Annotation {
+            flow: id,
+            change: AnnotationChange::AddTag("t".to_owned()),
+        }),
+    );
+    one("end", end(id, FlowState::Complete));
+    // A flow whose response has no body, and a state change, on a live flow.
+    let other = tx.start_flow_blocking(start()).expect("start");
+    tx.send_blocking(request_head(other)).expect("head");
+    tx.send_blocking(response_head(other, 204)).expect("head");
+    committed(&tx);
+    one(
+        "message done",
+        Record::MessageDone(MessageDone {
+            flow: other,
+            kind: MessageKind::Response,
+            done_at: at(30),
+        }),
+    );
+    let mut update = FlowUpdate::new(other);
+    update.state = Some(FlowState::Intercepted);
+    one("state update", Record::FlowUpdate(Box::new(update)));
+    one(
+        "first body chunk",
+        chunk(other, MessageKind::Request, b"abc"),
+    );
+    // start; request head; response head; response body; request body; tag;
+    // end; message done; state update; first chunk of a streamed body. The
+    // same numbers as before bn-1y28 except the last: a new streamed body
+    // reads the flow's state once (not per chunk). The ordinary flow (start,
+    // two heads, a body, end) is 13 statements, as on main.
+    assert_eq!(counts, [1, 4, 3, 4, 3, 1, 1, 2, 1, 1]);
+    writer.shutdown().expect("shutdown");
+}

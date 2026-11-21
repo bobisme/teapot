@@ -165,6 +165,7 @@ pub(crate) struct Counters {
     pub(crate) committed_records: AtomicU64,
     pub(crate) committed_batches: AtomicU64,
     pub(crate) rejected_records: AtomicU64,
+    pub(crate) refused_late_records: AtomicU64,
     pub(crate) discarded_records: AtomicU64,
     pub(crate) busy_retries: AtomicU64,
     pub(crate) checkpoints: AtomicU64,
