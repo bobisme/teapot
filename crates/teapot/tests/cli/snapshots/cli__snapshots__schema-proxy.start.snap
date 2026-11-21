@@ -31,6 +31,11 @@ expression: pretty(schema)
             "description": "Let a failed upstream certificate verification through for every\nhost. The failure is still recorded on the flow.",
             "type": "boolean"
           },
+          "keep_host": {
+            "default": false,
+            "description": "In reverse mode, send the client's `Host` to the target instead of\nthe target's own (virtual-host testing); the name is still checked\nagainst the pass. Only with a reverse mode.",
+            "type": "boolean"
+          },
           "listen": {
             "default": null,
             "description": "Listen on this address instead of `[proxy] address` and `port`, such\nas `127.0.0.1:8080` (port 0 picks a free one).",

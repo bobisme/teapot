@@ -283,3 +283,42 @@ fn a_status_that_does_not_say_adds_no_enforcement_words() {
     );
     assert!(!small(&mut sim).row(1).contains("enforced"));
 }
+
+// bn-arg6: the header names a listener mode that is not regular, in words,
+// at 80x24 (the header is the screen's first row, beside the pass line).
+
+#[test]
+fn a_reverse_engine_says_so_in_the_header_and_a_regular_one_says_nothing() {
+    let client = FakeClient::new();
+    let mut reply = status(json!({"state": "unbound"}), Value::Null, Value::Null);
+    reply.value["engine"]["mode"] = json!("reverse:https://app.example.test");
+    let mut sim = with(&client, reply);
+    let screen = small(&mut sim);
+    assert!(
+        screen
+            .row(0)
+            .contains("proxy :8080  reverse -> https://app.example.test "),
+        "{}",
+        screen.text()
+    );
+    let (x, y) = screen.find("reverse -> ").expect("the mode");
+    assert_eq!(
+        screen.style_at(x, y).expect("cell").fg,
+        Role::Warning.style().fg
+    );
+    // A text from the engine cannot draw escapes.
+    let mut reply = status(json!({"state": "unbound"}), Value::Null, Value::Null);
+    reply.value["engine"]["mode"] = json!("reverse:https://x\u{1b}[2Jy");
+    let mut sim = with(&FakeClient::new(), reply);
+    assert!(!small(&mut sim).text().contains('\u{1b}'));
+    for mode in [json!("regular"), Value::Null] {
+        let mut reply = status(json!({"state": "unbound"}), Value::Null, Value::Null);
+        reply.value["engine"]["mode"] = mode;
+        let mut sim = with(&FakeClient::new(), reply);
+        let header = small(&mut sim).row(0);
+        assert!(
+            !header.contains("->") && !header.contains("regular"),
+            "{header}"
+        );
+    }
+}

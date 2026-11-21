@@ -683,7 +683,8 @@ where
             started_at: ctx.clock.now_utc(),
         };
         let mut fl = Flight {
-            ex: Exchange::new(parts),
+            // bn-arg6: a reverse listener routes every request to its target.
+            ex: Exchange::new(parts).with_reverse(ctx.reverse.clone()),
             recorder: FlowCapture::new(
                 ctx.capture_sender(),
                 Arc::clone(&ctx.capture_counters),
@@ -873,7 +874,9 @@ where
                         if let Some(answer) = self.setup_answer(&head) {
                             return Some(Got::Setup(Box::new(answer)));
                         }
-                        if is_connect(&head) {
+                        // bn-arg6: on a reverse listener a `CONNECT` goes
+                        // to the exchange, which refuses it.
+                        if is_connect(&head) && self.ctx.reverse.is_none() {
                             return Some(Got::Connect(head));
                         }
                         return Some(Got::Input(Input::Request(Event::Head(head))));
@@ -930,11 +933,18 @@ where
                     "no request to connect for".to_owned(),
                 )));
             };
+            // bn-arg6: a reverse request is judged without the client
+            // side's names (`modes::reverse`).
+            let facts = if ctx.reverse.is_some() {
+                crate::modes::reverse::ReverseRoute::judged_facts(&self.facts)
+            } else {
+                std::borrow::Cow::Borrowed(&self.facts)
+            };
             let query = GateQuery {
                 request,
                 destination: &dial.destination,
                 provenance: fl.ex.provenance(),
-                facts: &self.facts,
+                facts: &facts,
             };
             match ctx.gate.permit_for(&query) {
                 Ok(permit) => permit,
@@ -1902,7 +1912,9 @@ where
     /// bn-ra2: the setup page's answer for `head`, if it is about the
     /// reserved name. A `CONNECT` inside a tunnel keeps its own refusal.
     fn setup_answer(&self, head: &Head) -> Option<setup_page::Answer> {
-        if self.inside_tunnel && is_connect(head) {
+        // bn-arg6: off in reverse mode, where it would shadow the target
+        // (plan 6.3): the request goes to the target like any other.
+        if (self.inside_tunnel && is_connect(head)) || self.ctx.reverse.is_some() {
             return None;
         }
         let minter = self.ctx.minter.get();

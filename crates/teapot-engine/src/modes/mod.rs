@@ -40,9 +40,8 @@ pub struct ModeNotBuilt {
 /// [`ModeNotBuilt`] for a mode whose behaviour is not built.
 pub const fn require_built(mode: &Mode) -> Result<(), ModeNotBuilt> {
     match mode {
-        Mode::Regular => Ok(()),
-        // bn-arg6: reverse mode. Replace this arm with `Ok(())`.
-        Mode::Reverse { .. } => Err(ModeNotBuilt { mode: "reverse" }),
+        // bn-arg6: reverse mode (`reverse`) is served.
+        Mode::Regular | Mode::Reverse { .. } => Ok(()),
         // bn-24i0: upstream proxy mode. Replace this arm with `Ok(())`.
         Mode::Upstream { .. } => Err(ModeNotBuilt { mode: "upstream" }),
     }
@@ -55,12 +54,14 @@ mod tests {
     #[test]
     fn regular_is_served_and_the_others_are_refused_in_plain_words() {
         assert_eq!(require_built(&Mode::Regular), Ok(()));
-        for text in ["reverse:https://target", "upstream:http://corp:3128"] {
-            let mode: Mode = text.parse().expect("mode");
-            let message = require_built(&mode).expect_err(text).to_string();
-            assert!(message.contains("not available yet"), "{message}");
-            assert!(message.contains(mode.word()), "{message}");
-            assert!(!message.contains("bn-"), "{message}");
-        }
+        // bn-arg6: reverse mode is served.
+        let reverse: Mode = "reverse:https://target".parse().expect("mode");
+        assert_eq!(require_built(&reverse), Ok(()));
+        let text = "upstream:http://corp:3128";
+        let mode: Mode = text.parse().expect("mode");
+        let message = require_built(&mode).expect_err(text).to_string();
+        assert!(message.contains("not available yet"), "{message}");
+        assert!(message.contains(mode.word()), "{message}");
+        assert!(!message.contains("bn-"), "{message}");
     }
 }

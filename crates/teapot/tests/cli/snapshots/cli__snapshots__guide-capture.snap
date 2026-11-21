@@ -25,11 +25,14 @@ Capture traffic through the proxy
 7. The listener mode is regular unless you choose one (`--mode`, or `teapot config set proxy.mode`); a mode change needs a restart, and `proxy status` shows the mode it runs in
    teapot proxy start --detach --mode regular
 
-8. Is it healthy
+8. Or put teapot in front of one target: every request on the listener (TLS or plain) goes there with the target's Host (`--keep-host` sends the client's); CONNECT and absolute-form requests get 400, redirects are not rewritten, and a target the pass does not permit stops the start
+   teapot proxy start --detach --mode reverse:https://app.example.test
+
+9. Is it healthy
    teapot proxy status --json
 
-9. After a disk or writer failure, restart capture
+10. After a disk or writer failure, restart capture
    teapot proxy capture resume
 
-10. Stop it
+11. Stop it
    teapot proxy stop

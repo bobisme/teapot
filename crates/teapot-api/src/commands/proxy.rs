@@ -110,6 +110,11 @@ pub struct ProxyStartArgs {
     /// Changing it needs a restart.
     #[serde(default)]
     pub mode: Option<String>,
+    /// In reverse mode, send the client's `Host` to the target instead of
+    /// the target's own (virtual-host testing); the name is still checked
+    /// against the pass. Only with a reverse mode.
+    #[serde(default)]
+    pub keep_host: bool,
 }
 
 /// How `proxy start` ended.
@@ -178,7 +183,11 @@ impl Command for ProxyStart {
          --mode (or `[proxy] mode`, `teapot config set proxy.mode`) is the listener mode: \
          `regular` (the default), `reverse:https://target` or `upstream:http://corp:3128`; \
          a bad mode is refused with the forms that are valid (exit 1), and changing it \
-         needs a restart. With a pass \
+         needs a restart. In reverse mode every request on the listener goes to the target \
+         (TLS and plain HTTP both served), with the target's Host unless --keep-host; \
+         CONNECT and absolute-form requests are refused 400, redirects (Location) and \
+         cookies are passed through unrewritten, and a target the pass does not permit \
+         stops the start. With a pass \
          attached it runs under playpen when playpen is installed and `playpen doctor` \
          passes (--no-enforce opts out). The policy of an engine started with a pass or \
          --lock-policy is locked until it stops.",

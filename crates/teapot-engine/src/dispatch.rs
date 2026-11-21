@@ -16,6 +16,10 @@
 //!   after `CONNECT`);
 //! - anything else: HTTP/1.
 //!
+//! A reverse listener (`ConnContext::reverse`, bn-arg6) hands the bytes to
+//! `crate::modes::reverse::serve` instead, which intercepts TLS with a leaf
+//! for the target and serves plain HTTP plain.
+//!
 //! HTTP/1 goes to the proxy loop, [`crate::relay::http1::serve_http1`]
 //! (bn-2g9), with the bytes already read; bn-3cn takes `CONNECT` from there.
 //!
@@ -185,6 +189,10 @@ pub struct ConnContext<R, D: Dial> {
     /// bn-2nel: the Lua hooks that are not pipeline stages
     /// (`websocket_message`, `tls_connect`, `flow_error`); off by default.
     pub lua: crate::lua::events::LuaEvents,
+    /// bn-arg6: set only on the main listener in reverse mode
+    /// (`crate::modes::reverse`): every request goes to its target. `None`
+    /// (regular) by default and on every sibling listener.
+    pub reverse: Option<Arc<crate::modes::reverse::ReverseRoute>>,
 }
 
 impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
@@ -223,6 +231,7 @@ impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
             allocator: crate::allocator::Allocator::off(),
             stop: None,
             lua: crate::lua::events::LuaEvents::off(),
+            reverse: None,
         }
     }
 
@@ -256,6 +265,8 @@ impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
             allocator: self.allocator.clone(),
             stop: self.stop.clone(),
             lua: self.lua.clone(),
+            // bn-arg6: reverse mode is the main listener's only.
+            reverse: None,
         }
     }
 
@@ -378,6 +389,10 @@ impl Handler for Dispatcher {
             Ok(Err(e)) => return read_ended(&e, Position::Boundary),
         };
         first.truncate(n);
+        // bn-arg6: a reverse listener serves TLS and plain HTTP itself.
+        if let Some(route) = &ctx.reverse {
+            return crate::modes::reverse::serve(cx, ctx, route, stream, facts, first).await;
+        }
         if first[0] == TLS_HANDSHAKE {
             tracing::debug!(connection = ?facts.id, "TLS without CONNECT; closed");
             return Ended::Failed(Failure::Unusable("tls-without-connect"));

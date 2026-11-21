@@ -121,7 +121,10 @@ pub const TOPICS: &[Topic] = &[
                 "teapot proxy start --detach --mode regular",
             ),
             // bn-arg6: reverse mode.
-
+            step(
+                "Or put teapot in front of one target: every request on the listener (TLS or plain) goes there with the target's Host (`--keep-host` sends the client's); CONNECT and absolute-form requests get 400, redirects are not rewritten, and a target the pass does not permit stops the start",
+                "teapot proxy start --detach --mode reverse:https://app.example.test",
+            ),
             // bn-24i0: upstream mode through the pass gate.
             step("Is it healthy", "teapot proxy status --json"),
             step(
