@@ -89,6 +89,9 @@ pub struct Lua {
     // bn-pba0: the engine's stop path, which every job registers with.
     /// The stop controller, set by [`Lua::attach`] (bn-pba0).
     stop: std::sync::OnceLock<crate::stop::StopController>,
+    // bn-125r: the registry `t.cmd` runs commands in (`ops/cmd.rs`).
+    /// Set once after the registry is built (bn-125r).
+    cmd: ops::cmd::CmdRegistry,
 }
 
 impl Lua {
@@ -146,6 +149,8 @@ impl Lua {
             commands: commands::ScriptCommands::new(),
             // bn-pba0.
             stop: std::sync::OnceLock::new(),
+            // bn-125r.
+            cmd: ops::cmd::CmdRegistry::default(),
         }
     }
 

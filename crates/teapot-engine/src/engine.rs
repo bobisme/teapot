@@ -1034,6 +1034,7 @@ pub fn run(
     // bn-1qnr: hand the check state's runner the context (`crate::lua::runner`).
     engine_ctx.lua.attach(&engine_ctx);
     // bn-125r: hand `t.cmd` the registry (`crate::lua::ops::cmd`).
+    engine_ctx.lua.attach_registry(&registry);
     // bn-6keo: the script commands join the registry's dynamic layer (`crate::lua::commands`).
     // bn-3vtc: the first load of the scripts, once the above are in place (`crate::lua::loader`).
     {

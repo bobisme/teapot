@@ -282,6 +282,8 @@ async fn run(lua: &super::Lua, info: &CommandInfo, args: Value) -> Result<Envelo
     let cx = Cx::current().ok_or_else(|| {
         CommandError::system(reason::INTERNAL, "a script command ran outside the runtime")
     })?;
+    // bn-125r: one deeper than the job whose `t.cmd` called it, bounded.
+    let depth = super::ops::cmd::job_depth(name)?;
     let (tx, mut rx) = oneshot::channel::<JobResult>();
     let job = super::next_job_id();
     let mut guard = CancelOnDrop {
@@ -298,7 +300,7 @@ async fn run(lua: &super::Lua, info: &CommandInfo, args: Value) -> Result<Envelo
         caller: Caller {
             script,
             // bn-125r: a command called by `t.cmd` from a job is one deeper.
-            depth: 0,
+            depth,
         },
         done: Box::new(move |result| {
             let _ = tx.send_blocking(result);

@@ -395,6 +395,8 @@ struct Running {
     thread: Thread,
     done: Option<crate::ops::JobDoneFn>,
     script: String,
+    /// bn-125r: how deep in script-to-script calls ([`crate::ops::Caller::depth`]).
+    depth: u8,
     op: Option<OpId>,
 }
 
@@ -520,6 +522,7 @@ impl Scheduler {
             return;
         }
         let script = caller.script.unwrap_or_else(|| EVAL_NAME.to_owned());
+        let depth = caller.depth;
         let body = match resolve(lua, &kind) {
             Ok(body) => body,
             Err(Resolve::Lua(e)) => {
@@ -546,6 +549,7 @@ impl Scheduler {
                 thread: thread.clone(),
                 done: Some(done),
                 script,
+                depth,
                 op: None,
             },
         );
@@ -563,6 +567,8 @@ impl Scheduler {
         // bn-33ca: the job's script, for the ops it yields (`current_script`).
         let script = self.jobs.get(&job).map(|r| r.script.clone());
         lua.set_app_data(CurrentScript(script));
+        // bn-125r: and its call depth (`current_depth`).
+        lua.set_app_data(CurrentDepth(self.jobs.get(&job).map_or(0, |r| r.depth)));
         let resumed = thread.resume::<MultiValue>(arg);
         // bn-16am: the normal step back if the resume hit the limit.
         if let Some(limiter) = &self.limiter {
@@ -872,6 +878,17 @@ struct CurrentScript(Option<String>);
 pub fn current_script(lua: &Lua) -> Option<String> {
     lua.app_data_ref::<CurrentScript>()
         .and_then(|current| current.0.clone())
+}
+
+/// The call depth of the job the check thread is running now (bn-125r).
+struct CurrentDepth(u8);
+
+/// How deep in script-to-script calls the running job is: 0 for a job a
+/// client started, one more for each `t.cmd` of a script command on the
+/// way ([`crate::ops::Caller::depth`]; bn-125r). 0 outside a job.
+#[must_use]
+pub fn current_depth(lua: &Lua) -> u8 {
+    lua.app_data_ref::<CurrentDepth>().map_or(0, |d| d.0)
 }
 
 /// The table an [`OpError`] is raised as: `code`, `reason`, `message`,
