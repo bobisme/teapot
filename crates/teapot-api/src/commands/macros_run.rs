@@ -118,6 +118,14 @@ pub struct StepRun {
     pub references: Vec<String>,
     /// Why it did not complete, as a reason word; null otherwise.
     pub reason: Option<String>,
+    /// Header names the session's origin rule kept off this step's request
+    /// (names only; empty when none).
+    #[serde(default)]
+    pub withheld: Vec<String>,
+    /// Names of the CSRF tokens the session's tracking replaced in this
+    /// step's request (names only; empty when none).
+    #[serde(default)]
+    pub csrf_refreshed: Vec<String>,
 }
 
 /// What `macros run` did, or with `--dry-run` would do.
@@ -193,7 +201,7 @@ impl Command for MacrosRun {
     .sends()
     .destructive(Destructive::Confirm)
     .rows_field("steps")
-    .columns(&["step", "method", "url", "outcome", "status", "class", "flow", "set"])
+    .columns(&["step", "method", "url", "outcome", "status", "class", "flow", "set", "withheld", "csrf_refreshed"])
     .ascii_text()
     .args(&[
         ArgHint::positional("name").value_name("NAME"),

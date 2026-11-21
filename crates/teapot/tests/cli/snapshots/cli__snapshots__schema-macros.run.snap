@@ -305,6 +305,14 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "csrf_refreshed": {
+            "default": [],
+            "description": "Names of the CSRF tokens the session's tracking replaced in this\nstep's request (names only; empty when none).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "flow": {
             "description": "The flow recorded for it; null when nothing was sent or capture is\noff.",
             "format": "uint64",
@@ -366,6 +374,14 @@ expression: pretty(schema)
           "url": {
             "description": "The URL as written in the file, references by name. Text from a\nfile: escaped before it reaches a terminal.",
             "type": "string"
+          },
+          "withheld": {
+            "default": [],
+            "description": "Header names the session's origin rule kept off this step's request\n(names only; empty when none).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [

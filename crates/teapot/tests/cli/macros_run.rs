@@ -33,7 +33,7 @@ use crate::exit_codes::{code, stderr, stdout};
 use crate::json_schema::check;
 
 /// Hang guard for one read of an origin listener, and for the audit writer.
-const GUARD: Duration = Duration::from_secs(30);
+pub const GUARD: Duration = Duration::from_secs(30);
 
 /// Held by every test that places orders or acts on `act-drop` and reads
 /// `orders_placed` or `act_drop`: the testbed's counters are one per
@@ -159,7 +159,7 @@ pub struct World {
     /// An origin of this test (alice's second origin in some tests).
     pub(crate) a: TcpListener,
     /// Another origin, never one of alice's.
-    b: TcpListener,
+    pub(crate) b: TcpListener,
 }
 
 impl World {
@@ -247,11 +247,11 @@ impl World {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod");
     }
 
-    fn tb_origin(&self) -> String {
+    pub(crate) fn tb_origin(&self) -> String {
         format!("http://{}", self.testbed.http_addr())
     }
 
-    fn authority_a(&self) -> String {
+    pub(crate) fn authority_a(&self) -> String {
         format!("127.0.0.1:{}", self.a.local_addr().expect("a").port())
     }
 
@@ -386,8 +386,8 @@ impl World {
         teapot_store::open::open_read(&ProjectDir::new(self.project())).expect("open")
     }
 
-    /// Every job row, newest first, once no `macro-run` or `macro-verify`
-    /// row is `running` (the end row is written by the job row thread after
+    /// Every job row, newest first, once no `macro-*` or `replay-macro` row
+    /// is `running` (the end row is written by the job row thread after
     /// the command answered; hang guard).
     pub(crate) fn jobs(&self) -> Vec<teapot_store::jobs::JobRow> {
         let began = std::time::Instant::now();
@@ -395,10 +395,9 @@ impl World {
             let rows =
                 teapot_store::jobs::list(&self.store(), &teapot_store::jobs::JobFilter::default())
                     .expect("jobs");
-            if rows
-                .iter()
-                .all(|j| !j.kind.starts_with("macro-") || j.state != "running")
-                || began.elapsed() > GUARD
+            if rows.iter().all(|j| {
+                !(j.kind.starts_with("macro-") || j.kind == "replay-macro") || j.state != "running"
+            }) || began.elapsed() > GUARD
             {
                 return rows;
             }
@@ -481,7 +480,7 @@ pub fn serve(listener: &TcpListener, answers: Vec<String>) -> JoinHandle<Vec<Str
 
 /// True when no request reached `listener` (a connection that carries no
 /// request bytes is ignored, as in `requests.rs`).
-fn nothing_connected(listener: &TcpListener) -> bool {
+pub fn nothing_connected(listener: &TcpListener) -> bool {
     listener.set_nonblocking(true).expect("nonblocking");
     let mut none = true;
     while let Ok((mut stream, _)) = listener.accept() {

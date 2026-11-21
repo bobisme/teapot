@@ -37,7 +37,6 @@
 //! `incomplete` mark the replay client refuses on.
 
 use std::fmt::Write as _;
-use std::future::Future;
 use std::path::Path;
 use std::time::Duration;
 
@@ -73,6 +72,12 @@ fn usage_fix(e: CommandError) -> CommandError {
 }
 
 fn check_args(args: &FlowsReplayArgs) -> Result<(), CommandError> {
+    if args.flow.is_none() {
+        return Err(usage_fix(CommandError::usage(
+            reason::INVALID_ARGUMENTS,
+            "give the flow to replay, or --macro NAME --step N to replay a macro's step",
+        )));
+    }
     if args.times == 0 || args.times > MAX_TIMES {
         return Err(CommandError::usage(
             reason::INVALID_ARGUMENTS,
@@ -80,7 +85,7 @@ fn check_args(args: &FlowsReplayArgs) -> Result<(), CommandError> {
         )
         .with_fix(format!(
             "teapot flows replay {} --times 3",
-            shell_word(&args.flow)
+            shell_word(args.flow.as_deref().unwrap_or_default())
         )));
     }
     if args.follow > MAX_FOLLOW {
@@ -156,7 +161,7 @@ fn stored_body(
 
 /// Reads an `@FILE` (or `--raw-file`) the engine can see: an absolute path,
 /// at most [`MAX_INPUT_BYTES`].
-fn read_file(path: &str) -> Result<Vec<u8>, String> {
+pub(super) fn read_file(path: &str) -> Result<Vec<u8>, String> {
     use std::io::Read as _;
     if !Path::new(path).is_absolute() {
         return Err(format!(
@@ -342,7 +347,7 @@ fn build(
     edited(reader, id, flow, args)
 }
 
-fn origin_text(d: &Destination) -> String {
+pub(super) fn origin_text(d: &Destination) -> String {
     if d.host.contains(':') {
         format!("{}://[{}]:{}", d.scheme.as_str(), d.host, d.port)
     } else {
@@ -696,6 +701,7 @@ fn dry_run(
         flows: Vec::new(),
         ended_by: None,
         plan: Some(plan),
+        macro_replay: None,
         text,
         session: chosen.used.clone(),
         withheld: None,
@@ -716,7 +722,10 @@ fn dry_run(
             .next(fix));
     }
     // The same command without `--dry-run`.
-    let mut again = format!("teapot flows replay {}", shell_word(&args.flow));
+    let mut again = format!(
+        "teapot flows replay {}",
+        shell_word(args.flow.as_deref().unwrap_or_default())
+    );
     for set in &args.set {
         let _ = write!(again, " --set {}", shell_word(set));
     }
@@ -779,7 +788,7 @@ async fn replay(
 ) -> Result<Reply<FlowReplayed>, CommandError> {
     check_args(&args)?;
     let reader = open_reader(ctx)?;
-    let (id, flow, sel) = resolve(&reader, &args.flow)?;
+    let (id, flow, sel) = resolve(&reader, args.flow.as_deref().unwrap_or_default())?;
     let built = build(&reader, id, &flow, &args)?;
     drop(reader);
     // bn-2ife: `--session`, else the project default, else none; raw bytes
@@ -871,6 +880,7 @@ async fn replay(
         notes: built.notes,
         ended_by: ended_by.map(ToString::to_string),
         plan: None,
+        macro_replay: None,
         flows,
     });
     let mut reply = default_replaces_cookie(reply, had_cookie, &chosen.used);
@@ -935,10 +945,19 @@ fn challenge_advice(
 }
 
 impl Handler<EngineCtx> for FlowsReplay {
-    fn run(
+    async fn run(
         ctx: &EngineCtx,
         args: FlowsReplayArgs,
-    ) -> impl Future<Output = Result<Reply<FlowReplayed>, CommandError>> + Send {
-        replay(ctx, args)
+    ) -> Result<Reply<FlowReplayed>, CommandError> {
+        if args.macro_name.is_some() || args.step.is_some() {
+            // A macro step: the earlier steps run, then the edited step.
+            super::flows_replay_macro::replay_macro(ctx, args).await
+        } else {
+            replay(ctx, args).await
+        }
+    }
+
+    fn confirm_detail(ctx: &EngineCtx, args: &FlowsReplayArgs) -> Option<String> {
+        super::flows_replay_macro::confirm_detail(ctx, args)
     }
 }

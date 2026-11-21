@@ -367,7 +367,7 @@ expression: pretty(&listing)
     },
     {
       "command": "flows replay",
-      "destructive": 1,
+      "destructive": 2,
       "effect": "mutating",
       "name": "flows.replay",
       "streaming": false,

@@ -552,6 +552,16 @@ fn help_examples_of_the_engine_commands_run() {
             "teapot intercept queue resume 1 --header 'Host: other.example.com' --dry-run",
             4,
         ),
+        // bn-wyh7: this lab has no macro `checkout` (replay_macro.rs runs
+        // them against the testbed checkout).
+        (
+            "teapot flows replay --macro checkout --step 3 --set json:qty=-1 --yes",
+            1,
+        ),
+        (
+            "teapot flows replay --macro checkout --step 3 --set json:qty=-1 --dry-run",
+            1,
+        ),
     ];
     let names = [
         "flows.replay",

@@ -4,10 +4,11 @@ expression: help
 ---
 Send a captured request again
 
-Usage: teapot flows replay [OPTIONS] <FLOW>
+Usage: teapot flows replay [OPTIONS] [FLOW]
 
 Arguments:
-  <FLOW>  The flow to replay: an ID, `@last`, `@-n` or `@sel`.
+  [FLOW]  The flow to replay: an ID, `@last`, `@-n` or `@sel`. Not with
+          `--macro` (the request is step N of the macro).
 
 Options:
       --as-sent                    Send the stored bytes exactly as they were sent, uncorrected (plan
@@ -17,6 +18,9 @@ Options:
                                    checked like the first request and spends a unit. [default: 0]
       --header <'NAME: VALUE'>     A header, `'Name: value'`; replaces every header of that name,
                                    `'Name:'` removes it. Repeatable.
+      --macro <NAME>               Replay a step of this macro (its file name without `.toml`): the
+                                   steps before `--step` run fresh in the same job, their variables go
+                                   into the step, then the edits apply and it is sent. Needs `--step`.
       --raw-file <FILE>            Send the bytes of this file exactly, uncorrected, to the flow's
                                    destination. Not with edits, `--request` or `--as-sent`.
       --request <FILE|->           The whole edited request, start line, headers and body: a file or
@@ -31,6 +35,7 @@ Options:
                                    as written).
       --set <LOCATION:PATH=VALUE>  An edit of the request, `LOCATION:PATH=VALUE` (`json:items[0].qty=-1`).
                                    Repeatable; the locations are listed in the description below.
+      --step <N>                   With `--macro`: the step to replay, from 1.
       --times <N>                  Send it this many times, one after another (1 to 100). Every unit is
                                    reserved before the first is sent; each copy is a flow with the same
                                    parent. [default: 1]
@@ -53,7 +58,7 @@ Global options:
       --fields <FIELD,...>  Columns to show, in order (text and pretty)
       --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
 
-Sends a flow's request again, as it was or edited, and records the answer as a new flow whose parent is the original; the result ends with the diff summary against it and `Next: teapot flows diff`. Edits: --set LOCATION:PATH=VALUE (json:, json+:, json-:, form:, query:, cookie:, path:, method:, header:, and form-:, query-:, cookie-: to remove), --header 'Name: value' ('Name:' removes), --body TEXT|@FILE|-, applied --body first, then each --set, then each --header; a coded body is decoded to be edited and sent uncompressed, and Content-Length is corrected. --request FILE|- sends a whole edited request. --as-sent sends the stored bytes exactly as they were sent, uncorrected (refused for a chunked body or an imported flow, which keep no exact bytes); --raw-file FILE sends a file's bytes to the flow's destination. --times N sends N copies one after another, with every unit reserved first. --follow N follows redirects, each hop checked. Every request goes through the stop, the window, scope, the pass and the requests ceiling before anything is dialled: a refusal exits 4 with its reason and the command that fixes it (`teapot scope add HOST` for an empty or narrower scope). Once bytes are written, an answer that never came completely exits 2 (outcome-unknown) and a send a stop cut exits 4, both naming the new flows. A --times batch or a --follow chain a stop ended exits 4 with the stop's reason, also when the stop fell between two requests; the message says how many were sent and names the flows. A later copy or hop refused for another reason (ceiling, scope) stays exit 0 with a warning. It returns once the new flows are committed. A flow whose request body was only partly captured (truncated, interrupted, or an incomplete import) is refused rather than sent as another request. Once a byte is written a lost answer is never resent: the flow is tagged outcome-unknown. --dry-run prints the request, the scope verdict (`would_refuse`, with the `scope add` fix) and the units needed against units left, and sends and counts nothing (the pass is checked when it is sent: teapot pass check). The global --raw prints the output unescaped. --session NAME sends it as that session: its cookies, and its headers only to the origins it names. `--session anon` sends it with NO credentials: Cookie, Authorization and every extra header name any session declares are removed (use it to test unauthenticated access). `--session none` sends the flow as recorded, with no session. Without --session the project default (`teapot sessions use`) applies, and a default replaces the flow's own Cookie header; PASS --session EXPLICITLY, so the result does not depend on what the project default is. The result names the session used and where the choice came from (`session.source`: flag, default, none), and the names of headers the session's origin rule kept off (`withheld`; never a value). A paused session exits 4 (session-paused), an unknown one exits 1 (no-such-session). Needs a running engine.
+Sends a flow's request again, as it was or edited, and records the answer as a new flow whose parent is the original; the result ends with the diff summary against it and `Next: teapot flows diff`. Edits: --set LOCATION:PATH=VALUE (json:, json+:, json-:, form:, query:, cookie:, path:, method:, header:, and form-:, query-:, cookie-: to remove), --header 'Name: value' ('Name:' removes), --body TEXT|@FILE|-, applied --body first, then each --set, then each --header; a coded body is decoded to be edited and sent uncompressed, and Content-Length is corrected. --request FILE|- sends a whole edited request. --as-sent sends the stored bytes exactly as they were sent, uncorrected (refused for a chunked body or an imported flow, which keep no exact bytes); --raw-file FILE sends a file's bytes to the flow's destination. --times N sends N copies one after another, with every unit reserved first. --follow N follows redirects, each hop checked. Every request goes through the stop, the window, scope, the pass and the requests ceiling before anything is dialled: a refusal exits 4 with its reason and the command that fixes it (`teapot scope add HOST` for an empty or narrower scope). Once bytes are written, an answer that never came completely exits 2 (outcome-unknown) and a send a stop cut exits 4, both naming the new flows. A --times batch or a --follow chain a stop ended exits 4 with the stop's reason, also when the stop fell between two requests; the message says how many were sent and names the flows. A later copy or hop refused for another reason (ceiling, scope) stays exit 0 with a warning. It returns once the new flows are committed. A flow whose request body was only partly captured (truncated, interrupted, or an incomplete import) is refused rather than sent as another request. Once a byte is written a lost answer is never resent: the flow is tagged outcome-unknown. --dry-run prints the request, the scope verdict (`would_refuse`, with the `scope add` fix) and the units needed against units left, and sends and counts nothing (the pass is checked when it is sent: teapot pass check). The global --raw prints the output unescaped. --session NAME sends it as that session: its cookies, and its headers only to the origins it names. `--session anon` sends it with NO credentials: Cookie, Authorization and every extra header name any session declares are removed (use it to test unauthenticated access). `--session none` sends the flow as recorded, with no session. Without --session the project default (`teapot sessions use`) applies, and a default replaces the flow's own Cookie header; PASS --session EXPLICITLY, so the result does not depend on what the project default is. The result names the session used and where the choice came from (`session.source`: flag, default, none), and the names of headers the session's origin rule kept off (`withheld`; never a value). A paused session exits 4 (session-paused), an unknown one exits 1 (no-such-session). With --macro, the session is the one that sends the steps; a macro may name only that session's secrets. --macro NAME --step N replays step N of a macro instead of a flow (no FLOW): steps 1 to N-1 run fresh in one job of kind replay-macro through the session sender, their variables go into step N, then --set, --header and --body apply to that request (an edit wins over the macro's substitution for the location it names, and the result lists the substitutions an edit replaced), and it is sent as the same session. One unit per step sent, N for the call; --dry-run lists the steps, which change state and the units, and sends nothing. An earlier step that fails (extract-missing, outcome-unknown, blocked, a refusal) stops the call before step N is sent. A {{secret:...}} or {{session.header...}} of step N goes only to the session's origins (session-origin otherwise), an edit cannot move the step to another scheme, host or port, and a macro may name only the session it runs as. The steps are real actions: with --macro the call is level 2 (off a terminal it needs --yes), --dry-run level 1. --as-sent, --raw-file, --request, --times and --follow do not apply to a macro step. The result names the steps and the variables set (names and lengths), never a value. Needs a running engine.
 
 Examples:
   # Send a flow again
@@ -89,6 +94,12 @@ Examples:
   # See what it would send and cost first
   teapot flows replay 412 --set json:items[0].qty=-1 --dry-run
 
+  # Step 3 of a macro with a tampered value, steps 1 and 2 run fresh
+  teapot flows replay --macro checkout --step 3 --set json:qty=-1 --yes
+
+  # What that would run and cost
+  teapot flows replay --macro checkout --step 3 --set json:qty=-1 --dry-run
+
 Agent workflow:
   # Find a flow worth trying
   teapot flows list host:api.example.com status:5xx --limit 2
@@ -104,4 +115,5 @@ Agent workflow:
   teapot flows diff 412 431
 
 Changes state; needs a running engine.
+Destructive (level 2): confirm with --yes when not at a terminal.
 Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.
