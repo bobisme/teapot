@@ -1053,6 +1053,7 @@ fn summary_detail(flow: &Flow, id: FlowId, selector: Selector) -> FlowDetail {
         response_sent_body: None,
         response_sent_body_base64: None,
         response_sent_body_info: None,
+        login: None,
     }
 }
 
@@ -1241,7 +1242,7 @@ fn show(ctx: &impl ProjectCtx, args: &FlowsShowArgs) -> Result<Reply<FlowDetail>
     let want_response = !matches!(args.part, Part::Request);
 
     let mut detail = summary_detail(&flow, id, selector);
-    let mut advice = Vec::new();
+    let mut advice = super::sessions_capture::login_seen(&reader, &flow, &mut detail); // bn-17hn
     let mut head_cut = false;
     if want_request && heads {
         detail.request_head = Some(head_text(

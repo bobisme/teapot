@@ -568,6 +568,12 @@ pub struct FlowDetail {
     /// from the server's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_sent_body_info: Option<BodyInfo>,
+    /// bn-17hn: when the flow looks like a login (a password-like field, or
+    /// a credential field whose response sets a session cookie or returns a
+    /// token), the command that shows what capturing it as a session would
+    /// store. By flow ID only; no value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<String>,
 }
 
 /// The fields of [`FlowDetail`] text shows, in order; the `*_info` objects

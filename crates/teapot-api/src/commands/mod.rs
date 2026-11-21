@@ -200,6 +200,7 @@ pub const ALL: &[Describe] = &[
     CommandInfo::of::<sessions::SessionsUse>,
     CommandInfo::of::<sessions::SessionsRemove>,
     // bn-17hn: sessions capture.
+    CommandInfo::of::<sessions_capture::SessionsCapture>,
     // bn-2pcb: sessions check.
     // bn-yur1: authz compare.
     // bn-10kq: authz matrix.

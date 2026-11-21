@@ -1,0 +1,71 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Capture a login as a session and its login macro
+
+Usage: teapot sessions capture [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  The session name: letters, digits, `_` and `-`, at most 58 bytes
+          (the login macro is `login-<name>`; `anon` and `default` are
+          reserved).
+
+Options:
+      --from <FLOW>         The login flow: an ID, `@last` or `@-N`. Works with no engine.
+      --hide-field <FIELD>  Also keep this login field out of the macro: store its value with
+                            the session's secrets and refer to it (a name the built-in rules do
+                            not see as a credential, such as a user name). Repeatable.
+      --replace             Update an existing session and replace its login macro. Without it,
+                            an existing session or macro of that name is refused (exit 1).
+      --timeout <SECONDS>   With `--wait`: give up after this many seconds (default 120, at most
+                            3600); exit 2 with reason `capture-timed-out`.
+      --wait                Wait for the next login seen on the main listener (after this
+                            command started), and capture the first one. Needs a running engine.
+  -h, --help                Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Makes a session from a login: `--from FLOW` takes a stored flow (works with no engine), `--wait` takes the first login seen on the main listener after the command started (job, replay and teapot's own traffic are never taken; needs a running engine; `--timeout` seconds, default 120, then exit 2 with reason `capture-timed-out`). A login is a request with a password-like field, or a credential field whose response sets a new session cookie or returns a bearer token. The session gets the cookies the login set (its jar) and a bearer token as an `Authorization` header; the password and other typed credential fields are stored as session secrets in project.db, and the login macro `.teapot/macros/login-<name>.toml` refers to them as `{{secret:<name>.<field>}}`: no credential value is written to the macro, config.toml, the output or the audit log. The flows before the login (up to 20, same origin, GET and HEAD) that hand out a value it needs, such as a single-use CSRF token, become earlier steps that read it. A session with no origin gets the login's origin, and the output says so; an existing session whose origins do not cover the login is refused rather than widened. An existing session or macro is refused unless --replace. When the login needs a value nothing explains, the capture still succeeds and says the macro will probably not replay, with the step and field.
+
+Examples:
+  # See what a stored login flow would give, storing nothing
+  teapot sessions capture alice --from @last --dry-run
+
+  # Capture the next login made through the proxy (needs a running engine)
+  teapot sessions capture alice --wait --timeout 300
+
+  # Also keep the user name out of the macro
+  teapot sessions capture alice --from @last --hide-field username --dry-run
+
+Agent workflow:
+  # Find the login request (flows show says when a flow is one)
+  teapot flows list 'method:post'
+
+  # Capture it as a session
+  teapot sessions capture alice --from @last --json
+  {"capture":{"name":"alice","saved":true,"flow":2,"origin":"http://127.0.0.1:8080","origin_set":true,"secrets":[{"name":"password",...}],"login":"login-alice","replays":"likely","steps":[...]},"advice":[...]}
+
+  # Look at the session
+  teapot sessions show alice
+
+  # Read the login macro
+  teapot macros show login-alice
+
+Changes state; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

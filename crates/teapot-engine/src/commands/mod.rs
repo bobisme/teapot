@@ -219,6 +219,7 @@ pub const OFFLINE: &[Register<Offline>] = &[
     Registry::register::<teapot_api::commands::sessions::SessionsUse>,
     Registry::register::<teapot_api::commands::sessions::SessionsRemove>,
     // bn-17hn: sessions capture --from (if it runs offline).
+    Registry::register::<teapot_api::commands::sessions_capture::SessionsCapture>,
     // bn-2pcb: sessions check (needs an engine: no line).
     // bn-yur1: authz compare (needs an engine: no line).
     // bn-10kq: authz matrix.
@@ -369,6 +370,7 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     Registry::register::<teapot_api::commands::sessions::SessionsUse>,
     Registry::register::<teapot_api::commands::sessions::SessionsRemove>,
     // bn-17hn: sessions capture.
+    Registry::register::<teapot_api::commands::sessions_capture::SessionsCapture>,
     // bn-2pcb: sessions check.
     // bn-yur1: authz compare.
     // bn-10kq: authz matrix.

@@ -445,10 +445,16 @@ const STRUCTURAL_ONLY: &[(&str, &str)] = &[
     ),
     // bn-1wd5: scope suggest.
     // bn-6keo: script commands.
+    // M4 (notes/m4-layout.md): one slot per bone.
     // bn-3v8u: macros run.
     (
         "macros.run",
         "needs a running engine, sessions and an origin; macros_run.rs checks every run's real output against this schema",
+    ),
+    // bn-17hn: sessions capture.
+    (
+        "sessions.capture",
+        "succeeds only on a login flow, and the lab has none; sessions_capture.rs checks its real output (success and error) against this schema",
     ),
 ];
 
@@ -1239,6 +1245,14 @@ const EXAMPLE_EXITS: &[(&str, i32)] = &[
         "teapot sessions create alice --domain app.example.test --cookie sid=@sid.txt",
         1,
     ),
+    // bn-17hn: the scratch project's flows are not logins (exit 1), and
+    // --wait needs a running engine (exit 2).
+    ("teapot sessions capture alice --from @last --dry-run", 1),
+    ("teapot sessions capture alice --wait --timeout 300", 2),
+    (
+        "teapot sessions capture alice --from @last --hide-field username --dry-run",
+        1,
+    ),
     // bn-hnd4: lua eval.
     // bn-1wd5: scope suggest.
     // bn-6keo: script commands.
@@ -1517,6 +1531,9 @@ const SHOWS_CAPTURED: &[&str] = &[
     // bn-211n: macros check (names from a file and from recorded flows are
     // escaped; macros_check.rs tests no value is printed).
     "macros.check",
+    // bn-17hn: sessions capture (field, cookie and header names and the
+    // path shape come from the captured login).
+    "sessions.capture",
 ];
 
 /// Every other command, and why it prints no captured bytes. A new command is
@@ -1833,6 +1850,11 @@ const ESCAPE_TESTED_IN: &[(&str, &str)] = &[
     (
         "macros.check",
         "macros_check.rs: no_credential_value_reaches_text_json_or_errors",
+    ),
+    // bn-17hn: sessions capture.
+    (
+        "sessions.capture",
+        "sessions_capture.rs: captured_field_names_are_escaped_in_text_and_intact_in_json",
     ),
 ];
 

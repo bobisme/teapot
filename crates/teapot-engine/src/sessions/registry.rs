@@ -275,8 +275,8 @@ impl Persist for WriterPersist {
     }
 
     fn default_session(&self) -> Result<Option<SessionRef>, String> {
-        // bn-4rt6: read `[sessions] default` from `self.declared()` here.
-        Ok(None)
+        // bn-17hn: `[sessions] default`, as `sessions use` wrote it.
+        self.declared().map(|declared| declared_default(&declared))
     }
 }
 
@@ -1118,6 +1118,19 @@ pub(super) const fn scheme_word(scheme: Scheme) -> &'static str {
     }
 }
 
+// bn-17hn: the project default of the `[sessions]` declarations.
+/// The project default session that `declared` names (`[sessions]
+/// default`, `sessions use`). `anon`, a name that is not a session name,
+/// or no key: none, so a send goes as written.
+#[must_use]
+pub fn declared_default(declared: &teapot_store::config::sessions::Sessions) -> Option<SessionRef> {
+    declared
+        .default
+        .as_deref()
+        .and_then(|text| SessionRef::parse(text).ok())
+        .filter(|session| matches!(session, SessionRef::Named(_)))
+}
+
 /// The destination's host as on the wire (an IPv6 address in brackets).
 pub(super) fn origin_host(destination: &Destination) -> String {
     if destination.host.contains(':') {
@@ -1179,6 +1192,24 @@ mod tests {
         assert_eq!(target_path(b"http://h.example?q"), b"/");
         assert_eq!(target_path(b"*"), b"/");
         assert_eq!(target_path(b""), b"/");
+    }
+
+    // bn-17hn: the project default, as the engine reads it at start.
+    #[test]
+    fn the_declared_default_is_a_named_session_or_none() {
+        let with = |text: Option<&str>| {
+            declared_default(&teapot_store::config::sessions::Sessions {
+                default: text.map(str::to_owned),
+                ..Default::default()
+            })
+        };
+        assert_eq!(
+            with(Some("alice")),
+            Some(SessionRef::Named(SessionName::new("alice").expect("name")))
+        );
+        assert_eq!(with(None), None);
+        assert_eq!(with(Some("anon")), None);
+        assert_eq!(with(Some("a b")), None);
     }
 
     #[test]
