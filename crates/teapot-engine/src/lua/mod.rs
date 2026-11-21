@@ -67,6 +67,8 @@ pub struct Lua {
     /// What the check state's coroutines wait on (bn-1qnr).
     runner: Arc<runner::Runner>,
     // bn-3vtc: the loaded set and its generation (`loader.rs`).
+    /// The scripts running and the load guard (bn-3vtc).
+    scripts: loader::Loader,
     // bn-2o5i: the trust watcher (`trust.rs`).
     // bn-1s43: `--follow` (`follow.rs`).
     // bn-30oe: per-script health (`health.rs`).
@@ -82,16 +84,21 @@ impl Lua {
         let limits = limits(config);
         // M3 (notes/m3-layout.md): one step per bone, under its own slot.
         // bn-2zkj: start the hook thread.
-        let hook =
-            call::HookCaller::start(&limits, teapot_lua::hook::no_scripts()).unwrap_or_else(|e| {
-                tracing::error!(error = %e, "Lua hooks are off: the hook thread did not start");
-                call::HookCaller::unavailable(&limits)
-            });
+        let hook = call::HookCaller::start(
+            &limits,
+            // bn-3vtc: the loader's dispatcher; scripts arrive with the first load.
+            teapot_lua::loader::hook_setup(teapot_lua::loader::bundled::LIBRARY),
+        )
+        .unwrap_or_else(|e| {
+            tracing::error!(error = %e, "Lua hooks are off: the hook thread did not start");
+            call::HookCaller::unavailable(&limits)
+        });
         // bn-1qnr: start the check thread.
         let runner = runner::Runner::new();
         let check = start_check(limits, Arc::clone(&runner) as Arc<dyn OpRunner>);
         // bn-1gbx: load `script_store` into memory.
-        // bn-3vtc: find, trust-check (bn-2o5i) and load the scripts.
+        // bn-3vtc: find, trust-check (bn-2o5i) and load the scripts: after
+        // `attach`, in `engine.rs` (`Lua::load_scripts`); the set starts empty.
         // bn-2o5i: start the trust watcher.
         Self {
             limits,
@@ -102,6 +109,7 @@ impl Lua {
             check,
             runner,
             // bn-3vtc.
+            scripts: loader::Loader::new(),
             // bn-2o5i.
             // bn-1s43.
             // bn-30oe.
@@ -174,7 +182,12 @@ impl Lua {
 
 /// Starts the check thread with `t` installed as `require("teapot")`.
 fn start_check(limits: Limits, runner: Arc<dyn OpRunner>) -> Option<CheckHost> {
-    match CheckHost::start(limits, runner, teapot_lua::check::install_module()) {
+    match CheckHost::start(
+        limits,
+        runner,
+        // bn-3vtc: `t` plus the script store (`teapot_lua::loader`).
+        teapot_lua::loader::check_setup(teapot_lua::loader::bundled::LIBRARY),
+    ) {
         Ok(check) => Some(check),
         Err(e) => {
             tracing::error!(error = %e, "the check state did not start");

@@ -11,6 +11,7 @@
 //! | state | `$XDG_STATE_HOME/teapot` | `$HOME/.local/state/teapot` | logs, script approvals |
 //! | cache | `$XDG_CACHE_HOME/teapot` | `$HOME/.cache/teapot` | browser profiles |
 //! | runtime | `$XDG_RUNTIME_DIR/teapot` | `<state>/run` | control sockets |
+//! | config | `$XDG_CONFIG_HOME/teapot` | `$HOME/.config/teapot` | user scripts (`scripts/`, bn-3vtc) |
 //!
 //! As the XDG base directory specification says, a variable that is unset,
 //! empty or not an absolute path is ignored and the fallback is used. `HOME`
@@ -134,6 +135,16 @@ pub fn cache_dir(env: &Env) -> Result<PathBuf, DirsError> {
     base(env, "cache", "XDG_CACHE_HOME", ".cache")
 }
 
+/// The user's config directory: the user's own scripts in `scripts/`
+/// (plan 8.3, bn-3vtc).
+///
+/// # Errors
+///
+/// [`DirsError::NoHome`] when neither `XDG_CONFIG_HOME` nor `HOME` is usable.
+pub fn config_dir(env: &Env) -> Result<PathBuf, DirsError> {
+    base(env, "config", "XDG_CONFIG_HOME", ".config")
+}
+
 /// The runtime directory: control sockets (`<runtime>/<project-id>/`, bn-2rt).
 /// `$XDG_RUNTIME_DIR/teapot`, else `<state>/run`.
 ///
@@ -182,6 +193,7 @@ mod tests {
         assert_eq!(data_dir(&env), Ok("/home/u/.local/share/teapot".into()));
         assert_eq!(state_dir(&env), Ok("/home/u/.local/state/teapot".into()));
         assert_eq!(cache_dir(&env), Ok("/home/u/.cache/teapot".into()));
+        assert_eq!(config_dir(&env), Ok("/home/u/.config/teapot".into()));
         assert_eq!(
             runtime_dir(&env),
             Ok("/home/u/.local/state/teapot/run".into())
@@ -199,7 +211,9 @@ mod tests {
             .with("XDG_DATA_HOME", "/d")
             .with("XDG_STATE_HOME", "/s")
             .with("XDG_CACHE_HOME", "/c")
+            .with("XDG_CONFIG_HOME", "/cf")
             .with("XDG_RUNTIME_DIR", "/run/user/1000");
+        assert_eq!(config_dir(&env), Ok("/cf/teapot".into()));
         assert_eq!(data_dir(&env), Ok("/d/teapot".into()));
         assert_eq!(state_dir(&env), Ok("/s/teapot".into()));
         assert_eq!(cache_dir(&env), Ok("/c/teapot".into()));

@@ -2,19 +2,670 @@
 //! bn-3vtc).
 //!
 //! Finds scripts in load order (bundled, then `~/.config/teapot/scripts/`,
-//! then `.teapot/scripts/`; a later file of the same name overrides), runs
-//! each file's top level in both states inside its own `_ENV`
-//! (`require("teapot")` gives `t`), collects its
+//! then `.teapot/scripts/`; a later file of the same name overrides:
+//! [`discover`]), runs each file's top level in both states inside its own
+//! `_ENV` (`require("teapot")` gives `t`), collects its
 //! [`crate::registrations::Registrations`], and swaps the whole set in as
 //! one new [`crate::script::Generation`]. A load error in either state
 //! leaves that script out of both and keeps its previous revision. The
 //! standard library stays whole (scripts are trusted code, plan 8); only C
-//! module loading is off (`package.cpath` empty). Which project files may
-//! load at all is decided by the engine before a file reaches here
-//! (bn-2o5i).
+//! module loading is off (`package.cpath` empty, no `package.loadlib`).
+//! Which project files may load at all is decided by the engine before a
+//! file reaches here (bn-2o5i).
+//!
+//! # Two phases
+//!
+//! A load is two steps on each state's own thread (the engine sends them as
+//! [`crate::hook::Work`] and [`crate::check::Work`], `engine/lua/loader.rs`):
+//!
+//! 1. [`prepare`]: every file's top level runs in a fresh environment; what
+//!    it registered is kept aside (staged), nothing that runs changes. The
+//!    answer is one `Result` per file.
+//! 2. [`commit`]: with both states' answers, [`decide`] picks for each
+//!    script the new revision (it loaded in both), the previous one (it
+//!    failed in either and had one), or nothing. The plan goes to both
+//!    states, which swap their set at once. The hook state builds a new
+//!    dispatcher and a new [`HookTable`] (bn-2430) for the generation, and
+//!    the engine swaps its table after both commits returned.
+//!
+//! # Old or new, never neither or both
+//!
+//! A hook call names the generation it was matched in. The hook state keeps
+//! one dispatcher, the current generation's ([`SetDispatch`]); a call
+//! matched in another generation (it was queued across a commit) is matched
+//! again against the current table on the hook thread and runs the current
+//! hooks. So a call runs the hooks of exactly one set: the one it was
+//! matched in, or the one that replaced it.
+//!
+//! # A script's environment
+//!
+//! Each script's top level runs with its own `_ENV`, a table whose reads
+//! fall back to the state's globals (`__index = _G`): globals a script
+//! defines are its own, and the standard library is shared. `_G` itself is
+//! the state's global table, so a script that writes `_G.x` shares `x` on
+//! purpose. `require` in a script is its own:
+//!
+//! - `require("teapot")`, and any name already in `package.loaded` (the
+//!   standard library), give that;
+//! - otherwise `<the script's directory>/<a/b>.lua` for `require("a.b")`,
+//!   then the bundled library ([`bundled::LIBRARY`]). A module runs once per
+//!   script, in its own environment, and is cached for that script.
+//!
+//! The state's own `require` finds nothing on disk (`package.path` and
+//! `package.cpath` are empty) and no C loader is left.
+//!
+//! # Top level
+//!
+//! A top level runs outside any coroutine: a waiting call there raises
+//! [`crate::error::OUTSIDE_COROUTINE`] in the check state (the wrappers of
+//! [`crate::check::yielding`]) and [`crate::error::NOT_IN_HOOK`] in the hook
+//! state; a bare `coroutine.yield` fails the load with the same
+//! [`crate::error::OUTSIDE_COROUTINE`] text. Each top level gets a fresh
+//! instruction budget in the hook state (bn-2zqg).
 //!
 //! Owner: bn-3vtc (this directory: `discover.rs`, `bundled.rs`, and the
 //! bundled scripts in `crates/teapot-lua/bundled/`).
 
 pub mod bundled;
 pub mod discover;
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fmt;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use mlua::chunk::ChunkMode;
+use mlua::{Function, Lua, Table, Value};
+
+use self::bundled::Bundled;
+pub use self::discover::{Discovered, Places, ScriptFile, discover};
+use crate::api::Role;
+use crate::api::on::{self, Collected, HookTable, ScriptDispatch, ScriptHooks};
+use crate::error::{ErrorKind, ScriptError, outside_coroutine};
+use crate::handoff::{FlowChange, HookCall};
+use crate::hook::{Dispatch, HookFailure};
+use crate::registrations::Registrations;
+use crate::script::{Generation, ScriptId};
+
+/// What one state answered for each file of a [`prepare`], in file order.
+pub type Prepared = Vec<Result<Registrations, ScriptError>>;
+
+/// Which revision of a script a committed set runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Choice {
+    /// The revision just prepared: it loaded in both states.
+    New,
+    /// The revision of the set being replaced: the new one failed.
+    Keep,
+}
+
+/// One script of a [`decide`]d set, in load order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Planned {
+    /// The script's name.
+    pub name: String,
+    /// Which revision.
+    pub choice: Choice,
+}
+
+/// How the load of one file ended, both states taken together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileOutcome {
+    /// It loaded in both states and runs: what it registered (hooks from
+    /// the hook state, commands from the check state).
+    Loaded(Registrations),
+    /// It failed in one state or both: the first error (hook state first).
+    /// `kept` is true when its previous revision goes on running.
+    Failed {
+        /// What went wrong, with the line when Lua knew it.
+        error: ScriptError,
+        /// The previous revision runs instead.
+        kept: bool,
+    },
+}
+
+/// What a [`commit`] gives back.
+#[derive(Debug)]
+pub struct Committed {
+    /// The generation now running.
+    pub generation: Generation,
+    /// The hook state's table of the new set (`None` from the check state).
+    pub table: Option<Arc<HookTable>>,
+    /// The scripts now loaded, in load order (`HookRef::script` indexes
+    /// this).
+    pub scripts: Vec<ScriptId>,
+}
+
+/// Why a [`commit`] did not swap anything.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum CommitError {
+    /// The state was not made by [`hook_setup`] or [`check_setup`].
+    #[error("this Lua state was not set up for scripts")]
+    NotSetUp,
+    /// No [`prepare`] of this generation came before (another load
+    /// replaced it).
+    #[error("nothing was prepared for script generation {0}")]
+    NotPrepared(u64),
+}
+
+/// A [`crate::hook::Setup`] for the engine's hook state: `t` as
+/// `require("teapot")`, C loading off, and the dispatcher of the loaded set
+/// (empty until the first [`commit`]).
+pub fn hook_setup(library: &'static [Bundled]) -> crate::hook::Setup {
+    Box::new(move |lua| {
+        let t = crate::api::module(lua, Role::Hook)?;
+        loaded(lua)?.set("teapot", t)?;
+        harden(lua)?;
+        let active = Rc::new(RefCell::new(None));
+        lua.set_app_data(Store::new(Role::Hook, library, Some(Rc::clone(&active))));
+        Ok(Box::new(SetDispatch { active }) as Box<dyn Dispatch>)
+    })
+}
+
+/// A [`crate::check::Setup`] for the engine's check state:
+/// [`crate::check::install_module`], C loading off, and the script store.
+pub fn check_setup(library: &'static [Bundled]) -> crate::check::Setup {
+    Box::new(move |lua| {
+        crate::check::install_module()(lua)?;
+        harden(lua)?;
+        lua.set_app_data(Store::new(Role::Check, library, None));
+        Ok(())
+    })
+}
+
+/// Runs the top level of each of `files` in `lua`, each in its own
+/// environment, and stages what they registered.
+///
+/// The stage is for [`commit`] of `generation`. `fresh` is called before each top level (a fresh
+/// instruction budget). Nothing that runs now changes; a second prepare
+/// replaces the first.
+#[must_use]
+pub fn prepare(
+    lua: &Lua,
+    generation: Generation,
+    files: &[ScriptFile],
+    fresh: &dyn Fn(),
+) -> Prepared {
+    let Some(mut store) = lua.remove_app_data::<Store>() else {
+        return files
+            .iter()
+            .map(|f| {
+                Err(ScriptError::new(
+                    f.id.name.clone(),
+                    ErrorKind::Load,
+                    CommitError::NotSetUp.to_string(),
+                ))
+            })
+            .collect();
+    };
+    let mut staged = HashMap::with_capacity(files.len());
+    let answers = files
+        .iter()
+        .map(|file| {
+            fresh();
+            let instance = load_one(lua, store.library, file)?;
+            let registrations = instance.registrations.clone();
+            staged.insert(file.id.name.clone(), instance);
+            Ok(registrations)
+        })
+        .collect();
+    store.staged = Some((generation, staged));
+    lua.set_app_data(store);
+    answers
+}
+
+/// Swaps in the set `plan` names as `generation`.
+///
+/// Each script runs its prepared revision ([`Choice::New`]) or the running
+/// one ([`Choice::Keep`]). The hook state builds the new dispatcher and table; scripts not in `plan`
+/// are dropped.
+///
+/// # Errors
+///
+/// [`CommitError`]: the state was not set up, or nothing of `generation`
+/// was prepared. The running set is unchanged.
+pub fn commit(
+    lua: &Lua,
+    generation: Generation,
+    plan: &[Planned],
+) -> Result<Committed, CommitError> {
+    let mut store = lua
+        .remove_app_data::<Store>()
+        .ok_or(CommitError::NotSetUp)?;
+    let committed = store.commit(generation, plan);
+    lua.set_app_data(store);
+    committed
+}
+
+/// Picks the set to commit from both states' answers to one [`prepare`] of
+/// `files`.
+///
+/// A script that loaded in both runs its new revision; one that
+/// failed in either runs its previous revision when `running` has it (the
+/// names of the set being replaced), else not at all.
+///
+/// A missing answer (a state that did not answer for every file) counts as
+/// a failure of that file.
+#[must_use]
+pub fn decide(
+    files: &[ScriptFile],
+    hook: &Prepared,
+    check: &Prepared,
+    running: &[String],
+) -> (Vec<Planned>, Vec<FileOutcome>) {
+    let mut plan = Vec::with_capacity(files.len());
+    let mut outcomes = Vec::with_capacity(files.len());
+    for (at, file) in files.iter().enumerate() {
+        let name = &file.id.name;
+        let missing = || {
+            Err(ScriptError::new(
+                name.clone(),
+                ErrorKind::Stopped,
+                "the Lua state did not answer for this script",
+            ))
+        };
+        let h = hook.get(at).cloned().unwrap_or_else(missing);
+        let c = check.get(at).cloned().unwrap_or_else(missing);
+        match (h, c) {
+            (Ok(hooks), Ok(commands)) => {
+                plan.push(Planned {
+                    name: name.clone(),
+                    choice: Choice::New,
+                });
+                outcomes.push(FileOutcome::Loaded(Registrations {
+                    hooks: hooks.hooks,
+                    commands: commands.commands,
+                }));
+            }
+            (Err(error), _) | (Ok(_), Err(error)) => {
+                let kept = running.iter().any(|r| r == name);
+                if kept {
+                    plan.push(Planned {
+                        name: name.clone(),
+                        choice: Choice::Keep,
+                    });
+                }
+                outcomes.push(FileOutcome::Failed { error, kept });
+            }
+        }
+    }
+    (plan, outcomes)
+}
+
+/// Where the answer of a load step goes: called once, on the state's
+/// thread (the engine wraps an asupersync `oneshot::Sender::send_blocking`).
+pub type Answer<T> = Box<dyn FnOnce(T) + Send>;
+
+/// [`prepare`] of `files` as hook-thread work ([`crate::hook::HookHost::try_run`]):
+/// a fresh instruction budget for each top level.
+pub fn prepare_on_hook(
+    generation: Generation,
+    files: Arc<Vec<ScriptFile>>,
+    answer: Answer<Prepared>,
+) -> crate::hook::Work {
+    Box::new(move |lua, fresh| answer(prepare(lua, generation, &files, fresh)))
+}
+
+/// [`prepare`] of `files` as check-thread work ([`crate::check::CheckHost::run`]).
+pub fn prepare_on_check(
+    generation: Generation,
+    files: Arc<Vec<ScriptFile>>,
+    answer: Answer<Prepared>,
+) -> crate::check::Work {
+    // bn-3tp9: a fresh per-resume budget for each top level.
+    Box::new(move |lua| answer(prepare(lua, generation, &files, &|| {})))
+}
+
+/// [`commit`] of `plan` as hook-thread work.
+pub fn commit_on_hook(
+    generation: Generation,
+    plan: Arc<Vec<Planned>>,
+    answer: Answer<Result<Committed, CommitError>>,
+) -> crate::hook::Work {
+    Box::new(move |lua, _| answer(commit(lua, generation, &plan)))
+}
+
+/// [`commit`] of `plan` as check-thread work.
+pub fn commit_on_check(
+    generation: Generation,
+    plan: Arc<Vec<Planned>>,
+    answer: Answer<Result<Committed, CommitError>>,
+) -> crate::check::Work {
+    Box::new(move |lua| answer(commit(lua, generation, &plan)))
+}
+
+/// One loaded revision of a script in one state.
+struct Instance {
+    id: ScriptId,
+    hooks: ScriptHooks,
+    registrations: Registrations,
+    /// Holds the script's globals (its functions' upvalue) alive with it.
+    _env: Table,
+}
+
+/// The current set of the hook state, shared by its dispatcher and its
+/// store.
+struct Active {
+    table: Arc<HookTable>,
+    dispatch: ScriptDispatch,
+}
+
+/// The loader's state in one Lua state (Lua app data, on its thread).
+struct Store {
+    library: &'static [Bundled],
+    /// Running, in load order.
+    current: Vec<Instance>,
+    /// Prepared, not yet committed.
+    staged: Option<(Generation, HashMap<String, Instance>)>,
+    /// The hook state's dispatcher's set; `None` in the check state.
+    active: Option<Rc<RefCell<Option<Active>>>>,
+}
+
+impl Store {
+    fn new(
+        role: Role,
+        library: &'static [Bundled],
+        active: Option<Rc<RefCell<Option<Active>>>>,
+    ) -> Self {
+        tracing::trace!(role = role.as_str(), "script store set up");
+        Self {
+            library,
+            current: Vec::new(),
+            staged: None,
+            active,
+        }
+    }
+
+    fn commit(
+        &mut self,
+        generation: Generation,
+        plan: &[Planned],
+    ) -> Result<Committed, CommitError> {
+        let (prepared, mut staged) = self
+            .staged
+            .take()
+            .ok_or(CommitError::NotPrepared(generation.0))?;
+        if prepared != generation {
+            return Err(CommitError::NotPrepared(generation.0));
+        }
+        let mut running: HashMap<String, Instance> = self
+            .current
+            .drain(..)
+            .map(|i| (i.id.name.clone(), i))
+            .collect();
+        for p in plan {
+            let instance = match p.choice {
+                Choice::New => staged.remove(&p.name),
+                Choice::Keep => running.remove(&p.name),
+            };
+            if let Some(i) = instance {
+                self.current.push(i);
+            } else {
+                tracing::warn!(script = %p.name, choice = ?p.choice, "a planned script is not in this state; left out");
+            }
+        }
+        let table = self.active.as_ref().map(|active| {
+            let scripts = self.current.iter().map(|i| copy_hooks(&i.hooks)).collect();
+            let (table, dispatch) = on::assemble(generation, scripts);
+            let table = Arc::new(table);
+            *active.borrow_mut() = Some(Active {
+                table: Arc::clone(&table),
+                dispatch,
+            });
+            table
+        });
+        Ok(Committed {
+            generation,
+            table,
+            scripts: self.current.iter().map(|i| i.id.clone()).collect(),
+        })
+    }
+}
+
+/// A script's collected hooks, copied (the functions are handles).
+fn copy_hooks(hooks: &ScriptHooks) -> ScriptHooks {
+    ScriptHooks {
+        name: hooks.name.clone(),
+        hooks: hooks
+            .hooks
+            .iter()
+            .map(|c| Collected {
+                reg: c.reg.clone(),
+                filter: c.filter.clone(),
+                function: c.function.clone(),
+            })
+            .collect(),
+    }
+}
+
+/// The production [`Dispatch`] of the hook state: the current set's
+/// dispatcher, swapped by [`commit`] (see the module doc for a call of
+/// another generation).
+pub struct SetDispatch {
+    active: Rc<RefCell<Option<Active>>>,
+}
+
+impl fmt::Debug for SetDispatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let generation = self.active.borrow().as_ref().map(|a| a.table.generation());
+        f.debug_struct("SetDispatch")
+            .field("generation", &generation)
+            .finish()
+    }
+}
+
+impl Dispatch for SetDispatch {
+    fn run(&mut self, lua: &Lua, call: &HookCall) -> Result<FlowChange, Box<HookFailure>> {
+        let mut active = self.active.borrow_mut();
+        let Some(active) = active.as_mut() else {
+            if !call.hooks.is_empty() {
+                tracing::debug!(op = %call.op, "a hook call before any script was loaded");
+            }
+            return Ok(FlowChange::default());
+        };
+        let generation = active.table.generation();
+        if call.generation == generation {
+            return active.dispatch.run(lua, call);
+        }
+        // Matched in a set that was replaced while the call was queued: run
+        // the current set's hooks for it instead, never none and never both.
+        let hooks = active.table.matching(call.event, call.flow.as_deref());
+        tracing::debug!(op = %call.op, from = call.generation.0, to = generation.0, "a hook call matched again in the current set");
+        if hooks.is_empty() {
+            return Ok(FlowChange::default());
+        }
+        let again = HookCall {
+            op: call.op,
+            generation,
+            event: call.event,
+            hooks,
+            flow: call.flow.clone(),
+            reply: Box::new(|_| {}),
+        };
+        active.dispatch.run(lua, &again)
+    }
+}
+
+/// Runs one file's top level in a fresh environment and collects what it
+/// registered.
+fn load_one(
+    lua: &Lua,
+    library: &'static [Bundled],
+    file: &ScriptFile,
+) -> Result<Instance, ScriptError> {
+    let name = file.id.name.as_str();
+    let host = |e: &mlua::Error| ScriptError::new(name, ErrorKind::Load, e.to_string());
+    let env = new_env(lua).map_err(|e| host(&e))?;
+    let require = make_require(lua, name, file.dir().map(ToOwned::to_owned), library)
+        .map_err(|e| host(&e))?;
+    env.raw_set("require", require).map_err(|e| host(&e))?;
+    on::begin(lua, name);
+    let ran = lua
+        .load(file.text.as_slice())
+        .set_name(format!("={name}"))
+        .set_mode(ChunkMode::Text)
+        .set_environment(env.clone())
+        .exec();
+    let hooks = on::finish(lua).unwrap_or_else(|| ScriptHooks {
+        name: name.to_owned(),
+        hooks: Vec::new(),
+    });
+    ran.map_err(|e| top_level_error(name, &e))?;
+    // bn-6keo: the commands this script registered (`t.command`) join here.
+    let registrations = hooks.registrations();
+    Ok(Instance {
+        id: file.id.clone(),
+        hooks,
+        registrations,
+        _env: env,
+    })
+}
+
+/// The text Lua raises for a yield outside a coroutine.
+const LUA_OUTSIDE: &str = "attempt to yield from outside a coroutine";
+
+/// A top level's error as a load failure; a bare `coroutine.yield` gets the
+/// documented [`crate::error::OUTSIDE_COROUTINE`] text.
+fn top_level_error(script: &str, error: &mlua::Error) -> ScriptError {
+    let mut e = on::load_error(script, error);
+    if e.message.contains(LUA_OUTSIDE) {
+        e.message = outside_coroutine("coroutine.yield");
+    }
+    e
+}
+
+/// A table whose reads fall back to the state's globals.
+fn new_env(lua: &Lua) -> mlua::Result<Table> {
+    let env = lua.create_table()?;
+    let meta = lua.create_table()?;
+    meta.raw_set("__index", lua.globals())?;
+    env.set_metatable(Some(meta))?;
+    Ok(env)
+}
+
+fn loaded(lua: &Lua) -> mlua::Result<Table> {
+    lua.globals().get::<Table>("package")?.get("loaded")
+}
+
+/// No C modules and no file search by the state's own `require`.
+fn harden(lua: &Lua) -> mlua::Result<()> {
+    let package: Table = lua.globals().get("package")?;
+    package.set("cpath", "")?;
+    package.set("path", "")?;
+    package.set("loadlib", Value::Nil)?;
+    let searchers: Table = package.get("searchers")?;
+    // 1 preload, 2 Lua files (path is empty), 3 and 4 C libraries.
+    searchers.raw_set(4, Value::Nil)?;
+    searchers.raw_set(3, Value::Nil)
+}
+
+/// The Lua side of a script's `require` (see the module doc). Holds its
+/// cache as an upvalue, so it is collected with the script.
+const REQUIRE: &str = r#"
+local find, loaded, G = ...
+local setmetatable, load, pcall, error, type = setmetatable, load, pcall, error, type
+local LOADING = {}
+local cache = {}
+local function require(name)
+  if type(name) ~= "string" then
+    error("require needs a module name (a string)", 2)
+  end
+  local std = loaded[name]
+  if std ~= nil then return std end
+  local hit = cache[name]
+  if hit == LOADING then
+    error("require loop: module '" .. name .. "' is still loading", 2)
+  elseif hit ~= nil then
+    return hit
+  end
+  local text, chunkname = find(name)
+  if text == nil then error(chunkname, 2) end
+  local env = setmetatable({ require = require }, { __index = G })
+  local chunk, why = load(text, chunkname, "t", env)
+  if chunk == nil then error("module '" .. name .. "': " .. why, 2) end
+  cache[name] = LOADING
+  local ok, value = pcall(chunk, name)
+  if not ok then
+    cache[name] = nil
+    if type(value) == "string" then
+      error("module '" .. name .. "': " .. value, 2)
+    end
+    error(value, 0)
+  end
+  if value == nil then value = true end
+  cache[name] = value
+  return value
+end
+return require
+"#;
+
+/// A script's own `require`: its directory (`None` for a bundled script),
+/// then `library`.
+fn make_require(
+    lua: &Lua,
+    script: &str,
+    dir: Option<PathBuf>,
+    library: &'static [Bundled],
+) -> mlua::Result<Function> {
+    let find = lua.create_function(move |lua, name: String| {
+        let found = find_module(dir.as_deref(), library, &name);
+        Ok(match found {
+            Ok((text, chunkname)) => (
+                Value::String(lua.create_string(text)?),
+                Value::String(lua.create_string(chunkname)?),
+            ),
+            Err(why) => (Value::Nil, Value::String(lua.create_string(why)?)),
+        })
+    })?;
+    lua.load(REQUIRE)
+        .set_name(format!("={script}:require"))
+        .call((find, loaded(lua)?, lua.globals()))
+}
+
+/// The module `name`: its text and chunk name, or why it was not found.
+fn find_module(
+    dir: Option<&std::path::Path>,
+    library: &[Bundled],
+    name: &str,
+) -> Result<(Vec<u8>, String), String> {
+    let valid = !name.is_empty()
+        && name.len() <= 200
+        && name.split('.').all(|seg| {
+            !seg.is_empty()
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        });
+    if !valid {
+        return Err(format!(
+            "bad module name `{}`: use names like `lib.helper` (letters, digits, `-`, `_`, separated by `.`)",
+            name.escape_default()
+        ));
+    }
+    let rel = format!("{}.{}", name.replace('.', "/"), discover::EXTENSION);
+    if let Some(dir) = dir {
+        let path = dir.join(&rel);
+        if path.is_file() {
+            let text = discover::read_bounded(&path)?;
+            return Ok((text, format!("={rel}")));
+        }
+    }
+    if let Some(b) = library.iter().find(|b| b.name == name) {
+        return Ok((b.text.as_bytes().to_vec(), format!("=bundled/{rel}")));
+    }
+    Err(dir.map_or_else(
+        || format!("module '{name}' not found: a bundled script may require bundled modules only"),
+        |dir| {
+            format!(
+                "module '{name}' not found: no {} and no bundled module of that name",
+                dir.join(&rel).display()
+            )
+        },
+    ))
+}
+
+#[cfg(test)]
+mod tests;

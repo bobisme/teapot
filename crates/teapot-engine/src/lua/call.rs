@@ -30,7 +30,7 @@ use teapot_lua::Limits;
 use teapot_lua::handoff::{
     FlowSnapshot, HookCall, HookEvent, HookOutcome, HookRef, HookReply, OpId,
 };
-use teapot_lua::hook::{HookHost, Refused, Setup, StartError, StopOutcome};
+use teapot_lua::hook::{HookHost, Refused, Setup, StartError, StopOutcome, Work};
 use teapot_lua::limits::MIN_HOOK_DEADLINE;
 use teapot_lua::script::Generation;
 
@@ -150,6 +150,20 @@ impl HookCaller {
                 tracing::debug!(%op, deadline_ms = self.deadline.as_millis(), "a hook call timed out");
                 reply(HookOutcome::TimedOut)
             }
+        }
+    }
+
+    /// Queues `work` on the hook thread (bn-3vtc: a script load), without
+    /// waiting.
+    ///
+    /// # Errors
+    ///
+    /// As [`HookHost::try_run`], the work handed back; [`Refused::Stopped`]
+    /// when there is no hook thread.
+    pub fn try_run(&self, work: Work) -> Result<(), (Refused, Work)> {
+        match &self.host {
+            Some(host) => host.try_run(work),
+            None => Err((Refused::Stopped, work)),
         }
     }
 
