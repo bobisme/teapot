@@ -2149,3 +2149,23 @@
 1795275075465870	teapot-gyf0rt	itc:AQ		item.move	bn-35d1	{"state":"doing"}	blake3:TcC9z89r9AHGQJlKWSXFKokelRSSAcB0PIfEnDDIA18
 1795275075480617	teapot-gyf0rt	itc:AQ		item.assign	bn-35d1	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:A2l5orYtS0_7MS4jFD1jEhZvteTt0zaN5OZy-aMMgU4
 1795275457330223	teapot-gyf0rt	itc:AQ		item.move	bn-35d1	{"reason":"Merged 1c2b1688; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:8pZLwJFtg6X6tCaLmw-nadE5JFajhDbXJ5lRFGULw48
+1795277364540004	teapot-gyf0rt	itc:AQ		item.move	bn-1d7b	{"state":"doing"}	blake3:n0aFPWQ8fJyV6fINJAOxAtEmvbYnzPk1pmg-xrriuGg
+1795277364547958	teapot-gyf0rt	itc:AQ		item.assign	bn-1d7b	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:mk5Mn5SDEU6h65iaXIN3m31Z8INkKQdYa7fuU2tJYKc
+1795277364921891	teapot-gyf0rt	itc:AQ		item.move	bn-20av	{"state":"doing"}	blake3:vM4ljN9AKasC_4Ch3DK4sjOydXxo19SMF7piDAQfDGc
+1795277364928148	teapot-gyf0rt	itc:AQ		item.assign	bn-20av	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:YA-_nimM_hvL8qRFMpzbmJ-wRLsHWCah0G1MUKQYye8
+1795277365283938	teapot-gyf0rt	itc:AQ		item.move	bn-3pxd	{"state":"doing"}	blake3:8ioDEJ_CWjKY4iPGce9LyKGveHjULZAIdKpKLfq_UgE
+1795277365290754	teapot-gyf0rt	itc:AQ		item.assign	bn-3pxd	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:g6jAVeqsOv5SZbmNH5RTmmMzcnwIjSH5nJyynSAc36Q
+1795277365659183	teapot-gyf0rt	itc:AQ		item.move	bn-2803	{"state":"doing"}	blake3:gquP7Chjy__gDEmnePbTbdMDhfxDCR1W5d5aKVmia1E
+1795277365674649	teapot-gyf0rt	itc:AQ		item.assign	bn-2803	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:sis1CAVYi0OshPtG_3Y5aqnt2LNvapeQkGbd6KmXQz0
+1795277366044100	teapot-gyf0rt	itc:AQ		item.move	bn-1nz3	{"state":"doing"}	blake3:wyGgvNdIAt2rmpu2v29KIAxui1kG40fXRBgVdHDjkcs
+1795277366050004	teapot-gyf0rt	itc:AQ		item.assign	bn-1nz3	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:4MQeANVK1bwFITQX2UfwW_vMkJueS_1yoH4PwtXBSDA
+1795277366423706	teapot-gyf0rt	itc:AQ		item.move	bn-17me	{"state":"doing"}	blake3:PchYEPrT0UYAhUumXDgG-N3nB6KaP3Yh3l1phzFMm7I
+1795277366429591	teapot-gyf0rt	itc:AQ		item.assign	bn-17me	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:b5mIGBOwQGRTFr-kJlalWMplQGQTRrB-1iLVkS5S9Mg
+1795277366793584	teapot-gyf0rt	itc:AQ		item.move	bn-2eis	{"state":"doing"}	blake3:IOT9OFqzXjpHeSKITN_FnWye07wIPHRxpKXbBq-L4XI
+1795277366808642	teapot-gyf0rt	itc:AQ		item.assign	bn-2eis	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:THN-BcrQlv8J0ljzhtRN_zd5gLIXEwyFIPXutOh8YDs
+1795277367188718	teapot-gyf0rt	itc:AQ		item.move	bn-2w4y	{"state":"doing"}	blake3:UaWKbIYZPBeUsuwYby_yt-yn26VeCHeopmFj2xp3uSc
+1795277367194478	teapot-gyf0rt	itc:AQ		item.assign	bn-2w4y	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:81o8-QUQbVNtuko1AzSgrQA9dnpMjP-0uAYMMhVfSyo
+1795277367566183	teapot-gyf0rt	itc:AQ		item.move	bn-2m82	{"state":"doing"}	blake3:_EJTIO99zt6M0iZu3GZ8Vo7sm7-UlsL66cn162gR8N0
+1795277367581426	teapot-gyf0rt	itc:AQ		item.assign	bn-2m82	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:DJFwsMqHNHPXy6fk8JE4t7lXV8jnLHohR--CnqbZCVE
+1795277367949528	teapot-gyf0rt	itc:AQ		item.move	bn-dqg3	{"state":"doing"}	blake3:nOc8Lbi_ki1HWILCp9F8z4HoVYGF8LCjO4DoANb10rA
+1795277367956136	teapot-gyf0rt	itc:AQ		item.assign	bn-dqg3	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:Y_joVDTZQusvueI3w_qCKpJEc_iPsOxER-kws0arU3s
