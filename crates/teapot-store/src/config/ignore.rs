@@ -38,7 +38,8 @@ use serde::{Deserialize, Serialize};
 use teapot_core::filter::glob::Glob;
 use teapot_core::names::canonical::{CanonicalName, NameError, WireHost, canonicalize_server_name};
 
-use super::Section;
+use super::Applies::AtStart;
+use super::{KeyInfo, Section};
 
 /// Most entries. A hand-kept list is a few dozen; the bound keeps a hostile
 /// `config.toml` from building a huge list that every `CONNECT` walks.
@@ -211,6 +212,13 @@ pub struct IgnoreHosts(pub Vec<String>);
 
 impl Section for IgnoreHosts {
     const NAME: &'static str = "ignore-hosts";
+    const KEYS: &'static [KeyInfo] = &[KeyInfo::new(
+        "ignore-hosts",
+        "string-list",
+        Some("[]"),
+        AtStart,
+        "Hosts whose CONNECT tunnels are relayed untouched, up to 1024 entries: a name (and its subdomains), a *glob or an IP address",
+    )];
 
     fn check_range(&self) -> Result<(), String> {
         self.patterns().map(drop).map_err(|e| e.to_string())

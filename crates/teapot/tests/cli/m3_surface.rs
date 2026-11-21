@@ -391,6 +391,7 @@ const SCRIPTS_WALK: &[(&str, i32)] = &[
     ("teapot scripts untrust add-debug-header", 0),
     ("teapot scripts list --json", 0),
     ("teapot proxy status --json", 0),
+    ("teapot config keys lua", 0),
     ("teapot config set lua.disable-after-failures 50", 0),
     ("teapot stop", 0),
 ];
@@ -465,7 +466,7 @@ fn the_noise_steps_of_the_guide_run() {
         );
         ran += 1;
     }
-    assert_eq!(ran, 2);
+    assert_eq!(ran, 3);
     // The setting it wrote is read back and is valid for the engine.
     let out = lab.run(&["config", "reload"]);
     assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));

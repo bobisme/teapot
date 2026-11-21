@@ -37,7 +37,8 @@ use teapot_core::names::canonical::{CanonicalName, NameError, WireHost, canonica
 
 use toml_edit::{Array, Item, Table, Value};
 
-use super::{Config, ConfigError, Section};
+use super::Applies::AtStart;
+use super::{Config, ConfigError, KeyInfo, Section};
 
 /// Most pinned names in one project. A hand-kept list is a few dozen; the
 /// bound keeps a hostile `config.toml` from building a huge table.
@@ -171,6 +172,13 @@ pub struct Hosts {
 
 impl Section for Hosts {
     const NAME: &'static str = "hosts";
+    const KEYS: &'static [KeyInfo] = &[KeyInfo::new(
+        "hosts.<name>",
+        "map",
+        Some("{}"),
+        AtStart,
+        "Pins a name (canonical form) to one address or a list of addresses, up to 16 each and 4096 names; `hosts add` writes it",
+    )];
 
     fn check_range(&self) -> Result<(), String> {
         // Pins are validated while deserializing; nothing is left to check.

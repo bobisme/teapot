@@ -67,7 +67,8 @@ use serde::{Deserialize, Serialize};
 use teapot_core::flow::{Destination, Scheme};
 use teapot_core::names::canonical::{WireHost, canonicalize_authority};
 
-use super::Section;
+use super::Applies::AtStart;
+use super::{KeyInfo, Section, change_all};
 
 /// Most rules in one project.
 pub const MAX_RULES: usize = 256;
@@ -93,6 +94,128 @@ pub struct Rules(pub Vec<Rule>);
 
 impl Section for Rules {
     const NAME: &'static str = "rules";
+    // `change_with`: `rules add|remove|toggle` (engine/commands/rules.rs `add`,
+    // `remove`, `toggle`) save the section and then `put_in_force` the
+    // compiled set. `add` takes every key but `enabled`; `toggle` flips it.
+    const KEYS: &'static [KeyInfo] = &change_all(
+        [
+            KeyInfo::new(
+                "rules[].name",
+                "string",
+                None,
+                AtStart,
+                "The rule's name, unique, 1 to 48 bytes of a-z 0-9 - _ . ; flows it touches get the tag rule:<name>; required",
+            ),
+            KeyInfo::new(
+                "rules[].kind",
+                "enum:block|map-remote|map-local|set-header|replace",
+                None,
+                AtStart,
+                "What the rule does; required. The keys below belong to one kind each",
+            ),
+            KeyInfo::new(
+                "rules[].filter",
+                "string",
+                Some("\"in:scope\""),
+                AtStart,
+                "Which flows the rule applies to, in the filter language",
+            ),
+            KeyInfo::new(
+                "rules[].direction",
+                "enum:request|response|both",
+                Some("\"request\""),
+                AtStart,
+                "Which message the rule acts on",
+            ),
+            KeyInfo::new(
+                "rules[].enabled",
+                "boolean",
+                Some("true"),
+                AtStart,
+                "Off rules are kept but never run",
+            )
+            .change_with("teapot rules toggle"),
+            KeyInfo::new(
+                "rules[].order",
+                "integer",
+                Some("0"),
+                AtStart,
+                "Lower runs first; equal orders keep their place in the file",
+            ),
+            KeyInfo::new(
+                "rules[].to",
+                "string",
+                None,
+                AtStart,
+                "map-remote: where requests go instead, http[s]://host[:port]",
+            ),
+            KeyInfo::new(
+                "rules[].path",
+                "path",
+                None,
+                AtStart,
+                "map-local: the file answered, relative to the project directory; needs your approval",
+            ),
+            KeyInfo::new(
+                "rules[].status",
+                "integer",
+                Some("200"),
+                AtStart,
+                "map-local: the status of the answer",
+            )
+            .range(200, 599),
+            KeyInfo::new(
+                "rules[].content-type",
+                "string",
+                None,
+                AtStart,
+                "map-local: the Content-Type of the answer",
+            ),
+            KeyInfo::new(
+                "rules[].header",
+                "string",
+                None,
+                AtStart,
+                "set-header: the header name",
+            ),
+            KeyInfo::new(
+                "rules[].value",
+                "string",
+                None,
+                AtStart,
+                "set-header: its new value; absent removes the header",
+            ),
+            KeyInfo::new(
+                "rules[].target",
+                "enum:body|headers",
+                Some("\"body\""),
+                AtStart,
+                "replace: body or header values",
+            ),
+            KeyInfo::new(
+                "rules[].pattern",
+                "string",
+                None,
+                AtStart,
+                "replace: what to find",
+            ),
+            KeyInfo::new(
+                "rules[].replacement",
+                "string",
+                Some("\"\""),
+                AtStart,
+                "replace: what to put instead; $1 names a group when regex is true",
+            ),
+            KeyInfo::new(
+                "rules[].regex",
+                "boolean",
+                Some("false"),
+                AtStart,
+                "replace: pattern is a regular expression, not literal text",
+            ),
+        ],
+        "teapot rules add",
+    );
 
     fn check_range(&self) -> Result<(), String> {
         if self.0.len() > MAX_RULES {

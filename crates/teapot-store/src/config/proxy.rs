@@ -41,7 +41,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::Section;
+use super::Applies::AtStart;
+use super::{KeyInfo, Section};
 
 /// The default listen address: loopback (plan 13).
 pub const DEFAULT_ADDRESS: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -142,6 +143,119 @@ pub struct Proxy {
 
 impl Section for Proxy {
     const NAME: &'static str = "proxy";
+    const KEYS: &'static [KeyInfo] = &[
+        KeyInfo::new(
+            "proxy.address",
+            "address",
+            Some("\"127.0.0.1\""),
+            AtStart,
+            "Listen address. Loopback unless set; any other address is warned about at start-up",
+        ),
+        KeyInfo::new(
+            "proxy.port",
+            "integer",
+            None,
+            AtStart,
+            "Listen port. Unset: 8080, or the next free port up to 8099. A set port that is taken stops start-up; 0 lets the system choose",
+        )
+        .range(0, 65_535),
+        KeyInfo::new(
+            "proxy.workers",
+            "integer",
+            Some("4"),
+            AtStart,
+            "Runtime worker threads",
+        )
+        .range(1, 256),
+        KeyInfo::new(
+            "proxy.backlog",
+            "integer",
+            Some("1024"),
+            AtStart,
+            "listen(2) backlog",
+        )
+        .range(1, 4_294_967_295),
+        KeyInfo::new(
+            "proxy.max-connections",
+            "integer",
+            Some("512"),
+            AtStart,
+            "Client connections served at once; more are answered 503 and closed",
+        )
+        .range(1, 1_000_000),
+        KeyInfo::new(
+            "proxy.header-timeout-secs",
+            "integer",
+            Some("30"),
+            AtStart,
+            "Seconds from the first byte of a request head to its end",
+        )
+        .range(1, MAX_TIMEOUT_SECS),
+        KeyInfo::new(
+            "proxy.idle-timeout-secs",
+            "integer",
+            Some("60"),
+            AtStart,
+            "Seconds a kept-alive client connection may wait for its next request",
+        )
+        .range(1, MAX_TIMEOUT_SECS),
+        KeyInfo::new(
+            "proxy.shutdown-grace-secs",
+            "integer",
+            Some("5"),
+            AtStart,
+            "Seconds connections get to finish when the engine stops",
+        )
+        .range(1, MAX_TIMEOUT_SECS),
+        KeyInfo::new(
+            "proxy.upstream-connect-timeout-secs",
+            "integer",
+            Some("30"),
+            AtStart,
+            "Seconds an upstream connect may take: lookup, attempts and TLS",
+        )
+        .range(1, MAX_TIMEOUT_SECS),
+        KeyInfo::new(
+            "proxy.upstream-response-timeout-secs",
+            "integer",
+            Some("120"),
+            AtStart,
+            "Seconds from the request written upstream to the response head",
+        )
+        .range(1, MAX_TIMEOUT_SECS),
+        KeyInfo::new(
+            "proxy.upstream-idle-timeout-secs",
+            "integer",
+            Some("60"),
+            AtStart,
+            "Seconds an upstream may stay silent in the middle of a message",
+        )
+        .range(1, MAX_TIMEOUT_SECS),
+        KeyInfo::new(
+            "proxy.buffer-limit-bytes",
+            "integer",
+            Some("8388608"),
+            AtStart,
+            "Most body bytes held whole for the body stages; a larger body is streamed",
+        )
+        .range(1024, 268_435_456),
+        KeyInfo::new(
+            "proxy.stream-piece-bytes",
+            "integer",
+            Some("16384"),
+            AtStart,
+            "Most bytes read from one side and forwarded in one step",
+        )
+        .range(512, 1_048_576),
+        KeyInfo::new(
+            "proxy.event-stream-idle-timeout-secs",
+            "integer",
+            Some("3600"),
+            AtStart,
+            "Seconds a text/event-stream response may be quiet; 0 for no limit",
+        )
+        .range(0, MAX_TIMEOUT_SECS),
+    ];
 
     fn check_range(&self) -> Result<(), String> {
         self.settings().map(drop).map_err(|e| e.to_string())

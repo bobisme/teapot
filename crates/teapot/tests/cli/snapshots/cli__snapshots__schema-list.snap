@@ -222,6 +222,14 @@ expression: pretty(&listing)
       "summary": "Check config.toml after an edit"
     },
     {
+      "command": "config keys",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "config.keys",
+      "streaming": false,
+      "summary": "List every config key with its type, default, range and when it takes effect"
+    },
+    {
       "command": "projects init",
       "destructive": 1,
       "effect": "mutating",

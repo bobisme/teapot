@@ -52,6 +52,90 @@ impl Command for ConfigList {
     ]);
 }
 
+/// One key `config.toml` accepts (bn-3pxd).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ConfigKeyInfo {
+    /// The dotted key, such as `proxy.port`. A key of a list of tables is
+    /// `rules[].name`; `hosts.<name>` stands for any pinned name.
+    pub key: String,
+    /// `integer`, `boolean`, `string`, `path`, `address`, `string-list`,
+    /// `table-list`, `map`, or `enum:a|b|c` with the allowed words.
+    #[serde(rename = "type")]
+    pub ty: String,
+    /// The default, as the TOML text you would write; null when the key has
+    /// none (the help says what an unset key does).
+    pub default: Option<String>,
+    /// The least allowed value of an integer, inclusive; null for no least.
+    pub min: Option<u64>,
+    /// The largest allowed value of an integer, inclusive; null for no
+    /// largest.
+    pub max: Option<u64>,
+    /// When a change made in config.toml (`config set`, `config unset` or a
+    /// hand edit) takes effect: `at-start` (restart the engine), `on-reload`
+    /// or `at-once`. Every key is `at-start` today.
+    pub applies: String,
+    /// What the key does, with its unit.
+    pub help: String,
+    /// The command that changes this setting in a running engine at once and
+    /// writes the file (`teapot scope add`); null when there is none.
+    pub change_with: Option<String>,
+}
+
+/// Arguments of `teapot config keys`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ConfigKeysArgs {
+    /// Only the keys that match: a word that appears in the key (`lua`,
+    /// `timeout`), or a pattern with `*` for any run of characters
+    /// (`proxy.*-secs`). Case does not matter. Omit it for every key.
+    #[serde(default)]
+    pub pattern: Option<String>,
+}
+
+/// `teapot config keys [PATTERN]`: every key `config.toml` accepts.
+#[derive(Debug)]
+pub struct ConfigKeys;
+
+impl Command for ConfigKeys {
+    type Args = ConfigKeysArgs;
+    type Output = Vec<ConfigKeyInfo>;
+    const SPEC: CommandSpec = CommandSpec::new(
+        "config.keys",
+        "List every config key with its type, default, range and when it takes effect",
+        "key",
+    )
+    .about(
+        "Lists what config.toml accepts, whether or not it is set: `config list` shows only \
+         what is set. Each row has the key, its type, its default as the TOML text you \
+         would write, the least and largest value of an integer, when a change made in \
+         config.toml takes effect (`applies`: today always `at-start`, restart the engine), \
+         what it does, and `change_with`: the command that changes it in a running engine at \
+         once and writes the file, such as `teapot scope add` (empty when there is none). The list is read from the same types the engine loads the file \
+         with, so it cannot drift from them. Read-only; works with no engine running.",
+    )
+    .args(&[ArgHint::positional("pattern").value_name("PATTERN")])
+    .columns(&["key", "type", "default", "min", "max", "applies", "change_with", "help"])
+    .examples(&[
+        Example::new("Every key", "teapot config keys"),
+        Example::new("The Lua limits", "teapot config keys lua"),
+        Example::new(
+            "Every timeout in seconds",
+            "teapot config keys 'proxy.*-secs'",
+        ),
+        Example::new("The same as JSON", "teapot config keys lua --json"),
+    ])
+    .workflow(&[
+        Example::new(
+            "Find the key and its range",
+            "teapot config keys timeout --json",
+        ),
+        Example::new("Set it", "teapot config set proxy.idle-timeout-secs 120"),
+        Example::new(
+            "Check what is set against the defaults",
+            "teapot config list",
+        ),
+    ]);
+}
+
 /// Arguments of `teapot config get`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ConfigGetArgs {
@@ -147,6 +231,10 @@ impl Command for ConfigSet {
                 ),
             ])
             .workflow(&[
+                Example::new(
+                    "Find the key, its type and its range",
+                    "teapot config keys timeout",
+                ),
                 Example::new("Look at what is set", "teapot config list"),
                 Example::new("Change it", "teapot config set proxy.port 8080 --json"),
                 Example::new(

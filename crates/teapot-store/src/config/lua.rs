@@ -29,7 +29,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::Section;
+use super::Applies::AtStart;
+use super::{KeyInfo, Section};
 
 /// Section `lua` as written in `config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +55,56 @@ pub struct Lua {
 
 impl Section for Lua {
     const NAME: &'static str = "lua";
+    const KEYS: &'static [KeyInfo] = &[
+        KeyInfo::new(
+            "lua.hook-deadline-ms",
+            "integer",
+            Some("100"),
+            AtStart,
+            "Milliseconds the engine waits for a hook before it relays the message unchanged",
+        )
+        .range(DEADLINE_MS.0, DEADLINE_MS.1),
+        KeyInfo::new(
+            "lua.hook-instructions",
+            "integer",
+            Some("10000000"),
+            AtStart,
+            "Lua instructions one hook call may run; always on, no per-script opt-out",
+        )
+        .range(INSTRUCTIONS.0, INSTRUCTIONS.1),
+        KeyInfo::new(
+            "lua.memory-mb",
+            "integer",
+            Some("256"),
+            AtStart,
+            "MiB of memory each Lua state may use",
+        )
+        .range(MEMORY_MB.0, MEMORY_MB.1),
+        KeyInfo::new(
+            "lua.check-instructions",
+            "integer",
+            Some("10000000"),
+            AtStart,
+            "Lua instructions a check-state job may run between two yields",
+        )
+        .range(INSTRUCTIONS.0, INSTRUCTIONS.1),
+        KeyInfo::new(
+            "lua.disable-after-failures",
+            "integer",
+            Some("20"),
+            AtStart,
+            "Failed hook calls of one script in a row that disable it until `scripts reload`",
+        )
+        .range(DISABLE_AFTER.0, DISABLE_AFTER.1),
+        KeyInfo::new(
+            "lua.check-stuck-after-ms",
+            "integer",
+            Some("10000"),
+            AtStart,
+            "Milliseconds one check-state resume or compile may run before the state counts as stuck and is replaced",
+        )
+        .range(STUCK_AFTER_MS.0, STUCK_AFTER_MS.1),
+    ];
 
     fn check_range(&self) -> Result<(), String> {
         self.resolve().map(drop).map_err(|e| e.to_string())

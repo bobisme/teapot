@@ -32,7 +32,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use super::Section;
+use super::Applies::AtStart;
+use super::{KeyInfo, Section};
 
 /// `pass.relay`: what to do with unchanged relayed traffic to an address the
 /// pass does not list.
@@ -75,6 +76,36 @@ pub struct Pass {
 
 impl Section for Pass {
     const NAME: &'static str = "pass";
+    const KEYS: &'static [KeyInfo] = &[
+        KeyInfo::new(
+            "pass.path",
+            "path",
+            None,
+            AtStart,
+            "The attached hallpass pass, relative to the project directory; `pass attach` writes it. Unset: no pass attached",
+        ),
+        KeyInfo::new(
+            "pass.relay",
+            "enum:allow|block",
+            Some("\"allow\""),
+            AtStart,
+            "What happens to a request relayed unchanged to an address the pass does not list: allow tags it off-pass, block refuses it",
+        ),
+        KeyInfo::new(
+            "pass.required",
+            "boolean",
+            Some("false"),
+            AtStart,
+            "With no pass attached, every traffic-sending path refuses",
+        ),
+        KeyInfo::new(
+            "pass.enforce",
+            "boolean",
+            None,
+            AtStart,
+            "false runs the engine without playpen. Unset: on when a pass is attached on Linux and `playpen doctor` passes",
+        ),
+    ];
 
     fn check_range(&self) -> Result<(), String> {
         // `path` is relative to the project directory, so it is checked at

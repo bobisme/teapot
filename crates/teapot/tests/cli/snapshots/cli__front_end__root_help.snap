@@ -11,7 +11,7 @@ Commands:
   ca         export, install, regenerate, show
   clients    attach, list, select
   commands   list
-  config     get, list, path, reload, set, unset
+  config     get, keys, list, path, reload, set, unset
   decode     Decode text, detecting the encoding unless told
   doctor     Check the installation and say what is wrong
   encode     Encode text as base64, URL, hex or HTML

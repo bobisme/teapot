@@ -38,8 +38,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::Section;
+use super::Applies::AtStart;
 pub use super::rules::Direction;
+use super::{KeyInfo, Section};
 
 /// Most intercept rules in one project.
 pub const MAX_RULES: usize = 64;
@@ -83,6 +84,74 @@ impl Default for Intercept {
 
 impl Section for Intercept {
     const NAME: &'static str = "intercept";
+    // `change_with`: `intercept on|off` (`switch`) and `intercept rules
+    // add|remove` (`add`, `remove`) in engine/commands/intercept.rs save the
+    // section and `commit` replaces the live one. No command writes
+    // `timeout-secs`, `on-timeout` or a rule's `enabled`.
+    const KEYS: &'static [KeyInfo] = &[
+        KeyInfo::new(
+            "intercept.enabled",
+            "boolean",
+            Some("true"),
+            AtStart,
+            "The global switch: off, no flow is paused, whatever the rules say",
+        )
+        .change_with("teapot intercept on|off"),
+        KeyInfo::new(
+            "intercept.timeout-secs",
+            "integer",
+            None,
+            AtStart,
+            "Seconds a paused flow waits for a decision. Unset: as long as the client stays",
+        )
+        .range(1, TIMEOUT_MAX_SECS),
+        KeyInfo::new(
+            "intercept.on-timeout",
+            "enum:forward|drop",
+            Some("\"forward\""),
+            AtStart,
+            "What happens to a flow whose wait ran out: forward it unchanged or drop it",
+        ),
+        KeyInfo::new(
+            "intercept.rules",
+            "table-list",
+            Some("[]"),
+            AtStart,
+            "Intercept rules, up to 64; `intercept rules add` writes them",
+        )
+        .change_with("teapot intercept rules add|remove"),
+        KeyInfo::new(
+            "intercept.rules[].name",
+            "string",
+            None,
+            AtStart,
+            "The rule's name, unique, 1 to 48 bytes of a-z 0-9 - _ . ; required",
+        )
+        .change_with("teapot intercept rules add"),
+        KeyInfo::new(
+            "intercept.rules[].filter",
+            "string",
+            Some("\"in:scope\""),
+            AtStart,
+            "Which flows the rule pauses, in the filter language",
+        )
+        .change_with("teapot intercept rules add"),
+        KeyInfo::new(
+            "intercept.rules[].direction",
+            "enum:request|response|both",
+            Some("\"request\""),
+            AtStart,
+            "Which message is paused",
+        )
+        .change_with("teapot intercept rules add"),
+        KeyInfo::new(
+            "intercept.rules[].enabled",
+            "boolean",
+            Some("true"),
+            AtStart,
+            "Off rules are kept but never pause anything",
+        ),
+    ];
 
     fn check_range(&self) -> Result<(), String> {
         if let Some(t) = self.timeout_secs

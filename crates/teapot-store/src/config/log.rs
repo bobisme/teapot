@@ -15,7 +15,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::Section;
+use super::Applies::AtStart;
+use super::{KeyInfo, Section};
 
 /// A log level, least to most verbose.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -77,6 +78,31 @@ pub struct Log {
 
 impl Section for Log {
     const NAME: &'static str = "log";
+    const KEYS: &'static [KeyInfo] = &[
+        KeyInfo::new(
+            "log.level",
+            "enum:error|warn|info|debug|trace",
+            Some("\"info\""),
+            AtStart,
+            "The engine log level; `proxy start --log-level` overrides it for one run",
+        ),
+        KeyInfo::new(
+            "log.max-file-kib",
+            "integer",
+            Some("10240"),
+            AtStart,
+            "KiB one log file grows to before it is rotated",
+        )
+        .range(KIB_BOUNDS.0, KIB_BOUNDS.1),
+        KeyInfo::new(
+            "log.keep-files",
+            "integer",
+            Some("3"),
+            AtStart,
+            "Rotated log files kept besides the current one",
+        )
+        .range(KEEP_BOUNDS.0, KEEP_BOUNDS.1),
+    ];
 
     fn check_range(&self) -> Result<(), String> {
         self.resolve().map(drop).map_err(|e| e.to_string())

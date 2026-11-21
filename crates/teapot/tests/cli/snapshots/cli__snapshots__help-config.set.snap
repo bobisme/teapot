@@ -40,6 +40,9 @@ Examples:
   teapot config set proxy.port 9090 --dry-run
 
 Agent workflow:
+  # Find the key, its type and its range
+  teapot config keys timeout
+
   # Look at what is set
   teapot config list
 
