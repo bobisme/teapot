@@ -478,6 +478,20 @@ fn lua_threads() -> Vec<String> {
         .collect()
 }
 
+/// Waits until this process has exactly `count` Lua threads. The bound is a
+/// hang guard, not a speed bound.
+fn wait_for_lua_threads(count: usize, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while lua_threads().len() != count {
+        assert!(
+            Instant::now() < deadline,
+            "{what}: wanted {count}, have {:?}",
+            lua_threads()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
 #[ignore = "run in a child process by a_start_up_failure_after_the_lua_host_started_leaves_no_thread_behind"]
 fn child_lua_threads() {
@@ -488,13 +502,13 @@ fn child_lua_threads() {
     }
     // What `engine::run` does on a failure after `Lua::start`: `stop`.
     let lua = Lua::start(&LuaConfig::default());
-    assert_eq!(lua_threads().len(), 2, "{:?}", lua_threads());
+    // A thread names itself from the inside, so the name shows a moment
+    // after the spawn returns.
+    wait_for_lua_threads(2, "started");
     lua.stop();
-    assert!(
-        lua_threads().is_empty(),
-        "left running: {:?}",
-        lua_threads()
-    );
+    // `stop` joins, and a joined thread can stay listed in /proc for a
+    // moment; one that is really left running fails the wait.
+    wait_for_lua_threads(0, "left running after stop");
     // And when the host is only dropped (an early return that skipped `stop`):
     // the threads are told to stop and end by themselves.
     drop(Lua::start(&LuaConfig::default()));
