@@ -335,6 +335,14 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "last_refused_send": {
+            "default": null,
+            "description": "The last of them, as `<reason> to <scheme://host:port> at <time>`;\nnull when none. The text table shows it in `note`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "limit_hits": {
             "default": 0,
             "description": "Hook calls stopped by the instruction or memory limit.",
@@ -373,6 +381,13 @@ expression: pretty(schema)
           "previous_running": {
             "description": "After a failed reload: the previous revision of the script goes on\nrunning (its hooks and commands are the ones listed).",
             "type": "boolean"
+          },
+          "refused_sends": {
+            "default": 0,
+            "description": "Sends of the script (`t.http.send`, `send_all`) that the pass or the\nscope refused since the engine started (bn-17me). Each is in the\naudit log (`lua.http.send`, exit 4), repeats as counted rows; 0\noffline.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
           "source": {
             "description": "Where it was found: `bundled`, `user` (`~/.config/teapot/scripts/`)\nor `project` (`.teapot/scripts/`).",

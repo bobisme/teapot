@@ -32,6 +32,7 @@
 //! | `access.rs` | `t.store` (map + write-through), `t.scope` | bn-1gbx |
 //! | `commands.rs` | script commands in the registry, socket and CLI | bn-6keo |
 //! | `watchdog.rs` | a stuck state is abandoned and replaced; the cap | bn-240q |
+//! | `refusals.rs` | the bounded audit record of script sends the pass or scope refused | bn-17me |
 
 pub mod access;
 pub mod call;
@@ -42,6 +43,7 @@ pub mod follow;
 pub mod health;
 pub mod loader;
 pub mod ops;
+pub mod refusals;
 pub mod runner;
 pub mod stage;
 pub mod trust;
@@ -106,6 +108,9 @@ pub struct Lua {
     // bn-2f2m: hook calls matched again after a reload.
     /// Counted by every hook state's dispatcher, kept across replacements.
     rematched: Arc<std::sync::atomic::AtomicU64>,
+    // bn-17me: refused script sends (`refusals.rs`).
+    /// The bounded audit record of script sends the pass or scope refused.
+    refusals: Arc<refusals::Refusals>,
 }
 
 impl Lua {
@@ -181,6 +186,8 @@ impl Lua {
             watch: watchdog::Supervisor::start(&limits, config.check_stuck_after),
             // bn-2f2m.
             rematched,
+            // bn-17me: bound to the audit writer in `attach`.
+            refusals: Arc::default(),
         };
         // bn-240q: watch both states from now on.
         lua.watch_states();
@@ -227,6 +234,8 @@ impl Lua {
         // bn-2zkj: stop and join the hook thread.
         let stopped = self.hook.stop();
         tracing::debug!(?stopped, "the Lua hook thread");
+        // bn-17me: no job sends any more; write the refusals counted.
+        self.refusals.stop();
         // bn-1gbx: write the `t.store` changes left, now that no state runs.
         self.access.stop();
     }
@@ -246,7 +255,18 @@ impl Lua {
         self.health.on_disable(move |name| {
             if let Some(engine) = weak.upgrade() {
                 engine.lua.stop_script(name);
+                // bn-17me: a disabled script's refusals counted are written.
+                engine.lua.refusals.flush_all();
             }
+        });
+        // bn-17me: refused script sends go to the audit log.
+        let gate = engine.gate.clone();
+        self.refusals.bind(refusals::Sink {
+            clock: engine.clock.clone(),
+            audit: Arc::new(crate::commands::projects::EngineAudit::new(
+                engine.capture.clone(),
+            )),
+            pass: Arc::new(move || crate::policy_lock::pass_in_force(&gate)),
         });
         // bn-1gbx: `t.store` (read from the project), `t.scope`, `t.log`'s clock.
         self.access.bind(access::Binding {

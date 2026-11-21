@@ -471,3 +471,108 @@ proptest! {
         check_plans(&host, &clean.upstream, &plans);
     }
 }
+
+// ---- 9. refused script sends leave a bounded record (bn-17me) ---------------------------
+
+/// How many refused sends the loop makes.
+const LOOP: u64 = 10_000;
+
+/// A script command that sends [`LOOP`] requests out of scope (an address
+/// literal, so nothing is resolved), each with a different query, and
+/// counts the refusals it caught.
+const PROBE: &str = "local t = require('teapot')
+t.command('probe.loop', { help = 'Sends out of scope in a loop', mutates = false, level = 1 }, function()
+  local refused = 0
+  for i = 1, 10000 do
+    local ok, e = pcall(t.http.send, { url = 'http://192.0.2.1/p?token=s3cret' .. i })
+    if not ok and e.reason == 'out-of-scope' then refused = refused + 1 end
+  end
+  return refused
+end)
+";
+
+/// bn-17me on a real engine: a script looping over 10,000 refused sends
+/// stores a bounded number of audit rows (the first at once, repeats as
+/// counted rows: one per period of the engine clock and one at the stop)
+/// whose counts add up to exactly 10,000. `scripts list` and `proxy
+/// status` show the count while the engine runs.
+#[test]
+fn ten_thousand_refused_sends_store_a_bounded_number_of_rows_with_the_exact_count() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let running = Running::start(
+        tmp.path(),
+        "[proxy]\nport = 0\nworkers = 2\n\n[[scope]]\nhost = \"127.0.0.1\"\n",
+        &[("probe", PROBE)],
+    );
+    assert_eq!(running.call("probe.loop"), serde_json::json!(LOOP));
+
+    let listed = running.call("scripts.list");
+    let row = listed
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["name"] == "probe"))
+        .cloned()
+        .expect("the probe row");
+    assert_eq!(row["refused_sends"], serde_json::json!(LOOP), "{row}");
+    let note = row["note"].as_str().expect("a note");
+    assert!(
+        note.contains("10000 refused sends, the last out-of-scope to http://192.0.2.1:80"),
+        "{note}"
+    );
+    let status = running.call("proxy.status");
+    let totals = &status["health"]["script_refusals"];
+    assert_eq!(totals["total"], serde_json::json!(LOOP), "{status}");
+    let (rows, pending) = (
+        totals["rows"].as_u64().expect("rows"),
+        totals["pending"].as_u64().expect("pending"),
+    );
+    assert!(rows >= 1 && pending < LOOP, "{totals}");
+
+    let project = teapot_store::project::ProjectDir::new(tmp.path().join("p"));
+    let stopped = running.stop();
+    assert!(stopped.proxy.quiescent);
+
+    let conn = teapot_store::open::open_read(&project).expect("store");
+    let written: Vec<teapot_store::audit::Event> = teapot_store::audit::recent(&conn, 100_000)
+        .expect("audit rows")
+        .into_iter()
+        .filter(|e| e.command == teapot_engine::lua::refusals::COMMAND)
+        .collect();
+    let args: Vec<serde_json::Value> = written
+        .iter()
+        .map(|e| serde_json::from_str(&e.args).expect("args"))
+        .collect();
+    let counted: u64 = args
+        .iter()
+        .map(|a| a["count"].as_u64().expect("count"))
+        .sum();
+    assert_eq!(counted, LOOP, "exact: {args:#?}");
+    // Bounded: the first row, one per period the loop spanned (by the
+    // rows' own engine-clock times), and one at the stop.
+    let time = |a: &serde_json::Value, key: &str| {
+        time::OffsetDateTime::parse(
+            a[key].as_str().expect("time"),
+            &time::format_description::well_known::Rfc3339,
+        )
+        .expect("rfc3339")
+    };
+    let span = time(args.last().expect("a row"), "last_at") - time(&args[0], "first_at");
+    let periods =
+        span.whole_seconds().unsigned_abs() / teapot_engine::lua::refusals::FLUSH_PERIOD.as_secs();
+    assert!(
+        (written.len() as u64) <= 2 + periods + 1,
+        "{} rows over {span}",
+        written.len()
+    );
+    assert_eq!(args[0]["count"], serde_json::json!(1));
+    assert_eq!(args[0]["repeats"], serde_json::json!(false));
+    for (row, a) in written.iter().zip(&args) {
+        assert_eq!(row.exit_code, 4);
+        assert_eq!(row.reason.as_deref(), Some("out-of-scope"));
+        assert_eq!(row.client_id.as_deref(), Some("script:probe"));
+        assert_eq!(
+            a["destination"],
+            serde_json::json!({ "scheme": "http", "host": "192.0.2.1", "port": 80 })
+        );
+        assert!(!row.args.contains("s3cret"), "{}", row.args);
+    }
+}

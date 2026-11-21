@@ -334,7 +334,12 @@ impl Command for ProxyStatusCommand {
          and enables every script; once Lua is off only an engine restart turns it on. \
          `health.scripts_following` lists the project scripts a person is having the engine \
          follow (`scripts trust --follow`: it loads each saved change until it stops; empty \
-         otherwise), and `scripts list` says `followed` in the `note` of each.",
+         otherwise), and `scripts list` says `followed` in the `note` of each. \
+         `health.script_refusals` counts the scripts' sends the pass or the scope \
+         refused since the engine started: `total`, the audit rows written for them \
+         (`rows`; the first per script, reason and destination at once, repeats as \
+         one counted row a minute), `pending` (counted, not written yet) and \
+         `failed_writes`; `scripts list` has the count per script.",
     )
     .examples(&[
         Example::new("Show the engine", "teapot proxy status"),

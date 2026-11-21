@@ -39,7 +39,12 @@
 //! finished and an error entry for each of the rest: the stop's error
 //! (exit 4, its reason) after a stop, [`super::cancelled`] after a cancel.
 //!
-//! Owner: bn-33ca; [`send_all`]: bn-3adi.
+//! A send the scope or the pass refuses is counted in the engine's
+//! [`Refusals`] by the `_recorded` forms the engine's arms call (bn-17me):
+//! a bounded audit record with the script, job, destination (scheme, host
+//! and port only) and reason.
+//!
+//! Owner: bn-33ca; [`send_all`]: bn-3adi; the record of refusals: bn-17me.
 
 use std::collections::BTreeSet;
 use std::sync::{Mutex, PoisonError};
@@ -56,6 +61,7 @@ use teapot_lua::ops::{HttpSend, HttpSendAll, JobId, OpError, OpResult, OpValue};
 
 use crate::clock::SharedClock;
 use crate::commands::requests::{base_request, parse_url};
+use crate::lua::refusals::{Refusals, Refused};
 use crate::replay::{Hop, Message, Outcome, ReplayClient, Replayed, Send, SendError};
 use crate::stop::WorkKind;
 use crate::upstream::dial::Dial;
@@ -82,6 +88,40 @@ pub async fn send<R: Resolve + 'static, D: Dial>(
     job: JobId,
     request: HttpSend,
 ) -> OpResult {
+    send_with(cx, client, clock, (job, None), request).await
+}
+
+/// [`send`], and a send the scope or the pass refuses is counted in
+/// `refusals` (bn-17me: the engine's arm).
+///
+/// # Errors
+///
+/// As [`send`].
+pub async fn send_recorded<R: Resolve + 'static, D: Dial>(
+    cx: &Cx,
+    client: &ReplayClient<R, D>,
+    clock: &SharedClock,
+    job: JobId,
+    request: HttpSend,
+    refusals: &Refusals,
+) -> OpResult {
+    send_with(cx, client, clock, (job, Some(refusals)), request).await
+}
+
+/// Whether `error` is the engagement's refusal (the scope or the pass, at
+/// the request or at connect): what [`Refusals`] records. A stop, the
+/// window, the allocator and a failed connect are not.
+const fn refused_by_gate(error: &SendError) -> bool {
+    matches!(error, SendError::Gate(_) | SendError::AddressRefused { .. })
+}
+
+async fn send_with<R: Resolve + 'static, D: Dial>(
+    cx: &Cx,
+    client: &ReplayClient<R, D>,
+    clock: &SharedClock,
+    (job, refusals): (JobId, Option<&Refusals>),
+    request: HttpSend,
+) -> OpResult {
     let script = request.script.as_deref().unwrap_or(UNNAMED);
     let url = parse_url(&request.url).map_err(|e| {
         // The fix names `requests send`; a script gets the message only.
@@ -103,6 +143,8 @@ pub async fn send<R: Resolve + 'static, D: Dial>(
     for (name, value) in request.headers {
         built.headers.push(name, value);
     }
+    // bn-17me: only scheme, host and port are recorded of a refused send.
+    let destination = refusals.map(|_| url.destination.clone());
     let mut send = Send::replay(
         Message::Request {
             request: Box::new(built),
@@ -122,10 +164,25 @@ pub async fn send<R: Resolve + 'static, D: Dial>(
     let client = request
         .timeout
         .map_or_else(|| client.clone(), |wait| client.with_response_timeout(wait));
-    let replayed = client
-        .send(cx, &send)
-        .await
-        .map_err(|e| op_error(&CommandError::from(&e)))?;
+    let replayed = match client.send(cx, &send).await {
+        Ok(replayed) => replayed,
+        Err(e) => {
+            let error = CommandError::from(&e);
+            if let (Some(refusals), Some(destination)) = (refusals, &destination)
+                && refused_by_gate(&e)
+            {
+                refusals.record(&Refused {
+                    script,
+                    job: Some(job),
+                    destination,
+                    reason: error.reason(),
+                    at: clock.now_utc(),
+                    monotonic: clock.monotonic(),
+                });
+            }
+            return Err(op_error(&error));
+        }
+    };
     answer(&replayed)
 }
 
@@ -143,6 +200,33 @@ pub async fn send_all<R: Resolve + 'static, D: Dial>(
     client: &ReplayClient<R, D>,
     clock: &SharedClock,
     job: JobId,
+    batch: HttpSendAll,
+) -> OpResult {
+    send_all_with(cx, client, clock, (job, None), batch).await
+}
+
+/// [`send_all`], each refused send counted in `refusals` as
+/// [`send_recorded`] counts it (bn-17me: the engine's arm).
+///
+/// # Errors
+///
+/// As [`send_all`].
+pub async fn send_all_recorded<R: Resolve + 'static, D: Dial>(
+    cx: &Cx,
+    client: &ReplayClient<R, D>,
+    clock: &SharedClock,
+    job: JobId,
+    batch: HttpSendAll,
+    refusals: &Refusals,
+) -> OpResult {
+    send_all_with(cx, client, clock, (job, Some(refusals)), batch).await
+}
+
+async fn send_all_with<R: Resolve + 'static, D: Dial>(
+    cx: &Cx,
+    client: &ReplayClient<R, D>,
+    clock: &SharedClock,
+    (job, refusals): (JobId, Option<&Refusals>),
     batch: HttpSendAll,
 ) -> OpResult {
     let HttpSendAll {
@@ -169,7 +253,10 @@ pub async fn send_all<R: Resolve + 'static, D: Dial>(
                 scope.spawn(async move {
                     let mut out = Vec::new();
                     while let Some((at, request)) = next() {
-                        out.push((at, send(cx, client, clock, job, request).await));
+                        out.push((
+                            at,
+                            send_with(cx, client, clock, (job, refusals), request).await,
+                        ));
                     }
                     out
                 })
