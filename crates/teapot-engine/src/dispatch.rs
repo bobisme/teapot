@@ -193,6 +193,10 @@ pub struct ConnContext<R, D: Dial> {
     /// (`crate::modes::reverse`): every request goes to its target. `None`
     /// (regular) by default and on every sibling listener.
     pub reverse: Option<Arc<crate::modes::reverse::ReverseRoute>>,
+    /// bn-241n: set only on a job's own listener (`jobs::listener`): every
+    /// request there is that job's originated traffic, decided by the job
+    /// first. `None` on every other listener.
+    pub job: Option<Arc<crate::jobs::listener::JobTraffic>>,
 }
 
 impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
@@ -232,6 +236,7 @@ impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
             stop: None,
             lua: crate::lua::events::LuaEvents::off(),
             reverse: None,
+            job: None,
         }
     }
 
@@ -267,7 +272,17 @@ impl<R: Resolve + 'static, D: Dial> ConnContext<R, D> {
             lua: self.lua.clone(),
             // bn-arg6: reverse mode is the main listener's only.
             reverse: None,
+            job: None,
         }
+    }
+
+    /// The role of a client of this context's listener: a job's when it is
+    /// a job's listener (bn-241n), else the main listener's.
+    #[must_use]
+    pub fn role(&self) -> ListenerRole {
+        self.job
+            .as_ref()
+            .map_or(ListenerRole::Main, |job| job.role())
     }
 
     /// A sender to the store writer for one new flow; take one per flow,
@@ -399,7 +414,7 @@ impl Handler for Dispatcher {
         }
         let info = ConnInfo {
             facts,
-            role: ListenerRole::Main,
+            role: ctx.role(),
             first,
             inside_tunnel: false,
         };

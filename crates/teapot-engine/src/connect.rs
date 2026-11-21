@@ -665,19 +665,20 @@ async fn reply_and_end<S: ConnStream>(stream: &mut S, reply: &[u8], ended: Ended
 
 /// What the gate allowed: the permit and the allowed addresses (none when
 /// no pass is attached).
-struct Admitted {
-    permit: Permit,
-    addrs: Vec<SocketAddr>,
+pub(crate) struct Admitted {
+    pub(crate) permit: Permit,
+    pub(crate) addrs: Vec<SocketAddr>,
 }
 
 /// Why the gate did not allow it.
-enum Denied {
+pub(crate) enum Denied {
     Refused(Refusal),
     Unresolved(String),
 }
 
-/// The request-level check, then (with a pass) the address check.
-async fn admit<R: Resolve, D: Dial>(
+/// The request-level check, then (with a pass) the address check. Also
+/// a job's listener's (bn-241n, `jobs::listener`).
+pub(crate) async fn admit<R: Resolve, D: Dial>(
     cx: &Cx,
     ctx: &ConnContext<R, D>,
     gate: &Gate,
@@ -831,6 +832,14 @@ where
         }
     };
     tracing::debug!(connection = ?req.facts.id, target = %mask::host(target.raw.as_bytes()), "CONNECT");
+
+    // bn-241n: on a job's listener the job decides the target before the
+    // `200`, any dial or the client's TLS (`jobs::listener`).
+    if let Some(job) = &ctx.job {
+        return job
+            .decide_connect(cx, ctx, env.gate, stream, req, target)
+            .await;
+    }
 
     // bn-1jg: a tunnel to teapot's own listener would loop; refused like a
     // request to it (`relay::loop_guard`), before anything is answered. A
@@ -1377,6 +1386,11 @@ where
         admitted,
         mut facts,
     } = parts;
+    // bn-241n: a job's listener opens no tunnel it cannot read: the job
+    // judges every request, and a raw tunnel has none.
+    if let Some(job) = &ctx.job {
+        return job.refuse_raw_tunnel(cx, ctx, req, &target).await;
+    }
     let mut flow = ConnectFlow::start(
         cx,
         env.capture.flow_sink(),

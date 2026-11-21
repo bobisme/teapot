@@ -108,6 +108,23 @@ impl Gate {
         Ok(permit)
     }
 
+    /// Every check [`RequestGate::check`] makes, as a [`Permit`]:
+    /// [`Gate::permit_for`] and, when the gate is bound to a pass, the
+    /// destination rule (module docs, step 2). The one function both the
+    /// pipeline's gate and a job listener's dial-time decision call
+    /// (bn-241n), so the two cannot drift apart.
+    ///
+    /// # Errors
+    ///
+    /// The refusal, counted.
+    pub fn permit_checked(&self, query: &GateQuery<'_>) -> Result<Permit, Refusal> {
+        let permit = self.permit_for(query)?;
+        if self.is_bound() {
+            self.destination_rule(query, &permit)?;
+        }
+        Ok(permit)
+    }
+
     fn destination_rule(&self, query: &GateQuery<'_>, permit: &Permit) -> Result<(), Refusal> {
         let host = &query.destination.host;
         let disagrees = match canonicalize_server_name(host.as_bytes()) {
@@ -138,18 +155,14 @@ fn to_pipeline(refusal: &Refusal) -> PipelineRefusal {
 
 impl RequestGate for Gate {
     fn check(&self, query: &GateQuery<'_>) -> GateVerdict {
-        let permit = match self.permit_for(query) {
-            Ok(permit) => permit,
-            Err(refusal) => return GateVerdict::Refuse(to_pipeline(&refusal)),
-        };
+        if let Err(refusal) = self.permit_checked(query) {
+            return GateVerdict::Refuse(to_pipeline(&refusal));
+        }
         if !self.is_bound() {
             // Scope, for originated traffic, was checked in `permit_for`.
             return GateVerdict::Allow {
                 tags: vec![UNBOUND_TAG.to_owned()],
             };
-        }
-        if let Err(refusal) = self.destination_rule(query, &permit) {
-            return GateVerdict::Refuse(to_pipeline(&refusal));
         }
         GateVerdict::allow()
     }
@@ -157,9 +170,11 @@ impl RequestGate for Gate {
 
 #[cfg(test)]
 mod tests {
+    use teapot_core::flow::connection::{Destination, Scheme};
     use teapot_core::flow::{TlsFacts, WireBytes};
 
     use super::*;
+    use crate::pipeline::provenance::{FlowProvenance, ListenerRole};
 
     fn tunnel() -> ConnectionFacts {
         ConnectionFacts {
@@ -192,5 +207,307 @@ mod tests {
         );
         let plain = ConnectionFacts::default();
         assert!(matches!(judged_facts(&plain, true), Cow::Borrowed(_)));
+    }
+
+    // ---- `check` and `permit_checked` agree (bn-241n) ----------------------------
+
+    #[derive(Debug)]
+    struct FixedClock;
+
+    impl crate::clock::Clock for FixedClock {
+        fn now_utc(&self) -> time::OffsetDateTime {
+            time::macros::datetime!(2030-01-01 00:10 UTC)
+        }
+
+        fn monotonic(&self) -> std::time::Duration {
+            std::time::Duration::ZERO
+        }
+    }
+
+    const PASS: &str = r#"format = 1
+id = "pipeline-unit"
+name = "pipeline unit"
+
+[approval]
+owner = "Owner"
+reference = "unit"
+operator = "tester"
+valid_from = "2029-12-31T00:00:00Z"
+valid_until = "2030-01-01T01:00:00Z"
+revoked = false
+
+[[destination]]
+label = "app"
+address = "192.0.2.10"
+protocol = "tcp"
+ports = "80"
+names = ["app.test", "api.test"]
+
+[[destination]]
+label = "other"
+address = "192.0.2.11"
+protocol = "tcp"
+ports = "80"
+names = ["other.test"]
+"#;
+
+    fn request(target: &str, hosts: &[&str]) -> teapot_core::flow::Request {
+        use teapot_core::flow::{Headers, HttpVersion, Request, RequestLine, Timing};
+        let mut headers = Headers::default();
+        let mut raw = format!("GET {target} HTTP/1.1\r\n");
+        for host in hosts {
+            headers.push("Host", *host);
+            raw.push_str("Host: ");
+            raw.push_str(host);
+            raw.push_str("\r\n");
+        }
+        raw.push_str("\r\n");
+        Request {
+            line: Some(RequestLine {
+                method: WireBytes::from("GET"),
+                target: WireBytes::from(target),
+                version: HttpVersion::from_bytes(b"HTTP/1.1"),
+            }),
+            headers,
+            body: None,
+            trailers: None,
+            raw_head: WireBytes::from(raw.as_str()),
+            anomalies: Vec::new(),
+            timing: Timing::starting(time::macros::datetime!(2030-01-01 00:10 UTC)),
+        }
+    }
+
+    /// One query: the request line's target, the `Host` headers, the
+    /// destination host, whether it entered relayed, whether a stage moved
+    /// it, whether it came through [`tunnel`]'s tunnel, and the code a
+    /// bound gate gives (`allow` when none).
+    struct Case {
+        target: &'static str,
+        hosts: &'static [&'static str],
+        destination: &'static str,
+        relayed: bool,
+        moved: bool,
+        tunnel: bool,
+        bound: &'static str,
+    }
+
+    const fn case(
+        target: &'static str,
+        hosts: &'static [&'static str],
+        destination: &'static str,
+        relayed: bool,
+        moved: bool,
+        tunnel: bool,
+        bound: &'static str,
+    ) -> Case {
+        Case {
+            target,
+            hosts,
+            destination,
+            relayed,
+            moved,
+            tunnel,
+            bound,
+        }
+    }
+
+    const CASES: &[Case] = &[
+        case("/", &["app.test"], "app.test", true, false, false, "allow"),
+        case("/", &["app.test"], "app.test", false, false, false, "allow"),
+        case(
+            "/",
+            &["api.test"],
+            "app.test",
+            true,
+            false,
+            false,
+            DESTINATION_DISAGREES,
+        ),
+        case(
+            "/",
+            &["api.test"],
+            "app.test",
+            false,
+            false,
+            false,
+            DESTINATION_DISAGREES,
+        ),
+        case(
+            "/",
+            &["app.test"],
+            "other.test",
+            false,
+            true,
+            false,
+            DESTINATION_DISAGREES,
+        ),
+        case(
+            "/",
+            &["app.test"],
+            "other.test",
+            false,
+            true,
+            true,
+            DESTINATION_DISAGREES,
+        ),
+        case(
+            "/",
+            &["app.test"],
+            "192.0.2.10",
+            false,
+            true,
+            false,
+            DESTINATION_DISAGREES,
+        ),
+        // Originated: scope reads the destination first.
+        case(
+            "/",
+            &["app.test"],
+            "bad host!",
+            false,
+            true,
+            false,
+            "out-of-scope",
+        ),
+        case(
+            "/",
+            &["app.test"],
+            "bad host!",
+            true,
+            false,
+            false,
+            "name-unreadable",
+        ),
+        case(
+            "/",
+            &["app.test", "api.test"],
+            "app.test",
+            true,
+            false,
+            false,
+            "host-headers-disagree",
+        ),
+        case(
+            "http://other.test/",
+            &["app.test"],
+            "other.test",
+            false,
+            false,
+            false,
+            "host-disagrees",
+        ),
+        case(
+            "/",
+            &["third.test"],
+            "third.test",
+            false,
+            false,
+            false,
+            "out-of-scope",
+        ),
+        // The tunnel names `app.example.test`; unmoved, its names count.
+        case(
+            "/",
+            &["app.test"],
+            "app.test",
+            false,
+            false,
+            true,
+            "host-disagrees",
+        ),
+    ];
+
+    fn query_parts(
+        c: &Case,
+    ) -> (
+        teapot_core::flow::Request,
+        Destination,
+        FlowProvenance,
+        ConnectionFacts,
+    ) {
+        let mut provenance = FlowProvenance::from_listener(if c.relayed {
+            ListenerRole::Main
+        } else {
+            ListenerRole::Job(teapot_core::flow::Origin::Crawl)
+        });
+        if c.moved {
+            let _ = provenance.note_edit(EditScope::Destination);
+        }
+        let facts = if c.tunnel {
+            tunnel()
+        } else {
+            ConnectionFacts::default()
+        };
+        let destination = Destination {
+            scheme: Scheme::Http,
+            host: c.destination.to_owned(),
+            port: 80,
+        };
+        (request(c.target, c.hosts), destination, provenance, facts)
+    }
+
+    fn agree(gate: &Gate, bound: bool) {
+        for (i, c) in CASES.iter().enumerate() {
+            let (request, destination, provenance, facts) = query_parts(c);
+            let query = GateQuery {
+                request: &request,
+                destination: &destination,
+                provenance: &provenance,
+                facts: &facts,
+            };
+            let checked = gate
+                .permit_checked(&query)
+                .err()
+                .map(|r| to_pipeline(&r).code);
+            let verdict = match gate.check(&query) {
+                GateVerdict::Refuse(r) => Some(r.code),
+                GateVerdict::Allow { .. } => None,
+            };
+            assert_eq!(verdict, checked, "case {i} (bound {bound})");
+            if bound {
+                assert_eq!(
+                    verdict.as_deref().unwrap_or("allow"),
+                    c.bound,
+                    "case {i}: the table's code"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn check_refuses_exactly_when_permit_checked_errs_with_the_same_code() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use teapot_core::scope::{Scope, ScopeEntry};
+
+        use crate::gate::GateSettings;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("p.pass.toml");
+        std::fs::write(&path, PASS).expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        let clock: crate::clock::SharedClock = std::sync::Arc::new(FixedClock);
+        let mut scope = Scope::default();
+        for host in [
+            "app.test",
+            "api.test",
+            "other.test",
+            "192.0.2.10",
+            "bad host!",
+        ] {
+            if let Ok(entry) = ScopeEntry::parse(host) {
+                let _ = scope.add(entry);
+            }
+        }
+        let bound = Gate::bound(
+            hallpass::load(&path).expect("load"),
+            GateSettings::default(),
+            clock.clone(),
+        );
+        bound.scope().replace(scope.clone());
+        agree(&bound, true);
+        let unbound = Gate::unbound(GateSettings::default(), clock);
+        unbound.scope().replace(scope);
+        agree(&unbound, false);
     }
 }

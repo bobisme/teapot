@@ -191,6 +191,8 @@ impl InnerHttp for Http1Loop {
             facts: conn.facts,
             role: match conn.provenance {
                 Provenance::Relayed => ListenerRole::Main,
+                // bn-241n: inside a tunnel on a job's listener, the job's.
+                Provenance::Originated if ctx.job.is_some() => ctx.role(),
                 Provenance::Originated => ListenerRole::Unknown,
             },
             first: Vec::new(),
@@ -607,6 +609,9 @@ struct Flight<St> {
     )>,
     /// bn-39op: the Lua hook call to send, waiting for its reply.
     hook: Option<crate::lua::stage::HookSend>,
+    /// bn-241n: on a job's listener, the job's admission of this request,
+    /// settled when the exchange is over.
+    job: Option<crate::jobs::listener::JobSend>,
 }
 
 struct Http1<'a, S, R, D: Dial> {
@@ -683,7 +688,11 @@ where
             facts: self.facts.clone(),
             provenance: FlowProvenance::from_listener(self.role),
             stages: ctx.streaming.stages.clone(),
-            gate: Arc::clone(&ctx.gate) as Arc<dyn RequestGate>,
+            // bn-241n: on a job's listener the job refuses (and lists) at the dial.
+            gate: ctx.job.as_ref().map_or_else(
+                || Arc::clone(&ctx.gate) as Arc<dyn RequestGate>,
+                |_| crate::jobs::listener::deferring_gate(&ctx.gate),
+            ),
             limits: ctx.streaming.limits,
             next_hop: NextHop::Origin,
             started_at: ctx.clock.now_utc(),
@@ -720,6 +729,7 @@ where
             sent: sent::SentBody::default(),
             held: None,
             hook: None,
+            job: None,
         };
         loop {
             let got = match fl.ex.wants() {
@@ -777,6 +787,10 @@ where
         self.ctx
             .counters
             .flow(outcome(&fl.cause, finish.state, had_upstream));
+        // bn-241n: the job's request was sent once it had a connection.
+        if let Some(send) = fl.job.take() {
+            send.settle(had_upstream, matches!(fl.cause, Cause::Upstream(_)));
+        }
         tracing::debug!(
             connection = ?self.facts.id,
             flow = ?fl.recorder.flow(),
@@ -915,6 +929,11 @@ where
                 "no connection was asked for".to_owned(),
             )));
         };
+        // bn-241n: on a job's listener the job decides first
+        // (`jobs::listener`): own traffic, scope and pass, budgets, the unit.
+        if let Some(job) = ctx.job.clone() {
+            return Box::pin(self.connect_job(fl, dial, &job)).await;
+        }
         // bn-2bfz: on a `teapot browser` session's listener, the browser's
         // own service calls are answered here (`browser::own_traffic`):
         // nothing is resolved or dialled, unless the pass lists the host.
@@ -967,6 +986,66 @@ where
         if let Some(refused) = Self::originate(self.cx, ctx, fl).await {
             return refused;
         }
+        let Some(target) = target_of(&dial.destination) else {
+            fl.cause = Cause::Upstream("unsupported destination host".to_owned());
+            return Got::Input(Input::ConnectFailed(ConnectFailure::Failed(
+                "the destination host cannot be connected to".to_owned(),
+            )));
+        };
+        fl.method.clone_from(&dial.method);
+        let got = self.open(fl, &target, &permit, true).await;
+        fl.target = Some(target);
+        fl.permit = Some(permit);
+        got
+    }
+
+    /// bn-241n: the dial on a job's listener. The job decides first
+    /// (`jobs::listener::decide_request`: the browser's own traffic, the
+    /// job's end, scope and pass on the final request with every address
+    /// checked, `admit()`, the unit); a refusal is the job's fixed `403`,
+    /// and nothing is resolved for it past the pass check or dialled.
+    async fn connect_job(
+        &mut self,
+        fl: &mut Flight<D::Stream>,
+        dial: DialRequest,
+        job: &crate::jobs::listener::JobTraffic,
+    ) -> Got {
+        let ctx = self.ctx;
+        // bn-wef0: every flow of the job's listener carries the job id
+        // (`flows.job`), the refused ones included.
+        let id = crate::pipeline::capture::CaptureEvent::Job(job.job().id().0);
+        let _ = fl.recorder.record(id, std::future::ready(())).await;
+        let decided = {
+            let Some(request) = fl.ex.working_request() else {
+                return Got::Input(Input::ConnectFailed(ConnectFailure::Failed(
+                    "no request to connect for".to_owned(),
+                )));
+            };
+            let query = GateQuery {
+                request,
+                destination: &dial.destination,
+                provenance: fl.ex.provenance(),
+                facts: &self.facts,
+            };
+            job.decide_request(self.cx, ctx, &query).await
+        };
+        let go = match decided {
+            Ok(go) => go,
+            Err(refused) => {
+                fl.cause = Cause::Refused;
+                if let Some(tag) = refused.tag() {
+                    let tag = crate::pipeline::capture::CaptureEvent::Tag(tag.to_owned());
+                    let _ = fl.recorder.record(tag, std::future::ready(())).await;
+                }
+                return Got::Input(Input::Abort {
+                    reason: refused.line(),
+                    reply: Some(refused.reply()),
+                });
+            }
+        };
+        let (permit, ticket, send) = go.into_parts();
+        fl.ticket = ticket.map(Arc::new);
+        fl.job = Some(send);
         let Some(target) = target_of(&dial.destination) else {
             fl.cause = Cause::Upstream("unsupported destination host".to_owned());
             return Got::Input(Input::ConnectFailed(ConnectFailure::Failed(
