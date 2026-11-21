@@ -55,6 +55,8 @@ pub struct Lua {
     limits: Limits,
     // M3 (notes/m3-layout.md): one field per bone, under its own slot.
     // bn-2zkj: the hook state's handle (`teapot_lua::hook`).
+    /// The hook thread and the engine's wait on it (`call.rs`).
+    hook: call::HookCaller,
     // bn-1qnr: the check state's handle (`teapot_lua::check`) and the runner (`runner.rs`).
     // bn-3vtc: the loaded set and its generation (`loader.rs`).
     // bn-2o5i: the trust watcher (`trust.rs`).
@@ -72,6 +74,11 @@ impl Lua {
         let limits = limits(config);
         // M3 (notes/m3-layout.md): one step per bone, under its own slot.
         // bn-2zkj: start the hook thread.
+        let hook =
+            call::HookCaller::start(&limits, teapot_lua::hook::no_scripts()).unwrap_or_else(|e| {
+                tracing::error!(error = %e, "Lua hooks are off: the hook thread did not start");
+                call::HookCaller::unavailable(&limits)
+            });
         // bn-1qnr: start the check thread.
         // bn-1gbx: load `script_store` into memory.
         // bn-3vtc: find, trust-check (bn-2o5i) and load the scripts.
@@ -80,6 +87,7 @@ impl Lua {
             limits,
             // M3: the fields above, in the same order.
             // bn-2zkj.
+            hook,
             // bn-1qnr.
             // bn-3vtc.
             // bn-2o5i.
@@ -109,6 +117,8 @@ impl Lua {
         // bn-2o5i: stop the trust watcher.
         // bn-1qnr: cancel the jobs, stop and join the check thread.
         // bn-2zkj: stop and join the hook thread.
+        let stopped = self.hook.stop();
+        tracing::debug!(?stopped, "the Lua hook thread");
     }
 }
 
