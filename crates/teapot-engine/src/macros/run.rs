@@ -6,7 +6,9 @@
 //!   `macro-run` whose settings name the macro, and runs the steps in it.
 //! - Other jobs run a macro **inside their own job** with [`run_in_job`]:
 //!   the session's login (bn-k64x), `flows replay --macro` (bn-wyh7), a
-//!   crawl's login, M5's `scan`/`fuzz --macro`. It takes the caller's
+//!   crawl's login, M5's `scan`/`fuzz --macro` (`flows replay --macro`
+//!   also sends its last step through [`run_edited_step`], the same step
+//!   with an edit hook, and not extracting). It takes the caller's
 //!   [`JobRef`] (its budgets are charged and its stop ends the run), the
 //!   macro, the session and the initial variables, and returns the
 //!   variables bound at the end and one [`StepReport`] per step. It starts
@@ -124,7 +126,9 @@ use teapot_core::correlate::{Reply as ExtractReply, extract_value};
 use teapot_core::decode::{Limits as DecodeLimits, decode_body};
 use teapot_core::edit::{ApplyErrorKind, ApplyOptions, EditList};
 use teapot_core::flow::{Body, Destination, FlowId, Origin, Request};
-use teapot_core::macros::{Body as MacroBody, Compute, Macro, Piece, Reference, Resolve, Step};
+use teapot_core::macros::{
+    Body as MacroBody, Compute, Macro, Piece, Reference, Resolve, Step, SubAt,
+};
 use teapot_core::session::{ORIGIN_REFUSAL, Secret, SecretName, SessionName, SessionRef};
 use teapot_lua::ops::{Caller, Job, JobError, JobKind, JobResult};
 
@@ -132,7 +136,8 @@ use crate::clock::SharedClock;
 use crate::commands::requests::{Url, base_request, parse_url};
 use crate::jobs::{AdmitError, JobRef, RequestTarget};
 use crate::replay::{Message, Outcome, Send, SendError};
-use crate::sessions::{SendOptions, SessionRequest, SessionSend, Sessions};
+use crate::sessions::csrf::CsrfReport;
+use crate::sessions::{SendOptions, SessionRequest, SessionSend, Sessions, Withheld};
 use crate::stop::WorkKind;
 use crate::upstream::dial::Dial;
 use crate::upstream::resolve::Resolve as NameResolve;
@@ -318,6 +323,13 @@ pub struct StepReport {
     pub references: Vec<String>,
     /// Why it did not complete.
     pub reason: Option<String>,
+    /// The header names the session's origin rule kept off the step's
+    /// request (names only); `None` when nothing was held back or nothing
+    /// was sent.
+    pub withheld: Option<Withheld>,
+    /// What CSRF tracking did in the step's send; `None` when nothing was
+    /// sent.
+    pub csrf: Option<CsrfReport>,
 }
 
 impl StepReport {
@@ -331,6 +343,8 @@ impl StepReport {
             set: Vec::new(),
             references: references(index, step),
             reason: None,
+            withheld: None,
+            csrf: None,
         }
     }
 }
@@ -536,7 +550,7 @@ pub fn check(
 
 /// The step's destination from the literal start of its URL (scheme and
 /// authority are literal: `Macro::validate`).
-fn literal_destination(step: &Step) -> Option<Url> {
+pub(crate) fn literal_destination(step: &Step) -> Option<Url> {
     let Some(Piece::Literal(first)) = step.request.url.pieces().first() else {
         return None;
     };
@@ -792,13 +806,26 @@ fn names_with_references(text: &str, out: &mut BTreeSet<String>) {
     }
 }
 
-/// A built request and the names the step set itself.
-struct Built {
-    url: Url,
-    request: Request,
-    body: Option<Vec<u8>>,
-    caller_set: BTreeSet<String>,
+/// A step's request, built and ready to send: what an edit of
+/// [`run_edited_step`] may change before it goes.
+pub(crate) struct Built {
+    /// The destination (scheme, host, port) the step goes to: the file's,
+    /// checked against the session's origins before the request was built.
+    pub(crate) url: Url,
+    /// The request, rendered and with the step's substitutions applied.
+    pub(crate) request: Request,
+    /// The body, when the step sends one.
+    pub(crate) body: Option<Vec<u8>>,
+    /// The names the step set itself (`SendOptions::set_by_caller`).
+    pub(crate) caller_set: BTreeSet<String>,
+    /// The step's substitutions, by location, which the request has applied.
+    pub(crate) substitutions: Vec<SubAt>,
 }
+
+/// What [`run_edited_step`] calls once the step's request is built (the origin
+/// rule has been applied) and before it is admitted and sent.
+pub(crate) type EditStep<'a> =
+    &'a mut (dyn FnMut(Built) -> Result<Built, CommandError> + std::marker::Send);
 
 /// Renders step `index` and builds its request (module docs, step 3).
 fn build(
@@ -893,6 +920,7 @@ fn build(
         request,
         body,
         caller_set,
+        substitutions: step.substitute.iter().map(|s| s.at.clone()).collect(),
     })
 }
 
@@ -951,6 +979,7 @@ pub async fn run_in_job<R: NameResolve + 'static, D: Dial>(
             &checked,
             &mut outcome,
             report,
+            None,
         )
         .await
         {
@@ -959,6 +988,65 @@ pub async fn run_in_job<R: NameResolve + 'static, D: Dial>(
         }
     }
     outcome.steps = steps;
+    outcome
+}
+
+/// Runs step `index` (from 0) of `mac` alone inside `job`, with `initial` as
+/// the variables (what the steps before it bound), and calls `edit` with the
+/// built request before it is admitted: `flows replay --macro NAME --step N`
+/// (bn-wyh7) applies its edits there. It is the one step of [`run_in_job`],
+/// not a second sender: the compute command, the origin rule, the rendering
+/// (`StepRequest::render`), the substitutions, one admission, the session
+/// sender and the answer's reading are the same code. One difference: the
+/// step's extract rules do not run (the step is the end of the replay, and an
+/// edited request may well not answer the page they read).
+///
+/// The result has one report, for the step. `checked` is what [`check`]
+/// returned for this macro and session; the caller runs it before it starts
+/// its job.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "run_in_job's context for one step, and the edit"
+)]
+pub(crate) async fn run_edited_step<R: NameResolve + 'static, D: Dial>(
+    cx: &Cx,
+    env: &MacroEnv<'_, R, D>,
+    job: &JobRef,
+    mac: &Macro,
+    index: usize,
+    session: Option<&SessionRef>,
+    checked: &Checked,
+    initial: Variables,
+    edit: EditStep<'_>,
+) -> MacroOutcome {
+    let mut outcome = MacroOutcome {
+        steps: Vec::new(),
+        variables: initial,
+        sent: 0,
+        failure: None,
+    };
+    let Some(step) = mac.steps.get(index) else {
+        return outcome;
+    };
+    let mut report = StepReport::new(index, step);
+    if let Err(error) = run_step(
+        cx,
+        env,
+        job,
+        mac,
+        index,
+        step,
+        session,
+        checked,
+        &mut outcome,
+        &mut report,
+        Some(edit),
+    )
+    .await
+    {
+        outcome.failure = Some(RunFailure::at(index + 1, error));
+    }
+    outcome.steps = vec![report];
     outcome
 }
 
@@ -981,6 +1069,7 @@ async fn run_step<R: NameResolve + 'static, D: Dial>(
     checked: &Checked,
     outcome: &mut MacroOutcome,
     report: &mut StepReport,
+    edit: Option<EditStep<'_>>,
 ) -> Result<(), CommandError> {
     report.outcome = StepOutcome::Refused;
     let fail = |report: &mut StepReport, reason: &str| {
@@ -1027,6 +1116,13 @@ async fn run_step<R: NameResolve + 'static, D: Dial>(
         .inspect_err(|e| fail(report, e.reason()))?;
     let built = build(index, step, &resolver, now).inspect_err(|e| fail(report, e.reason()))?;
     drop(resolver);
+    // `flows replay --macro`: the caller's edits, after the substitutions,
+    // so an edit wins for the location it names.
+    let extract = edit.is_none();
+    let built = match edit {
+        Some(edit) => edit(built).inspect_err(|e| fail(report, e.reason()))?,
+        None => built,
+    };
     if built.url.destination != url.destination {
         let e = CommandError::system(
             "step-unsendable",
@@ -1127,6 +1223,8 @@ async fn run_step<R: NameResolve + 'static, D: Dial>(
     };
     admission.sent();
     outcome.sent += 1;
+    report.withheld.clone_from(&answered.withheld);
+    report.csrf = Some(answered.csrf.clone());
     // Every answer is reported, so the job's per-host count of challenges
     // sees this one too (`JobRef::record_block`).
     let blocked = answered.blocked().cloned();
@@ -1192,7 +1290,7 @@ async fn run_step<R: NameResolve + 'static, D: Dial>(
         return Err(with_flow(e));
     }
     // 5. extraction.
-    if !step.extract.is_empty() {
+    if extract && !step.extract.is_empty() {
         let answered = hop.answer.as_deref();
         let response = answered.and_then(|a| a.response.as_ref());
         let empty = teapot_core::flow::Headers::default();

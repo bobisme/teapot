@@ -12,6 +12,7 @@
 //! with the stop's or budget's own end), and the command answers that
 //! reason as its error. Engine-only: it sends.
 
+use std::fmt::Write as _;
 use std::future::Future;
 
 use asupersync::Cx;
@@ -65,8 +66,100 @@ fn count(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
+/// What a run of steps `1..=last` of `mac` will do, for the confirmation
+/// (`Handler::confirm_detail`): the macro's name, step numbers and counts
+/// only, never a value from the file.
+pub(crate) fn run_words(mac: &Macro, last: usize) -> String {
+    let steps = if last == 1 {
+        "step 1".to_owned()
+    } else {
+        format!("steps 1-{last}")
+    };
+    let changing: Vec<String> = mac
+        .state_changing_steps()
+        .into_iter()
+        .filter(|&s| s <= last)
+        .map(|s| s.to_string())
+        .collect();
+    let mut text = format!(
+        "runs {steps} of {} ({last} send{})",
+        mac.name,
+        if last == 1 { "" } else { "s" }
+    );
+    if changing.is_empty() {
+        text.push_str("; no step changes state");
+    } else {
+        let _ = write!(
+            text,
+            "; step{} {} change{} state",
+            if changing.len() == 1 { "" } else { "s" },
+            changing.join(", "),
+            if changing.len() == 1 { "s" } else { "" }
+        );
+    }
+    text
+}
+
+/// The row of step `i` (from 0) of a dry run: `planned` when the run sends it
+/// (`runs`), else `not-run`, with the variables it would set by name.
+pub(crate) fn planned_step(mac: &Macro, i: usize, runs: bool) -> StepRun {
+    let Some(s) = mac.steps.get(i) else {
+        return StepRun {
+            step: count(i + 1),
+            method: String::new(),
+            url: String::new(),
+            state_changing: false,
+            compute: None,
+            outcome: StepOutcome::NotRun.as_str().to_owned(),
+            status: None,
+            class: None,
+            flow: None,
+            set: Vec::new(),
+            references: Vec::new(),
+            reason: None,
+            withheld: Vec::new(),
+            csrf_refreshed: Vec::new(),
+        };
+    };
+    let mut row = step_run(
+        mac,
+        &StepReport {
+            step: i + 1,
+            outcome: if runs {
+                StepOutcome::Planned
+            } else {
+                StepOutcome::NotRun
+            },
+            status: None,
+            class: None,
+            flow: None,
+            set: Vec::new(),
+            references: references(i, s),
+            reason: None,
+            withheld: None,
+            csrf: None,
+        },
+    );
+    row.set = s
+        .extract
+        .iter()
+        .map(|e| (e.name.as_str(), "extract"))
+        .chain(
+            s.compute
+                .iter()
+                .flat_map(|c| c.sets.iter().map(|n| (n.as_str(), "compute"))),
+        )
+        .map(|(name, by)| VariableSet {
+            name: name.to_owned(),
+            len: 0,
+            by: by.to_owned(),
+        })
+        .collect();
+    row
+}
+
 /// The result row of one step: names and lengths only.
-fn step_run(mac: &Macro, report: &StepReport) -> StepRun {
+pub(crate) fn step_run(mac: &Macro, report: &StepReport) -> StepRun {
     let step = mac.steps.get(report.step.saturating_sub(1));
     StepRun {
         step: count(report.step),
@@ -89,6 +182,11 @@ fn step_run(mac: &Macro, report: &StepReport) -> StepRun {
             .collect(),
         references: report.references.clone(),
         reason: report.reason.clone(),
+        withheld: report.withheld.as_ref().map_or_default(|w| w.names.clone()),
+        csrf_refreshed: report
+            .csrf
+            .as_ref()
+            .map_or_default(|c| c.refreshed.iter().map(|e| e.name.clone()).collect()),
     }
 }
 
@@ -157,45 +255,8 @@ fn dry_run(
     let plan = ctx.jobs.plan(last as u64, None);
     run.units = plan.would_send;
     run.units_left = plan.ceiling_left;
-    run.steps = mac
-        .steps
-        .iter()
-        .enumerate()
-        .map(|(i, s)| {
-            let mut row = step_run(
-                mac,
-                &StepReport {
-                    step: i + 1,
-                    outcome: if i < last {
-                        StepOutcome::Planned
-                    } else {
-                        StepOutcome::NotRun
-                    },
-                    status: None,
-                    class: None,
-                    flow: None,
-                    set: Vec::new(),
-                    references: references(i, s),
-                    reason: None,
-                },
-            );
-            row.set = s
-                .extract
-                .iter()
-                .map(|e| (e.name.as_str(), "extract"))
-                .chain(
-                    s.compute
-                        .iter()
-                        .flat_map(|c| c.sets.iter().map(|n| (n.as_str(), "compute"))),
-                )
-                .map(|(name, by)| VariableSet {
-                    name: name.to_owned(),
-                    len: 0,
-                    by: by.to_owned(),
-                })
-                .collect();
-            row
-        })
+    run.steps = (0..mac.steps.len())
+        .map(|i| planned_step(mac, i, i < last))
         .collect();
     let mut reply = Reply::new(run.clone()).advise(Advice::new(
         AdviceLevel::Info,
@@ -340,5 +401,14 @@ impl Handler<EngineCtx> for MacrosRun {
         args: MacrosRunArgs,
     ) -> impl Future<Output = Result<Reply<MacroRun>, CommandError>> + Send {
         run(ctx, args)
+    }
+
+    fn confirm_detail(ctx: &EngineCtx, args: &MacrosRunArgs) -> Option<String> {
+        let mac = MacroDir::of(&ctx.project)
+            .load(&args.name, &Redactor::standard())
+            .ok()?
+            .mac;
+        let last = last_step(&mac, args.until).ok()?;
+        Some(run_words(&mac, last))
     }
 }

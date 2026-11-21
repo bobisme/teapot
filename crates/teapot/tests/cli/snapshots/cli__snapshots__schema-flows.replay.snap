@@ -27,8 +27,12 @@ expression: pretty(schema)
             "type": "boolean"
           },
           "flow": {
-            "description": "The flow to replay: an ID, `@last`, `@-n` or `@sel`.",
-            "type": "string"
+            "default": null,
+            "description": "The flow to replay: an ID, `@last`, `@-n` or `@sel`. Not with\n`--macro` (the request is step N of the macro).",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "follow": {
             "default": 0,
@@ -45,6 +49,14 @@ expression: pretty(schema)
               "type": "string"
             },
             "type": "array"
+          },
+          "macro": {
+            "default": null,
+            "description": "Replay a step of this macro (its file name without `.toml`): the\nsteps before `--step` run fresh in the same job, their variables go\ninto the step, then the edits apply and it is sent. Needs `--step`.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "raw_file": {
             "default": null,
@@ -78,6 +90,16 @@ expression: pretty(schema)
             },
             "type": "array"
           },
+          "step": {
+            "default": null,
+            "description": "With `--macro`: the step to replay, from 1.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "times": {
             "default": 1,
             "description": "Send it this many times, one after another (1 to 100). Every unit is\nreserved before the first is sent; each copy is a flow with the same\nparent.",
@@ -86,16 +108,13 @@ expression: pretty(schema)
             "type": "integer"
           }
         },
-        "required": [
-          "flow"
-        ],
         "type": "object"
       }
     },
     "$ref": "#/$defs/FlowsReplayArgs"
   },
   "command": "flows replay",
-  "destructive": 1,
+  "destructive": 2,
   "effect": "mutating",
   "error": {
     "$defs": {
@@ -379,6 +398,18 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "macro_replay": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/MacroReplay"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "With `--macro`: the steps that ran before and the step replayed\n(`flows` is then empty: the step's flow is in `macro_replay`); null\notherwise."
+          },
           "notes": {
             "description": "What the edits did that the flow should say (a body decoded to be\nedited and sent uncompressed, a field added).",
             "items": {
@@ -387,7 +418,7 @@ expression: pretty(schema)
             "type": "array"
           },
           "parent": {
-            "description": "The replayed flow (what `flow` resolved to).",
+            "description": "The replayed flow (what `flow` resolved to); 0 with `--macro`, which\nreplays a macro step and no flow.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -450,6 +481,97 @@ expression: pretty(schema)
           "flows",
           "session",
           "text"
+        ],
+        "type": "object"
+      },
+      "MacroReplay": {
+        "description": "What `--macro NAME --step N` ran: the preparatory steps and the step\nitself (bn-wyh7). Names, statuses and lengths; never a value of a\nvariable, a cookie, a token or a secret.",
+        "properties": {
+          "job": {
+            "description": "The job: kind `replay-macro`, settings `{macro, step, session}`; null\nwith `--dry-run`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "The macro.",
+            "type": "string"
+          },
+          "preparatory": {
+            "description": "The preparatory steps `1..step`, in order: each ran fresh (with\n`--dry-run`: would run, outcome `planned`).",
+            "items": {
+              "$ref": "#/$defs/StepRun"
+            },
+            "type": "array"
+          },
+          "replaced": {
+            "description": "The substitutions of the step (their locations) that an edit of this\ncall replaced: the edit wins for the location it names.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "replayed": {
+            "$ref": "#/$defs/StepRun",
+            "description": "The step itself after the edits (with `--dry-run`: outcome\n`planned`)."
+          },
+          "state_changing": {
+            "description": "The steps among `1..=step` that change state on the target.",
+            "items": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "step": {
+            "description": "The step replayed, from 1.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "steps_in_macro": {
+            "description": "Steps in the macro.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "units": {
+            "description": "Units the call spent (with `--dry-run`: needs): one per step sent, so\n`step`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "units_left": {
+            "description": "Units of the pass's `requests` ceiling left; null when not metered.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "variables": {
+            "description": "The variables the preparatory steps bound, names and lengths.",
+            "items": {
+              "$ref": "#/$defs/VariableSet"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "step",
+          "steps_in_macro",
+          "state_changing",
+          "units",
+          "preparatory",
+          "replayed",
+          "replaced",
+          "variables"
         ],
         "type": "object"
       },
@@ -665,6 +787,138 @@ expression: pretty(schema)
         },
         "required": [
           "source"
+        ],
+        "type": "object"
+      },
+      "StepRun": {
+        "description": "One step of a run.",
+        "properties": {
+          "class": {
+            "description": "The response class: `2xx`, `3xx`, `4xx`, `5xx`, `1xx`, or `blocked`\n(a challenge); null without a response.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "compute": {
+            "description": "The compute command, or null.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "csrf_refreshed": {
+            "default": [],
+            "description": "Names of the CSRF tokens the session's tracking replaced in this\nstep's request (names only; empty when none).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "flow": {
+            "description": "The flow recorded for it; null when nothing was sent or capture is\noff.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "method": {
+            "description": "The method.",
+            "type": "string"
+          },
+          "outcome": {
+            "description": "`complete` (sent and answered), `unknown` (written, no complete\nanswer), `stopped` (a stop cut it), `refused` (not sent: a refusal or\na failure before sending), `failed` (sent, then its extraction or\ncheck failed), `planned` (`--dry-run`) or `not-run` (after the step\nthat ended the run, or past `--until`).",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why it did not complete, as a reason word; null otherwise.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "references": {
+            "description": "The references it used, by name, each once (`{{csrf}}`,\n`{{secret:alice.password}}`).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "set": {
+            "description": "The variables it set, in order.",
+            "items": {
+              "$ref": "#/$defs/VariableSet"
+            },
+            "type": "array"
+          },
+          "state_changing": {
+            "description": "The step changes state on the target.",
+            "type": "boolean"
+          },
+          "status": {
+            "description": "The response status; null without one.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "step": {
+            "description": "The step, from 1.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "url": {
+            "description": "The URL as written in the file, references by name. Text from a\nfile: escaped before it reaches a terminal.",
+            "type": "string"
+          },
+          "withheld": {
+            "default": [],
+            "description": "Header names the session's origin rule kept off this step's request\n(names only; empty when none).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "step",
+          "method",
+          "url",
+          "state_changing",
+          "outcome",
+          "set",
+          "references"
+        ],
+        "type": "object"
+      },
+      "VariableSet": {
+        "description": "A variable a step set: its name and the length of its value. Never the\nvalue.",
+        "properties": {
+          "by": {
+            "description": "`extract` (an extract rule of this step) or `compute` (this step's\ncompute command).",
+            "type": "string"
+          },
+          "len": {
+            "description": "Bytes in its value.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "description": "The variable.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "len",
+          "by"
         ],
         "type": "object"
       },

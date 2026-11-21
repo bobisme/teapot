@@ -30,6 +30,8 @@ pub mod flows_annotate;
 pub mod flows_diff;
 pub mod flows_import;
 pub mod flows_replay;
+// bn-wyh7: flows replay --macro NAME --step N.
+pub mod flows_replay_macro;
 pub mod flows_values;
 pub mod hosts;
 pub mod intercept;

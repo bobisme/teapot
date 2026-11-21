@@ -56,7 +56,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::registry::{ArgHint, Command, CommandError, CommandSpec, Example, ValueHint};
+use crate::registry::{
+    ArgHint, Command, CommandError, CommandSpec, Destructive, Example, ValueHint,
+};
 
 /// The dotted name of `flows replay`.
 pub const NAME: &str = "flows.replay";
@@ -79,8 +81,18 @@ const fn one() -> u32 {
 /// Arguments of `teapot flows replay`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct FlowsReplayArgs {
-    /// The flow to replay: an ID, `@last`, `@-n` or `@sel`.
-    pub flow: String,
+    /// The flow to replay: an ID, `@last`, `@-n` or `@sel`. Not with
+    /// `--macro` (the request is step N of the macro).
+    #[serde(default)]
+    pub flow: Option<String>,
+    /// Replay a step of this macro (its file name without `.toml`): the
+    /// steps before `--step` run fresh in the same job, their variables go
+    /// into the step, then the edits apply and it is sent. Needs `--step`.
+    #[serde(default, rename = "macro")]
+    pub macro_name: Option<String>,
+    /// With `--macro`: the step to replay, from 1.
+    #[serde(default)]
+    pub step: Option<u32>,
     /// An edit of the request, `LOCATION:PATH=VALUE` (`json:items[0].qty=-1`).
     /// Repeatable; the locations are listed in the description below.
     #[serde(default)]
@@ -212,13 +224,48 @@ pub struct ReplayPlan {
     pub units_left: Option<u64>,
 }
 
+/// What `--macro NAME --step N` ran: the preparatory steps and the step
+/// itself (bn-wyh7). Names, statuses and lengths; never a value of a
+/// variable, a cookie, a token or a secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MacroReplay {
+    /// The macro.
+    pub name: String,
+    /// The step replayed, from 1.
+    pub step: u32,
+    /// Steps in the macro.
+    pub steps_in_macro: u32,
+    /// The job: kind `replay-macro`, settings `{macro, step, session}`; null
+    /// with `--dry-run`.
+    pub job: Option<u64>,
+    /// The steps among `1..=step` that change state on the target.
+    pub state_changing: Vec<u32>,
+    /// Units the call spent (with `--dry-run`: needs): one per step sent, so
+    /// `step`.
+    pub units: u64,
+    /// Units of the pass's `requests` ceiling left; null when not metered.
+    pub units_left: Option<u64>,
+    /// The preparatory steps `1..step`, in order: each ran fresh (with
+    /// `--dry-run`: would run, outcome `planned`).
+    pub preparatory: Vec<crate::commands::macros_run::StepRun>,
+    /// The step itself after the edits (with `--dry-run`: outcome
+    /// `planned`).
+    pub replayed: crate::commands::macros_run::StepRun,
+    /// The substitutions of the step (their locations) that an edit of this
+    /// call replaced: the edit wins for the location it names.
+    pub replaced: Vec<String>,
+    /// The variables the preparatory steps bound, names and lengths.
+    pub variables: Vec<crate::commands::macros_run::VariableSet>,
+}
+
 /// `flows replay`: the replay of a flow (plan 7.3), or with `--dry-run` what
 /// it would send.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct FlowReplayed {
     /// The new flow's ID; null with `--dry-run` or when capture is off.
     pub id: Option<u64>,
-    /// The replayed flow (what `flow` resolved to).
+    /// The replayed flow (what `flow` resolved to); 0 with `--macro`, which
+    /// replays a macro step and no flow.
     pub parent: u64,
     /// The response status of the new flow; null without one.
     pub status: Option<u16>,
@@ -252,6 +299,11 @@ pub struct FlowReplayed {
     pub withheld: Option<super::sessions::WithheldHeaders>,
     /// What CSRF tracking did (bn-1143); null when nothing.
     pub csrf: Option<super::sessions::CsrfUsed>,
+    /// With `--macro`: the steps that ran before and the step replayed
+    /// (`flows` is then empty: the step's flow is in `macro_replay`); null
+    /// otherwise.
+    #[serde(default)]
+    pub macro_replay: Option<MacroReplay>,
     /// The result as text for people: one `ID  status  length  time` line
     /// per flow, or the dry run. May hold captured bytes; the CLI escapes it.
     pub text: String,
@@ -314,13 +366,35 @@ impl Command for FlowsReplay {
              where the choice came from (`session.source`: flag, default, none), and \
              the names of headers the session's origin rule kept off (`withheld`; \
              never a value). A paused session exits 4 (session-paused), an unknown \
-             one exits 1 (no-such-session). Needs a running engine.",
+             one exits 1 (no-such-session). With --macro, the session is the one \
+             that sends the steps; a macro may name only that session's secrets. \
+             --macro NAME --step N replays step N of a macro instead of a flow \
+             (no FLOW): steps 1 to N-1 run fresh in one job of kind replay-macro \
+             through the session sender, their variables go into step N, then \
+             --set, --header and --body apply to that request (an edit wins over \
+             the macro's substitution for the location it names, and the result \
+             lists the substitutions an edit replaced), and it is sent as the \
+             same session. One unit per step sent, N for the call; --dry-run \
+             lists the steps, which change state and the units, and sends \
+             nothing. An earlier step that fails (extract-missing, outcome-unknown, \
+             blocked, a refusal) stops the call before step N is sent. A \
+             {{secret:...}} or {{session.header...}} of step N goes only to the \
+             session's origins (session-origin otherwise), an edit cannot move \
+             the step to another scheme, host or port, and a macro may name only \
+             the session it runs as. The steps are real actions: with --macro \
+             the call is level 2 (off a terminal it needs --yes), --dry-run level \
+             1. --as-sent, --raw-file, --request, --times and --follow do not \
+             apply to a macro step. The result names the steps and the variables \
+             set (names and lengths), never a value. Needs a running engine.",
         )
         .mutating()
         .sends()
+        .destructive(Destructive::Confirm)
         .args(&[
             ArgHint::positional("flow").value_name("FLOW"),
             ArgHint::flag("session").value_name("NAME|anon|none"),
+            ArgHint::flag("macro").value_name("NAME"),
+            ArgHint::flag("step").value_name("N"),
             ArgHint::flag("set").value_name("LOCATION:PATH=VALUE"),
             ArgHint::flag("header").value_name("'NAME: VALUE'"),
             ArgHint::flag("body").value_name("TEXT|@FILE|-"),
@@ -367,6 +441,14 @@ impl Command for FlowsReplay {
                 "See what it would send and cost first",
                 "teapot flows replay 412 --set json:items[0].qty=-1 --dry-run",
             ),
+            Example::new(
+                "Step 3 of a macro with a tampered value, steps 1 and 2 run fresh",
+                "teapot flows replay --macro checkout --step 3 --set json:qty=-1 --yes",
+            ),
+            Example::new(
+                "What that would run and cost",
+                "teapot flows replay --macro checkout --step 3 --set json:qty=-1 --dry-run",
+            ),
         ])
         .workflow(&[
             Example::new(
@@ -386,6 +468,17 @@ impl Command for FlowsReplay {
             ),
             Example::new("See what changed", "teapot flows diff 412 431"),
         ]);
+
+    /// A macro step is a real action and the steps before it run again: level
+    /// 2 (as `macros run`), unless it is a dry run. A flow replay keeps its
+    /// level.
+    fn destructive(args: &FlowsReplayArgs) -> Destructive {
+        if args.macro_name.is_some() && !args.dry_run {
+            Destructive::Confirm
+        } else {
+            Destructive::Reversible
+        }
+    }
 }
 
 /// Reads the caller's files and standard input for an engine (module docs).

@@ -690,6 +690,10 @@ pub const TOPICS: &[Topic] = &[
                 "teapot macros verify checkout --session alice --yes",
             ),
             // bn-wyh7: flows replay --macro NAME --step N.
+            step(
+                "Test one step with a tampered value: the steps before it run fresh, then the edited step is sent (nothing is sent with --dry-run)",
+                "teapot flows replay --macro checkout --step 3 --set json:qty=-1 --dry-run",
+            ),
         ],
     },
     Topic {
