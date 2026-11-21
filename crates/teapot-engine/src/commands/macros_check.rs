@@ -17,8 +17,8 @@
 //! A macro file does not record which flows its steps came from, and this
 //! module invents no second storage for responses: the flows are the ids
 //! `--flows` names, one per step in step order (the ids `macros create
-//! --from` takes). The seam where a recorded list of ids would be read is
-//! [`recorded_flow_ids`].
+//! --from` takes, and the ones `macros stop|create` print in their `Next:`
+//! line).
 //!
 //! # What it reports
 //!
@@ -63,15 +63,8 @@ use super::macros::{esc, load_macro};
 use super::projects::{ProjectCtx, existing};
 use crate::engine::EngineCtx;
 
-/// The macro file's recorded flow ids.
-///
-/// bn-1752: recorded flow ids. `teapot_core::macros` has no field for the
-/// flows a step came from, so none can be read here; `--flows` is the only
-/// source. When `macros create` records them in the file, return them here
-/// and `--flows` becomes an override.
-const fn recorded_flow_ids(_mac: &Macro) -> Option<Vec<FlowId>> {
-    None
-}
+// The macro file keeps no flow ids (bn-1752): `macros stop|create` print them
+// in their `Next:` line, `macros check NAME --flows <id,...>`; `--flows` is the only source.
 
 fn count(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
@@ -721,10 +714,7 @@ fn check(
     let name = args.name.as_str();
     let (_, loaded) = load_macro(ctx, name)?;
     let mac = &loaded.mac;
-    let mut ids = parse_flows(args)?;
-    if ids.is_empty() {
-        ids = recorded_flow_ids(mac).unwrap_or_default();
-    }
+    let ids = parse_flows(args)?;
     if !ids.is_empty() && ids.len() != mac.steps.len() {
         return Err(CommandError::usage(
             reasons::FLOWS_MISMATCH,

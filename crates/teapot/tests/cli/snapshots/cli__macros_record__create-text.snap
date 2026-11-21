@@ -1,0 +1,28 @@
+---
+source: crates/teapot/tests/cli/macros_record.rs
+expression: text
+---
+compute_needed  -
+cookies         -
+cut             -
+cut_left_out    0
+discarded       false
+dropped         (count=1, flows=(2), reason=static); (count=1, flows=(4), reason=telemetry)
+dry_run         false
+file            <project>/.teapot/macros/checkout.toml
+flows           5
+name            checkout
+origins_set     -
+replaced        false
+rules           nonce: step 1 css_selector -> step 2 form nonce; cart: step 2 json_pointer -> step 3 json $.cart
+secrets         -
+session         -
+state_changing  2; 3
+unexplained     -
+was_verified    false
+written         true
+step  flow  method  url                                 state_changing  extracts                                   substitutes
+1     1     GET     https://shop.example.test/checkout  -               nonce <- css_selector input[name="nonce"]  -
+2     3     POST    https://shop.example.test/cart      changes-state   cart <- json_pointer /cart                 form:nonce = {{nonce}}
+3     5     POST    https://shop.example.test/confirm   changes-state   -                                          json:cart = {{cart}}
+Next: teapot macros check checkout --flows 1,3,5 --project <project>

@@ -1,0 +1,53 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Start recording a macro from the browser's requests
+
+Usage: teapot macros record [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  The macro to write at `macros stop`: its file name without `.toml`.
+
+Options:
+      --keep-literals      Write values that look like no credential as they are (see the help).
+      --session <SESSION>  The session whose secrets hold the recording's credentials (used by
+                           `macros stop` unless it names another).
+  -h, --help               Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Marks the running engine as recording the macro NAME: do the steps of the action in the browser, then run `teapot macros stop`, which turns the requests made since the mark into the macro file. One recording at a time: a second `record` exits 1 and names the one running. Only the browser's own traffic through the proxy listener is taken (never replays, scripts or jobs), at most 1,000 flows and for one hour after the mark; later flows are left out and `stop` says the recording was cut. The recording lives in the engine: `proxy status --json` shows it as `health.macro_recording`, and it is lost when the engine stops. --session names the session whose secrets will hold the credentials the requests carry (see `macros stop`). Needs a running engine.
+
+Examples:
+  # Start recording a checkout
+  teapot macros record checkout
+
+  # Keep its credentials in a session
+  teapot macros record checkout --session alice --json
+
+Agent workflow:
+  # Start
+  teapot macros record checkout --session alice --json
+  {"recording":{"name":"checkout","started_at":"...","after_flow":412,"session":"alice","keep_literals":false,"max_flows":1000,"time_limit_secs":3600,"exists":false},"advice":[...]}
+
+  # Do the steps in the browser, then
+  teapot macros stop
+
+Changes state; needs a running engine.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

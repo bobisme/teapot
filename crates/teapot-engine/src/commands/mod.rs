@@ -229,6 +229,7 @@ pub const OFFLINE: &[Register<Offline>] = &[
     Registry::register::<teapot_api::commands::macros::MacrosShow>,
     Registry::register::<teapot_api::commands::macros::MacrosRemove>,
     // bn-1752: macros create --from.
+    Registry::register::<teapot_api::commands::macros_record::MacrosCreate>,
     // bn-211n: macros check.
     Registry::register::<teapot_api::commands::macros_check::MacrosCheck>,
     // bn-3v8u: macros run (needs an engine: no line).
@@ -381,6 +382,9 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     Registry::register::<teapot_api::commands::macros::MacrosShow>,
     Registry::register::<teapot_api::commands::macros::MacrosRemove>,
     // bn-1752: macros record|stop|create.
+    Registry::register::<teapot_api::commands::macros_record::MacrosRecord>,
+    Registry::register::<teapot_api::commands::macros_record::MacrosStop>,
+    Registry::register::<teapot_api::commands::macros_record::MacrosCreate>,
     // bn-211n: macros check.
     Registry::register::<teapot_api::commands::macros_check::MacrosCheck>,
     // bn-3v8u: macros run.

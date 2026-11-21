@@ -1,0 +1,65 @@
+---
+source: crates/teapot/tests/cli/macros_record.rs
+expression: first
+---
+# teapot macro (plan 9.8). Credential values are never written here: they live in project.db
+# (session_secrets) and are referred to as {{secret:<session>.<name>}}. Unknown keys are refused.
+
+format = 1
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "https://shop.example.test/checkout"
+headers = [[
+    "sec-fetch-dest",
+    "document",
+]]
+
+[[steps.extract]]
+name = "nonce"
+from = "css_selector"
+expr = 'input[name="nonce"]'
+
+[[steps]]
+state_changing = true
+
+[steps.request]
+method = "POST"
+url = "https://shop.example.test/cart"
+headers = [[
+    "content-type",
+    "application/x-www-form-urlencoded",
+]]
+
+[steps.request.body]
+text = "nonce={{nonce}}&item=teapot"
+
+[[steps.extract]]
+name = "cart"
+from = "json_pointer"
+expr = "/cart"
+
+[[steps.substitute]]
+at = "form:nonce"
+value = "{{nonce}}"
+
+[[steps]]
+state_changing = true
+
+[steps.request]
+method = "POST"
+url = "https://shop.example.test/confirm"
+headers = [[
+    "content-type",
+    "application/json",
+]]
+
+[steps.request.body]
+text = '{"cart":"{{cart}}","qty":2}'
+
+[[steps.substitute]]
+at = "json:cart"
+value = "{{cart}}"

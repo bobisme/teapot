@@ -649,7 +649,18 @@ pub const TOPICS: &[Topic] = &[
                 "teapot flows list 'host:app.example.test'",
             ),
             // bn-1752: macros record|stop|create.
-
+            step(
+                "Start recording, keeping credentials in a session",
+                "teapot macros record checkout --session alice",
+            ),
+            step(
+                "Do the action in the browser, then write the macro",
+                "teapot macros stop",
+            ),
+            step(
+                "Or write one from flows already captured",
+                "teapot macros create checkout --from 401,405,412 --session alice --dry-run",
+            ),
             // bn-211n: macros check.
             step(
                 "Check a macro against its recorded flows: what no response explains, what is broken; nothing is sent (exit 3 when anything is)",

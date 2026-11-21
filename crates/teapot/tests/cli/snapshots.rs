@@ -461,6 +461,15 @@ const STRUCTURAL_ONLY: &[(&str, &str)] = &[
         "sessions.check",
         "needs a running engine and a target answering as a session and as anon; sessions_check.rs checks its real output against this schema",
     ),
+    // bn-1752: macros record|stop (macros create is run below).
+    (
+        "macros.record",
+        "needs a running engine; macros_record.rs records against one and reads its JSON",
+    ),
+    (
+        "macros.stop",
+        "needs a running engine and a recording; macros_record.rs stops one and reads its JSON, the same shape `macros create` is checked with here",
+    ),
 ];
 
 impl Validated {
@@ -796,6 +805,13 @@ fn real_output_validates_against_the_published_schema() {
     // Off a terminal without --yes: exit 1 and nothing shown.
     seen.case(&lab, &["params", "list", "--values"], &[1]);
     seen.case(&lab, &["params", "list", "--limit", "0"], &[1]);
+    // bn-1752: macros create (record and stop need an engine).
+    seen.case(
+        &lab,
+        &["macros", "create", "snap", "--from", "1,2", "--dry-run"],
+        &[0],
+    );
+    seen.case(&lab, &["macros", "create", "snap", "--from", "999"], &[1]);
 
     // M4 (notes/m4-layout.md): each bone adds its lines under its own slot.
     // bn-4rt6: sessions create|list|show|set|use|remove.
@@ -1144,6 +1160,15 @@ const NOT_RUN: &[(&str, &str)] = &[
         "sessions.check",
         "needs a running engine and a target answering as a session and as anon (sessions_check.rs runs it against one)",
     ),
+    // bn-1752: macros record|stop.
+    (
+        "macros.record",
+        "needs a running engine (macros_record.rs records against one)",
+    ),
+    (
+        "macros.stop",
+        "needs a running engine and a recording (macros_record.rs stops one)",
+    ),
 ];
 
 /// Examples that exit with something other than 0 in a scratch project, and
@@ -1275,6 +1300,12 @@ const EXAMPLE_EXITS: &[(&str, i32)] = &[
     ("teapot macros show checkout --json", 1),
     ("teapot macros remove checkout --dry-run", 1),
     ("teapot macros remove checkout --yes", 1),
+    // bn-1752: macros create (the scratch project has no flow 401).
+    ("teapot macros create checkout --from 401,405,412", 1),
+    (
+        "teapot macros create checkout --from 401,405,412 --dry-run --json",
+        1,
+    ),
     // bn-211n: macros check (the scratch project has no macro `checkout`).
     ("teapot macros check checkout --no-responses", 1),
     ("teapot macros check checkout --flows 401,405,412", 1),
@@ -1544,6 +1575,10 @@ const SHOWS_CAPTURED: &[&str] = &[
     // bn-17hn: sessions capture (field, cookie and header names and the
     // path shape come from the captured login).
     "sessions.capture",
+    // bn-1752: macros stop|create (URLs, header and parameter names come
+    // from captured flows).
+    "macros.stop",
+    "macros.create",
 ];
 
 /// Every other command, and why it prints no captured bytes. A new command is
@@ -1731,6 +1766,11 @@ const NO_CAPTURED: &[(&str, &str)] = &[
         "sessions.check",
         "statuses, flow ids and rule text; a literal in a proposed rule is taken from the target only when it is printable ASCII letters, digits, space and `/._~-,.!?'` (teapot_core::session::logged_out), and the text formatter escapes any string",
     ),
+    // bn-1752: macros record.
+    (
+        "macros.record",
+        "the macro and session names the caller typed, a time and a flow ID",
+    ),
 ];
 
 #[test]
@@ -1870,6 +1910,16 @@ const ESCAPE_TESTED_IN: &[(&str, &str)] = &[
     (
         "sessions.capture",
         "sessions_capture.rs: captured_field_names_are_escaped_in_text_and_intact_in_json",
+    ),
+    // bn-1752: macros stop|create (stop prints what create prints, from a
+    // recording; it needs an engine).
+    (
+        "macros.stop",
+        "macros_record.rs: hostile_bytes_in_a_flow_are_escaped_in_text_and_intact_in_json",
+    ),
+    (
+        "macros.create",
+        "macros_record.rs: hostile_bytes_in_a_flow_are_escaped_in_text_and_intact_in_json",
     ),
 ];
 

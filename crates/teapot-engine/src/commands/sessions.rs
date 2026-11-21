@@ -80,6 +80,7 @@ use super::Offline;
 use super::projects::{ProjectCtx, existing};
 use crate::clock::{SharedClock, SystemClock};
 use crate::engine::EngineCtx;
+use crate::macros::record::{NewCookie, NewSecret};
 
 /// What `cookies-only` and the origin-bound sending are called in results.
 const COOKIES_ONLY: &str = "cookies-only";
@@ -92,7 +93,11 @@ const NONE_WORD: &str = "none";
 
 /// A context that can write sessions: through the engine's store writer, or
 /// directly under the engine lock.
-pub(super) trait SessionHost: ProjectCtx {
+///
+/// `macros stop|create` (bn-1752) write the sessions they fill (cookies,
+/// origins, secrets) through this same path, and call
+/// [`SessionHost::changed`] after.
+pub(crate) trait SessionHost: ProjectCtx {
     /// "Now", for the times a session carries.
     fn clock(&self) -> SharedClock {
         SystemClock::shared()
@@ -109,6 +114,67 @@ pub(super) trait SessionHost: ProjectCtx {
     fn changed(&self, _session: Option<&SessionName>) {
         // Offline there is no engine holding a copy: nothing to tell.
     }
+
+    /// Puts what a recorded macro needs into session `fill.name` (bn-1752):
+    /// its origins when it has none, cookies into its jar, new secrets. One
+    /// [`SessionHost::write`], then [`SessionHost::changed`] for it; nothing
+    /// when there is nothing to put.
+    ///
+    /// # Errors
+    ///
+    /// The write's, or no such session, or a cookie the jar refuses.
+    fn fill(&self, fill: SessionFill) -> Result<(), CommandError> {
+        if fill.origins.is_empty() && fill.cookies.is_empty() && fill.secrets.is_empty() {
+            return Ok(());
+        }
+        let name = fill.name.clone();
+        self.write(move |conn| fill_session(conn, &fill))??;
+        self.changed(Some(&name));
+        Ok(())
+    }
+}
+
+/// What `macros stop|create` put into a session ([`SessionHost::fill`]).
+pub(crate) struct SessionFill {
+    /// The session.
+    pub name: SessionName,
+    /// Set when the session has no origin.
+    pub origins: Vec<OriginPattern>,
+    /// Put into the jar.
+    pub cookies: Vec<NewCookie>,
+    /// Stored as secrets.
+    pub secrets: Vec<NewSecret>,
+    /// "Now" (engine clock).
+    pub now: OffsetDateTime,
+}
+
+fn fill_session(conn: &mut Connection, fill: &SessionFill) -> Result<(), CommandError> {
+    if !fill.origins.is_empty() || !fill.cookies.is_empty() {
+        let mut session = store::load(conn, &fill.name)
+            .map_err(|e| store_error(&e))?
+            .ok_or_else(|| no_such_session(fill.name.as_str()))?;
+        if !fill.origins.is_empty() && session.origins().is_empty() {
+            session
+                .set_origins(fill.origins.clone())
+                .map_err(|e| session_error(&e))?;
+        }
+        for cookie in &fill.cookies {
+            cookie.store_in(&mut session.jar, fill.now).map_err(|why| {
+                bad_cookie(&format!(
+                    "the session's jar does not take the cookie {}: {why}",
+                    cookie.name.escape_default()
+                ))
+            })?;
+        }
+        session.updated_at = fill.now;
+        store::save(conn, &session).map_err(|e| store_error(&e))?;
+    }
+    for secret in &fill.secrets {
+        let name = SecretName::new(&secret.name).map_err(|e| session_error(&e))?;
+        store::set_secret(conn, &fill.name, &name, &secret.value, fill.now)
+            .map_err(|e| store_error(&e))?;
+    }
+    Ok(())
 }
 
 impl SessionHost for Offline {

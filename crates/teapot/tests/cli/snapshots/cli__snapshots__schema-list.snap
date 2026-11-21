@@ -806,6 +806,30 @@ expression: pretty(&listing)
       "summary": "Delete a macro file"
     },
     {
+      "command": "macros record",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "macros.record",
+      "streaming": false,
+      "summary": "Start recording a macro from the browser's requests"
+    },
+    {
+      "command": "macros stop",
+      "destructive": 2,
+      "effect": "mutating",
+      "name": "macros.stop",
+      "streaming": false,
+      "summary": "Stop recording and write the macro"
+    },
+    {
+      "command": "macros create",
+      "destructive": 2,
+      "effect": "mutating",
+      "name": "macros.create",
+      "streaming": false,
+      "summary": "Write a macro from captured flows"
+    },
+    {
       "command": "macros check",
       "destructive": 1,
       "effect": "read-only",
