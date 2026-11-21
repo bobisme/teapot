@@ -7,12 +7,35 @@
 
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::sync::OnceLock;
 
 use serde_json::Value;
 
+/// The binary with its own data, state, runtime, config and cache
+/// directories: never the user's. With the real ones a test without
+/// `--project` finds the user's default project, and an engine running for it
+/// gets the test's commands (bn-3kop).
+fn binary() -> Command {
+    static HOME: OnceLock<tempfile::TempDir> = OnceLock::new();
+    let home = HOME
+        .get_or_init(|| tempfile::tempdir().expect("temp dir"))
+        .path();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_teapot"));
+    for (name, dir) in [
+        ("XDG_DATA_HOME", "data"),
+        ("XDG_STATE_HOME", "state"),
+        ("XDG_RUNTIME_DIR", "run"),
+        ("XDG_CONFIG_HOME", "config"),
+        ("XDG_CACHE_HOME", "cache"),
+    ] {
+        command.env(name, home.join(dir));
+    }
+    command
+}
+
 /// Runs the binary off a terminal with a clean output environment.
 pub fn teapot(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_teapot"))
+    binary()
         .args(args)
         .env_remove("TEAPOT_FORMAT")
         .env_remove("FORMAT")
@@ -254,7 +277,7 @@ fn json_errors_go_to_stderr_and_stdout_stays_empty() {
 
 #[test]
 fn format_env_var_and_fields() {
-    let out = Command::new(env!("CARGO_BIN_EXE_teapot"))
+    let out = binary()
         .args(["debug", "echo", "a"])
         .env("TEAPOT_FORMAT", "json")
         .env_remove("FORMAT")
@@ -264,7 +287,7 @@ fn format_env_var_and_fields() {
     let v: Value = serde_json::from_slice(&out.stdout).expect("TEAPOT_FORMAT=json gives JSON");
     assert_eq!(v["echoes"][0]["text"], "a");
     // A bare FORMAT (the conventions' name) is not read.
-    let out = Command::new(env!("CARGO_BIN_EXE_teapot"))
+    let out = binary()
         .args(["debug", "echo", "a"])
         .env("FORMAT", "json")
         .env_remove("TEAPOT_FORMAT")
