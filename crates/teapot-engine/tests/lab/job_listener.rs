@@ -77,6 +77,8 @@ const OFFPASS: &str = "offpass.example.test";
 const THIRD: &str = "third.example.net";
 const ACCOUNTS: &str = "accounts.google.com";
 const ANDROID: &str = "android.clients.google.com";
+/// Chromium's autofill server (bn-1cnz).
+const AUTOFILL: &str = "content-autofill.googleapis.com";
 const APP_IP: &str = "192.0.2.10";
 const REDIR_IP: &str = "192.0.2.30";
 const OFFPASS_IP: &str = "203.0.113.7";
@@ -117,7 +119,7 @@ fn scope(entries: &[&str]) -> Scope {
 /// The app, the redirector, the off-pass host and the Google hosts are in
 /// scope; the third party is not.
 fn default_scope() -> Scope {
-    scope(&[APP, REDIR, OFFPASS, ACCOUNTS, ANDROID, BIG])
+    scope(&[APP, REDIR, OFFPASS, ACCOUNTS, ANDROID, AUTOFILL, BIG])
 }
 
 // ---- the world ------------------------------------------------------------------
@@ -152,6 +154,7 @@ fn world() -> (VirtualNet, ScriptedResolver) {
         .script(THIRD, [Step::answer([ip(THIRD_IP)])])
         .script(ACCOUNTS, [Step::answer([ip(GOOGLE_IP)])])
         .script(ANDROID, [Step::answer([ip(GOOGLE_IP)])])
+        .script(AUTOFILL, [Step::answer([ip(GOOGLE_IP)])])
         .script(BIG, [Step::answer([ip(BIG_IP)])]);
     (net, resolver)
 }
@@ -1091,6 +1094,46 @@ fn a_plain_request_to_an_own_traffic_host_is_refused_even_on_the_pass() {
     assert_eq!(outcome.counters.refused, 0);
     assert_eq!(ran.flows.len(), 1);
     assert!(ran.flows[0].has_tag("browser-own"), "{:?}", ran.flows[0]);
+}
+
+/// bn-1cnz: Chromium's autofill server, seen 26 times in a real crawl of
+/// the testbed SPA as `out-of-scope`, is the browser's own traffic: refused
+/// at the CONNECT and as a plain request though scope and the pass list it,
+/// counted apart, never dialled, not in the job's refused list.
+#[test]
+fn chromiums_autofill_server_is_own_traffic_even_on_the_pass() {
+    let ran = run(
+        5,
+        default_scope(),
+        JobLimits::default(),
+        |cx, ctl| async move {
+            let (job, listener) = ctl.start(&cx, 3, None).await;
+            let tunnel = exchange(ctl.job_client(), connect(&format!("{AUTOFILL}:443"))).await;
+            let plain = exchange(
+                ctl.job_client(),
+                get(&format!("http://{AUTOFILL}/v1/pages:get")),
+            )
+            .await;
+            let outcome = job.finish(json!({}));
+            listener.closed(&cx).await;
+            (tunnel, plain, outcome)
+        },
+    );
+    let (tunnel, plain, outcome) = &ran.out;
+    for reply in [tunnel, plain] {
+        assert_eq!(refused_code(reply).as_deref(), Some("browser-own-traffic"));
+        assert!(!reply.contains("200 Connection Established"), "{reply}");
+    }
+    ran.net.assert_untouched(sock(GOOGLE_IP, 443));
+    ran.net.assert_untouched(sock(GOOGLE_IP, 80));
+    assert_eq!(outcome.counters.own_traffic_refused, 2);
+    assert_eq!(outcome.counters.refused, 0, "not the job's refusals");
+    assert_eq!(outcome.counters.sent, 0);
+    assert!(
+        ran.flows.iter().all(|f| f.has_tag("browser-own")),
+        "{:#?}",
+        ran.flows
+    );
 }
 
 // ---- budgets ------------------------------------------------------------------------

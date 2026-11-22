@@ -53,7 +53,10 @@ pub const BACKGROUND: &[&str] = &[
 /// policy: no UDP around the proxy), and (bn-2bfz, measured with Chrome for
 /// Testing 147 and Chromium 139) the preconnect to the default search engine (`CONNECT www.google.com:443` at
 /// every launch) and the network time query (`GET
-/// http://clients2.google.com/time/1/current` at every launch).
+/// http://clients2.google.com/time/1/current` at every launch), and
+/// (bn-1cnz, seen in bn-11yf's crawl of the testbed SPA with Playwright's
+/// Chromium 1217: 26 `CONNECT content-autofill.googleapis.com:443`) the
+/// autofill server's form-filling hints.
 pub const DISABLED_FEATURES: &[&str] = &[
     "DnsOverHttps",
     "OptimizationHints",
@@ -62,6 +65,7 @@ pub const DISABLED_FEATURES: &[&str] = &[
     "WebRtcHideLocalIpsWithMdns",
     "PreconnectToSearch",
     "NetworkTimeServiceQuerying",
+    "AutofillServerCommunication",
 ];
 
 /// The WebRTC policy that keeps UDP off the network unless proxied.
@@ -220,7 +224,7 @@ mod tests {
                 "--metrics-recording-only",
                 "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
                 "--disable-quic",
-                "--disable-features=DnsOverHttps,OptimizationHints,MediaRouter,Translate,WebRtcHideLocalIpsWithMdns,PreconnectToSearch,NetworkTimeServiceQuerying",
+                "--disable-features=DnsOverHttps,OptimizationHints,MediaRouter,Translate,WebRtcHideLocalIpsWithMdns,PreconnectToSearch,NetworkTimeServiceQuerying,AutofillServerCommunication",
                 "https://example.com/",
             ]
         );
@@ -233,7 +237,7 @@ mod tests {
     fn browser_args_disable_features_is_merged_into_the_one_switch() {
         let extra = vec![
             "--lang=de".to_owned(),
-            "--disable-features=AutofillServerCommunication,Translate".to_owned(),
+            "--disable-features=MediaRouter,Translate".to_owned(),
             "--disable-features=InterestFeedContentSuggestions".to_owned(),
         ];
         let args = chromium_args(&input(&extra, false)).expect("args");

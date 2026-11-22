@@ -281,7 +281,7 @@ fn headless_browser_starts_an_engine_loads_through_it_and_leaves_nothing() {
         "--metrics-recording-only".to_owned(),
         "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1".to_owned(),
         "--disable-quic".to_owned(),
-        "--disable-features=DnsOverHttps,OptimizationHints,MediaRouter,Translate,WebRtcHideLocalIpsWithMdns,PreconnectToSearch,NetworkTimeServiceQuerying".to_owned(),
+        "--disable-features=DnsOverHttps,OptimizationHints,MediaRouter,Translate,WebRtcHideLocalIpsWithMdns,PreconnectToSearch,NetworkTimeServiceQuerying,AutofillServerCommunication".to_owned(),
         "--headless=new".to_owned(),
         "--disable-gpu".to_owned(),
         // The page is loaded over CDP, not from the command line (bn-3mn).
