@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 7fa0104acc2812b823df951d228f7068dc55a94871b1d560996b0c8347179f3b # shrinks to query = [], cookies = [], body = [("a", "")], kind = Xml, other = "�"
