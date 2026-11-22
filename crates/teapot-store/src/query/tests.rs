@@ -32,6 +32,8 @@ use crate::record::{
 };
 use crate::writer::{Writer, WriterConfig};
 
+mod shape;
+
 // ---------------------------------------------------------------------------
 // Store helpers.
 

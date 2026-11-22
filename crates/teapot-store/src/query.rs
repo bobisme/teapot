@@ -574,7 +574,19 @@ pub struct FlowReader {
     /// The scope `in:scope` is answered from (bn-1dh); none: nothing is in
     /// scope, as the evaluator's default context answers.
     scope: Option<Arc<Scope>>,
+    /// The odd rows of a `shape:` lookup ([`filter_sql::odd_rows`]) and the
+    /// database version they were read at (bn-2epn): reused by later calls
+    /// while no connection has changed the database.
+    odd: RefCell<Option<(DataVersion, filter_sql::OddRows)>>,
+    /// False only in tests: `shape:` compiled without the lookup, the
+    /// per-row reference form.
+    shape_lookup: bool,
 }
+
+/// What says that the database has not changed between two read
+/// transactions on one connection: `PRAGMA data_version` (changes when
+/// another connection commits) and this connection's own change count.
+type DataVersion = (i64, u64);
 
 impl FlowReader {
     /// Opens `dir` read-only (works with or without a running engine).
@@ -596,15 +608,50 @@ impl FlowReader {
             conn,
             blobs,
             scope: None,
+            odd: RefCell::new(None),
+            shape_lookup: true,
         }
     }
 
-    /// The filter compiled for this reader's scope.
-    fn compile(&self, filter: &Filter) -> CompiledFilter {
-        self.scope.as_ref().map_or_else(
-            || filter_sql::compile(filter),
-            |scope| filter_sql::compile_with_scope(filter, scope),
-        )
+    /// This reader with `shape:` read per row (the form before bn-2epn), the
+    /// reference the lookup is tested against.
+    #[cfg(test)]
+    pub(crate) const fn without_shape_lookup(mut self) -> Self {
+        self.shape_lookup = false;
+        self
+    }
+
+    /// The filter compiled for this reader's scope, its `shape:` nodes
+    /// looked up in `conn`'s open transaction, which the query then runs in
+    /// (`crate::filter_sql`, "Shapes through the host index").
+    fn compile(&self, conn: &Connection, filter: &Filter) -> Result<CompiledFilter, QueryError> {
+        let shapes = if self.shape_lookup {
+            filter_sql::look_up_shapes(conn, filter, |c| self.odd_rows(c))?
+        } else {
+            None
+        };
+        Ok(filter_sql::compile_looked_up(
+            filter,
+            self.scope.as_deref(),
+            shapes.as_ref(),
+        ))
+    }
+
+    /// The odd rows at the open transaction's snapshot: the kept ones when
+    /// the database is the one they were read from, else read again.
+    fn odd_rows(&self, conn: &Connection) -> rusqlite::Result<filter_sql::OddRows> {
+        let version: DataVersion = (
+            conn.query_row("PRAGMA data_version", [], |r| r.get(0))?,
+            conn.total_changes(),
+        );
+        if let Some((at, odd)) = self.odd.borrow().as_ref()
+            && *at == version
+        {
+            return Ok(odd.clone());
+        }
+        let odd = filter_sql::odd_rows(conn)?;
+        *self.odd.borrow_mut() = Some((version, odd.clone()));
+        Ok(odd)
     }
 
     /// Answers `in:scope` from `scope` in every later call (a snapshot: the
@@ -654,16 +701,16 @@ impl FlowReader {
             return Err(QueryError::BadOption("limit must be 1 to MAX_LIMIT"));
         }
         opts.scan.check()?;
-        let compiled = self.compile(filter);
         let mut page = Page {
             flows: Vec::new(),
             next: None,
             scan: ScanReport::default(),
         };
+        let tx = self.conn.unchecked_transaction()?;
+        let compiled = self.compile(&tx, filter)?;
         if compiled.matches_nothing() {
             return Ok(page);
         }
-        let tx = self.conn.unchecked_transaction()?;
         {
             let mut residual = Residual::new(
                 filter,
@@ -727,19 +774,19 @@ impl FlowReader {
     /// SQLite errors.
     pub fn count(&self, filter: &Filter, scan: ScanLimits) -> Result<Count, QueryError> {
         scan.check()?;
-        let compiled = self.compile(filter);
         let mut count = Count {
             matched: 0,
             at_most: 0,
             complete: true,
             scan: ScanReport::default(),
         };
+        let tx = self.conn.unchecked_transaction()?;
+        let compiled = self.compile(&tx, filter)?;
         if compiled.matches_nothing() {
             return Ok(count);
         }
         let with = compiled.with_clause();
         let params = compiled.params();
-        let tx = self.conn.unchecked_transaction()?;
         let (sure, candidates) = {
             let mut stmt = tx.prepare_cached(&count_sql(&compiled))?;
             let mut rows = bind(&mut stmt, params)?;
