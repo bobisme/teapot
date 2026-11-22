@@ -191,7 +191,17 @@ pub fn project(flows: Vec<Spec>) -> (tempfile::TempDir, std::path::PathBuf) {
 pub fn store_flows(flows: &[Flow]) -> (tempfile::TempDir, std::path::PathBuf) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = tmp.path().join("p");
-    let dir = ProjectDir::new(&root);
+    write_flows(&root, flows);
+    (tmp, root)
+}
+
+/// Writes `specs` into the project at `root` (no engine running on it).
+pub fn add_flows(root: &Path, specs: Vec<Spec>) {
+    write_flows(root, &specs.into_iter().map(flow).collect::<Vec<_>>());
+}
+
+fn write_flows(root: &Path, flows: &[Flow]) {
+    let dir = ProjectDir::new(root);
     let acquired = dir.acquire("test").expect("acquire");
     let writer = Writer::start(
         &dir,
@@ -216,7 +226,6 @@ pub fn store_flows(flows: &[Flow]) -> (tempfile::TempDir, std::path::PathBuf) {
     }
     writer.shutdown().expect("shutdown");
     drop(acquired);
-    (tmp, root)
 }
 
 /// Runs the binary on `root` with text output (stdout is a pipe).
@@ -669,6 +678,10 @@ fn a_refused_flow_is_marked_filterable_and_explained() {
     let v = json(&run(&root, &["flows", "list", "is:refused", "--json"]));
     assert_eq!(v["flows"].as_array().expect("rows").len(), 1, "{v}");
     assert_eq!(v["flows"][0]["id"], 2);
+    // A flow without an error is not refused (bn-2p5n: no NULL drops it).
+    let v = json(&run(&root, &["flows", "list", "not is:refused", "--json"]));
+    assert_eq!(v["flows"].as_array().expect("rows").len(), 1, "{v}");
+    assert_eq!(v["flows"][0]["id"], 1);
     let text = stdout(&run(&root, &["flows", "list", "is:refused"]));
     assert!(text.contains("browser-own-traffic"), "{text}");
     // `is:error` still finds it; a plain flow is not refused.

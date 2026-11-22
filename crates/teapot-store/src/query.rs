@@ -855,6 +855,28 @@ impl FlowReader {
         Ok(flow)
     }
 
+    /// bn-jo96: the lowest-id flow whose parent is `parent` and that has
+    /// `tag` (a job's resend of an unknown outcome: `retry:outcome-unknown`).
+    ///
+    /// # Errors
+    ///
+    /// SQLite errors.
+    pub fn child_tagged(&self, parent: FlowId, tag: &str) -> Result<Option<FlowId>, QueryError> {
+        let id = self
+            .conn
+            .prepare_cached(
+                "SELECT f.id FROM flows AS f \
+                 JOIN flow_tags AS t ON t.flow_id = f.id AND t.tag = ?2 \
+                 WHERE f.parent = ?1 ORDER BY f.id LIMIT 1",
+            )?
+            .query_row(
+                rusqlite::params![i64::try_from(parent.0).unwrap_or(i64::MAX), tag],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?;
+        Ok(id.and_then(|i| u64::try_from(i).ok()).map(FlowId))
+    }
+
     /// The body of one message of flow `id`, bounded, decoded on request.
     /// `None` when the flow or message does not exist or has no body section.
     /// A body still arriving is read up to the last commit, with completeness

@@ -63,6 +63,21 @@ impl Outcome {
     pub const fn is_complete(&self) -> bool {
         matches!(self, Self::Complete)
     }
+
+    /// The error stored on the flow. bn-jo96: when the sender may send the
+    /// request once more (`resend`: a job's `GET` or `HEAD` with
+    /// `SendOptions::retry_unknown_once`), an unknown outcome does not say
+    /// whether it was sent again; the retry's flow names this one as its
+    /// parent, and `flows show` prints the link.
+    #[must_use]
+    pub fn stored_error(&self, resend: bool) -> String {
+        match self {
+            Self::Unknown { reason } if resend => format!(
+                "the outcome is unknown: {reason}; the server may have acted on the request"
+            ),
+            other => other.to_string(),
+        }
+    }
 }
 
 /// One request written and its answer: a replay, or one redirect hop of it.

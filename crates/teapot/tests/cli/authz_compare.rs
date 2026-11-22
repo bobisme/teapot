@@ -179,19 +179,24 @@ impl World {
             teapot_store::sessions::save(&mut conn, &eve).expect("save");
         }
         world.write_pass();
-        let (exit, value) = world.json(&[
+        world.start();
+        let (exit, value) = world.json(&["scope", "add", "127.0.0.1"]);
+        assert_eq!(exit, 0, "{value:#}");
+        world
+    }
+
+    /// Starts the engine under the pass (again, after `proxy stop`).
+    pub fn start(&self) {
+        let (exit, value) = self.json(&[
             "proxy",
             "start",
             "--detach",
             "--listen",
             "127.0.0.1:0",
             "--pass",
-            &world.pass_path().to_string_lossy(),
+            &self.pass_path().to_string_lossy(),
         ]);
         assert_eq!(exit, 0, "{value:#}");
-        let (exit, value) = world.json(&["scope", "add", "127.0.0.1"]);
-        assert_eq!(exit, 0, "{value:#}");
-        world
     }
 
     pub fn root(&self) -> &Path {
