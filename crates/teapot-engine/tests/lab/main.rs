@@ -1,6 +1,8 @@
 //! Engine tests on the lab runtime (teapot-lab). One test binary, one module per
 //! bone, so each bone edits only its own file.
 
+// bn-1455: the bundled exposed-files check through a real scan.
+mod active_exposed;
 // bn-1yet: the bundled reflected-XSS check through a real scan.
 mod active_xss;
 mod allocator;
