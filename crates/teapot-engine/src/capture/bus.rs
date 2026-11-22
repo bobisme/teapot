@@ -246,6 +246,20 @@ pub enum EngineEvent {
         /// The new set's generation.
         generation: u64,
     },
+    // M5 (bn-89xq): the findings recorder publishes this one after a commit.
+    /// A finding was recorded (new, or a repeat that merged): the row id,
+    /// whether it is new, its severity, and the open findings by severity
+    /// now (the TUI header's count). Read `findings show` for the rest.
+    FindingRecorded {
+        /// The finding's row id.
+        id: i64,
+        /// True when this report made the row.
+        new: bool,
+        /// The severity the report carried.
+        severity: teapot_core::findings::Severity,
+        /// Open findings by severity after the write.
+        counts: crate::findings::FindingCounts,
+    },
     // bn-30oe (repeated failures) and bn-2o5i (changed since trusted) publish this one.
     /// A script was disabled until reload or re-trust.
     ScriptDisabled {

@@ -570,6 +570,29 @@ fn repro_verify_and_note_are_stored() {
     assert!(!set_verify(&conn, 999, "reproduced", at(3)).expect("none"));
 }
 
+#[test]
+fn confidence_is_only_ever_raised() {
+    let mut conn = conn();
+    let f = finding("xss.reflected", SHAPE, None, &[(1, EV)]);
+    let id = record(&mut conn, &report(&f, None, 0), &[])
+        .expect("record")
+        .id;
+    let stored = |db: &Connection| get(db, id).expect("get").expect("row").confidence;
+    assert_eq!(stored(&conn), Confidence::Firm);
+    assert!(!raise_confidence(&conn, id, Confidence::Tentative).expect("lower"));
+    assert!(!raise_confidence(&conn, id, Confidence::Firm).expect("same"));
+    assert_eq!(stored(&conn), Confidence::Firm);
+    assert!(raise_confidence(&conn, id, Confidence::Certain).expect("raise"));
+    assert_eq!(stored(&conn), Confidence::Certain);
+    assert!(!raise_confidence(&conn, id, Confidence::Firm).expect("lower again"));
+    assert!(!raise_confidence(&conn, 999, Confidence::Certain).expect("none"));
+    let row = get(&conn, id).expect("get").expect("row");
+    assert_eq!(
+        (row.severity, row.title.as_str()),
+        (Severity::High, "Reflected input")
+    );
+}
+
 // ---------------------------------------------------------------------------
 // `has:finding` through the writer and a reader.
 

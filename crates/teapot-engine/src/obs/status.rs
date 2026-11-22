@@ -105,6 +105,9 @@ pub struct HealthSnapshot {
     // bn-gmw9: the disabled checks and lead rules, with the reason.
 
     // bn-89xq: the findings count by severity (the TUI header).
+    /// Open findings by severity (bn-89xq); set by the engine, `None` in a
+    /// bare snapshot.
+    pub findings: Option<crate::findings::FindingCounts>,
 }
 
 /// Numbers whose source is not built yet; each is `null` until its bone
@@ -404,6 +407,7 @@ impl HealthSnapshot {
             // bn-gmw9.
 
             // bn-89xq.
+            findings: None,
         }
     }
 }

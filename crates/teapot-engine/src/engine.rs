@@ -488,7 +488,9 @@ pub struct EngineCtx {
     // bn-hga0: the passive follower's handle and backlog (`crate::checks::passive`).
 
     // bn-89xq: the findings recorder (`crate::findings`) and its event sender.
-
+    /// The one writer of findings (bn-89xq): active, passive, lead and
+    /// race reports go through it; it publishes `EngineEvent::FindingRecorded`.
+    pub findings: Arc<crate::findings::Recorder>,
     // bn-2l53: the leads engine (`crate::leads`); bn-mnn6 runs inside it.
 }
 
@@ -595,6 +597,7 @@ impl EngineCtx {
         // bn-gmw9: the disabled checks and lead rules (`Health::disabled`).
 
         // bn-89xq: the findings count by severity, for the TUI header.
+        health.findings = Some(self.findings.counts());
         health
     }
 }
@@ -1183,6 +1186,14 @@ pub fn run(
     // on first use (per generation).
 
     // bn-89xq: the findings recorder over `capture`.
+    let findings = Arc::new(crate::findings::Recorder::new(
+        capture.clone(),
+        clock.clone(),
+        bus.clone(),
+    ));
+    // The header's count; capture is not on yet when the engine starts
+    // paused, and the first record refreshes it.
+    let _ = findings.refresh_counts();
 
     // bn-2l53: the leads engine over `capture` and the recorder.
 
@@ -1265,7 +1276,7 @@ pub fn run(
         // bn-hga0: the passive follower.
 
         // bn-89xq: the findings recorder.
-
+        findings,
         // bn-2l53: the leads engine.
     });
     // The Lua threads run from here on: a failure now stops them (bn-2rim).
