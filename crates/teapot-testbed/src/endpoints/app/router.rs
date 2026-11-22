@@ -328,7 +328,7 @@ pub fn groups() -> Vec<&'static [AppRoute]> {
         super::planted::ROUTES,
         // M5 (notes/m5-layout.md): one line per bone, under its own slot.
         // bn-1pxa: planted passive issues and clean pages.
-
+        super::passive::ROUTES,
         // bn-1pp7: planted active issues and their controls.
 
         // bn-22hg: the coupon race, jitter and sleeper.
@@ -403,6 +403,9 @@ where
     // M5 (notes/m5-layout.md): one block per bone, under its own slot, in the
     // order of `groups`.
     // bn-1pxa: planted passive issues and clean pages.
+    if let Some(call) = miss.find(req, super::passive::ROUTES) {
+        return super::passive::serve(conn, req, &call).await;
+    }
 
     // bn-1pp7: planted active issues and their controls.
 
