@@ -15,14 +15,14 @@ The first packaged release is the end of milestone 6. The commands and file
 formats can still change.
 
 The work goes milestone by milestone ([notes/plan.md](notes/plan.md), section
-11). As of 2026-11-21:
+11). As of 2026-11-22:
 
 - **M0 Spikes and skeleton: done.** [Record](notes/m0-spikes.md).
 - **M1 Capture: done.** [Record](notes/m1-exit.md).
 - **M2 Manipulate: done.** [Record](notes/m2-exit.md).
 - **M3 Extend (Lua): done.** [Record](notes/m3-exit.md).
-- **M4 Sessions and discovery: in progress.** Most of it is on `main`; see below.
-- **M5 Find (scanner, fuzzer, findings): not started.** Planned in
+- **M4 Sessions and discovery: done.** [Record](notes/m4-exit.md).
+- **M5 Find (scanner, fuzzer, findings): next.** Planned in
   [notes/m5-plan-fixes.md](notes/m5-plan-fixes.md).
 - **M6 Harden and widen (HTTP/2, packaging): not started.**
 
@@ -65,9 +65,10 @@ Extend (M3):
   only after a person trusts it by digest (`teapot scripts trust`).
 - Scope suggestions and noise classification.
 
-Sessions and discovery (M4, the part that is merged):
+Sessions and discovery (M4):
 
-- Jobs with budgets and `teapot jobs list|stop`.
+- Jobs with budgets and `teapot jobs list|stop`. Each job's traffic goes
+  through a listener of its own, checked against scope and the pass.
 - A site map and a parameter inventory built from captured traffic:
   `teapot sitemap show`, `teapot params list` (sensitive values masked unless
   `--values`), and a Sitemap view in the TUI.
@@ -80,15 +81,21 @@ Sessions and discovery (M4, the part that is merged):
   `flows replay --macro NAME --step N` to test one step with fresh values in
   the steps before it.
 - Challenge pages (bot protection) are recognised and never mistaken for an
-  application answer.
-
-### Being built now (rest of M4)
-
-- `teapot crawl` in HTTP mode and in browser mode.
+  application answer; a job stops sending to a host after three in a row.
+- `teapot crawl start|status|stop`: an HTTP crawl, and a browser crawl in a
+  sandboxed headless Chromium for single-page applications (the mode is
+  guessed from the first page and said). Logout and delete links are avoided;
+  a page script's request to a host out of scope is refused.
 - `teapot authz compare` and `authz matrix`: replay requests as other sessions
-  and report where another user got the same answer.
-- Re-login when a session expires in the middle of a job.
-- A Sessions view in the TUI.
+  and anonymously, and mark where another user got the same answer.
+- Re-login when a session expires in the middle of an HTTP crawl, and one
+  retry of a GET whose outcome is unknown. A request that may have acted and
+  got no answer is recorded as outcome unknown and never sent again.
+- The TUI's Sessions view (sessions, the authorization matrix, macros) and
+  the session and running jobs in its header.
+
+Known limits of M4: the browser crawl authenticates with cookies only and
+does not log in again; a pass that lists loopback addresses runs unenforced.
 
 ### Not built yet
 

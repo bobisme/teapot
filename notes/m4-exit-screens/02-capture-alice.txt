@@ -1,0 +1,48 @@
+ teapot p  proxy :42319  intercept on  session: none
+ pass m4-exit (not enforced)  23 h left  600 of 600 requests left
+ Flows │ Scripts │ Sitemap │ S+ sessions capture --------------------------------------------------------------------------------+
+             # Method  Host   | ok                                                                                               |es
+ ●           1 GET     127.0.0| capture:                                                                                         |/login → 302 Found · 0 ms
+ ●           2 POST    127.0.0| {                                                                                                |t upstream
+                              |   "cookies": [                                                                                   |re flow-2 --from 2 --dry-run
+                              |     "sid"                                                                                        |gin HTTP/1.1
+                              |   ],                                                                                             |
+                              |   "file":                                                                                        |
+                              | "/home/bob/src/teapot/.maw/workspaces/bn-2bre/target/scratch/m4-exit/p/.teapot/macros/login-alic |
+                              | e.toml",                                                                                         |
+                              |   "flags": [],                                                                                   |
+                              |   "flow": 2,                                                                                     |rm-urlencoded
+                              |   "gaps": [],                                                                                    |
+                              |   "headers": [],                                                                                 |n/x-www-form-urlencoded
+                              |   "login": "login-alice",                                                                        |
+                              |   "login_identity": {                                                                            |
+                              |     "field": "username",                                                                         |
+                              |     "value": "alice"                                                                             |
+                              |   },                                                                                             |
+                              |   "name": "alice",                                                                               |
+                              |   "origin": "http://127.0.0.1:42713",                                                            |
+                              |   "origin_set": true,                                                                            |
+                              |   "origins": [                                                                                   |
+                              |     "http://127.0.0.1:42713"                                                                     |
+                              |   ],                                                                                             |
+                              |   "recognised": [                                                                                |
+                              |     "password-field",                                                                            |
+                              |     "user-and-password",                                                                         |
+                              |     "session-cookie"                                                                             |
+                              |   ],                                                                                             |
+                              |   "replaced": false,                                                                             |
+                              |   "replays": "likely",                                                                           |
+                              |   "saved": true,                                                                                 |
+                              |   "secrets": [                                                                                   |
+                              |     {                                                                                            |
+                              |       "field": "password",                                                                       |
+                              |       "location": "form",                                                                        |
+                              |       "name": "password",                                                                        |
+                              |       "step": 2,                                                                                 |
+                              |       "why": "password"                                                                          |
+                              |     }                                                                                            |
+                              |   ],                                                                                             |
+                              | Enter :sessions show alice  Esc close  Up/Down scroll                                            |
+                              +--------------------------------------------------------------------------------------------------+
+                                                                                                                                     0 hidden (noise) · n shows
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  : command  Ctrl+p palette  ? help  L log  e edit  i intercept  ↑↓ move  Space mark  o sort

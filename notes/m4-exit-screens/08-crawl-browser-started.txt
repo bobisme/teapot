@@ -1,0 +1,48 @@
+ teapot p  proxy :42319  intercept on  session: alice  jobs: 1
+ pass m4-exit (not enforced)  23 h left  581 of 600 requests left
+ Flows │ Scripts │ Sitemap │ S┌ crawl start ─────────────────────────────────────────────────────────────────────────────────────┐
+  Sessions   Matrix   Macros  │ ok                                                                                               │
+  Name                     Sta│ crawl:                                                                                           │
+* alice                    act│ {                                                                                                │
+  bob                      act│   "avoided": [],                                                                                 │
+                              │   "avoided_count": 0,                                                                            │
+                              │   "blocked": 0,                                                                                  │
+                              │   "blocked_hosts": [],                                                                           │
+                              │   "browser": {                                                                                   │
+                              │     "actions": 0,                                                                                │
+                              │     "args": [                                                                                    │
+                              │       "--remote-debugging-pipe",                                                                 │
+                              │       "--user-data-dir=<profile>/profile",                                                       │
+                              │       "--proxy-server=http://127.0.0.1:0",                                                       │
+                              │       "--proxy-bypass-list=<-loopback>",                                                         │
+                              │       "--ignore-certificate-errors-spki-list=hdnvNfELCvANBy0gbGnv0GOo4xlcFEkQdeibA+gz5Rc=",      │
+                              │       "--webrtc-ip-handling-policy=disable_non_proxied_udp",                                     │
+                              │       "--disable-background-networking",                                                         │
+                              │       "--disable-component-update",                                                              │
+                              │       "--disable-sync",                                                                          │
+                              │       "--no-first-run",                                                                          │
+                              │       "--no-default-browser-check",                                                              │
+                              │       "--disable-default-apps",                                                                  │
+                              │       "--disable-domain-reliability",                                                            │
+                              │       "--disable-client-side-phishing-detection",                                                │
+                              │       "--metrics-recording-only",                                                                │
+                              │       "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",                               │
+                              │       "--disable-quic",                                                                          │
+                              │                                                                                                  │
+                              │ "--disable-features=DnsOverHttps,OptimizationHints,MediaRouter,Translate,WebRtcHideLocalIpsWithM │
+                              │ dns,PreconnectToSearch,NetworkTimeServiceQuerying,AutofillServerCommunication",                  │
+                              │       "--headless=new",                                                                          │
+                              │       "--disable-gpu",                                                                           │
+                              │       "--deny-permission-prompts",                                                               │
+                              │       "about:blank"                                                                              │
+                              │     ],                                                                                           │
+                              │     "avoided_actions": [],                                                                       │
+                              │     "avoided_actions_count": 0,                                                                  │
+                              │     "caps": [],                                                                                  │
+                              │     "cleaned_up": null,                                                                          │
+                              │     "dialogs": 0,                                                                                │
+                              │     "executable": "/home/bob/.cache/ms-playwright/chromium-1217/chrome-linux64/chrome",          │
+* the project default · c chec│ Enter :crawl status 2  Esc close  Up/Down scroll                                                 │
+                              └──────────────────────────────────────────────────────────────────────────────────────────────────┘
+
+ q quit  Ctrl+c quit  Ctrl+x stop  ↑↓←→ move  Tab panel  BackTab panel  Enter open  c check  u use  R resume  a compare  s surprising  r run  ? help

@@ -1,0 +1,5 @@
+14-flows-filter-open.txt: cookie value sess-0001 in a stored Cookie header (a flow's request or the diff overlay, as stored, by design)
+15-flows-filtered.txt: cookie value sess-0001 in a stored Cookie header (a flow's request or the diff overlay, as stored, by design)
+21-matrix-diff.txt: cookie value sess-0001 in a stored Cookie header (a flow's request or the diff overlay, as stored, by design)
+21-matrix-diff.txt: cookie value sess-0002 in a stored Cookie header (a flow's request or the diff overlay, as stored, by design)
+31-flows-act-drop.txt: cookie value sess-0001 in a stored Cookie header (a flow's request or the diff overlay, as stored, by design)

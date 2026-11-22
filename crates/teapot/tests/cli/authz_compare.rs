@@ -32,6 +32,21 @@ use crate::json_schema::check;
 /// Hang guard.
 const GUARD: Duration = Duration::from_secs(30);
 
+/// Held by every test that reads the testbed's orders (`/app/api/orders/{id}`)
+/// through a compare or asserts on a compare of them: an order's
+/// `fetched_at` and `request_id` come from the process-wide `orders_read`
+/// counter, so another test's read between the two references and the
+/// candidate can make a cell `different`. Taken after
+/// [`crate::macros_run::ORDERS`] when a test holds both.
+static ORDER_READS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Holds [`ORDER_READS`] for the caller's scope.
+pub fn order_reads() -> std::sync::MutexGuard<'static, ()> {
+    ORDER_READS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// carol's `Authorization` value: never printed, never sent as another
 /// session.
 const HEADER_MARK: &str = "MARKER-authz-header-5c1e9a07d2";
@@ -211,7 +226,8 @@ impl World {
         format!("http://{}", self.testbed.http_addr())
     }
 
-    fn url(&self, path: &str) -> String {
+    /// `path` on the testbed's origin (bn-2bre: the M4 exit test).
+    pub(crate) fn url(&self, path: &str) -> String {
         format!("{}{path}", self.origin())
     }
 
@@ -394,6 +410,7 @@ fn cell<'a>(rows: &'a [Value], flow: u64, session: &str) -> &'a Value {
     reason = "one engine, the planted catalogue: every class in order, then where values must not be"
 )]
 fn the_planted_idor_is_same_the_controls_denied_and_no_value_is_shown() {
+    let _reads = order_reads();
     let w = World::new();
     let order = w.record("bob", "/app/api/orders/1003");
     let invoice = w.record("bob", "/app/api/invoices/1003");
@@ -576,6 +593,7 @@ fn the_challenge_fixture_is_blocked_and_nothing_is_sent_as_the_candidates() {
 
 #[test]
 fn max_requests_ends_the_job_and_the_rest_is_skipped() {
+    let _reads = order_reads();
     let w = World::new();
     let first = w.record("bob", "/app/api/orders/1003");
     let second = w.record("bob", "/app/api/invoices/1003");
@@ -601,6 +619,7 @@ fn max_requests_ends_the_job_and_the_rest_is_skipped() {
 
 #[test]
 fn without_wait_the_job_runs_in_the_engine_and_stores_its_rows() {
+    let _reads = order_reads();
     let w = World::new();
     let order = w.record("bob", "/app/api/orders/1003");
     let (exit, value) = w.compare(&["path:/app/api/orders", "--sessions", "alice"]);
@@ -630,6 +649,7 @@ fn without_wait_the_job_runs_in_the_engine_and_stores_its_rows() {
 #[test]
 fn without_wait_the_job_id_is_in_jobs_list_right_after_the_answer() {
     const ROUNDS: usize = 10;
+    let _reads = order_reads();
     let w = World::new();
     w.record("bob", "/app/api/orders/1003");
     let mut missed = Vec::new();
@@ -841,6 +861,7 @@ fn logins_at(testbed: &Testbed) -> usize {
     reason = "two candidates over two flows: the expired one logged in again, the dead one paused"
 )]
 fn a_candidate_expired_before_the_compare_is_logged_in_once_and_its_cell_is_its_real_class() {
+    let _reads = order_reads();
     let w = World::new();
     let at = w.testbed.http_addr();
     let order = w.record("bob", "/app/api/orders/1003");

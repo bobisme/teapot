@@ -708,6 +708,11 @@ fn the_crawl_of_the_testbed_finds_every_http_endpoint_and_never_logs_out() {
             .filter(|t| t.as_str() == "GET /app/api/act-drop")
             .count()
     };
+    // It still moves the shared `act_drop_get` that other tests assert on
+    // exactly: held while this crawl sends it.
+    let act_drop_get = crate::macros_run::ACT_DROP_GET
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let drop_get = drops();
     let act_drop = format!("http://{}/app/api/act-drop", w.testbed);
     let dropped = w.crawl(
@@ -717,6 +722,7 @@ fn the_crawl_of_the_testbed_finds_every_http_endpoint_and_never_logs_out() {
     );
     let dropped_job = job_of(&dropped);
     assert_eq!(drops(), drop_get + 2, "sent exactly twice: {dropped:#}");
+    drop(act_drop_get);
     let counted = w.crawl("status", &[&dropped_job.to_string()], 0);
     assert_eq!(counted["crawl"]["state"], "completed", "{counted:#}");
     assert_eq!(counted["crawl"]["failed"], 1, "{counted:#}");

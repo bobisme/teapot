@@ -1,0 +1,48 @@
+ teapot p  proxy :42319  intercept on  session: alice
+ pass m4-exit (not enforced)  23 h left  402 of 600 requests left
+ Flows │ Scripts │ Sitemap │ S┌ macros stop ─────────────────────────────────────────────────────────────────────────────────────┐
+  Sessions   Matrix   Macros  │ ok                                                                                               │
+ Authorization matrix · row 2 │ recorded:                                                                                        │
+Endpoint                      │ {                                                                                                │
+GET /app/api/catalog          │   "compute_needed": [],                                                                          │
+GET /app/api/orders/{id}      │   "cookies": [],                                                                                 │
+GET /app/api/spa/config       │   "cut": null,                                                                                   │
+GET /app/api/spa/items        │   "cut_left_out": 0,                                                                             │
+GET /app/api/spa/items/{id}   │   "discarded": false,                                                                            │
+GET /app/api/spa/lookup       │   "dropped": [],                                                                                 │
+GET /app/api/spa/pulse        │   "dry_run": false,                                                                              │
+GET /app/api/spa/summary      │   "file":                                                                                        │
+GET /app/api/invoices/{id}    │ "/home/bob/src/teapot/.maw/workspaces/bn-2bre/target/scratch/m4-exit/p/.teapot/macros/checkout.t │
+GET /app/api/me               │ oml",                                                                                            │
+                              │   "flows": 3,                                                                                    │
+                              │   "name": "checkout",                                                                            │
+                              │   "origins_set": [],                                                                             │
+                              │   "replaced": false,                                                                             │
+                              │   "rules": [                                                                                     │
+                              │     "X-CSRF-Token: step 1 header -> step 2 header x-csrf-token",                                 │
+                              │     "checkout_token: step 1 css_selector -> step 2 json $.checkout_token",                       │
+                              │     "X-CSRF-Token_2: step 2 header -> step 3 header x-csrf-token",                               │
+                              │     "basket_id: step 2 json_pointer -> step 3 json $.basket_id",                                 │
+                              │     "checkout_token_2: step 2 json_pointer -> step 3 header x-checkout-token"                    │
+                              │   ],                                                                                             │
+                              │   "secrets": [],                                                                                 │
+                              │   "session": "alice",                                                                            │
+                              │   "state_changing": [                                                                            │
+                              │     2,                                                                                           │
+                              │     3                                                                                            │
+                              │   ],                                                                                             │
+                              │   "steps": [                                                                                     │
+                              │     {                                                                                            │
+                              │       "extracts": [                                                                              │
+                              │         "X-CSRF-Token <- header X-CSRF-Token",                                                   │
+                              │         "checkout_token <- css_selector input[name=\"checkout_token\"]"                          │
+                              │       ],                                                                                         │
+                              │       "flow": 213,                                                                               │
+                              │       "method": "GET",                                                                           │
+                              │       "references": [                                                                            │
+bob on GET /app/api/orders/{id│         "{{session.cookie.sid}}"                                                                 │
+no diff (Enter says why) · see│       ],                                                                                         │
+* a surprising row · Sp same, │ Enter :macros check checkout --flows 213,214,215  Esc close  Up/Down scroll                      │only-as) · S! same, surprisin…
+ filter: path:/app/api/       └──────────────────────────────────────────────────────────────────────────────────────────────────┘                    142 shown
+
+ q quit  Ctrl+c quit  Ctrl+x stop  ↑↓←→ move  Tab panel  BackTab panel  Enter open  c check  u use  R resume  a compare  s surprising  r run  ? help

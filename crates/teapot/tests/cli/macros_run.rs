@@ -40,6 +40,12 @@ pub const GUARD: Duration = Duration::from_secs(30);
 /// process, and tests run in threads (`macros_verify.rs` does both too).
 pub static ORDERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Held by every test that moves or asserts the testbed's `act_drop_get`
+/// (a GET to `/app/api/act-drop`): the counter is one per process, so a
+/// test's exact `before + n` holds only while no other test sends that GET
+/// (`macros_run.rs`, `replay_macro.rs`, `crawl.rs`).
+pub static ACT_DROP_GET: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// A secret value that must never be printed or stored outside the
 /// secrets table and the request it is put into.
 pub const SECRET_MARK: &str = "MARKER-macro-secret-5d1e0c93aa";
@@ -719,6 +725,9 @@ fn act_then_drop_replayed_as_a_session_is_sent_once_and_never_again() {
     // retry rules apply to it): the peer counts one, the flow is tagged
     // outcome-unknown, and no second flow is made. This is the only test
     // here that counts `act_drop_get`.
+    let _act_drop_get = ACT_DROP_GET
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let world = World::new(&[]);
     let url = format!("{}/app/api/act-drop", world.tb_origin());
     let before = state::counter("act_drop_get");

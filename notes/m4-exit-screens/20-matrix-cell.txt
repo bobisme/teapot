@@ -1,0 +1,48 @@
+ teapot p  proxy :42319  intercept on  session: alice
+ pass m4-exit (not enforced)  23 h left  407 of 600 requests left
+ Flows │ Scripts │ Sitemap │ Sessions
+  Sessions   Matrix   Macros   Tab: next panel
+ Authorization matrix · row 2 of 10 · 8 surprising · every row (s: surprising only)
+Endpoint                                 alice   bob     anon
+GET /app/api/catalog                     R       !Sp 200 !Sp 200
+GET /app/api/orders/{id}                 R       !So 200 N 401
+GET /app/api/spa/config                  R       !So 200 N 401
+GET /app/api/spa/items                   R       !So 200 N 401
+GET /app/api/spa/items/{id}              R       !So 200 N 401
+GET /app/api/spa/lookup                  R       !So 200 N 401
+GET /app/api/spa/pulse                   R       !So 200 N 401
+GET /app/api/spa/summary                 R       !So 200 N 401
+GET /app/api/invoices/{id}               R       N 403   N 401
+GET /app/api/me                          R       D 200   N 401
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+bob on GET /app/api/orders/{id} http://127.0.0.1:42713: same: got what alice got · SURPRISING, seen only as alice: and this session gets it too
+Enter: diff #180 and #182 · status 200 · 130 bytes · at 2026-11-22T06:30:44Z · seen in: alice
+* a surprising row · Sp same, surprising: public (anonymous gets it too) · So same, surprising: seen only as other sessions (seen-only-as) · S! same, surprisin…
+ filter: path:/app/api/                                                                                                                               136 shown
+
+ q quit  Ctrl+c quit  Ctrl+x stop  ↑↓←→ move  Tab panel  BackTab panel  Enter open  c check  u use  R resume  a compare  s surprising  r run  ? help

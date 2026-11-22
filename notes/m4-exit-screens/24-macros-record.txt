@@ -1,0 +1,48 @@
+ teapot p  proxy :42319  intercept on  session: alice  rec: checkout
+ pass m4-exit (not enforced)  23 h left  402 of 600 requests left
+ Flows │ Scripts │ Sitemap │ Sessions
+  Sessions   Matrix   Macros   Tab: next panel
+ Authorization matrix · row 2 of 10 · 8 surprising · every row (s: surprising only)
+Endpoint                                 alice   bob     anon
+GET /app/api/catalog                     R       !Sp 200 !Sp 200
+GET /app/api/orders/{id}                 !S! 200 R       N 401
+GET /app/api/spa/config                  R       !So 200 N 401
+GET /app/api/spa/items                   R       !So 200 N 401
+GET /app/api/spa/items/{id}              R       !So 200 N 401
+GET /app/api/spa/lookup                  R       !So 200 N 401
+GET /app/api/spa/pulse                   R       !So 200 N 401
+GET /app/api/spa/summary      ┌ macros record ───────────────────────────────────────────────────────────────────────────────────┐
+GET /app/api/invoices/{id}    │ ok                                                                                               │
+GET /app/api/me               │ recording:                                                                                       │
+                              │ {                                                                                                │
+                              │   "after_flow": 212,                                                                             │
+                              │   "exists": false,                                                                               │
+                              │   "keep_literals": false,                                                                        │
+                              │   "max_flows": 1000,                                                                             │
+                              │   "name": "checkout",                                                                            │
+                              │   "session": "alice",                                                                            │
+                              │   "started_at": "2026-11-22T06:30:55.038187252Z",                                                │
+                              │   "time_limit_secs": 3600                                                                        │
+                              │ }                                                                                                │
+                              │                                                                                                  │
+                              │ next:                                                                                            │
+                              │   do the steps of the action in the browser; only its requests through the proxy listener are    │
+                              │ taken, and the recording is lost if the engine stops                                             │
+                              │   teapot macros stop                                                                             │
+                              │     teapot macros stop                                                                           │
+                              │ Enter :macros stop  Esc close  Up/Down scroll                                                    │
+                              └──────────────────────────────────────────────────────────────────────────────────────────────────┘
+
+
+
+
+
+
+
+
+bob on GET /app/api/orders/{id} http://127.0.0.1:42713: the reference session of this endpoint
+no diff (Enter says why) · seen in: alice, bob
+* a surprising row · Sp same, surprising: public (anonymous gets it too) · So same, surprising: seen only as other sessions (seen-only-as) · S! same, surprisin…
+ filter: path:/app/api/                                                                                                                               141 shown
+
+ q quit  Ctrl+c quit  Ctrl+x stop  ↑↓←→ move  Tab panel  BackTab panel  Enter open  c check  u use  R resume  a compare  s surprising  r run  ? help
