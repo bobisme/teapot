@@ -1054,6 +1054,18 @@ where
         };
         fl.method.clone_from(&dial.method);
         let got = self.open(fl, &target, &permit, true).await;
+        // bn-1u4m: the unit is used once there is a connection; a refusal
+        // at the dial (the connector's address check) is the job's
+        // refusal: listed, its unit given back.
+        if fl.leg.is_some() {
+            if let Some(send) = fl.job.as_mut() {
+                send.connected();
+            }
+        } else if let Got::Input(Input::ConnectFailed(ConnectFailure::Refused(refusal))) = &got
+            && let Some(send) = fl.job.take()
+        {
+            send.refused(&refusal.code);
+        }
         fl.target = Some(target);
         fl.permit = Some(permit);
         got
