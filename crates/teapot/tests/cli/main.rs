@@ -20,6 +20,7 @@ mod exit_codes;
 mod findings;
 mod findings_export;
 mod findings_repro;
+mod findings_state;
 mod flows;
 mod flows_annotate;
 mod flows_diff;

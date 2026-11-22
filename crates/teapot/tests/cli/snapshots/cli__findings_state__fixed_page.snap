@@ -1,0 +1,30 @@
+---
+source: crates/teapot/tests/cli/findings_state.rs
+expression: page
+---
+Finding 3
+  headers.csp on /
+
+  severity     low (firm)
+  check        headers.csp
+  state        fixed
+  endpoint     GET https://api.example:443/
+  group        headers.csp
+  seen         1 time(s), last 2026-11-22T10:03:00Z
+  jobs         2
+  fingerprint  f1-b6860d0d9f6da6e4488962871dd80761
+
+Description
+  The parameter is reflected without escaping.
+
+Remediation
+  Escape output for its context.
+
+Note
+  fixed: escaped in 1.8
+
+Detail
+  authorization=[REDACTED], context=html
+
+Reproduction
+  none

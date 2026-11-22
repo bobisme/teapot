@@ -251,6 +251,9 @@ pub const ALL: &[Describe] = &[
     CommandInfo::of::<findings_export::FindingsExport>,
     // bn-29js: findings repro.
     CommandInfo::of::<findings_repro::FindingsRepro>,
+    // bn-1nu2: findings fix|reopen.
+    CommandInfo::of::<findings::FindingsFix>,
+    CommandInfo::of::<findings::FindingsReopen>,
     // bn-1ae3: leads list|show|dismiss|promote.
     CommandInfo::of::<leads::LeadsList>,
     CommandInfo::of::<leads::LeadsShow>,

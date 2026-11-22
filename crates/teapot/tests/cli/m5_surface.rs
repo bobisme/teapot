@@ -108,6 +108,8 @@ pub const SURFACES: &[&Surface] = &[
     &crate::findings_export::SURFACE,
     // bn-29js: findings repro (`findings_repro.rs`).
     &crate::findings_repro::SURFACE,
+    // bn-1nu2: findings fix|reopen (`findings_state.rs`).
+    &crate::findings_state::SURFACE,
     // bn-1ae3: leads list|show|dismiss|promote (`leads.rs`).
     &crate::leads::SURFACE,
     // bn-8gw9: scan start|status|stop (`scan.rs`).

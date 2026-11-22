@@ -1,0 +1,54 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Mark a finding fixed, with a reason: it was a problem and is not any more
+
+Usage: teapot findings fix [OPTIONS] --reason <TEXT> <ID|FINGERPRINT>
+
+Arguments:
+  <ID|FINGERPRINT>  The finding's id or fingerprint.
+
+Options:
+      --reason <TEXT>  Why (at most 4000 bytes): what was fixed, or why it is open again.
+  -h, --help           Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Marks the open finding (id or fingerprint) fixed, with your reason: you read the change, or a retest (`findings repro --verify`) was not conclusive and you judge it fixed. A fixed finding leaves the default `findings list` and shows under `--state fixed`; the report keeps the difference between a finding that was dismissed as no problem and one that was a problem and is fixed. The reason is kept in the finding's note, which `findings show` prints, and in the audit log. Fixing a fixed finding changes nothing and says `already fixed`. A dismissed finding is not fixed by this command: open it again first with `findings reopen`. A scan that finds a fixed finding again opens it again. It never asks for a confirmation and sends nothing. With no engine running the command takes the project lock; with one it writes through the engine's store writer, and the findings count in the header follows.
+
+Examples:
+  # Close a finding as fixed
+  teapot findings fix 4 --reason "escaped in release 1.8"
+
+  # As JSON for an agent
+  teapot findings fix 4 --reason "escaped in release 1.8" --json
+
+Agent workflow:
+  # Retest it
+  teapot findings repro 4 --verify
+
+  # Close it as fixed
+  teapot findings fix 4 --reason "escaped in release 1.8" --json
+  {"finding":{"id":4,"previous":"open","state":"fixed","reason":"escaped in release 1.8","changed":true,"result":"fixed",...},"advice":[...]}
+
+  # Read it
+  teapot findings show 4
+
+Changes state; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

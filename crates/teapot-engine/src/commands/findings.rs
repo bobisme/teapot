@@ -39,9 +39,10 @@ use std::future::{Future, ready};
 use serde_json::{Map, Value};
 use teapot_api::commands::findings::{
     DEFAULT_LIMIT, EvidenceFlow, FindingDetail, FindingDismissed, FindingEndpoint, FindingListRow,
-    FindingPoint, FindingRepro, FindingsDismiss, FindingsDismissArgs, FindingsList,
-    FindingsListArgs, FindingsListed, FindingsShow, FindingsShowArgs, MAX_EVIDENCE, MAX_LIMIT,
-    MAX_REASON, SeverityCounts,
+    FindingPoint, FindingRepro, FindingStateChanged, FindingsDismiss, FindingsDismissArgs,
+    FindingsFix, FindingsList, FindingsListArgs, FindingsListed, FindingsReopen, FindingsShow,
+    FindingsShowArgs, FindingsStateArgs, MAX_EVIDENCE, MAX_LIMIT, MAX_REASON, MAX_STATE_REASON,
+    SeverityCounts,
 };
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply};
 use teapot_core::filter::error::nearest;
@@ -918,6 +919,10 @@ fn page(d: &FindingDetail) -> String {
     fact(&mut page, "fingerprint", &d.fingerprint);
     section(&mut page, "Description", &d.description);
     section(&mut page, "Remediation", &d.remediation);
+    // What `findings fix` and `findings reopen` kept (bn-1nu2).
+    if let Some(note) = &d.note {
+        section(&mut page, "Note", note);
+    }
     if d.detail.as_object().is_some_and(|m| !m.is_empty()) {
         section(&mut page, "Detail", &compact(&d.detail));
     }
@@ -1134,7 +1139,236 @@ fn dismiss_reply<C: FindingsHost>(
     Ok(reply.next("teapot findings list"))
 }
 
+// ---- fix and reopen (bn-1nu2) ---------------------------------------------------
+
+/// Which of the two commands runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Move {
+    Fix,
+    Reopen,
+}
+
+impl Move {
+    /// The label of the line this move keeps in the finding's note.
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Fix => "fixed",
+            Self::Reopen => "reopened",
+        }
+    }
+
+    /// The state the finding is in after the move.
+    const fn to(self) -> FindingState {
+        match self {
+            Self::Fix => FindingState::Fixed,
+            Self::Reopen => FindingState::Open,
+        }
+    }
+}
+
+/// What the writer job found and did.
+enum Moved {
+    Missing,
+    Already(FindingRow),
+    /// A dismissed finding cannot be fixed: it is reopened first.
+    Dismissed(FindingRow),
+    Done(FindingRow, FindingState),
+}
+
+/// `note` with `line` added; the oldest lines go first when the whole would
+/// not fit the store's bound for a note.
+fn with_line(note: Option<&str>, line: &str) -> String {
+    let mut lines: Vec<&str> = note.map_or_else(Vec::new, |n| n.lines().collect());
+    lines.push(line);
+    let mut skip = 0;
+    let mut total: usize = lines
+        .iter()
+        .map(|l| l.len() + 1)
+        .sum::<usize>()
+        .saturating_sub(1);
+    while total > store::MAX_TITLE && skip + 1 < lines.len() {
+        total = total.saturating_sub(lines[skip].len() + 1);
+        skip += 1;
+    }
+    lines[skip..].join("\n")
+}
+
+/// The reason of the newest note line labelled `label`.
+fn kept_reason(note: Option<&str>, label: &str) -> Option<String> {
+    let prefix = format!("{label}: ");
+    note?
+        .lines()
+        .rev()
+        .find_map(|l| l.strip_prefix(&prefix))
+        .map(str::to_owned)
+}
+
+/// Moves the finding in the writer job: the read that decides `already ...`
+/// runs in the same job as the write.
+fn move_in_store(
+    conn: &mut Connection,
+    wanted: &Target,
+    step: Move,
+    reason: &str,
+) -> Result<Moved, CommandError> {
+    let Some(row) = find(conn, wanted)? else {
+        return Ok(Moved::Missing);
+    };
+    let before = row.state;
+    if before == step.to() {
+        return Ok(Moved::Already(row));
+    }
+    if step == Move::Fix && before == FindingState::Dismissed {
+        return Ok(Moved::Dismissed(row));
+    }
+    let mut line = format!("{}: {reason}", step.label());
+    if before == FindingState::Dismissed {
+        // `reopen` clears the dismissal; its reason stays in the note.
+        let old: String = row
+            .dismissed_reason
+            .as_deref()
+            .unwrap_or_default()
+            .chars()
+            .take(200)
+            .collect();
+        let _ = write!(line, " (was dismissed: {old})");
+    }
+    let note = with_line(row.note.as_deref(), &line);
+    let tx = conn.transaction().map_err(|e| sql_error(&e))?;
+    match step {
+        Move::Fix => store::set_fixed(&tx, row.id, true).map(drop),
+        Move::Reopen if before == FindingState::Dismissed => store::reopen(&tx, row.id).map(drop),
+        Move::Reopen => store::set_fixed(&tx, row.id, false).map(drop),
+    }
+    .map_err(|e| finding_error(&e))?;
+    store::set_note(&tx, row.id, Some(&note)).map_err(|e| finding_error(&e))?;
+    tx.commit().map_err(|e| sql_error(&e))?;
+    store::get(conn, row.id)
+        .map_err(|e| sql_error(&e))?
+        .map(|after| Moved::Done(after, before))
+        .ok_or_else(|| no_such_finding(&row.id.to_string()))
+}
+
+fn state_reply<C: FindingsHost>(
+    ctx: &C,
+    args: &FindingsStateArgs,
+    step: Move,
+) -> Result<Reply<FindingStateChanged>, CommandError> {
+    let reason = args.reason.trim().to_owned();
+    if reason.is_empty() {
+        return Err(CommandError::usage(
+            "no-reason",
+            format!(
+                "say why with --reason TEXT: a state change without a reason cannot be reviewed later ({})",
+                step.label()
+            ),
+        ));
+    }
+    if reason.len() > MAX_STATE_REASON {
+        return Err(CommandError::usage(
+            "reason-too-long",
+            format!("--reason is at most {MAX_STATE_REASON} bytes"),
+        ));
+    }
+    let wanted = target(&args.target)?;
+    let given = reason.clone();
+    let moved = ctx.write(move |conn| move_in_store(conn, &wanted, step, &reason))??;
+    let (row, previous, changed) = match moved {
+        Moved::Missing => return Err(no_such_finding(&plain(args.target.trim()))),
+        Moved::Dismissed(row) => {
+            return Err(CommandError::usage(
+                "finding-dismissed",
+                format!(
+                    "finding {} is dismissed, not open: open it again first, then mark it fixed",
+                    row.id
+                ),
+            )
+            .with_fix(format!("teapot findings reopen {} --reason TEXT", row.id)));
+        }
+        Moved::Already(row) => {
+            let state = row.state;
+            (row, state, false)
+        }
+        Moved::Done(row, before) => (row, before, true),
+    };
+    if changed {
+        ctx.changed();
+    }
+    let mask = Mask::new(true);
+    let kept = if changed {
+        Some(given)
+    } else {
+        kept_reason(row.note.as_deref(), step.label())
+    };
+    let result = match (changed, step) {
+        (true, Move::Fix) => "fixed",
+        (true, Move::Reopen) => "reopened",
+        (false, Move::Fix) => "already fixed",
+        (false, Move::Reopen) => "already open",
+    };
+    let id = row.id;
+    let out = FindingStateChanged {
+        id,
+        fingerprint: row.fingerprint.to_string(),
+        check: row.check_id.clone(),
+        previous: previous.as_str().to_owned(),
+        state: row.state.as_str().to_owned(),
+        reason: kept.map(|r| mask.text(&r)),
+        changed,
+        result: result.to_owned(),
+    };
+    let mut reply = Reply::new(out);
+    if !changed {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Info,
+            if step == Move::Fix {
+                "already-fixed"
+            } else {
+                "already-open"
+            },
+            format!("{result}: nothing changed"),
+        ));
+    }
+    Ok(reply.next(format!("teapot findings show {id}")))
+}
+
 // ---- Handlers -------------------------------------------------------------------
+
+impl Handler<Offline> for FindingsFix {
+    fn run(
+        ctx: &Offline,
+        args: FindingsStateArgs,
+    ) -> impl Future<Output = Result<Reply<FindingStateChanged>, CommandError>> + Send {
+        ready(state_reply(ctx, &args, Move::Fix))
+    }
+}
+
+impl Handler<EngineCtx> for FindingsFix {
+    fn run(
+        ctx: &EngineCtx,
+        args: FindingsStateArgs,
+    ) -> impl Future<Output = Result<Reply<FindingStateChanged>, CommandError>> + Send {
+        ready(state_reply(ctx, &args, Move::Fix))
+    }
+}
+
+impl Handler<Offline> for FindingsReopen {
+    fn run(
+        ctx: &Offline,
+        args: FindingsStateArgs,
+    ) -> impl Future<Output = Result<Reply<FindingStateChanged>, CommandError>> + Send {
+        ready(state_reply(ctx, &args, Move::Reopen))
+    }
+}
+
+impl Handler<EngineCtx> for FindingsReopen {
+    fn run(
+        ctx: &EngineCtx,
+        args: FindingsStateArgs,
+    ) -> impl Future<Output = Result<Reply<FindingStateChanged>, CommandError>> + Send {
+        ready(state_reply(ctx, &args, Move::Reopen))
+    }
+}
 
 impl Handler<Offline> for FindingsList {
     fn run(

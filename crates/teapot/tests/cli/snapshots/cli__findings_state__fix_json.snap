@@ -1,0 +1,14 @@
+---
+source: crates/teapot/tests/cli/findings_state.rs
+expression: "serde_json::to_string_pretty(d).expect(\"json\")"
+---
+{
+  "changed": true,
+  "check": "headers.csp",
+  "fingerprint": "f1-b6860d0d9f6da6e4488962871dd80761",
+  "id": 3,
+  "previous": "open",
+  "reason": "escaped in 1.8",
+  "result": "fixed",
+  "state": "fixed"
+}

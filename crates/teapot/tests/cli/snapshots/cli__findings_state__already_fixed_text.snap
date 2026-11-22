@@ -1,0 +1,13 @@
+---
+source: crates/teapot/tests/cli/findings_state.rs
+expression: "stdout(&text).lines().filter(|l|\n!l.contains(\"--project\")).collect::<Vec<_>>().join(\"\\n\")"
+---
+id           3
+changed      false
+check        headers.csp
+fingerprint  f1-b6860d0d9f6da6e4488962871dd80761
+previous     fixed
+reason       escaped in 1.8
+result       already fixed
+state        fixed
+Note: already fixed: nothing changed

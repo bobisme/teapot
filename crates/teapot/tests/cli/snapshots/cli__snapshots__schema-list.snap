@@ -958,6 +958,22 @@ expression: pretty(&listing)
       "summary": "Print a finding's reproduction as teapot and curl commands; --verify resends it once"
     },
     {
+      "command": "findings fix",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "findings.fix",
+      "streaming": false,
+      "summary": "Mark a finding fixed, with a reason: it was a problem and is not any more"
+    },
+    {
+      "command": "findings reopen",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "findings.reopen",
+      "streaming": false,
+      "summary": "Open a fixed or dismissed finding again, with a reason"
+    },
+    {
       "command": "leads list",
       "destructive": 1,
       "effect": "read-only",

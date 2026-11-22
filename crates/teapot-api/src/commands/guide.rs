@@ -872,6 +872,15 @@ pub const TOPICS: &[Topic] = &[
                 "After a fix, send it once: reproduces, fixed, changed or blocked",
                 "teapot findings repro 1 --verify",
             ),
+            // bn-1nu2: findings fix and reopen.
+            step(
+                "Judged fixed by reading the change: close it as fixed, with a reason",
+                "teapot findings fix 1 --reason \"escaped in release 1.8\"",
+            ),
+            step(
+                "Closed wrongly or the fix did not hold: open it again, with a reason",
+                "teapot findings reopen 1 --reason \"the fix did not hold\"",
+            ),
             // bn-2zjr: findings export --as sarif|markdown.
             step(
                 "Export a redacted report for the people who approved the test",

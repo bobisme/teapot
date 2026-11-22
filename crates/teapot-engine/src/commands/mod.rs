@@ -266,6 +266,9 @@ pub const OFFLINE: &[Register<Offline>] = &[
     Registry::register::<teapot_api::commands::findings_export::FindingsExport>,
     // bn-29js: findings repro (without --verify).
     Registry::register::<teapot_api::commands::findings_repro::FindingsRepro>,
+    // bn-1nu2: findings fix|reopen (`.offline()`).
+    Registry::register::<teapot_api::commands::findings::FindingsFix>,
+    Registry::register::<teapot_api::commands::findings::FindingsReopen>,
     // bn-1ae3: leads list|show|dismiss (dismiss is `.offline()`); promote needs
     // an engine: no line.
     Registry::register::<teapot_api::commands::leads::LeadsList>,
@@ -453,6 +456,9 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     Registry::register::<teapot_api::commands::findings_export::FindingsExport>,
     // bn-29js: findings repro.
     Registry::register::<teapot_api::commands::findings_repro::FindingsRepro>,
+    // bn-1nu2: findings fix|reopen.
+    Registry::register::<teapot_api::commands::findings::FindingsFix>,
+    Registry::register::<teapot_api::commands::findings::FindingsReopen>,
     // bn-1ae3: leads list|show|dismiss|promote.
     Registry::register::<teapot_api::commands::leads::LeadsList>,
     Registry::register::<teapot_api::commands::leads::LeadsShow>,

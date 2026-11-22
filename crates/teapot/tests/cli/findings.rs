@@ -120,14 +120,14 @@ fn at(minute: i64) -> OffsetDateTime {
     time::macros::datetime!(2026-11-22 10:00:00 UTC) + time::Duration::minutes(minute)
 }
 
-struct World {
+pub struct World {
     _tmp: tempfile::TempDir,
-    root: PathBuf,
+    pub root: PathBuf,
 }
 
 impl World {
     /// A project with flows 1 and 2.
-    fn new() -> Self {
+    pub fn new() -> Self {
         let (tmp, root) = project(vec![spec("/search?q=a"), spec("/other?q=b")]);
         fs::create_dir_all(tmp.path().join("run")).expect("run dir");
         fs::set_permissions(tmp.path().join("run"), fs::Permissions::from_mode(0o700))
@@ -159,13 +159,13 @@ impl World {
         cmd
     }
 
-    fn run(&self, args: &[&str]) -> Output {
+    pub fn run(&self, args: &[&str]) -> Output {
         self.command(args).output().expect("teapot runs")
     }
 
     /// Runs with `--json`: the exit code and the envelope (on stdout, or
     /// stderr for an error).
-    fn json(&self, args: &[&str]) -> (i32, Value) {
+    pub fn json(&self, args: &[&str]) -> (i32, Value) {
         let mut all = args.to_vec();
         all.push("--json");
         let out = self.run(&all);
@@ -190,14 +190,14 @@ impl World {
     }
 
     /// Runs `f` on a write connection with no engine running.
-    fn seed<R>(&self, f: impl FnOnce(&mut Connection) -> R) -> R {
+    pub fn seed<R>(&self, f: impl FnOnce(&mut Connection) -> R) -> R {
         let dir = ProjectDir::new(&self.root);
         let acquired = dir.acquire("test").expect("acquire");
         let mut conn = teapot_store::open::open_write(&dir, &acquired.lock).expect("open");
         f(&mut conn)
     }
 
-    fn start(&self) {
+    pub fn start(&self) {
         let (exit, v) = self.json(&["proxy", "start", "--detach", "--listen", "127.0.0.1:0"]);
         assert_eq!(exit, 0, "{v:#}");
     }
@@ -291,7 +291,7 @@ const fn basic(
 
 /// Five findings: ids 1 and 2 are one group (the same check and point on two
 /// endpoints), 3 is a passive low, 4 an info, 5 a critical.
-fn seed_five(w: &World) {
+pub fn seed_five(w: &World) {
     w.seed(|conn| {
         conn.execute_batch(
             "INSERT INTO jobs (id, kind, state, instance, started_at) VALUES \
@@ -347,7 +347,7 @@ fn seed_five(w: &World) {
     });
 }
 
-fn advice<'a>(v: &'a Value, kind: &str) -> Vec<&'a Value> {
+pub fn advice<'a>(v: &'a Value, kind: &str) -> Vec<&'a Value> {
     v["advice"]
         .as_array()
         .expect("advice")
@@ -358,7 +358,7 @@ fn advice<'a>(v: &'a Value, kind: &str) -> Vec<&'a Value> {
 
 /// The command of the first advice of `kind`, without the `--project` the
 /// CLI adds.
-fn command_of(v: &Value, kind: &str) -> Option<String> {
+pub fn command_of(v: &Value, kind: &str) -> Option<String> {
     advice(v, kind).first().and_then(|a| {
         let line = a["command"].as_str().or_else(|| a["message"].as_str())?;
         Some(line.split(" --project ").next().unwrap_or(line).to_owned())
@@ -366,7 +366,7 @@ fn command_of(v: &Value, kind: &str) -> Option<String> {
 }
 
 /// Runs a printed command line as printed.
-fn run_printed(w: &World, line: &str) -> (i32, Value) {
+pub fn run_printed(w: &World, line: &str) -> (i32, Value) {
     let words = teapot_api::commands::guide::split_command_line(line);
     assert_eq!(words[0], "teapot", "{line}");
     let args: Vec<&str> = words[1..].iter().map(String::as_str).collect();
@@ -389,7 +389,7 @@ fn rows(v: &Value) -> &Vec<Value> {
     v["findings"]["rows"].as_array().expect("rows")
 }
 
-fn ids(v: &Value) -> Vec<i64> {
+pub fn ids(v: &Value) -> Vec<i64> {
     rows(v).iter().filter_map(|r| r["id"].as_i64()).collect()
 }
 
