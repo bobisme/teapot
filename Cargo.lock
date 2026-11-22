@@ -3116,6 +3116,7 @@ name = "teapot-core"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "blake3",
  "brotli",
  "flate2",
  "html5ever",

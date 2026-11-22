@@ -107,7 +107,10 @@ CREATE TABLE finding_evidence (
 ) STRICT;
 
 CREATE INDEX finding_evidence_finding ON finding_evidence (finding, at);
-CREATE INDEX finding_evidence_flow    ON finding_evidence (flow) WHERE flow IS NOT NULL;
+-- (flow, role) (bn-2xvu): `flows delete` finds a flow's rows by `flow`, and
+-- `has:finding` reads the evidence flows from this index alone, both as a
+-- set (`flows list has:finding`) and per row (the evaluator's context).
+CREATE INDEX finding_evidence_flow    ON finding_evidence (flow, role) WHERE flow IS NOT NULL;
 CREATE INDEX finding_evidence_job     ON finding_evidence (job) WHERE job IS NOT NULL;
 
 -- Leads (plan 9.6): one row per rule, endpoint and point (`merge_key`).
