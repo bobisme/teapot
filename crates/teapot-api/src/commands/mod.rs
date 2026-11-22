@@ -262,7 +262,10 @@ pub const ALL: &[Describe] = &[
     // bn-8gw9: scan start|status|stop.
 
     // bn-1hcj: fuzz start|status|results|stop.
-
+    CommandInfo::of::<fuzz::FuzzStart>,
+    CommandInfo::of::<fuzz::FuzzStatus>,
+    CommandInfo::of::<fuzz::FuzzResultsCommand>,
+    CommandInfo::of::<fuzz::FuzzStop>,
     // bn-31fz: flows race.
     CommandInfo::of::<flows_race::FlowsRace>,
     // bn-ouj1: flows minimise.

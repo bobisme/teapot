@@ -1,0 +1,472 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "FuzzResultsArgs": {
+        "description": "Arguments of `teapot fuzz results`.",
+        "properties": {
+          "desc": {
+            "default": false,
+            "description": "Largest first.",
+            "type": "boolean"
+          },
+          "job": {
+            "default": null,
+            "description": "The fuzz job's id; default: the latest fuzz job.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "limit": {
+            "default": null,
+            "description": "Most rows (default 50, at most 1,000).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "matched": {
+            "default": false,
+            "description": "Only the rows `--match` held on.",
+            "type": "boolean"
+          },
+          "offset": {
+            "default": null,
+            "description": "Rows to skip, to page through a long result.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "sort": {
+            "$ref": "#/$defs/FuzzSort",
+            "default": "seq",
+            "description": "The column to order by: `seq` (default), `status`, `length`, `time`,\n`similarity`."
+          }
+        },
+        "type": "object"
+      },
+      "FuzzSort": {
+        "description": "The column `fuzz results` is ordered by.",
+        "oneOf": [
+          {
+            "const": "seq",
+            "description": "The order the requests were made in.",
+            "type": "string"
+          },
+          {
+            "const": "status",
+            "description": "The response status.",
+            "type": "string"
+          },
+          {
+            "const": "length",
+            "description": "The response body length.",
+            "type": "string"
+          },
+          {
+            "const": "time",
+            "description": "The time to the last byte.",
+            "type": "string"
+          },
+          {
+            "const": "similarity",
+            "description": "The similarity to the baseline (lowest first: the most different).",
+            "type": "string"
+          }
+        ]
+      }
+    },
+    "$ref": "#/$defs/FuzzResultsArgs"
+  },
+  "command": "fuzz results",
+  "destructive": 1,
+  "effect": "read-only",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "description": "The command that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "fuzz.results",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "FuzzPosition": {
+        "description": "A position of the run.",
+        "properties": {
+          "at": {
+            "description": "The point id (`p1:query:id`), or `§N` for the Nth marker of a\ntemplate. Never a value.",
+            "type": "string"
+          },
+          "index": {
+            "description": "Its place, from 0: the index a `payloads` entry of a row has.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "location": {
+            "description": "The location of a point (`query`, `json`, ...); null for a marker.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "index",
+          "at"
+        ],
+        "type": "object"
+      },
+      "FuzzResults": {
+        "description": "A page of a fuzz job's rows.",
+        "properties": {
+          "desc": {
+            "description": "Largest first.",
+            "type": "boolean"
+          },
+          "job": {
+            "description": "The job.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "matched_only": {
+            "description": "Only matched rows.",
+            "type": "boolean"
+          },
+          "more": {
+            "description": "More rows follow this page.",
+            "type": "boolean"
+          },
+          "offset": {
+            "description": "Rows skipped.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "positions": {
+            "description": "The positions of the run, so a `payloads` entry names its place.",
+            "items": {
+              "$ref": "#/$defs/FuzzPosition"
+            },
+            "type": "array"
+          },
+          "rows": {
+            "description": "The rows of this page.",
+            "items": {
+              "$ref": "#/$defs/FuzzRow"
+            },
+            "type": "array"
+          },
+          "sort": {
+            "description": "The column ordered by.",
+            "type": "string"
+          },
+          "state": {
+            "description": "The job's state now.",
+            "type": "string"
+          },
+          "total": {
+            "description": "Rows in all (with `--matched`, the matched ones).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "job",
+          "state",
+          "sort",
+          "desc",
+          "matched_only",
+          "total",
+          "offset",
+          "rows",
+          "more",
+          "positions"
+        ],
+        "type": "object"
+      },
+      "FuzzRow": {
+        "description": "One row of `fuzz results`.",
+        "properties": {
+          "diff": {
+            "description": "`same`, `different` or `blocked` against the baseline.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "extracted": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "What the extract rules took (redacted; target text, escaped at a\nterminal).",
+            "type": "object"
+          },
+          "flow": {
+            "description": "The flow sent (`flows show`); null when nothing was sent.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "length": {
+            "description": "The response body length in bytes.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "matched": {
+            "description": "The match rule held.",
+            "type": "boolean"
+          },
+          "outcome": {
+            "description": "`sent`, `refused`, `unknown` or `skipped`.",
+            "type": "string"
+          },
+          "payloads": {
+            "description": "The payload at each position (text from the person's own list; escaped\nat a terminal).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "description": "Why, for anything but `sent`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "seq": {
+            "description": "The request's place in the run, from 0.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "similarity": {
+            "description": "Similarity to the baseline, 0 to 1 (null without a baseline).",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "status": {
+            "description": "The response status; null when nothing came.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "time_ms": {
+            "description": "Time to the last byte, in milliseconds.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "seq",
+          "payloads",
+          "matched",
+          "extracted",
+          "outcome"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "results": {
+        "$ref": "#/$defs/FuzzResults"
+      }
+    },
+    "required": [
+      "results",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Show the rows of a fuzz run, sorted by any column"
+}

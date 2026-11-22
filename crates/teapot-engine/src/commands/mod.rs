@@ -277,7 +277,8 @@ pub const OFFLINE: &[Register<Offline>] = &[
     // bn-8gw9: scan status (from the store).
 
     // bn-1hcj: fuzz status|results (from the store).
-
+    Registry::register::<teapot_api::commands::fuzz::FuzzStatus>,
+    Registry::register::<teapot_api::commands::fuzz::FuzzResultsCommand>,
     // bn-31fz: flows race (needs an engine: no line).
     // bn-ouj1: flows minimise (needs an engine: no line).
 ];
@@ -467,7 +468,10 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     // bn-8gw9: scan start|status|stop.
 
     // bn-1hcj: fuzz start|status|results|stop.
-
+    Registry::register::<teapot_api::commands::fuzz::FuzzStart>,
+    Registry::register::<teapot_api::commands::fuzz::FuzzStatus>,
+    Registry::register::<teapot_api::commands::fuzz::FuzzResultsCommand>,
+    Registry::register::<teapot_api::commands::fuzz::FuzzStop>,
     // bn-31fz: flows race.
     Registry::register::<teapot_api::commands::flows_race::FlowsRace>,
     // bn-ouj1: flows minimise.

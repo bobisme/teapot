@@ -930,7 +930,23 @@ pub const TOPICS: &[Topic] = &[
                 "teapot params list --host app.example.test",
             ),
             // bn-1hcj: fuzz start|status|results|stop.
-
+            step(
+                "Count the requests before sending any (the pass's units left beside it)",
+                "teapot fuzz start 412 --at query:id --payloads range:1-1000 --dry-run",
+            ),
+            step(
+                "Run it and mark the answers that matter",
+                "teapot fuzz start 412 --at query:id --payloads range:1-1000 --match status:200 --wait",
+            ),
+            step(
+                "Watch a run that is still going: requests sent, rows, matches",
+                "teapot fuzz status",
+            ),
+            step(
+                "Read the answers that differ most from the baseline first",
+                "teapot fuzz results --sort similarity",
+            ),
+            step("Stop a run that goes on too long", "teapot fuzz stop"),
             // bn-2b2e: fuzz start --preset content.
 
             // bn-2ouu: --macro NAME --step N on fuzz start and scan start.

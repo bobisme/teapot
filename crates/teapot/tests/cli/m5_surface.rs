@@ -115,7 +115,7 @@ pub const SURFACES: &[&Surface] = &[
     // bn-8gw9: scan start|status|stop (`scan.rs`).
 
     // bn-1hcj: fuzz start|status|results|stop (`fuzz.rs`).
-
+    &crate::fuzz::SURFACE,
     // bn-31fz: flows race (`flows_race.rs`).
     &crate::flows_race::SURFACE,
     // bn-ouj1: flows minimise (`flows_minimise.rs`).

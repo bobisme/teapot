@@ -1,0 +1,68 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Show the rows of a fuzz run, sorted by any column
+
+Usage: teapot fuzz results [OPTIONS] [JOB]
+
+Arguments:
+  [JOB]  The fuzz job's id; default: the latest fuzz job.
+
+Options:
+      --desc
+          Largest first.
+      --limit <N>
+          Most rows (default 50, at most 1,000).
+      --matched
+          Only the rows `--match` held on.
+      --offset <N>
+          Rows to skip, to page through a long result.
+      --sort <seq|status|length|time|similarity>
+          The column to order by: `seq` (default), `status`, `length`, `time`,
+          `similarity`. [default: seq] [possible values: seq, status, length, time, similarity]
+  -h, --help
+          Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Shows the rows of a fuzz run (the latest when no job id is given), one per request: the payload at each position, the status, the body length, the time to the last byte in milliseconds, the similarity to the baseline (0 to 1, 1.0 = nothing changed outside what varies), whether --match held, the values --extract kept and how the request ended. --sort orders them by seq (the order sent, default), status, length, time or similarity; similarity ascending puts the answers that differ most first; --desc reverses; --matched shows only the rows the match rule held on; --limit and --offset page through a long run (50 a page, at most 1,000). It reads the stored rows, so it works while the run goes on, and with no engine. A row names the payload and never the request or the response: `teapot flows show FLOW` has those, redacted as every flow is. Payload and extracted text came from a list and a target and is escaped at a terminal.
+
+Examples:
+  # The latest run, in the order sent
+  teapot fuzz results
+
+  # The answers that differ most from the baseline first
+  teapot fuzz results 9 --sort similarity
+
+  # The biggest answers, matched ones only
+  teapot fuzz results 9 --sort length --desc --matched
+
+Agent workflow:
+  # Find the run
+  teapot fuzz status
+
+  # Read the rows
+  teapot fuzz results 9 --sort status --json
+  {"results":{"job":9,"state":"completed","sort":"status","total":1000,"rows":[{"seq":41,"payloads":["42"],"status":200,"length":812,"time_ms":3.1,"similarity":0.12,"diff":"different","matched":true,"extracted":{},"outcome":"sent","reason":null,"flow":553}],"more":true,...}}
+
+  # The request behind a row
+  teapot flows show 553
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.
