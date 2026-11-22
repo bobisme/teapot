@@ -26,12 +26,15 @@
 //!
 //! `--filter` asks, for each node the walk reaches, whether a flow matches
 //! `<filter> shape:<key>` (a one-row query, [`FILTER_CHECKS`] of them at
-//! most): the node is in the view when one does. Past the bound the walk
-//! stops and the answer says its counts are lower bounds.
+//! most, for [`FILTER_TIME`] at most): the node is in the view when one
+//! does. Past either bound the walk stops, `filter_cut` is set and the
+//! `filter-cut` advice says how many nodes were looked at and which bound
+//! stopped it; the counts are then lower bounds.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::future::{Future, ready};
+use std::time::Duration;
 
 use teapot_api::commands::sitemap::{
     DEFAULT_FOLD, DIR, FOLD, HOST, LABEL_CLIP, MAX_LIMIT, NODE, SitemapRow, SitemapShow,
@@ -47,10 +50,19 @@ use time::format_description::well_known::Rfc3339;
 use super::Offline;
 use super::flows::{filter_error, open_reader, query_error, shell_word};
 use super::projects::ProjectCtx;
+use crate::clock::{Clock as _, SharedClock, SystemClock};
 use crate::engine::EngineCtx;
 
 /// Most nodes `--filter` looks up in one call (one flow query each).
 pub const FILTER_CHECKS: u32 = 2_000;
+
+/// Most time `--filter` spends looking nodes up in one call (bn-2epn).
+///
+/// A check reads the flows of its node's host through the host index: on a
+/// host with tens of thousands of flows that is tens of milliseconds a
+/// check, so [`FILTER_CHECKS`] alone does not bound the time (notes/m4-perf.md,
+/// "After bn-2epn").
+pub const FILTER_TIME: Duration = Duration::from_secs(5);
 
 /// What the handler needs to know about the context it runs in.
 pub trait SitemapCtx: ProjectCtx {
@@ -62,6 +74,11 @@ pub trait SitemapCtx: ProjectCtx {
     /// Whether an engine runs this command.
     fn engine(&self) -> bool {
         false
+    }
+
+    /// The clock [`FILTER_TIME`] is measured on.
+    fn clock(&self) -> SharedClock {
+        SystemClock::shared()
     }
 }
 
@@ -556,6 +573,59 @@ fn has_matching_flow(
     Ok(page.scan.stopped.is_none().then_some(false))
 }
 
+/// Why `--filter` stopped looking nodes up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FilterStop {
+    /// [`FILTER_CHECKS`] lookups.
+    Checks,
+    /// [`FILTER_TIME`] spent.
+    Time,
+}
+
+/// The two bounds of `--filter`: [`FILTER_CHECKS`] lookups and
+/// [`FILTER_TIME`] on a clock, from the first lookup.
+#[derive(Default)]
+struct FilterBound {
+    clock: Option<SharedClock>,
+    start: Option<Duration>,
+    checks: u32,
+    stopped: Option<FilterStop>,
+}
+
+impl FilterBound {
+    fn new(clock: SharedClock) -> Self {
+        Self {
+            clock: Some(clock),
+            ..Self::default()
+        }
+    }
+
+    /// Whether one more node may be looked up; counts it when so. The first
+    /// always may, so a call makes progress.
+    fn next(&mut self) -> bool {
+        if self.stopped.is_some() {
+            return false;
+        }
+        if self.checks >= FILTER_CHECKS {
+            self.stopped = Some(FilterStop::Checks);
+            return false;
+        }
+        if let Some(clock) = &self.clock {
+            let now = clock.monotonic();
+            match self.start {
+                None => self.start = Some(now),
+                Some(start) if now.saturating_sub(start) >= FILTER_TIME => {
+                    self.stopped = Some(FilterStop::Time);
+                    return false;
+                }
+                Some(_) => {}
+            }
+        }
+        self.checks += 1;
+        true
+    }
+}
+
 /// What the walk of the hosts collects.
 #[derive(Default)]
 struct Totals {
@@ -567,7 +637,7 @@ struct Totals {
     more: u64,
     folded: u64,
     filter_cut: bool,
-    checks: u32,
+    bound: FilterBound,
     first_command: Option<String>,
     rows: Vec<SitemapRow>,
     error: Option<CommandError>,
@@ -636,7 +706,10 @@ fn show(
         String::new()
     };
 
-    let mut totals = Totals::default();
+    let mut totals = Totals {
+        bound: FilterBound::new(ctx.clock()),
+        ..Totals::default()
+    };
     let hosts_result = sitemap::visit_hosts(conn, args.host.as_deref(), &mut |row| {
         if !source.trim().is_empty() && totals.shown >= limit {
             // Hosts past the limit are not searched: their nodes are not counted.
@@ -722,6 +795,7 @@ fn show(
         &shown,
         totals.first_command,
         scoped,
+        (totals.bound.checks, totals.bound.stopped),
     ))
 }
 
@@ -753,11 +827,10 @@ fn one_host(
     let mut failure: Option<CommandError> = None;
     let walked = sitemap::visit_tree_order(conn, &under, &mut |slot| {
         if filtering {
-            if totals.checks >= FILTER_CHECKS || budget == 0 {
+            if budget == 0 || !totals.bound.next() {
                 totals.filter_cut = true;
                 return false;
             }
-            totals.checks += 1;
             match has_matching_flow(reader, source, &slot.shape_key) {
                 Ok(Some(true)) => {}
                 Ok(Some(false)) => return true,
@@ -893,6 +966,10 @@ fn freshness(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "what the advice is about: the call, the map, the follower, the answer and how --filter ended"
+)]
 fn advise(
     ctx: &impl SitemapCtx,
     args: &SitemapShowArgs,
@@ -901,6 +978,7 @@ fn advise(
     shown: &SitemapShown,
     first_command: Option<String>,
     scoped: bool,
+    (checks, stopped): (u32, Option<FilterStop>),
 ) -> Reply<SitemapShown> {
     let mut reply = Reply::new(shown.clone());
     if shown.hidden_hosts > 0 {
@@ -946,12 +1024,17 @@ fn advise(
         );
     }
     if shown.filter_cut {
+        let why = match stopped {
+            Some(FilterStop::Checks) => format!(", its bound of {FILTER_CHECKS},"),
+            Some(FilterStop::Time) => format!(" in its time bound of {} s,", FILTER_TIME.as_secs()),
+            None => " (a flow search hit its scan bound, or --limit was met)".to_owned(),
+        };
         reply = reply.advise(Advice::new(
             AdviceLevel::Warn,
             "filter-cut",
             format!(
-                "--filter looked at {FILTER_CHECKS} nodes and stopped (or a flow search hit its \
-                 scan bound): the counts are lower bounds; narrow with a host or --path"
+                "--filter looked at {checks} nodes{why} and stopped: the counts are lower \
+                 bounds; narrow with a host or --path"
             ),
         ));
     }

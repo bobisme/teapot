@@ -191,3 +191,57 @@ fn a_chain_of_directories_is_one_row() {
     let trees: Vec<&str> = layout.rows.iter().map(|r| r.tree.as_str()).collect();
     assert_eq!(trees, ["  /api/v1/orders/{id}", "    /items"]);
 }
+
+/// A clock whose monotonic time moves `step` each time it is read.
+#[derive(Debug)]
+struct Stepping {
+    step: Duration,
+    reads: std::sync::atomic::AtomicU32,
+}
+
+impl crate::clock::Clock for Stepping {
+    fn now_utc(&self) -> OffsetDateTime {
+        time::macros::datetime!(2030-03-04 05:06:07 UTC)
+    }
+
+    fn monotonic(&self) -> Duration {
+        let n = self
+            .reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.step * n
+    }
+}
+
+fn bound(step: Duration) -> FilterBound {
+    FilterBound::new(std::sync::Arc::new(Stepping {
+        step,
+        reads: std::sync::atomic::AtomicU32::new(0),
+    }))
+}
+
+/// bn-2epn: `--filter` stops at `FILTER_TIME` on its clock, counted from
+/// the first lookup, and says so; the first lookup always runs; without
+/// time passing it stops at `FILTER_CHECKS`.
+#[test]
+fn the_filter_stops_at_its_time_bound_or_its_check_bound() {
+    let mut b = bound(Duration::from_secs(1));
+    let mut ran = 0;
+    while b.next() {
+        ran += 1;
+    }
+    // Reads at 0 s (start), 1 s, ..., 4 s run; the read at 5 s stops.
+    assert_eq!((ran, b.checks, b.stopped), (5, 5, Some(FilterStop::Time)));
+    assert!(!b.next(), "a stopped bound stays stopped");
+
+    let mut b = bound(FILTER_TIME * 10);
+    assert!(b.next(), "the first lookup runs whatever the clock says");
+    assert!(!b.next());
+    assert_eq!((b.checks, b.stopped), (1, Some(FilterStop::Time)));
+
+    let mut b = bound(Duration::ZERO);
+    while b.next() {}
+    assert_eq!(
+        (b.checks, b.stopped),
+        (FILTER_CHECKS, Some(FilterStop::Checks))
+    );
+}

@@ -47,7 +47,7 @@
 //! | `is:websocket` | `websocket = 1` sure; `status 101` maybe | the `Upgrade` header is not a column |
 //! | `is:tls` | `https` sure; TLS facts in the connection JSON maybe | a hostile JSON shape is decided by the evaluator |
 //! | `is:challenge` | `flow_tags` row `challenge` (whole value, case kept): exact | |
-//! | `shape:<key>` | `maybe` only: the key's node in `sitemap_nodes` gives scheme, host, port and method; `sure` is false (bn-ybs6) | the shape also holds the path template and the parameter names, which only `teapot_core::shape` reads, so the evaluator decides every candidate row |
+//! | `shape:<key>` | `maybe` only: the key's node in `sitemap_nodes` gives scheme, host, port and method, looked up first and read through `flows_host` (below); `sure` is false (bn-ybs6, bn-2epn) | the shape also holds the path template and the parameter names, which only `teapot_core::shape` reads, so the evaluator decides every candidate row |
 //! | `has:response/body` | `messages` rows: exact | |
 //! | `tag:`, `session:` | `flow_tags` / `session` with `LIKE`: exact (whole value, ASCII case folded) | |
 //! | bare word, `body:` text | FTS5 (`flow_text`, `body_text`): exact on covered flows for a 3-character needle; longer needles are a trigram superset (`detail = column` keeps no positions), so only "maybe" | not covered ([`crate::index::NOT_COVERED_SQL`]; for the URL and header half of a bare word only the backlog, [`crate::index::BACKLOG_SQL`]), needles of 1-2 characters or over 1,024 bytes, needles with a newline or U+FFFD: unknown |
@@ -65,6 +65,37 @@
 //! reads its rows in order and stops at the page's end. Written as `hits OR
 //! not covered`, the same condition became a `MULTI-INDEX OR` that fetched
 //! and sorted every candidate row before the first page (bn-qui).
+//!
+//! # Shapes through the host index
+//!
+//! `shape:<key>` keeps a row when the key's node (scheme `s`, host `h`,
+//! port `p`, method `m`) could be its shape, and keeps every row when the
+//! key has no node yet. Read per row from `sitemap_nodes`, that condition
+//! read every flow, or every flow the rest of the filter's index gave: one
+//! `sitemap show --filter` check took 0.57 s on 1,000,000 flows (bn-2epn,
+//! notes/m4-perf.md). So the reader looks the node up first, in the
+//! transaction the query runs in ([`look_up_shapes`]), and the term becomes
+//! one set ([`Builder::set`]) of exactly the rows the per-row condition
+//! keeps:
+//!
+//! - `flows.host` from `h` up to `h || '/'` in the column's `NOCASE` order,
+//!   read through `flows_host` (`INDEXED BY`: with no `sqlite_stat1` the
+//!   planner prefers the method index), then the per-row test itself:
+//!   `rtrim(lower(host), '.') = h COLLATE NOCASE` and `scheme`, `port`,
+//!   `method IS`. The range holds every host the test passes: `h` followed
+//!   by dots only.
+//! - The odd rows, whatever the node says: an oversized or non-ASCII host or
+//!   method (the key writes those cut, escaped or folded beyond ASCII), and a
+//!   host with no method (the per-row test was NULL there, which kept the
+//!   row). No index finds them, so they are read once per lookup from the
+//!   two covering indexes ([`odd_rows`]; a `FlowReader` keeps them while the
+//!   database does not change) and bound as ids; past [`MAX_ODD_IDS`] each
+//!   statement reads them itself.
+//!
+//! A key with no node keeps every row with a destination, as before. The
+//! test `shape_sets_equal_the_per_row_condition` (`crate::query::tests`)
+//! compares both forms over projects with mixed case, trailing dots, IDN
+//! and non-ASCII hosts, non-default ports, odd methods and oversized rows.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -146,6 +177,152 @@ impl CompiledFilter {
     }
 }
 
+/// Every row a node's narrowing keeps whatever the node says (module docs,
+/// "Shapes through the host index"): a host or method the key may write
+/// cut, escaped or case-folded beyond ASCII (over 255 or 32 characters, or a
+/// character outside space..`~`), or a host with no method.
+const ODD_ROWS: &str = "(length(flows.host) > 255 OR flows.host GLOB '*[^ -~]*' \
+     OR length(flows.method) > 32 OR flows.method GLOB '*[^ -~]*' \
+     OR (flows.host IS NOT NULL AND flows.method IS NULL))";
+/// [`ODD_ROWS`] read through the two covering indexes, not the table: a
+/// scan of each, once per lookup ([`odd_rows`]).
+const ODD_ROWS_BY_INDEX: &str = "SELECT id FROM flows INDEXED BY flows_host \
+     WHERE length(flows.host) > 255 OR flows.host GLOB '*[^ -~]*' \
+     UNION ALL SELECT id FROM flows INDEXED BY flows_method \
+     WHERE length(flows.method) > 32 OR flows.method GLOB '*[^ -~]*' \
+     UNION ALL SELECT id FROM flows INDEXED BY flows_method \
+     WHERE flows.method IS NULL AND flows.host IS NOT NULL";
+
+/// Most odd rows ([`ODD_ROWS`]) bound into a statement as ids; with more,
+/// each statement finds them itself (a scan per statement: slower, never
+/// wrong).
+pub const MAX_ODD_IDS: usize = 1_000;
+
+/// A `shape:<key>` node's destination and method, as `sitemap_nodes` holds
+/// them (bound as read, so a comparison sees the stored types).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShapeNode {
+    /// `sitemap_nodes.scheme`.
+    pub scheme: Value,
+    /// `sitemap_nodes.host`.
+    pub host: Value,
+    /// `sitemap_nodes.port`.
+    pub port: Value,
+    /// `sitemap_nodes.method`.
+    pub method: Value,
+}
+
+/// The rows no node narrows away ([`ODD_ROWS`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OddRows {
+    /// Their ids, at most [`MAX_ODD_IDS`] (usually none).
+    Ids(Vec<i64>),
+    /// More than [`MAX_ODD_IDS`]: each statement reads them itself.
+    Many,
+}
+
+/// The `shape:` keys of a filter looked up before it is compiled
+/// ([`look_up_shapes`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShapeLookup {
+    /// Each key's node, `None` when the site map has none.
+    pub nodes: HashMap<String, Option<ShapeNode>>,
+    /// The odd rows; read only when some key has a node.
+    pub odd: OddRows,
+}
+
+/// The keys of `filter`'s `shape:` terms, each once, in order.
+#[must_use]
+pub fn shape_keys(filter: &Filter) -> Vec<&str> {
+    fn walk<'f>(expr: &'f Expr, out: &mut Vec<&'f str>) {
+        match &expr.kind {
+            ExprKind::And(items) | ExprKind::Or(items) => {
+                for item in items {
+                    walk(item, out);
+                }
+            }
+            ExprKind::Not(inner) => walk(inner, out),
+            ExprKind::Term(Term::Shape(key)) => {
+                if !out.contains(&key.as_str()) {
+                    out.push(key);
+                }
+            }
+            ExprKind::Term(_) => {}
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(root) = &filter.root {
+        walk(root, &mut out);
+    }
+    out
+}
+
+/// Looks up the nodes of `filter`'s `shape:` keys in `conn`.
+///
+/// The odd rows come from `odd`, only when some key has a node. Run it in
+/// the transaction the query runs in, so both see the same rows. `None` for
+/// a filter with no `shape:` term.
+///
+/// # Errors
+///
+/// SQLite errors.
+pub fn look_up_shapes(
+    conn: &rusqlite::Connection,
+    filter: &Filter,
+    odd: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<OddRows>,
+) -> rusqlite::Result<Option<ShapeLookup>> {
+    let keys = shape_keys(filter);
+    if keys.is_empty() {
+        return Ok(None);
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT scheme, host, port, method FROM sitemap_nodes WHERE shape_key = ?1",
+    )?;
+    let mut nodes = HashMap::new();
+    for key in keys {
+        let mut rows = stmt.query([key])?;
+        let node = match rows.next()? {
+            Some(r) => Some(ShapeNode {
+                scheme: r.get(0)?,
+                host: r.get(1)?,
+                port: r.get(2)?,
+                method: r.get(3)?,
+            }),
+            None => None,
+        };
+        nodes.insert(key.to_owned(), node);
+    }
+    let odd = if nodes.values().any(Option::is_some) {
+        odd(conn)?
+    } else {
+        OddRows::Ids(Vec::new())
+    };
+    Ok(Some(ShapeLookup { nodes, odd }))
+}
+
+/// Reads the odd rows ([`ODD_ROWS`]): one scan of the `flows_host` and
+/// `flows_method` indexes.
+///
+/// # Errors
+///
+/// SQLite errors.
+pub fn odd_rows(conn: &rusqlite::Connection) -> rusqlite::Result<OddRows> {
+    let mut stmt = conn.prepare_cached(&format!("{ODD_ROWS_BY_INDEX} LIMIT ?1"))?;
+    // A row can be odd in each of the three parts, so read up to three
+    // times the bound before the repeats go; one more says "cut".
+    let most = MAX_ODD_IDS.saturating_mul(3);
+    let mut ids: Vec<i64> = stmt
+        .query_map([i64::try_from(most + 1).unwrap_or(i64::MAX)], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let cut = ids.len() > most;
+    ids.sort_unstable();
+    ids.dedup();
+    if cut || ids.len() > MAX_ODD_IDS {
+        return Ok(OddRows::Many);
+    }
+    Ok(OddRows::Ids(ids))
+}
+
 /// Compile `filter` with no scope: `in:scope` matches nothing, as the
 /// evaluator's default context answers. An empty filter matches every row
 /// exactly.
@@ -165,9 +342,32 @@ pub fn compile_with_scope(filter: &Filter, scope: &Scope) -> CompiledFilter {
     compile_inner(filter, !scope.is_empty())
 }
 
+/// Compile `filter` with its `shape:` nodes looked up first.
+///
+/// `shapes` comes from [`look_up_shapes`], in the transaction the query then
+/// runs in; `scope` is that of [`compile_with_scope`] when there is one. A
+/// key `shapes` does not hold is compiled as [`compile`] does.
+#[must_use]
+pub fn compile_looked_up(
+    filter: &Filter,
+    scope: Option<&Scope>,
+    shapes: Option<&ShapeLookup>,
+) -> CompiledFilter {
+    compile_full(filter, scope.is_some_and(|s| !s.is_empty()), shapes)
+}
+
 fn compile_inner(filter: &Filter, scope_has_entries: bool) -> CompiledFilter {
+    compile_full(filter, scope_has_entries, None)
+}
+
+fn compile_full(
+    filter: &Filter,
+    scope_has_entries: bool,
+    shapes: Option<&ShapeLookup>,
+) -> CompiledFilter {
     let mut b = Builder {
         scope_has_entries,
+        shapes,
         ..Builder::default()
     };
     let cond = filter
@@ -303,7 +503,7 @@ impl Cond {
 // The compiler.
 
 #[derive(Default)]
-struct Builder {
+struct Builder<'a> {
     params: Vec<Value>,
     /// Common table expressions, in order: name and SQL.
     sets: Vec<(String, String)>,
@@ -311,13 +511,15 @@ struct Builder {
     set_names: HashMap<String, String>,
     /// True when the query's evaluator holds a scope with entries.
     scope_has_entries: bool,
+    /// The `shape:` nodes, when they were looked up first.
+    shapes: Option<&'a ShapeLookup>,
 }
 
 /// Rows with a response as received.
 const HAS_RESPONSE: &str = "EXISTS (SELECT 1 FROM messages AS m WHERE m.flow_id = flows.id \
      AND m.kind = 'response')";
 
-impl Builder {
+impl Builder<'_> {
     /// Binds `value`; returns its placeholder.
     fn param(&mut self, value: impl Into<Value>) -> String {
         self.params.push(value.into());
@@ -452,16 +654,57 @@ impl Builder {
     /// A host or method the key writes cut, escaped or case-folded beyond
     /// ASCII (over 255 or 32 bytes, or with a byte outside `!`..`~` and
     /// space) is never narrowed away.
+    ///
+    /// With the node looked up first ([`ShapeLookup`], bn-2epn) the same rows
+    /// are one set read through `flows_host` (module docs, "Shapes through the
+    /// host index"); without a lookup the node is read per row, as before.
     fn shape(&mut self, key: &str) -> Cond {
-        let p = self.param(key.to_owned());
+        let found = self
+            .shapes
+            .and_then(|s| s.nodes.get(key).map(|n| (n, &s.odd)));
+        let maybe = match found {
+            None => {
+                let p = self.param(key.to_owned());
+                Sql::expr(format!(
+                    "COALESCE((SELECT (flows.scheme IS n.scheme AND rtrim(lower(flows.host), '.') = n.host \
+                     AND flows.port IS n.port AND flows.method IS n.method) \
+                     OR length(flows.host) > 255 OR length(flows.method) > 32 \
+                     OR flows.host GLOB '*[^ -~]*' OR flows.method GLOB '*[^ -~]*' \
+                     FROM sitemap_nodes AS n WHERE n.shape_key = {p}), flows.host IS NOT NULL)"
+                ))
+            }
+            Some((None, _)) => Sql::expr("flows.host IS NOT NULL"),
+            Some((Some(node), odd)) => {
+                let set = self.set(&format!("shape\0{key}"), |b| {
+                    let host = b.param(node.host.clone());
+                    let scheme = b.param(node.scheme.clone());
+                    let port = b.param(node.port.clone());
+                    let method = b.param(node.method.clone());
+                    let mut sql = format!(
+                        "SELECT id FROM flows INDEXED BY flows_host \
+                         WHERE flows.host >= {host} AND flows.host < {host} || '/' \
+                         AND rtrim(lower(flows.host), '.') = {host} COLLATE NOCASE \
+                         AND flows.scheme IS {scheme} AND flows.port IS {port} \
+                         AND flows.method IS {method}"
+                    );
+                    match odd {
+                        OddRows::Ids(ids) if ids.is_empty() => {}
+                        OddRows::Ids(ids) => {
+                            let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+                            let json = b.param(format!("[{list}]"));
+                            let _ = write!(sql, " UNION ALL SELECT value FROM json_each({json})");
+                        }
+                        OddRows::Many => {
+                            let _ = write!(sql, " UNION ALL SELECT id FROM flows WHERE {ODD_ROWS}");
+                        }
+                    }
+                    sql
+                });
+                Sql::expr(format!("flows.id IN {set}"))
+            }
+        };
         Cond {
-            maybe: Sql::expr(format!(
-                "COALESCE((SELECT (flows.scheme IS n.scheme AND rtrim(lower(flows.host), '.') = n.host \
-                 AND flows.port IS n.port AND flows.method IS n.method) \
-                 OR length(flows.host) > 255 OR length(flows.method) > 32 \
-                 OR flows.host GLOB '*[^ -~]*' OR flows.method GLOB '*[^ -~]*' \
-                 FROM sitemap_nodes AS n WHERE n.shape_key = {p}), flows.host IS NOT NULL)"
-            )),
+            maybe,
             sure: Sql::False,
         }
     }

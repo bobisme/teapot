@@ -247,3 +247,95 @@ for q in shape_q sm_q pq; do sqlite3 -readonly $DB < notes/m4-perf/$q.sql; done
 
 The shape keys are those of this deterministic corpus (the same seed gives
 the same keys).
+
+## After bn-2epn
+
+What changed (`crates/teapot-store/src/filter_sql.rs`, "Shapes through
+the host index"). The reader looks the key's node up first, in the
+query's own transaction. `shape:<key>` then becomes one set read through
+`flows_host` (`INDEXED BY`): the hosts from `h` to `h || '/'`, then the
+per-row test as before. The odd rows the old condition always kept (an
+oversized or non-ASCII host or method, or a host with no method) are added
+to the set. No index finds them, so they are read once from the two
+covering indexes and bound as ids. A `FlowReader` keeps them while
+`PRAGMA data_version` and its own change count stay the same, so the 2,000
+checks of one `sitemap show --filter` read them once. Past 1,000 odd rows,
+each statement reads them itself.
+
+There is no migration, no index and no dependency. The rows are the same
+as before:
+
+- `query::tests::shape::shape_sets_equal_the_per_row_condition` and
+  `every_host_against_every_node_host` compare the new sets with the old
+  per-row condition, which the test keeps word for word. They cover 300
+  generated projects plus every host against every node host: mixed case,
+  one to three trailing dots, IDN as Unicode and as `xn--`, full-width,
+  controls, 255 and 256 characters, non-default ports, odd and missing
+  methods, and rows with no destination. Each project is checked with the
+  odd rows bound and with them read per statement, alone and inside
+  `not`, `method:GET ...` and `status:500 or ...`.
+- `shape_queries_answer_as_before` compares the reader with a reader that
+  has no lookup. It covers lists, counts (matched, at most, complete,
+  examined) and the `sitemap show --filter` check (a page of one: ids,
+  stop and examined).
+- `shape_terms_read_flows_through_the_host_index` checks the plans of the
+  list and count statements the reader really emits. The plans must
+  contain `SEARCH flows USING INDEX flows_host (host>? AND host<?)`, and
+  the top-level read of `flows` must take ids from the set (`rowid=?`).
+  This also holds next to `method:`, `status:` and `time:`, whose indexes
+  the planner would otherwise take. The reference form must not show
+  `flows_host`. With the `INDEXED BY` removed, the test fails: the set
+  goes through `flows_method`.
+
+Found on the way and filed as **bn-iq7y** (M4, bug, under bn-2ci; both
+forms have it): the narrowing misses a flow whose stored host is not in
+canonical form, such as `Example.COM..` or odd IP forms. The key keeps
+what `core::names` gives for such a host, which is not the stored host
+lower-cased. The proxy stores canonical hosts, so only imported, edited or
+hostile rows are affected. The reader test allows only that class of miss.
+
+Same 1M project, release build, machine loaded (load average 25 to 72),
+wall time including process start:
+
+| query | before | after bn-2epn |
+|---|---|---|
+| `sitemap show big.test --filter method:GET` (2,000 checks) | killed at 900 s | 0.46-0.66 s (1.91 s at load 27): 2,000 checks, cut at the check bound |
+| `sitemap show www.shop.test --filter status:500` | 124.7 s, 2,000 checks | 142.9 s with no time bound; 5.06-5.07 s (7.58 s cold) with it: 84 checks, cut at the time bound |
+| `flows list shape:<busy key> --count` | 0.74-0.86 s | 0.78-0.85 s (3.57 s cold), still stops at the 10,000-flow check limit |
+| `flows list shape:<quiet key> --count` | 1.27-2.19 s | 0.21 s (0.58 s cold), 159 |
+| `flows list shape:<busy key>` (a page of 50) | 0.01-0.02 s | 0.29-0.31 s |
+| `flows list shape:<quiet key>` (a page of 50) | 0.26-0.45 s | 0.17-0.20 s |
+
+Peak RSS is 29-39 MB in every case.
+
+**The time bound.** `www.shop.test` has 63,768 flows. Every check reads
+that host's flows through the set, or the 47,714 `status:500` flows; no
+index joins the two. So a check still costs 40-70 ms, and the 2,000-check
+bound took longer than before. Hence `FILTER_TIME` (5 s,
+`crates/teapot-engine/src/commands/sitemap.rs`), measured on the command
+context's clock from the first check. When it stops the walk, the answer
+has `filter_cut: true` and the `filter-cut` advice says how many nodes
+were looked at and which bound stopped it, for example: "--filter looked at
+84 nodes in its time bound of 5 s, and stopped: the counts are lower
+bounds; narrow with a host or --path". The check bound's advice now says
+"looked at 2000 nodes, its bound of 2000, and stopped". Before, it named
+2,000 whatever stopped the walk. Nothing else in the output changed.
+Nodes a cut leaves unchecked are not counted, as before.
+
+**The cost.** Each command with a `shape:` key that has a node now pays
+for one scan of the odd rows (about 0.15 s on 1M flows) and builds the set
+of the key's host. A busy key's page is therefore 0.3 s, against 0.02 s for
+the old scan, which stopped at the page's end. The quiet key's page and
+both counts got faster. The next step is the indexed `flows.shape_key`
+column (a migration, M5), which makes both the busy page and a host's
+checks one index range. A `--filter` that reads each host's matching flows
+once, in place of one query per node, would also lift the time bound.
+
+To repeat the after column, run the build and steps 1-4 above, then:
+
+```sh
+notes/m4-perf/t.sh 3 --project $P sitemap show www.shop.test --filter status:500
+notes/m4-perf/t.sh 3 --project $P sitemap show big.test --filter method:GET
+notes/m4-perf/t.sh 5 --project $P flows list shape:s1-fa300eef0f854fe078e63679f98996c5   # busy page
+notes/m4-perf/t.sh 5 --project $P flows list shape:s1-f27e3a0fbd224e285e46e0b9157c4077   # quiet page
+```
