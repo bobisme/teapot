@@ -24,6 +24,9 @@
 //! - `teapot_stop_mid_scan_sends_nothing_more_and_the_job_is_stopped`.
 //! - `a_reported_verify_condition_is_kept_in_the_findings_detail` (bn-29js).
 //! - `one_check_at_one_endpoint`: the helper a check author copies.
+//! - `authz_*` (bn-3twn): the built-in `authz.idor` with `--sessions
+//!   alice,bob`: the planted IDOR, its three controls, the confirming
+//!   reference, no sessions, `--methods all`, a budget, a paused session.
 
 use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
@@ -593,6 +596,514 @@ fn a_reported_verify_condition_is_kept_in_the_findings_detail() {
     assert_eq!(report["findings"]["by_severity"]["medium"], 1, "{report}");
     let verify = lab.text("SELECT json_extract(detail, '$.verify') FROM findings");
     assert_eq!(verify, "status:200");
+    lab.stop();
+}
+
+// ---- authz.idor (bn-3twn) ---------------------------------------------------------------
+//
+// alice and bob log in to the testbed straight (not through the proxy);
+// their `sid` cookies become sessions (bob's also carries a marked header on
+// the testbed's origin); a flow is recorded as alice with `requests send
+// --session alice`; the scan runs `authz.idor` alone with `--sessions
+// alice,bob`. Each test takes the testbed's turn (`testbed_spa::turn`: the
+// app state is per process, and it resets it). Per endpoint the peer gets
+// the scan's 3 baselines, alice 3 times, bob once and anonymous once (8),
+// and alice once more when a cell is a small difference (9 at most).
+
+/// bob's extra header value: never in a finding, a report or a result row.
+const AUTHZ_MARK: &str = "MARKER-authz-idor-6d0b2f";
+
+fn exchange(at: std::net::SocketAddr, request: &str) -> String {
+    let mut stream = TcpStream::connect(at).expect("connect");
+    stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+    stream.write_all(request.as_bytes()).expect("write");
+    let mut got = Vec::new();
+    stream.read_to_end(&mut got).expect("read");
+    String::from_utf8_lossy(&got).into_owned()
+}
+
+/// Logs `user` in, straight to the testbed; the `sid` value.
+fn testbed_login(at: std::net::SocketAddr, user: &str) -> String {
+    let form = exchange(
+        at,
+        &format!("GET /app/login HTTP/1.1\r\nHost: {at}\r\nConnection: close\r\n\r\n"),
+    );
+    let marker = "name=\"csrf_token\" value=\"";
+    let start = form.find(marker).expect("a token") + marker.len();
+    let token = &form[start..start + form[start..].find('"').expect("quote")];
+    let body = format!("username={user}&password={user}-pass-1&csrf_token={token}&next=%2Fapp%2F");
+    let posted = exchange(
+        at,
+        &format!(
+            "POST /app/login HTTP/1.1\r\nHost: {at}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    );
+    let line = posted
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("set-cookie: sid="))
+        .unwrap_or_else(|| panic!("no session cookie: {posted}"));
+    line["set-cookie: sid=".len()..]
+        .split(';')
+        .next()
+        .expect("value")
+        .trim()
+        .to_owned()
+}
+
+impl Lab {
+    /// alice and bob as sessions; their `sid` values.
+    fn authz_sessions(&self) -> Vec<String> {
+        let at = self.testbed.http_addr();
+        let mut sids = Vec::new();
+        for user in ["alice", "bob"] {
+            let sid = testbed_login(at, user);
+            let mut args = json!({
+                "name": user,
+                "domain": ["127.0.0.1"],
+                "cookie": [format!("sid={sid}")],
+            });
+            if user == "bob" {
+                args["origin"] = json!([format!("http://{at}")]);
+                args["header"] = json!([format!("X-Lab-Mark: {AUTHZ_MARK}")]);
+            }
+            self.ok("sessions.create", &args);
+            sids.push(sid);
+        }
+        sids
+    }
+
+    /// `GET path` sent as `session` (`requests send --session`); the stored
+    /// flow once it can be read.
+    fn send_as(&self, session: &str, path: &str) -> FlowId {
+        self.send_as_with(session, "GET", path, None)
+    }
+
+    /// [`Self::send_as`] with a method and a form body.
+    fn send_as_with(&self, session: &str, method: &str, path: &str, body: Option<&str>) -> FlowId {
+        let url = format!("http://{}{path}", self.testbed.http_addr());
+        let mut args = json!({"method": method, "url": url, "session": session});
+        if let Some(body) = body {
+            args["body"] = json!(body);
+            args["header"] = json!(["Content-Type: application/x-www-form-urlencoded"]);
+        }
+        let sent = self.ok("requests.send", &args);
+        let id = FlowId(sent["flow"].as_u64().expect("a flow"));
+        let deadline = Instant::now() + GUARD;
+        while !matches!(
+            flows::get(&*self.started.engine, id),
+            Ok(OpValue::Flow(f)) if f.flow.response.is_some()
+        ) {
+            assert!(Instant::now() < deadline, "flow {id:?} was never stored");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        id
+    }
+
+    /// The dry run, then the scan of `authz.idor` alone at `flow` with
+    /// `--sessions alice,bob` (`--wait`); and the requests the peer got.
+    fn authz_scan(&self, flow: FlowId) -> (Value, Envelope, u64) {
+        let args = json!({"target": flow.0.to_string(), "checks": "authz.idor",
+                          "sessions": "alice,bob"});
+        let mut dry = args.clone();
+        dry["dry_run"] = json!(true);
+        let before = self.requests();
+        let plan = self.ok("scan.start", &dry);
+        assert_eq!(self.requests(), before, "a dry run sends nothing");
+        let mut run = args;
+        run["wait"] = json!(true);
+        let envelope = self.call("scan.start", &run).expect("the scan ran");
+        (plan, envelope, self.requests() - before)
+    }
+
+    /// The cells the scan's job stored, `session class` in session order.
+    fn cells(&self, job: u64) -> Vec<String> {
+        let conn = open_read(&ProjectDir::new(&self.project)).expect("reader");
+        let mut stmt = conn
+            .prepare(
+                "SELECT session || ' ' || class FROM authz_results WHERE job = ?1 ORDER BY session",
+            )
+            .expect("query");
+        let job = i64::try_from(job).expect("a job id");
+        stmt.query_map([job], |r| r.get::<_, String>(0))
+            .expect("rows")
+            .map(|r| r.expect("row"))
+            .collect()
+    }
+
+    /// Every finding's text as stored: detail, point, title, evidence notes.
+    fn finding_text(&self) -> String {
+        self.text(
+            "SELECT coalesce(group_concat(t, ' '), '') FROM (\
+               SELECT detail || coalesce(point, '') || title || coalesce(session, '') AS t FROM findings \
+               UNION ALL SELECT note FROM finding_evidence)",
+        )
+    }
+}
+
+/// The plan's exact count and its upper bound without the reproductions at
+/// scan end (bn-zjj3's, an upper bound of their own).
+fn bounds(plan: &Value) -> (u64, u64) {
+    let r = &plan["plan"]["requests"];
+    let repro = plan["plan"]["stages"]["reproductions"]["at_most"]
+        .as_u64()
+        .expect("reproductions");
+    (
+        r["exact_if_silent"].as_u64().expect("exact"),
+        r["at_most"].as_u64().expect("at most") - repro,
+    )
+}
+
+/// The plan's skip of `reason`, if listed.
+fn plan_skip<'a>(report: &'a Value, reason: &str) -> Option<&'a Value> {
+    report["plan"]["skipped"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["reason"] == reason))
+}
+
+#[test]
+fn authz_the_planted_idor_is_one_finding_with_both_flows_and_no_secret() {
+    let _turn = crate::testbed_spa::turn();
+    let lab = Lab::start(&[("lab", CHECKS)]);
+    let sids = lab.authz_sessions();
+    // alice's own order: bob reads it too (the planted flaw), anonymous is 401.
+    let flow = lab.send_as("alice", "/app/api/orders/1001");
+    let (plan, envelope, sent) = lab.authz_scan(flow);
+    let report = envelope.value;
+    assert_eq!(envelope.exit, Exit::Success, "{report}");
+    assert_eq!(bounds(&plan), (3 + 5, 3 + 6), "{plan}");
+    assert_eq!(
+        sent,
+        3 + 5,
+        "the peer got the silent estimate exactly: {report}"
+    );
+    assert_eq!(
+        report["sent"],
+        json!(sent),
+        "the job counted what the peer saw"
+    );
+    assert_eq!(report["progress"]["work_ran"], 1, "{report}");
+    assert_eq!(report["findings"]["reported"], 1, "{report}");
+    assert_eq!(report["findings"]["by_severity"]["high"], 1, "{report}");
+    let job = report["job"].as_u64().expect("job");
+    assert_eq!(lab.cells(job), ["anon denied", "bob same"]);
+    assert_eq!(lab.text("SELECT check_id FROM findings"), "authz.idor");
+    assert_eq!(
+        lab.text("SELECT point_id FROM findings"),
+        "sessions:alice:bob"
+    );
+    assert_eq!(lab.text("SELECT confidence FROM findings"), "firm");
+    assert_eq!(lab.text("SELECT source FROM findings"), "builtin");
+    assert_eq!(lab.text("SELECT session FROM findings"), "bob");
+    let roles = lab.text(
+        "SELECT group_concat(role, ',') FROM (SELECT role FROM finding_evidence ORDER BY id)",
+    );
+    assert_eq!(
+        roles, "evidence,baseline,baseline,baseline,control",
+        "{roles}"
+    );
+    // The evidence is the flows this scan sent: bob's answer and alice's.
+    assert_eq!(
+        lab.query(
+            "SELECT count(*) FROM finding_evidence e JOIN flows f ON f.id = e.flow \
+             WHERE f.origin = 'scan'"
+        ),
+        5
+    );
+    assert_eq!(
+        lab.query("SELECT json_type(detail, '$.verify') IS NULL FROM findings"),
+        1,
+        "no honest response rule: no detail.verify"
+    );
+    // Names, words and sizes only: no cookie, no header value, no content.
+    let stored = lab.finding_text();
+    let status = lab.ok("scan.status", &json!({"job": job})).to_string();
+    for text in [&stored, &report.to_string(), &status] {
+        for secret in sids.iter().map(String::as_str).chain([AUTHZ_MARK]) {
+            assert!(!text.contains(secret), "a credential in {text}");
+        }
+        for content in ["2500", "total_cents", "\"teapot\""] {
+            assert!(!text.contains(content), "page content in {text}");
+        }
+    }
+    let rows =
+        lab.text("SELECT group_concat(coalesce(reason, '') || session, ' ') FROM authz_results");
+    assert!(!rows.contains(AUTHZ_MARK) && !sids.iter().any(|s| rows.contains(s.as_str())));
+    // A second scan of the same pair merges into the same finding.
+    let (_, again, _) = lab.authz_scan(flow);
+    assert_eq!(again.value["findings"]["reported"], 1, "{}", again.value);
+    assert_eq!(
+        lab.query("SELECT count(*) FROM findings"),
+        1,
+        "one per shape and pair"
+    );
+    lab.stop();
+}
+
+#[test]
+fn authz_the_invoice_control_is_denied_and_no_finding() {
+    let _turn = crate::testbed_spa::turn();
+    let lab = Lab::start(&[("lab", CHECKS)]);
+    lab.authz_sessions();
+    let flow = lab.send_as("alice", "/app/api/invoices/1001");
+    let (plan, envelope, sent) = lab.authz_scan(flow);
+    let report = envelope.value;
+    assert_eq!(sent, bounds(&plan).0, "{report}");
+    assert_eq!(report["findings"]["reported"], 0, "{report}");
+    let job = report["job"].as_u64().expect("job");
+    assert_eq!(lab.cells(job), ["anon denied", "bob denied"]);
+    assert_eq!(lab.query("SELECT count(*) FROM findings"), 0);
+    lab.stop();
+}
+
+#[test]
+fn authz_a_public_page_is_the_same_for_anonymous_and_no_finding() {
+    let _turn = crate::testbed_spa::turn();
+    let lab = Lab::start(&[("lab", CHECKS)]);
+    lab.authz_sessions();
+    let flow = lab.send_as("alice", "/app/api/catalog");
+    let (plan, envelope, sent) = lab.authz_scan(flow);
+    let report = envelope.value;
+    assert_eq!(sent, bounds(&plan).0, "{report}");
+    let job = report["job"].as_u64().expect("job");
+    assert_eq!(lab.cells(job), ["anon same", "bob same"]);
+    assert_eq!(
+        report["findings"]["reported"], 0,
+        "public by design: {report}"
+    );
+    assert_eq!(lab.query("SELECT count(*) FROM findings"), 0);
+    lab.stop();
+}
+
+#[test]
+fn authz_per_user_content_differs_and_no_finding() {
+    let _turn = crate::testbed_spa::turn();
+    let lab = Lab::start(&[("lab", CHECKS)]);
+    lab.authz_sessions();
+    let flow = lab.send_as("alice", "/app/api/me");
+    let (plan, envelope, sent) = lab.authz_scan(flow);
+    let report = envelope.value;
+    let (exact, at_most) = bounds(&plan);
+    assert!(
+        (exact..=at_most).contains(&sent),
+        "{sent} not in {exact}..={at_most}: {report}"
+    );
+    let job = report["job"].as_u64().expect("job");
+    assert_eq!(lab.cells(job), ["anon denied", "bob different"]);
+    assert_eq!(report["findings"]["reported"], 0, "{report}");
+    lab.stop();
+}
+
+/// Lead, bn-22hg: the record whose `ref` agreed by luck in the three
+/// references and changed in the candidates reads `same` once the
+/// confirming reference saw it vary (the KNOWN WEAKNESS rows of
+/// `race::BASELINE`), end to end. The record endpoint checks no session at
+/// all, so anonymous gets it too: public, no finding.
+#[test]
+fn authz_a_value_that_agreed_by_luck_is_confirmed_with_one_more_reference() {
+    let _turn = crate::testbed_spa::turn();
+    let lab = Lab::start(&[("lab", CHECKS)]);
+    lab.authz_sessions();
+    let at = lab.testbed.http_addr();
+    // The turn reset the record's steps. Steps 0 and 1 here; the capture is
+    // step 2, the scan's baselines 3 to 5, alice 6 to 8 (`ref-0002`), bob 9
+    // and anonymous 10 (`ref-0003`), the confirming reference 11.
+    for _ in 0..2 {
+        let got = exchange(
+            at,
+            &format!(
+                "GET /app/race/record-idor/admin HTTP/1.1\r\nHost: {at}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert!(got.starts_with("HTTP/1.1 200"), "{got}");
+    }
+    let flow = lab.send_as("alice", "/app/race/record-idor/admin");
+    let (plan, envelope, sent) = lab.authz_scan(flow);
+    let report = envelope.value;
+    assert_eq!(
+        sent,
+        bounds(&plan).1,
+        "the confirming reference was sent: {report}"
+    );
+    let job = report["job"].as_u64().expect("job");
+    assert_eq!(lab.cells(job), ["anon same", "bob same"]);
+    assert_eq!(report["findings"]["reported"], 0, "public: {report}");
+    lab.stop();
+}
+
+#[test]
+fn authz_without_two_sessions_is_listed_skipped_and_sends_nothing() {
+    let _turn = crate::testbed_spa::turn();
+    let lab = Lab::start(&[("lab", CHECKS)]);
+    lab.authz_sessions();
+    let flow = lab.send_as("alice", "/app/api/orders/1001");
+    let target = flow.0.to_string();
+    let before = lab.requests();
+    // authz.idor alone: nothing to scan, and the refusal says why.
+    let refused = lab
+        .call(
+            "scan.start",
+            &json!({"target": target, "checks": "authz.idor"}),
+        )
+        .expect_err("nothing to scan");
+    assert_eq!(refused.reason(), "nothing-to-scan", "{refused:?}");
+    assert!(
+        refused.message().contains("authz-no-sessions"),
+        "{refused:?}"
+    );
+    let dry = lab
+        .call(
+            "scan.start",
+            &json!({"target": target, "checks": "authz.idor", "sessions": "alice", "dry_run": true}),
+        )
+        .expect("a dry run");
+    assert_eq!(
+        plan_skip(&dry.value, "authz-one-session").map(|r| &r["count"]),
+        Some(&json!(1)),
+        "{}",
+        dry.value
+    );
+    assert!(
+        dry.advice.iter().any(|a| a.kind == "authz-not-run"),
+        "{:?}",
+        dry.advice
+    );
+    assert_eq!(lab.requests(), before, "nothing sent");
+    // Beside another check: that check's requests only, and the skip listed.
+    let page = lab.base("/app/vuln/xss/html?q=hi&page=1");
+    let before = lab.requests();
+    let envelope = lab
+        .call(
+            "scan.start",
+            &json!({"target": page.0.to_string(), "checks": "authz.idor,lab.once", "wait": true}),
+        )
+        .expect("the scan ran");
+    let report = envelope.value;
+    assert_eq!(
+        lab.requests() - before,
+        3 + 6 + 2,
+        "lab.once's alone: {report}"
+    );
+    assert!(
+        plan_skip(&report, "authz-no-sessions").is_some(),
+        "{report}"
+    );
+    assert!(
+        envelope.advice.iter().any(|a| a.kind == "authz-not-run"),
+        "{:?}",
+        envelope.advice
+    );
+    lab.stop();
+}
+
+#[test]
+fn authz_a_state_changing_endpoint_is_compared_only_with_methods_all() {
+    let _turn = crate::testbed_spa::turn();
+    let lab = Lab::start(&[("lab", CHECKS)]);
+    lab.authz_sessions();
+    let flow = lab.send_as_with("alice", "POST", "/app/vuln/xss/html?page=1", Some("a=1"));
+    let args =
+        json!({"target": flow.0.to_string(), "checks": "authz.idor", "sessions": "alice,bob"});
+    let before = lab.requests();
+    let refused = lab.call("scan.start", &args).expect_err("nothing to scan");
+    assert_eq!(refused.reason(), "nothing-to-scan", "{refused:?}");
+    assert_eq!(
+        lab.requests(),
+        before,
+        "a POST is not repeated without --methods all"
+    );
+    let mut all = args;
+    all["methods"] = json!("all");
+    let mut dry = all.clone();
+    dry["dry_run"] = json!(true);
+    let plan = lab.ok("scan.start", &dry);
+    assert_eq!(
+        plan["plan"]["state_changing"]["exact_if_silent"],
+        json!(3 + 5),
+        "{plan}"
+    );
+    all["wait"] = json!(true);
+    let report = lab.ok("scan.start", &all);
+    let (exact, at_most) = bounds(&plan);
+    let sent = lab.requests() - before;
+    assert!((exact..=at_most).contains(&sent), "{sent}: {report}");
+    assert_eq!(report["progress"]["work_ran"], 1, "{report}");
+    lab.stop();
+}
+
+#[test]
+fn authz_a_budget_stops_the_comparison_at_the_peer() {
+    let _turn = crate::testbed_spa::turn();
+    let lab = Lab::start(&[("lab", CHECKS)]);
+    lab.authz_sessions();
+    let flow = lab.send_as("alice", "/app/api/orders/1001");
+    let before = lab.requests();
+    let envelope = lab
+        .call(
+            "scan.start",
+            &json!({"target": flow.0.to_string(), "checks": "authz.idor",
+                    "sessions": "alice,bob", "max_requests": 5, "wait": true}),
+        )
+        .expect("the scan ran");
+    let report = envelope.value;
+    // The scan's 3 baselines and 2 of alice's references: then the budget.
+    assert_eq!(lab.requests() - before, 5, "{report}");
+    assert_eq!(report["state"], "budget", "{report}");
+    assert_eq!(report["findings"]["reported"], 0, "{report}");
+    assert_eq!(envelope.exit, Exit::GateFailed, "{report}");
+    lab.stop();
+}
+
+#[test]
+fn authz_a_session_paused_by_its_logged_out_answer_is_skipped_with_the_reason() {
+    let _turn = crate::testbed_spa::turn();
+    let lab = Lab::start(&[("lab", CHECKS)]);
+    let at = lab.testbed.http_addr();
+    let sid = testbed_login(at, "alice");
+    lab.ok(
+        "sessions.create",
+        &json!({"name": "alice", "domain": ["127.0.0.1"], "cookie": [format!("sid={sid}")]}),
+    );
+    // bob's cookie is not a session of the testbed: his answer is 401, his
+    // rule says logged out, and with no login to run he is paused.
+    lab.ok(
+        "sessions.create",
+        &json!({"name": "bob", "domain": ["127.0.0.1"], "cookie": ["sid=not-a-session"],
+                "logged_out": "status:401"}),
+    );
+    let flow = lab.send_as("alice", "/app/api/orders/1001");
+    let (plan, envelope, sent) = lab.authz_scan(flow);
+    let report = envelope.value;
+    assert!(sent <= bounds(&plan).1, "{sent}: {report}");
+    let job = report["job"].as_u64().expect("job");
+    let cells = lab.cells(job);
+    assert_eq!(cells[1], "bob skipped", "{cells:?}");
+    assert_eq!(
+        lab.text(&format!(
+            "SELECT reason FROM authz_results WHERE job = {job} AND session = 'bob'"
+        )),
+        "session-paused"
+    );
+    assert_eq!(report["findings"]["reported"], 0, "{report}");
+    // The next scan: one usable session, so the check does not run.
+    let dry = lab
+        .call(
+            "scan.start",
+            &json!({"target": flow.0.to_string(), "checks": "authz.idor",
+                    "sessions": "alice,bob", "dry_run": true}),
+        )
+        .expect("a dry run");
+    assert!(
+        plan_skip(&dry.value, "authz-one-session").is_some(),
+        "{}",
+        dry.value
+    );
+    let warned = dry
+        .advice
+        .iter()
+        .find(|a| a.kind == "authz-not-run")
+        .expect("the advice");
+    assert!(warned.message.contains("bob paused"), "{}", warned.message);
     lab.stop();
 }
 

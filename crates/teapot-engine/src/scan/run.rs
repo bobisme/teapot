@@ -554,7 +554,19 @@ pub async fn run_in_job(
                 baseline: baseline.clone(),
                 probe: point_probe.and_then(|pr| serde_json::to_value(pr).ok()),
             };
-            let outcome = Box::pin(run_active(cx, engine, run)).await;
+            // bn-3twn: a built-in check runs in Rust (`checks::authz`), not as a script.
+            let outcome = if crate::checks::authz::is_builtin(check) {
+                let named = &p.report.settings.sessions;
+                match Box::pin(crate::checks::authz::run(cx, engine, &run, named)).await {
+                    Ok(outcome) => outcome,
+                    Err(reason) => {
+                        p.skip(reason, 1);
+                        continue;
+                    }
+                }
+            } else {
+                Box::pin(run_active(cx, engine, run)).await
+            };
             ran += 1;
             p.report.progress.work_ran += 1;
             reported += outcome.findings.len() as u64;

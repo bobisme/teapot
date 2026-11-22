@@ -179,15 +179,17 @@ fn advice<'a>(v: &'a Value, kind: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// The ids of the listed checks that are not bundled in the binary (the
-/// bundled packs, bn-3j26 and the other passive packs, are asserted on
-/// their own: see [`bundled_ids`]).
+/// The ids of the listed checks that are not compiled into the binary: not
+/// the bundled packs (bn-3j26 and the other passive packs, asserted on their
+/// own: see [`bundled_ids`]) and not a built-in Rust check (bn-3twn's
+/// `authz.idor`, always present), so these are the script checks of the
+/// world.
 fn ids(v: &Value) -> Vec<&str> {
     v["checks"]
         .as_array()
         .expect("rows")
         .iter()
-        .filter(|r| r["source"] != "bundled")
+        .filter(|r| r["source"] != "bundled" && r["source"] != "builtin")
         .filter_map(|r| r["id"].as_str())
         .collect()
 }
@@ -321,17 +323,23 @@ fn with_an_engine_the_user_checks_are_listed_with_a_header_and_untrusted_ones_ar
         "{text}"
     );
 
-    // The printed Next line runs as printed. The first row is a bundled
-    // check (bundled scripts load first), which has no file.
+    // The printed Next line runs as printed. The first row is a check
+    // compiled into the binary (the built-in authz.idor, bn-3twn, then the
+    // bundled packs), which has no file.
     let (_, listed) = w.json(&["checks", "list"]);
     let line = next(&listed).expect("a next line").to_owned();
     let first = listed["checks"][0]["id"].as_str().expect("a first row");
-    assert_eq!(listed["checks"][0]["source"], "bundled", "{listed:#}");
+    let compiled_in = |r: &Value| r["source"] == "builtin" || r["source"] == "bundled";
+    assert!(compiled_in(&listed["checks"][0]), "{listed:#}");
     assert_eq!(line, format!("teapot checks show {first}"));
     let words: Vec<&str> = line.split(' ').skip(1).collect();
     let (exit, v) = w.json(&words);
     assert_eq!(exit, 0, "{v:#}");
-    assert_eq!(v["check"]["source"], "bundled", "{v:#}");
+    assert!(compiled_in(&v["check"]), "{v:#}");
+    assert!(
+        v["check"]["file"].is_null(),
+        "a compiled-in check has no file: {v:#}"
+    );
     // The user's check names its file.
     let (exit, v) = w.json(&["checks", "show", "headers.csp"]);
     assert_eq!(exit, 0, "{v:#}");
