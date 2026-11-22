@@ -29,6 +29,9 @@ pub struct Registrations {
     /// call order, each checked at the call (`crate::api::check`).
     pub checks: Vec<crate::api::check::CheckReg>,
     // bn-3jf5: `leads: Vec<LeadReg>` (`t.lead`).
+    /// `t.lead{...}` calls (bn-3jf5), in call order, each checked at the
+    /// call (`crate::api::lead`).
+    pub leads: Vec<crate::api::lead::LeadReg>,
 }
 
 /// One `t.challenge.signature{...}` (bn-1jao), already checked with

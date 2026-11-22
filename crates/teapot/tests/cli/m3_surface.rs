@@ -507,11 +507,18 @@ fn the_lua_api_topic_prints_every_row_of_the_reference() {
     // The other topics carry no reference.
     let other = lab.valid(&["guide", "scripts"], 0);
     assert!(other["guide"].get("reference").is_none(), "{other}");
-    // `t.lead` is of a later version, and says which (`t.check` came in
-    // M5, bn-2324).
-    let check = rows.iter().find(|r| r["name"] == "t.lead").expect("t.lead");
+    // `t.later` is the reserved name of a later version, and says so
+    // (`t.check` came in M5, bn-2324; `t.lead` and `t.findings`, bn-3jf5).
+    let check = rows
+        .iter()
+        .find(|r| r["name"] == "t.later")
+        .expect("t.later");
     assert_eq!(check["works_in"], "later", "{check}");
-    assert_eq!(check["available_in"], "M5", "{check}");
+    assert_eq!(check["available_in"], "a later version", "{check}");
+    for name in ["t.lead", "t.findings.list", "t.findings.get"] {
+        let row = rows.iter().find(|r| r["name"] == name).expect(name);
+        assert_ne!(row["works_in"], "later", "{row}");
+    }
 }
 
 // ----------------------------------------- script-supplied text is escaped

@@ -43,17 +43,14 @@ pub const REFERENCE: &[ApiEntry] = &[
     // the comment line above it, so the two deletions never touch.
     // bn-2324: the "later" t.check.
     // bn-3jf5: the "later" t.lead and t.findings.
+    // (bn-3jf5: t.lead and t.findings are real now, rows at the end. No later
+    // API is left: `t.later` is a reserved name that keeps the not-available
+    // path, the lint's finding and the guide's `later` rows tested.)
     ApiEntry {
-        name: "t.lead",
-        availability: Availability::Later("M5"),
-        signature: "t.lead{id, title, weight, run}",
-        summary: "lead rules",
-    },
-    ApiEntry {
-        name: "t.findings",
-        availability: Availability::Later("M5"),
-        signature: "t.findings",
-        summary: "findings",
+        name: "t.later",
+        availability: Availability::Later("a later version"),
+        signature: "t.later",
+        summary: "A reserved name, not an API: it raises not-available in every state. It exists so that the way a script meets an API of a later version of teapot stays defined and tested.",
     },
     // M3 (notes/m3-layout.md): each bone adds its entries under its own slot.
     // bn-1px3: flow, flow.request, flow.response (read).
@@ -705,7 +702,9 @@ pub const REFERENCE: &[ApiEntry] = &[
     // bn-2hj1: the active check's ctx (bn-bgg0 adds ctx:timing to its rows).
 
     // bn-3jf5: t.lead, t.findings.list, t.findings.get.
-
+    crate::api::lead::REFERENCE[0],
+    crate::api::findings::REFERENCE[0],
+    crate::api::findings::REFERENCE[1],
     // bn-hpz2: t.html.parse and the document's methods.
     crate::api::html::REFERENCE[0],
     crate::api::html::REFERENCE[1],

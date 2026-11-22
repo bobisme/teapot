@@ -175,7 +175,7 @@ return {
   util = t.util.hex.encode('A'),
   own = getmetatable(setmetatable({}, m)) == m,
   env = load('return x', 'c', 't', { x = 5 })(),
-  later = tostring(select(2, pcall(function() return t.findings.list end))):find('not available') ~= nil,
+  later = tostring(select(2, pcall(function() return t.later.list end))):find('not available') ~= nil,
 }";
     let v = run(&host, locked(1, chunk, &tx), &rx).expect("ran");
     let routes = v["routes"].as_object().expect("routes");
