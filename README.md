@@ -4,9 +4,178 @@
 
 teapot is a terminal intercepting proxy for testing the security of web
 applications: a command-line tool and a TUI that sit between a client and a
-server, record the traffic, and let you inspect, replay and modify it.
+server, record the traffic, and let you inspect, replay and modify it. It is
+meant to do the job of Burp Suite, ZAP or mitmproxy from a shell, and to be as
+easy for a coding agent to drive as for a person.
 
-Status: pre-alpha, nothing usable yet.
+## Status
+
+**Pre-release.** Version 0.1.0, built from source, no packaged release yet.
+The first packaged release is the end of milestone 6. The commands and file
+formats can still change.
+
+The work goes milestone by milestone ([notes/plan.md](notes/plan.md), section
+11). As of 2026-11-21:
+
+- **M0 Spikes and skeleton: done.** [Record](notes/m0-spikes.md).
+- **M1 Capture: done.** [Record](notes/m1-exit.md).
+- **M2 Manipulate: done.** [Record](notes/m2-exit.md).
+- **M3 Extend (Lua): done.** [Record](notes/m3-exit.md).
+- **M4 Sessions and discovery: in progress.** Most of it is on `main`; see below.
+- **M5 Find (scanner, fuzzer, findings): not started.** Planned in
+  [notes/m5-plan-fixes.md](notes/m5-plan-fixes.md).
+- **M6 Harden and widen (HTTP/2, packaging): not started.**
+
+Each finished milestone has a record in `notes/` that lists its exit criteria
+and the test or recorded session that shows each one.
+
+### What works today
+
+Everything in this list is on `main` and covered by tests that run in CI.
+
+Capture (M1):
+
+- An HTTP/1.1 proxy with TLS interception through its own CA (`teapot ca`),
+  streaming responses and server-sent events, and WebSocket relay.
+- `teapot browser` starts an installed Chromium, Chrome, Brave or Edge that
+  already uses the proxy and trusts the CA. `teapot run -- <command>` does the
+  same for one command.
+- Flows are stored in a project directory (`.teapot/`). `flows list`, `show`,
+  `tail`, `diff`, `export` (HAR, curl, HTTPie, raw) and `import` (HAR), with a
+  filter language shared by the CLI and the TUI.
+- Listener modes: regular, reverse (`--mode reverse:https://host`) and through
+  an upstream proxy (`--mode upstream:http://host:3128`).
+- `teapot doctor`, `projects backup` and `projects verify`. A project survives
+  the engine being killed in the middle of a capture.
+
+Manipulate (M2):
+
+- Scope (`teapot scope`), intercept with rules (`teapot intercept`), match and
+  replace rules (`teapot rules`), `flows replay`, `requests send`,
+  `decode` and `encode`.
+- The TUI: run `teapot` at a terminal. Flow table, message view, filter bar
+  with completion, command palette, request editor, intercept editor, diff,
+  mouse support.
+
+Extend (M3):
+
+- Lua scripts: hooks on request and response headers and bodies, commands
+  defined in Lua that appear in the CLI and the palette, `t.http.send`,
+  `t.flows`, `t.store`, `t.scope` and `teapot lua eval`. A project script runs
+  only after a person trusts it by digest (`teapot scripts trust`).
+- Scope suggestions and noise classification.
+
+Sessions and discovery (M4, the part that is merged):
+
+- Jobs with budgets and `teapot jobs list|stop`.
+- A site map and a parameter inventory built from captured traffic:
+  `teapot sitemap show`, `teapot params list` (sensitive values masked unless
+  `--values`), and a Sitemap view in the TUI.
+- Sessions: `teapot sessions create|capture|check|use|list|show|set|remove`. A
+  session holds cookies and credentials for one identity and may be sent only
+  to the origins it names. `--session NAME|anon|none` on every command that
+  sends. Logged-out detection and CSRF token refresh.
+- Macros: multi-step sequences in TOML that refer to credentials by name and
+  never contain them. `teapot macros record|stop|create|check|run|verify`, and
+  `flows replay --macro NAME --step N` to test one step with fresh values in
+  the steps before it.
+- Challenge pages (bot protection) are recognised and never mistaken for an
+  application answer.
+
+### Being built now (rest of M4)
+
+- `teapot crawl` in HTTP mode and in browser mode.
+- `teapot authz compare` and `authz matrix`: replay requests as other sessions
+  and report where another user got the same answer.
+- Re-login when a session expires in the middle of a job.
+- A Sessions view in the TUI.
+
+### Not built yet
+
+- The scanner, the fuzzer, findings and leads (M5).
+- HTTP/2, WebSocket interception and editing, SOCKS5, packaged binaries (M6).
+
+Known limits today: HTTP/1.1 only. Developed and tested on Linux; nothing else
+is tested yet.
+
+## Build and try it
+
+You need the Rust toolchain (the version is pinned in `rust-toolchain.toml`)
+and, for `teapot browser`, a Chromium-based browser.
+
+```sh
+cargo install --path crates/teapot --locked    # or: just install
+teapot doctor            # checks the installation; every failed check names its fix
+teapot projects init     # makes a .teapot directory here
+teapot proxy start --detach --listen 127.0.0.1:8080
+teapot browser https://app.example.test/
+teapot flows list
+teapot                   # the TUI
+teapot proxy stop
+```
+
+teapot teaches its own use:
+
+- `teapot --help` lists every command; `teapot <command> --help` has
+  arguments, examples and an agent workflow.
+- `teapot guide` lists task recipes (`start`, `capture`, `intercept`, `replay`,
+  `scripts`, `sessions`, `macros` and others); `teapot guide capture` prints one.
+- `teapot schema <command>` prints the JSON schema of a command's arguments
+  and result.
+
+Only test systems you are allowed to test.
+
+## What keeps it inside the lines
+
+- **Scope.** teapot sends or edits a request only toward a host in scope. A
+  refusal exits with code 4 and prints the exact command that would allow it.
+- **Pass.** An engagement can be bound to a
+  [hallpass](https://github.com/bobisme/hallpass) pass: the addresses, the time
+  window and the request ceilings the owner approved. Everything teapot
+  originates is checked against it. Without a pass teapot says it is unbound.
+- **Enforcement.** On Linux, with a pass attached, the engine runs under
+  [playpen](https://github.com/bobisme/playpen), so the kernel refuses what the
+  pass does not allow, including traffic from the browser and from child
+  commands. `--no-enforce` opts out.
+- **Stop.** `teapot stop` halts every job and all traffic teapot originates.
+- **Credentials.** Session credentials stay in the project database. Macro
+  files, command output, logs and the audit log carry names and sizes, not
+  values.
+- **Confirmation.** Commands that change state on a target or delete data ask
+  first, or need `--yes`; `--dry-run` shows what would be sent.
+
+## For agents
+
+Every command takes `--json` and prints one envelope
+(`{"<key>": ..., "advice": [...]}`) on stdout; errors go to stderr as
+`{"error": ...}` with the command that fixes them. Text output ends with a
+`Next:` line that runs as printed. Exit codes: 0 ok, 1 usage error, 2 system
+error, 3 gate failed, 4 refused. `teapot guide agents` has the workflow.
+
+## Repository layout
+
+- `crates/teapot`: the binary (CLI front end and TUI launcher).
+- `crates/teapot-api`: command declarations, argument and result types, schemas.
+- `crates/teapot-core`: pure code: HTTP/1 codec, filter language, diff,
+  correlation, crawl frontier, authorization classes.
+- `crates/teapot-engine`: the proxy, the pass gate, jobs, sessions, macros and
+  the command handlers.
+- `crates/teapot-store`: the project database and config.
+- `crates/teapot-lua`: the Lua states and API.
+- `crates/teapot-tui`: the terminal UI.
+- `crates/teapot-testbed`: a deliberately flawed web application the tests run
+  against, on loopback.
+- `crates/teapot-lab`: the deterministic test harness (virtual network, clock
+  and resolver).
+- `notes/`: the plan, the layout note of each milestone and the milestone
+  records.
+
+## Development
+
+`just check` runs everything that must pass before a commit and in CI:
+formatting, clippy and the tests. `just --list` shows the other recipes (fuzz
+targets, the Lua benchmark, licence checks). Work is tracked in bones (`bn`)
+and done in maw workspaces; [AGENTS.md](AGENTS.md) has the rules.
 
 ## Licence
 
