@@ -1,0 +1,24 @@
+ teapot  proxy ?  intercept -
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads
+             # Host       Path               St│ Request   Response   Timing   N
+                                               │No flow selected
+                                               │
+                                               │
+  ┌ requests send ───────────────────────────────────────────────────────────┐
+  │ failed: the outcome is unknown: the connection closed; the server may    │
+  │ have acted on the request, so it was not sent again (flow 198, 106 bytes │
+  │ written, state interrupted) (exit 2, outcome-unknown)                    │
+  │                                                                          │
+  │ next:                                                                    │
+  │   flow 198's outcome is unknown: the server may have acted on it; look   │
+  │ at the target before sending it again                                    │
+  │     teapot flows replay 198                                              │
+  │     teapot flows show 198                                                │
+  │ Enter :flows show 198  Esc close  Up/Down scroll                         │
+  └──────────────────────────────────────────────────────────────────────────┘
+   requests.send: the outcome is unknown: the connection closed; the server may
+   have acted on the request, so it was not sent again (flow 198, 106 bytes
+   written, state interrupted)
+
+ requests.send: the outcome is unknown: the connection closed; the server may ha
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move

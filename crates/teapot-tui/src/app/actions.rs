@@ -57,7 +57,7 @@
 use std::time::Instant;
 
 use serde_json::Value;
-use teapot_api::registry::{CommandError, Confirmation, Envelope, reason};
+use teapot_api::registry::{CommandError, Confirmation, Envelope, WILL_DO, reason};
 
 use super::client::Call;
 use super::{App, Msg};
@@ -900,6 +900,13 @@ pub const ACTIONS: &[ActionDef] = &[
     )
     .hint("run")
     .help("Run the macro the dialog asked about"),
+    // bn-29ty: the macro dialog's Enter.
+    ActionDef::ui(
+        crate::views::sessions::MACRO_AS_CHOSEN,
+        crate::views::sessions::macro_as_chosen,
+    )
+    .hint("run")
+    .help("Ask what running the macro as the chosen session sends"),
     // bn-31vi: the jobs count opens the jobs in the result overlay; the editor's
     // session selector.
     ActionDef::ui(
@@ -1290,7 +1297,8 @@ pub fn run_call(app: &App, action: ActionId, call: Call) -> Cmd<Msg> {
 /// never the CLI's "confirm it with --yes", and "destructive" only for a
 /// command that declares itself so. A script command at level 2 only by
 /// default says it did not declare what it changes.
-pub(crate) fn run_question(app: &App, command: &str) -> String {
+pub(crate) fn run_question(app: &App, call: &Call, error: &CommandError) -> String {
+    let command = call.command.as_str();
     let words = command.replace('.', " ");
     let info = app.catalog().get(command).cloned();
     let summary = info
@@ -1315,8 +1323,60 @@ pub(crate) fn run_question(app: &App, command: &str) -> String {
         Some(c) => format!("Script `{}` declares it destructive.", c.script),
         None => "It is destructive.".to_owned(),
     };
-    format!("{text} {why}")
+    // bn-29ty: what the command will send, in its own words (the registry's
+    // `confirm_detail`, carried as the `will-do` advice of the refusal), and
+    // as which session. Target text is escaped and cut.
+    let detail = error
+        .advice()
+        .iter()
+        .find(|a| a.kind == WILL_DO)
+        .map(|a| bounded(&a.message, DETAIL_CHARS))
+        .filter(|d| !d.is_empty());
+    let mut out = format!("{text} {why}");
+    if let Some(detail) = detail {
+        out = format!("{out} What it sends: {}.", detail.trim_end_matches('.'));
+    }
+    if let Some(session) = sent_as(call) {
+        out.push(' ');
+        out.push_str(&session);
+    }
+    out
 }
+
+/// Longest `will-do` text a confirm dialog shows.
+const DETAIL_CHARS: usize = 400;
+
+/// `text` escaped and cut to `n` characters.
+fn bounded(text: &str, n: usize) -> String {
+    crate::render_backend::grid::fit(text, n, None)
+        .trim_end()
+        .to_owned()
+}
+
+/// Which session a call sends as, in words: its `session` argument, else the
+/// project default.
+fn sent_as(call: &Call) -> Option<String> {
+    let takes_session = call
+        .args
+        .as_object()
+        .is_some_and(|a| a.contains_key("session"))
+        || SESSION_COMMANDS.contains(&call.command.as_str());
+    if !takes_session {
+        return None;
+    }
+    Some(match call.args["session"].as_str() {
+        Some("anon") => "Sent as anon (no credentials).".to_owned(),
+        Some("none") => "Sent with no session.".to_owned(),
+        Some(name) => format!("Sent as session {}.", bounded(name, 64)),
+        None => {
+            "Sent as the project default session, or with none if there is no default.".to_owned()
+        }
+    })
+}
+
+/// Commands that send as a session and so are asked about it even when the
+/// call names none.
+const SESSION_COMMANDS: &[&str] = &["macros.verify", "macros.run", "crawl.start"];
 
 /// A command finished. A destructive command that wants a yes is asked
 /// again with a confirm dialog; everything else is kept for the shell
@@ -1333,7 +1393,7 @@ fn on_done(app: &mut App, done: CommandDone) -> Cmd<Msg> {
         && done.call.confirmation == Confirmation::None
     {
         let title = app.keymap.find(done.action).map_or("Confirm", |d| d.help);
-        let question = run_question(app, &done.call.command);
+        let question = run_question(app, &done.call, error);
         app.confirm(
             Confirm::new(title, question, Msg::ActionConfirmed(done.action))
                 .labels("Run", "Cancel"),

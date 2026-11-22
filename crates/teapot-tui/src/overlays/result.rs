@@ -15,15 +15,25 @@
 //! with the confirmation (the dialog's yes carries it, [`Msg::Line`]), as for
 //! a key's command.
 //!
+//! bn-29ty: the result of `crawl start`, `crawl status` and `crawl stop` is
+//! shown as one summary line first ([`crawl_line`]); Enter then shows the
+//! whole result, and the next step is `n` (or Enter again once it is shown).
+//! A `sessions capture --wait` shows a [`waiting`] note until it answers. An
+//! advice whose message is its own command (a `next`) is printed once.
+//!
 //! Owner: bn-fh0.
+
+pub mod waiting;
 
 use std::cell::Cell;
 
+use teapot_api::commands::crawl::CrawlReport;
 use teapot_api::registry::{Advice, Confirmation, Exit, default_command, reason};
 
 use super::command_line::Request;
 use crate::app::actions::CommandDone;
 use crate::app::{App, Msg};
+use crate::render_backend::grid::fit;
 use crate::render_backend::{
     Confirm, Event, Handled, Key, KeyCode, Line, Modal, Rect, Role, Span, Style, Surface, Wrap,
 };
@@ -40,12 +50,14 @@ const WIDTH: u16 = 100;
 /// Handles a reply to the `:` line. True when it asked for a yes instead of
 /// showing the result (the caller then does nothing more with it).
 pub(crate) fn on_done(app: &mut App, done: &CommandDone) -> bool {
+    // bn-29ty: the answer ends the waiting note, if one is up.
+    app.close_overlay(waiting::NAME);
     if let Err(error) = &done.result
         && error.reason() == reason::CONFIRMATION_REQUIRED
         && done.call.confirmation == Confirmation::None
     {
         let again = Msg::Line(Request::Run(done.call.clone().confirmed()));
-        let question = crate::app::actions::run_question(app, &done.call.command);
+        let question = crate::app::actions::run_question(app, &done.call, error);
         app.confirm(Confirm::new("Confirm", question, again).labels("Run", "Cancel"));
         return true;
     }
@@ -57,11 +69,48 @@ fn words(command: &str) -> String {
     command.replace('.', " ")
 }
 
+/// bn-29ty: the one-line summary of a crawl's report, for `crawl start`,
+/// `crawl status` and `crawl stop`; `None` for any other command or a value
+/// that is not a crawl report. Counts and the engine's own words only: no
+/// seed, URL or other text of the target.
+fn crawl_line(command: &str, value: &serde_json::Value) -> Option<String> {
+    if !matches!(command, "crawl.start" | "crawl.status" | "crawl.stop") {
+        return None;
+    }
+    let report: CrawlReport = serde_json::from_value(value.clone()).ok()?;
+    let cut = |text: &str| fit(text, 48, None).trim_end().to_owned();
+    let job = report
+        .job
+        .map_or_else(|| "(planned)".to_owned(), |j| format!("job {j}"));
+    let reason = report
+        .reason
+        .as_deref()
+        .map_or_else(String::new, |r| format!(" ({})", cut(r)));
+    let mode = if report.browser.is_some() {
+        "browser"
+    } else {
+        "http"
+    };
+    let session = report.session.name.as_deref().unwrap_or("no session");
+    Some(format!(
+        "crawl {job}: {}{reason}, {mode}, as {}, {} pages, {} failed, {} refused, {} units",
+        cut(&report.state),
+        cut(session),
+        report.pages,
+        report.failed,
+        report.refused_total,
+        report.units,
+    ))
+}
+
 /// The result of one command, on the overlay stack.
 #[derive(Debug)]
 pub struct ResultView {
     title: String,
     lines: Vec<(String, Role)>,
+    /// bn-29ty: the whole result, kept back behind a summary line until
+    /// Enter, and the row it goes in at.
+    held: Option<(usize, Vec<(String, Role)>)>,
     next: Option<String>,
     scroll: usize,
     /// Rows the last frame had for the text.
@@ -74,6 +123,7 @@ impl ResultView {
     pub fn of(done: &CommandDone) -> Self {
         let mut lines: Vec<(String, Role)> = Vec::new();
         let mut next = None;
+        let mut held = None;
         let advice: &[Advice] = match &done.result {
             Ok(envelope) => {
                 let status = if envelope.exit == Exit::Success {
@@ -82,18 +132,19 @@ impl ResultView {
                     (format!("exit {}", envelope.exit.code()), Role::Warning)
                 };
                 lines.push(status);
+                let mut body: Vec<(String, Role)> = Vec::new();
                 let pretty = serde_json::to_string_pretty(&envelope.value)
                     .unwrap_or_else(|e| format!("(the result is not JSON: {e})"));
                 let total = pretty.lines().count();
-                lines.push((format!("{}:", envelope.key), Role::Header));
-                lines.extend(
+                body.push((format!("{}:", envelope.key), Role::Header));
+                body.extend(
                     pretty
                         .lines()
                         .take(MAX_LINES)
                         .map(|l| (l.to_owned(), Role::Text)),
                 );
                 if total > MAX_LINES {
-                    lines.push((
+                    body.push((
                         format!(
                             "... {} more lines (teapot {} --json prints them all)",
                             total - MAX_LINES,
@@ -101,6 +152,12 @@ impl ResultView {
                         ),
                         Role::Muted,
                     ));
+                }
+                if let Some(line) = crawl_line(&done.call.command, &envelope.value) {
+                    lines.push((line, Role::Text));
+                    held = Some((lines.len(), body));
+                } else {
+                    lines.extend(body);
                 }
                 &envelope.advice
             }
@@ -125,7 +182,11 @@ impl ResultView {
             lines.push((String::new(), Role::Text));
             lines.push(("next:".to_owned(), Role::Header));
             for a in advice {
-                lines.push((format!("  {}", a.message), Role::Text));
+                // bn-29ty: a `next` carries its command as its message too;
+                // the command is printed once.
+                if a.command.as_deref() != Some(a.message.as_str()) {
+                    lines.push((format!("  {}", a.message), Role::Text));
+                }
                 if let Some(command) = &a.command {
                     lines.push((format!("    {command}"), Role::Accent));
                 }
@@ -139,6 +200,7 @@ impl ResultView {
         Self {
             title: format!(" {} ", words(&done.call.command)),
             lines,
+            held,
             next,
             scroll: 0,
             height: Cell::new(1),
@@ -169,6 +231,13 @@ impl ResultView {
     fn on_key(&mut self, key: Key) -> Handled<Msg> {
         match (key.code, key.typed()) {
             (KeyCode::Esc, _) | (_, Some('q')) => Handled::Close,
+            // bn-29ty: the first Enter on a summary shows the whole result.
+            (KeyCode::Enter, _) if self.held.is_some() => {
+                if let Some((at, body)) = self.held.take() {
+                    self.lines.splice(at..at, body);
+                }
+                Handled::Consumed
+            }
             (KeyCode::Enter, _) | (_, Some('n')) => {
                 self.next.as_ref().map_or(Handled::Close, |next| {
                     Handled::CloseWith(Msg::Line(Request::Open(next.clone())))
@@ -246,10 +315,14 @@ impl Modal<Msg> for ResultView {
             .map(|(l, role)| Line::from_spans([Span::role(l.as_str(), *role)]))
             .collect();
         surface.text(text_area, &shown, Wrap::Word);
-        let keys = self.next.as_ref().map_or_else(
-            || " Esc close  Up/Down scroll".to_owned(),
-            |next| format!(" Enter :{next}  Esc close  Up/Down scroll"),
-        );
+        let keys = match (&self.held, &self.next) {
+            (Some(_), Some(next)) => {
+                format!(" Enter full result  n :{next}  Esc close  Up/Down scroll")
+            }
+            (Some(_), None) => " Enter full result  Esc close  Up/Down scroll".to_owned(),
+            (None, Some(next)) => format!(" Enter :{next}  Esc close  Up/Down scroll"),
+            (None, None) => " Esc close  Up/Down scroll".to_owned(),
+        };
         let row = inner.row(inner.height.saturating_sub(1));
         surface.line(row, &Line::from_spans([Span::role(keys, Role::Muted)]));
     }

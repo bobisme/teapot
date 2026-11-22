@@ -202,3 +202,149 @@ impl Modal<Msg> for CompareDialog {
         );
     }
 }
+
+// bn-29ty: the session a macro run is sent as.
+
+/// The macro dialog's name on the modal stack.
+pub const MACRO_NAME: &str = "sessions.macro-as";
+
+/// Hit target of a line of the macro dialog; the index is the line.
+pub const MACRO_CHOICE: &str = "sessions.macro-as.choice";
+
+/// The small dialog `r` opens in the Macros panel: which session the macro
+/// is sent as. One line per stored session, then `anon` (no credentials) and
+/// `none` (no session); Up and Down (or `j` and `k`) move, Enter goes on to
+/// the engine's account of the run and then the confirm, Esc cancels. Nothing
+/// is sent by this dialog.
+#[derive(Debug)]
+pub struct MacroAsDialog {
+    macro_name: String,
+    choices: Vec<Choice>,
+    selected: usize,
+    inbox: Arc<Mutex<Inbox>>,
+}
+
+impl MacroAsDialog {
+    /// The dialog for `macro_name` over `choices`, with `selected` the line
+    /// that starts chosen.
+    pub(super) const fn new(
+        macro_name: String,
+        choices: Vec<Choice>,
+        selected: usize,
+        inbox: Arc<Mutex<Inbox>>,
+    ) -> Self {
+        Self {
+            macro_name,
+            choices,
+            selected,
+            inbox,
+        }
+    }
+
+    fn go_on(&self) -> Handled<Msg> {
+        let Some(choice) = self.choices.get(self.selected) else {
+            return Handled::Consumed;
+        };
+        super::lock(&self.inbox).macro_as = Some(choice.name.clone());
+        Handled::CloseWith(Msg::Action(super::MACRO_AS_CHOSEN))
+    }
+}
+
+impl Modal<Msg> for MacroAsDialog {
+    fn name(&self) -> &'static str {
+        MACRO_NAME
+    }
+
+    fn handle(&mut self, event: &Event) -> Handled<Msg> {
+        match event {
+            Event::Key(key) => match (key.code, key.typed()) {
+                (KeyCode::Esc, _) => Handled::Close,
+                (KeyCode::Enter, _) => self.go_on(),
+                (KeyCode::Down, _) | (_, Some('j')) => {
+                    self.selected = (self.selected + 1).min(self.choices.len().saturating_sub(1));
+                    Handled::Consumed
+                }
+                (KeyCode::Up, _) | (_, Some('k')) => {
+                    self.selected = self.selected.saturating_sub(1);
+                    Handled::Consumed
+                }
+                _ => Handled::Consumed,
+            },
+            Event::Mouse(m) if m.kind == MouseKind::Down(MouseButton::Left) => {
+                if let Some(hit) = m.hit.filter(|h| h.target == MACRO_CHOICE) {
+                    self.selected = hit.index;
+                }
+                Handled::Consumed
+            }
+            _ => Handled::Consumed,
+        }
+    }
+
+    fn view(&self, surface: &mut Surface<'_, '_>, screen: Rect) {
+        let width = screen.width.saturating_sub(4).clamp(24, 76);
+        let shown = u16::try_from(self.choices.len().min(10)).unwrap_or(10);
+        let area = screen.centered(width, shown + 7);
+        surface.fill(area, Style::new());
+        let inner = surface.panel(area, "Run the macro as which session?", Style::new());
+        let w = usize::from(inner.width.saturating_sub(2));
+        let x = inner.x + 1;
+        let mut y = inner.y;
+        let put = |surface: &mut Surface<'_, '_>, y: u16, text: &str, role: Role| {
+            surface.line(
+                Rect::new(x, y, inner.width.saturating_sub(2), 1),
+                &Line::from_spans([Span::role(fit(text, w, None), role)]),
+            );
+        };
+        put(
+            surface,
+            y,
+            &format!("Macro: {}", self.macro_name),
+            Role::Text,
+        );
+        y += 1;
+        put(
+            surface,
+            y,
+            "Nothing is sent yet: the next dialog says what a run sends.",
+            Role::Muted,
+        );
+        y += 1;
+        let first = self
+            .selected
+            .saturating_sub(usize::from(shown).saturating_sub(1));
+        for (i, choice) in self
+            .choices
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(usize::from(shown))
+        {
+            let mut text = format!(
+                "({}) {}",
+                if i == self.selected { '*' } else { ' ' },
+                choice.name
+            );
+            if let Some(note) = &choice.note {
+                text.push_str(" (");
+                text.push_str(note);
+                text.push(')');
+            }
+            let style = if i == self.selected {
+                Role::Selected.style()
+            } else {
+                Style::new()
+            };
+            let rect = Rect::new(x, y, inner.width.saturating_sub(2), 1);
+            surface.line(rect, &Line::styled(fit(&text, w, None).as_str(), style));
+            surface.record_hit(rect, MACRO_CHOICE, i);
+            y += 1;
+        }
+        y += 1;
+        put(
+            surface,
+            y,
+            "Up/Down: choose   Enter: go on   Esc: cancel",
+            Role::Muted,
+        );
+    }
+}

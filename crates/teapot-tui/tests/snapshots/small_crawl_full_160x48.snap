@@ -1,0 +1,48 @@
+ teapot  proxy ?  intercept -
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads
+             # Method  Host   ┌ crawl start ─────────────────────────────────────────────────────────────────────────────────────┐es
+                              │ ok                                                                                               │
+                              │ crawl job 7: running, http, as alice, 12 pages, 1 failed, 2 refused, 137 units                   │
+                              │ crawl:                                                                                           │
+                              │ {                                                                                                │
+                              │   "avoided": [],                                                                                 │
+                              │   "avoided_count": 0,                                                                            │
+                              │   "blocked": 0,                                                                                  │
+                              │   "blocked_hosts": [],                                                                           │
+                              │   "browser": null,                                                                               │
+                              │   "cut": {                                                                                       │
+                              │     "bodies_cut": 0,                                                                             │
+                              │     "discovery_truncated": 0,                                                                    │
+                              │     "forms_truncated": 0,                                                                        │
+                              │     "links_truncated": 0,                                                                        │
+                              │     "pages_cut": 0,                                                                              │
+                              │     "routes_dropped": 0,                                                                         │
+                              │     "source_maps_skipped": 0                                                                     │
+                              │   },                                                                                             │
+                              │   "ended": null,                                                                                 │
+                              │   "failed": 1,                                                                                   │
+                              │   "frontier": 3,                                                                                 │
+                              │   "job": 7,                                                                                      │
+                              │   "logged_out": null,                                                                            │
+                              │   "login_redirects": [],                                                                         │
+                              │   "pages": 12,                                                                                   │
+                              │   "queued": 20,                                                                                  │
+                              │   "reason": null,                                                                                │
+                              │   "redirects": 0,                                                                                │
+                              │   "refused_by_reason": [],                                                                       │
+                              │   "refused_total": 2,                                                                            │
+                              │   "seeds": [                                                                                     │
+                              │     "http://127.0.0.1:9/app/account\u001b[2J"                                                    │
+                              │   ],                                                                                             │
+                              │   "session": {                                                                                   │
+                              │     "name": "alice",                                                                             │
+                              │     "source": "flag"                                                                             │
+                              │   },                                                                                             │
+                              │   "settings": {                                                                                  │
+                              │     "depth": 5,                                                                                  │
+                              │     "forms": "get",                                                                              │
+                              │     "max_pages": 500,                                                                            │
+                              │ Enter :crawl status  Esc close  Up/Down scroll                                                   │
+                              └──────────────────────────────────────────────────────────────────────────────────────────────────┘
+
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  : command  Ctrl+p palette  ? help  L log  e edit  i intercept  ↑↓ move  Space mark  o sort

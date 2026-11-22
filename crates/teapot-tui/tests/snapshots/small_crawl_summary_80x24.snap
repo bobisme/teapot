@@ -1,0 +1,24 @@
+ teapot  proxy ?  intercept -
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads
+             # Host       Path               St│ Request   Response   Timing   N
+                                               │No flow selected
+                                               │
+                                               │
+                                               │
+  ┌ crawl start ─────────────────────────────────────────────────────────────┐
+  │ ok                                                                       │
+  │ crawl job 7: running, http, as alice, 12 pages, 1 failed, 2 refused, 137 │
+  │ units                                                                    │
+  │                                                                          │
+  │ next:                                                                    │
+  │     teapot crawl status                                                  │
+  │ Enter full result  n :crawl status  Esc close  Up/Down scroll            │
+  └──────────────────────────────────────────────────────────────────────────┘
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+
+
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move

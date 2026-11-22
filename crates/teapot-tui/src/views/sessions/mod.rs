@@ -62,7 +62,7 @@
 //! | `R` | `sessions resume NAME` on the selected paused session, after a confirm |
 //! | `a` | `authz compare` on the Flows filter: choose the sessions, see the dry run's flows, requests and units, confirm |
 //! | `s` | the matrix's surprising rows only, or every row |
-//! | `r` | `macros run NAME` on the selected macro, after the confirm that names its state-changing steps |
+//! | `r` | `macros run NAME` on the selected macro: pick the session it is sent as (a stored session, `anon` or `none`; it starts on the one the macro logs in, else the default), then the confirm that names that session and its state-changing steps |
 //! | Ctrl-R | read the sessions, the matrix and the macros again |
 //!
 //! Each action puts the command's result, or its refusal (message, reason
@@ -104,7 +104,7 @@ use teapot_api::commands::sessions::{DefaultChange, SessionResumed};
 use teapot_api::commands::sessions_check::SessionCheck;
 use teapot_api::registry::{CommandError, Envelope, WILL_DO, reason};
 
-pub use self::dialog::{CHOICE, Choice, NAME as DIALOG};
+pub use self::dialog::{CHOICE, Choice, MACRO_CHOICE, MACRO_NAME as MACRO_DIALOG, NAME as DIALOG};
 use self::load::{Done, DoneKind, Inbox, MatrixPage, SessionItem};
 use crate::app::actions::{ActionGroup, ActionId};
 use crate::app::client::Call;
@@ -127,6 +127,8 @@ pub const COMPARE_CHOSEN: ActionId = "sessions-view.compare-chosen";
 pub const COMPARE_CONFIRMED: ActionId = "sessions-view.compare-confirmed";
 /// The yes of the macro run confirm.
 pub const MACRO_CONFIRMED: ActionId = "sessions-view.macro-confirmed";
+/// bn-29ty: the macro dialog's Enter: ask what a run as the chosen session sends.
+pub const MACRO_AS_CHOSEN: ActionId = "sessions-view.macro-as-chosen";
 
 /// The view's movement keys: one footer hint and one help row.
 pub const MOVE: ActionGroup = ActionGroup {
@@ -358,6 +360,8 @@ enum Pending {
         name: String,
         session: Option<String>,
     },
+    /// bn-29ty: the macro whose session the dialog is choosing.
+    MacroPick(String),
 }
 
 /// The Sessions view. See the module docs.
@@ -1526,18 +1530,74 @@ pub fn run_macro(app: &mut App) -> Cmd<Msg> {
         );
         return Cmd::None;
     }
-    let session = app.sessions.login_session(&row.name).map(str::to_owned);
-    let mut args = json!({ "name": row.name });
-    if let Some(s) = &session {
-        args["session"] = json!(s);
-    }
+    // bn-29ty: which session it is sent as is the person's choice: the dialog
+    // starts on the session the macro logs in, else the default, else none.
+    let login = app.sessions.login_session(&row.name).map(str::to_owned);
+    let default = app.sessions.default_session().map(str::to_owned);
+    let mut choices: Vec<Choice> = app
+        .sessions
+        .sessions
+        .items
+        .iter()
+        .map(|i| {
+            let n = &i.row.name;
+            let note = if login.as_deref() == Some(n) {
+                Some("the session this macro logs in".to_owned())
+            } else if default.as_deref() == Some(n) {
+                Some("the default session".to_owned())
+            } else if i.row.state == "paused" {
+                Some("paused".to_owned())
+            } else {
+                None
+            };
+            Choice {
+                name: n.clone(),
+                note,
+                on: false,
+            }
+        })
+        .collect();
+    choices.push(Choice {
+        name: "anon".to_owned(),
+        note: Some("no credentials".to_owned()),
+        on: false,
+    });
+    choices.push(Choice {
+        name: "none".to_owned(),
+        note: Some("no session".to_owned()),
+        on: false,
+    });
+    let start = login
+        .or(default)
+        .and_then(|n| choices.iter().position(|c| c.name == n))
+        .unwrap_or(choices.len() - 1);
+    app.sessions.pending = Some(Pending::MacroPick(row.name.clone()));
+    app.open(dialog::MacroAsDialog::new(
+        row.name,
+        choices,
+        start,
+        Arc::clone(&app.sessions.inbox),
+    ));
+    Cmd::None
+}
+
+/// The macro dialog's Enter: asks the engine what a run as the chosen
+/// session sends (an unconfirmed `macros run`, which sends nothing).
+pub fn macro_as_chosen(app: &mut App) -> Cmd<Msg> {
+    let Some(session) = lock(&app.sessions.inbox).macro_as.take() else {
+        return Cmd::None;
+    };
+    let Some(Pending::MacroPick(name)) = app.sessions.pending.take() else {
+        return Cmd::None;
+    };
+    let args = json!({ "name": name, "session": session });
     // Unconfirmed: the registry answers with the run's own words, which the
     // confirm shows.
     send(
         app,
         DoneKind::MacroAsk {
-            name: row.name,
-            session,
+            name,
+            session: Some(session),
         },
         "macros.run",
         Call::new("macros.run", args),
@@ -1550,10 +1610,19 @@ fn ask_macro(app: &mut App, name: String, session: Option<String>, error: &Comma
         .iter()
         .find(|a| a.kind == WILL_DO)
         .map_or_else(|| error.message().to_owned(), |a| a.message.clone());
-    let as_session = match (&session, app.sessions.default_session()) {
-        (Some(s), _) => format!("as {s} (the session it logs in)"),
-        (None, Some(d)) => format!("as the default session, {d}"),
-        (None, None) => "with no session (there is no default)".to_owned(),
+    let as_session = match session.as_deref() {
+        Some("anon") => "as anon (no credentials)".to_owned(),
+        Some("none") | None => "with no session".to_owned(),
+        Some(s) => {
+            let note = if app.sessions.default_session() == Some(s) {
+                " (the default session)"
+            } else if app.sessions.login_session(&name) == Some(s) {
+                " (the session it logs in)"
+            } else {
+                ""
+            };
+            format!("as {s}{note}")
+        }
     };
     let question = draw::macro_question(&name, &as_session, &detail);
     app.sessions.pending = Some(Pending::Macro { name, session });

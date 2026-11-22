@@ -38,6 +38,8 @@ mod scripts_view;
 mod sessions_view;
 mod shell;
 mod sitemap_view;
+// bn-29ty: the five small things from the M4 exit session.
+mod small_things;
 mod stall;
 mod support;
 mod tick;
