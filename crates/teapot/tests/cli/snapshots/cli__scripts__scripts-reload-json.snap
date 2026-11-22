@@ -30,7 +30,7 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
     "failed": 1,
     "generation": 2,
     "hooks": 2,
-    "running": 13,
+    "running": 14,
     "scripts": [
       {
         "busy": 0,
@@ -681,6 +681,50 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
         "leads": [],
         "limit_hits": 0,
         "name": "active-xss",
+        "note": null,
+        "overridden_by": null,
+        "p95_us": null,
+        "previous_running": false,
+        "refused_sends": 0,
+        "signatures": [],
+        "source": "bundled",
+        "state": "running",
+        "timeouts": 0
+      },
+      {
+        "busy": 0,
+        "calls": 0,
+        "checks": [
+          {
+            "id": "host.header",
+            "kind": "active",
+            "line": 63,
+            "severity": "medium",
+            "state": "enabled"
+          },
+          {
+            "id": "cors.reflect",
+            "kind": "active",
+            "line": 137,
+            "severity": "high",
+            "state": "enabled"
+          }
+        ],
+        "commands": [],
+        "consecutive_failures": 0,
+        "error": null,
+        "error_kind": null,
+        "error_line": null,
+        "errors": 0,
+        "file": null,
+        "fix": null,
+        "generation": 2,
+        "hooks": [],
+        "last_failure": null,
+        "last_refused_send": null,
+        "leads": [],
+        "limit_hits": 0,
+        "name": "active-host-cors",
         "note": null,
         "overridden_by": null,
         "p95_us": null,

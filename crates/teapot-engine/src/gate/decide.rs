@@ -759,6 +759,35 @@ impl Gate {
         }
     }
 
+    /// True when a destination of the start or the current pass that covers
+    /// `host` at `port` lists names (bn-3vn4: the scan planner skips checks
+    /// that send a foreign `Host` there). No name lookup is made: an IP
+    /// literal is asked as [`Gate::names_restricted`] asks, a host name is
+    /// asked against the destinations' own names. Unbound and failed gates
+    /// restrict no names.
+    #[must_use]
+    pub fn host_names_restricted(&self, host: &str, port: u16) -> bool {
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        if let Ok(ip) = bare.parse::<IpAddr>() {
+            return self.names_restricted(SocketAddr::new(ip, port));
+        }
+        let State::Bound(bound) = &*self.lock() else {
+            return false;
+        };
+        let bare = bare.trim_end_matches('.');
+        [&bound.start.pass, &bound.current.pass]
+            .into_iter()
+            .flat_map(|p| p.destinations.iter())
+            .any(|d| {
+                !d.names.is_empty()
+                    && d.protocol == Protocol::Tcp
+                    && d.ports.contains(port)
+                    && d.names
+                        .iter()
+                        .any(|n| n.as_str().eq_ignore_ascii_case(bare))
+            })
+    }
+
     /// True when the start or the current pass lists the host: a
     /// destination names `name` (its `names` or its `hostname`), or contains
     /// one of `ips` (any protocol or port). Unbound and failed gates list
