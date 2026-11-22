@@ -15,6 +15,10 @@ use crate::handoff::HookEvent;
 pub const HOOK: u8 = 1;
 /// Handler role bit: registered with `t.command`.
 pub const COMMAND: u8 = 2;
+/// Handler role bit (bn-dev6): the `run` of `t.check.passive` or `t.lead`.
+pub const PASSIVE: u8 = 4;
+/// Handler role bit (bn-dev6): the `run` of `t.check.active`.
+pub const ACTIVE: u8 = 8;
 
 /// What a function registered with `t.on` is handed, as far as the file
 /// shows: where its flow is in its life decides what the flow's methods do.
@@ -235,11 +239,42 @@ pub fn scan(toks: &[Token], aliases: &Aliases, out: &mut Vec<Finding>) -> Scan {
                     ["command"] => check_command(toks, next, tok.line, &named, &mut found, out),
                     _ => {}
                 }
+            } else if toks.get(next).is_some_and(|t| t.is("{")) {
+                // bn-dev6: `t.check.passive{...}`, `t.check.active{...}`, `t.lead{...}`.
+                let role = match segments.as_slice() {
+                    ["check", "passive"] | ["lead"] => Some(PASSIVE),
+                    ["check", "active"] => Some(ACTIVE),
+                    _ => None,
+                };
+                if let Some(role) = role {
+                    run_handler(toks, next, role, &named, &mut found);
+                }
             }
         }
         at += 1;
     }
     found
+}
+
+/// bn-dev6: records the `run = function` (or `run = name`) key of the options
+/// table opened at `open` as a handler of `role`.
+fn run_handler(
+    toks: &[Token],
+    open: usize,
+    role: u8,
+    named: &HashMap<String, usize>,
+    found: &mut Scan,
+) {
+    let close = matching(toks, open);
+    for (s, e) in split_top(toks, open + 1, close) {
+        if toks[s].is_name()
+            && toks[s].text == "run"
+            && toks.get(s + 1).is_some_and(|t| t.is("="))
+            && e > s + 2
+        {
+            handler(toks, (s + 2, e), (role, Phase::Other), named, found);
+        }
+    }
 }
 
 /// `name` to the index of its `function` keyword, for `local function f`,

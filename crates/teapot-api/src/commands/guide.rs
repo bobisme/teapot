@@ -924,7 +924,14 @@ pub const TOPICS: &[Topic] = &[
                 "teapot checks show xss.reflected",
             ),
             // bn-dev6: scripts new passive-check|active-check|lead.
-
+            step(
+                "Start a passive check from a commented template (it reads flows and never sends; `active-check` and `lead` make the other two kinds)",
+                "teapot scripts new passive-check my-passive-check",
+            ),
+            step(
+                "Find mistakes without running anything: unknown names, a send in a passive check, ctx:send outside an active check",
+                "teapot scripts check my-passive-check",
+            ),
             // bn-2kig: scripts list --json and scripts check counts.
         ],
     },

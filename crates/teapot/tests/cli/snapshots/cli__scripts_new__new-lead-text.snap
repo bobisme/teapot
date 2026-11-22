@@ -1,0 +1,14 @@
+---
+source: crates/teapot/tests/cli/scripts_new.rs
+expression: text
+---
+bytes        2755
+dry_run      false
+file         <tmp>/config/teapot/scripts/demo-lead.lua
+kind         lead
+name         demo-lead
+needs_trust  false
+source       user
+Note: wrote <tmp>/config/teapot/scripts/demo-lead.lua; edit it, then check it
+Next: teapot scripts check demo-lead --project <project>
+Next: teapot scripts reload --project <project>

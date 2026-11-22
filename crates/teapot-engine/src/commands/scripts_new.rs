@@ -44,8 +44,6 @@ fn new_script(
     args: &ScriptsNewArgs,
 ) -> Result<Reply<NewScript>, CommandError> {
     let kind = Kind::parse(&args.kind).map_err(|e| match e {
-        KindError::Later(_) => CommandError::usage(reasons::NOT_YET, e.to_string())
-            .with_fix("teapot scripts new --help"),
         KindError::Unknown(_) => CommandError::usage(reasons::UNKNOWN_KIND, e.to_string())
             .with_fix("teapot scripts new --help"),
     })?;

@@ -4,7 +4,7 @@
 //! works (the hook template is also run against a flow in
 //! `teapot-lua`'s `templates` tests; here the engine loads both and the
 //! command template answers), the snapshot of each template, a refusal to
-//! overwrite, a bad name, a check template (M5), and the advice lines with
+//! overwrite, a bad name, an unknown kind, and the advice lines with
 //! the exact next commands.
 //!
 //! Every directory the binary sees is the test's own (bn-3kop): the user's
@@ -146,7 +146,7 @@ fn advice<'a>(v: &'a Value, kind: &str) -> Vec<&'a str> {
 #[test]
 fn each_template_is_written_snapshotted_and_passes_scripts_check() {
     let lab = Lab::new();
-    for kind in ["hook", "command"] {
+    for kind in ["hook", "command", "passive-check", "active-check", "lead"] {
         let name = format!("demo-{kind}");
         let text = lab.ok(&["scripts", "new", kind, &name]);
         insta::assert_snapshot!(format!("new-{kind}-text"), text);
@@ -351,23 +351,56 @@ fn names_are_validated_by_the_loaders_rule() {
 }
 
 #[test]
-fn a_check_template_says_it_comes_in_m5_and_an_unknown_kind_lists_the_kinds() {
+fn an_unknown_kind_lists_the_kinds_and_the_bare_check_words_are_not_kinds() {
     let lab = Lab::new();
-    for kind in ["check", "passive", "active"] {
+    for kind in ["check", "passive", "active", "hok"] {
         let error = lab.json(&["scripts", "new", kind], 1);
-        assert_eq!(error["error"]["reason"], "not-yet-available", "{error}");
-        assert!(
-            error["error"]["message"]
-                .as_str()
-                .is_some_and(|m| m.contains("M5")),
-            "{error}"
-        );
+        assert_eq!(error["error"]["reason"], "unknown-kind", "{error}");
+        let message = error["error"]["message"].as_str().unwrap_or_default();
+        for known in ["hook", "command", "passive-check", "active-check", "lead"] {
+            assert!(message.contains(known), "{error}");
+        }
     }
     let out = lab.run(&["scripts", "new", "check", "orders"]);
     insta::assert_snapshot!("check-text", lab.redact(&stderr(&out)));
-    let error = lab.json(&["scripts", "new", "hok"], 1);
-    assert_eq!(error["error"]["reason"], "unknown-kind", "{error}");
     assert!(!lab.user_file("my-hook").exists());
+    // No name: each check kind has its own default.
+    for (kind, name) in [
+        ("passive-check", "my-passive-check"),
+        ("active-check", "my-active-check"),
+        ("lead", "my-lead"),
+    ] {
+        let v = lab.json(&["scripts", "new", kind], 0);
+        assert_eq!(v["script"]["name"], name, "{v}");
+        assert_eq!(v["script"]["kind"], kind, "{v}");
+    }
+}
+
+#[test]
+fn the_engine_loads_the_check_and_lead_templates_and_lists_their_checks() {
+    let lab = Lab::new();
+    lab.ok(&["scripts", "new", "passive-check", "demo-pc"]);
+    lab.ok(&["scripts", "new", "active-check", "demo-ac"]);
+    lab.ok(&["scripts", "new", "lead", "demo-lead"]);
+    lab.start();
+    let listed = lab.json(&["scripts", "list"], 0);
+    for name in ["demo-pc", "demo-ac", "demo-lead"] {
+        assert!(
+            listed["scripts"].as_array().is_some_and(|r| r
+                .iter()
+                .any(|s| s["name"] == name && s["state"] == "running")),
+            "{name}: {listed}"
+        );
+    }
+    let checks = lab.json(&["checks", "list"], 0);
+    let rows: Vec<(&str, &str)> = checks["checks"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .filter_map(|r| Some((r["id"].as_str()?, r["kind"].as_str()?)))
+        .collect();
+    assert!(rows.contains(&("custom.demo-pc", "passive")), "{checks}");
+    assert!(rows.contains(&("custom.demo-ac", "active")), "{checks}");
 }
 
 #[test]

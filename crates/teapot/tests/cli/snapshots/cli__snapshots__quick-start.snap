@@ -118,7 +118,7 @@ Commands:
   teapot scripts approvals       List the trusted digests of this project's scripts
   teapot scripts check           Find syntax and API mistakes in scripts without running them
   teapot scripts list            List the scripts, where they are from, and whether they run
-  teapot scripts new             Write a commented script template: a hook or a command
+  teapot scripts new             Write a commented script template: a hook, a command, a check or a lead rule
   teapot scripts reload          Find the scripts again and load the new revisions
   teapot scripts run             Run a Lua file once in the running engine and print what it returns
   teapot scripts trust           Trust project scripts at their current digest

@@ -1,0 +1,14 @@
+---
+source: crates/teapot/tests/cli/scripts_new.rs
+expression: text
+---
+bytes        3626
+dry_run      false
+file         <tmp>/config/teapot/scripts/demo-active-check.lua
+kind         active-check
+name         demo-active-check
+needs_trust  false
+source       user
+Note: wrote <tmp>/config/teapot/scripts/demo-active-check.lua; edit it, then check it
+Next: teapot scripts check demo-active-check --project <project>
+Next: teapot scripts reload --project <project>

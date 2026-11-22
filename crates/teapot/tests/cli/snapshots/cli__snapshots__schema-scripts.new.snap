@@ -19,12 +19,12 @@ expression: pretty(schema)
             "type": "boolean"
           },
           "kind": {
-            "description": "The template: `hook` or `command`.",
+            "description": "The template: `hook`, `command`, `passive-check`, `active-check` or `lead`.",
             "type": "string"
           },
           "name": {
             "default": null,
-            "description": "The script's name, the file stem: 1 to 64 letters, digits, `-` and\n`_`. Defaults to `my-hook` or `my-command`.",
+            "description": "The script's name, the file stem: 1 to 64 letters, digits, `-` and\n`_`. Defaults to `my-` and the kind (`my-hook`, `my-passive-check`).",
             "type": [
               "string",
               "null"
@@ -220,7 +220,7 @@ expression: pretty(schema)
             "type": "string"
           },
           "kind": {
-            "description": "`hook` or `command`.",
+            "description": "The kind written: `hook`, `command`, `passive-check`, `active-check` or `lead`.",
             "type": "string"
           },
           "name": {
@@ -267,5 +267,5 @@ expression: pretty(schema)
     "type": "object"
   },
   "streaming": false,
-  "summary": "Write a commented script template: a hook or a command"
+  "summary": "Write a commented script template: a hook, a command, a check or a lead rule"
 }
