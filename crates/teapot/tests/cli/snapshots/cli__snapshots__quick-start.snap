@@ -53,6 +53,7 @@ Commands:
   teapot flows list              List captured flows
   teapot flows minimise          Find the smallest request that still gets the same answer
   teapot flows note              Set or clear a flow's note
+  teapot flows race              Send copies of a request at the same moment and group the answers
   teapot flows replay            Send a captured request again
   teapot flows show              Show one flow
   teapot flows tag               Add or remove tags on flows

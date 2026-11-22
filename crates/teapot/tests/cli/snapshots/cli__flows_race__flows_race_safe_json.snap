@@ -1,0 +1,26 @@
+---
+source: crates/teapot/tests/cli/flows_race.rs
+expression: "serde_json::to_string_pretty(&kept).expect(\"json\")"
+---
+{
+  "finding": null,
+  "groups": [
+    {
+      "count": 1,
+      "state": "answered",
+      "status": 200,
+      "success": true
+    },
+    {
+      "count": 3,
+      "state": "answered",
+      "status": 409,
+      "success": false
+    }
+  ],
+  "requested": 4,
+  "state": "released",
+  "success_class": "2xx",
+  "successes": 1,
+  "summary": "4 requests: 3 x 409, 1 x 200; 1 success"
+}

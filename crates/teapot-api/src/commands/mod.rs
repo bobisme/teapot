@@ -258,7 +258,7 @@ pub const ALL: &[Describe] = &[
     // bn-1hcj: fuzz start|status|results|stop.
 
     // bn-31fz: flows race.
-
+    CommandInfo::of::<flows_race::FlowsRace>,
     // bn-ouj1: flows minimise.
     CommandInfo::of::<flows_minimise::FlowsMinimise>,
 ];

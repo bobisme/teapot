@@ -77,7 +77,8 @@ struct Planned {
 }
 
 /// The stored body of the flow's request, whole, or why it is not.
-fn request_body(
+/// bn-31fz: `flows race` reads its flows' bodies the same way.
+pub(super) fn request_body(
     reader: &teapot_store::query::FlowReader,
     id: FlowId,
     flow: &Flow,
