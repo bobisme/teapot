@@ -1006,6 +1006,30 @@ expression: pretty(&listing)
       "summary": "Promote a lead to a finding, with your note"
     },
     {
+      "command": "scan start",
+      "destructive": 2,
+      "effect": "mutating",
+      "name": "scan.start",
+      "streaming": false,
+      "summary": "Scan the endpoints of history with the active checks, within a budget"
+    },
+    {
+      "command": "scan status",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "scan.status",
+      "streaming": false,
+      "summary": "Show a scan's progress or result"
+    },
+    {
+      "command": "scan stop",
+      "destructive": 1,
+      "effect": "mutating",
+      "name": "scan.stop",
+      "streaming": false,
+      "summary": "Stop a running scan and show what ran and what did not"
+    },
+    {
       "command": "fuzz start",
       "destructive": 2,
       "effect": "mutating",

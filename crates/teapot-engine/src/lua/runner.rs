@@ -110,6 +110,12 @@ impl Runner {
             .take()
     }
 
+    /// bn-8gw9: the engine it is attached to, while it lives.
+    #[must_use]
+    pub fn engine(&self) -> Option<Arc<EngineCtx>> {
+        self.engine.get().and_then(Weak::upgrade)
+    }
+
     /// Attaches the runner to the engine and starts its task on `runtime`.
     /// Called once, after the registry exists (`engine.rs`, bn-1qnr slot).
     pub fn attach(&self, engine: &Arc<EngineCtx>, runtime: &RuntimeHandle) {
@@ -291,7 +297,15 @@ pub fn submit(stop: &StopController, check: &CheckHost, job: Job) -> Result<(), 
         .script
         .clone()
         .unwrap_or_else(|| EVAL_NAME.to_owned());
-    let mut work = Work::new(WorkKind::Job, job_label(id, &script)).in_job(stop_job(id));
+    // bn-8gw9: an active check's run is its scan's work: admitted in the
+    // scan job (registered before submit), so `scan stop` and `jobs stop`
+    // of the scan end it, and a stop lists it under the scan.
+    let in_job = if matches!(job.kind, teapot_lua::ops::JobKind::Active(_)) {
+        super::ops::check::scan_job_of(id).unwrap_or_else(|| stop_job(id))
+    } else {
+        stop_job(id)
+    };
+    let mut work = Work::new(WorkKind::Job, job_label(id, &script)).in_job(in_job);
     // A passive check call is the engine's own work, not the operator's: a
     // stop ends it but does not list or count it (bn-3j26).
     if matches!(job.kind, teapot_lua::ops::JobKind::Passive(_)) {

@@ -817,7 +817,22 @@ pub const TOPICS: &[Topic] = &[
                 "teapot flows list 'host:app.example.test'",
             ),
             // bn-8gw9: scan start|status|stop (--dry-run first, then --wait).
-
+            step(
+                "What a scan of it would test and cost, beside what the pass has left (sends nothing)",
+                "teapot scan start https://app.example.test/ --dry-run",
+            ),
+            step(
+                "Run it within a budget and wait; exit 3 on a high finding or an incomplete scan",
+                "teapot scan start https://app.example.test/ --max-requests 500 --wait --fail-on high --yes",
+            ),
+            step(
+                "How far the latest scan got: endpoints done, requests sent, findings",
+                "teapot scan status",
+            ),
+            step(
+                "Stop it: nothing more is sent, and the result says what ran and what did not",
+                "teapot scan stop",
+            ),
             // bn-hga0: scan start --passive.
 
             // bn-2324: checks list (what a profile runs).

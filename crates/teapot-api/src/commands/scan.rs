@@ -1,17 +1,673 @@
-//! `scan start [<filter>|<id>]`, `scan status [<job>]`, `scan stop [<job>]`:
-//! types (plan 7.1, 7.2, 9.2). Job kind `scan` (`JOB_KIND = "scan"`).
+//! `scan start [<filter>|<url>|<flow>]`, `scan status [<job>]`, `scan stop
+//! [<job>]`: types (plan 7.1, 7.2, 9.2, 9.5). Job kind [`JOB_KIND`].
 //!
-//! `start` takes `--profile quick|standard|thorough`, `--checks <ids>`,
-//! `--points <classes>` (`query,body,path,cookie,header,ambient`),
-//! `--methods all` (with `--yes`; GET and HEAD otherwise), `--session`,
-//! `--sessions a,b` (for `authz.idor`), `--passive` (replay history through
-//! the passive checks, bn-hga0), `--macro NAME --step N` (bn-2ouu fills
-//! them), `--max-requests`, `--max-time`, `--rate`, `--wait`, `--fail-on
-//! <severity>` (exit 3), `--dry-run` (the estimate; sends nothing). The
-//! result and status always carry the points skipped for their method and
-//! the exact command that includes them (lead decision).
+//! A scan is a job that plans from history (`teapot_core::scan`), runs the
+//! probe stage (harmless requests per insertion point), then each active
+//! check once per endpoint and point, records findings, and ends with a
+//! result. One result type, [`ScanReport`], answers all three commands and
+//! is the job's stored result (`jobs.result`), so a finished scan reads the
+//! same with or without an engine.
 //!
-//! Owner: bn-8gw9, who writes every argument above and wires `--passive`
-//! to bn-hga0's replay function (bn-hga0 lands first). bn-2ouu (`--macro`)
-//! changes only the handler (`teapot-engine::commands::scan`). M5,
-//! notes/m5-layout.md.
+//! # What is scanned
+//!
+//! The positional argument selects in-scope flows of history: a flow id
+//! (`412`, `@last`: that flow's endpoint), a URL (the flows under that
+//! prefix: same scheme, host and port, a path that starts with it), or a
+//! filter of `flows list`. Nothing: every in-scope flow. A URL with no flow
+//! under it is refused (`no-history`) with `crawl start` as the fix: a scan
+//! never crawls on its own. Flows teapot sent itself (origins `scan`,
+//! `fuzz`, `race`, `minimise`) are never seeds. One representative flow per
+//! endpoint shape is tested.
+//!
+//! `--active` (the default) runs the active checks; `--passive` runs the
+//! passive checks over the same flows (sends nothing); both run both.
+//! `--checks` limits the checks by id or family (`xss.reflected`, `xss`).
+//!
+//! # Budgets and refusals
+//!
+//! Every request is admitted in the job (`--max-requests`, `--max-time`,
+//! `--rate`, the stop, the pass window, the per-host limiter) and sent by
+//! the session sender (scope, pass, ceiling); a refused one costs nothing
+//! and is counted by reason. A scan that sends is level 2 (`--yes` off a
+//! terminal); a dry run and `--passive` alone are level 1. Only `GET` and
+//! `HEAD` endpoints are tested unless `--methods all`: every result says
+//! how many points were skipped for their method and the exact command that
+//! includes them. A scan that cannot finish inside the pass's units left
+//! even when nothing reacts is refused whole (`ceiling-reached`, exit 4)
+//! before a job starts. `--dry-run` prints the plan and the estimate beside
+//! the units left and sends nothing.
+//!
+//! # Exits of `start`
+//!
+//! | Exit | When |
+//! |---|---|
+//! | 0 | started (the job id), a dry run, or with `--wait` a complete scan under `--fail-on` |
+//! | 1 | usage: a bad filter, profile, class, check id, `--fail-on` without `--wait`, no `--yes` off a terminal (every scan that sends), nothing to scan |
+//! | 1 | `no-history`: a URL with no flow under it; the fix is `crawl start` |
+//! | 3 | `--wait`: reason `findings` (an open finding of this scan at or above `--fail-on`) or `incomplete` (stopped, a pass stop, the budget before the plan finished, more than half the endpoints blocked) |
+//! | 4 | out of scope, `ceiling-reached`, the window, a pass stop |
+//!
+//! Handlers: `teapot-engine::commands::scan`; the job is
+//! `teapot-engine::scan::run`.
+//!
+//! Owner: bn-8gw9 (M5, notes/m5-layout.md); bn-2ouu fills `--macro`.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use teapot_core::scan::{Bound, Stages};
+
+use super::crawl::ReasonCount;
+use super::findings::SeverityCounts;
+use super::sessions::SessionUsed;
+use crate::registry::{ArgHint, Command, CommandSpec, Destructive, Example};
+
+/// The kind of a scan's job (`jobs.kind`); `teapot_engine::scan::run`
+/// uses the same word.
+pub const JOB_KIND: &str = "scan";
+
+/// Most entries each list of a [`ScanReport`] holds (endpoints, findings,
+/// reasons); the counts beside them are exact.
+pub const LISTED: usize = 50;
+
+/// Reason words of this command (kebab-case, stable).
+pub mod reasons {
+    /// A URL seed with no flow of history under it.
+    pub const NO_HISTORY: &str = "no-history";
+    /// Nothing selected is in scope and answered, or no check runs.
+    pub const NOTHING_TO_SCAN: &str = "nothing-to-scan";
+    /// The scan cannot finish inside the pass's units left.
+    pub const CEILING_REACHED: &str = "ceiling-reached";
+    /// `--wait`: an open finding at or above `--fail-on` (exit 3).
+    pub const FINDINGS: &str = "findings";
+    /// `--wait`: the scan did not run its plan far enough to judge (exit 3).
+    pub const INCOMPLETE: &str = "incomplete";
+}
+
+/// Arguments of `teapot scan start`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent command-line switches, each a flag of the CLI"
+)]
+pub struct ScanStartArgs {
+    /// What to scan: a flow (`412`, `@last`), a URL (the flows under that
+    /// prefix), or a filter of `flows list`. Default: every in-scope flow.
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Run the active checks (the default when --passive is not given).
+    #[serde(default)]
+    pub active: bool,
+    /// Run the passive checks over the selected flows (sends nothing).
+    /// Alone, only them.
+    #[serde(default)]
+    pub passive: bool,
+    /// Only these checks: ids or families, comma-separated
+    /// (`xss.reflected,sqli`).
+    #[serde(default)]
+    pub checks: Option<String>,
+    /// `quick`, `standard` or `thorough` (default `[scan] profile`, else
+    /// standard).
+    #[serde(default)]
+    pub profile: Option<String>,
+    /// Point classes to test, comma-separated (`query,body,path,cookie,
+    /// header,ambient`). Default: the profile's.
+    #[serde(default)]
+    pub points: Option<String>,
+    /// `get` (default: GET and HEAD endpoints only) or `all` (every method:
+    /// state-changing requests are repeated; needs --yes).
+    #[serde(default)]
+    pub methods: Option<String>,
+    /// `NAME`: scan as that session. `anon`: with no credentials. `none`:
+    /// the requests as recorded. Default: the project default, else none.
+    #[serde(default)]
+    pub session: Option<String>,
+    /// Sessions compared by the authorization check (`authz.idor`),
+    /// comma-separated.
+    #[serde(default)]
+    pub sessions: Option<String>,
+    /// Run the steps of this macro before each tested request (bn-2ouu;
+    /// not available yet).
+    #[serde(default, rename = "macro")]
+    pub macro_name: Option<String>,
+    /// With --macro: the step whose request is scanned.
+    #[serde(default)]
+    pub step: Option<u32>,
+    /// Requests a second to one host, at most `[jobs] rate`.
+    #[serde(default)]
+    pub rate: Option<u32>,
+    /// Most requests the scan sends (default `[jobs] max-requests`).
+    #[serde(default)]
+    pub max_requests: Option<u64>,
+    /// Most seconds the scan runs (default `[jobs] max-time-secs`).
+    #[serde(default)]
+    pub max_time: Option<u64>,
+    /// Wait for the scan to end and print its result (Ctrl-C stops the
+    /// waiting, not the scan). Exit 3 when it is incomplete or, with
+    /// --fail-on, found something at or above it.
+    #[serde(default)]
+    pub wait: bool,
+    /// With --wait: exit 3 (reason `findings`) when an open finding of this
+    /// scan is this severity or worse (`info`, `low`, `medium`, `high`,
+    /// `critical`).
+    #[serde(default)]
+    pub fail_on: Option<String>,
+    /// Print the plan and the estimate beside the units left; send nothing.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Arguments of `teapot scan status`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ScanStatusArgs {
+    /// The scan's job id; default: the latest scan.
+    #[serde(default)]
+    pub job: Option<u64>,
+}
+
+/// Arguments of `teapot scan stop`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ScanStopArgs {
+    /// The scan's job id; default: the latest running scan.
+    #[serde(default)]
+    pub job: Option<u64>,
+}
+
+/// What the scan was asked to select.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScanSelection {
+    /// The positional argument as given (target text: escaped at a
+    /// terminal); empty for every in-scope flow.
+    pub asked: String,
+    /// `flow`, `url`, `filter` or `all`.
+    pub kind: String,
+    /// Flows of history it selected (teapot's own flows left out).
+    pub flows: u64,
+    /// More flows matched than are read; the newest were used.
+    pub cut: bool,
+}
+
+/// The budgets and options a scan runs with, after defaults.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScanSettings {
+    /// `quick`, `standard` or `thorough`.
+    pub profile: String,
+    /// The active checks run.
+    pub active: bool,
+    /// The passive checks run over the selection.
+    pub passive: bool,
+    /// The active checks planned, by id.
+    pub checks: Vec<String>,
+    /// The point classes tested.
+    pub classes: Vec<String>,
+    /// `get` or `all`.
+    pub methods: String,
+    /// The request budget.
+    pub max_requests: u64,
+    /// The time budget, in seconds.
+    pub max_time_secs: u64,
+    /// Requests a second per host asked for; null: `[jobs] rate`.
+    pub rate: Option<u32>,
+    /// `--fail-on`, when given.
+    pub fail_on: Option<String>,
+    /// `--sessions`, for the authorization check.
+    pub sessions: Vec<String>,
+}
+
+/// The plan and its estimate (`teapot_core::scan`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScanPlanned {
+    /// Endpoints (shapes) planned.
+    pub endpoints: u64,
+    /// Selected flows they stand for.
+    pub flows: u64,
+    /// Insertion points planned.
+    pub points: u64,
+    /// Work items: (point, check) pairs and endpoint checks.
+    pub work: u64,
+    /// Requests by stage.
+    pub stages: Stages,
+    /// Every stage added up: `exact_if_silent` is what the scan sends when
+    /// no probe reacts and nothing is found, `at_most` the upper bound.
+    pub requests: Bound,
+    /// The most the scan may spend: the upper bound under its request
+    /// budget and the pass's units left.
+    pub units: u64,
+    /// Units of the pass's `requests` ceiling left when it was planned;
+    /// null when not metered.
+    pub units_left: Option<u64>,
+    /// The share of `requests` sent to endpoints that are not GET or HEAD
+    /// (non-zero only with `--methods all`).
+    pub state_changing: Bound,
+    /// What `--methods all` would add (zero with it).
+    pub methods_all_adds: Bound,
+    /// What was not planned, by reason (`method`, `class`,
+    /// `ambient-covered`, `no-check`, ...).
+    pub skipped: Vec<ReasonCount>,
+    /// Extraction notes (`body-too-large`, ...) by note, counted in
+    /// endpoints.
+    pub notes: Vec<ReasonCount>,
+}
+
+/// One planned endpoint and how far the scan got with it (the first
+/// [`LISTED`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScanEndpoint {
+    /// `GET`, `HEAD`, ...
+    pub method: String,
+    /// `scheme://host:port`.
+    pub origin: String,
+    /// The path template (target text: escaped at a terminal).
+    pub template: String,
+    /// The representative flow.
+    pub flow: u64,
+    /// Points planned.
+    pub points: u64,
+    /// Work items planned here.
+    pub work: u64,
+    /// Work items run.
+    pub ran: u64,
+    /// `planned`, `running`, `done`, `blocked` (its baseline or every probe
+    /// was challenged), `partial` (ended early) or `not-run`.
+    pub state: String,
+}
+
+/// What the scan did with its work items.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScanProgress {
+    /// Endpoints all of whose work was taken (run or skipped).
+    pub endpoints_done: u64,
+    /// Endpoints whose baseline, or every probed point, was blocked.
+    pub endpoints_blocked: u64,
+    /// Work items whose check ran.
+    pub work_ran: u64,
+    /// Work items not run, by reason: `silent` (the probe saw no reaction
+    /// and the check needs one), `blocked`, `check-method` (the check does
+    /// not take the endpoint's method), `ended` (the job ended first).
+    pub work_skipped: Vec<ReasonCount>,
+    /// Check runs that ended with a script error (the scan goes on).
+    pub check_errors: u64,
+}
+
+/// The probe stage's counts (`teapot_engine::scan::probe::StageCounts`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScanProbe {
+    /// Points given to the stage.
+    pub points: u64,
+    /// Points that reflected, errored or changed the answer.
+    pub reacted: u64,
+    /// Points judged silent.
+    pub silent: u64,
+    /// Points blocked (a challenge at the point or at its baseline).
+    pub blocked: u64,
+    /// Points whose probes stopped early without a reaction.
+    pub incomplete: u64,
+    /// Silent points where a check that needs a reaction sent nothing:
+    /// "points skipped as silent" (plan 12). `--profile thorough` tests
+    /// them.
+    pub skipped_silent: u64,
+    /// Requests the stage wrote, baselines included.
+    pub requests: u64,
+}
+
+/// The findings this scan reported.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScanFindings {
+    /// Reports recorded (a finding found twice counts twice).
+    pub reported: u64,
+    /// Findings first found by this scan.
+    pub new: u64,
+    /// Open findings this scan found, by severity.
+    pub by_severity: SeverityCounts,
+    /// Their ids (the first [`LISTED`]).
+    pub ids: Vec<i64>,
+}
+
+/// Points skipped for their method (lead decision: always said, with the
+/// command that includes them).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MethodSkips {
+    /// Points of endpoints that are not GET or HEAD, not tested.
+    pub points: u64,
+    /// The same scan with `--methods all --yes`; null when none were
+    /// skipped.
+    pub command: Option<String>,
+}
+
+/// What `--passive` did over the selection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScanPassive {
+    /// Flows the passive checks ran on.
+    pub checked: u64,
+    /// Flows matched and skipped (out of scope, origin, nothing to check).
+    pub skipped: u64,
+    /// Its flow limit stopped it with flows left.
+    pub limited: bool,
+}
+
+/// A scan: what `scan start`, `scan status` and `scan stop` answer, and the
+/// job's stored result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScanReport {
+    /// The scan's job; null with `--dry-run`.
+    pub job: Option<u64>,
+    /// `running`, `ending` (its end is being written), `planned`
+    /// (`--dry-run`), or the job's end state: `completed`, `stopped`,
+    /// `budget`, `refused-limit`, `pass-stop`, `failed`, `interrupted`.
+    pub state: String,
+    /// Why it ended, when it did not complete (`budget-requests`,
+    /// `operator`, `ceiling-reached`, ...).
+    pub reason: Option<String>,
+    /// Where it is: `planned`, `passive`, `probing`, `checking`, `done`.
+    pub stage: String,
+    /// True when the plan ran to its end: every endpoint taken and no stop,
+    /// budget or pass ended it, and at most half the endpoints blocked.
+    pub complete: bool,
+    /// Why it is not complete: `stopped`, `pass-stop`, `budget`,
+    /// `refused-limit`, `failed`, `interrupted`, `blocked-endpoints`,
+    /// `running`; null when complete.
+    pub incomplete: Option<String>,
+    /// The session it sends as, and where the choice came from.
+    pub session: SessionUsed,
+    /// What was selected.
+    pub selection: ScanSelection,
+    /// Budgets and options.
+    pub settings: ScanSettings,
+    /// The plan and its estimate.
+    pub plan: ScanPlanned,
+    /// The planned endpoints (the first [`LISTED`]).
+    pub endpoints: Vec<ScanEndpoint>,
+    /// Progress through the work.
+    pub progress: ScanProgress,
+    /// The probe stage.
+    pub probe: ScanProbe,
+    /// Requests the scan sent (its request budget counts these).
+    pub sent: u64,
+    /// Requests written with no whole answer, or that failed.
+    pub errors: u64,
+    /// Answers that were challenges or egress blocks.
+    pub blocked: u64,
+    /// Requests refused (scope, pass, write skips): no unit, by reason.
+    pub refused_by_reason: Vec<ReasonCount>,
+    /// Refused requests in all.
+    pub refused_total: u64,
+    /// Hosts the job stopped work on after blocked answers in a row.
+    pub blocked_hosts: Vec<String>,
+    /// Units: the sends that count against a pass `requests` ceiling
+    /// (with `--dry-run`: the most the scan may spend).
+    pub units: u64,
+    /// Units of the pass's ceiling left; null when not metered.
+    pub units_left: Option<u64>,
+    /// Points skipped for their method, and the command that includes them.
+    pub methods: MethodSkips,
+    /// The findings it reported.
+    pub findings: ScanFindings,
+    /// What `--passive` did; null without it.
+    pub passive: Option<ScanPassive>,
+    /// When it started (RFC 3339); null with `--dry-run`.
+    pub started: Option<String>,
+    /// When it ended; null while it runs.
+    pub ended: Option<String>,
+}
+
+/// `teapot scan start`.
+#[derive(Debug)]
+pub struct ScanStart;
+
+impl Command for ScanStart {
+    type Args = ScanStartArgs;
+    type Output = ScanReport;
+    const SPEC: CommandSpec = CommandSpec::new(
+        "scan.start",
+        "Scan the endpoints of history with the active checks, within a budget",
+        "scan",
+    )
+    .about(
+        "Starts a scan job over flows of history and returns its job id at once; the scan runs in the \
+         engine. --wait follows it to the end and prints its result; Ctrl-C stops the waiting, not the \
+         scan (`teapot scan stop` stops it). What is scanned: a flow id (that flow's endpoint), a URL \
+         (the in-scope flows under that prefix; with none the scan is refused and the fix is `teapot \
+         crawl start`: a scan never crawls on its own), or a filter of `flows list`; nothing: every \
+         in-scope flow. Flows teapot sent itself are never seeds. One representative flow per endpoint \
+         shape is tested. The plan: the insertion points of each representative (`[scan] headers` \
+         adds header points) of the classes the profile or --points selects, times the active checks \
+         of the profile (--checks limits them by id or family). --profile quick tests query, body and \
+         path points; standard every class, ambient points once per host and session; thorough \
+         everything everywhere. First a probe stage: the endpoint's request three times as a \
+         baseline, then three harmless requests per point (a marker, a marker with quotes and angle \
+         brackets, a value of another type) that tell whether the point reflects, errors or changes \
+         the answer. In quick and standard a check that needs a reaction sends its payloads only \
+         where the probe saw one; the result counts the silent points skipped (probe.skipped_silent). \
+         Then each check runs once per endpoint and point, its findings recorded. Only GET and HEAD \
+         endpoints are tested unless --methods all, which repeats state-changing requests; the \
+         result always says how many points were skipped for their method and the command that \
+         includes them. A scan that sends needs --yes off a terminal (a dry run and --passive alone \
+         send nothing and do not). --passive runs the passive checks over the same \
+         flows (it sends nothing); alone, only them. Every request is admitted in the job (budget, \
+         stop, window, the per-host rate and concurrency of [jobs]) and sent by the session sender, \
+         so the scope and the pass decide and a unit is spent; a refused request costs nothing and \
+         is counted by reason; an answer that is a challenge is blocked, never content, and a host \
+         that blocks three times in a row is not asked again. --session NAME scans as that session \
+         (`anon`: no credentials, `none`: as recorded); without it the project default applies. \
+         Budgets: --max-requests, --max-time (seconds), --rate (requests a second per host). \
+         --dry-run prints the plan and the estimate (exact when nothing reacts, and an upper bound) \
+         beside the pass's units left and sends nothing. A scan that cannot finish inside the units \
+         left even when nothing reacts is refused whole (ceiling-reached). With --wait the exit is 3 \
+         when the scan is incomplete (stopped, a pass stop, the budget before the plan finished, \
+         more than half the endpoints blocked) or, with --fail-on SEVERITY, when an open finding of \
+         this scan is that severity or worse. --sessions names the sessions the authorization check \
+         compares; --macro and --step are reserved for running a macro's steps first (not available \
+         yet). A stopped scan is run again: findings are matched by fingerprint, so nothing is \
+         reported twice. Needs a running engine.",
+    )
+    .mutating()
+    .sends()
+    .destructive(Destructive::Confirm)
+    .columns(&[
+        "job",
+        "state",
+        "reason",
+        "stage",
+        "complete",
+        "incomplete",
+        "session",
+        "selection",
+        "settings",
+        "plan",
+        "endpoints",
+        "progress",
+        "probe",
+        "sent",
+        "errors",
+        "blocked",
+        "refused_by_reason",
+        "blocked_hosts",
+        "units",
+        "units_left",
+        "methods",
+        "findings",
+        "passive",
+        "started",
+        "ended",
+    ])
+    .ascii_text()
+    .args(&[
+        ArgHint::positional("target").value_name("FILTER|URL|FLOW"),
+        ArgHint::flag("checks").value_name("IDS"),
+        ArgHint::flag("profile").value_name("quick|standard|thorough"),
+        ArgHint::flag("points").value_name("CLASSES"),
+        ArgHint::flag("methods").value_name("get|all"),
+        ArgHint::flag("session").value_name("NAME|anon|none"),
+        ArgHint::flag("sessions").value_name("NAMES"),
+        ArgHint::flag("macro").value_name("NAME"),
+        ArgHint::flag("step").value_name("N"),
+        ArgHint::flag("rate").value_name("PER_SEC"),
+        ArgHint::flag("max_requests").value_name("N"),
+        ArgHint::flag("max_time").value_name("SECS"),
+        ArgHint::flag("fail_on").value_name("SEVERITY"),
+    ])
+    .examples(&[
+        Example::new(
+            "What a scan of a site's history would test and cost",
+            "teapot scan start https://app.example.test/ --dry-run",
+        ),
+        Example::new(
+            "Scan it within 500 requests and wait; exit 3 on a high finding or an incomplete scan",
+            "teapot scan start https://app.example.test/ --max-requests 500 --wait --fail-on high --yes",
+        ),
+        Example::new(
+            "One check at one captured flow's endpoint",
+            "teapot scan start 412 --checks xss.reflected --yes",
+        ),
+        Example::new(
+            "Every class at every endpoint of a filter, as alice",
+            "teapot scan start 'host:app.example.test' --profile thorough --session alice --yes",
+        ),
+        Example::new(
+            "Run the passive checks over history (sends nothing)",
+            "teapot scan start 'host:app.example.test' --passive --wait",
+        ),
+    ])
+    .workflow(&[
+        Example::new(
+            "Browse the site through the proxy first",
+            "teapot flows list 'host:app.example.test'",
+        ),
+        Example::new(
+            "The plan and its cost",
+            "teapot scan start https://app.example.test/ --dry-run --json",
+        )
+        .output(
+            r#"{"scan":{"job":null,"state":"planned","stage":"planned","plan":{"endpoints":12,"points":61,"work":61,"requests":{"exact_if_silent":219,"at_most":2771},"units":500,"units_left":1000,...},"methods":{"points":7,"command":"teapot scan start https://app.example.test/ --methods all --yes"},...},"advice":[...]}"#,
+        ),
+        Example::new(
+            "Run it and wait",
+            "teapot scan start https://app.example.test/ --max-requests 500 --wait --fail-on high --yes --json",
+        ),
+        Example::new("Read what it found", "teapot findings list --job 9"),
+    ]);
+
+    /// Level 2 (`--yes` off a terminal) for every scan that sends: active
+    /// payloads go to the target. A dry run sends nothing, and `--passive`
+    /// alone reads history only: level 1.
+    fn destructive(args: &ScanStartArgs) -> Destructive {
+        let sends = args.active || !args.passive;
+        if args.dry_run || !sends {
+            Destructive::Reversible
+        } else {
+            Destructive::Confirm
+        }
+    }
+}
+
+/// `teapot scan status`.
+#[derive(Debug)]
+pub struct ScanStatus;
+
+impl Command for ScanStatus {
+    type Args = ScanStatusArgs;
+    type Output = ScanReport;
+    const SPEC: CommandSpec = CommandSpec::new(
+        "scan.status",
+        "Show a scan's progress or result",
+        "scan",
+    )
+    .about(
+        "Shows one scan (the latest when no job id is given): its state and stage, the plan and its \
+         estimate, the endpoints and how far each got, the probe stage's counts (silent points \
+         skipped), requests sent and refused by reason, blocked hosts, units, the points skipped for \
+         their method and the command that includes them, and the findings it reported by severity. \
+         While the scan runs the numbers are live; after, they are the job's stored result. It reads \
+         the job's row and the scan's counters only, never the flows, so it is cheap to call often. \
+         Works with or without a running engine (without one, a scan left running is shown as \
+         interrupted).",
+    )
+    .columns(&[
+        "job",
+        "state",
+        "reason",
+        "stage",
+        "complete",
+        "incomplete",
+        "session",
+        "plan",
+        "endpoints",
+        "progress",
+        "probe",
+        "sent",
+        "blocked",
+        "refused_by_reason",
+        "blocked_hosts",
+        "units",
+        "methods",
+        "findings",
+        "passive",
+        "started",
+        "ended",
+    ])
+    .ascii_text()
+    .args(&[ArgHint::positional("job").value_name("JOB")])
+    .examples(&[
+        Example::new("The latest scan", "teapot scan status"),
+        Example::new("One scan, as JSON", "teapot scan status 9 --json"),
+    ])
+    .workflow(&[
+        Example::new(
+            "Start a scan",
+            "teapot scan start https://app.example.test/ --yes",
+        ),
+        Example::new("Watch it", "teapot scan status --json").output(
+            r#"{"scan":{"job":9,"state":"running","stage":"checking","progress":{"endpoints_done":4,"work_ran":17,...},"sent":143,...}}"#,
+        ),
+        Example::new("Stop it", "teapot scan stop"),
+    ]);
+}
+
+/// `teapot scan stop`.
+#[derive(Debug)]
+pub struct ScanStop;
+
+impl Command for ScanStop {
+    type Args = ScanStopArgs;
+    type Output = ScanReport;
+    const SPEC: CommandSpec = CommandSpec::new(
+        "scan.stop",
+        "Stop a running scan and show what ran and what did not",
+        "scan",
+    )
+    .about(
+        "Stops a running scan (the latest one when no job id is given): its requests in flight are \
+         cut, every check run in progress is dropped, nothing more is sent, and the job ends \
+         `stopped`. Waits up to 10 seconds for the end, then prints the scan as `scan status` does: \
+         what ran (endpoints done, work items run, requests sent) and what did not. Only that scan \
+         stops; `teapot stop` stops everything. It only narrows, so it asks for no confirmation. A \
+         scan that already ended is a no-op that says how it ended. Run it again later: findings are \
+         matched by fingerprint, so nothing is reported twice. Needs a running engine.",
+    )
+    .mutating()
+    .columns(&[
+        "job",
+        "state",
+        "reason",
+        "stage",
+        "complete",
+        "incomplete",
+        "progress",
+        "sent",
+        "units",
+        "findings",
+        "ended",
+    ])
+    .ascii_text()
+    .args(&[ArgHint::positional("job").value_name("JOB")])
+    .examples(&[
+        Example::new("Stop the running scan", "teapot scan stop"),
+        Example::new("Stop scan 9, as JSON", "teapot scan stop 9 --json"),
+    ])
+    .workflow(&[
+        Example::new("Find it", "teapot scan status"),
+        Example::new("Stop it", "teapot scan stop --json").output(
+            r#"{"scan":{"job":9,"state":"stopped","reason":"operator","complete":false,"incomplete":"stopped",...}}"#,
+        ),
+        Example::new("Read what it found so far", "teapot findings list --job 9"),
+    ]);
+}

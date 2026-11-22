@@ -275,7 +275,7 @@ pub const OFFLINE: &[Register<Offline>] = &[
     Registry::register::<teapot_api::commands::leads::LeadsShow>,
     Registry::register::<teapot_api::commands::leads::LeadsDismiss>,
     // bn-8gw9: scan status (from the store).
-
+    Registry::register::<teapot_api::commands::scan::ScanStatus>,
     // bn-1hcj: fuzz status|results (from the store).
     Registry::register::<teapot_api::commands::fuzz::FuzzStatus>,
     Registry::register::<teapot_api::commands::fuzz::FuzzResultsCommand>,
@@ -466,7 +466,9 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     Registry::register::<teapot_api::commands::leads::LeadsDismiss>,
     Registry::register::<teapot_api::commands::leads::LeadsPromote>,
     // bn-8gw9: scan start|status|stop.
-
+    Registry::register::<teapot_api::commands::scan::ScanStart>,
+    Registry::register::<teapot_api::commands::scan::ScanStatus>,
+    Registry::register::<teapot_api::commands::scan::ScanStop>,
     // bn-1hcj: fuzz start|status|results|stop.
     Registry::register::<teapot_api::commands::fuzz::FuzzStart>,
     Registry::register::<teapot_api::commands::fuzz::FuzzStatus>,

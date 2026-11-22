@@ -1,0 +1,990 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "ScanStatusArgs": {
+        "description": "Arguments of `teapot scan status`.",
+        "properties": {
+          "job": {
+            "default": null,
+            "description": "The scan's job id; default: the latest scan.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/ScanStatusArgs"
+  },
+  "command": "scan status",
+  "destructive": 1,
+  "effect": "read-only",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "description": "The command that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "scan.status",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "Bound": {
+        "description": "Requests of a stage: exact when nothing reacts, at most otherwise.",
+        "properties": {
+          "at_most": {
+            "description": "The most it can be (an upper bound).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "exact_if_silent": {
+            "description": "Exact when no probe reacts and no check suspects or finds anything.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "exact_if_silent",
+          "at_most"
+        ],
+        "type": "object"
+      },
+      "MethodSkips": {
+        "description": "Points skipped for their method (lead decision: always said, with the\ncommand that includes them).",
+        "properties": {
+          "command": {
+            "description": "The same scan with `--methods all --yes`; null when none were\nskipped.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "points": {
+            "description": "Points of endpoints that are not GET or HEAD, not tested.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "points"
+        ],
+        "type": "object"
+      },
+      "ReasonCount": {
+        "description": "A count under a stable reason word.",
+        "properties": {
+          "count": {
+            "description": "How many, exactly.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason": {
+            "description": "The reason (`out-of-scope`, `depth`, `shape-seen`, ...).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "count"
+        ],
+        "type": "object"
+      },
+      "ScanEndpoint": {
+        "description": "One planned endpoint and how far the scan got with it (the first\n[`LISTED`]).",
+        "properties": {
+          "flow": {
+            "description": "The representative flow.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "method": {
+            "description": "`GET`, `HEAD`, ...",
+            "type": "string"
+          },
+          "origin": {
+            "description": "`scheme://host:port`.",
+            "type": "string"
+          },
+          "points": {
+            "description": "Points planned.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ran": {
+            "description": "Work items run.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "state": {
+            "description": "`planned`, `running`, `done`, `blocked` (its baseline or every probe\nwas challenged), `partial` (ended early) or `not-run`.",
+            "type": "string"
+          },
+          "template": {
+            "description": "The path template (target text: escaped at a terminal).",
+            "type": "string"
+          },
+          "work": {
+            "description": "Work items planned here.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "method",
+          "origin",
+          "template",
+          "flow",
+          "points",
+          "work",
+          "ran",
+          "state"
+        ],
+        "type": "object"
+      },
+      "ScanFindings": {
+        "description": "The findings this scan reported.",
+        "properties": {
+          "by_severity": {
+            "$ref": "#/$defs/SeverityCounts",
+            "description": "Open findings this scan found, by severity."
+          },
+          "ids": {
+            "description": "Their ids (the first [`LISTED`]).",
+            "items": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "new": {
+            "description": "Findings first found by this scan.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reported": {
+            "description": "Reports recorded (a finding found twice counts twice).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "reported",
+          "new",
+          "by_severity",
+          "ids"
+        ],
+        "type": "object"
+      },
+      "ScanPassive": {
+        "description": "What `--passive` did over the selection.",
+        "properties": {
+          "checked": {
+            "description": "Flows the passive checks ran on.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "limited": {
+            "description": "Its flow limit stopped it with flows left.",
+            "type": "boolean"
+          },
+          "skipped": {
+            "description": "Flows matched and skipped (out of scope, origin, nothing to check).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "checked",
+          "skipped",
+          "limited"
+        ],
+        "type": "object"
+      },
+      "ScanPlanned": {
+        "description": "The plan and its estimate (`teapot_core::scan`).",
+        "properties": {
+          "endpoints": {
+            "description": "Endpoints (shapes) planned.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "flows": {
+            "description": "Selected flows they stand for.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "methods_all_adds": {
+            "$ref": "#/$defs/Bound",
+            "description": "What `--methods all` would add (zero with it)."
+          },
+          "notes": {
+            "description": "Extraction notes (`body-too-large`, ...) by note, counted in\nendpoints.",
+            "items": {
+              "$ref": "#/$defs/ReasonCount"
+            },
+            "type": "array"
+          },
+          "points": {
+            "description": "Insertion points planned.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "requests": {
+            "$ref": "#/$defs/Bound",
+            "description": "Every stage added up: `exact_if_silent` is what the scan sends when\nno probe reacts and nothing is found, `at_most` the upper bound."
+          },
+          "skipped": {
+            "description": "What was not planned, by reason (`method`, `class`,\n`ambient-covered`, `no-check`, ...).",
+            "items": {
+              "$ref": "#/$defs/ReasonCount"
+            },
+            "type": "array"
+          },
+          "stages": {
+            "$ref": "#/$defs/Stages",
+            "description": "Requests by stage."
+          },
+          "state_changing": {
+            "$ref": "#/$defs/Bound",
+            "description": "The share of `requests` sent to endpoints that are not GET or HEAD\n(non-zero only with `--methods all`)."
+          },
+          "units": {
+            "description": "The most the scan may spend: the upper bound under its request\nbudget and the pass's units left.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "units_left": {
+            "description": "Units of the pass's `requests` ceiling left when it was planned;\nnull when not metered.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "work": {
+            "description": "Work items: (point, check) pairs and endpoint checks.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "endpoints",
+          "flows",
+          "points",
+          "work",
+          "stages",
+          "requests",
+          "units",
+          "state_changing",
+          "methods_all_adds",
+          "skipped",
+          "notes"
+        ],
+        "type": "object"
+      },
+      "ScanProbe": {
+        "description": "The probe stage's counts (`teapot_engine::scan::probe::StageCounts`).",
+        "properties": {
+          "blocked": {
+            "description": "Points blocked (a challenge at the point or at its baseline).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "incomplete": {
+            "description": "Points whose probes stopped early without a reaction.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "points": {
+            "description": "Points given to the stage.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reacted": {
+            "description": "Points that reflected, errored or changed the answer.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "requests": {
+            "description": "Requests the stage wrote, baselines included.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "silent": {
+            "description": "Points judged silent.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "skipped_silent": {
+            "description": "Silent points where a check that needs a reaction sent nothing:\n\"points skipped as silent\" (plan 12). `--profile thorough` tests\nthem.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "points",
+          "reacted",
+          "silent",
+          "blocked",
+          "incomplete",
+          "skipped_silent",
+          "requests"
+        ],
+        "type": "object"
+      },
+      "ScanProgress": {
+        "description": "What the scan did with its work items.",
+        "properties": {
+          "check_errors": {
+            "description": "Check runs that ended with a script error (the scan goes on).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "endpoints_blocked": {
+            "description": "Endpoints whose baseline, or every probed point, was blocked.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "endpoints_done": {
+            "description": "Endpoints all of whose work was taken (run or skipped).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "work_ran": {
+            "description": "Work items whose check ran.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "work_skipped": {
+            "description": "Work items not run, by reason: `silent` (the probe saw no reaction\nand the check needs one), `blocked`, `check-method` (the check does\nnot take the endpoint's method), `ended` (the job ended first).",
+            "items": {
+              "$ref": "#/$defs/ReasonCount"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "endpoints_done",
+          "endpoints_blocked",
+          "work_ran",
+          "work_skipped",
+          "check_errors"
+        ],
+        "type": "object"
+      },
+      "ScanReport": {
+        "description": "A scan: what `scan start`, `scan status` and `scan stop` answer, and the\njob's stored result.",
+        "properties": {
+          "blocked": {
+            "description": "Answers that were challenges or egress blocks.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "blocked_hosts": {
+            "description": "Hosts the job stopped work on after blocked answers in a row.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "complete": {
+            "description": "True when the plan ran to its end: every endpoint taken and no stop,\nbudget or pass ended it, and at most half the endpoints blocked.",
+            "type": "boolean"
+          },
+          "ended": {
+            "description": "When it ended; null while it runs.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "endpoints": {
+            "description": "The planned endpoints (the first [`LISTED`]).",
+            "items": {
+              "$ref": "#/$defs/ScanEndpoint"
+            },
+            "type": "array"
+          },
+          "errors": {
+            "description": "Requests written with no whole answer, or that failed.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "findings": {
+            "$ref": "#/$defs/ScanFindings",
+            "description": "The findings it reported."
+          },
+          "incomplete": {
+            "description": "Why it is not complete: `stopped`, `pass-stop`, `budget`,\n`refused-limit`, `failed`, `interrupted`, `blocked-endpoints`,\n`running`; null when complete.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "job": {
+            "description": "The scan's job; null with `--dry-run`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "methods": {
+            "$ref": "#/$defs/MethodSkips",
+            "description": "Points skipped for their method, and the command that includes them."
+          },
+          "passive": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ScanPassive"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What `--passive` did; null without it."
+          },
+          "plan": {
+            "$ref": "#/$defs/ScanPlanned",
+            "description": "The plan and its estimate."
+          },
+          "probe": {
+            "$ref": "#/$defs/ScanProbe",
+            "description": "The probe stage."
+          },
+          "progress": {
+            "$ref": "#/$defs/ScanProgress",
+            "description": "Progress through the work."
+          },
+          "reason": {
+            "description": "Why it ended, when it did not complete (`budget-requests`,\n`operator`, `ceiling-reached`, ...).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "refused_by_reason": {
+            "description": "Requests refused (scope, pass, write skips): no unit, by reason.",
+            "items": {
+              "$ref": "#/$defs/ReasonCount"
+            },
+            "type": "array"
+          },
+          "refused_total": {
+            "description": "Refused requests in all.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "selection": {
+            "$ref": "#/$defs/ScanSelection",
+            "description": "What was selected."
+          },
+          "sent": {
+            "description": "Requests the scan sent (its request budget counts these).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session": {
+            "$ref": "#/$defs/SessionUsed",
+            "description": "The session it sends as, and where the choice came from."
+          },
+          "settings": {
+            "$ref": "#/$defs/ScanSettings",
+            "description": "Budgets and options."
+          },
+          "stage": {
+            "description": "Where it is: `planned`, `passive`, `probing`, `checking`, `done`.",
+            "type": "string"
+          },
+          "started": {
+            "description": "When it started (RFC 3339); null with `--dry-run`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "description": "`running`, `ending` (its end is being written), `planned`\n(`--dry-run`), or the job's end state: `completed`, `stopped`,\n`budget`, `refused-limit`, `pass-stop`, `failed`, `interrupted`.",
+            "type": "string"
+          },
+          "units": {
+            "description": "Units: the sends that count against a pass `requests` ceiling\n(with `--dry-run`: the most the scan may spend).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "units_left": {
+            "description": "Units of the pass's ceiling left; null when not metered.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "state",
+          "stage",
+          "complete",
+          "session",
+          "selection",
+          "settings",
+          "plan",
+          "endpoints",
+          "progress",
+          "probe",
+          "sent",
+          "errors",
+          "blocked",
+          "refused_by_reason",
+          "refused_total",
+          "blocked_hosts",
+          "units",
+          "methods",
+          "findings"
+        ],
+        "type": "object"
+      },
+      "ScanSelection": {
+        "description": "What the scan was asked to select.",
+        "properties": {
+          "asked": {
+            "description": "The positional argument as given (target text: escaped at a\nterminal); empty for every in-scope flow.",
+            "type": "string"
+          },
+          "cut": {
+            "description": "More flows matched than are read; the newest were used.",
+            "type": "boolean"
+          },
+          "flows": {
+            "description": "Flows of history it selected (teapot's own flows left out).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "kind": {
+            "description": "`flow`, `url`, `filter` or `all`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "asked",
+          "kind",
+          "flows",
+          "cut"
+        ],
+        "type": "object"
+      },
+      "ScanSettings": {
+        "description": "The budgets and options a scan runs with, after defaults.",
+        "properties": {
+          "active": {
+            "description": "The active checks run.",
+            "type": "boolean"
+          },
+          "checks": {
+            "description": "The active checks planned, by id.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "classes": {
+            "description": "The point classes tested.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "fail_on": {
+            "description": "`--fail-on`, when given.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "max_requests": {
+            "description": "The request budget.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_time_secs": {
+            "description": "The time budget, in seconds.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "methods": {
+            "description": "`get` or `all`.",
+            "type": "string"
+          },
+          "passive": {
+            "description": "The passive checks run over the selection.",
+            "type": "boolean"
+          },
+          "profile": {
+            "description": "`quick`, `standard` or `thorough`.",
+            "type": "string"
+          },
+          "rate": {
+            "description": "Requests a second per host asked for; null: `[jobs] rate`.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "sessions": {
+            "description": "`--sessions`, for the authorization check.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "profile",
+          "active",
+          "passive",
+          "checks",
+          "classes",
+          "methods",
+          "max_requests",
+          "max_time_secs",
+          "sessions"
+        ],
+        "type": "object"
+      },
+      "SessionSource": {
+        "description": "Where a sending command's session came from.",
+        "oneOf": [
+          {
+            "const": "flag",
+            "description": "`--session` on this command (`anon` included).",
+            "type": "string"
+          },
+          {
+            "const": "default",
+            "description": "The project default (`sessions use`, `[sessions] default`).",
+            "type": "string"
+          },
+          {
+            "const": "none",
+            "description": "Neither: the request went without a session.",
+            "type": "string"
+          }
+        ]
+      },
+      "SessionUsed": {
+        "description": "The session a send used and why: in every result of a command that\nsends (`session: { name, source }`). Never a value.",
+        "properties": {
+          "name": {
+            "description": "The session's name, `anon` for `--session anon`; null when the\nrequest went with no session.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "$ref": "#/$defs/SessionSource",
+            "description": "Where the choice came from."
+          }
+        },
+        "required": [
+          "source"
+        ],
+        "type": "object"
+      },
+      "SeverityCounts": {
+        "description": "How many findings match, by severity.",
+        "properties": {
+          "critical": {
+            "description": "Critical findings.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "high": {
+            "description": "High findings.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "info": {
+            "description": "Informational findings.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "low": {
+            "description": "Low findings.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "medium": {
+            "description": "Medium findings.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "critical",
+          "high",
+          "medium",
+          "low",
+          "info"
+        ],
+        "type": "object"
+      },
+      "Stages": {
+        "description": "Requests by stage (module doc, \"The estimate\").",
+        "properties": {
+          "baselines": {
+            "$ref": "#/$defs/Bound",
+            "description": "Baselines: the endpoints' and the checks' own."
+          },
+          "payloads": {
+            "$ref": "#/$defs/Bound",
+            "description": "Payloads."
+          },
+          "probes": {
+            "$ref": "#/$defs/Bound",
+            "description": "The probe stage."
+          },
+          "reproductions": {
+            "$ref": "#/$defs/Bound",
+            "description": "Reproductions at scan end."
+          },
+          "timing": {
+            "$ref": "#/$defs/Bound",
+            "description": "Timing confirmations."
+          }
+        },
+        "required": [
+          "baselines",
+          "probes",
+          "payloads",
+          "timing",
+          "reproductions"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "scan": {
+        "$ref": "#/$defs/ScanReport"
+      }
+    },
+    "required": [
+      "scan",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Show a scan's progress or result"
+}

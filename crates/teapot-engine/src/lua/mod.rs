@@ -325,6 +325,14 @@ pub async fn stop_off_worker(cx: &asupersync::Cx, stop: impl FnOnce() + Send + '
 }
 
 impl Lua {
+    /// bn-8gw9: the engine this state is attached to ([`Lua::attach`]), for
+    /// work that outlives a command and needs the whole context (a scan
+    /// job's task); `None` before the attach or once the engine is gone.
+    #[must_use]
+    pub fn engine(&self) -> Option<Arc<crate::engine::EngineCtx>> {
+        self.runner.engine()
+    }
+
     /// Starts what needs the finished engine: the check state's runner
     /// (bn-1qnr). Called once, after the registry (`engine.rs`).
     pub fn attach(&self, engine: &Arc<crate::engine::EngineCtx>) {

@@ -475,7 +475,14 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
     // M5 (notes/m5-layout.md): each bone adds its lines directly under its own
     // slot, one entry per mutating command, with the reason it is not locked.
     // bn-8gw9: scan start|stop (originated traffic in a job, like crawl.start).
-
+    (
+        "scan.start",
+        "originated traffic in a job: every probe and payload is admitted in the scan job and goes through the session sender, scope and the pass decide and a unit is spent per request; it changes no pass, scope or policy",
+    ),
+    (
+        "scan.stop",
+        "only narrows: it stops one scan job and sends nothing; it changes no pass, scope or policy",
+    ),
     // bn-1hcj: fuzz start|stop.
     (
         "fuzz.start",

@@ -1,0 +1,110 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Scan the endpoints of history with the active checks, within a budget
+
+Usage: teapot scan start [OPTIONS] [FILTER|URL|FLOW]
+
+Arguments:
+  [FILTER|URL|FLOW]  What to scan: a flow (`412`, `@last`), a URL (the flows under that
+                     prefix), or a filter of `flows list`. Default: every in-scope flow.
+
+Options:
+      --active
+          Run the active checks (the default when --passive is not given).
+      --checks <IDS>
+          Only these checks: ids or families, comma-separated
+          (`xss.reflected,sqli`).
+      --fail-on <SEVERITY>
+          With --wait: exit 3 (reason `findings`) when an open finding of this
+          scan is this severity or worse (`info`, `low`, `medium`, `high`,
+          `critical`).
+      --macro <NAME>
+          Run the steps of this macro before each tested request (bn-2ouu;
+          not available yet).
+      --max-requests <N>
+          Most requests the scan sends (default `[jobs] max-requests`).
+      --max-time <SECS>
+          Most seconds the scan runs (default `[jobs] max-time-secs`).
+      --methods <get|all>
+          `get` (default: GET and HEAD endpoints only) or `all` (every method:
+          state-changing requests are repeated; needs --yes).
+      --passive
+          Run the passive checks over the selected flows (sends nothing).
+          Alone, only them.
+      --points <CLASSES>
+          Point classes to test, comma-separated (`query,body,path,cookie,
+          header,ambient`). Default: the profile's.
+      --profile <quick|standard|thorough>
+          `quick`, `standard` or `thorough` (default `[scan] profile`, else
+          standard).
+      --rate <PER_SEC>
+          Requests a second to one host, at most `[jobs] rate`.
+      --session <NAME|anon|none>
+          `NAME`: scan as that session. `anon`: with no credentials. `none`:
+          the requests as recorded. Default: the project default, else none.
+      --sessions <NAMES>
+          Sessions compared by the authorization check (`authz.idor`),
+          comma-separated.
+      --step <N>
+          With --macro: the step whose request is scanned.
+      --wait
+          Wait for the scan to end and print its result (Ctrl-C stops the
+          waiting, not the scan). Exit 3 when it is incomplete or, with
+          --fail-on, found something at or above it.
+  -h, --help
+          Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Starts a scan job over flows of history and returns its job id at once; the scan runs in the engine. --wait follows it to the end and prints its result; Ctrl-C stops the waiting, not the scan (`teapot scan stop` stops it). What is scanned: a flow id (that flow's endpoint), a URL (the in-scope flows under that prefix; with none the scan is refused and the fix is `teapot crawl start`: a scan never crawls on its own), or a filter of `flows list`; nothing: every in-scope flow. Flows teapot sent itself are never seeds. One representative flow per endpoint shape is tested. The plan: the insertion points of each representative (`[scan] headers` adds header points) of the classes the profile or --points selects, times the active checks of the profile (--checks limits them by id or family). --profile quick tests query, body and path points; standard every class, ambient points once per host and session; thorough everything everywhere. First a probe stage: the endpoint's request three times as a baseline, then three harmless requests per point (a marker, a marker with quotes and angle brackets, a value of another type) that tell whether the point reflects, errors or changes the answer. In quick and standard a check that needs a reaction sends its payloads only where the probe saw one; the result counts the silent points skipped (probe.skipped_silent). Then each check runs once per endpoint and point, its findings recorded. Only GET and HEAD endpoints are tested unless --methods all, which repeats state-changing requests; the result always says how many points were skipped for their method and the command that includes them. A scan that sends needs --yes off a terminal (a dry run and --passive alone send nothing and do not). --passive runs the passive checks over the same flows (it sends nothing); alone, only them. Every request is admitted in the job (budget, stop, window, the per-host rate and concurrency of [jobs]) and sent by the session sender, so the scope and the pass decide and a unit is spent; a refused request costs nothing and is counted by reason; an answer that is a challenge is blocked, never content, and a host that blocks three times in a row is not asked again. --session NAME scans as that session (`anon`: no credentials, `none`: as recorded); without it the project default applies. Budgets: --max-requests, --max-time (seconds), --rate (requests a second per host). --dry-run prints the plan and the estimate (exact when nothing reacts, and an upper bound) beside the pass's units left and sends nothing. A scan that cannot finish inside the units left even when nothing reacts is refused whole (ceiling-reached). With --wait the exit is 3 when the scan is incomplete (stopped, a pass stop, the budget before the plan finished, more than half the endpoints blocked) or, with --fail-on SEVERITY, when an open finding of this scan is that severity or worse. --sessions names the sessions the authorization check compares; --macro and --step are reserved for running a macro's steps first (not available yet). A stopped scan is run again: findings are matched by fingerprint, so nothing is reported twice. Needs a running engine.
+
+Examples:
+  # What a scan of a site's history would test and cost
+  teapot scan start https://app.example.test/ --dry-run
+
+  # Scan it within 500 requests and wait; exit 3 on a high finding or an incomplete scan
+  teapot scan start https://app.example.test/ --max-requests 500 --wait --fail-on high --yes
+
+  # One check at one captured flow's endpoint
+  teapot scan start 412 --checks xss.reflected --yes
+
+  # Every class at every endpoint of a filter, as alice
+  teapot scan start 'host:app.example.test' --profile thorough --session alice --yes
+
+  # Run the passive checks over history (sends nothing)
+  teapot scan start 'host:app.example.test' --passive --wait
+
+Agent workflow:
+  # Browse the site through the proxy first
+  teapot flows list 'host:app.example.test'
+
+  # The plan and its cost
+  teapot scan start https://app.example.test/ --dry-run --json
+  {"scan":{"job":null,"state":"planned","stage":"planned","plan":{"endpoints":12,"points":61,"work":61,"requests":{"exact_if_silent":219,"at_most":2771},"units":500,"units_left":1000,...},"methods":{"points":7,"command":"teapot scan start https://app.example.test/ --methods all --yes"},...},"advice":[...]}
+
+  # Run it and wait
+  teapot scan start https://app.example.test/ --max-requests 500 --wait --fail-on high --yes --json
+
+  # Read what it found
+  teapot findings list --job 9
+
+Changes state; needs a running engine.
+Destructive (level 2): confirm with --yes when not at a terminal.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

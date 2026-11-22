@@ -2,3 +2,367 @@
 //!
 //! The surface is read by `crate::m5_surface`. Owner: bn-8gw9 (M5,
 //! notes/m5-layout.md); bn-2ouu (`--macro`) adds its tests here after it.
+//!
+//! Against the testbed on loopback, through the real binary: a private
+//! project, an engine under a pass with a requests ceiling, a lab check
+//! (`lab.gated`, needs a reaction, query points only) in the private XDG
+//! config. Flows are imported from a HAR (nothing is sent to record them).
+//! What the peer read is this test's own testbed recorder. The engine-side
+//! properties (exact counts, the budget, the stop, methods) are in
+//! `teapot-engine/tests/lab/scan.rs`; here: the JSON against the published
+//! schemas, the text output, the exits.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::Output;
+
+use serde_json::Value;
+use teapot_api::commands::all;
+use teapot_api::commands::guide::command_of;
+use teapot_api::registry::error_schema;
+use teapot_testbed::server::Testbed;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
+use crate::authz_compare::teapot_command;
+use crate::exit_codes::{code, stderr, stdout};
+use crate::json_schema::check;
+use crate::m5_surface::Surface;
+
+/// What the shared CLI checks need from `scan start|status|stop`.
+pub const SURFACE: Surface = Surface {
+    bone: "bn-8gw9",
+    commands: &["scan.start", "scan.status", "scan.stop"],
+    structural_only: &[
+        (
+            "scan.start",
+            "needs a running engine and history of a target that answers; scan.rs (cli) checks its real output against this schema",
+        ),
+        (
+            "scan.stop",
+            "needs a running engine and a running scan; scan.rs (cli) checks its real output against this schema",
+        ),
+        (
+            "scan.status",
+            "a result needs a scan, which needs a running engine; scan.rs (cli) checks its real output (live and ended) against this schema; offline with no scan it is the usage error `no-scan`",
+        ),
+    ],
+    example_exits: &[
+        ("teapot scan start https://app.example.test/ --dry-run", 2),
+        (
+            "teapot scan start https://app.example.test/ --max-requests 500 --wait --fail-on high --yes",
+            2,
+        ),
+        ("teapot scan start 412 --checks xss.reflected --yes", 2),
+        (
+            "teapot scan start 'host:app.example.test' --profile thorough --session alice --yes",
+            2,
+        ),
+        (
+            "teapot scan start 'host:app.example.test' --passive --wait",
+            2,
+        ),
+        ("teapot scan status", 1),
+        ("teapot scan status 9 --json", 1),
+        ("teapot scan stop", 2),
+        ("teapot scan stop 9 --json", 2),
+    ],
+    shows_captured: &["scan.start", "scan.status", "scan.stop"],
+    escape_tested_in: &[
+        (
+            "scan.start",
+            "scan.rs (cli): a_hostile_path_is_escaped_in_text",
+        ),
+        (
+            "scan.status",
+            "scan.rs (cli): a_hostile_path_is_escaped_in_text",
+        ),
+        (
+            "scan.stop",
+            "scan.rs (cli): a_hostile_path_is_escaped_in_text (the same report)",
+        ),
+    ],
+    printed_as_is: &[
+        ("teapot scan start --help", 0),
+        ("teapot checks list", 0),
+        ("teapot pass show", 0),
+        ("teapot config list", 0),
+        ("teapot jobs list --kind scan", 0),
+        ("teapot projects verify", 0),
+    ],
+    printed_templates: &[
+        ("teapot crawl start {}", "teapot-engine/tests/lab/scan.rs"),
+        ("teapot scope add {}", "teapot-engine/tests/lab/scan.rs"),
+        ("teapot scan status {}", "teapot/tests/cli/scan.rs"),
+        ("teapot findings list --job {}", "teapot/tests/cli/scan.rs"),
+    ],
+    not_printed: &[(
+        "teapot scan stop",
+        "the stop's message in the job row and the stop record, not a command line",
+    )],
+    ..Surface::EMPTY
+};
+
+/// The lab check: a reaction is needed, query points only, four payloads.
+const CHECK: &str = r#"local t = require("teapot")
+t.check.active{
+  id = "lab.gated", title = "Needs a reaction", severity = "info", payloads = 4,
+  points = { "query" }, needs_reaction = true,
+  run = function(ctx)
+    for i = 1, 4 do ctx:send(ctx.point:with("g" .. i)) end
+    return {}
+  end,
+}
+"#;
+
+struct World {
+    tmp: tempfile::TempDir,
+    testbed: Testbed,
+}
+
+impl World {
+    /// A project, the lab check, and an engine under a pass for the
+    /// testbed with a requests ceiling of `ceiling`, the testbed in scope.
+    fn new(ceiling: u64) -> Self {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        for dir in ["bin", "run", "config/teapot/scripts"] {
+            fs::create_dir_all(tmp.path().join(dir)).expect("dir");
+        }
+        fs::set_permissions(tmp.path().join("run"), fs::Permissions::from_mode(0o700))
+            .expect("chmod");
+        fs::write(tmp.path().join("config/teapot/scripts/lab.lua"), CHECK).expect("script");
+        let testbed = Testbed::start().expect("testbed");
+        let w = Self { tmp, testbed };
+        let out = w.run(&["projects", "init"]);
+        assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+        w.write_pass(ceiling);
+        let pass = w.pass_path();
+        let (exit, value) = w.json(&[
+            "proxy",
+            "start",
+            "--detach",
+            "--listen",
+            "127.0.0.1:0",
+            "--pass",
+            &pass.to_string_lossy(),
+        ]);
+        assert_eq!(exit, 0, "{value:#}");
+        let (exit, value) = w.json(&["scope", "add", "127.0.0.1"]);
+        assert_eq!(exit, 0, "{value:#}");
+        w
+    }
+
+    fn root(&self) -> &Path {
+        self.tmp.path()
+    }
+
+    fn project(&self) -> PathBuf {
+        self.root().join("p")
+    }
+
+    fn pass_path(&self) -> PathBuf {
+        self.root().join("engagement.pass.toml")
+    }
+
+    fn port(&self) -> u16 {
+        self.testbed.http_addr().port()
+    }
+
+    fn write_pass(&self, ceiling: u64) {
+        let stamp = |at: OffsetDateTime| {
+            at.replace_nanosecond(0)
+                .expect("ns")
+                .format(&Rfc3339)
+                .expect("format")
+        };
+        let now = OffsetDateTime::now_utc();
+        let text = format!(
+            "format = 1\nid = \"teapot-scan-cli\"\nname = \"teapot scan cli tests\"\n\n\
+             [approval]\nowner = \"teapot tests (loopback only)\"\nreference = \"bn-8gw9\"\n\
+             operator = \"teapot tests\"\nvalid_from = {}\nvalid_until = {}\nrevoked = false\n\n\
+             [[destination]]\nlabel = \"testbed\"\naddress = \"127.0.0.1\"\nprotocol = \"tcp\"\nports = [{}]\n\n\
+             [ceilings]\nrequests = {ceiling}\n",
+            stamp(now - time::Duration::hours(1)),
+            stamp(now + time::Duration::days(1)),
+            self.port(),
+        );
+        let path = self.pass_path();
+        fs::write(&path, text).expect("pass");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        teapot_command(self.root(), &self.project(), args)
+            .output()
+            .expect("teapot runs")
+    }
+
+    /// With `--json`: the exit code and the envelope.
+    fn json(&self, args: &[&str]) -> (i32, Value) {
+        let mut all = args.to_vec();
+        all.push("--json");
+        let out = self.run(&all);
+        let text = if code(&out) == 0 || code(&out) == 3 {
+            stdout(&out)
+        } else {
+            stderr(&out)
+        };
+        let last = text
+            .lines()
+            .rev()
+            .find(|l| l.starts_with('{'))
+            .unwrap_or("null");
+        let value = serde_json::from_str(last).unwrap_or_else(|e| {
+            panic!(
+                "not JSON ({e}): stdout {} stderr {}",
+                stdout(&out),
+                stderr(&out)
+            )
+        });
+        (code(&out), value)
+    }
+
+    /// `scan <args>` as JSON, checked against the published schema (the
+    /// result's, or the error's).
+    fn scan(&self, args: &[&str]) -> (i32, Value) {
+        let mut words = vec!["scan"];
+        words.extend_from_slice(args);
+        let (exit, value) = self.json(&words);
+        let infos = all().expect("registry");
+        let line = format!("teapot {}", words.join(" "));
+        let info = command_of(&infos, &line).expect("a command");
+        let schema = if exit == 0 || exit == 3 {
+            info.schema().result.clone()
+        } else {
+            error_schema()
+        };
+        let errors = check(&schema, &value);
+        assert!(errors.is_empty(), "{line}: {errors:#?}\n{value:#}");
+        (exit, value)
+    }
+
+    /// A `GET path` flow imported from a HAR: nothing is sent.
+    fn import(&self, path: &str) -> u64 {
+        let port = self.port();
+        let har = format!(
+            r#"{{"log":{{"version":"1.2","creator":{{"name":"t"}},"entries":[
+{{"startedDateTime":"2026-11-19T10:00:00Z","request":{{"method":"GET","url":"http://127.0.0.1:{port}{path}","httpVersion":"HTTP/1.1","headers":[{{"name":"Host","value":"127.0.0.1:{port}"}}],"bodySize":0}},
+ "response":{{"status":200,"statusText":"OK","httpVersion":"HTTP/1.1","headers":[],"bodySize":2,"content":{{"size":2,"text":"ok"}}}}}}]}}}}"#
+        );
+        let file = self.root().join("flow.har");
+        fs::write(&file, har).expect("har");
+        let (exit, value) = self.json(&["flows", "import", &file.to_string_lossy()]);
+        assert_eq!(exit, 0, "{value:#}");
+        let (exit, value) = self.json(&["flows", "list", "--limit", "1"]);
+        assert_eq!(exit, 0, "{value:#}");
+        value["flows"][0]["id"].as_u64().expect("an id")
+    }
+
+    fn requests(&self) -> u64 {
+        self.testbed.recorder().request_count()
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        let _ = self.run(&["proxy", "stop", "--timeout", "10"]);
+    }
+}
+
+/// The printed `Next:` line without the `--project` the CLI adds.
+fn next_of(value: &Value) -> Option<String> {
+    value["advice"].as_array()?.iter().find_map(|a| {
+        (a["type"] == "next")
+            .then(|| a["command"].as_str())
+            .flatten()
+            .map(|l| l.split(" --project ").next().unwrap_or(l).to_owned())
+    })
+}
+
+#[test]
+fn a_silent_endpoint_scan_reports_skipped_silent_in_json_and_status_reads_it() {
+    let w = World::new(1_000);
+    let flow = w.import("/app/vuln/xss/html?page=1").to_string();
+    let before = w.requests();
+    let (exit, dry) = w.scan(&["start", &flow, "--checks", "lab.gated", "--dry-run"]);
+    assert_eq!(exit, 0, "{dry:#}");
+    assert_eq!(w.requests(), before, "a dry run sends nothing");
+    let plan = &dry["scan"]["plan"];
+    assert_eq!(plan["requests"]["exact_if_silent"], 6, "{dry:#}");
+    assert!(plan["units_left"].as_u64() == Some(1_000), "{dry:#}");
+    let (exit, done) = w.scan(&["start", &flow, "--checks", "lab.gated", "--wait", "--yes"]);
+    assert_eq!(exit, 0, "{done:#}");
+    let scan = &done["scan"];
+    assert_eq!(scan["probe"]["skipped_silent"], 1, "{done:#}");
+    assert_eq!(scan["state"], "completed", "{done:#}");
+    assert_eq!(w.requests() - before, 6, "the peer's count: {done:#}");
+    let id = scan["job"].as_u64().expect("a job");
+    // The Next: line runs as printed.
+    let next = next_of(&done).expect("a next line");
+    assert_eq!(next, format!("teapot findings list --job {id}"));
+    let (exit, status) = w.scan(&["status", &id.to_string()]);
+    assert_eq!(exit, 0, "{status:#}");
+    assert_eq!(status["scan"]["probe"], scan["probe"]);
+    // Stopping an ended scan is a no-op that says how it ended.
+    let (exit, stopped) = w.scan(&["stop", &id.to_string()]);
+    assert_eq!(exit, 0, "{stopped:#}");
+    assert_eq!(stopped["scan"]["state"], "completed");
+}
+
+#[test]
+fn a_started_scan_answers_its_job_and_status_follows_it() {
+    let w = World::new(1_000);
+    let flow = w.import("/app/vuln/xss/html?page=1").to_string();
+    let (exit, started) = w.scan(&["start", &flow, "--checks", "lab.gated", "--yes"]);
+    assert_eq!(exit, 0, "{started:#}");
+    let id = started["scan"]["job"].as_u64().expect("a job");
+    assert_eq!(next_of(&started), Some(format!("teapot scan status {id}")));
+    let (exit, status) = w.scan(&["status"]);
+    assert_eq!(exit, 0, "{status:#}");
+    assert_eq!(status["scan"]["job"], id);
+}
+
+#[test]
+fn a_scan_without_yes_off_a_terminal_is_refused_and_a_dry_run_is_not() {
+    let w = World::new(1_000);
+    let flow = w.import("/app/vuln/xss/html?page=1").to_string();
+    let before = w.requests();
+    let (exit, refused) = w.json(&["scan", "start", &flow, "--checks", "lab.gated"]);
+    assert_ne!(exit, 0, "{refused:#}");
+    assert_eq!(w.requests(), before, "nothing was sent");
+    let (exit, _) = w.json(&["scan", "start", &flow, "--dry-run"]);
+    assert_eq!(exit, 0);
+}
+
+#[test]
+fn a_url_with_no_history_exits_1_naming_crawl_start() {
+    let w = World::new(1_000);
+    let url = format!("http://127.0.0.1:{}/app/never/", w.port());
+    let (exit, value) = w.scan(&["start", &url, "--yes"]);
+    assert_eq!(exit, 1, "{value:#}");
+    assert_eq!(value["error"]["reason"], "no-history", "{value:#}");
+    let fix = value["error"]["fix"].as_str().expect("a fix");
+    assert!(
+        fix.starts_with(&format!("teapot crawl start {url}")),
+        "{fix}"
+    );
+}
+
+#[test]
+fn a_hostile_path_is_escaped_in_text() {
+    let w = World::new(1_000);
+    let flow = w
+        .import("/app/vuln/xss/html/%1B%5B31mred%07?page=1")
+        .to_string();
+    let out = w.run(&["scan", "start", &flow, "--checks", "lab.gated", "--dry-run"]);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        !text.contains('\u{1b}') && !text.contains('\u{7}'),
+        "no control byte reaches the terminal: {text:?}"
+    );
+    let out = w.run(&["scan", "start", "\u{1b}[31mhost:x", "--dry-run"]);
+    let both = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(!both.contains('\u{1b}'), "{both:?}");
+}

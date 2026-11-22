@@ -71,8 +71,10 @@
 //! Requests by stage (each a [`Bound`]: exact when no probe reacts and no
 //! check suspects or finds anything; at most otherwise):
 //!
-//! * baselines: [`Options::baseline_requests`] per endpoint with work, and
-//!   each check's own [`CheckSpec::baselines`] per work item;
+//! * baselines: [`Options::baseline_requests`] per endpoint with work
+//!   (exact), and each check's own [`CheckSpec::baselines`] per work item
+//!   (upper bound only: the scan gives a check the endpoint's baseline, so
+//!   its own are sent only when the scan had none to give, bn-8gw9);
 //! * probes: [`Options::probe_requests`] per planned point (every profile);
 //! * payloads: the check's count for the profile per work item. In `quick`
 //!   and `standard` a check with [`CheckSpec::needs_reaction`] sends its
@@ -88,7 +90,11 @@
 //! one; it is the upper bound and the estimate says so
 //! ([`Estimate::describe`]). When the pass leaves less, [`Estimate::over_pass`]
 //! gives the advice [`ADVICE_OVER_PASS`] (`budget-over-pass`, the word
-//! bn-32pm gave the crawl) with both numbers. The points' extraction notes
+//! bn-32pm gave the crawl) with both numbers, at one of two levels (lead,
+//! bn-8gw9): [`OverLevel::Warn`] when even the exact count of a silent
+//! scan is more than the pass has left (the scan cannot finish; `scan
+//! start` refuses it whole), [`OverLevel::Info`] when only the upper bound
+//! is (it may end early if many checks react). The points' extraction notes
 //! (`body-too-large`, `cap`, ...) are counted per endpoint in
 //! [`Estimate::notes`].
 //!
@@ -651,24 +657,50 @@ pub struct Estimate {
     pub notes: Vec<NoteCount>,
 }
 
+/// How far over the pass a scan is ([`OverPass`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum OverLevel {
+    /// Even a scan where nothing reacts sends more than the pass has left:
+    /// it cannot finish (`scan start` refuses it whole).
+    Warn,
+    /// Only the upper bound is over: it may end early if many checks react.
+    Info,
+}
+
 /// The pass has fewer units left than the scan may spend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct OverPass {
-    /// What the scan may spend: its estimate capped by its request budget.
+    /// Which number was over what is left.
+    pub level: OverLevel,
+    /// What the scan sends when nothing reacts, capped by its request
+    /// budget.
+    pub exact: u64,
+    /// What the scan may spend: its upper bound capped by its request
+    /// budget.
     pub units: u64,
     /// What the pass's ceiling has left.
     pub left: u64,
 }
 
 impl OverPass {
-    /// The advice text, both numbers in it.
+    /// The advice text, the numbers and what was compared in it.
     #[must_use]
     pub fn message(&self) -> String {
-        format!(
-            "the scan may spend {} unit(s) (an upper bound) and the pass has {} unit(s) left: \
-             it sends at most {}, and ends when the pass's ceiling does",
-            self.units, self.left, self.left
-        )
+        match self.level {
+            OverLevel::Warn => format!(
+                "the scan sends {} request(s) even if nothing reacts (at most {}) and the pass has \
+                 {} unit(s) left: it cannot finish, so it is refused whole; lower --max-requests \
+                 to scan part of it",
+                self.exact, self.units, self.left
+            ),
+            OverLevel::Info => format!(
+                "the scan sends {} request(s) if nothing reacts and at most {} (an upper bound) if \
+                 checks react; the pass has {} unit(s) left: it may end early, when the pass's \
+                 ceiling does",
+                self.exact, self.units, self.left
+            ),
+        }
     }
 }
 
@@ -682,13 +714,28 @@ impl Estimate {
     }
 
     /// `Some` when the scan may spend more than the pass has `left`
-    /// (advice [`ADVICE_OVER_PASS`]); `None` when it fits or the pass
-    /// meters nothing.
+    /// (advice [`ADVICE_OVER_PASS`]): [`OverLevel::Warn`] when the exact
+    /// count of a silent scan is over, [`OverLevel::Info`] when only the
+    /// upper bound is; `None` when it fits or the pass meters nothing. Both
+    /// numbers are capped by the request budget first.
     #[must_use]
     pub fn over_pass(&self, max_requests: u64, left: Option<u64>) -> Option<OverPass> {
         let units = self.units.min(max_requests);
-        left.filter(|&left| units > left)
-            .map(|left| OverPass { units, left })
+        let exact = self.requests.exact_if_silent.min(max_requests);
+        let left = left?;
+        let level = if exact > left {
+            OverLevel::Warn
+        } else if units > left {
+            OverLevel::Info
+        } else {
+            return None;
+        };
+        Some(OverPass {
+            level,
+            exact,
+            units,
+            left,
+        })
     }
 
     /// One line for `--dry-run`: the upper bound, and the exact count when
@@ -838,11 +885,14 @@ fn gated(check: &CheckSpec, profile: Profile) -> bool {
 /// The requests of one run of `check`.
 fn run_cost(check: &CheckSpec, options: &Options) -> Stages {
     let payloads = u64::from(check.payloads.of(options.profile));
-    let baselines = u64::from(check.baselines);
-    let (payloads, baselines) = if gated(check, options.profile) {
-        (Bound::upper(payloads), Bound::upper(baselines))
+    // bn-8gw9: a check's own baselines are sent only when the scan has no
+    // baseline to give it (the probe stage gives every planned endpoint
+    // one), so they are an upper bound only.
+    let baselines = Bound::upper(u64::from(check.baselines));
+    let payloads = if gated(check, options.profile) {
+        Bound::upper(payloads)
     } else {
-        (Bound::exact(payloads), Bound::exact(baselines))
+        Bound::exact(payloads)
     };
     Stages {
         baselines,

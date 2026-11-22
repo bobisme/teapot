@@ -327,6 +327,15 @@ pub fn active_calls_of(job: crate::stop::JobId) -> usize {
     calls().values().filter(|a| a.run.job.id() == job).count()
 }
 
+/// The scan job the active call of Lua job `job` runs in, while it is
+/// registered (bn-8gw9): the runner admits the call's stop-path work in that
+/// job, so a check run is the scan's work, stopped with it and listed
+/// under it, not a job of its own.
+#[must_use]
+pub(crate) fn scan_job_of(job: JobId) -> Option<crate::stop::JobId> {
+    active(job).map(|a| a.run.job.id())
+}
+
 /// Takes the call out of the registry and cancels its Lua job, when
 /// [`run_active`] returns or its future is dropped.
 struct Registered<'a> {
