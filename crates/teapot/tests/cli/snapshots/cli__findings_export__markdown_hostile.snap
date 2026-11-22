@@ -1,0 +1,244 @@
+---
+source: crates/teapot/tests/cli/findings_export.rs
+expression: md
+---
+<!-- teapot.findings-export 1 -->
+# Findings report
+
+## Approval
+
+- Pass: unbound (no pass is attached, so this report is not tied to an approved engagement)
+
+## Summary
+
+- Findings: 14
+- Redacted: yes
+- Bodies: left out
+
+| Severity | Findings |
+|---|---|
+| critical | 0 |
+| high | 14 |
+| medium | 0 |
+| low | 0 |
+| info | 0 |
+
+## High (14)
+
+### 1. plain \`code\` and \`\`double\`\` ticks
+
+- Check: `xss.reflected` (fingerprint `f1-efaf5987261606057936bc5cee501c90`)
+- Severity: high, confidence: firm, state: open
+- Endpoint: `GET https://shop.example.test:443/a b/<x>/{id}`
+- Point: ```query:plain `code` and ``double`` ticks```
+- Seen: 1 time(s), first 2026-11-22T10:00:00Z, last 2026-11-22T10:00:00Z
+- Reproduction: none
+
+plain \`code\` and \`\`double\`\` ticks
+
+Remediation:
+
+Escape the value before it is written into the page.
+
+### 2. a \| b \| c pipes \| --- \| --- \|
+
+- Check: `xss.reflected` (fingerprint `f1-4aee6d781f8525a097b3155cda25d9dd`)
+- Severity: high, confidence: firm, state: open
+- Endpoint: `GET https://shop.example.test:443/a b/<x>/{id}`
+- Point: `query:a | b | c pipes | --- | --- |`
+- Seen: 1 time(s), first 2026-11-22T10:01:00Z, last 2026-11-22T10:01:00Z
+- Reproduction: none
+
+a \| b \| c pipes
+\| --- \| --- \|
+
+Remediation:
+
+Escape the value before it is written into the page.
+
+### 3. &lt;script&gt;alert\(1\)&lt;/script&gt; &amp; &lt;img src=x onerror=alert\(2\)&gt;
+
+- Check: `xss.reflected` (fingerprint `f1-02f8c2df9d705b4b8df37e1d79e36e79`)
+- Severity: high, confidence: firm, state: open
+- Endpoint: `GET https://shop.example.test:443/a b/<x>/{id}`
+- Point: `query:<script>alert(1)</script> & <img src=x onerror=alert(2)>`
+- Seen: 1 time(s), first 2026-11-22T10:02:00Z, last 2026-11-22T10:02:00Z
+- Reproduction: none
+
+&lt;script&gt;alert\(1\)&lt;/script&gt; &amp; &lt;img src=x onerror=alert\(2\)&gt;
+
+Remediation:
+
+Escape the value before it is written into the page.
+
+### 4. \[click\]\(http\://evil.example/steal\) \!\[img\]\(http\://evil.example/p.png\)
+
+- Check: `xss.reflected` (fingerprint `f1-7195447c581fce427a3162ef56f3380d`)
+- Severity: high, confidence: firm, state: open
+- Endpoint: `GET https://shop.example.test:443/a b/<x>/{id}`
+- Point: `query:[click](http://evil.example/steal) ![img](http://evil.example/p.png)`
+- Seen: 1 time(s), first 2026-11-22T10:03:00Z, last 2026-11-22T10:03:00Z
+- Reproduction: none
+
+\[click\]\(http\://evil.example/steal\) \!\[img\]\(http\://evil.example/p.png\)
+
+Remediation:
+
+Escape the value before it is written into the page.
+
+### 5. link \]\(http\://evil.example\) closes the bracket \[
+
+- Check: `xss.reflected` (fingerprint `f1-34432936ae24ef6bc848774581917502`)
+- Severity: high, confidence: firm, state: open
+- Endpoint: `GET https://shop.example.test:443/a b/<x>/{id}`
+- Point: `query:link ](http://evil.example) closes the bracket [`
+- Seen: 1 time(s), first 2026-11-22T10:04:00Z, last 2026-11-22T10:04:00Z
+- Reproduction: none
+
+link \]\(http\://evil.example\) closes the bracket \[
+
+Remediation:
+
+Escape the value before it is written into the page.
+
+### 6. line one line two # Fake heading - fake item &gt; quote
+
+- Check: `xss.reflected` (fingerprint `f1-7d4186d1a8891d12f19a9bad11e61c1c`)
+- Severity: high, confidence: firm, state: open
+- Endpoint: `GET https://shop.example.test:443/a b/<x>/{id}`
+- Point: `query:line one line two   # Fake heading - fake item > quote`
+- Seen: 1 time(s), first 2026-11-22T10:05:00Z, last 2026-11-22T10:05:00Z
+- Reproduction: none
+
+line one
+line two
+
+\# Fake heading
+\- fake item
+&gt; quote
+
+Remediation:
+
+Escape the value before it is written into the page.
+
+### 7. \# starts with a hash
+
+- Check: `xss.reflected` (fingerprint `f1-277648359e02b24cab4574d12aafbe15`)
+- Severity: high, confidence: firm, state: open
+- Endpoint: `GET https://shop.example.test:443/a b/<x>/{id}`
+- Point: `query:# starts with a hash`
+- Seen: 1 time(s), first 2026-11-22T10:06:00Z, last 2026-11-22T10:06:00Z
+- Reproduction: none
+
+\# starts with a hash
+
+Remediation:
+
+Escape the value before it is written into the page.
+
+### 8. 1\. starts like a list
+
+- Check: `xss.reflected` (fingerprint `f1-a8e31ca5a2adab9c874e62cd0282c16b`)
+- Severity: high, confidence: firm, state: open
+- Endpoint: `GET https://shop.example.test:443/a b/<x>/{id}`
+- Point: `query:1. starts like a list`
+- Seen: 1 time(s), first 2026-11-22T10:07:00Z, last 2026-11-22T10:07:00Z
+- Reproduction: none
+
+1\. starts like a list
+
+Remediation:
+
+Escape the value before it is written into the page.
+
+### 9. www\.evil.example and http\://evil.example and a\@b.example
+
+- Check: `xss.reflected` (fingerprint `f1-26edf6d58ca106926b10303271ae9d3e`)
+- Severity: high, confidence: firm, state: open
+- Endpoint: `GET https://shop.example.test:443/a b/<x>/{id}`
+- Point: `query:www.evil.example and http://evil.example and a@b.example`
+- Seen: 1 time(s), first 2026-11-22T10:08:00Z, last 2026-11-22T10:08:00Z
+- Reproduction: none
+
+www\.evil.example and http\://evil.example and a\@b.example
+
+Remediation:
+
+Escape the value before it is written into the page.
+
+### 10. \*emphasis\* \_under\_ \~\~strike\~\~ \*\*bold\*\*
+
+- Check: `xss.reflected` (fingerprint `f1-3080cdb27da561f4fd68b14c0bd948ee`)
+- Severity: high, confidence: firm, state: open
+- Endpoint: `GET https://shop.example.test:443/a b/<x>/{id}`
+- Point: `query:*emphasis* _under_ ~~strike~~ **bold**`
+- Seen: 1 time(s), first 2026-11-22T10:09:00Z, last 2026-11-22T10:09:00Z
+- Reproduction: none
+
+\*emphasis\* \_under\_ \~\~strike\~\~ \*\*bold\*\*
+
+Remediation:
+
+Escape the value before it is written into the page.
+
+### 11. \`\`\` fenced \`\`\`
+
+- Check: `xss.reflected` (fingerprint `f1-bc716505ed87f060a40a3eb769cd5411`)
+- Severity: high, confidence: firm, state: open
+- Endpoint: `GET https://shop.example.test:443/a b/<x>/{id}`
+- Point: ```` query:``` fenced ``` ````
+- Seen: 1 time(s), first 2026-11-22T10:10:00Z, last 2026-11-22T10:10:00Z
+- Reproduction: none
+
+\`\`\`
+fenced
+\`\`\`
+
+Remediation:
+
+Escape the value before it is written into the page.
+
+### 12. bidi �gpj.exe and zero�width and esc �\[2J and nul �
+
+- Check: `xss.reflected` (fingerprint `f1-91b226e564870332f0467fb627fdbf38`)
+- Severity: high, confidence: firm, state: open
+- Endpoint: `GET https://shop.example.test:443/a b/<x>/{id}`
+- Point: `query:bidi �gpj.exe and zero�width and esc �[2J and nul �`
+- Seen: 1 time(s), first 2026-11-22T10:11:00Z, last 2026-11-22T10:11:00Z
+- Reproduction: none
+
+bidi �gpj.exe and zero�width and esc �\[2J and nul �
+
+Remediation:
+
+Escape the value before it is written into the page.
+
+### 13. &amp;amp; &amp;lt;b&amp;gt; &amp;#x3c;
+
+- Check: `xss.reflected` (fingerprint `f1-c1595cd3340b708d8e896aaca41da060`)
+- Severity: high, confidence: firm, state: open
+- Endpoint: `GET https://shop.example.test:443/a b/<x>/{id}`
+- Point: `query:&amp; &lt;b&gt; &#x3c;`
+- Seen: 1 time(s), first 2026-11-22T10:12:00Z, last 2026-11-22T10:12:00Z
+- Reproduction: none
+
+&amp;amp; &amp;lt;b&amp;gt; &amp;#x3c;
+
+Remediation:
+
+Escape the value before it is written into the page.
+
+### 14. \$\$math\$\$ and \\ backslash \\\` tick
+
+- Check: `xss.reflected` (fingerprint `f1-c36ee735cb354515622a671421991870`)
+- Severity: high, confidence: firm, state: open
+- Endpoint: `GET https://shop.example.test:443/a b/<x>/{id}`
+- Point: ``query:$$math$$ and \ backslash \` tick``
+- Seen: 1 time(s), first 2026-11-22T10:13:00Z, last 2026-11-22T10:13:00Z
+- Reproduction: none
+
+\$\$math\$\$ and \\ backslash \\\` tick
+
+Remediation:
+
+Escape the value before it is written into the page.

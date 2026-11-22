@@ -1,0 +1,102 @@
+---
+source: crates/teapot/tests/cli/findings_export.rs
+expression: text
+---
+<!-- teapot.findings-export 1 -->
+# Findings report
+
+## Approval
+
+- Pass: unbound (no pass is attached, so this report is not tied to an approved engagement)
+
+## Summary
+
+- Findings: 4
+- Redacted: yes
+- Bodies: left out
+
+| Severity | Findings |
+|---|---|
+| critical | 1 |
+| high | 2 |
+| medium | 0 |
+| low | 1 |
+| info | 0 |
+
+## Critical (1)
+
+### 2. Another user's order is readable
+
+- Check: `authz.idor` (fingerprint `f1-82f26a453aaa1250e0fb7956a7cd66c2`)
+- Severity: critical, confidence: firm, state: open
+- Endpoint: `POST https://shop.example.test:443/login`
+- Seen: 1 time(s), first 2026-11-22T10:02:00Z, last 2026-11-22T10:02:00Z
+- Reproduction: none
+
+Changing the order id returns someone else's order.
+
+Remediation:
+
+Escape the value before it is written into the page.
+
+Evidence (1 of 1 shown):
+
+- flow 2, evidence: `POST https://shop.example.test/login`, status 200
+
+## High (2)
+
+### 1. Reflected input in q
+
+- Check: `xss.reflected` (fingerprint `f1-e989fd37ca0d2a77064be43f89200c1a`)
+- Severity: high, confidence: firm, state: open
+- Endpoint: `GET https://shop.example.test:443/p`
+- Point: `query:q`
+- Seen: 1 time(s), first 2026-11-22T10:01:00Z, last 2026-11-22T10:01:00Z
+- Reproduction: none
+
+The q parameter is reflected unescaped. A leaked value password=\[REDACTED\] was seen.
+
+Remediation:
+
+Escape the value before it is written into the page.
+
+Evidence (2 of 2 shown):
+
+- flow 1, evidence: `GET https://shop.example.test/p?q=1&token=[REDACTED]`, status 200
+- flow 3, baseline: `GET https://shop.example.test/p?q=2`, status 200
+
+### 4. Reflected input in name
+
+- Check: `xss.reflected` (fingerprint `f1-af4e409b3045c83b5280e7a1f7a8d1d1`)
+- Severity: high, confidence: firm, state: open
+- Endpoint: `GET https://shop.example.test:443/hello`
+- Point: `query:name`
+- Seen: 1 time(s), first 2026-11-22T10:04:00Z, last 2026-11-22T10:04:00Z
+- Reproduction: none
+
+The name parameter is reflected unescaped.
+
+Remediation:
+
+Escape the value before it is written into the page.
+
+Evidence (1 of 1 shown):
+
+- flow 1, evidence: `GET https://shop.example.test/p?q=1&token=[REDACTED]`, status 200
+
+## Low (1)
+
+### 3. No Content-Security-Policy
+
+- Check: `headers.csp` (fingerprint `f1-574d08fa3cc383820555d599db4153f6`)
+- Severity: low, confidence: firm, state: dismissed
+- Endpoint: `GET https://static.example.test:443/`
+- Seen: 1 time(s), first 2026-11-22T10:03:00Z, last 2026-11-22T10:03:00Z
+- Dismissed: accepted by the owner
+- Reproduction: none
+
+The page sets no CSP.
+
+Remediation:
+
+Escape the value before it is written into the page.

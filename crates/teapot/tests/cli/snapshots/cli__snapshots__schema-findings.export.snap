@@ -1,0 +1,393 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "FindingsExportArgs": {
+        "description": "Arguments of `teapot findings export`.",
+        "properties": {
+          "as": {
+            "$ref": "#/$defs/FindingsExportFormat",
+            "default": "json",
+            "description": "`json` (default), `sarif` or `markdown`."
+          },
+          "bodies": {
+            "default": false,
+            "description": "Embed the bodies of the evidence flows (redacted unless\n`--no-redact`, at most 64 KiB each). Without it only the size of a\nbody is given.",
+            "type": "boolean"
+          },
+          "check": {
+            "default": [],
+            "description": "Only findings of these check ids (`xss.reflected`); repeat the flag\nor separate them by commas.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "group": {
+            "default": null,
+            "description": "Only findings of this group.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "host": {
+            "default": null,
+            "description": "Only findings on this host.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "job": {
+            "default": null,
+            "description": "Only findings this job found.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "min_severity": {
+            "default": null,
+            "description": "Only this severity or worse.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "no_redact": {
+            "default": false,
+            "description": "Do not redact: the evidence flows keep cookies, tokens and other\ncredentials as stored.",
+            "type": "boolean"
+          },
+          "output": {
+            "default": null,
+            "description": "Write to this file (mode 0600, a regular file there is replaced)\ninstead of standard output. A relative path is relative to where you\nrun teapot when no engine is running; a running engine (the\nbackground `teapot proxy` process) works in another directory, so give\nit an absolute path.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "severity": {
+            "default": [],
+            "description": "Only these severities (`info`, `low`, `medium`, `high`, `critical`);\nrepeat the flag or separate them by commas.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "state": {
+            "default": [],
+            "description": "Only these states (`open`, `dismissed`, `fixed`, or `all`); repeat the\nflag or separate them by commas. Default: `open`, as `findings list`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "FindingsExportFormat": {
+        "description": "A format `findings export` writes.",
+        "oneOf": [
+          {
+            "const": "json",
+            "description": "The JSON document `teapot.findings-export`, version 1.",
+            "type": "string"
+          },
+          {
+            "const": "sarif",
+            "description": "SARIF 2.1.0: one rule per check id, the fingerprint as\n`partialFingerprints`.",
+            "type": "string"
+          },
+          {
+            "const": "markdown",
+            "description": "Markdown for people, grouped by severity.",
+            "type": "string"
+          }
+        ]
+      }
+    },
+    "$ref": "#/$defs/FindingsExportArgs"
+  },
+  "command": "findings export",
+  "destructive": 1,
+  "effect": "read-only",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "description": "The command that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "findings.export",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "FindingsExportResult": {
+        "description": "What `findings export` did.",
+        "properties": {
+          "approval": {
+            "description": "The approval header: `unbound` (no pass attached) or the state of the\npass, and its id.",
+            "type": "string"
+          },
+          "bodies": {
+            "description": "Whether the evidence bodies are embedded.",
+            "type": "boolean"
+          },
+          "bytes": {
+            "description": "Bytes written.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "content": {
+            "description": "The export, without `--output` (at most 4 MiB). Text output prints it\nalone, as the file would hold it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "evidence_flows": {
+            "description": "Evidence flows embedded.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "evidence_omitted": {
+            "description": "Evidence rows left out because a finding shows at most 16.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "findings": {
+            "description": "Findings written.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "format": {
+            "description": "The format.",
+            "type": "string"
+          },
+          "matched": {
+            "description": "Findings the filter matched when the export began.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mode": {
+            "description": "The file's mode, with `--output`: always `0600`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "description": "The file written, with `--output`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "redacted": {
+            "description": "Whether the export is redacted.",
+            "type": "boolean"
+          },
+          "version": {
+            "description": "The version of the document (JSON and SARIF properties, Markdown\ncomment).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "format",
+          "version",
+          "matched",
+          "findings",
+          "evidence_flows",
+          "evidence_omitted",
+          "redacted",
+          "bodies",
+          "approval",
+          "bytes"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "export": {
+        "$ref": "#/$defs/FindingsExportResult"
+      }
+    },
+    "required": [
+      "export",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Export findings as JSON, SARIF or Markdown, with the approval header"
+}
