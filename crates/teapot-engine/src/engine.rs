@@ -482,7 +482,9 @@ pub struct EngineCtx {
     pub mode: teapot_core::mode::Mode,
     // M5 fields (notes/m5-layout.md), one per bone under its slot.
     // bn-2324: the check registry (`crate::checks`), rebuilt on `scripts reload`.
-
+    /// The check registry holder (bn-2324): `checks.registry(&lua.scripts())`
+    /// is the registry of the running script set, rebuilt per generation.
+    pub checks: crate::checks::Checks,
     // bn-hga0: the passive follower's handle and backlog (`crate::checks::passive`).
 
     // bn-89xq: the findings recorder (`crate::findings`) and its event sender.
@@ -1177,6 +1179,8 @@ pub fn run(
     let listener_mode = proxy.mode.clone();
     // M5 start-up steps (notes/m5-layout.md): one call per bone under its slot.
     // bn-2324: build the check registry from the loaded scripts and the built-ins.
+    // Nothing to do here: `EngineCtx::checks` builds it from each script set
+    // on first use (per generation).
 
     // bn-89xq: the findings recorder over `capture`.
 
@@ -1257,7 +1261,7 @@ pub fn run(
         mode: listener_mode,
         // M5 fields (notes/m5-layout.md), as in the struct.
         // bn-2324: the check registry.
-
+        checks: crate::checks::Checks::new(),
         // bn-hga0: the passive follower.
 
         // bn-89xq: the findings recorder.
@@ -1306,6 +1310,8 @@ pub fn run(
     // M5 (notes/m5-layout.md): what needs the finished context or registry.
     // bn-2324: the check registry follows each script load (as bn-1jao's
     // signatures do above).
+    // It needs no binding: `Checks::registry` rebuilds when the set's
+    // generation changes.
 
     // bn-2hj1: hand the check runner the scan's context (`crate::lua::ops::check`).
 

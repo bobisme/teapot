@@ -42,12 +42,6 @@ pub const REFERENCE: &[ApiEntry] = &[
     // M5 (notes/m5-layout.md): each bone deletes only its own entry and keeps
     // the comment line above it, so the two deletions never touch.
     // bn-2324: the "later" t.check.
-    ApiEntry {
-        name: "t.check",
-        availability: Availability::Later("M5"),
-        signature: "t.check.passive{...}, t.check.active{...}",
-        summary: "passive and active checks",
-    },
     // bn-3jf5: the "later" t.lead and t.findings.
     ApiEntry {
         name: "t.lead",
@@ -701,8 +695,10 @@ pub const REFERENCE: &[ApiEntry] = &[
     crate::error::REFERENCE[8],
     crate::error::REFERENCE[9],
     crate::error::REFERENCE[10],
+    crate::error::REFERENCE[11],
     // bn-2324: t.check.passive, t.check.active.
-
+    crate::api::check::REFERENCE[0],
+    crate::api::check::REFERENCE[1],
     // bn-2hj1: the active check's ctx (bn-bgg0 adds ctx:timing to its rows).
 
     // bn-3jf5: t.lead, t.findings.list, t.findings.get.

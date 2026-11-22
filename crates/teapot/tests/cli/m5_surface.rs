@@ -101,7 +101,7 @@ pub const SURFACES: &[&Surface] = &[
     // M5 (notes/m5-layout.md): each bone adds its line directly under its own
     // slot (`&crate::scan::SURFACE,`).
     // bn-2324: checks list|show (`checks.rs`).
-
+    &crate::checks::SURFACE,
     // bn-2abw: findings list|show|dismiss (`findings.rs`).
 
     // bn-2zjr: findings export (`findings_export.rs`).

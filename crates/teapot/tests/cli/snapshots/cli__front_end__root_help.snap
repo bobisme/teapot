@@ -10,6 +10,7 @@ Commands:
   authz      compare, matrix
   browser    Launch a browser that uses the proxy and trusts the CA
   ca         export, install, regenerate, show
+  checks     list, show
   clients    attach, list, select
   commands   list
   config     get, keys, list, path, reload, set, unset

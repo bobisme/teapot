@@ -241,7 +241,8 @@ pub const ALL: &[Describe] = &[
     CommandInfo::of::<crawl::CrawlStop>,
     // M5 (notes/m5-layout.md): each bone adds its lines directly under its own slot.
     // bn-2324: checks list|show.
-
+    CommandInfo::of::<checks::ChecksList>,
+    CommandInfo::of::<checks::ChecksShow>,
     // bn-2abw: findings list|show|dismiss.
 
     // bn-2zjr: findings export.

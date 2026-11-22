@@ -161,12 +161,12 @@ fn waiting_call_at_top_level_raises_outside_a_coroutine() {
 
 #[test]
 fn later_apis_are_reported() {
-    let report = run(&script("t.check.passive{ id = 'x' }\n"));
+    let report = run(&script("t.lead{ id = 'x' }\n"));
     assert_eq!(codes(&report), ["not-available"]);
     assert!(
         report.findings[0]
             .message
-            .contains("t.check is not available")
+            .contains("t.lead is not available")
     );
 }
 

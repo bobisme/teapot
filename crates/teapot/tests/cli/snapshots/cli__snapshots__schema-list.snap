@@ -900,6 +900,22 @@ expression: pretty(&listing)
       "name": "crawl.stop",
       "streaming": false,
       "summary": "Stop a running crawl and show how it ended"
+    },
+    {
+      "command": "checks list",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "checks.list",
+      "streaming": false,
+      "summary": "List the passive and active checks, where each comes from, and which one runs"
+    },
+    {
+      "command": "checks show",
+      "destructive": 1,
+      "effect": "read-only",
+      "name": "checks.show",
+      "streaming": false,
+      "summary": "Show one check: what it reports, where it is registered, and what it replaced"
     }
   ]
 }

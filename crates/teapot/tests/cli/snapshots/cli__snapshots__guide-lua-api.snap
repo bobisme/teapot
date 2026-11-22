@@ -15,10 +15,6 @@ The Lua API reference
 
 The API: every field of `t` (= require("teapot")) and of flow objects. `both` works in hooks and commands; `check` only inside a command or job (in a hook it raises); `hook` only in hooks; `later` raises "not available" until that milestone.
 
-t.check  [later M5]
-  t.check.passive{...}, t.check.active{...}
-  passive and active checks
-
 t.lead  [later M5]
   t.lead{id, title, weight, run}
   lead rules
@@ -570,3 +566,15 @@ error.reason.needs-stdin  [check]
 error.reason.call-too-deep  [check]
   e.reason == "call-too-deep"
   A script command called from a script command more than 8 deep.
+
+error.reason.load-only  [check]
+  e.reason == "load-only"
+  t.check.passive or t.check.active called from a command or a job: a check is registered while its script loads, at the top level.
+
+t.check.passive  [both]
+  t.check.passive{ id = "headers.csp", title = "...", severity = "low", confidence = "firm", description = "...", remediation = "...", profile = "standard", methods = {"GET"}, run = function(flow) ... end }
+  Register a passive check at a script's top level (from a hook or a command it raises). run(flow) is called in the check state for in-scope flows and never sends. id is <family>.<name>: lower-case ASCII, digits and -, at most 64 bytes, unique across checks and lead rules; authz.idor is built in. severity is info, low, medium, high or critical; confidence tentative, firm (default) or certain; profile quick, standard (default) or thorough; methods limits the flows by method (default every method). An id used twice in one script, or by two scripts of one place, fails the load naming both lines; a user or project check with a bundled check's id replaces that check alone, and `teapot checks list` shows which one runs and why. An untrusted project script is not loaded, so its checks are not registered.
+
+t.check.active  [both]
+  t.check.active{ id = "xss.reflected", title = "...", severity = "high", points = {"query", "body"}, timing = false, run = function(ctx) ... end }
+  Register an active check at a script's top level: the passive keys plus points (the point classes it tests: query, body, path, cookie, header, ambient; default every class) and timing (true when run uses ctx:timing). run(ctx) is called by a scan once per selected endpoint and insertion point; it sends only through ctx:send, within the scan's budget, scope and pass. The same id rules as t.check.passive.

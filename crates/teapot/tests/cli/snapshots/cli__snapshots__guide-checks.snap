@@ -6,3 +6,12 @@ Write and run your own check
 
 1. Checks are scripts: see what is loaded
    teapot scripts list
+
+2. Every check, where it comes from, and which one runs when two share an id
+   teapot checks list
+
+3. The active checks as JSON
+   teapot checks list --kind active --json
+
+4. One check in full: what it reports, its file and line, what it replaced
+   teapot checks show xss.reflected
