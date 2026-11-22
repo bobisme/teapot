@@ -1,14 +1,17 @@
-# Build and test speed (bn-qky8)
+# Build and test speed (bn-qky8, bn-31ks)
 
 The owner, 2026-11-21: "if there's anything that's causing iteration to slow
 (slow test, slow compilation, extraneous verification) then please fix it".
-This note has every number measured for bn-qky8, before and after, with the
-machine load (1-minute load average) at the time. The machine: 64 cores,
-125 GB RAM, shared with other workers' builds. Toolchain 1.100.0.
+This note has every number measured for bn-qky8 and bn-31ks, before and after,
+with the machine load (1-minute load average) at the time. The machine: 64
+cores, 125 GB RAM, shared with other workers' builds. Toolchain 1.100.0.
 
-Delivery 1 (this commit): the dev profile, cargo-nextest in `just check`,
-and the three tests that set the critical path. Delivery 2 (to come): sccache
-for a new workspace, CI split and caching, the remaining slow tests.
+- bn-qky8: the dev profile, cargo-nextest in `just check`, and the three tests
+  that set the critical path (the sections up to "Tried and rejected").
+- bn-31ks: CI (two jobs, bones-only pushes skip the build, 8 test threads, a
+  soak with fresh seeds on main), the cold start of a new workspace (a copied
+  target seed; sccache does not help), the build options tried and rejected,
+  and one more slow test (sections from "CI" on).
 
 ## What changed
 
@@ -85,6 +88,7 @@ The debug info setting does not change how long the tests run (240 s and 239 s).
 | `teapot::cli leakage_m4::sessions_capture_send_replay_and_a_paused_session_with_cookies_leak_no_marker` | 32.9 s | 2.7 s | `audited("sessions.show", 3)` waits until 3 rows of the command exist or the 30 s guard passes. Only two are ever written (the refused values read and the one with `--yes`; a plain `sessions show` writes none), so it ran into the guard every time. Now it waits for 2: the same rows, the same assertion after it. |
 | `teapot::cli snapshots::help_examples_run_offline` | 24.4 s | 3.3 s | About 100 help examples, each in a fresh lab of its own, one after another. Now 8 threads take the examples from a shared counter; each still gets a fresh lab, the same fixtures, the same exit-code check; the mismatches are sorted before they are printed. |
 | `teapot-api socket::tests::discovery_tells_not_running_from_busy_and_unreachable` | 10.9 s | 1.7 s | The "accepts but never answers" case waited for the 10 s hello timeout of `fast()`. That case now uses a 1 s hello timeout (the listener never answers, so it is "busy" either way); the other cases keep `fast()`. |
+| `teapot-lab pki::tests::the_digest_is_the_same_in_three_processes` (bn-31ks) | 8.9 s | 1.9 s | Three child processes, one after another, then the parent's own run. Now the three children start together and the parent runs while they do; the same three digests and the parent's are compared. |
 
 Times are from a full nextest run, so the "before" includes the machine being
 busy with every other test.
@@ -105,12 +109,38 @@ the list). The slowest now, each with what it waits for:
 | `teapot::cli help_engine::a_word_that_is_no_built_in_is_never_called_unknown_because_the_engine_was_slow` | 10.6 s | the product's 5 s hello timeout (`teapot-api/src/socket/server.rs`), twice, against a silent fake engine. This real-time bound is the point of the test, and the timeout is product code: kept. |
 | `teapot-store::durability crash::a_sigkill_at_any_moment_of_capture_loses_nothing_committed` | 9.3 s | child processes killed at many points |
 | `teapot-store query::tests::shape::shape_queries_answer_as_before` | 9.1 s | CPU: a property test |
-| `teapot-lab pki::tests::the_digest_is_the_same_in_three_processes` | 8.9 s | three child processes |
-| `teapot-lua check::budget::tests::stop_joins_with_a_job_that_catches_the_stop` | 8.4 s | to be looked at (delivery 2) |
+| `teapot-lab pki::tests::the_digest_is_the_same_in_three_processes` | 8.9 s | three child processes, one after another. bn-31ks: now 1.9 s (below). |
+| `teapot-lua check::budget::tests::stop_joins_with_a_job_that_catches_the_stop` | 8.4 s | 8 chunks one after another, each about 1 s of a Lua VM caught in a swallowed stop (CPU). Kept: running them side by side would put 8 spinning VMs against `STOP_WITHIN` (1 s, product code), which on the 4-core CI runner could turn `Joined` into a timeout. |
 | `teapot::cli help_engine::built_in_help_never_depends_on_the_engine` | 7.5 s | the same 5 s product timeout, against the silent fake: kept |
 
 With nextest the run is bounded by the slowest test plus the queue: about 456 s
-of tests over 2 s and the rest on 64 cores. Delivery 2 looks at the rest.
+of tests over 2 s and the rest on 64 cores.
+
+bn-31ks looked at the rest of the list, each test run alone under strace (the
+time between process starts and between socket calls):
+
+- `leakage::every_marker_stays_in_the_project` (10.7 s alone): 10 s of it is one
+  wait. The role sends a CONNECT and a ClientHello only (to plant the SNI) and
+  reads to the end; the proxy closes the half-done handshake at its own 10 s
+  timeout (product code). That path, and what it logs, is part of what the test
+  scans for markers, so it is kept.
+- `snapshots::real_output_validates_against_the_published_schema` (8.7 s
+  alone): about 100 CLI processes, no wait over 0.14 s; each case uses the
+  state the one before left, so it cannot be split without changing it. Kept.
+- `crawl::the_crawl_of_the_testbed_finds_every_http_endpoint_and_never_logs_out`
+  (6.7 s alone; no wait over 2 s): the 25 s seen in a narrow `cargo test` run
+  is the other crawl tests of the same process holding the testbed's lock.
+  Under nextest it is 7 s. Kept.
+- `teapot-store::durability crash::a_sigkill_at_any_moment_of_capture_loses_nothing_committed`
+  (9.3 s): 16 seeds, each a child process killed at a different point. The
+  seeds could run side by side; not done (it is not on the critical path).
+- The CPU-bound ones (`deep_nesting_never_overflows_the_stack`,
+  `random_filters_over_random_flows_equal_the_evaluator`,
+  `shape_queries_answer_as_before`): opt-level 2 for html5ever, markup5ever,
+  tendril, SQLite and the Lua VM did not make them faster (see "Build options"),
+  so the time is in our own crates at opt-level 0. Case counts kept:
+  `random_filters…` draws its 600 cases from a fixed seed, so fewer cases would
+  test strictly less.
 
 ## nextest: why it is in, and what it changes
 
@@ -142,6 +172,148 @@ The bone's conditions:
 
 ## Tried and rejected
 
-- Nothing rejected yet in delivery 1. To try in delivery 2: opt-level 1 or 2
-  for the dependencies that dominate CPU-bound tests (html5ever, SQLite), mold
-  as the linker, `split-debuginfo`.
+bn-qky8 rejected nothing; bn-31ks's trials are under "Build options" and
+"Workspace cold start" below.
+
+## CI
+
+Where the time went (`gh run view <id> --log`), the `just check` job:
+
+| Step | 44985674183 (`cargo test`, last green before nextest) | 44989524007 (first nextest run) |
+|---|---|---|
+| cache restore (Swatinem/rust-cache, a hit) | 54 s | 28 s |
+| fmt | 7 s | 5 s |
+| clippy | 81 s | 110 s |
+| test build | 262 s | 335 s |
+| tests | 854 s (lab 225 s, cli 326 s, store unit 84 s, ...) | 1228 s |
+| doctests | (in the tests) | 13 s |
+| the job | 21 min | 29 min |
+
+On the 4-core runner nextest was slower than `cargo test`: it runs 4 tests at a
+time over the whole workspace, one process each, and the tests mostly wait (on
+child processes, sockets, timeouts), so the run took about the sum of the
+tests' times divided by 4. The two red runs before it saved no cache (the
+cache action's post step is skipped when the job fails).
+
+The workflow now (bn-31ks; `.github/workflows/ci.yml`, `scripts/ci-changes.sh`,
+the `ci` profile of `.config/nextest.toml`):
+
+- `changes` says whether to build. `code=false` only for the first attempt of
+  a push whose every file that differs from this branch's last green push
+  commit is under `.bones/`; anything else, including any error, says `true`.
+  The diff spans every commit since the last green run, so a push with a code
+  commit and a bones commit runs everything, and so does a bones push after a
+  red or cancelled code push (a run that is not green is never the base). A
+  green run that skipped is a sound base: its code is the green run's code.
+  A paths filter was not used: it sees only the pushed commits, so a bones push
+  after a red code push would show green over code no run had passed.
+- `fmt, clippy, deny` (`just lint`, `just deny`) and `tests` (`just test`:
+  nextest and the doctests) run side by side, each with its own cache, saved
+  after a failure too (`cache-on-failure`). `fuzz targets` is unchanged.
+- `tests` uses the nextest profile `ci`: 8 test threads on the 4 cores, and a
+  JUnit file with every test's time, uploaded as the `junit` artifact even when
+  the job fails.
+- `soak (fresh seeds)`, on pushes to main only: `just soak` (below), beside
+  the other jobs.
+- `CI ok` is the one check to require: green when `changes` passed and every
+  job passed (code) or every job skipped (bones only); the soak may only pass
+  or be skipped.
+- One run at a time per branch. On main the running run finishes and only the
+  newest waiting one is kept, so a burst of pushes cannot starve a run; on
+  other branches a newer push cancels the older run.
+
+Expected (the lead confirms after the push): a bones-only push about 30 s
+(`changes` and `CI ok`) instead of 29 minutes; a code push about 17 minutes,
+bounded by `tests` (about 1 min of setup, 5.5 min of build, the tests on 8
+threads: estimated 600 to 700 s, not yet measured); lint about 3 minutes and
+the soak about 15 minutes beside it. Next step if the tests still dominate:
+split them over two jobs with `cargo nextest run --partition`.
+
+`points::tests::the_cap_is_never_exceeded` (teapot-core) failed one run in
+three on main and passed the checks that let it in. Its config is
+`with_cases(128)`, which ignores `PROPTEST_CASES`, so more cases would not have
+found it; fresh seeds do. `just soak` runs the unit tests (every `src/` test of
+every crate) and teapot-core's two property binaries (`codec_props`,
+`discover`) 5 times with `cargo nextest run --stress-count 5`: 15 s a run here
+(3 runs: 44 s, load 17 to 32). Five runs catch a one-in-three failure with
+probability 1 - (2/3)^5 = 87 % on each push to main.
+
+## Workspace cold start
+
+A new maw workspace has an empty `target/`. Measured in one build slot, a second
+checkout of the same commit (`git archive` into another directory) standing in
+for a new workspace. Clippy is `cargo clippy --workspace --all-targets`, test
+is `cargo nextest run --workspace --no-run`.
+
+| Start | clippy | test build | Total | Load |
+|---|---|---|---|---|
+| empty target, no wrapper | 113 | 199 | 312 | 75, 61 |
+| sccache, empty cache | 119 | 197 | 316 | 51, 26 |
+| sccache, warm cache, the other checkout | 124 | 227 | 351 | 45, 47 |
+| sccache with `SCCACHE_BASEDIRS` set to both checkouts: fill / warm | 104 / 113 | 183 / 198 | 287 / 311 | 15 to 32 |
+| a copy of a built target (12 GB, `cp -a`: 17 s at load 54), checkout files newer than the copy | 47 | 87 | 134 + 17 | 40, 17 |
+
+sccache: with a warm cache the second checkout got 0 Rust cache hits of 610
+(the 93 C and assembler compiles of SQLite, Lua and zstd all hit), with or
+without base directories, and 185 calls are not cacheable at all (proc-macro
+and other crate types, incremental builds of our crates). It saves nothing
+here. Rejected.
+
+The seed: cargo reused every dependency from the copy and rebuilt only our
+nine crates and `hallpass` (the path dependency under `vendor/`). The seed is
+safe because every file of a new checkout is newer than the copy's
+fingerprints, so cargo rebuilds all workspace crates; a dependency that changed
+since the seed was built is rebuilt because its version is part of its
+fingerprint. The seed's paths do not matter (it was built at another path).
+Size: 12 GB (6 GB of it incremental state for our crates, 4 GB our crates'
+outputs, 2 GB the dependencies); a dependencies-only seed would be 2 GB but
+would lose the incremental reuse of the 134 s line above.
+
+Lines for the lead's scripts (outside the repo; paths on /home, never /tmp):
+
+```sh
+# Seed refresh (after a merge that touches Cargo.lock, Cargo.toml,
+# rust-toolchain.toml or vendor/, and once a day). SEED_SRC is a clone of main
+# that nothing else builds in; the build is a full `just check` build.
+SEED_ROOT=/home/bob/.cache/teapot-seed
+SEED_SRC=$SEED_ROOT/src
+new=$SEED_ROOT/target.$(date +%Y%m%d%H%M%S)
+git -C "$SEED_SRC" pull --ff-only -q
+[ -d "$SEED_ROOT/current" ] && cp -a "$(readlink -f "$SEED_ROOT/current")" "$new"
+cd "$SEED_SRC" && CARGO_TARGET_DIR=$new .../m2/lock.sh sh -c \
+  'cargo clippy --workspace --all-targets --locked && cargo nextest run --workspace --locked --no-run' \
+  && ln -sfn "$new" "$SEED_ROOT/current.tmp" && mv -T "$SEED_ROOT/current.tmp" "$SEED_ROOT/current"
+# then remove target.* directories other than the one `current` points to
+
+# start.sh, after the workspace $WS is created and before the worker starts:
+seed=$(readlink -f /home/bob/.cache/teapot-seed/current) \
+  && [ -d "$seed" ] && [ ! -e "$WS/target" ] && cp -a "$seed" "$WS/target"
+```
+
+Copy from the resolved path (`readlink -f`) so a refresh that switches
+`current` mid-copy cannot mix two seeds. Never build into the seed from a
+workspace. A stale seed is still correct, only less of it is reused. Disk: one
+12 GB seed plus 12 GB per workspace (what each workspace's own build makes
+anyway).
+
+## Build options
+
+Tried in one build slot, each in its own target directory, alternating. B is
+the profile in Cargo.toml; O adds opt-level 2 for `libsqlite3-sys`,
+`mlua-sys`, `html5ever`, `markup5ever` and `tendril`; M links with mold
+(`-C link-arg=-fuse-ld=mold`); S adds `split-debuginfo = "unpacked"`.
+Seconds (load at the end of the step).
+
+| Measurement | B | O | M | S |
+|---|---|---|---|---|
+| cold test build (`nextest --no-run`) | 183 (22) | 206 (34) | 207 (53) | 185 (35) |
+| rebuild after `touch` of teapot-core, two runs | 30, 45 (53, 85) | 38, 34 | 31, 24 | 35, 25 |
+| target size (test build only) | 9.7 GB | 9.8 GB | 11 GB | 9.3 GB |
+| `deep_nesting_never_overflows_the_stack`, two runs | 10.2, 14.0 | 10.1, 8.0 | | |
+| `random_filters_over_random_flows_equal_the_evaluator` | 11.3, 14.8 | 11.2, 9.3 | | |
+| full nextest run | 28.0, 31.6 | 32.6, 25.0 | | |
+
+All three rejected. O makes the cold build 12 % longer and the tests no faster
+beyond the noise: the CPU time of those tests is in our own crates. M: this
+toolchain already links with rust-lld (`readelf -p .comment` on a test binary
+says LLD), so mold has nothing to win. S: within the noise.

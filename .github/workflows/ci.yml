@@ -4,8 +4,20 @@ on:
   push:
   pull_request:
 
+# One run at a time per branch. On main the running one finishes and only the
+# newest waiting run is kept (GitHub cancels a waiting run when a newer one
+# queues), so a burst of pushes cannot starve a run; on other branches a newer
+# push cancels the run still going. Nothing is lost either way: a cancelled run
+# is not green, so the next run diffs against the last green one and tests
+# every commit since (scripts/ci-changes.sh).
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 permissions:
   contents: read
+  # `changes` reads this workflow's earlier runs (scripts/ci-changes.sh).
+  actions: read
 
 # Hosted runners have about 14 GB free. Debug info and incremental state for
 # every test binary do not fit, and nobody attaches a debugger to a CI build.
@@ -14,11 +26,34 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
 
+# bn-31ks (notes/build-speed.md): `just check` is two jobs that run side by
+# side, `lint` (fmt, clippy, deny) and `test` (nextest and doctests), each with
+# its own cache. A push whose files differ from the last green push only under
+# .bones/ skips the build jobs; `CI ok` is the one check to require: green when
+# every job passed or was skipped for that reason, red otherwise.
 jobs:
-  check:
-    name: just check
+  changes:
+    name: what changed
     runs-on: ubuntu-latest
-    # A hang guard (bn-3g23): a stuck test once ran this job for 20 minutes.
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The diff against the last green run needs the history.
+          fetch-depth: 0
+
+      - id: diff
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/ci-changes.sh
+
+  lint:
+    name: fmt, clippy, deny
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -30,14 +65,78 @@ jobs:
 
       - uses: taiki-e/install-action@v2
         with:
-          # cargo-nextest: `just check` runs the tests with it (bn-qky8).
-          tool: just,cargo-deny,cargo-nextest
+          tool: just,cargo-deny
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
-      - run: just check
+      - run: just lint
 
       - run: just deny
+
+  test:
+    name: tests
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    # A hang guard (bn-3g23): a stuck test once ran this job for 20 minutes.
+    # nextest also kills a test at 5 minutes (.config/nextest.toml).
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.100.0
+
+      - uses: taiki-e/install-action@v2
+        with:
+          # cargo-nextest: `just test` runs the tests with it (bn-qky8).
+          tool: just,cargo-nextest
+
+      # Saved after a failed test too: the build is still good, and the next
+      # run would otherwise build every dependency again.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      # The `ci` profile of .config/nextest.toml: 8 test threads, a JUnit file.
+      - run: just test
+        env:
+          NEXTEST_PROFILE: ci
+
+      # Every test's time, to see what to cut next (and why a run failed).
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: junit
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: ignore
+
+  # On pushes to main: the unit and property tests five times over with fresh
+  # random seeds (`just soak`), beside the other jobs. It catches a property
+  # test that fails one run in a few, which the one run of `tests` misses.
+  soak:
+    name: soak (fresh seeds)
+    needs: changes
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.100.0
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just,cargo-nextest
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - run: just soak
+        env:
+          NEXTEST_PROFILE: ci
 
   # The fuzz targets of teapot-core (their own Cargo workspace, so `just check`
   # never builds them). Build all, replay the seed corpus and fuzz each target
@@ -45,6 +144,8 @@ jobs:
   # are by hand: crates/teapot-core/fuzz/README.md.
   fuzz:
     name: fuzz targets
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     # A hang guard: a cold build plus a few seconds per target.
     timeout-minutes: 20
@@ -64,3 +165,27 @@ jobs:
       - run: just fuzz-build
 
       - run: just fuzz-smoke 10
+
+  # The one check to require. A job skipped because only .bones/ changed is
+  # fine; failed, cancelled, or skipped because `changes` failed is not.
+  ok:
+    name: CI ok
+    if: always()
+    needs: [changes, lint, test, fuzz, soak]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          CHANGES: ${{ needs.changes.result }}
+          CODE: ${{ needs.changes.outputs.code }}
+          RESULTS: ${{ needs.lint.result }} ${{ needs.test.result }} ${{ needs.fuzz.result }}
+          # The soak runs on main only: skipped elsewhere, never failed.
+          SOAK: ${{ needs.soak.result }}
+        run: |
+          echo "changes=$CHANGES code=$CODE jobs: $RESULTS soak: $SOAK"
+          [ "$CHANGES" = success ] || exit 1
+          for r in $RESULTS; do
+            if [ "$CODE" = true ]; then want=success; else want=skipped; fi
+            [ "$r" = "$want" ] || { echo "a job ended $r, wanted $want"; exit 1; }
+          done
+          case "$SOAK" in success|skipped) ;; *) echo "the soak ended $SOAK"; exit 1;; esac

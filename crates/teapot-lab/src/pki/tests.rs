@@ -482,17 +482,27 @@ fn digest_child() {
 fn the_digest_is_the_same_in_three_processes() {
     let exe = std::env::current_exe().expect("test binary");
     let mut seen = BTreeSet::new();
-    for _ in 0..3 {
-        let output = Command::new(&exe)
-            .args([
-                "--exact",
-                "pki::tests::digest_child",
-                "--ignored",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .output()
-            .expect("child process");
+    // bn-31ks: the three children run at the same time (and the parent's own
+    // run below with them); one after another they took about 9 s.
+    let children: Vec<_> = (0..3)
+        .map(|_| {
+            Command::new(&exe)
+                .args([
+                    "--exact",
+                    "pki::tests::digest_child",
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("child process")
+        })
+        .collect();
+    let (digest, _) = acceptance_run();
+    for child in children {
+        let output = child.wait_with_output().expect("child process");
         let text = String::from_utf8_lossy(&output.stdout).into_owned();
         assert!(output.status.success(), "child failed: {text}");
         let digest = text
@@ -504,7 +514,6 @@ fn the_digest_is_the_same_in_three_processes() {
     }
     assert_eq!(seen.len(), 1, "digests differ across processes: {seen:?}");
     // And the parent process agrees.
-    let (digest, _) = acceptance_run();
     assert!(
         seen.contains(&format!("{digest:016x}")),
         "{seen:?} vs {digest:016x}"
