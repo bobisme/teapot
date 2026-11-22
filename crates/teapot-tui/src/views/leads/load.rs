@@ -4,15 +4,11 @@
 //! here reads the store, and no call asks for a value: `leads show` is always
 //! sent without `--values`, so what the view draws is what the engine masked.
 
-use std::collections::{BTreeMap, BTreeSet};
-
 use serde_json::{Value, json};
-use teapot_api::commands::leads::{
-    LeadDetail, LeadDismissed, LeadsListArgs, LeadsListed, MAX_FLOWS,
-};
+use teapot_api::commands::leads::{LeadDetail, LeadDismissed, LeadsListArgs, LeadsListed};
 use teapot_api::registry::{CommandError, Envelope};
 
-use super::{MARK_LEADS, MARK_SHOWS, PAGE, StateFilter, TestedFilter};
+use super::{PAGE, StateFilter, TestedFilter};
 use crate::app::client::{Call, SharedClient};
 
 /// A page of the list as a worker read it.
@@ -80,34 +76,12 @@ pub(super) struct Dismissal {
     pub reason: String,
 }
 
-/// What `leads show` told the marker about one lead: when it was last
-/// raised (so a lead raised again is read again) and its flows.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Known {
-    pub seen: u64,
-    pub last_seen: String,
-    pub flows: Vec<u64>,
-}
-
-/// The marker's memory: one entry per open lead.
-pub(super) type Cache = BTreeMap<i64, Known>;
-
-/// What the marker read found.
-#[derive(Debug)]
-pub(super) struct Marks {
-    /// The flows an open lead was raised on.
-    pub flows: BTreeSet<u64>,
-    pub cache: Cache,
-}
-
 /// What the workers left for `ARRIVED`.
 #[derive(Debug, Default)]
 pub(super) struct Inbox {
     pub pages: Vec<Page>,
     pub details: Vec<DetailRead>,
     pub done: Vec<Done>,
-    /// The marker's reads; `None` is one that failed.
-    pub marks: Vec<Option<Marks>>,
     /// What the dismiss prompt took.
     pub dismissal: Option<Dismissal>,
 }
@@ -195,48 +169,4 @@ pub(super) fn run(
         command,
         result: client.call(call),
     }
-}
-
-/// The marker's read: the open leads (one page, best first), and for each
-/// the flows it was raised on. A lead whose `seen` and `last_seen` are what
-/// `cache` holds is not asked again, and at most [`MARK_SHOWS`] leads are
-/// asked per read, so a first read of many leads settles over a few reads
-/// and a steady state costs one `leads list`. `None` when the list could
-/// not be read (the marks stay as they were).
-pub(super) fn read_marks(client: &SharedClient, mut cache: Cache) -> Option<Marks> {
-    let args = LeadsListArgs {
-        state: vec!["open".to_owned()],
-        limit: MARK_LEADS,
-        ..LeadsListArgs::default()
-    };
-    let envelope = client
-        .call(&Call::new("leads.list", serde_json::to_value(&args).ok()?))
-        .ok()?;
-    let listed: LeadsListed = serde_json::from_value(envelope.value).ok()?;
-    let mut next = Cache::new();
-    let mut flows = BTreeSet::new();
-    let mut shows = 0;
-    for row in listed.rows {
-        let known = match cache.remove(&row.id) {
-            Some(k) if k.seen == row.seen && k.last_seen == row.last_seen => Some(k),
-            _ => None,
-        };
-        let known = known.or_else(|| {
-            if shows >= MARK_SHOWS {
-                return None;
-            }
-            shows += 1;
-            let detail = read_detail(client, row.id).ok()?;
-            Some(Known {
-                seen: row.seen,
-                last_seen: row.last_seen.clone(),
-                flows: detail.flows.into_iter().take(MAX_FLOWS).collect(),
-            })
-        });
-        if let Some(k) = known {
-            flows.extend(k.flows.iter().copied());
-            next.insert(row.id, k);
-        }
-    }
-    Some(Marks { flows, cache: next })
 }

@@ -487,3 +487,87 @@ fn list_ranks_filters_and_pages() {
         .expect("rows");
     assert!(plan.iter().any(|l| l.contains("leads_rank")), "{plan:?}");
 }
+
+/// bn-2nmj: the page form of the marker agrees with `has_lead` for open,
+/// dismissed and promoted leads, and for flows with no lead or no row.
+#[test]
+fn flows_with_open_lead_marks_open_leads_only() {
+    let mut conn = conn();
+    let flows: Vec<FlowId> = (1..=6).map(FlowId).collect();
+    assert!(
+        flows_with_open_lead(&conn, &flows)
+            .expect("none")
+            .is_empty(),
+        "a project with no leads marks nothing"
+    );
+    assert!(flows_with_open_lead(&conn, &[]).expect("empty").is_empty());
+    raise(&mut conn, &lead("lead.a", X, None, &[1, 2], 0)).expect("a");
+    let hidden = raise(&mut conn, &lead("lead.b", X, None, &[3], 0)).expect("b");
+    let kept = raise(&mut conn, &lead("lead.c", X, None, &[4], 0)).expect("c");
+    // Flow 2 has a second lead, which is dismissed: it stays marked.
+    let second = raise(&mut conn, &lead("lead.d", X, None, &[2, 5], 0)).expect("d");
+    let row = get(&conn, hidden.id).expect("get").expect("row");
+    dismiss(
+        &mut conn,
+        &Dismissal::of_lead(&row, DismissScope::Lead, "", at(1)),
+    )
+    .expect("dismiss");
+    let row = get(&conn, second.id).expect("get").expect("row");
+    dismiss(
+        &mut conn,
+        &Dismissal::of_lead(&row, DismissScope::Lead, "", at(1)),
+    )
+    .expect("dismiss");
+    let f = promoted_finding();
+    promote(
+        &mut conn,
+        kept.id,
+        &Report {
+            finding: &f,
+            job: None,
+            at: at(2),
+        },
+        None,
+    )
+    .expect("promote");
+    let marked = flows_with_open_lead(&conn, &flows).expect("marked");
+    assert_eq!(marked, [FlowId(1), FlowId(2)].into_iter().collect());
+    for f in &flows {
+        assert_eq!(
+            marked.contains(f),
+            has_lead(&conn, *f).expect("has_lead"),
+            "flow {}",
+            f.0
+        );
+    }
+    // A flow that is not in the store is not marked, and one id twice is one.
+    let again = flows_with_open_lead(&conn, &[FlowId(1), FlowId(1), FlowId(999)]).expect("again");
+    assert_eq!(again, std::iter::once(FlowId(1)).collect());
+}
+
+/// bn-2nmj: the marker statement is driven by the ids it is given and the
+/// `lead_flows_flow` index; it scans no table of its own.
+#[test]
+fn the_marker_statement_searches_by_flow_and_scans_nothing_else() {
+    let conn = conn();
+    let plan: Vec<String> = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {FLOWS_WITH_OPEN_LEAD}"))
+        .expect("explain")
+        .query_map(["[1,2]"], |r| r.get(3))
+        .expect("plan")
+        .collect::<Result<_, _>>()
+        .expect("rows");
+    // The ids given are the one scan; each is one index search, then one
+    // lookup of its lead by key. No table is scanned and `flows` is not read.
+    assert_eq!(plan.len(), 4, "{plan:?}");
+    assert!(plan[0].starts_with("SCAN j VIRTUAL TABLE"), "{plan:?}");
+    assert!(
+        plan[1].starts_with("SEARCH lf USING COVERING INDEX lead_flows_flow"),
+        "{plan:?}"
+    );
+    assert!(
+        plan[2].starts_with("SEARCH l USING INTEGER PRIMARY KEY"),
+        "{plan:?}"
+    );
+    assert!(plan[3].contains("DISTINCT"), "{plan:?}");
+}

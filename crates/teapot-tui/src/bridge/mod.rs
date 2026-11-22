@@ -493,6 +493,14 @@ impl Feed {
         self.shared.bump();
     }
 
+    /// bn-2nmj: a `lead` item: flow `flow`'s row, if the store holds it, now
+    /// says `has_lead`. Raises a Dirty only when a row changed.
+    pub fn lead(&self, flow: u64, has_lead: bool) {
+        if lock(&self.shared.store).set_has_lead(flow, has_lead) {
+            self.shared.bump();
+        }
+    }
+
     /// Makes the provisional rows agree with the intercept queue as just
     /// read: the flows in `paused` show `intercepted`, the others `live`
     /// (the UI thread calls it; one short lock).
@@ -559,6 +567,8 @@ impl ItemSink for Feed {
             Ok(TailItem::Flow(row)) => self.commit(vec![*row]),
             Ok(TailItem::Gap(gap)) => self.gap(&gap),
             Ok(TailItem::Intercept(notice)) => self.intercept(notice),
+            // bn-2nmj: a row's lead mark changed after it was sent.
+            Ok(TailItem::Lead(lead)) => self.lead(lead.flow, lead.has_lead),
             Err(e) => {
                 self.shared
                     .counters

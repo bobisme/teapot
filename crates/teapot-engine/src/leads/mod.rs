@@ -95,6 +95,10 @@ pub use teapot_core::findings::{DismissScope, LeadSource};
 /// The most open leads kept (module docs, "The cap").
 pub const MAX_LEADS: usize = 1_000;
 
+/// bn-2nmj: flows one lead-mark event names at most; a change that touches
+/// more leaves the rest (the oldest) to the next read of the rows.
+pub const MAX_MARK_FLOWS: usize = 1_000;
+
 /// The confidence of a finding made by promoting a lead: a person chose to
 /// track a hint, not a proven bug.
 pub const PROMOTED_CONFIDENCE: Confidence = Confidence::Tentative;
@@ -349,18 +353,33 @@ impl Leads {
         let outcome = self
             .capture
             .run_on_writer(
-                move |conn, _, _, _| -> Result<RaiseOutcome, store::LeadError> {
+                move |conn, _, _, _| -> Result<(RaiseOutcome, Vec<FlowId>), store::LeadError> {
                     let mut open = open_lead_count(conn)?;
                     let mut out = RaiseOutcome::default();
+                    // bn-2nmj: flows newly linked to a lead that is open.
+                    let mut marked: Vec<FlowId> = Vec::new();
                     for nl in &news {
-                        let exists = store::get_by_key(conn, &nl.key())?.is_some();
-                        if !exists && open >= MAX_LEADS {
+                        let existing = store::get_by_key(conn, &nl.key())?;
+                        if existing.is_none() && open >= MAX_LEADS {
                             out.capped += 1;
                             continue;
                         }
+                        let linked_before = match &existing {
+                            Some(row) => store::flows_of(conn, row.id)?,
+                            None => Vec::new(),
+                        };
                         let raised = store::raise(conn, nl)?;
                         if raised.new {
                             open += 1;
+                        }
+                        if raised.state == teapot_core::findings::LeadState::Open
+                            && raised.flows_linked > 0
+                        {
+                            marked.extend(
+                                store::flows_of(conn, raised.id)?
+                                    .into_iter()
+                                    .filter(|f| !linked_before.contains(f)),
+                            );
                         }
                         out.raised.push(raised);
                     }
@@ -376,10 +395,12 @@ impl Leads {
                         },
                     )?;
                     rerank_leads(conn, &rule_leads)?;
-                    Ok(out)
+                    Ok((out, marked))
                 },
             )
             .map_err(|e| writer_error(&e))??;
+        let (outcome, marked) = outcome;
+        self.publish_lead_flows(marked);
         tracing::debug!(
             rule = %input.origin.rule,
             raised = outcome.raised.len(),
@@ -387,6 +408,25 @@ impl Leads {
             "leads raised"
         );
         Ok(outcome)
+    }
+
+    /// bn-2nmj: tells the bus the lead mark of `flows` may have changed (the
+    /// tail turns it into `lead` items). At most [`MAX_MARK_FLOWS`] go, the
+    /// newest flows first; the rest are counted in a debug line and left to
+    /// the next read of the rows. Call it after the write committed.
+    fn publish_lead_flows(&self, mut flows: Vec<FlowId>) {
+        flows.sort_unstable_by(|a, b| b.cmp(a));
+        flows.dedup();
+        if flows.len() > MAX_MARK_FLOWS {
+            tracing::debug!(
+                left_out = flows.len() - MAX_MARK_FLOWS,
+                "lead mark change: flows left to the next read"
+            );
+            flows.truncate(MAX_MARK_FLOWS);
+        }
+        if !flows.is_empty() {
+            self.bus.publish_engine(EngineEvent::LeadFlows { flows });
+        }
     }
 
     /// Re-ranks every open lead. Call it when `endpoint_tests` change (a
@@ -426,13 +466,26 @@ impl Leads {
         let done = self
             .capture
             .run_on_writer(
-                move |conn, _, _, _| -> Result<store::Dismissed, store::LeadError> {
+                move |conn, _, _, _| -> Result<(store::Dismissed, Vec<FlowId>), store::LeadError> {
                     let lead = store::get(conn, id)?.ok_or(store::LeadError::NotFound(id))?;
                     let dismissal = Dismissal::of_lead(&lead, scope, reason, at);
-                    store::dismiss(conn, &dismissal)
+                    // bn-2nmj: the leads this hides are the open ones
+                    // that are not open after; their flows may lose the mark.
+                    let before = open_leads(conn)?;
+                    let done = store::dismiss(conn, &dismissal)?;
+                    let mut flows = Vec::new();
+                    if done.hidden > 0 {
+                        let after: Vec<i64> = open_leads(conn)?.iter().map(|l| l.id).collect();
+                        for hidden in before.iter().filter(|l| !after.contains(&l.id)) {
+                            flows.extend(store::flows_of(conn, hidden.id)?);
+                        }
+                    }
+                    Ok((done, flows))
                 },
             )
             .map_err(|e| writer_error(&e))??;
+        let (done, flows) = done;
+        self.publish_lead_flows(flows);
         Ok(done)
     }
 
@@ -449,7 +502,7 @@ impl Leads {
         let promoted = self
             .capture
             .run_on_writer(
-                move |conn, _, _, _| -> Result<store::Promoted, store::LeadError> {
+                move |conn, _, _, _| -> Result<(store::Promoted, Vec<FlowId>), store::LeadError> {
                     let lead = store::get(conn, id)?.ok_or(store::LeadError::NotFound(id))?;
                     let flows = store::flows_of(conn, id)?;
                     let scheme = store::scheme_of(conn, id)?;
@@ -459,10 +512,15 @@ impl Leads {
                         job: None,
                         at,
                     };
-                    store::promote(conn, id, &report, note.as_deref())
+                    let promoted = store::promote(conn, id, &report, note.as_deref())?;
+                    // bn-2nmj: an open lead left the mark's set.
+                    let was_open = lead.state == teapot_core::findings::LeadState::Open;
+                    Ok((promoted, if was_open { flows } else { Vec::new() }))
                 },
             )
             .map_err(|e| writer_error(&e))??;
+        let (promoted, flows) = promoted;
+        self.publish_lead_flows(flows);
         // The finding was written outside the recorder, so refresh its open
         // counts and tell the header (non-fatal if the writer is gone now).
         let counts = self

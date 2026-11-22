@@ -12,8 +12,9 @@
 //! (snapshots); Enter putting the follow-up on the `:` line without running
 //! it (and the person's Enter on the line running it); a follow-up with a
 //! control byte, or that is not a teapot command, never put on the line;
-//! the flow marker for flows with an open lead, learned without a query per
-//! row; 1,000 leads virtualized; the dismiss prompt with its three scopes;
+//! the flow marker for flows with an open lead, read from the flow rows
+//! (`has_lead`, bn-2nmj) with no `leads` call from a session that never
+//! opens the view; 1,000 leads virtualized; the dismiss prompt with its three scopes;
 //! no call ever asking for values; hostile text (escape sequences, bidi and
 //! zero-width characters, very long strings); refusals with their fix; the
 //! state and tested filters; the keys that reach the view.
@@ -360,14 +361,38 @@ fn shop(fake: &Fake) {
     });
 }
 
-fn flow_row(id: u64) -> FlowRow {
+fn flow_row(id: u64, has_lead: bool) -> FlowRow {
     serde_json::from_value(json!({
         "id": id, "state": "complete", "started_at": "2026-11-20T10:00:00Z",
         "websocket": false, "method": "GET", "scheme": "https", "host": "shop.test",
         "port": 443, "path": "/search", "status": 200, "size": "2b",
         "length": 2, "type": "json", "time": "8ms", "time_ms": 8,
+        "has_lead": has_lead,
     }))
     .expect("a flow row")
+}
+
+impl Fake {
+    /// The flows an open lead is on: what `flows list` says in `has_lead`.
+    fn marked(&self) -> std::collections::BTreeSet<u64> {
+        let e = self.0.lock().expect("lock");
+        e.rows
+            .iter()
+            .filter(|r| r.state == "open")
+            .filter_map(|r| e.flows.get(&r.id))
+            .flatten()
+            .copied()
+            .collect()
+    }
+
+    /// Flows 39 to 42 as the flow list reads them now: the rows `flows list`
+    /// would give, with `has_lead` from the leads that are open.
+    fn flow_rows(&self) -> Vec<FlowRow> {
+        let marked = self.marked();
+        (39..=42)
+            .map(|id| flow_row(id, marked.contains(&id)))
+            .collect()
+    }
 }
 
 /// The app on `fake` with flows 39 to 42 in the flow list.
@@ -377,7 +402,7 @@ fn app(fake: &Fake) -> (Simulator<App>, Feed) {
         .with_bridge(bridge)
         .with_client(fake.handle());
     let mut sim = Simulator::new(app);
-    feed.commit((39..=42).map(flow_row).collect());
+    feed.commit(fake.flow_rows());
     sim.event(&Event::Dirty);
     (sim, feed)
 }
@@ -678,47 +703,39 @@ fn a_flow_with_a_lead_has_the_marker_and_no_query_is_made_per_row() {
     let fake = Fake::default();
     shop(&fake);
     let (mut sim, _feed) = app(&fake);
-    // Flows is the view shown; the marker is read on the first tick.
-    sim.event(&Event::Tick);
+    // Flows is the view shown; the rows carry the mark (`has_lead`), so
+    // it is drawn at once, before any tick. (The tick the snapshot needs is
+    // the status line's: `proxy status` and the noise count.)
     assert_eq!(sim.model().shell().view(), View::Flows);
-    assert!(sim.model().flows().has_lead(42));
-    assert!(sim.model().flows().has_lead(41));
-    assert!(
-        sim.model().flows().has_lead(43),
-        "a flow not in the table too"
-    );
-    assert!(!sim.model().flows().has_lead(40));
-    assert!(!sim.model().flows().has_lead(39));
+    assert!(sim.model().flow_has_lead(42));
+    sim.event(&Event::Tick);
+    assert!(sim.model().flow_has_lead(42));
+    assert!(sim.model().flow_has_lead(41));
+    // Flow 43 has an open lead but is not in the flow list: no row says so.
+    assert!(!sim.model().flow_has_lead(43));
+    assert!(!sim.model().flow_has_lead(40));
+    assert!(!sim.model().flow_has_lead(39));
     for size in [SMALL, LARGE] {
         let screen = sim.screen(size.0, size.1);
         assert_eq!(marked_ids(&screen), vec!["41", "42"], "{}", screen.text());
     }
     assert_snapshot("leads_marker_80x24", &sim.screen(SMALL.0, SMALL.1));
-    // One list and one show per lead (four), never one per flow row (four
-    // rows are in the table); and a steady state costs the list alone.
-    assert_eq!(fake.calls("leads.list").len(), 1);
-    assert_eq!(fake.calls("leads.show").len(), 4, "one per open lead");
-    sim.model_mut()
-        .leads_mut()
-        .set_refresh(Duration::ZERO, Duration::ZERO);
-    for _ in 0..3 {
+    // A session that never opens the Leads view makes no `leads` call, however
+    // long it runs and however many rows are drawn.
+    for _ in 0..40 {
         sim.event(&Event::Tick);
     }
-    assert_eq!(fake.calls("leads.list").len(), 4);
-    assert_eq!(
-        fake.calls("leads.show").len(),
-        4,
-        "nothing changed: not asked again"
-    );
-    // A lead raised again is read again.
-    fake.with(|e| {
-        e.rows[0].seen = 3;
-        e.flows.insert(1, vec![41, 40]);
-    });
-    sim.event(&Event::Tick);
-    assert_eq!(fake.calls("leads.show").len(), 5);
-    assert!(sim.model().flows().has_lead(40));
-    // Nothing the marker asks carries `values`.
+    for size in [SMALL, LARGE] {
+        let _ = sim.screen(size.0, size.1);
+    }
+    let leads_calls: Vec<String> = fake
+        .all_calls()
+        .into_iter()
+        .map(|c| c.command)
+        .filter(|c| c.starts_with("leads."))
+        .collect();
+    assert!(leads_calls.is_empty(), "{leads_calls:?}");
+    // Nothing asked carries `values`.
     for call in fake.all_calls() {
         assert!(call.args.get("values").is_none(), "{call:?}");
     }
@@ -728,13 +745,70 @@ fn a_flow_with_a_lead_has_the_marker_and_no_query_is_made_per_row() {
 fn the_marker_leaves_when_the_lead_is_dismissed() {
     let fake = Fake::default();
     shop(&fake);
-    let (mut sim, _feed) = opened(&fake);
-    assert!(sim.model().flows().has_lead(42));
+    let (mut sim, mut feed) = opened(&fake);
+    assert!(sim.model().flow_has_lead(42));
     sim.key(Key::char('d'));
     key(&mut sim, KeyCode::Enter);
     sim.event(&Event::Tick);
-    assert!(!sim.model().flows().has_lead(42));
-    assert!(sim.model().flows().has_lead(41));
+    // The engine dismissed and pushed a `lead` item for the lead's flow, as
+    // `flows tail` does (the stand-in has no flow stream: the item goes into
+    // the feed the way a tail's would). Until it arrives the row is as it was.
+    assert!(
+        sim.model().flow_has_lead(42),
+        "the row changes when the item arrives"
+    );
+    lead_item(&mut feed, 42, false);
+    sim.event(&Event::Dirty);
+    assert!(!sim.model().flow_has_lead(42));
+    assert!(sim.model().flow_has_lead(41));
+}
+
+/// A `lead` item as `flows tail` sends it, into the feed the way the flow
+/// stream's sink does.
+fn lead_item(feed: &mut Feed, flow: u64, has_lead: bool) {
+    teapot_api::registry::ItemSink::send(
+        feed,
+        json!({"item": "lead", "flow": flow, "has_lead": has_lead}),
+    )
+    .expect("the feed takes it");
+}
+
+/// bn-2nmj: a lead raised after the row was drawn marks it when the item
+/// arrives; no `leads` call and no flow read is made, and an item for a flow
+/// the list does not hold changes nothing.
+#[test]
+fn the_marker_appears_on_a_drawn_row_when_the_lead_item_arrives() {
+    let fake = Fake::default();
+    shop(&fake);
+    let (mut sim, mut feed) = app(&fake);
+    sim.event(&Event::Tick);
+    assert!(!sim.model().flow_has_lead(40));
+    let screen = sim.screen(SMALL.0, SMALL.1);
+    assert_eq!(marked_ids(&screen), vec!["41", "42"]);
+    lead_item(&mut feed, 40, true);
+    lead_item(&mut feed, 9_999, true);
+    sim.event(&Event::Dirty);
+    assert!(sim.model().flow_has_lead(40));
+    assert!(!sim.model().flow_has_lead(9_999));
+    let screen = sim.screen(SMALL.0, SMALL.1);
+    assert_eq!(
+        marked_ids(&screen),
+        vec!["40", "41", "42"],
+        "{}",
+        screen.text()
+    );
+    // And it leaves the same way.
+    lead_item(&mut feed, 40, false);
+    sim.event(&Event::Dirty);
+    let screen = sim.screen(SMALL.0, SMALL.1);
+    assert_eq!(marked_ids(&screen), vec!["41", "42"]);
+    assert!(
+        fake.all_calls()
+            .iter()
+            .all(|c| !c.command.starts_with("leads.")),
+        "{:?}",
+        fake.all_calls()
+    );
 }
 
 #[test]
@@ -745,10 +819,19 @@ fn the_marker_reads_only_leads_that_are_open_and_never_with_values() {
     let (mut sim, _feed) = app(&fake);
     sim.event(&Event::Tick);
     assert!(
-        !sim.model().flows().has_lead(42),
+        !sim.model().flow_has_lead(42),
         "a dismissed lead has no marker"
     );
-    assert_eq!(fake.calls("leads.list")[0].args["state"], json!(["open"]));
+    assert!(sim.model().flow_has_lead(41), "an open one has");
+    // The marker asks nothing: no call at all, and none with values.
+    assert!(
+        fake.all_calls()
+            .iter()
+            .all(|c| !c.command.starts_with("leads."))
+    );
+    for call in fake.all_calls() {
+        assert!(call.args.get("values").is_none(), "{call:?}");
+    }
 }
 
 // ---- dismiss ---------------------------------------------------------------------
@@ -1013,9 +1096,7 @@ fn the_periodic_read_keeps_the_selection_on_the_same_lead() {
     let fake = Fake::default();
     shop(&fake);
     let (mut sim, _feed) = opened(&fake);
-    sim.model_mut()
-        .leads_mut()
-        .set_refresh(Duration::ZERO, Duration::from_secs(3600));
+    sim.model_mut().leads_mut().set_refresh(Duration::ZERO);
     key(&mut sim, KeyCode::Down);
     key(&mut sim, KeyCode::Down);
     assert_eq!(sim.model().leads().selected_id(), Some(3));

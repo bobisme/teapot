@@ -209,6 +209,12 @@ pub struct FlowRow {
     /// `noise:` and `is:noise`.
     #[serde(default)]
     pub noise: teapot_core::noise::NoiseClass,
+    /// True when an open lead was raised on this flow (a dismissed or
+    /// promoted lead does not count), as of the read that made the row. The
+    /// text columns do not show it; the TUI draws the lead marker from it.
+    /// See `teapot leads list`.
+    #[serde(default)]
+    pub has_lead: bool,
 }
 
 impl FlowRow {
@@ -698,8 +704,8 @@ pub struct FlowsTailArgs {
     pub intercept: bool,
 }
 
-/// One streamed item of `flows tail`. The tag is `item` (`flow`, `gap`, or
-/// with `--intercept` also `intercept`), not `type`, because a flow row has a
+/// One streamed item of `flows tail`. The tag is `item` (`flow`, `gap`,
+/// `lead`, or with `--intercept` also `intercept`), not `type`, because a flow row has a
 /// `type` column.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "item", rename_all = "kebab-case")]
@@ -713,6 +719,21 @@ pub enum TailItem {
     /// the queue. Read `intercept queue list` for the queue now; never
     /// carries a paused message's head or body.
     Intercept(TailIntercept),
+    /// bn-2nmj: a flow's lead mark changed after its row was sent (a lead
+    /// was raised on it, or dismissed or promoted). Not a row: it says only
+    /// the one field, for a reader that holds the row; `flows tail` prints
+    /// nothing for it in text.
+    Lead(TailLead),
+}
+
+/// A `lead` item of `flows tail` (bn-2nmj): flow `flow` now has, or no
+/// longer has, an open lead (the row's `has_lead`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TailLead {
+    /// The flow.
+    pub flow: u64,
+    /// True when an open lead was raised on it, as of this item.
+    pub has_lead: bool,
 }
 
 /// An `intercept` item of `flows tail --intercept`.

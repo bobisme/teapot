@@ -197,6 +197,24 @@ impl ViewStore {
         true
     }
 
+    /// bn-2nmj: sets `has_lead` on flow `id`'s row, whatever its state; true
+    /// when a held row changed. A flow the store does not hold is a no-op.
+    /// Newest rows are looked at first (a lead is mostly raised on a flow
+    /// just seen).
+    pub fn set_has_lead(&mut self, id: u64, has_lead: bool) -> bool {
+        let Some(i) = self.rows.iter().rposition(|r| r.id == id) else {
+            return false;
+        };
+        if self.rows[i].has_lead == has_lead {
+            return false;
+        }
+        let mut row = FlowRow::clone(&self.rows[i]);
+        row.has_lead = has_lead;
+        self.rows[i] = Arc::new(row);
+        self.changes = self.changes.wrapping_add(1);
+        true
+    }
+
     /// Makes the provisional rows agree with the intercept queue: a flow in
     /// `paused` shows `intercepted`, one that is not shows `live`. True when
     /// a row changed.

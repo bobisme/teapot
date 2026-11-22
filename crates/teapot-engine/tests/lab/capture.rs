@@ -313,6 +313,7 @@ fn a_stuck_subscriber_gets_an_exact_gap_and_costs_the_publisher_nothing_more() {
             first_seq: CAPACITY as u64,
             last_seq: EVENTS - 1,
             flows: Some((FlowId(CAPACITY as u64 + 1), FlowId(EVENTS))),
+            lead_marks: false, // bn-2nmj
         })
     );
 
@@ -352,6 +353,7 @@ fn a_gap_sits_between_the_events_around_it() {
             first_seq: 2,
             last_seq: 5,
             flows: Some((FlowId(3), FlowId(5))),
+            lead_marks: false, // bn-2nmj
         }),
         "uncaptured flows are counted but are not in the store's range"
     );

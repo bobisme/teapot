@@ -75,17 +75,6 @@ impl FlowsView {
         self.table.set_suggested(hosts);
     }
 
-    /// The flows an open lead was raised on (bn-26xc), for the table's mark.
-    pub(crate) fn set_lead_flows(&mut self, flows: std::collections::BTreeSet<u64>) {
-        self.table.set_lead_flows(flows);
-    }
-
-    /// Whether flow `id` is drawn with the lead mark (bn-26xc).
-    #[must_use]
-    pub fn has_lead(&self, id: u64) -> bool {
-        self.table.has_lead(id)
-    }
-
     /// The table on the left, following the tail; the message pane on the
     /// right.
     #[must_use]
@@ -271,6 +260,15 @@ impl App {
     pub fn draw_flows(&self, surface: &mut Surface<'_, '_>, area: Rect) {
         self.bridge
             .with_store(|store| self.flows.draw(surface, area, store));
+    }
+
+    /// Whether the flow list holds flow `id` with an open lead, which is
+    /// what its row says (`has_lead`, bn-2nmj) and what draws the `◆` mark.
+    /// A flow the list does not hold has no row to say it.
+    #[must_use]
+    pub fn flow_has_lead(&self, id: u64) -> bool {
+        self.bridge
+            .with_store(|store| store.rows().iter().any(|row| row.id == id && row.has_lead))
     }
 
     /// The selected flow's id: what `@sel` resolves to (bn-1nb).

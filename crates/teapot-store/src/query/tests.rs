@@ -2500,3 +2500,21 @@ fn bench_list_and_count_at_100k_flows() {
     drop(reader);
     drop(writer);
 }
+
+/// bn-2nmj: a `flows list` row's `has_lead` is read by one statement per
+/// page after the list query (`leads::flows_with_open_lead`), never by the
+/// list query itself: its plan names neither `leads` nor `lead_flows`, with
+/// leads in the project or not, so a project with no leads runs the plan it
+/// always ran.
+#[test]
+fn the_list_query_plan_does_not_touch_the_lead_tables() {
+    let world = world(0x5eed_0009, 40, 0);
+    let reader = world.reader();
+    for src in ["", "host:api.example.com", "status:5xx", "is:replay"] {
+        let text = plan(&reader, src).join("\n");
+        assert!(
+            !text.contains("lead"),
+            "{src:?}: the list plan reads a lead table:\n{text}"
+        );
+    }
+}
