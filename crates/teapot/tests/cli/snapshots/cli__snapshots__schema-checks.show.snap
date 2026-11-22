@@ -205,6 +205,17 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "health": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CheckHealthView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Its passive-call health (bn-gmw9).\n\nPresent once a passive call has run for it; a quarantined check's\n`state` is `disabled` and `reason` says why. Absent for a check with\nno call and with no engine."
+          },
           "id": {
             "description": "`<family>.<name>`.",
             "type": "string"
@@ -305,6 +316,54 @@ expression: pretty(schema)
         ],
         "type": "object"
       },
+      "CheckHealthView": {
+        "description": "The passive-call health of a running check or lead rule (bn-gmw9).\n\nHow its passive calls have gone and whether the quarantine has stopped\nit. Present on a `checks list`/`checks show` row once a passive call has\nrun for the check that runs this id.",
+        "properties": {
+          "calls": {
+            "description": "Passive calls the runner made for it (one per flow it applied to).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "consecutive_failures": {
+            "description": "Failures in a row up to the last call.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "failures": {
+            "description": "Calls that failed: a runtime error, a bad result, or a budget limit\n(an instruction or time limit), all counted the same.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last_failure": {
+            "description": "The reason word of the last failure (`error`, `timeout`,\n`instruction-limit`, `not-in-passive`, `bad-result`, ...); never a\nmessage.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "quarantines": {
+            "description": "Times it has been quarantined since the last `scripts reload`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "state": {
+            "description": "`running`, or `quarantined` (failed too often in a row; its row's\n`state` is then `disabled` and `reason` says why).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "calls",
+          "failures",
+          "consecutive_failures",
+          "quarantines"
+        ],
+        "type": "object"
+      },
       "CheckOrigin": {
         "description": "Where a registration of a check is: place, script, file and line.",
         "properties": {
@@ -354,6 +413,17 @@ expression: pretty(schema)
               "string",
               "null"
             ]
+          },
+          "health": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CheckHealthView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Its passive-call health (bn-gmw9).\n\nPresent once a passive call has run for the check that runs this id; a\nquarantined check's `state` is `disabled` and `reason` says why.\nAbsent for a check with no call and with no engine."
           },
           "id": {
             "description": "`<family>.<name>`.",

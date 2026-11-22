@@ -46,6 +46,13 @@ struct Running {
     thread: JoinHandle<Result<Stopped, EngineError>>,
 }
 
+/// Appended to the `[checks]` keys of a test whose checks fail on EVERY flow
+/// on purpose (budgets, refused sends): it puts the health quarantine
+/// (bn-gmw9, `[lua] disable-after-failures`, default 20) out of reach, so
+/// each failing check is still called on every flow. The quarantine itself
+/// is tested by `a_check_that_fails_every_flow_is_quarantined_...`.
+const NO_QUARANTINE: &str = "\n[lua]\ndisable-after-failures = 1000000\n";
+
 /// Writes the project, its config and the user scripts under `root`.
 fn layout(root: &Path, checks: &str, scripts: &[(&str, &str)]) -> PathBuf {
     let project = root.join("p");
@@ -265,7 +272,7 @@ fn two_hundred_passive_sends_reach_no_peer_and_only_in_scope_proxy_flows_are_che
     // A second peer that only the checks name: it must see nothing.
     let other = Testbed::start().expect("other testbed");
     let script = senders(other.http_addr());
-    let project = layout(tmp.path(), "", &[("senders", &script)]);
+    let project = layout(tmp.path(), NO_QUARANTINE, &[("senders", &script)]);
     // A project check, not trusted: never loaded, never called.
     let scripts = ProjectDir::new(&project).scripts_dir();
     std::fs::create_dir_all(&scripts).expect("project scripts");
@@ -495,11 +502,8 @@ fn capture_run(n: u64, method: &str, after: impl FnOnce(&Running)) -> (u64, u64,
     let testbed = Testbed::start().expect("testbed");
     let origin = testbed.http_addr();
     let script = burners(method);
-    let project = layout(
-        tmp.path(),
-        "passive-instructions = 100000\npassive-time-ms = 50\n",
-        &[("burners", &script)],
-    );
+    let checks = format!("passive-instructions = 100000\npassive-time-ms = 50\n{NO_QUARANTINE}");
+    let project = layout(tmp.path(), &checks, &[("burners", &script)]);
     let engine = Running::start(tmp.path(), &project);
     engine.ok("scope.add", &json!({"target": "127.0.0.1"}));
     for i in 0..n {
@@ -554,6 +558,107 @@ fn checks_that_burn_their_budgets_fail_alone_and_capture_writes_the_same() {
     // never a full queue.
     assert_eq!(busy, quiet, "(committed, rejected, full events)");
     assert_eq!((busy.1, busy.2), (0, 0));
+}
+
+// ---- (bn-gmw9): a failing check is quarantined; the scan finishes ----------------------
+
+/// Two checks in one file: one errors on every flow, one returns on every
+/// flow. The passive runner quarantines the first after 20 failures in a
+/// row (`[lua] disable-after-failures` default) and skips its queued calls;
+/// the second is untouched.
+const QUARANTINE: &str = r#"local t = require("teapot")
+t.check.passive{
+  id = "lab.err", title = "Errors every flow", severity = "info",
+  run = function(flow) error("always") end,
+}
+t.check.passive{
+  id = "lab.ok", title = "Returns every flow", severity = "info",
+  run = function(flow) return nil end,
+}
+"#;
+
+#[test]
+fn a_check_that_fails_every_flow_is_quarantined_after_twenty_and_the_scan_finishes() {
+    const FLOWS: u64 = 50;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let testbed = Testbed::start().expect("testbed");
+    let origin = testbed.http_addr();
+    let project = layout(tmp.path(), "", &[("quarantine", QUARANTINE)]);
+    let engine = Running::start(tmp.path(), &project);
+    engine.ok("scope.add", &json!({"target": "127.0.0.1"}));
+    for i in 0..FLOWS {
+        assert_eq!(
+            get(
+                engine.started.listener,
+                &origin.to_string(),
+                &format!("/hello?n={i}")
+            ),
+            200
+        );
+    }
+    wait_for_flows(&project, usize::try_from(FLOWS).expect("small"));
+    // The scan finishes: the runner decided every one of the 50 flows,
+    // even though one check errors on each.
+    let status = engine.settle(FLOWS);
+    assert_eq!(status.flows_checked, FLOWS, "{status:?}");
+
+    // The failing check: called 20 times (no 21st), then skipped for the
+    // rest of the 50 queued flows.
+    let err = engine.counters("lab.err");
+    assert_eq!(
+        (err.calls, err.failures, err.skipped),
+        (20, 20, FLOWS - 20),
+        "{err:?}"
+    );
+    // The healthy check in the same file kept running every flow.
+    let ok = engine.counters("lab.ok");
+    assert_eq!((ok.calls, ok.ok, ok.skipped), (FLOWS, FLOWS, 0), "{ok:?}");
+
+    // `checks list --json`: the failing check is `disabled` with a reason
+    // and the reload fix; its health says quarantined once.
+    let listed = engine.ok("checks.list", &json!({}));
+    let rows = listed.as_array().expect("rows");
+    let find = |id: &str| {
+        rows.iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("row {id}: {listed}"))
+    };
+    let errrow = find("lab.err");
+    assert_eq!(errrow["state"], "disabled", "{errrow}");
+    let reason = errrow["reason"].as_str().expect("reason");
+    assert!(
+        reason.contains("quarantined") && reason.contains("teapot scripts reload"),
+        "{reason}"
+    );
+    assert_eq!(errrow["health"]["state"], "quarantined", "{errrow}");
+    assert_eq!(errrow["health"]["calls"], 20, "{errrow}");
+    assert_eq!(errrow["health"]["consecutive_failures"], 20, "{errrow}");
+    assert_eq!(errrow["health"]["quarantines"], 1, "{errrow}");
+    // A healthy check is untouched: still enabled, never quarantined.
+    let okrow = find("lab.ok");
+    assert_eq!(okrow["state"], "enabled", "{okrow}");
+    assert_eq!(okrow["health"]["state"], "running", "{okrow}");
+    assert_eq!(okrow["health"]["calls"], FLOWS, "{okrow}");
+
+    // `proxy status` surfaces the quarantine.
+    let health = serde_json::to_value(engine.started.engine.health()).expect("json");
+    assert_eq!(health["checks"]["quarantine_after"], 20, "{health}");
+    assert_eq!(health["checks"]["quarantined"], 1, "{health}");
+
+    // `scripts reload` re-enables it and zeroes its counters.
+    engine.ok("scripts.reload", &json!({}));
+    let listed = engine.ok("checks.list", &json!({}));
+    let rows = listed.as_array().expect("rows");
+    let errrow = rows
+        .iter()
+        .find(|r| r["id"] == "lab.err")
+        .unwrap_or_else(|| panic!("{listed}"));
+    assert_eq!(errrow["state"], "enabled", "re-enabled: {errrow}");
+    assert!(
+        errrow.get("health").is_none() || errrow["health"].is_null(),
+        "the counters are zeroed: {errrow}"
+    );
+    engine.stop();
 }
 
 // ---- (d): a kill between a finding and the watermark -----------------------------------

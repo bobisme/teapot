@@ -100,6 +100,7 @@ use teapot_lua::script::Generation;
 
 use super::loader::{Loader, ScriptSet};
 use crate::capture::bus::{EngineEvent, EventBus};
+use crate::checks::passive::{CallOutcome, PassiveHealth};
 use crate::obs::mask;
 
 /// Round trips kept per script for the p95.
@@ -940,6 +941,272 @@ impl super::Lua {
     pub const fn health(&self) -> &std::sync::Arc<Health> {
         &self.health
     }
+
+    /// The check and lead-rule health record (bn-gmw9). The passive runner
+    /// is given it through `Passive::attach_health`, so it asks it before
+    /// every passive call and tells it the outcome after.
+    #[must_use]
+    pub const fn check_health(&self) -> &std::sync::Arc<CheckHealth> {
+        &self.check_health
+    }
+}
+
+// ---- Check and lead-rule health (bn-gmw9) --------------------------------------------
+//
+// Hook calls are counted above; a passive check (and, through the same path,
+// a lead rule, bn-1fcx) is a job of the check state the passive runner makes,
+// one per in-scope flow. The runner (`crate::checks::passive`) asks
+// [`CheckHealth::allow`] before every call and tells it the outcome through
+// [`CheckHealth::observe`] after (the [`PassiveHealth`] seam it attaches). A
+// check whose calls fail `quarantine_after` times IN A ROW is QUARANTINED:
+// `allow` answers false for it, so the runner skips the calls it already had
+// queued and the scan goes on without it, with no 21st call. The quarantine
+// is recorded with the last reason word and a count, and lasts until a
+// `scripts reload` (the loader calls [`CheckHealth::reset`], which lifts
+// every quarantine and zeroes the counters).
+//
+// # The window
+//
+// The window is the run of consecutive calls: a budget limit (an instruction
+// or time limit) counts as a failure exactly like a runtime error or a bad
+// result, and any call that RETURNS (with or without reports) resets the run
+// to zero. There is no wall-clock window (none is read here): a check that
+// fails now and then but returns in between never crosses the threshold.
+//
+// # One check never blocks another, or the next flow
+//
+// Each id is counted on its own, so quarantining one check touches no other,
+// and the runner records the outcome and moves to the next check and the next
+// flow whatever happened (this record never fails a call).
+//
+// # The lead-rule seam (bn-1fcx)
+//
+// Nothing here is specific to a check: the id may be a check id or a lead-rule
+// id (`<family>.<name>`, unique across both). bn-1fcx runs its lead rules as
+// passive calls through the same runner, so each rule id passes through
+// [`CheckHealth::allow`]/[`CheckHealth::observe`] and quarantines by the same
+// threshold with no extra code; a lead runner on another path calls
+// [`CheckHealth::allow_id`]/[`CheckHealth::record`] on the same record
+// (`ctx.lua.check_health()`) directly.
+
+/// `checks list`/`checks show` and `proxy status` word for a check or lead
+/// rule the quarantine has stopped.
+pub const QUARANTINED: &str = "quarantined";
+
+/// One check or lead-rule id's health (bn-gmw9), as `proxy status` and the
+/// checks command show it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct CheckHealthRow {
+    /// `<family>.<name>`.
+    pub id: String,
+    /// `running` or [`QUARANTINED`].
+    pub state: String,
+    /// Passive calls the runner made for it (one per flow it applied to).
+    pub calls: u64,
+    /// Calls that failed: a runtime error, a bad result, or a budget limit
+    /// (instruction or time), all counted the same.
+    pub failures: u64,
+    /// Failures in a row up to the last call.
+    pub consecutive_failures: u64,
+    /// Times it has been quarantined since the last reload.
+    pub quarantines: u64,
+    /// The reason word of the last failure (`error`, `timeout`,
+    /// `instruction-limit`, `not-in-passive`, `bad-result`, ...): never a
+    /// message.
+    pub last_failure: Option<String>,
+    /// Why it is quarantined; `None` while it runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Check and lead-rule health as `proxy status` shows it (bn-gmw9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CheckHealthReport {
+    /// Failures in a row that quarantine a check (`[lua]
+    /// disable-after-failures`, default 20).
+    pub quarantine_after: u32,
+    /// Checks (and lead rules) quarantined now.
+    pub quarantined: u64,
+    /// Each check (or lead rule) id a passive call has run for, in id order.
+    pub checks: Vec<CheckHealthRow>,
+}
+
+/// One id's running health.
+#[derive(Debug, Clone, Default)]
+struct CheckEntry {
+    calls: u64,
+    failures: u64,
+    consecutive: u64,
+    quarantines: u64,
+    last_failure: Option<String>,
+    quarantined: bool,
+    reason: Option<String>,
+}
+
+impl CheckEntry {
+    fn row(&self, id: &str) -> CheckHealthRow {
+        let state = if self.quarantined {
+            QUARANTINED
+        } else {
+            "running"
+        };
+        CheckHealthRow {
+            id: id.to_owned(),
+            state: state.to_owned(),
+            calls: self.calls,
+            failures: self.failures,
+            consecutive_failures: self.consecutive,
+            quarantines: self.quarantines,
+            last_failure: self.last_failure.clone(),
+            reason: self.reason.clone(),
+        }
+    }
+}
+
+/// Health per check id and per lead-rule id (module docs above): one record
+/// keyed by id, shared with the passive runner through [`PassiveHealth`].
+#[derive(Debug)]
+pub struct CheckHealth {
+    quarantine_after: u32,
+    any_quarantined: AtomicBool,
+    entries: Mutex<std::collections::BTreeMap<String, CheckEntry>>,
+}
+
+impl CheckHealth {
+    /// A record that quarantines a check (or lead rule) after
+    /// `quarantine_after` failures in a row. Empty until the first call.
+    #[must_use]
+    pub const fn new(quarantine_after: u32) -> Self {
+        Self {
+            quarantine_after,
+            any_quarantined: AtomicBool::new(false),
+            entries: Mutex::new(std::collections::BTreeMap::new()),
+        }
+    }
+
+    /// Failures in a row that quarantine a check.
+    #[must_use]
+    pub const fn quarantine_after(&self) -> u32 {
+        self.quarantine_after
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, CheckEntry>> {
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether `id` is quarantined now: the one answer the passive runner,
+    /// `checks list`/`checks show` and `proxy status` ask. One relaxed
+    /// atomic load while nothing is quarantined.
+    #[must_use]
+    pub fn quarantined(&self, id: &str) -> bool {
+        if !self.any_quarantined.load(Ordering::Acquire) {
+            return false;
+        }
+        self.lock().get(id).is_some_and(|e| e.quarantined)
+    }
+
+    /// True while `id` may run (the inherent form of
+    /// [`PassiveHealth::allow`]; bn-1fcx's lead runner may call it).
+    #[must_use]
+    pub fn allow_id(&self, id: &str) -> bool {
+        !self.quarantined(id)
+    }
+
+    /// `id`'s health row, or `None` when no passive call has run for it.
+    #[must_use]
+    pub fn row(&self, id: &str) -> Option<CheckHealthRow> {
+        self.lock().get(id).map(|e| e.row(id))
+    }
+
+    /// Records one call's outcome for `id`.
+    ///
+    /// The inherent form of [`PassiveHealth::observe`] (bn-1fcx's lead runner
+    /// may call it). A budget limit counts as a failure like a runtime error;
+    /// a return resets the run. The call that reaches `quarantine_after`
+    /// failures in a row quarantines the id, which [`Self::quarantined`] then
+    /// answers.
+    pub fn record(&self, id: &str, outcome: &CallOutcome) {
+        let mut entries = self.lock();
+        let entry = entries.entry(id.to_owned()).or_default();
+        entry.calls += 1;
+        let CallOutcome::Failed { reason } = outcome else {
+            entry.consecutive = 0;
+            return;
+        };
+        entry.failures += 1;
+        entry.consecutive = entry.consecutive.saturating_add(1);
+        entry.last_failure = Some(reason.clone());
+        if entry.quarantined || entry.consecutive < u64::from(self.quarantine_after) {
+            return;
+        }
+        entry.quarantined = true;
+        entry.quarantines += 1;
+        entry.reason = Some(quarantine_reason(self.quarantine_after, reason));
+        let run = entry.consecutive;
+        drop(entries);
+        self.any_quarantined.store(true, Ordering::Release);
+        tracing::warn!(
+            check = %id,
+            failures = run,
+            last = %reason,
+            "a passive check or lead rule was quarantined after {run} failures in a row; `teapot scripts reload` re-enables it and zeroes its counters"
+        );
+    }
+
+    /// Zeroes every id's counters and lifts every quarantine: a `scripts
+    /// reload` (the loader calls it; bn-gmw9).
+    pub fn reset(&self) {
+        self.lock().clear();
+        self.any_quarantined.store(false, Ordering::Release);
+    }
+
+    /// Zeroes `id`'s counters and lifts its quarantine (a per-check reset).
+    pub fn reset_id(&self, id: &str) {
+        let mut entries = self.lock();
+        entries.remove(id);
+        let any = entries.values().any(|e| e.quarantined);
+        drop(entries);
+        self.any_quarantined.store(any, Ordering::Release);
+    }
+
+    /// Check and lead-rule health for `proxy status`; `None` when no passive
+    /// call has run (nothing to show).
+    #[must_use]
+    pub fn report(&self) -> Option<CheckHealthReport> {
+        let entries = self.lock();
+        if entries.is_empty() {
+            return None;
+        }
+        let checks: Vec<CheckHealthRow> = entries.iter().map(|(id, e)| e.row(id)).collect();
+        drop(entries);
+        let quarantined = checks.iter().filter(|c| c.state == QUARANTINED).count() as u64;
+        Some(CheckHealthReport {
+            quarantine_after: self.quarantine_after,
+            quarantined,
+            checks,
+        })
+    }
+}
+
+impl PassiveHealth for CheckHealth {
+    fn allow(&self, check: &str) -> bool {
+        self.allow_id(check)
+    }
+    fn observe(&self, check: &str, outcome: &CallOutcome) {
+        self.record(check, outcome);
+    }
+}
+
+/// The one line a quarantined check or lead rule carries as its reason.
+///
+/// Its `checks list`/`checks show` state reason and `proxy status`: the run
+/// length and the last reason word, then the fix. Holds only an id's reason
+/// word, never a message.
+fn quarantine_reason(after: u32, last: &str) -> String {
+    format!(
+        "quarantined after {after} failures in a row (last: {last}); \
+         `teapot scripts reload` re-enables it and zeroes its counters"
+    )
 }
 
 #[cfg(test)]
@@ -1312,5 +1579,147 @@ mod tests {
         rec(&h, &["zzz"], &failed("zzz"));
         h.log_line("zzz", false);
         assert_eq!(h.report().scripts.len(), 2);
+    }
+
+    // ---- Check and lead-rule health (bn-gmw9) ------------------------------------
+
+    fn fail(reason: &str) -> CallOutcome {
+        CallOutcome::Failed {
+            reason: reason.to_owned(),
+        }
+    }
+
+    fn okc() -> CallOutcome {
+        CallOutcome::Ok { reports: 0 }
+    }
+
+    #[test]
+    fn a_check_that_fails_every_flow_is_quarantined_after_exactly_n_and_the_others_run_on() {
+        // The passive runner makes one call per flow and asks `allow` before
+        // each: with 50 flows queued, a check that errors on every flow is
+        // quarantined after exactly 20 calls and never called a 21st time;
+        // a healthy check in the same file keeps running every flow.
+        let h = CheckHealth::new(20);
+        let mut err_calls = 0u64;
+        let mut ok_calls = 0u64;
+        for _ in 0..50 {
+            // The healthy check: always allowed, always returns.
+            assert!(h.allow_id("lab.ok"));
+            h.record("lab.ok", &okc());
+            ok_calls += 1;
+            // The failing check: run only while allowed (what the runner does).
+            if h.allow_id("lab.err") {
+                h.record("lab.err", &fail("error"));
+                err_calls += 1;
+            }
+        }
+        assert_eq!(err_calls, 20, "no 21st call once quarantined");
+        assert_eq!(ok_calls, 50, "the healthy check ran every flow");
+        assert!(h.quarantined("lab.err"));
+        assert!(!h.allow_id("lab.err"));
+        // The healthy check is untouched: never quarantined, run resets clean.
+        assert!(!h.quarantined("lab.ok"));
+        assert!(h.allow_id("lab.ok"));
+        let ok = h.row("lab.ok").expect("record");
+        assert_eq!(
+            (ok.calls, ok.failures, ok.consecutive_failures, ok.state),
+            (50, 0, 0, "running".to_owned())
+        );
+        // The quarantine is recorded with the last reason word and a count.
+        let err = h.row("lab.err").expect("record");
+        assert_eq!(
+            (
+                err.calls,
+                err.failures,
+                err.consecutive_failures,
+                err.quarantines
+            ),
+            (20, 20, 20, 1)
+        );
+        assert_eq!(err.state, QUARANTINED);
+        assert_eq!(err.last_failure.as_deref(), Some("error"));
+        assert!(
+            err.reason.as_deref().is_some_and(
+                |r| r.contains("20 failures in a row") && r.contains("teapot scripts reload")
+            ),
+            "{:?}",
+            err.reason
+        );
+    }
+
+    #[test]
+    fn a_return_resets_the_run_so_now_and_then_failures_never_quarantine() {
+        let h = CheckHealth::new(3);
+        for _ in 0..100 {
+            h.record("c", &fail("error"));
+            h.record("c", &fail("timeout"));
+            h.record("c", &okc());
+        }
+        assert!(!h.quarantined("c"), "a return in between resets the run");
+        assert_eq!(h.row("c").expect("record").consecutive_failures, 0);
+    }
+
+    #[test]
+    fn a_budget_limit_counts_toward_health_like_a_runtime_error() {
+        // Three budget/limit failures in a row quarantine just like errors.
+        for reason in [
+            "instruction-limit",
+            "timeout",
+            "not-in-passive",
+            "bad-result",
+        ] {
+            let h = CheckHealth::new(3);
+            h.record("c", &fail(reason));
+            h.record("c", &fail(reason));
+            assert!(!h.quarantined("c"), "{reason}: not yet");
+            h.record("c", &fail(reason));
+            assert!(h.quarantined("c"), "{reason}: the third in a row");
+            assert_eq!(
+                h.row("c").expect("record").last_failure.as_deref(),
+                Some(reason)
+            );
+        }
+    }
+
+    #[test]
+    fn reload_lifts_the_quarantine_and_zeroes_the_counters() {
+        let h = CheckHealth::new(2);
+        h.record("c", &fail("error"));
+        h.record("c", &fail("error"));
+        assert!(h.quarantined("c"));
+        assert_eq!(h.report().expect("report").quarantined, 1);
+        // `scripts reload` calls reset: re-enabled, counters gone.
+        h.reset();
+        assert!(!h.quarantined("c"));
+        assert!(h.allow_id("c"));
+        assert!(h.row("c").is_none(), "the counters are zeroed");
+        assert!(h.report().is_none(), "nothing to show after a reload");
+    }
+
+    #[test]
+    fn a_per_check_reset_lifts_only_that_quarantine() {
+        let h = CheckHealth::new(1);
+        h.record("a", &fail("error"));
+        h.record("b", &fail("error"));
+        assert!(h.quarantined("a") && h.quarantined("b"));
+        h.reset_id("a");
+        assert!(!h.quarantined("a"), "a is re-enabled");
+        assert!(h.quarantined("b"), "b is still quarantined");
+        assert!(h.row("a").is_none());
+    }
+
+    #[test]
+    fn the_report_lists_every_id_with_a_record_in_id_order() {
+        let h = CheckHealth::new(2);
+        h.record("z.late", &okc());
+        h.record("a.early", &fail("error"));
+        h.record("a.early", &fail("error"));
+        let report = h.report().expect("report");
+        assert_eq!(report.quarantine_after, 2);
+        assert_eq!(report.quarantined, 1);
+        let ids: Vec<&str> = report.checks.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["a.early", "z.late"], "id order");
+        assert_eq!(report.checks[0].state, QUARANTINED);
+        assert_eq!(report.checks[1].state, "running");
     }
 }
