@@ -2,7 +2,7 @@
 source: crates/teapot/tests/cli/snapshots.rs
 expression: help
 ---
-delete, diff, export, import, list, minimise, note, replay, show, tag, tail, values
+delete, diff, export, import, list, minimise, note, race, replay, show, tag, tail, values
 
 Usage: teapot flows [OPTIONS] <COMMAND>
 
@@ -14,6 +14,7 @@ Commands:
   list      List captured flows
   minimise  Find the smallest request that still gets the same answer
   note      Set or clear a flow's note
+  race      Send copies of a request at the same moment and group the answers
   replay    Send a captured request again
   show      Show one flow
   tag       Add or remove tags on flows

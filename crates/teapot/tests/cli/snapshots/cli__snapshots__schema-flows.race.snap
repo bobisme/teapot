@@ -1,0 +1,580 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "FlowsRaceArgs": {
+        "description": "Arguments of `teapot flows race`.",
+        "properties": {
+          "dry_run": {
+            "default": false,
+            "description": "Print the requests, the units and the earlier steps; send nothing.",
+            "type": "boolean"
+          },
+          "flow": {
+            "default": null,
+            "description": "The flow whose request is raced: an id, `@last` or `@-n`. Not with\n`--macro`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "macro": {
+            "default": null,
+            "description": "Race a step of this macro (its file name without `.toml`): the steps\nbefore `--step` run fresh in the same job, their variables go into\nthe step. Needs `--step`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "once": {
+            "default": false,
+            "description": "Say the action should succeed once: more than one success is then a\n`race.condition` finding.",
+            "type": "boolean"
+          },
+          "session": {
+            "default": null,
+            "description": "`NAME`: send as that session. `anon`: with no credentials. `none`:\nthe request as recorded. Default: the project default, else none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "step": {
+            "default": null,
+            "description": "With `--macro`: the step to race, from 1.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "success": {
+            "default": null,
+            "description": "What counts as a success with `--once`: a filter of response terms\n(`status:200 res.body:\"redeemed\"`). Default: a 2xx answer.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "times": {
+            "default": null,
+            "description": "Copies of the request, 1 to 100 (a race has 2 to 100 requests in\nall). Default 20; with `--with`, 1.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "with": {
+            "default": [],
+            "description": "Another flow raced against it, once. Repeatable. All requests must go\nto one host.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      }
+    },
+    "$ref": "#/$defs/FlowsRaceArgs"
+  },
+  "command": "flows race",
+  "destructive": 2,
+  "effect": "mutating",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "description": "The command that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "flows.race",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "FlowRaced": {
+        "description": "What `flows race` did, or with `--dry-run` would do.",
+        "properties": {
+          "dry_run": {
+            "description": "Nothing was sent.",
+            "type": "boolean"
+          },
+          "earlier_steps": {
+            "description": "Steps of the macro that run before the raced one.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "finding": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RaceFinding"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The finding `--once` recorded; null otherwise."
+          },
+          "flow": {
+            "description": "The flow raced; null with `--macro`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "groups": {
+            "description": "The responses, grouped; the largest group last.",
+            "items": {
+              "$ref": "#/$defs/RaceGroup"
+            },
+            "type": "array"
+          },
+          "host": {
+            "description": "The host held (`scheme://host:port`); empty with `--macro --dry-run`.",
+            "type": "string"
+          },
+          "job": {
+            "description": "The job; null with `--dry-run`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "macro": {
+            "description": "The macro raced.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "method": {
+            "description": "The method of the (first) request raced.",
+            "type": "string"
+          },
+          "once": {
+            "description": "`--once` was given.",
+            "type": "boolean"
+          },
+          "path": {
+            "description": "Its path and query as written (at most 200 characters).",
+            "type": "string"
+          },
+          "relayed_during": {
+            "description": "Requests of a relayed client to the host that went through while it\nwas held: nonzero means other traffic may have disturbed the race.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "release_spread_ns": {
+            "description": "Engine nanoseconds between the first and the last last-byte write\n(0 when they were written in one step); null before a release.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "released": {
+            "description": "Last bytes written.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "requested": {
+            "description": "Requests in the race.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session": {
+            "$ref": "#/$defs/SessionUsed",
+            "description": "The session it was sent as and where that choice came from."
+          },
+          "state": {
+            "description": "`planned` (`--dry-run`), or how the race ended: `released`,\n`stopped` or `aborted`.",
+            "type": "string"
+          },
+          "state_changing": {
+            "description": "Requests that change state (not GET or HEAD), counting the earlier\nsteps of a macro that do.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "step": {
+            "description": "The step raced, from 1.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "success_class": {
+            "description": "What counted as a success: `2xx` or the `--success` filter.",
+            "type": "string"
+          },
+          "successes": {
+            "description": "Requests in the success class.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "summary": {
+            "description": "One line: `20 requests, 20 x 200: 20 successes`.",
+            "type": "string"
+          },
+          "units": {
+            "description": "Units the call needs: the race's requests and the earlier steps.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "units_left": {
+            "description": "Units of the pass's `requests` ceiling left; null when not metered.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "with": {
+            "description": "The flows raced with it.",
+            "items": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "within_ceiling": {
+            "description": "Whether `units` fits the ceiling; null when not metered.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "state",
+          "dry_run",
+          "with",
+          "method",
+          "path",
+          "host",
+          "session",
+          "requested",
+          "state_changing",
+          "earlier_steps",
+          "units",
+          "released",
+          "relayed_during",
+          "once",
+          "success_class",
+          "successes",
+          "groups",
+          "summary"
+        ],
+        "type": "object"
+      },
+      "RaceFinding": {
+        "description": "The finding `--once` recorded.",
+        "properties": {
+          "check": {
+            "description": "The check: [`CHECK_ID`].",
+            "type": "string"
+          },
+          "id": {
+            "description": "The finding's id (`teapot findings show ID`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "new": {
+            "description": "False when the same finding existed already (this report merged).",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "new",
+          "check"
+        ],
+        "type": "object"
+      },
+      "RaceGroup": {
+        "description": "Responses that ended alike.",
+        "properties": {
+          "count": {
+            "description": "How many.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "flows": {
+            "description": "Their flows, in request order.",
+            "items": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "length": {
+            "description": "Their response body length in bytes; null when none came.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "state": {
+            "description": "How the requests ended: `answered`, `outcome-unknown`, `withheld`,\n`stopped`, `refused` or `failed`.",
+            "type": "string"
+          },
+          "status": {
+            "description": "Their status; null when none came.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "success": {
+            "description": "Whether they count as a success (see `--once`).",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "state",
+          "success",
+          "count",
+          "flows"
+        ],
+        "type": "object"
+      },
+      "SessionSource": {
+        "description": "Where a sending command's session came from.",
+        "oneOf": [
+          {
+            "const": "flag",
+            "description": "`--session` on this command (`anon` included).",
+            "type": "string"
+          },
+          {
+            "const": "default",
+            "description": "The project default (`sessions use`, `[sessions] default`).",
+            "type": "string"
+          },
+          {
+            "const": "none",
+            "description": "Neither: the request went without a session.",
+            "type": "string"
+          }
+        ]
+      },
+      "SessionUsed": {
+        "description": "The session a send used and why: in every result of a command that\nsends (`session: { name, source }`). Never a value.",
+        "properties": {
+          "name": {
+            "description": "The session's name, `anon` for `--session anon`; null when the\nrequest went with no session.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "$ref": "#/$defs/SessionSource",
+            "description": "Where the choice came from."
+          }
+        },
+        "required": [
+          "source"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "raced": {
+        "$ref": "#/$defs/FlowRaced"
+      }
+    },
+    "required": [
+      "raced",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Send copies of a request at the same moment and group the answers"
+}

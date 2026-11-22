@@ -826,7 +826,10 @@ pub const TOPICS: &[Topic] = &[
                 "teapot checks list --profile standard",
             ),
             // bn-31fz: flows race --once on a coupon.
-
+            step(
+                "Race a one-time action: 20 copies at the same moment, a finding if more than one succeeds",
+                "teapot flows race 412 --times 20 --once --yes",
+            ),
             // bn-ouj1: flows minimise.
             step(
                 "Find which headers, cookies and parameters a request needs (the upper bound first)",

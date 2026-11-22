@@ -1,0 +1,30 @@
+---
+source: crates/teapot/tests/cli/flows_race.rs
+expression: unport(stdout(&out))
+---
+dry_run            true
+earlier_steps      0
+finding            -
+flow               1
+host               http://127.0.0.1:PORT
+job                -
+macro              -
+method             POST
+once               false
+path               /app/race/safe-coupon/cli-snap/redeem
+relayed_during     0
+release_spread_ns  -
+released           0
+requested          4
+session            name=-, source=none
+state              planned
+state_changing     4
+step               -
+success_class      2xx
+successes          0
+summary            would race 4 requests (4 change state)
+units              4
+units_left         1000
+with               -
+within_ceiling     true
+Note: nothing was sent: the call needs 4 units (4 for the race); 1000 left of the pass ceiling

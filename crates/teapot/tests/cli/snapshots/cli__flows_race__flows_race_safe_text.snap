@@ -1,0 +1,12 @@
+---
+source: crates/teapot/tests/cli/flows_race.rs
+expression: "kept_lines.join(\"\\n\")"
+---
+requested          4
+state              released
+success_class      2xx
+successes          1
+summary            4 requests: 3 x 409, 1 x 200; 1 success
+count status length state success
+1 200 49 answered success
+3 409 41 answered -

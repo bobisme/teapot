@@ -457,7 +457,7 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     // bn-1hcj: fuzz start|status|results|stop.
 
     // bn-31fz: flows race.
-
+    Registry::register::<teapot_api::commands::flows_race::FlowsRace>,
     // bn-ouj1: flows minimise.
     Registry::register::<teapot_api::commands::flows_minimise::FlowsMinimise>,
 ];

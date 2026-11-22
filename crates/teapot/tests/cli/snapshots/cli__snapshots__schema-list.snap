@@ -950,6 +950,14 @@ expression: pretty(&listing)
       "summary": "Export findings as JSON, SARIF or Markdown, with the approval header"
     },
     {
+      "command": "flows race",
+      "destructive": 2,
+      "effect": "mutating",
+      "name": "flows.race",
+      "streaming": false,
+      "summary": "Send copies of a request at the same moment and group the answers"
+    },
+    {
       "command": "flows minimise",
       "destructive": 2,
       "effect": "mutating",

@@ -479,7 +479,10 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
     // bn-1hcj: fuzz start|stop.
 
     // bn-31fz: flows race.
-
+    (
+        "flows.race",
+        "originated traffic in a job: sends copies of one captured request (or a macro step) at once through the session sender, scope and the pass decide, all units are reserved before a connection opens, under the job's budget; stores the flows it sends and may record a finding; changes no pass, scope or policy",
+    ),
     // bn-ouj1: flows minimise.
     (
         "flows.minimise",

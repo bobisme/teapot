@@ -10,5 +10,8 @@ Scan what you browsed
 2. What a standard scan runs: the active and passive checks of that profile
    teapot checks list --profile standard
 
-3. Find which headers, cookies and parameters a request needs (the upper bound first)
+3. Race a one-time action: 20 copies at the same moment, a finding if more than one succeeds
+   teapot flows race 412 --times 20 --once --yes
+
+4. Find which headers, cookies and parameters a request needs (the upper bound first)
    teapot flows minimise 412 --dry-run
