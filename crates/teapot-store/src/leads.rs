@@ -681,6 +681,22 @@ pub fn flows_of(conn: &Connection, lead: i64) -> rusqlite::Result<Vec<FlowId>> {
     rows.filter_map(Result::transpose).collect()
 }
 
+/// The scheme (`http`, `https`) of the lowest-id flow still linked to lead
+/// `lead` that has one, or `None` when no such flow is left. A lead row keeps no
+/// scheme; a promotion reads it from its evidence (bn-2l53).
+///
+/// # Errors
+///
+/// SQLite errors.
+pub fn scheme_of(conn: &Connection, lead: i64) -> rusqlite::Result<Option<String>> {
+    conn.prepare_cached(
+        "SELECT f.scheme FROM lead_flows AS lf JOIN flows AS f ON f.id = lf.flow \
+         WHERE lf.lead = ?1 AND f.scheme IS NOT NULL ORDER BY lf.flow LIMIT 1",
+    )?
+    .query_row([lead], |r| r.get::<_, String>(0))
+    .optional()
+}
+
 /// True when flow `flow` has an open lead (the Flows view marker).
 ///
 /// # Errors

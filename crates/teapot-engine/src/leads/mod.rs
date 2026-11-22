@@ -11,6 +11,593 @@
 //! | `mod.rs` | merge, rank, dismiss, promote | bn-2l53 |
 //! | `cross.rs` | cross-flow rules in the engine | bn-mnn6 |
 //!
+//! # From a `LeadOut` to a stored lead
+//!
+//! A lead rule returns a [`teapot_lua::api::lead::LeadOut`] (title, detail,
+//! point, follow-up) per in-scope flow. [`new_lead`] turns one, with the
+//! endpoint and the rule's id, weight and source, into a
+//! `teapot_store::leads::NewLead`: it redacts the title, the endpoint host
+//! and template, and the detail (wrapped as `{"text": ...}` by
+//! `LeadOut::detail_json`) through the same `clean::Cleaner` the findings
+//! recorder uses, so no lead row holds a credential value. The point is kept
+//! as `<class>:<name>` (its id and its display JSON); the follow-up is a
+//! `teapot ...` line that `t.lead` has already shell-quoted. The store
+//! merges by the lead key (rule, shape key, point id): the same lead on the
+//! same endpoint and point is one row with a higher `seen`, never a
+//! duplicate.
+//!
+//! # Rank, and re-rank
+//!
+//! Each lead's `leads.rank` is `teapot_core::leads::rank` of its weight, how
+//! many endpoints its rule has leads on, and whether its endpoint has been
+//! tested ([`teapot_store::findings::last_tested`]). [`Leads::raise`]
+//! re-ranks the rules it touched (a new endpoint changes the rule's
+//! rarity); [`Leads::rerank`] re-ranks every open lead and is called when
+//! `endpoint_tests` change (a scan, fuzz, race or minimise ends): "scanning
+//! an endpoint lowers its leads".
+//!
+//! # Dismiss and promote
+//!
+//! [`Leads::dismiss`] stores a dismissal in one of the three scopes
+//! (`lead`, `endpoint`, `rule`) and hides the open leads it covers; a
+//! dismissal outlives the lead, so a lead raised again stays hidden, and a
+//! second dismiss of the same scope is a no-op (idempotent).
+//! [`Leads::promote`] turns a lead into a finding: it builds a `lead`-source
+//! finding from the lead (the rule as the check id, the lead's title,
+//! detail, point and flows as evidence) and writes it with the person's
+//! note through `teapot_store::leads::promote`, atomically with marking the
+//! lead `promoted`. The finding merges by its fingerprint, so promoting the
+//! same lead twice is one finding.
+//!
+//! The promoted finding's **source** is `lead`, its **confidence**
+//! [`PROMOTED_CONFIDENCE`] (`tentative`: a person chose to track a hint, not
+//! a proven bug), and its **severity** [`PROMOTED_SEVERITY`] (`info`: a lead
+//! carries a weight, not a severity; the person's note carries the
+//! judgement, and the finding can be re-graded later). The endpoint's scheme
+//! is not kept on a lead row, so it is read from the lead's evidence: the
+//! scheme of its lowest-id linked flow. Only a lead with no flow left falls
+//! back to the port (`http` on 80, `https` otherwise). After the write the
+//! recorder's open counts are
+//! refreshed and an `EngineEvent::FindingRecorded` is published, so the TUI
+//! header stays right.
+//!
+//! # The cap
+//!
+//! At most [`MAX_LEADS`] open leads are kept. Past the cap a *new* distinct
+//! lead is dropped (counted as `capped`); a merge of an existing lead always
+//! applies, so a kept lead never stops gaining `seen`. The store keeps no
+//! lead delete, so the cap is a stop on growth, not an eviction; ranking and
+//! paging keep the list usable below it.
+//!
 //! Owner: bn-2l53. M5, notes/m5-layout.md (bn-2qw2 wrote this list).
 
+use std::collections::{HashMap, HashSet};
+
+use teapot_core::findings::{
+    Confidence, Endpoint, Evidence, EvidenceRole, Finding, FindingSource, PointRef, Severity,
+};
+use teapot_core::flow::FlowId;
+use teapot_lua::api::lead::{LeadOut, LeadPoint};
+use teapot_store::budget::{CaptureHandle, GcError};
+use teapot_store::findings::{self as sfindings, MAX_ENDPOINT_TEXT, MAX_JSON, MAX_TITLE};
+use teapot_store::leads::{self as store, Dismissal, LeadRow, NewLead};
+use time::OffsetDateTime;
+
+use crate::capture::bus::{EngineEvent, EventBus};
+use crate::clock::SharedClock;
+use crate::findings::Recorder;
+use crate::findings::clean::Cleaner;
+
 pub mod cross;
+
+pub use teapot_core::findings::{DismissScope, LeadSource};
+
+/// The most open leads kept (module docs, "The cap").
+pub const MAX_LEADS: usize = 1_000;
+
+/// The confidence of a finding made by promoting a lead: a person chose to
+/// track a hint, not a proven bug.
+pub const PROMOTED_CONFIDENCE: Confidence = Confidence::Tentative;
+
+/// The severity of a finding made by promoting a lead: a lead carries a
+/// weight, not a severity, and the person's note carries the judgement.
+pub const PROMOTED_SEVERITY: Severity = Severity::Info;
+
+/// The most bytes of a lead point name kept in its id and display JSON.
+const MAX_POINT_NAME: usize = 256;
+
+/// What a leads operation refused. No variant holds a value from a flow.
+#[derive(Debug, thiserror::Error)]
+pub enum LeadsError {
+    /// No lead has this id.
+    #[error("no lead {0}")]
+    NotFound(i64),
+    /// Capture is off: the writer is not running.
+    #[error("the store writer is not running")]
+    WriterGone,
+    /// The writer is busy or did not answer in time.
+    #[error("the store writer did not take the lead in time")]
+    WriterBusy,
+    /// The store refused or failed (its message names a field or a SQLite
+    /// condition, never a value).
+    #[error("the lead store failed: {0}")]
+    Store(String),
+}
+
+impl LeadsError {
+    /// A short word for the error, for `reason` fields and logs.
+    #[must_use]
+    pub const fn reason(&self) -> &'static str {
+        match self {
+            Self::NotFound(_) => "not-found",
+            Self::WriterGone => "writer-gone",
+            Self::WriterBusy => "writer-busy",
+            Self::Store(_) => "store",
+        }
+    }
+}
+
+impl From<store::LeadError> for LeadsError {
+    fn from(e: store::LeadError) -> Self {
+        match e {
+            store::LeadError::NotFound(id) => Self::NotFound(id),
+            other => Self::Store(other.to_string()),
+        }
+    }
+}
+
+fn writer_error(e: &GcError) -> LeadsError {
+    match e {
+        GcError::WriterGone => LeadsError::WriterGone,
+        GcError::Busy | GcError::Timeout => LeadsError::WriterBusy,
+        GcError::Blob(_) => LeadsError::Store("the writer failed".to_owned()),
+    }
+}
+
+/// The rule and endpoint a lead comes from: the fixed context [`new_lead`]
+/// needs beside each `LeadOut`.
+#[derive(Debug, Clone, Copy)]
+pub struct LeadOrigin<'a> {
+    /// The endpoint the flow is on.
+    pub endpoint: &'a Endpoint,
+    /// The rule's id (`lead.reflection`, `cross.session-diff`).
+    pub rule: &'a str,
+    /// The rule's weight, 1 to 10.
+    pub weight: u8,
+    /// What raised it (`lua` or `cross`).
+    pub source: LeadSource,
+}
+
+/// One rule's leads raised on one flow (what the passive follower hands the
+/// engine per in-scope flow and rule).
+#[derive(Debug, Clone, Copy)]
+pub struct RaiseInput<'a> {
+    /// The rule and endpoint the leads came from.
+    pub origin: LeadOrigin<'a>,
+    /// The leads the rule returned for this flow.
+    pub leads: &'a [LeadOut],
+    /// The flows the leads were raised on (their evidence).
+    pub flows: &'a [FlowId],
+}
+
+/// What [`Leads::raise`] did.
+#[derive(Debug, Clone, Default)]
+pub struct RaiseOutcome {
+    /// Each lead the store raised or merged, in input order.
+    pub raised: Vec<store::Raised>,
+    /// New distinct leads dropped because the cap ([`MAX_LEADS`]) was full.
+    pub capped: usize,
+}
+
+/// The leads engine. Cheap to share (`Arc<Leads>`); one per engine.
+pub struct Leads {
+    capture: CaptureHandle,
+    clock: SharedClock,
+    bus: EventBus,
+    recorder: std::sync::Arc<Recorder>,
+    cleaner: Cleaner,
+}
+
+impl std::fmt::Debug for Leads {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Leads").finish_non_exhaustive()
+    }
+}
+
+/// The point a lead stores: its id and display JSON are `<class>:<name>`,
+/// redacted (a name is not a credential, but it may echo a page).
+fn lead_point(cleaner: &Cleaner, p: &LeadPoint) -> PointRef {
+    let (name, _) = cleaner.text(&p.name, MAX_POINT_NAME);
+    PointRef {
+        id: format!("{}:{name}", p.class.as_str()),
+        point: serde_json::json!({ "class": p.class.as_str(), "name": name }),
+    }
+}
+
+/// Turns one `LeadOut` from `origin` into a stored lead, redacted (module
+/// docs, "From a `LeadOut` to a stored lead").
+///
+/// `flows` are the flows the lead was raised on (its evidence and the Flows
+/// view marker); `at` is the engine clock's time.
+#[must_use]
+pub fn new_lead(
+    cleaner: &Cleaner,
+    origin: &LeadOrigin<'_>,
+    out: &LeadOut,
+    flows: Vec<FlowId>,
+    at: OffsetDateTime,
+) -> NewLead {
+    let endpoint = origin.endpoint;
+    let (title, _) = cleaner.text(&out.title, MAX_TITLE);
+    let title = title.replace(['\n', '\r'], " ");
+    let title = if title.trim().is_empty() {
+        origin.rule.to_owned()
+    } else {
+        title
+    };
+    let (host, _) = cleaner.text(&endpoint.host, MAX_ENDPOINT_TEXT);
+    let (template, _) = cleaner.text(&endpoint.template, MAX_ENDPOINT_TEXT);
+    let (detail, _) = cleaner.object(&out.detail_json(), MAX_JSON);
+    NewLead {
+        rule: origin.rule.to_owned(),
+        shape_key: endpoint.shape_key.clone(),
+        host,
+        port: endpoint.port,
+        method: endpoint.method.clone(),
+        template,
+        point: out.point.as_ref().map(|p| lead_point(cleaner, p)),
+        title,
+        detail,
+        weight: origin.weight,
+        follow_up: out.follow_up.clone(),
+        source: origin.source,
+        flows,
+        at,
+    }
+}
+
+/// Open leads, past which a new distinct lead is dropped.
+fn open_lead_count(conn: &teapot_store::annotate::Connection) -> Result<usize, store::LeadError> {
+    let n: i64 = conn.query_row("SELECT count(*) FROM leads WHERE state = 'open'", [], |r| {
+        r.get(0)
+    })?;
+    Ok(usize::try_from(n).unwrap_or(usize::MAX))
+}
+
+/// Re-ranks `leads` (all of them, or all of one rule), reading how recently
+/// each endpoint was tested and counting each rule's endpoints among these
+/// rows. Returns how many ranks were written.
+fn rerank_leads(
+    conn: &mut teapot_store::annotate::Connection,
+    leads: &[LeadRow],
+) -> Result<usize, store::LeadError> {
+    if leads.is_empty() {
+        return Ok(0);
+    }
+    let mut endpoints: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for l in leads {
+        endpoints
+            .entry(l.rule.as_str())
+            .or_default()
+            .insert(l.shape_key.as_str());
+    }
+    let mut tested: HashMap<&str, bool> = HashMap::new();
+    let mut ranks: Vec<(i64, f64)> = Vec::with_capacity(leads.len());
+    for l in leads {
+        let is_tested = if let Some(&t) = tested.get(l.shape_key.as_str()) {
+            t
+        } else {
+            let t = sfindings::last_tested(conn, &l.shape_key, &[])?.is_some();
+            tested.insert(l.shape_key.as_str(), t);
+            t
+        };
+        let n = u64::try_from(endpoints[l.rule.as_str()].len()).unwrap_or(u64::MAX);
+        ranks.push((l.id, teapot_core::leads::rank(l.weight, n, is_tested)));
+    }
+    store::set_ranks(conn, &ranks)
+}
+
+/// Every open lead, newest-ranked first, up to [`MAX_LEADS`].
+fn open_leads(conn: &teapot_store::annotate::Connection) -> Result<Vec<LeadRow>, store::LeadError> {
+    Ok(store::list(
+        conn,
+        &store::LeadQuery {
+            states: &[teapot_core::findings::LeadState::Open],
+            limit: MAX_LEADS,
+            ..store::LeadQuery::default()
+        },
+    )?)
+}
+
+impl Leads {
+    /// A leads engine writing through `capture`, stamping rows with `clock`,
+    /// announcing on `bus`, and refreshing `recorder`'s counts on a promote.
+    #[must_use]
+    pub fn new(
+        capture: CaptureHandle,
+        clock: SharedClock,
+        bus: EventBus,
+        recorder: std::sync::Arc<Recorder>,
+    ) -> Self {
+        Self {
+            capture,
+            clock,
+            bus,
+            recorder,
+            cleaner: Cleaner::standard(),
+        }
+    }
+
+    /// Raises the leads of one rule on one flow (module docs): builds the
+    /// rows, merges each by its key, applies the cap, and re-ranks the rule.
+    ///
+    /// # Errors
+    ///
+    /// [`LeadsError`]; nothing is written on an error.
+    pub fn raise(&self, input: &RaiseInput<'_>) -> Result<RaiseOutcome, LeadsError> {
+        if input.leads.is_empty() {
+            return Ok(RaiseOutcome::default());
+        }
+        let at = self.clock.now_utc();
+        let flows = input.flows.to_vec();
+        let news: Vec<NewLead> = input
+            .leads
+            .iter()
+            .map(|o| new_lead(&self.cleaner, &input.origin, o, flows.clone(), at))
+            .collect();
+        let rule = input.origin.rule.to_owned();
+        let outcome = self
+            .capture
+            .run_on_writer(
+                move |conn, _, _, _| -> Result<RaiseOutcome, store::LeadError> {
+                    let mut open = open_lead_count(conn)?;
+                    let mut out = RaiseOutcome::default();
+                    for nl in &news {
+                        let exists = store::get_by_key(conn, &nl.key())?.is_some();
+                        if !exists && open >= MAX_LEADS {
+                            out.capped += 1;
+                            continue;
+                        }
+                        let raised = store::raise(conn, nl)?;
+                        if raised.new {
+                            open += 1;
+                        }
+                        out.raised.push(raised);
+                    }
+                    // The rule's rarity changed if a new endpoint appeared;
+                    // re-rank every open lead of the rule.
+                    let rule_leads = store::list(
+                        conn,
+                        &store::LeadQuery {
+                            states: &[teapot_core::findings::LeadState::Open],
+                            rule: Some(&rule),
+                            limit: MAX_LEADS,
+                            ..store::LeadQuery::default()
+                        },
+                    )?;
+                    rerank_leads(conn, &rule_leads)?;
+                    Ok(out)
+                },
+            )
+            .map_err(|e| writer_error(&e))??;
+        tracing::debug!(
+            rule = %input.origin.rule,
+            raised = outcome.raised.len(),
+            capped = outcome.capped,
+            "leads raised"
+        );
+        Ok(outcome)
+    }
+
+    /// Re-ranks every open lead. Call it when `endpoint_tests` change (a
+    /// scan, fuzz, race or minimise ends), so a tested endpoint's leads
+    /// fall. Returns how many ranks were written.
+    ///
+    /// # Errors
+    ///
+    /// [`LeadsError`].
+    pub fn rerank(&self) -> Result<usize, LeadsError> {
+        let n = self
+            .capture
+            .run_on_writer(move |conn, _, _, _| -> Result<usize, store::LeadError> {
+                let leads = open_leads(conn)?;
+                rerank_leads(conn, &leads)
+            })
+            .map_err(|e| writer_error(&e))??;
+        Ok(n)
+    }
+
+    /// Dismisses lead `id` in `scope` with `reason`, hiding the open leads
+    /// the dismissal covers. Idempotent: a second dismiss of the same scope
+    /// hides nothing new.
+    ///
+    /// # Errors
+    ///
+    /// [`LeadsError::NotFound`] when there is no such lead; other
+    /// [`LeadsError`].
+    pub fn dismiss(
+        &self,
+        id: i64,
+        scope: DismissScope,
+        reason: impl Into<String>,
+    ) -> Result<store::Dismissed, LeadsError> {
+        let at = self.clock.now_utc();
+        let reason = reason.into();
+        let done = self
+            .capture
+            .run_on_writer(
+                move |conn, _, _, _| -> Result<store::Dismissed, store::LeadError> {
+                    let lead = store::get(conn, id)?.ok_or(store::LeadError::NotFound(id))?;
+                    let dismissal = Dismissal::of_lead(&lead, scope, reason, at);
+                    store::dismiss(conn, &dismissal)
+                },
+            )
+            .map_err(|e| writer_error(&e))??;
+        Ok(done)
+    }
+
+    /// Promotes lead `id` to a finding with `note` (module docs). The
+    /// finding merges by its fingerprint, so promoting twice is one finding.
+    ///
+    /// # Errors
+    ///
+    /// [`LeadsError::NotFound`] when there is no such lead; other
+    /// [`LeadsError`].
+    pub fn promote(&self, id: i64, note: Option<&str>) -> Result<store::Promoted, LeadsError> {
+        let at = self.clock.now_utc();
+        let note = note.map(ToOwned::to_owned);
+        let promoted = self
+            .capture
+            .run_on_writer(
+                move |conn, _, _, _| -> Result<store::Promoted, store::LeadError> {
+                    let lead = store::get(conn, id)?.ok_or(store::LeadError::NotFound(id))?;
+                    let flows = store::flows_of(conn, id)?;
+                    let scheme = store::scheme_of(conn, id)?;
+                    let finding = finding_of_lead(&lead, &flows, scheme);
+                    let report = sfindings::Report {
+                        finding: &finding,
+                        job: None,
+                        at,
+                    };
+                    store::promote(conn, id, &report, note.as_deref())
+                },
+            )
+            .map_err(|e| writer_error(&e))??;
+        // The finding was written outside the recorder, so refresh its open
+        // counts and tell the header (non-fatal if the writer is gone now).
+        let counts = self
+            .recorder
+            .refresh_counts()
+            .unwrap_or_else(|_| self.recorder.counts());
+        self.bus.publish_engine(EngineEvent::FindingRecorded {
+            id: promoted.finding.id,
+            new: promoted.finding.new,
+            severity: PROMOTED_SEVERITY,
+            counts,
+        });
+        tracing::debug!(
+            lead = id,
+            finding = promoted.finding.id,
+            new = promoted.finding.new,
+            "lead promoted"
+        );
+        Ok(promoted)
+    }
+
+    /// Lead `id`, if there is one (reads on the writer).
+    ///
+    /// # Errors
+    ///
+    /// [`LeadsError`].
+    pub fn get(&self, id: i64) -> Result<Option<LeadRow>, LeadsError> {
+        self.capture
+            .run_on_writer(move |conn, _, _, _| store::get(conn, id))
+            .map_err(|e| writer_error(&e))?
+            .map_err(|e| LeadsError::Store(e.to_string()))
+    }
+
+    /// The leads `query` selects, ranked (reads on the writer).
+    ///
+    /// # Errors
+    ///
+    /// [`LeadsError`].
+    pub fn list(&self, query: store::LeadQuery<'_>) -> Result<Vec<LeadRow>, LeadsError> {
+        let owned = OwnedQuery::from(&query);
+        self.capture
+            .run_on_writer(move |conn, _, _, _| store::list(conn, &owned.as_query()))
+            .map_err(|e| writer_error(&e))?
+            .map_err(|e| LeadsError::Store(e.to_string()))
+    }
+}
+
+/// An owned copy of a [`store::LeadQuery`], so a read can move into the
+/// writer job (the borrowed form cannot cross the closure boundary).
+struct OwnedQuery {
+    states: Vec<teapot_core::findings::LeadState>,
+    rule: Option<String>,
+    host: Option<String>,
+    shape_key: Option<String>,
+    after: Option<store::LeadCursor>,
+    limit: usize,
+}
+
+impl From<&store::LeadQuery<'_>> for OwnedQuery {
+    fn from(q: &store::LeadQuery<'_>) -> Self {
+        Self {
+            states: q.states.to_vec(),
+            rule: q.rule.map(ToOwned::to_owned),
+            host: q.host.map(ToOwned::to_owned),
+            shape_key: q.shape_key.map(ToOwned::to_owned),
+            after: q.after,
+            limit: q.limit,
+        }
+    }
+}
+
+impl OwnedQuery {
+    fn as_query(&self) -> store::LeadQuery<'_> {
+        store::LeadQuery {
+            states: &self.states,
+            rule: self.rule.as_deref(),
+            host: self.host.as_deref(),
+            shape_key: self.shape_key.as_deref(),
+            after: self.after,
+            limit: self.limit,
+        }
+    }
+}
+
+/// The finding a promotion writes: a `lead`-source finding from `lead`, with
+/// `flows` as its evidence (module docs, "Dismiss and promote"). The lead's
+/// text is already redacted; this only re-shapes it.
+///
+/// `scheme` is the scheme of the lead's lowest-id linked flow
+/// (`teapot_store::leads::scheme_of`). Only when the lead has no flow left
+/// is it guessed from the port ([`fallback_scheme`]).
+fn finding_of_lead(lead: &LeadRow, flows: &[FlowId], scheme: Option<String>) -> Finding {
+    let description = lead
+        .detail
+        .get("text")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let scheme = scheme.unwrap_or_else(|| fallback_scheme(lead.port).to_owned());
+    let endpoint = Endpoint {
+        shape_key: lead.shape_key.clone(),
+        scheme,
+        host: lead.host.clone(),
+        port: lead.port,
+        method: lead.method.clone(),
+        template: lead.template.clone(),
+    };
+    let evidence = flows
+        .iter()
+        .map(|&flow| Evidence {
+            flow: Some(flow),
+            role: EvidenceRole::Evidence,
+            note: serde_json::json!({ "from_lead": lead.id }),
+        })
+        .collect();
+    let group_key = crate::findings::group_key(&lead.rule, lead.point.as_ref());
+    Finding {
+        check_id: lead.rule.clone(),
+        severity: PROMOTED_SEVERITY,
+        confidence: PROMOTED_CONFIDENCE,
+        source: FindingSource::Lead,
+        endpoint,
+        point: lead.point.clone(),
+        title: lead.title.clone(),
+        description,
+        remediation: String::new(),
+        detail: lead.detail.clone(),
+        group_key: Some(group_key),
+        session: None,
+        evidence,
+    }
+}
+
+/// The scheme of a promoted lead that has no flow left to read it from:
+/// `http` on port 80, `https` on any other. A guess, used only then.
+const fn fallback_scheme(port: u16) -> &'static str {
+    if port == 80 { "http" } else { "https" }
+}
