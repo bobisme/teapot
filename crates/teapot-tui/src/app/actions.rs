@@ -820,7 +820,9 @@ pub const ACTIONS: &[ActionDef] = &[
         .hint("open")
         .help(
             "Sessions: show or hide the details; on an evidence flow, open it in Flows. \
-             Matrix: diff the cell's reference and candidate flows. Macros: show the steps",
+             Matrix: diff the cell's reference and candidate flows. Macros: show the steps. \
+             The diff shows the two captured flows as stored, including their Cookie and \
+             Authorization headers",
         ),
     ActionDef::ui("sessions-view.check", crate::views::sessions::check)
         .keys(&[(SESSIONS, "c")])

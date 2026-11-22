@@ -95,7 +95,8 @@ pub struct AuthzMatrixArgs {
     #[serde(default)]
     pub filter: Vec<String>,
     /// The session columns, comma-separated (`alice,bob,anon`); at most 8.
-    /// Default: every session that has a result (`anon` last; the first 8).
+    /// Default: the shown rows' reference sessions first, then every session
+    /// that has a result (`anon` last; the first 8).
     #[serde(default)]
     pub sessions: Option<String>,
     /// Only the surprising rows.
@@ -219,8 +220,8 @@ pub struct AuthzMatrix {
     /// The column headers of the text grid, one per session (abbreviated to
     /// fit; escaped).
     pub abbreviations: Vec<String>,
-    /// Sessions with results that are not columns (past 8 without
-    /// `--sessions`).
+    /// Sessions with results, or reference sessions, that are not columns
+    /// (past 8 without `--sessions`).
     pub sessions_not_shown: u64,
     /// The filter terms, as given.
     pub filter: Vec<String>,

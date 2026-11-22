@@ -1001,7 +1001,7 @@ fn sitemap_node_to_flows_to_the_matrix_diff_and_a_compare_job_in_one_session() {
         Some((shape(ORDERS), "bob".to_owned()))
     );
     let words = flat(&r.sim.screen(LARGE.0, LARGE.1));
-    assert!(words.contains("Enter: diff flows 57 and 59"), "{words}");
+    assert!(words.contains("Enter: diff #57 and #59"), "{words}");
     r.key(KeyCode::Enter);
     assert_eq!(r.top(), Some("diff"));
     let diffs = r.engine.calls("flows.diff");

@@ -1,5 +1,5 @@
  teapot  proxy offline  intercept -
- Flows │ Sitemap │ Sessions │ Scripts
+ Flows │ Scripts │ Sitemap │ Sessions
              # Host       Path               St│ Request   Response   Timing   N
              1 app.test   /p/1              200│#4 GET ?://app.test/p/4 → 200
              4 app.test   /p/4              200│Not loaded: flows.list only

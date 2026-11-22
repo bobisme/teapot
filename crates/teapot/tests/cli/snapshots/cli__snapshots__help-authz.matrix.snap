@@ -14,7 +14,8 @@ Options:
       --after <CURSOR>       Start after this row: the `next_cursor` of the page before.
   -n, --limit <LIMIT>        Most shape rows, 1 to 1000. [default: 50]
       --sessions <SESSIONS>  The session columns, comma-separated (`alice,bob,anon`); at most 8.
-                             Default: every session that has a result (`anon` last; the first 8).
+                             Default: the shown rows' reference sessions first, then every session
+                             that has a result (`anon` last; the first 8).
       --surprising           Only the surprising rows.
   -h, --help                 Print help
 

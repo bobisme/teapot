@@ -40,14 +40,16 @@ pub enum View {
 impl View {
     /// Every view that has a tab, in tab order.
     pub const ALL: &'static [Self] = &[
+        // The tab order is the order of the view keys (bn-shc9): Flows 1,
+        // Scripts 2, Sitemap 3, Sessions 4, so the bar read left to right
+        // is the number row. A new view takes the next key and the next
+        // place.
         Self::Flows,
-        // M4 (notes/m4-layout.md): the tab order is Flows, Sitemap, Sessions,
-        // Scripts; each bone adds its line under its own slot.
+        Self::Scripts,
         // bn-1ygk: Sitemap.
         Self::Sitemap,
         // bn-1upj: Sessions.
         Self::Sessions,
-        Self::Scripts,
     ];
 
     /// The tab's text.

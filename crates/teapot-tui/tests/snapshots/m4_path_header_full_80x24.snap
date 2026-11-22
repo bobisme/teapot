@@ -1,5 +1,5 @@
  teapot shop  proxy :8080  session: alice (paused)  rec: checkout
- Flows │ Sitemap │ Sessions │ Scripts
+ Flows │ Scripts │ Sitemap │ Sessions
              # Host       Path               St│ Request   Response   Timing   N
             50 shop.test  /                 200│#64 GET https://shop.test/api/pr
             51 shop.test  /login            200│GET /api/profile HTTP/1.1

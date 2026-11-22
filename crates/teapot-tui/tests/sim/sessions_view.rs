@@ -307,7 +307,7 @@ fn cell(
     json!({"session": session, "state": state,
         "class": if matches!(state, "reference" | "untested") { Value::Null } else { json!(state) },
         "mark": mark, "reason": reason, "status": status, "length": status.map(|_| 131),
-        "similarity": null, "at": status.map(|_| "2026-11-21T10:00:00Z"), "job": 7, "flow": 41,
+        "similarity": null, "at": status.map(|_| "2026-11-21T10:00:00.526288338Z"), "job": 7, "flow": 41,
         "candidate": candidate, "references": refs, "evidence": evidence, "diff": diff,
         "surprising": surprise.is_some(), "surprise": surprise,
         // Never drawn.
@@ -544,11 +544,37 @@ fn the_matrix_from_a_fixture_marks_the_surprising_cell_at_both_sizes() {
     let words = flat(&sim.screen(LARGE.0, LARGE.1));
     assert!(words.contains("bob on GET /api/orders/{id}"), "{words}");
     assert!(words.contains("SURPRISING, seen only as alice"), "{words}");
+    // What Enter diffs first, then the facts; the time to the second.
     assert!(
-        words.contains("status 200 · 131 bytes · at 2026-11-21T10:00:00Z"),
+        words
+            .contains("Enter: diff #57 and #59 · status 200 · 131 bytes · at 2026-11-21T10:00:00Z"),
         "{words}"
     );
-    assert!(words.contains("Enter: diff flows 57 and 59"), "{words}");
+    assert!(!words.contains(".526288338"), "{words}");
+}
+
+#[test]
+fn at_80_columns_the_cell_line_names_the_two_flows_enter_diffs() {
+    // bn-2uew: the full timestamp pushed "Enter: diff flows 57 and 59" off
+    // the 80-column line, so the flows were only learnt by pressing Enter.
+    let fake = Fake::default();
+    shop(&fake);
+    let (mut sim, _feed) = opened(&fake);
+    to_matrix(&mut sim);
+    key(&mut sim, KeyCode::Right);
+    let screen = sim.screen(SMALL.0, SMALL.1);
+    let (_, y) = screen
+        .find("Enter: diff #57 and #59")
+        .unwrap_or_else(|| panic!("{}", screen.text()));
+    assert!(
+        screen
+            .row(y)
+            .starts_with("Enter: diff #57 and #59 · status 200"),
+        "{}",
+        screen.row(y)
+    );
+    assert_snapshot("sessions_matrix_cell_80x24", &screen);
+    assert_snapshot("sessions_matrix_cell_160x48", &sim.screen(LARGE.0, LARGE.1));
 }
 
 #[test]
@@ -1267,10 +1293,25 @@ fn the_view_keys_collide_with_nothing_and_help_lists_them_and_the_cli_only_compa
     for needle in [
         "Make the selected session the project default",
         "diff the cell's reference and candidate",
+        // bn-2uew: the diff is the stored flows, credentials included (the
+        // sentence wraps in the box; its whole text is checked below).
+        "Authorization",
         "--methods all",
         "CLI only",
         "Show only the surprising rows",
     ] {
         assert!(text.contains(needle), "{needle}: {text}");
     }
+    let enter = ACTIONS
+        .iter()
+        .find(|a| a.id == "sessions-view.enter")
+        .expect("the Enter action");
+    assert!(
+        enter.help.contains(
+            "The diff shows the two captured flows as stored, including their Cookie and \
+             Authorization headers"
+        ),
+        "{}",
+        enter.help
+    );
 }

@@ -145,7 +145,12 @@ fn cell_lines(row: &MatrixRow, cell: &MatrixCell) -> [String; 2] {
     if let Some(surprise) = cell.surprise {
         let _ = write!(first, " · SURPRISING, {}", surprise_words(surprise, row));
     }
-    let mut second = Vec::new();
+    // What Enter does comes first (bn-2uew): at 80 columns the rest of the
+    // line is cut, and the two flows must still be read.
+    let mut second = vec![match (cell.references.first(), cell.candidate) {
+        (Some(r), Some(c)) => format!("Enter: diff #{r} and #{c}"),
+        _ => "no diff (Enter says why)".to_owned(),
+    }];
     if let Some(status) = cell.status {
         second.push(format!("status {status}"));
     }
@@ -153,18 +158,25 @@ fn cell_lines(row: &MatrixRow, cell: &MatrixCell) -> [String; 2] {
         second.push(plural(length, "byte", "bytes"));
     }
     if let Some(at) = &cell.at {
-        second.push(format!("at {at}"));
+        second.push(format!("at {}", to_the_second(at)));
     }
     second.push(match &row.seen_in {
         None => "seen in: unknown".to_owned(),
         Some(s) if s.is_empty() => "seen in: no session".to_owned(),
         Some(s) => format!("seen in: {}", s.join(", ")),
     });
-    match (cell.references.first(), cell.candidate) {
-        (Some(r), Some(c)) => second.push(format!("Enter: diff flows {r} and {c}")),
-        _ => second.push("no diff (Enter says why)".to_owned()),
-    }
     [first, second.join(" · ")]
+}
+
+/// An RFC 3339 time to the second, in UTC (`2026-11-22T02:33:33Z`), as the
+/// other views show times; anything that does not parse is shown as given.
+fn to_the_second(at: &str) -> String {
+    use time::format_description::well_known::Rfc3339;
+    time::OffsetDateTime::parse(at, &Rfc3339)
+        .ok()
+        .and_then(|t| t.to_offset(time::UtcOffset::UTC).replace_nanosecond(0).ok())
+        .and_then(|t| t.format(&Rfc3339).ok())
+        .unwrap_or_else(|| at.to_owned())
 }
 
 /// The role of a cell's state; the mark carries the meaning, this only

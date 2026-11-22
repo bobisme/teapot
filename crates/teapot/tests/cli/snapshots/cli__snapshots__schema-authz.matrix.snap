@@ -33,7 +33,7 @@ expression: pretty(schema)
           },
           "sessions": {
             "default": null,
-            "description": "The session columns, comma-separated (`alice,bob,anon`); at most 8.\nDefault: every session that has a result (`anon` last; the first 8).",
+            "description": "The session columns, comma-separated (`alice,bob,anon`); at most 8.\nDefault: the shown rows' reference sessions first, then every session\nthat has a result (`anon` last; the first 8).",
             "type": [
               "string",
               "null"
@@ -271,7 +271,7 @@ expression: pretty(schema)
             "type": "array"
           },
           "sessions_not_shown": {
-            "description": "Sessions with results that are not columns (past 8 without\n`--sessions`).",
+            "description": "Sessions with results, or reference sessions, that are not columns\n(past 8 without `--sessions`).",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
