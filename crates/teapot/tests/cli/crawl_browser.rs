@@ -21,6 +21,14 @@
 //! profile is left after the job, after `crawl stop` and after a budget
 //! end.
 //!
+//! bn-3pp4, a session that authenticates with a header: `--dry-run` says
+//! how the session authenticates in each mode and a browser crawl as a
+//! session with nothing for the seeds is refused (fast, fake browser); the
+//! ignored tests crawl the testbed's bearer area as a header session (the
+//! token reaches the area and no other listener, is in no process argument
+//! or environment of the browser, no output, no job row and no file but the
+//! store) and stop at the first `401` to the header.
+//!
 //! Every wait has a hang guard of 30 s or more; nothing asserts a wall-clock
 //! duration; everything is on `127.0.0.1`.
 
@@ -825,6 +833,473 @@ fn real_chromium_is_ended_by_crawl_stop_and_by_a_time_budget() {
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(gone(pid), "browser {pid} left after teapot stop");
+    assert!(w.profiles().is_empty(), "{:?}", w.profiles());
+    drop(testbed);
+}
+
+// ---- bn-3pp4: a session that authenticates with a header ------------------------------
+
+/// The planted bearer token: every assertion below says where it must not
+/// be.
+const BEARER_MARKER: &str = "MARKER-3pp4-bearer-6d0b";
+
+/// Creates session `name` with `Authorization: VALUE` (from a file) and
+/// `origins`.
+fn header_session(w: &World, name: &str, value: &str, origins: &[String]) {
+    let file = format!("{name}.header");
+    fs::write(w.root().join(&file), format!("{value}\n")).expect("header file");
+    let header = format!("Authorization: @{file}");
+    let mut args = vec!["sessions", "create", name, "--header", header.as_str()];
+    for origin in origins {
+        args.extend(["--origin", origin.as_str()]);
+    }
+    let (exit, value) = w.json(&args);
+    assert_eq!(exit, 0, "{value:#}");
+}
+
+/// Every file under `root` (any depth) whose bytes hold `marker`, except
+/// those `skip` names.
+fn files_holding(root: &Path, marker: &str, skip: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                dirs.push(path);
+            } else if kind.is_file()
+                && !skip(&path)
+                && fs::read(&path)
+                    .is_ok_and(|b| b.windows(marker.len()).any(|w| w == marker.as_bytes()))
+            {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+/// The store (it holds the session's value and the flows as written, plan
+/// 6.6) and the test's own input files.
+fn store_or_input(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    name.starts_with("project.db") || name.ends_with(".header")
+}
+
+/// The processes of `pid`'s process group (the browser and its children).
+fn process_group(pid: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(n) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = fs::read_to_string(format!("/proc/{n}/stat")) else {
+            continue;
+        };
+        // Fields after the command's closing parenthesis: state, ppid, pgrp.
+        let pgrp = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().nth(2))
+            .and_then(|p| p.parse::<u32>().ok());
+        if n == pid || pgrp == Some(pid) {
+            out.push(n);
+        }
+    }
+    out
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one engine: the dry run in both modes, then the refusals, then where the token is not"
+)]
+fn dry_run_says_how_a_header_session_authenticates_and_one_that_cannot_is_refused() {
+    let peer = Peer::start(nothing);
+    let w = World::new(&[peer.addr.port()], true, None);
+    let origin = format!("http://{}", peer.addr);
+    let value = format!("Bearer {BEARER_MARKER}");
+    header_session(&w, "bearer", &value, std::slice::from_ref(&origin));
+    let url = format!("{origin}/app/bearer");
+    let browser = [
+        "crawl",
+        "start",
+        url.as_str(),
+        "--mode",
+        "browser",
+        "--session",
+        "bearer",
+        "--dry-run",
+    ];
+    let (exit, planned) = w.json(&browser);
+    assert_eq!(exit, 0, "{planned:#}");
+    let auth = &planned["crawl"]["auth"];
+    assert_eq!(auth["using"], "header", "{auth:#}");
+    assert_eq!(auth["headers"], serde_json::json!(["Authorization"]));
+    assert_eq!(auth["origins"], serde_json::json!([origin]));
+    assert_eq!(auth["header_seeds"], 1);
+    assert_eq!(auth["cookies"], 0);
+    let how = auth["how"].as_str().expect("how");
+    assert!(how.contains("proxy listener adds Authorization"), "{how}");
+    assert!(how.contains("never holds the value"), "{how}");
+    assert!(
+        planned["advice"].as_array().is_some_and(|a| a
+            .iter()
+            .any(|x| x["type"] == "session-auth" && x["message"] == how)),
+        "{planned:#}"
+    );
+    // The text says it too.
+    let text = w.run(&browser);
+    assert_eq!(code(&text), 0, "{}", stderr(&text));
+    assert!(
+        stdout(&text).contains("proxy listener adds Authorization"),
+        "{}",
+        stdout(&text)
+    );
+    // In HTTP mode the session sender applies it.
+    let (exit, http) = w.json(&[
+        "crawl",
+        "start",
+        &url,
+        "--mode",
+        "http",
+        "--session",
+        "bearer",
+        "--dry-run",
+    ]);
+    assert_eq!(exit, 0, "{http:#}");
+    let how_http = http["crawl"]["auth"]["how"].as_str().expect("how");
+    assert!(how_http.contains("session sender"), "{how_http}");
+    // A session whose header goes only to the seed's host over https has
+    // nothing for an http seed: refused before anything, dry run or not.
+    header_session(&w, "tls-only", &value, &[format!("https://{}", peer.addr)]);
+    for dry in [true, false] {
+        let mut args = vec![
+            "crawl",
+            "start",
+            url.as_str(),
+            "--mode",
+            "browser",
+            "--session",
+            "tls-only",
+        ];
+        if dry {
+            args.push("--dry-run");
+        }
+        let (exit, refused) = w.json(&args);
+        assert_eq!(exit, 1, "{refused:#}");
+        assert_eq!(
+            refused["error"]["reason"], "session-no-credential",
+            "{refused:#}"
+        );
+        assert!(
+            refused["error"]["fix"]
+                .as_str()
+                .is_some_and(|f| f.starts_with("teapot sessions show tls-only")),
+            "{refused:#}"
+        );
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("would not be authenticated")),
+            "{refused:#}"
+        );
+        assert!(!refused.to_string().contains(BEARER_MARKER));
+    }
+    // An unknown session says so, as before.
+    let (exit, unknown) = w.json(&[
+        "crawl",
+        "start",
+        &url,
+        "--mode",
+        "browser",
+        "--session",
+        "nobody",
+        "--dry-run",
+    ]);
+    assert_eq!(exit, 1, "{unknown:#}");
+    assert_eq!(unknown["error"]["reason"], "no-such-session");
+    assert!(w.fake_pids().is_empty(), "nothing was launched");
+    assert!(w.profiles().is_empty(), "no profile was made");
+    assert_eq!(peer.connections(), 0, "nothing was sent");
+    for out in [&planned, &http] {
+        assert!(!out.to_string().contains(BEARER_MARKER), "{out:#}");
+    }
+    assert!(!stdout(&text).contains(BEARER_MARKER) && !stderr(&text).contains(BEARER_MARKER));
+    let leaked = files_holding(w.root(), BEARER_MARKER, &store_or_input);
+    assert!(leaked.is_empty(), "the token is in {leaked:?}");
+}
+
+#[test]
+#[ignore = "needs Playwright's Chromium; run with --ignored"]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one crawl as a header session: every place the token may and may not be, in order"
+)]
+fn real_chromium_crawls_the_bearer_area_as_a_header_session_and_no_other_origin_gets_the_token() {
+    use teapot_testbed::endpoints::app::{bearer, state};
+    let _serial = TESTBED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let before: Vec<(&str, u64)> = ["bearer_ok", "bearer_refused"]
+        .into_iter()
+        .map(|n| (n, state::counter(n)))
+        .collect();
+    let moved = |name: &str| {
+        state::counter(name)
+            - before
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map_or(0, |(_, v)| *v)
+    };
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let at = testbed.http_addr();
+    // Three other listeners the page loads from: a third party in scope and
+    // on the pass (another origin: another port); the same address the
+    // session names only over https (the page asks it over http); and a
+    // name the scope does not hold, on no pass port.
+    let third = Peer::start(nothing);
+    let downgraded = Peer::start(nothing);
+    let off = Peer::start(nothing);
+    let off_base = format!("http://localhost:{}", off.addr.port());
+    bearer::set_token(Some(BEARER_MARKER)).expect("token");
+    bearer::set_others(&[
+        &format!("http://{}", third.addr),
+        &format!("http://{}", downgraded.addr),
+        &off_base,
+    ])
+    .expect("others");
+    let w = World::new(
+        &[at.port(), third.addr.port(), downgraded.addr.port()],
+        false,
+        Some(playwright()),
+    );
+    header_session(
+        &w,
+        "bearer",
+        &format!("Bearer {BEARER_MARKER}"),
+        &[
+            format!("http://{at}"),
+            format!("https://{}", downgraded.addr),
+        ],
+    );
+    let url = format!("http://{at}/app/bearer");
+    let (exit, started) = w.json(&[
+        "crawl",
+        "start",
+        &url,
+        "--mode",
+        "browser",
+        "--session",
+        "bearer",
+        "--max-time",
+        "600",
+    ]);
+    assert_eq!(exit, 0, "{started:#}");
+    assert_eq!(started["crawl"]["auth"]["using"], "header", "{started:#}");
+    let job = started["crawl"]["job"].as_u64().expect("job");
+    // The browser never holds the token: not in any argument or the
+    // environment of any process of its group.
+    let pid = w.until_browser(job);
+    let mut read = 0;
+    for p in process_group(pid) {
+        for what in ["cmdline", "environ"] {
+            if let Ok(bytes) = fs::read(format!("/proc/{p}/{what}")) {
+                read += 1;
+                assert!(
+                    !bytes
+                        .windows(BEARER_MARKER.len())
+                        .any(|w| w == BEARER_MARKER.as_bytes()),
+                    "the token is in process {p}'s {what}"
+                );
+            }
+        }
+    }
+    assert!(read >= 2, "the browser's own process was read");
+    let status = w.until_ended(job);
+    bearer::set_token(None).expect("default");
+    bearer::set_others(&[]).expect("clear");
+    let crawl = &status["crawl"];
+    eprintln!("{}", serde_json::to_string_pretty(crawl).expect("json"));
+    assert_eq!(crawl["state"], "completed", "{crawl:#}");
+    // (1) The area that takes only the bearer token was crawled with it:
+    // the page, both API calls (the page's own header replaced), both
+    // linked pages; not one request reached it without the token.
+    let ok = moved("bearer_ok");
+    assert!(ok >= 5, "bearer_ok moved {ok}");
+    assert_eq!(
+        moved("bearer_refused"),
+        0,
+        "a request reached the area without the token"
+    );
+    let headers = &crawl["browser"]["session_headers"];
+    assert_eq!(
+        headers["names"],
+        serde_json::json!(["Authorization"]),
+        "{headers:#}"
+    );
+    assert!(
+        headers["applied"].as_u64().unwrap_or(0) >= ok,
+        "{headers:#}"
+    );
+    assert!(
+        headers["replaced"].as_u64().unwrap_or(0) >= 1,
+        "{headers:#}"
+    );
+    assert!(
+        headers["withheld"].as_u64().unwrap_or(0) >= 2,
+        "{headers:#}"
+    );
+    assert!(headers["rejected_at"].is_null(), "{headers:#}");
+    // (2) At the peers: the third party and the downgraded scheme were
+    // asked (the pixel and the beacon) and got no credential; the
+    // out-of-scope name got no connection at all.
+    for (what, peer) in [("third party", &third), ("downgraded scheme", &downgraded)] {
+        let heads = peer.heads();
+        assert!(!heads.is_empty(), "the page did not load the {what}");
+        for head in &heads {
+            assert!(
+                !head.contains(BEARER_MARKER),
+                "the token reached the {what}: {head}"
+            );
+            assert!(
+                !head.to_ascii_lowercase().contains("\nauthorization:"),
+                "an Authorization reached the {what}: {head}"
+            );
+        }
+        eprintln!(
+            "the {what} saw {} request(s), none with the token",
+            heads.len()
+        );
+    }
+    assert_eq!(
+        off.connections(),
+        0,
+        "the off-scope listener saw a connection"
+    );
+    let refused = crawl["browser"]["refused"].as_array().expect("refused");
+    assert!(
+        refused.iter().any(|r| r["reason"] == "out-of-scope"
+            && r["what"]
+                .as_str()
+                .is_some_and(|w| w.contains(&off_base[7..]))),
+        "{refused:?}"
+    );
+    // The page's own header is reported on its flow.
+    let (exit, flows) = w.json(&["flows", "list", "tag:session-header-replaced"]);
+    assert_eq!(exit, 0, "{flows:#}");
+    assert!(
+        flows["flows"].as_array().is_some_and(|f| !f.is_empty()),
+        "{flows:#}"
+    );
+    // (3) The token is in no output, no job row and no file but the store.
+    let (_, jobs) = w.json(&["jobs", "list"]);
+    for out in [&started, &status, &flows, &jobs] {
+        assert!(!out.to_string().contains(BEARER_MARKER), "{out:#}");
+    }
+    let dir = teapot_store::project::ProjectDir::new(w.root().join("p"));
+    let conn = teapot_store::open::open_read(&dir).expect("read the store");
+    let row: String = conn
+        .query_row(
+            "SELECT settings || COALESCE(result, '') || COALESCE(end_reason, '') FROM jobs WHERE id = ?1",
+            [i64::try_from(job).expect("id")],
+            |r| r.get(0),
+        )
+        .expect("the job row");
+    assert!(
+        row.contains("Authorization") && !row.contains(BEARER_MARKER),
+        "{row}"
+    );
+    let leaked = files_holding(w.root(), BEARER_MARKER, &store_or_input);
+    assert!(leaked.is_empty(), "the token is in {leaked:?}");
+    assert_eq!(crawl["browser"]["cleaned_up"], true);
+    assert!(w.profiles().is_empty(), "{:?}", w.profiles());
+    drop(testbed);
+}
+
+#[test]
+#[ignore = "needs Playwright's Chromium; run with --ignored"]
+fn real_chromium_stops_at_the_first_401_to_the_header_and_sends_nothing_more() {
+    use teapot_testbed::endpoints::app::{bearer, state};
+    let _serial = TESTBED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let start: Vec<u64> = ["bearer_ok", "bearer_refused", "app_requests"]
+        .iter()
+        .map(|n| state::counter(n))
+        .collect();
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let at = testbed.http_addr();
+    bearer::set_token(Some(BEARER_MARKER)).expect("token");
+    let w = World::new(&[at.port()], false, Some(playwright()));
+    let stale = format!("Bearer {BEARER_MARKER}-stale");
+    header_session(&w, "stale", &stale, &[format!("http://{at}")]);
+    let url = format!("http://{at}/app/bearer");
+    let (exit, value) = w.json(&[
+        "crawl",
+        "start",
+        &url,
+        "--mode",
+        "browser",
+        "--session",
+        "stale",
+        "--wait",
+    ]);
+    bearer::set_token(None).expect("default");
+    assert_eq!(exit, 2, "{value:#}");
+    assert_eq!(
+        value["error"]["reason"], "session-header-rejected",
+        "{value:#}"
+    );
+    let message = value["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("401") && message.contains("/app/bearer"),
+        "{message}"
+    );
+    assert!(
+        value["error"]["fix"]
+            .as_str()
+            .is_some_and(|f| f.starts_with("teapot sessions show stale")),
+        "{value:#}"
+    );
+    let now: Vec<u64> = ["bearer_ok", "bearer_refused", "app_requests"]
+        .iter()
+        .map(|n| state::counter(n))
+        .collect();
+    // One request with the header reached the testbed, was refused, and
+    // nothing followed it.
+    assert_eq!(now[0] - start[0], 0, "bearer_ok");
+    assert_eq!(now[1] - start[1], 1, "bearer_refused");
+    assert_eq!(now[2] - start[2], 1, "app_requests");
+    let (exit, status) = w.json(&["crawl", "status"]);
+    assert_eq!(exit, 0, "{status:#}");
+    assert_eq!(status["crawl"]["state"], "failed");
+    assert_eq!(status["crawl"]["reason"], "session-header-rejected");
+    let headers = &status["crawl"]["browser"]["session_headers"];
+    assert_eq!(headers["applied"], 1, "{headers:#}");
+    assert!(
+        headers["rejected_at"]
+            .as_str()
+            .is_some_and(|u| u.contains("/app/bearer"))
+    );
+    assert_eq!(status["crawl"]["browser"]["cleaned_up"], true);
+    for out in [&value, &status] {
+        assert!(!out.to_string().contains(BEARER_MARKER), "{out:#}");
+    }
+    let leaked = files_holding(w.root(), BEARER_MARKER, &store_or_input);
+    assert!(leaked.is_empty(), "the token is in {leaked:?}");
     assert!(w.profiles().is_empty(), "{:?}", w.profiles());
     drop(testbed);
 }

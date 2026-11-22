@@ -290,6 +290,64 @@ pub enum ListenerUse {
     /// (the crawl browser, which gets the session's cookies through CDP,
     /// bn-11yf).
     LearnOnly,
+    /// bn-3pp4: learn from the responses, and put the session's extra
+    /// headers on each request to one of its origins (the origin rule,
+    /// asked for each request); the client keeps its own cookies. The
+    /// crawl browser of a session with headers: the value is added here,
+    /// in the proxy, and never reaches the browser.
+    Headers,
+}
+
+/// bn-3pp4: what a [`ListenerUse::Headers`] listener did with the session's
+/// headers: names and counts, never a value.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListenerHeaders {
+    /// The session's extra header names, as declared.
+    pub names: Vec<String>,
+    /// Requests that got the headers (each to one of the session's origins).
+    pub applied: u64,
+    /// Of those, requests that already carried one of the names (the page
+    /// set it): its value was replaced by the session's, and the flow is
+    /// tagged [`HEADER_REPLACED_TAG`].
+    pub replaced: u64,
+    /// Requests to a destination outside the session's origins: sent
+    /// without the headers (tagged `session-origin`).
+    pub withheld: u64,
+    /// Requests to one of the session's origins refused after the origin
+    /// rejected the headers.
+    pub refused: u64,
+    /// The first `401` to a request that carried the headers: after it,
+    /// nothing more is sent to the session's origins on this listener.
+    pub rejected: Option<HeaderRejected>,
+}
+
+/// bn-3pp4: the answer that rejected the session's headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeaderRejected {
+    /// The URL asked for, cut at 512 bytes.
+    pub url: String,
+    /// Its status (`401`).
+    pub status: u16,
+}
+
+/// bn-3pp4: the tag of a flow whose header (one of the session's names) the
+/// page had set itself, replaced by the session's value.
+pub const HEADER_REPLACED_TAG: &str = "session-header-replaced";
+
+/// bn-3pp4: what [`Sessions::apply_listener_headers`] did to one request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderEdit {
+    /// The headers went on (`replaced`: the request carried one already).
+    Applied {
+        /// A header of the request under one of the names was replaced.
+        replaced: bool,
+    },
+    /// Not one of the session's origins: the request is unchanged.
+    Withheld,
+    /// The origin rejected the headers earlier: refuse the request.
+    Rejected,
+    /// The session or the binding is gone.
+    Gone,
 }
 
 /// The logged-out answers of a job listener's session seen on that
@@ -421,6 +479,8 @@ struct State {
     listeners: BTreeMap<SocketAddr, Binding>,
     /// bn-11yf: the logged-out answers seen on each bound job listener.
     listener_logged_out: BTreeMap<SocketAddr, ListenerLoggedOut>,
+    /// bn-3pp4: what each [`ListenerUse::Headers`] listener did.
+    listener_headers: BTreeMap<SocketAddr, ListenerHeaders>,
     persist: Option<Arc<dyn Persist>>,
     /// A write failed: wait for the next change before trying again.
     held: bool,
@@ -747,8 +807,27 @@ impl Sessions {
     /// relayed traffic is never edited by a session.
     pub fn bind_listener(&self, listener: SocketAddr, session: SessionRef, use_: ListenerUse) {
         let mut state = self.lock();
-        state.listeners.insert(listener, Binding { session, use_ });
         state.listener_logged_out.remove(&listener);
+        state.listener_headers.remove(&listener);
+        if use_ == ListenerUse::Headers
+            && let SessionRef::Named(name) = &session
+        {
+            let names = state.sessions.get(name).map_or_else(Vec::new, |e| {
+                e.session
+                    .headers()
+                    .iter()
+                    .map(|h| h.name().to_owned())
+                    .collect()
+            });
+            state.listener_headers.insert(
+                listener,
+                ListenerHeaders {
+                    names,
+                    ..ListenerHeaders::default()
+                },
+            );
+        }
+        state.listeners.insert(listener, Binding { session, use_ });
         self.inner
             .bound
             .store(state.listeners.len(), Ordering::Release);
@@ -759,9 +838,123 @@ impl Sessions {
         let mut state = self.lock();
         state.listeners.remove(&listener);
         state.listener_logged_out.remove(&listener);
+        state.listener_headers.remove(&listener);
         self.inner
             .bound
             .store(state.listeners.len(), Ordering::Release);
+    }
+
+    /// bn-3pp4: true when `name` is a session with extra headers and at
+    /// least one origin they may go to: a crawl browser as `name` gets
+    /// them from its job listener ([`ListenerUse::Headers`]).
+    #[must_use]
+    pub fn sends_headers(&self, name: &SessionName) -> bool {
+        self.with(name, |s| !s.headers().is_empty() && !s.origins().is_empty())
+            .unwrap_or(false)
+    }
+
+    /// bn-3pp4: what the [`ListenerUse::Headers`] listener `listener` did
+    /// with its session's headers while it was bound.
+    #[must_use]
+    pub fn listener_headers(&self, listener: SocketAddr) -> Option<ListenerHeaders> {
+        self.lock().listener_headers.get(&listener).cloned()
+    }
+
+    /// bn-3pp4: puts `name`'s extra headers on a request to `destination`
+    /// that arrived on the [`ListenerUse::Headers`] listener `listener`,
+    /// by the origin rule (`Session::sends_credentials_to`, asked for this
+    /// request's own destination). Cookies are not touched: the client
+    /// keeps its own. A header the request already carries under one of
+    /// the names is replaced and reported ([`HeaderEdit::Applied`] with
+    /// `replaced`); a destination outside the origins gets nothing and
+    /// keeps its headers as they are ([`HeaderEdit::Withheld`]); after the
+    /// origin rejected the headers, a request to the origins is refused
+    /// ([`HeaderEdit::Rejected`]). As in [`Sessions::apply`], the values
+    /// are copied under the lock and put into the header list after it.
+    pub(crate) fn apply_listener_headers(
+        &self,
+        listener: SocketAddr,
+        name: &SessionName,
+        headers: &mut Headers,
+        destination: &Destination,
+    ) -> HeaderEdit {
+        let now = self.now();
+        let (host, port) = (origin_host(destination), destination.port);
+        let scheme = scheme_word(destination.scheme);
+        let mut state = self.lock();
+        let State {
+            sessions,
+            listener_headers,
+            ..
+        } = &mut *state;
+        let (Some(entry), Some(seen)) =
+            (sessions.get_mut(name), listener_headers.get_mut(&listener))
+        else {
+            return HeaderEdit::Gone;
+        };
+        if !entry.session.sends_credentials_to(scheme, &host, port) {
+            seen.withheld = seen.withheld.saturating_add(1);
+            return HeaderEdit::Withheld;
+        }
+        if seen.rejected.is_some() {
+            seen.refused = seen.refused.saturating_add(1);
+            return HeaderEdit::Rejected;
+        }
+        let values: Vec<(String, Secret)> = entry
+            .session
+            .headers()
+            .iter()
+            .map(|h| (h.name().to_owned(), h.value().clone()))
+            .collect();
+        let replaced = values.iter().any(|(n, _)| headers.contains(n.as_bytes()));
+        seen.applied = seen.applied.saturating_add(1);
+        if replaced {
+            seen.replaced = seen.replaced.saturating_add(1);
+        }
+        entry.session.last_used_at = Some(now);
+        entry.touched = true;
+        drop(state);
+        // The one place a header value goes on a listener's request: the
+        // pipeline writes the request's bytes from this list.
+        for (n, value) in values {
+            headers.remove_all(n.as_bytes());
+            headers.push(n.as_str(), value.expose_secret());
+        }
+        HeaderEdit::Applied { replaced }
+    }
+
+    /// bn-3pp4: true when a request to `destination` on the
+    /// [`ListenerUse::Headers`] listener `listener` carried (or would
+    /// carry) the session's headers.
+    pub(crate) fn listener_sends_headers_to(
+        &self,
+        listener: SocketAddr,
+        name: &SessionName,
+        destination: &Destination,
+    ) -> bool {
+        let (host, port) = (origin_host(destination), destination.port);
+        let scheme = scheme_word(destination.scheme);
+        let state = self.lock();
+        state.listener_headers.contains_key(&listener)
+            && state
+                .sessions
+                .get(name)
+                .is_some_and(|e| e.session.sends_credentials_to(scheme, &host, port))
+    }
+
+    /// bn-3pp4: the origin answered `status` (401) at `url` to a request
+    /// that carried the session's headers on `listener`: the first is kept,
+    /// and from now on the listener refuses requests to the origins.
+    pub(crate) fn listener_header_rejected(&self, listener: SocketAddr, url: &str, status: u16) {
+        let mut state = self.lock();
+        if let Some(seen) = state.listener_headers.get_mut(&listener)
+            && seen.rejected.is_none()
+        {
+            seen.rejected = Some(HeaderRejected {
+                url: url[..url.floor_char_boundary(512)].to_owned(),
+                status,
+            });
+        }
     }
 
     /// Records a logged-out document answer on the bound `listener`

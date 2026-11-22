@@ -382,6 +382,17 @@ expression: pretty(schema)
             ],
             "description": "The last sandbox reading (renderers and their seccomp modes)."
           },
+          "session_headers": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SessionHeadersUsed"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the job's listener did with the session's extra headers; absent\nfor a session without headers (or none)."
+          },
           "skipped_actions": {
             "description": "Actions not tried for another reason, by reason (`hidden`,\n`off-scope-link`, ...).",
             "items": {
@@ -424,6 +435,54 @@ expression: pretty(schema)
           "dialogs",
           "windows_closed",
           "relaunches"
+        ],
+        "type": "object"
+      },
+      "CrawlAuth": {
+        "description": "How the crawl's session authenticates in the crawl's mode (bn-3pp4).\nNames and counts, never a value.",
+        "properties": {
+          "cookies": {
+            "description": "The session's cookies for the seeds' origins (browser mode: set in\nthe browser before the first page).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "header_seeds": {
+            "description": "Seeds whose origin is one of those.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "headers": {
+            "description": "The session's extra header names.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "how": {
+            "description": "Where the credential is put on requests, in a sentence.",
+            "type": "string"
+          },
+          "origins": {
+            "description": "The origins the headers may go to.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "using": {
+            "description": "`none` (no session), `anon`, `cookies`, `header`,\n`cookies-and-header`, or `nothing` (a session with no cookie and no\nheader for the seeds).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "using",
+          "cookies",
+          "headers",
+          "origins",
+          "header_seeds",
+          "how"
         ],
         "type": "object"
       },
@@ -487,6 +546,17 @@ expression: pretty(schema)
       "CrawlReport": {
         "description": "A crawl: what `crawl start`, `crawl status` and `crawl stop` answer, and\nthe job's stored result.",
         "properties": {
+          "auth": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CrawlAuth"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How the crawl's session authenticates in its mode (names, never\nvalues); absent on a crawl recorded before it was kept."
+          },
           "avoided": {
             "description": "Links and forms the avoid rule matched, never requested (the first\n[`LISTED`]).",
             "items": {
@@ -1047,6 +1117,57 @@ expression: pretty(schema)
           "verified",
           "renderers",
           "detail"
+        ],
+        "type": "object"
+      },
+      "SessionHeadersUsed": {
+        "description": "What a browser crawl's job listener did with the session's extra\nheaders (bn-3pp4). Names and counts, never a value.",
+        "properties": {
+          "applied": {
+            "description": "Requests that got them (each to one of the session's origins).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "names": {
+            "description": "The header names added.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "refused": {
+            "description": "Requests to the session's origins refused after a `401`\n(`session-header-rejected`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rejected_at": {
+            "description": "The URL that answered `401` to the headers, if one did (the crawl\nthen ended `session-header-rejected`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "replaced": {
+            "description": "Of those, requests where the page had set one of the names itself:\nits value was replaced by the session's (flow tag\n`session-header-replaced`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "withheld": {
+            "description": "Requests to another origin, sent without them (flow tag\n`session-origin`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "names",
+          "applied",
+          "replaced",
+          "withheld",
+          "refused"
         ],
         "type": "object"
       },

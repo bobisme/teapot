@@ -366,6 +366,8 @@ pub fn groups() -> Vec<&'static [AppRoute]> {
         super::active::ROUTES,
         // bn-22hg: the coupon race, jitter and sleeper.
         super::race::ROUTES,
+        // bn-3pp4: the bearer area.
+        super::bearer::ROUTES,
     ]
 }
 
@@ -449,6 +451,11 @@ where
     // bn-22hg: the coupon race, jitter and sleeper.
     if let Some(call) = miss.find(req, super::race::ROUTES) {
         return super::race::serve(conn, req, &call).await;
+    }
+
+    // bn-3pp4: the bearer area.
+    if let Some(call) = miss.find(req, super::bearer::ROUTES) {
+        return super::bearer::serve(conn, req, &call).await;
     }
 
     if miss.allow.is_empty() {

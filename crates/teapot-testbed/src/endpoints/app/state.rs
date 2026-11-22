@@ -165,6 +165,9 @@ pub const KNOWN_COUNTERS: &[&str] = &[
     "sleeper_calls",
     "record_reads",
     "record_foreign",
+    // bn-3pp4: the bearer area's accepted and refused requests.
+    "bearer_ok",
+    "bearer_refused",
 ];
 
 /// A live session: who it belongs to.

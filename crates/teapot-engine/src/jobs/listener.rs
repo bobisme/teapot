@@ -79,6 +79,26 @@
 //! pass, the dial) keeps none. `authz compare` then takes NAME as the
 //! reference with no `--reference`.
 //!
+//! # The session's headers (bn-3pp4)
+//!
+//! A session with extra headers (a bearer token in `Authorization`) and
+//! origins is bound [`ListenerUse::Headers`] ([`listener_use`]): the session
+//! stage, which runs on every request of this listener before the job's
+//! checks above, puts the headers on each request whose own destination
+//! matches one of the session's origins (`Session::sends_credentials_to`:
+//! scheme, host and port, so neither a third-party host the page loads
+//! from nor the same host over another scheme or port gets them), and only
+//! there. The browser is never told: the value is in no flag, no profile
+//! and no page, and a page script cannot read it. Its cookies stay the
+//! browser's own (CDP, bn-11yf). A header the page set under one of the
+//! names is replaced and reported (`session-header-replaced` on the flow,
+//! counted in the crawl's result); a `401` to a request that carried them
+//! means the origin rejected them: every later request to the origins on
+//! this listener is refused (`session-header-rejected`) and the crawl ends.
+//! A request to a destination outside the origins is sent as the page made
+//! it, tagged `session-origin`. The counts are
+//! `Sessions::listener_headers(addr)`.
+//!
 //! # Challenges (bn-2iph)
 //!
 //! The classify stage (`crate::challenge::ChallengeStage`, first on the
@@ -152,8 +172,9 @@
 //! # Sessions and the job id (bn-wef0)
 //!
 //! A job that names a session has its listener bound to it
-//! (`Sessions::bind_listener(addr, session, ListenerUse::LearnOnly)`,
-//! [`SessionBound`]) while the accept loop runs, and unbound when it ends.
+//! (`Sessions::bind_listener(addr, session, use)`, [`SessionBound`]; the
+//! use is `LearnOnly`, or `Headers` for a session with headers) while the
+//! accept loop runs, and unbound when it ends.
 //! Every flow of the listener carries the job id (`flows.job`):
 //! `CaptureEvent::Job` in `relay::http1::connect_job`, and
 //! `AnnotationChange::Job` on the `CONNECT` flows recorded here.
@@ -1034,11 +1055,24 @@ pub enum JobListenerError {
     Job(#[from] RegionError),
 }
 
+/// How a job listener uses `session` (module docs, "The session's
+/// headers"): [`ListenerUse::Headers`] for a named session with extra
+/// headers and origins, else [`ListenerUse::LearnOnly`].
+#[must_use]
+pub fn listener_use(sessions: &Sessions, session: &SessionRef) -> ListenerUse {
+    match session {
+        SessionRef::Named(name) if sessions.sends_headers(name) => ListenerUse::Headers,
+        _ => ListenerUse::LearnOnly,
+    }
+}
+
 /// A job listener bound to its job's session for as long as this lives.
 ///
 /// bn-wef0's `Sessions::bind_listener` with [`ListenerUse::LearnOnly`]: the
 /// crawl's browser keeps its own cookies (given through CDP by bn-11yf),
-/// and the session learns from the responses.
+/// and the session learns from the responses. A session with extra headers
+/// is bound [`ListenerUse::Headers`] (bn-3pp4): the listener adds them to
+/// the requests for the session's origins.
 #[derive(Debug)]
 pub struct SessionBound {
     sessions: Sessions,
@@ -1058,7 +1092,7 @@ impl SessionBound {
                 return None;
             }
         };
-        sessions.bind_listener(addr, session.clone(), ListenerUse::LearnOnly);
+        sessions.bind_listener(addr, session.clone(), listener_use(sessions, &session));
         Some(Self {
             sessions: sessions.clone(),
             addr,

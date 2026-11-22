@@ -264,6 +264,8 @@ pub fn blank(
         units_left: None,
         logged_out: None,
         withheld: None,
+        // bn-3pp4: set by `crawl start` (commands/crawl.rs).
+        auth: None,
         started: None,
         ended: None,
         sitemap,
