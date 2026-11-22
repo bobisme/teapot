@@ -330,7 +330,7 @@ pub fn groups() -> Vec<&'static [AppRoute]> {
         // bn-1pxa: planted passive issues and clean pages.
         super::passive::ROUTES,
         // bn-1pp7: planted active issues and their controls.
-
+        super::active::ROUTES,
         // bn-22hg: the coupon race, jitter and sleeper.
     ]
 }
@@ -408,6 +408,9 @@ where
     }
 
     // bn-1pp7: planted active issues and their controls.
+    if let Some(call) = miss.find(req, super::active::ROUTES) {
+        return super::active::serve(conn, req, &call).await;
+    }
 
     // bn-22hg: the coupon race, jitter and sleeper.
 
