@@ -2,24 +2,25 @@
 source: crates/teapot/tests/cli/scripts.rs
 expression: text
 ---
-name                source   state       hooks  calls  errors  p95_us  note
-passive-headers     bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
-passive-cookies     bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
-passive-cors        bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
-passive-disclosure  bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
-passive-secrets     bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
-passive-transport   bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
-passive-jwt         bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
-passive-csrf        bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
-lead-rules          bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
-active-xss          bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
-active-host-cors    bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
-active-exposed      bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
-broken              user     not-loaded  -      0      0       -       no engine is running, so nothing is loaded
-dup                 user     not-loaded  -      0      0       -       no engine is running, so nothing is loaded
-tagger              user     not-loaded  -      0      0       -       no engine is running, so nothing is loaded
-dup                 project  untrusted   -      0      0       -       not trusted, so nothing of it runs; it would override user once trusted
-theirs              project  untrusted   -      0      0       -       not trusted, so nothing of it runs
+name                  source   state       hooks  calls  errors  p95_us  note
+passive-headers       bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
+passive-cookies       bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
+passive-cors          bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
+passive-disclosure    bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
+passive-secrets       bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
+passive-transport     bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
+passive-jwt           bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
+passive-csrf          bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
+lead-rules            bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
+active-xss            bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
+active-redirect-crlf  bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
+active-host-cors      bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
+active-exposed        bundled  not-loaded  -      0      0       -       no engine is running, so nothing is loaded
+broken                user     not-loaded  -      0      0       -       no engine is running, so nothing is loaded
+dup                   user     not-loaded  -      0      0       -       no engine is running, so nothing is loaded
+tagger                user     not-loaded  -      0      0       -       no engine is running, so nothing is loaded
+dup                   project  untrusted   -      0      0       -       not trusted, so nothing of it runs; it would override user once trusted
+theirs                project  untrusted   -      0      0       -       not trusted, so nothing of it runs
 Note: no engine is running: these are the files found, none is loaded; start one with `teapot proxy start --project <root>/p`
 Warn: dup: not trusted, so nothing of it runs; it would override user once trusted; check it with `teapot scripts trust dup --dry-run --project <root>/p`, then run `teapot scripts trust dup --project <root>/p`
 Warn: theirs: not trusted, so nothing of it runs; check it with `teapot scripts trust theirs --dry-run --project <root>/p`, then run `teapot scripts trust theirs --project <root>/p`
