@@ -344,7 +344,7 @@ pub static SECTIONS: &[SectionEntry] = &[
     entry::<authz::Authz>(),
     // M5 (notes/m5-layout.md): each bone adds its line directly under its own slot.
     // bn-z0m3: scan::Scan (bn-zjj3 adds `repro-max` inside it).
-
+    entry::<scan::Scan>(),
     // bn-hga0: checks::Checks.
 
     // bn-2zjr: report::Report.
