@@ -880,6 +880,40 @@ fn deleting_flows_leaves_the_tables_consistent_and_counts_as_they_were() {
 // What is folded.
 
 #[test]
+fn a_comparison_s_own_sends_are_not_their_session_s_traffic() {
+    // bn-10kq: alice browsed /shop/7; `authz compare` then sent it as bob
+    // (tagged). bob is not in sessions seen, the flow still counts.
+    let (_tmp, dir, acquired) = project();
+    let writer = start_writer(&dir, &acquired);
+    let tx = writer.sender();
+    let session = |id: FlowId, name: &str| {
+        send(
+            &tx,
+            Record::Annotate(Annotation {
+                flow: id,
+                change: AnnotationChange::Session(Some(name.to_owned())),
+            }),
+        );
+    };
+    let own = store_open(&tx, &get("/shop/7", 200));
+    session(own, "alice");
+    finish(&tx, own, FlowState::Complete, None);
+    let sent = store_open(&tx, &get("/shop/7", 200));
+    session(sent, "bob");
+    tag(&tx, sent, AUTHZ_COMPARE_TAG);
+    finish(&tx, sent, FlowState::Complete, None);
+    let follower = start_follower(&dir, &acquired, &writer, fast());
+    drain(&writer, &follower);
+    follower.shutdown();
+    writer.shutdown().expect("writer");
+    let conn = open_read(&dir).expect("read");
+    let all = nodes(&conn, &NodeQuery::default()).expect("nodes");
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].sessions, vec!["alice".to_owned()]);
+    assert_eq!(all[0].count, 2);
+}
+
+#[test]
 fn challenged_flows_are_blocked_never_a_status() {
     let (_tmp, dir, acquired) = project();
     let writer = start_writer(&dir, &acquired);

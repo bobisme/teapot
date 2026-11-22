@@ -35,6 +35,75 @@ fn reason(v: &Verdict) -> Option<Reason> {
     }
 }
 
+fn facts<'a>(
+    session: &'a str,
+    class: &'a str,
+    anon_same: bool,
+    seen_in: Option<&'a [String]>,
+) -> CellFacts<'a> {
+    CellFacts {
+        session,
+        class,
+        reference: Some("alice"),
+        anon_same,
+        seen_in,
+    }
+}
+
+/// bn-10kq: the one rule behind the compare's notes and the matrix flag.
+#[test]
+fn a_same_of_another_session_is_surprising_and_the_code_says_why() {
+    let alice = vec!["alice".to_owned()];
+    let both = vec!["alice".to_owned(), "bob".to_owned()];
+    let with_anon = vec!["alice".to_owned(), "anon".to_owned()];
+    // Not same, or the reference itself: never.
+    for class in ["different", "denied", "blocked", "skipped", "untested"] {
+        assert_eq!(surprise(&facts("bob", class, true, Some(&alice))), None);
+    }
+    assert_eq!(surprise(&facts("alice", "same", false, None)), None);
+    // Seen only as alice, bob gets it: seen-only-as.
+    assert_eq!(
+        surprise(&facts("bob", "same", false, Some(&alice))),
+        Some(Surprise::SeenOnlyAs)
+    );
+    // Seen as bob too, seen anonymously, or nothing known: check.
+    assert_eq!(
+        surprise(&facts("bob", "same", false, Some(&both))),
+        Some(Surprise::Check)
+    );
+    assert_eq!(
+        surprise(&facts("bob", "same", false, Some(&with_anon))),
+        Some(Surprise::Check)
+    );
+    assert_eq!(
+        surprise(&facts("bob", "same", false, None)),
+        Some(Surprise::Check)
+    );
+    assert_eq!(
+        surprise(&facts("bob", "same", false, Some(&[]))),
+        Some(Surprise::Check)
+    );
+    // Anonymous got it too: public, for anon's own cell and for bob's.
+    assert_eq!(
+        surprise(&facts("anon", "same", true, Some(&alice))),
+        Some(Surprise::Public)
+    );
+    assert_eq!(
+        surprise(&facts("bob", "same", true, Some(&alice))),
+        Some(Surprise::Public)
+    );
+    assert!(Surprise::Public.compare_note().starts_with("public?"));
+    assert!(Surprise::Check.compare_note().starts_with("check:"));
+    assert_eq!(
+        Surprise::SeenOnlyAs.compare_note(),
+        Surprise::Check.compare_note()
+    );
+    assert_eq!(
+        serde_json::to_value(Surprise::SeenOnlyAs).expect("json"),
+        serde_json::json!(Surprise::SeenOnlyAs.as_str())
+    );
+}
+
 fn classify_plain(r: Reply<'_>, c: Reply<'_>) -> Verdict {
     classify(r, c, &Context::default())
 }

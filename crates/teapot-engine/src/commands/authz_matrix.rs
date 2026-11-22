@@ -2,4 +2,957 @@
 //! and the site map's sessions seen.
 //!
 //! Owner: bn-10kq (M4, notes/m4-layout.md). Types:
-//! `teapot_api::commands::authz_matrix`.
+//! `teapot_api::commands::authz_matrix`, whose module docs say what the
+//! output is.
+//!
+//! # Engine or not
+//!
+//! The results and the site map are tables in `project.db`, read on a
+//! read-only connection (`open_reader`), so the same function serves the
+//! engine and the CLI's own process, and they give the same answer.
+//!
+//! # How a page is made, in bounded memory
+//!
+//! 1. The columns: `--sessions`, or the sessions that have a result
+//!    ([`teapot_store::authz::result_sessions`], at most
+//!    [`SESSIONS_READ`] names), `anon` last, at most [`MAX_COLUMNS`].
+//! 2. One page of shapes in the matrix order, `--limit` + 1 of them
+//!    ([`teapot_store::authz::matrix_shapes`]: the latest result per shape
+//!    and session, the surprising flag and the order are SQL; the filter is
+//!    applied there to the site-map node).
+//! 3. The latest results of the page's shapes for the columns and `anon`
+//!    ([`teapot_store::authz::latest_by_shape`], read in pages of at most
+//!    `MAX_PAGE` rows), and each shape's reference
+//!    ([`teapot_store::authz::reference_of`], one indexed row).
+//! 4. [`build`] lays out the rows (the data model: what the TUI renders);
+//!    [`render`] makes the text from them, and nothing else decides
+//!    anything.
+//!
+//! The surprising rule is `teapot_core::authz::surprise`, which `authz
+//! compare` uses for its notes; the SQL flag (a column's latest result is
+//! `same`) is exactly the set of rows where that rule marks a cell, because
+//! every stored row is a candidate of its own comparison.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::future::{Future, ready};
+
+use teapot_api::commands::authz_matrix::{
+    AuthzMatrix, AuthzMatrixArgs, AuthzMatrixCommand, LegendEntry, MAX_COLUMNS, MAX_LIMIT,
+    MatrixCell, MatrixRow, ORDER, WIDTH,
+};
+use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply, reason};
+use teapot_core::authz::{CellFacts, Surprise, surprise};
+use teapot_core::filter::ast::{ExprKind, StrField, StrTest, Term};
+use teapot_core::session::{ANON, SessionName};
+use teapot_store::annotate::Connection;
+use teapot_store::authz::{
+    LatestQuery, MAX_PAGE, MatrixShape, ResultRow, ShapeCursor, ShapeQuery, any_result,
+    latest_by_shape, matrix_shapes, reference_of, result_sessions,
+};
+use time::format_description::well_known::Rfc3339;
+
+use super::Offline;
+use super::flows::{filter_error, open_reader, shell_word};
+use super::projects::ProjectCtx;
+use crate::engine::EngineCtx;
+
+/// Distinct session names read to choose the columns (and count the rest).
+pub const SESSIONS_READ: usize = 1_000;
+
+/// Longest cursor `--after` accepts, in bytes.
+pub const MAX_CURSOR: usize = 256;
+
+/// Longest filter text, in bytes.
+pub const MAX_FILTER: usize = 4_096;
+
+/// The narrowest the path column gets before session names are cut further.
+const MIN_PATH: usize = 24;
+
+/// Width of the method column.
+const METHOD: usize = 7;
+
+/// What the filter asks, as the store can answer it.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Terms {
+    host: Option<String>,
+    path: Option<String>,
+    method: Option<String>,
+    shape: Option<String>,
+}
+
+fn usage(message: impl Into<String>) -> CommandError {
+    CommandError::usage(reason::INVALID_ARGUMENTS, message).with_fix("teapot authz matrix --help")
+}
+
+fn store_error(error: &impl std::fmt::Display) -> CommandError {
+    CommandError::system(
+        "store-unreadable",
+        format!("reading the authorization results: {error}"),
+    )
+    .with_fix("teapot projects verify")
+}
+
+fn set_once(slot: &mut Option<String>, value: &str, field: &str) -> Result<(), CommandError> {
+    if slot.is_some() {
+        return Err(usage(format!(
+            "`{field}:` is given twice: the matrix takes each of host:, path:, method: and shape: once"
+        )));
+    }
+    *slot = Some(value.to_owned());
+    Ok(())
+}
+
+fn refused(what: &str) -> CommandError {
+    usage(format!(
+        "the matrix answers host:, path:, method: and shape: terms without wildcards from the site map; \
+         {what} would need the flows read, so it is refused (`teapot flows list` takes every term)"
+    ))
+}
+
+/// The filter's terms (module docs of the types: an AND of host:, path:,
+/// method: and shape:, each once, no wildcards).
+fn terms(filter: &[String]) -> Result<Terms, CommandError> {
+    let source = filter.join(" ");
+    if source.len() > MAX_FILTER {
+        return Err(usage(format!(
+            "the filter is {} bytes, at most {MAX_FILTER}",
+            source.len()
+        )));
+    }
+    let parsed = teapot_core::filter::parse(&source)
+        .map_err(|e| filter_error(&source, &e, "authz matrix"))?;
+    let mut out = Terms::default();
+    let Some(root) = parsed.root else {
+        return Ok(out);
+    };
+    let list = match root.kind {
+        ExprKind::And(items) => items,
+        other => vec![teapot_core::filter::ast::Expr {
+            span: root.span,
+            kind: other,
+        }],
+    };
+    for item in list {
+        let text = item.span.slice(&source).to_owned();
+        let ExprKind::Term(term) = item.kind else {
+            return Err(refused(&format!("`{text}` (or, not, parentheses)")));
+        };
+        match term {
+            Term::Str(s) => {
+                let StrTest::Glob(pattern) = s.test else {
+                    return Err(refused(&format!("`{text}` (a regular expression)")));
+                };
+                if pattern.has_wildcards {
+                    return Err(refused(&format!("`{text}` (a wildcard)")));
+                }
+                match s.field {
+                    StrField::Host => set_once(&mut out.host, &pattern.text, "host")?,
+                    StrField::Path => set_once(&mut out.path, &pattern.text, "path")?,
+                    _ => return Err(refused(&format!("`{text}`"))),
+                }
+            }
+            Term::Method(m) => set_once(&mut out.method, &m, "method")?,
+            Term::Shape(k) => set_once(&mut out.shape, &k, "shape")?,
+            _ => return Err(refused(&format!("`{text}`"))),
+        }
+    }
+    Ok(out)
+}
+
+/// `--sessions`: the names, checked, `anon` last, at most [`MAX_COLUMNS`].
+fn given_sessions(text: &str) -> Result<Vec<String>, CommandError> {
+    let mut named = Vec::new();
+    let mut anon = false;
+    for part in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        if part == ANON {
+            anon = true;
+            continue;
+        }
+        let name = SessionName::new(part).map_err(|e| usage(format!("--sessions: {e}")))?;
+        if !named.iter().any(|n: &String| n == name.as_str()) {
+            named.push(name.as_str().to_owned());
+        }
+    }
+    if anon {
+        named.push(ANON.to_owned());
+    }
+    if named.is_empty() {
+        return Err(usage(
+            "--sessions names no session: give the columns comma-separated (`alice,bob,anon`)",
+        ));
+    }
+    if named.len() > MAX_COLUMNS {
+        return Err(usage(format!(
+            "--sessions names {} sessions, at most {MAX_COLUMNS}",
+            named.len()
+        )));
+    }
+    Ok(named)
+}
+
+/// The columns when `--sessions` is not given, and how many sessions with
+/// results are left out.
+fn stored_sessions(conn: &Connection) -> Result<(Vec<String>, u64), CommandError> {
+    let all = result_sessions(conn, SESSIONS_READ).map_err(|e| store_error(&e))?;
+    let anon = all.iter().any(|s| s == ANON);
+    let room = MAX_COLUMNS - usize::from(anon);
+    let named: Vec<&String> = all.iter().filter(|s| *s != ANON).collect();
+    let mut columns: Vec<String> = named.iter().take(room).map(|s| (*s).clone()).collect();
+    let left = named.len().saturating_sub(room);
+    if anon {
+        columns.push(ANON.to_owned());
+    }
+    Ok((columns, u64::try_from(left).unwrap_or(u64::MAX)))
+}
+
+/// `--after`: `<0|1>:<shape key>`.
+fn cursor(text: &str) -> Result<(bool, String), CommandError> {
+    let bad = || {
+        usage(format!(
+            "--after takes the `next_cursor` of the page before (`1:s1-...`), at most {MAX_CURSOR} bytes"
+        ))
+    };
+    if text.len() > MAX_CURSOR {
+        return Err(bad());
+    }
+    let (flag, key) = text.split_once(':').ok_or_else(bad)?;
+    let surprising = match flag {
+        "0" => false,
+        "1" => true,
+        _ => return Err(bad()),
+    };
+    if key.is_empty()
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(bad());
+    }
+    Ok((surprising, key.to_owned()))
+}
+
+// ---- The data model ------------------------------------------------------------
+
+/// The text mark of a cell.
+fn mark(state: &str, why: Option<Surprise>) -> String {
+    match (state, why) {
+        ("same", Some(Surprise::Public)) => "Sp",
+        ("same", Some(Surprise::SeenOnlyAs)) => "So",
+        ("same", _) => "S!",
+        ("different", _) => "D",
+        ("denied", _) => "N",
+        ("blocked", _) => "B",
+        ("skipped", _) => "K",
+        ("reference", _) => "R",
+        ("untested", _) => ".",
+        _ => "?",
+    }
+    .to_owned()
+}
+
+/// The legend: every mark the grid can show.
+#[must_use]
+pub fn legend() -> Vec<LegendEntry> {
+    [
+        ("*", "a surprising row"),
+        ("Sp", "same, surprising: public (anonymous gets it too)"),
+        (
+            "So",
+            "same, surprising: seen only as other sessions (seen-only-as)",
+        ),
+        ("S!", "same, surprising: check (another session got it)"),
+        ("D", "different"),
+        ("N", "denied"),
+        ("B", "blocked"),
+        ("K", "skipped (the reason is on the note line)"),
+        ("R", "reference (the session compared against)"),
+        (".", "untested"),
+        ("?", "a class this build does not know"),
+    ]
+    .into_iter()
+    .map(|(mark, meaning)| LegendEntry {
+        mark: mark.to_owned(),
+        meaning: meaning.to_owned(),
+    })
+    .collect()
+}
+
+fn host_label(scheme: &str, host: &str, port: u16) -> String {
+    let default = matches!((scheme, port), ("http", 80) | ("https", 443));
+    if default {
+        format!("{scheme}://{host}")
+    } else {
+        format!("{scheme}://{host}:{port}")
+    }
+}
+
+fn cell_of(
+    session: &str,
+    row: Option<&ResultRow>,
+    facts: &CellFacts<'_>,
+    is_ref: bool,
+) -> MatrixCell {
+    let Some(row) = row else {
+        let state = if is_ref { "reference" } else { "untested" };
+        return MatrixCell {
+            session: session.to_owned(),
+            state: state.to_owned(),
+            class: None,
+            mark: mark(state, None),
+            reason: None,
+            status: None,
+            length: None,
+            similarity: None,
+            at: None,
+            job: None,
+            flow: None,
+            candidate: None,
+            references: Vec::new(),
+            evidence: Vec::new(),
+            diff: None,
+            surprising: false,
+            surprise: None,
+        };
+    };
+    let why = surprise(facts);
+    let known = matches!(
+        row.class.as_str(),
+        "same" | "different" | "denied" | "blocked" | "skipped"
+    );
+    let state = if known { row.class.as_str() } else { "unknown" };
+    let mut evidence = row.reference_flows.clone();
+    evidence.extend(row.candidate_flow);
+    let diff = match (row.reference_flows.first(), row.candidate_flow) {
+        (Some(reference), Some(candidate)) => {
+            Some(format!("teapot flows diff {reference} {candidate}"))
+        }
+        _ => None,
+    };
+    MatrixCell {
+        session: session.to_owned(),
+        state: state.to_owned(),
+        class: Some(row.class.clone()),
+        mark: mark(state, why),
+        reason: row.reason.clone(),
+        status: row.status,
+        length: row.length,
+        similarity: row.similarity,
+        at: row.at.format(&Rfc3339).ok(),
+        job: row.job,
+        flow: row.flow,
+        candidate: row.candidate_flow,
+        references: row.reference_flows.clone(),
+        evidence,
+        diff,
+        surprising: why.is_some(),
+        surprise: why,
+    }
+}
+
+/// One row of the grid from a shape, its latest results by session and its
+/// reference.
+fn row_of(
+    shape: &MatrixShape,
+    columns: &[String],
+    latest: &HashMap<&str, &ResultRow>,
+    reference: Option<String>,
+) -> MatrixRow {
+    let seen_in = shape.node.as_ref().map(|n| n.sessions.clone());
+    let anon_same = latest.get(ANON).is_some_and(|r| r.class == "same");
+    let cells: Vec<MatrixCell> = columns
+        .iter()
+        .map(|session| {
+            let facts = CellFacts {
+                session,
+                class: latest
+                    .get(session.as_str())
+                    .map_or("untested", |r| r.class.as_str()),
+                // Each stored row is a candidate of its own comparison,
+                // never its reference.
+                reference: None,
+                anon_same,
+                seen_in: seen_in.as_deref(),
+            };
+            let is_ref = reference.as_deref() == Some(session.as_str());
+            cell_of(
+                session,
+                latest.get(session.as_str()).copied(),
+                &facts,
+                is_ref,
+            )
+        })
+        .collect();
+    let mut reasons = Vec::new();
+    for why in [Surprise::Public, Surprise::SeenOnlyAs, Surprise::Check] {
+        if cells.iter().any(|c| c.surprise == Some(why)) {
+            reasons.push(why);
+        }
+    }
+    let node = shape.node.as_ref();
+    MatrixRow {
+        shape_key: shape.shape_key.clone(),
+        method: node.map(|n| n.method.clone()),
+        host: node.map(|n| host_label(&n.scheme, &n.host, n.port)),
+        path: node.map(|n| n.template.clone()),
+        operation: node.and_then(|n| n.operation.clone()),
+        seen_in,
+        reference,
+        surprising: cells.iter().any(|c| c.surprising),
+        reasons,
+        cells,
+        flows_command: format!("teapot flows list shape:{}", shell_word(&shape.shape_key)),
+    }
+}
+
+/// The latest results of `shapes` for `sessions`, read in pages.
+fn latest_of(
+    conn: &Connection,
+    shapes: &[String],
+    sessions: &[String],
+) -> Result<Vec<ResultRow>, CommandError> {
+    let mut out: Vec<ResultRow> = Vec::new();
+    if shapes.is_empty() {
+        return Ok(out);
+    }
+    loop {
+        let after = out
+            .last()
+            .map(|r| (r.shape_key.as_str(), r.session.as_str()));
+        let page = latest_by_shape(
+            conn,
+            &LatestQuery {
+                shapes: Some(shapes),
+                sessions: Some(sessions),
+                after,
+                limit: MAX_PAGE,
+            },
+        )
+        .map_err(|e| store_error(&e))?;
+        let full = page.len() == MAX_PAGE;
+        out.extend(page);
+        if !full {
+            return Ok(out);
+        }
+    }
+}
+
+/// The matrix for `args`, read from `conn`: the data model, with its text.
+/// What the CLI prints and what the TUI's Sessions view renders (bn-1upj).
+///
+/// # Errors
+///
+/// A usage error for bad arguments (exit 1); a system error when the store
+/// cannot be read.
+pub fn build(
+    conn: &Connection,
+    args: &AuthzMatrixArgs,
+) -> Result<Reply<AuthzMatrix>, CommandError> {
+    if args.limit == 0 || args.limit > MAX_LIMIT {
+        return Err(usage(format!("--limit must be 1 to {MAX_LIMIT}")));
+    }
+    let terms = terms(&args.filter)?;
+    let given = args.sessions.as_deref().map(given_sessions).transpose()?;
+    let after = args.after.as_deref().map(cursor).transpose()?;
+
+    let empty = !any_result(conn).map_err(|e| store_error(&e))?;
+    let (columns, not_shown) = match given {
+        Some(columns) => (columns, 0),
+        None => stored_sessions(conn)?,
+    };
+    let page = args.limit as usize;
+    let mut shapes = if empty {
+        Vec::new()
+    } else {
+        matrix_shapes(
+            conn,
+            &ShapeQuery {
+                sessions: Some(&columns),
+                host: terms.host.as_deref(),
+                path: terms.path.as_deref(),
+                method: terms.method.as_deref(),
+                shape: terms.shape.as_deref(),
+                surprising_only: args.surprising,
+                after: after.as_ref().map(|(s, k)| ShapeCursor {
+                    surprising: *s,
+                    shape_key: k,
+                }),
+                limit: page + 1,
+            },
+        )
+        .map_err(|e| store_error(&e))?
+    };
+    let more = shapes.len() > page;
+    shapes.truncate(page);
+
+    let keys: Vec<String> = shapes.iter().map(|s| s.shape_key.clone()).collect();
+    let mut wanted = columns.clone();
+    if !wanted.iter().any(|s| s == ANON) {
+        wanted.push(ANON.to_owned());
+    }
+    let latest = latest_of(conn, &keys, &wanted)?;
+    let mut by_shape: HashMap<&str, HashMap<&str, &ResultRow>> = HashMap::new();
+    for row in &latest {
+        by_shape
+            .entry(row.shape_key.as_str())
+            .or_default()
+            .insert(row.session.as_str(), row);
+    }
+    let none = HashMap::new();
+    let mut rows = Vec::with_capacity(shapes.len());
+    for shape in &shapes {
+        let reference = reference_of(conn, &shape.shape_key).map_err(|e| store_error(&e))?;
+        let cells = by_shape.get(shape.shape_key.as_str()).unwrap_or(&none);
+        rows.push(row_of(shape, &columns, cells, reference));
+    }
+    let next_cursor = if more {
+        shapes
+            .last()
+            .map(|s| format!("{}:{}", u8::from(s.surprising), s.shape_key))
+    } else {
+        None
+    };
+    let surprising = rows.iter().filter(|r| r.surprising).count();
+    let mut matrix = AuthzMatrix {
+        empty,
+        abbreviations: abbreviations(&columns),
+        sessions: columns,
+        sessions_not_shown: not_shown,
+        filter: args.filter.clone(),
+        surprising_only: args.surprising,
+        order: ORDER.to_owned(),
+        shown: u64::try_from(rows.len()).unwrap_or(u64::MAX),
+        surprising: u64::try_from(surprising).unwrap_or(u64::MAX),
+        more,
+        next_cursor,
+        rows,
+        legend: legend(),
+        text: String::new(),
+    };
+    matrix.text = render(&matrix);
+    Ok(reply_of(matrix, args))
+}
+
+/// The reply: the matrix and its advice (the sessions left out, the next
+/// page or the first surprising cell's diff, or the compare to run first).
+fn reply_of(matrix: AuthzMatrix, args: &AuthzMatrixArgs) -> Reply<AuthzMatrix> {
+    let not_shown = matrix.sessions_not_shown;
+    let empty = matrix.empty;
+    let first_diff = matrix
+        .rows
+        .iter()
+        .flat_map(|r| &r.cells)
+        .find(|c| c.surprising)
+        .and_then(|c| c.diff.clone());
+    let next = matrix
+        .next_cursor
+        .as_deref()
+        .map(|c| more_command(args, &matrix.sessions, c));
+    let mut reply = Reply::new(matrix);
+    if not_shown > 0 {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Info,
+            "sessions-not-shown",
+            format!(
+                "{not_shown} more sessions have results: choose at most {MAX_COLUMNS} columns with --sessions"
+            ),
+        ));
+    }
+    if empty {
+        reply = reply.next("teapot authz compare --sessions anon --dry-run");
+    } else if let Some(next) = next {
+        reply = reply.next(next);
+    } else if let Some(diff) = first_diff {
+        reply = reply.next(diff);
+    }
+    reply
+}
+
+/// The command for the page after this one: the same filter, columns and
+/// `--surprising`.
+fn more_command(args: &AuthzMatrixArgs, columns: &[String], cursor: &str) -> String {
+    let mut command = String::from("teapot authz matrix");
+    for term in &args.filter {
+        let _ = write!(command, " {}", shell_word(term));
+    }
+    if args.sessions.is_some() {
+        let _ = write!(command, " --sessions {}", shell_word(&columns.join(",")));
+    }
+    if args.surprising {
+        command.push_str(" --surprising");
+    }
+    let _ = write!(
+        command,
+        " --limit {} --after {}",
+        args.limit,
+        shell_word(cursor)
+    );
+    command
+}
+
+// ---- Text ----------------------------------------------------------------------
+
+/// `text` as printable-ASCII units, one per character: a character outside
+/// `' '..='~'` (and `\`) is written `\u{...}`, so no character can move the
+/// columns of the grid.
+fn units(text: &str) -> Vec<String> {
+    text.chars()
+        .map(|c| match c {
+            '\\' => "\\\\".to_owned(),
+            ' '..='~' => c.to_string(),
+            _ => format!("\\u{{{:x}}}", u32::from(c)),
+        })
+        .collect()
+}
+
+/// `text` escaped and cut in the middle to at most `width` columns, with
+/// `...` where it was cut; an escape is never split.
+fn cut_middle(text: &str, width: usize) -> String {
+    let parts = units(text);
+    let total: usize = parts.iter().map(String::len).sum();
+    if total <= width {
+        return parts.concat();
+    }
+    let room = width.saturating_sub(3);
+    let tail_room = room / 2;
+    let head_room = room - tail_room;
+    let mut head = String::new();
+    for part in &parts {
+        if head.len() + part.len() > head_room {
+            break;
+        }
+        head.push_str(part);
+    }
+    let mut tail: Vec<&str> = Vec::new();
+    let mut tail_len = 0;
+    for part in parts.iter().rev() {
+        if tail_len + part.len() > tail_room {
+            break;
+        }
+        tail_len += part.len();
+        tail.push(part);
+    }
+    tail.reverse();
+    format!("{head}...{}", tail.concat())
+}
+
+/// `text` escaped and cut at the end to at most `width` columns.
+fn cut_end(text: &str, width: usize) -> String {
+    let parts = units(text);
+    let total: usize = parts.iter().map(String::len).sum();
+    if total <= width {
+        return parts.concat();
+    }
+    let mut out = String::new();
+    for part in &parts {
+        if out.len() + part.len() + 3 > width {
+            break;
+        }
+        out.push_str(part);
+    }
+    out.push_str("...");
+    out
+}
+
+/// The width of one session column (2 to 8): as wide as the path column
+/// allows.
+fn column_width(columns: usize) -> usize {
+    if columns == 0 {
+        return 2;
+    }
+    let room = WIDTH.saturating_sub(2 + METHOD + 1 + MIN_PATH);
+    (room / columns).saturating_sub(1).clamp(2, 8)
+}
+
+/// The column headers: each session escaped and cut to the column width,
+/// made unique with its column number when two would read the same.
+#[must_use]
+pub fn abbreviations(columns: &[String]) -> Vec<String> {
+    let width = column_width(columns.len());
+    let short = |name: &str, w: usize| -> String {
+        let mut out = String::new();
+        for part in units(name) {
+            if out.len() + part.len() > w {
+                break;
+            }
+            out.push_str(&part);
+        }
+        out
+    };
+    let first: Vec<String> = columns.iter().map(|c| short(c, width)).collect();
+    let mut out = first.clone();
+    for (i, slot) in out.iter_mut().enumerate() {
+        let clash = first
+            .iter()
+            .enumerate()
+            .any(|(j, o)| j != i && *o == first[i]);
+        if clash || slot.is_empty() {
+            let n = (i + 1).to_string();
+            *slot = format!("{}{n}", short(&columns[i], width.saturating_sub(n.len())));
+        }
+    }
+    for i in 0..out.len() {
+        if out.iter().enumerate().any(|(j, o)| j != i && *o == out[i]) {
+            out[i] = format!("c{}", i + 1);
+        }
+    }
+    out
+}
+
+fn push_line(out: &mut String, line: &str) {
+    out.push_str(line.trim_end());
+    out.push('\n');
+}
+
+/// The note under a row: why it is surprising, where it was seen, and the
+/// skipped cells' reasons. Empty when there is nothing to say.
+fn note_of(row: &MatrixRow) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if row.surprising {
+        let reasons: Vec<&str> = row.reasons.iter().map(|r| r.as_str()).collect();
+        let seen = row.seen_in.as_ref().map_or_else(
+            || "unknown".to_owned(),
+            |s| {
+                if s.is_empty() {
+                    "no session".to_owned()
+                } else {
+                    s.join(", ")
+                }
+            },
+        );
+        parts.push(format!("{}; seen in: {seen}", reasons.join(", ")));
+    }
+    let skipped: Vec<String> = row
+        .cells
+        .iter()
+        .filter(|c| c.state == "skipped")
+        .map(|c| format!("{} {}", c.session, c.reason.as_deref().unwrap_or("-")))
+        .collect();
+    if !skipped.is_empty() {
+        parts.push(format!("skipped: {}", skipped.join(", ")));
+    }
+    parts.join("; ")
+}
+
+/// The grid as text: at most [`WIDTH`] columns of printable ASCII per line
+/// (module docs of the types).
+#[must_use]
+pub fn render(matrix: &AuthzMatrix) -> String {
+    let mut out = String::new();
+    if matrix.empty {
+        push_line(
+            &mut out,
+            "No authorization results yet: `teapot authz compare` stores them.",
+        );
+        return out;
+    }
+    if matrix.rows.is_empty() {
+        push_line(
+            &mut out,
+            if matrix.filter.is_empty() && !matrix.surprising_only {
+                "No shape has a result for these sessions."
+            } else {
+                "No shape matches."
+            },
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "Authorization matrix: {} shapes, {} surprising (surprising first){}",
+            matrix.shown,
+            matrix.surprising,
+            if matrix.more { "; more follow" } else { "" }
+        );
+    }
+    let width = column_width(matrix.sessions.len());
+    let path_width = WIDTH.saturating_sub(2 + METHOD + 1 + matrix.sessions.len() * (width + 1));
+    let cells = |marks: &[&str]| -> String {
+        marks.iter().fold(String::new(), |mut s, m| {
+            let _ = write!(s, " {m:<width$}");
+            s
+        })
+    };
+    if !matrix.rows.is_empty() {
+        let heads: Vec<&str> = matrix.abbreviations.iter().map(String::as_str).collect();
+        push_line(
+            &mut out,
+            &format!(
+                "  {:<METHOD$} {:<path_width$}{}",
+                "METHOD",
+                "PATH",
+                cells(&heads)
+            ),
+        );
+    }
+    let mut host: Option<&str> = None;
+    for row in &matrix.rows {
+        let row_host = row.host.as_deref().unwrap_or("(not in the site map)");
+        if host != Some(row_host) {
+            push_line(&mut out, &cut_middle(row_host, WIDTH));
+            host = Some(row_host);
+        }
+        let label = match (&row.path, &row.operation) {
+            (Some(path), Some(op)) => format!("{path} {op}"),
+            (Some(path), None) => path.clone(),
+            (None, _) => row.shape_key.clone(),
+        };
+        let marks: Vec<&str> = row.cells.iter().map(|c| c.mark.as_str()).collect();
+        push_line(
+            &mut out,
+            &format!(
+                "{} {:<METHOD$} {:<path_width$}{}",
+                if row.surprising { '*' } else { ' ' },
+                cut_end(row.method.as_deref().unwrap_or("?"), METHOD),
+                cut_middle(&label, path_width),
+                cells(&marks)
+            ),
+        );
+        let note = note_of(row);
+        if !note.is_empty() {
+            push_line(&mut out, &format!("    {}", cut_end(&note, WIDTH - 4)));
+        }
+    }
+    // The columns, in full.
+    let mut line = String::from("Sessions:");
+    for (abbr, name) in matrix.abbreviations.iter().zip(&matrix.sessions) {
+        let item = format!(" {abbr}={}", cut_end(name, 32));
+        if line.len() + item.len() > WIDTH {
+            push_line(&mut out, &line);
+            line = String::from("         ");
+        }
+        line.push_str(&item);
+    }
+    push_line(&mut out, &line);
+    let mut line = String::from("Legend:");
+    for entry in &matrix.legend {
+        let item = format!(" {} {}.", entry.mark, entry.meaning);
+        if line.len() + item.len() > WIDTH {
+            push_line(&mut out, &line);
+            line = String::from("       ");
+        }
+        line.push_str(&item);
+    }
+    push_line(&mut out, &line);
+    out
+}
+
+fn matrix(
+    ctx: &impl ProjectCtx,
+    args: &AuthzMatrixArgs,
+) -> Result<Reply<AuthzMatrix>, CommandError> {
+    let reader = open_reader(ctx)?;
+    build(reader.connection(), args)
+}
+
+macro_rules! matrix_handler {
+    ($ctx:ty) => {
+        impl Handler<$ctx> for AuthzMatrixCommand {
+            fn run(
+                ctx: &$ctx,
+                args: AuthzMatrixArgs,
+            ) -> impl Future<Output = Result<Reply<AuthzMatrix>, CommandError>> + Send {
+                ready(matrix(ctx, &args))
+            }
+        }
+    };
+}
+
+matrix_handler!(Offline);
+matrix_handler!(EngineCtx);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn units_escape_everything_outside_printable_ascii() {
+        assert_eq!(
+            units("/a\u{202e}b\\c\n").concat(),
+            "/a\\u{202e}b\\\\c\\u{a}"
+        );
+        assert!(units("\u{1b}[2J").concat().is_ascii());
+    }
+
+    #[test]
+    fn a_long_path_is_cut_in_the_middle_and_never_inside_an_escape() {
+        let path = format!("/api/{}\u{202e}/{}", "a".repeat(40), "z".repeat(40));
+        for width in 10..60 {
+            let cut = cut_middle(&path, width);
+            assert!(cut.len() <= width, "{width}: {cut}");
+            assert!(cut.contains("..."), "{cut}");
+            assert!(cut.starts_with("/api"), "{cut}");
+            assert!(cut.ends_with('z'), "{cut}");
+            // An escape is whole or absent.
+            if let Some(at) = cut.find("\\u{") {
+                assert!(cut[at..].starts_with("\\u{202e}"), "{cut}");
+            }
+        }
+        assert_eq!(cut_middle("/short", 20), "/short");
+    }
+
+    #[test]
+    fn abbreviations_fit_and_are_unique() {
+        let names: Vec<String> = [
+            "administrator-one",
+            "administrator-two",
+            "alice",
+            "bob",
+            "carol",
+            "dave",
+            "eve",
+            "anon",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        let short = abbreviations(&names);
+        let width = column_width(names.len());
+        assert!(short.iter().all(|s| s.len() <= width && !s.is_empty()));
+        for (i, a) in short.iter().enumerate() {
+            assert!(short.iter().skip(i + 1).all(|b| b != a), "{short:?}");
+        }
+        // Both names that read the same get their column number.
+        assert_eq!(&short[..2], ["adm1", "adm2"]);
+        assert_eq!(abbreviations(&["alice".to_owned()]), vec!["alice"]);
+    }
+
+    #[test]
+    fn the_filter_takes_host_path_method_and_shape_and_refuses_the_rest() {
+        let t = terms(&[
+            "host:app.test".to_owned(),
+            "path:/api".to_owned(),
+            "method:GET".to_owned(),
+        ])
+        .expect("terms");
+        assert_eq!(t.host.as_deref(), Some("app.test"));
+        assert_eq!(t.path.as_deref(), Some("/api"));
+        assert_eq!(t.method.as_deref(), Some("GET"));
+        for bad in [
+            "status:200",
+            "host:*.test",
+            "host:a or host:b",
+            "not path:/x",
+            "login",
+            "host:a host:b",
+        ] {
+            let e = terms(&[bad.to_owned()]).expect_err(bad);
+            assert_eq!(e.exit().code(), 1, "{bad}");
+        }
+        assert_eq!(terms(&[]).expect("empty"), Terms::default());
+    }
+
+    #[test]
+    fn cursors_and_sessions_are_checked() {
+        assert_eq!(cursor("1:s1-abc").expect("ok"), (true, "s1-abc".to_owned()));
+        for bad in ["", "2:s1", "1:", "s1-abc", "1:s1 x", "0:'"] {
+            assert!(cursor(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            given_sessions("anon,bob,alice,bob").expect("ok"),
+            vec!["bob", "alice", "anon"]
+        );
+        assert!(given_sessions(",").is_err());
+        assert!(given_sessions("a,b,c,d,e,f,g,h,i").is_err());
+        assert!(given_sessions("none").is_err());
+    }
+}

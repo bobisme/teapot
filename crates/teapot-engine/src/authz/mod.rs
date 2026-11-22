@@ -838,6 +838,11 @@ pub async fn compare_flow<R: Resolve + 'static, D: Dial>(
 /// A `same` of a session other than the reference is marked `check`
 /// (module docs of `teapot_api::commands::authz_compare`). When anonymous
 /// got the same answer too, every such cell says `public?` instead.
+///
+/// bn-10kq: the rule is `teapot_core::authz::surprise`, which `authz
+/// matrix` applies for its `surprising` flag, so the two never disagree on
+/// which cells are marked. The compare has no sessions-seen data, so its
+/// codes are `public` (`public?`) or `check`.
 #[must_use]
 pub fn notes(reference: Option<&SessionRef>, cells: &[Cell]) -> Vec<Option<&'static str>> {
     let anon_same = cells
@@ -846,12 +851,14 @@ pub fn notes(reference: Option<&SessionRef>, cells: &[Cell]) -> Vec<Option<&'sta
     cells
         .iter()
         .map(|c| {
-            let other = reference.is_none_or(|r| r.as_str() != c.session);
-            (c.class == "same" && other).then_some(if anon_same {
-                "public?: anonymous got the same answer too"
-            } else {
-                "check: another session got the same answer"
+            teapot_core::authz::surprise(&teapot_core::authz::CellFacts {
+                session: &c.session,
+                class: c.class,
+                reference: reference.map(SessionRef::as_str),
+                anon_same,
+                seen_in: None,
             })
+            .map(teapot_core::authz::Surprise::compare_note)
         })
         .collect()
 }

@@ -1,0 +1,65 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Show the stored authorization results as a grid of endpoints by session, surprising cells marked
+
+Usage: teapot authz matrix [OPTIONS] [FILTER]...
+
+Arguments:
+  [FILTER]...  Filter terms on the shapes: `host:`, `path:`, `method:`, `shape:`
+               (no wildcards, each at most once); every term must match.
+
+Options:
+      --after <CURSOR>       Start after this row: the `next_cursor` of the page before.
+  -n, --limit <LIMIT>        Most shape rows, 1 to 1000. [default: 50]
+      --sessions <SESSIONS>  The session columns, comma-separated (`alice,bob,anon`); at most 8.
+                             Default: every session that has a result (`anon` last; the first 8).
+      --surprising           Only the surprising rows.
+  -h, --help                 Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Reads the results `authz compare` stored and lays them out: one row per endpoint shape, one column per session (--sessions, or every session with a result, anon last; at most 8), each cell the latest result: same, different, denied, blocked, skipped (with its reason), reference (the session the requests were compared against) or untested. Every same cell is surprising, as the compare marks it `check`; the reason says why: public (anonymous gets it too), seen-only-as (the site map saw the endpoint only in other sessions' own traffic) or check. Surprising rows come first, across pages: --limit rows (default 50, at most 1000), then `Next:` with --after. FILTER takes host:, path: (a template prefix), method: and shape: terms, answered from the site map without reading flows; other terms are refused. The text grid fits 80 columns, with abbreviated session names and a legend; --json has every cell's class, reason, status, time, job, evidence flow ids and the `teapot flows diff` command. Paths and names are escaped in text and whole in JSON. Read-only: sends nothing, and gives the same answer with or without an engine.
+
+Examples:
+  # The whole matrix, surprising rows first
+  teapot authz matrix
+
+  # Three columns, one host
+  teapot authz matrix 'host:app.example.test' --sessions alice,bob,anon
+
+  # Only the surprising rows
+  teapot authz matrix --surprising
+
+  # As JSON for an agent
+  teapot authz matrix --json
+
+Agent workflow:
+  # Compare first (the matrix reads what it stored)
+  teapot authz compare 'host:app.example.test' --sessions bob,anon --wait
+
+  # Read the matrix
+  teapot authz matrix --surprising --json
+  {"matrix":{"empty":false,"sessions":["alice","bob","anon"],...,"rows":[{"shape_key":"s1-...","method":"GET","host":"https://app.example.test","path":"/api/orders/{id}","seen_in":["alice"],"reference":"alice","surprising":true,"reasons":["seen-only-as"],"cells":[{"session":"bob","state":"same","mark":"So","evidence":[57,58,59],"diff":"teapot flows diff 57 59","surprising":true,"surprise":"seen-only-as",...},...]}],...},"advice":[...]}
+
+  # Look at the surprising cell
+  teapot flows diff 57 59
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

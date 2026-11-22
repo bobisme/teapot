@@ -894,6 +894,11 @@ fn real_output_validates_against_the_published_schema() {
     seen.case(&lab, &["macros", "check", "order"], &[3]);
     seen.case(&lab, &["macros", "check", "nothing"], &[1]);
 
+    // bn-10kq: authz matrix (no result stored: the empty state; a refused
+    // filter term; authz_matrix.rs has the real grid).
+    seen.case(&lab, &["authz", "matrix"], &[0]);
+    seen.case(&lab, &["authz", "matrix", "status:200"], &[1]);
+
     // Which commands were checked how.
     let infos = infos();
     let structural: BTreeSet<&str> = STRUCTURAL_ONLY.iter().map(|(n, _)| *n).collect();
@@ -1639,6 +1644,9 @@ const SHOWS_CAPTURED: &[&str] = &[
     "crawl.stop",
     // bn-yur1: authz compare (methods and paths come from captured flows).
     "authz.compare",
+    // bn-10kq: authz matrix (hosts and paths come from captured flows, session
+    // names from the project).
+    "authz.matrix",
 ];
 
 /// Every other command, and why it prints no captured bytes. A new command is
@@ -2008,6 +2016,11 @@ const ESCAPE_TESTED_IN: &[(&str, &str)] = &[
     (
         "authz.compare",
         "authz_compare.rs: a_hostile_path_is_escaped_in_text_and_the_row_is_still_reported",
+    ),
+    // bn-10kq: authz matrix.
+    (
+        "authz.matrix",
+        "authz_matrix.rs: a_right_to_left_override_in_a_path_does_not_move_the_columns",
     ),
 ];
 

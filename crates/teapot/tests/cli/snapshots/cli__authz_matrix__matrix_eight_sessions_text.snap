@@ -1,0 +1,26 @@
+---
+source: crates/teapot/tests/cli/authz_matrix.rs
+expression: text
+---
+Authorization matrix: 4 shapes, 3 surprising (surprising first)
+  METHOD  PATH                           adm1 adm2 alic bob  caro dave eve- anon
+https://billing.example.test
+* GET     /api/v2/organi...ments/history N    N    R    So   N    So   K    N
+    seen-only-as; seen in: alice-the-auditor; skipped: eve-external-contracto...
+https://shop.example.test
+* GET     /api/catalog                   Sp   Sp   R    Sp   Sp   Sp   Sp   Sp
+    public; seen in: carol-from-accounting
+(not in the site map)
+* ?       s1-0004                        D    D    R    D    D    S!   D    D
+    check; seen in: unknown
+https://shop.example.test
+  DELETE  /api/orders/{id}               N    N    R    N    N    N    N    N
+Sessions: adm1=administrator-of-billing adm2=administrator-of-support
+          alic=alice-the-auditor bob=bob caro=carol-from-accounting dave=dave
+          eve-=eve-external-contractor anon=anon
+Legend: * a surprising row. Sp same, surprising: public (anonymous gets it too).
+        So same, surprising: seen only as other sessions (seen-only-as).
+        S! same, surprising: check (another session got it). D different.
+        N denied. B blocked. K skipped (the reason is on the note line).
+        R reference (the session compared against). . untested.
+        ? a class this build does not know.
