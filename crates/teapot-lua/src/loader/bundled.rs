@@ -80,7 +80,10 @@ pub const ALL: &[Bundled] = &[
     // bn-1stm: active OS command injection.
 
     // bn-4xv0: active server-side template injection.
-
+    Bundled {
+        name: "active-ssti",
+        text: include_str!("../../bundled/active-ssti.lua"),
+    },
     // bn-3s39: active path traversal.
 
     // bn-3bdi: active XXE.

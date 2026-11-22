@@ -13,6 +13,7 @@ passive-jwt           bundled  running   -                 0      0       -     
 passive-csrf          bundled  running   -                 0      0       -       -
 lead-rules            bundled  running   -                 0      0       -       -
 active-xss            bundled  running   -                 0      0       -       -
+active-ssti           bundled  running   -                 0      0       -       -
 active-redirect-crlf  bundled  running   -                 0      0       -       -
 active-host-cors      bundled  running   -                 0      0       -       -
 active-exposed        bundled  running   -                 0      0       -       -
