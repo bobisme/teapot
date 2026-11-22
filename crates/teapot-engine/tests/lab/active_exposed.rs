@@ -338,8 +338,10 @@ fn the_planted_files_are_found_each_once_and_no_value_is_kept() {
     // are the scan's; the check's own share is its declared ceiling or less.
     // The peer's count is what the job counted (above); the check sent at
     // one of the three points only.
+    // bn-zjj3: the reproduction stage's sends are counted separately.
+    let repro = report["reproductions"]["sent"].as_u64().unwrap_or(0);
     let own = sent
-        .checked_sub(3 + 3 * 3)
+        .checked_sub(3 + 3 * 3 + repro)
         .expect("the baseline and the probes were sent");
     assert!(
         own <= CEILING_THOROUGH,
@@ -406,8 +408,10 @@ fn the_quick_profile_asks_for_eight_names_and_two_random_ones() {
         !found.iter().any(|(n, _)| n == "administrator"),
         "{found:?}"
     );
+    // bn-zjj3: the reproduction stage's sends are counted separately.
+    let repro = report["reproductions"]["sent"].as_u64().unwrap_or(0);
     let own = sent
-        .checked_sub(3 + 3 * 3)
+        .checked_sub(3 + 3 * 3 + repro)
         .expect("the baseline and the probes were sent");
     assert!(own <= 10, "the check sent {own}: {report}");
     lab.stop();

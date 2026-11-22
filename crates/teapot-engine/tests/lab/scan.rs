@@ -104,6 +104,11 @@ struct Lab {
 
 impl Lab {
     fn start(scripts: &[(&str, &str)]) -> Self {
+        Self::start_with(scripts, "")
+    }
+
+    /// `config` is appended to the project's `config.toml`.
+    fn start_with(scripts: &[(&str, &str)], config: &str) -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = tmp.path();
         let project = root.join("p");
@@ -116,7 +121,7 @@ impl Lab {
         }
         std::fs::write(
             project.join(".teapot/config.toml"),
-            "[proxy]\nport = 0\nworkers = 2\n",
+            format!("[proxy]\nport = 0\nworkers = 2\n{config}"),
         )
         .expect("config");
         let env = Env::new()
@@ -177,15 +182,33 @@ impl Lab {
     /// One request through the proxy to the testbed; the stored flow's id
     /// once it can be read.
     fn capture(&self, method: &str, path: &str, body: &str) -> FlowId {
+        self.capture_with(method, path, body, &[])
+    }
+
+    /// [`Self::capture`] with more request headers (bn-zjj3).
+    fn capture_with(
+        &self,
+        method: &str,
+        path: &str,
+        body: &str,
+        headers: &[(String, String)],
+    ) -> FlowId {
         let origin = self.testbed.http_addr();
+        let mut extra = String::new();
+        for (name, value) in headers {
+            extra.push_str(name);
+            extra.push_str(": ");
+            extra.push_str(value);
+            extra.push_str("\r\n");
+        }
         let before = self.query("SELECT count(*) FROM flows");
         let mut stream = TcpStream::connect(self.started.listener).expect("connect");
         stream.set_read_timeout(Some(GUARD)).expect("hang guard");
         let head = if body.is_empty() {
-            String::new()
+            extra
         } else {
             format!(
-                "content-type: application/x-www-form-urlencoded\r\ncontent-length: {}\r\n",
+                "content-type: application/x-www-form-urlencoded\r\ncontent-length: {}\r\n{extra}",
                 body.len()
             )
         };
@@ -592,5 +615,367 @@ fn one_check_at_one_endpoint() {
     );
     let tested = lab.query("SELECT count(*) FROM endpoint_tests WHERE kind = 'scanned'");
     assert_eq!(tested, 2, "one endpoint test per work item run");
+    lab.stop();
+}
+
+// ---- Reproductions at scan end (bn-zjj3) -------------------------------------------------
+
+/// Checks that report a finding with its retest condition (`detail.verify`),
+/// one without, and a passive check that finds on every POST.
+const REPRO_CHECKS: &str = r#"local t = require("teapot")
+local function verifying(id, severity)
+  t.check.active{
+    id = id, title = "Reproducible " .. id, severity = severity, payloads = 1,
+    points = { "query" },
+    run = function(ctx)
+      local r = ctx:send(ctx.point:with("v1"))
+      ctx:report{ confidence = "firm", evidence = { r },
+                  detail = { verify = "status:" .. r.status } }
+      return {}
+    end,
+  }
+end
+verifying("lab.sev-a", "low")
+verifying("lab.sev-b", "high")
+verifying("lab.sev-c", "medium")
+t.check.active{
+  id = "lab.nocond", title = "No condition", severity = "medium", payloads = 1,
+  points = { "query" },
+  run = function(ctx)
+    local r = ctx:send(ctx.point:with("n1"))
+    ctx:report{ confidence = "firm", evidence = { r }, detail = { seen = true } }
+    return {}
+  end,
+}
+t.check.passive{
+  id = "lab.post-find", title = "A POST", severity = "medium", methods = { "POST" },
+  run = function(flow)
+    return { detail = { verify = "status:200" } }
+  end,
+}
+"#;
+
+/// `n` request headers no check reads.
+fn noise(n: usize) -> Vec<(String, String)> {
+    (1..=n)
+        .map(|i| (format!("x-noise-{i}"), format!("irrelevant-{i}")))
+        .collect()
+}
+
+/// A stored flow's request header names (lower case) and its status.
+fn request_names(lab: &Lab, flow: i64) -> Vec<String> {
+    let Ok(OpValue::Flow(f)) = flows::get(&*lab.started.engine, FlowId(flow.unsigned_abs())) else {
+        panic!("flow {flow} is not readable");
+    };
+    f.flow
+        .request
+        .headers
+        .iter()
+        .map(|h| String::from_utf8_lossy(h.name()).to_ascii_lowercase())
+        .collect()
+}
+
+fn repro_flow(lab: &Lab, check: &str) -> i64 {
+    lab.query(&format!(
+        "SELECT coalesce(repro_flow, 0) FROM findings WHERE check_id = '{check}'"
+    ))
+}
+
+fn repro_state(lab: &Lab, check: &str) -> String {
+    lab.text(&format!(
+        "SELECT repro_state FROM findings WHERE check_id = '{check}'"
+    ))
+}
+
+fn repro_note(lab: &Lab, check: &str, key: &str) -> String {
+    lab.text(&format!(
+        "SELECT coalesce(CAST(json_extract(repro_note, '$.{key}') AS TEXT), '') FROM findings WHERE check_id = '{check}'"
+    ))
+}
+
+/// The dry run's upper bound: the requests a scan may send at most,
+/// reproductions included.
+fn at_most(lab: &Lab, args: &Value) -> u64 {
+    let mut dry = args.clone();
+    dry["dry_run"] = json!(true);
+    let plan = lab.ok("scan.start", &dry);
+    plan["plan"]["requests"]["at_most"]
+        .as_u64()
+        .expect("at_most")
+}
+
+fn exact(lab: &Lab, args: &Value) -> u64 {
+    let mut dry = args.clone();
+    dry["dry_run"] = json!(true);
+    let plan = lab.ok("scan.start", &dry);
+    plan["plan"]["requests"]["exact_if_silent"]
+        .as_u64()
+        .expect("exact")
+}
+
+#[test]
+fn a_finding_on_a_request_with_12_irrelevant_headers_gets_a_reproduction_without_them() {
+    let lab = Lab::start(&[("repro", REPRO_CHECKS)]);
+    let flow = lab.capture_with("GET", "/app/vuln/xss/html?page=1", "", &noise(12));
+    let args = json!({"target": flow.0.to_string(), "checks": "lab.sev-a", "profile": "thorough"});
+    let bound = at_most(&lab, &args);
+    let before = lab.requests();
+    let mut run = args;
+    run["wait"] = json!(true);
+    let report = lab.ok("scan.start", &run);
+    let peer = lab.requests() - before;
+    let repros = &report["reproductions"];
+    assert_eq!(repros["minimised"], 1, "{report}");
+    assert_eq!(repros["full"], 0, "{report}");
+    assert_eq!(repro_state(&lab, "lab.sev-a"), "minimised");
+    assert_eq!(repro_note(&lab, "lab.sev-a", "complete"), "1");
+    // The evidence request carries the noise; the reproduction none of it.
+    let evidence = lab.query(
+        "SELECT flow FROM finding_evidence WHERE finding = (SELECT id FROM findings) LIMIT 1",
+    );
+    let sent = request_names(&lab, evidence);
+    for i in 1..=12 {
+        assert!(sent.contains(&format!("x-noise-{i}")), "{sent:?}");
+    }
+    let repro = repro_flow(&lab, "lab.sev-a");
+    assert!(repro > 0 && repro != evidence, "a reproduction flow");
+    let kept = request_names(&lab, repro);
+    assert!(
+        kept.iter().all(|n| !n.starts_with("x-noise-")),
+        "irrelevant headers are gone: {kept:?}"
+    );
+    assert!(kept.contains(&"host".to_owned()), "{kept:?}");
+    // The condition is the check's, kept as reported.
+    assert_eq!(
+        lab.text("SELECT json_extract(detail, '$.verify') FROM findings"),
+        "status:200"
+    );
+    // Inside the plan: the scan, then the stage, at the peer.
+    let stage = repros["sent"].as_u64().expect("sent");
+    assert!(
+        stage >= 2 && stage <= repros["limit"].as_u64().expect("limit"),
+        "{report}"
+    );
+    assert!(
+        stage <= repros["budget"].as_u64().expect("budget"),
+        "{report}"
+    );
+    assert_eq!(
+        peer,
+        3 + 3 + 1 + stage,
+        "the peer saw the scan and the stage: {report}"
+    );
+    assert_eq!(report["sent"], json!(peer), "the job counted them all");
+    assert!(peer <= bound, "{peer} <= the plan's upper bound {bound}");
+    lab.stop();
+}
+
+#[test]
+fn a_scan_whose_budget_is_used_up_leaves_not_minimised_and_stays_inside_max_requests() {
+    let lab = Lab::start(&[("repro", REPRO_CHECKS)]);
+    let flow = lab.capture_with("GET", "/app/vuln/xss/html?page=1", "", &noise(12));
+    let args = json!({"target": flow.0.to_string(), "checks": "lab.sev-a", "profile": "thorough"});
+    let used = exact(&lab, &args);
+    assert!(used > 0);
+    let before = lab.requests();
+    let mut run = args;
+    run["wait"] = json!(true);
+    run["max_requests"] = json!(used);
+    let report = lab.ok("scan.start", &run);
+    assert_eq!(
+        lab.requests() - before,
+        used,
+        "exactly --max-requests at the peer: {report}"
+    );
+    assert_eq!(report["reproductions"]["sent"], 0, "{report}");
+    assert_eq!(report["reproductions"]["minimised"], 0, "{report}");
+    assert_eq!(report["reproductions"]["full"], 1, "{report}");
+    assert_eq!(
+        report["reproductions"]["full_by_reason"][0]["reason"], "budget",
+        "{report}"
+    );
+    assert_eq!(report["reproductions"]["ended"], "budget", "{report}");
+    assert_eq!(repro_state(&lab, "lab.sev-a"), "not-minimised");
+    assert_eq!(
+        repro_flow(&lab, "lab.sev-a"),
+        0,
+        "the evidence request stands"
+    );
+    assert_eq!(repro_note(&lab, "lab.sev-a", "reason"), "budget");
+    lab.stop();
+}
+
+#[test]
+fn a_budget_that_ends_the_stage_midway_keeps_what_was_judged_and_sends_nothing_more() {
+    let lab = Lab::start(&[("repro", REPRO_CHECKS)]);
+    let flow = lab.capture_with("GET", "/app/vuln/xss/html?page=1", "", &noise(12));
+    let args = json!({"target": flow.0.to_string(), "checks": "lab.sev-a", "profile": "thorough"});
+    let used = exact(&lab, &args);
+    let before = lab.requests();
+    let mut run = args;
+    run["wait"] = json!(true);
+    // The original once, then one candidate: with every part irrelevant
+    // the first candidate takes half of them out and is the same; the
+    // budget ends the search there.
+    run["max_requests"] = json!(used + 2);
+    let report = lab.ok("scan.start", &run);
+    assert_eq!(lab.requests() - before, used + 2, "{report}");
+    assert_eq!(report["reproductions"]["sent"], 2, "{report}");
+    assert_eq!(report["reproductions"]["minimised"], 1, "{report}");
+    assert_eq!(report["reproductions"]["partial"], 1, "{report}");
+    assert_eq!(report["reproductions"]["ended"], "budget", "{report}");
+    assert_eq!(repro_state(&lab, "lab.sev-a"), "minimised");
+    assert_eq!(repro_note(&lab, "lab.sev-a", "complete"), "0");
+    let kept = request_names(&lab, repro_flow(&lab, "lab.sev-a"));
+    assert!(
+        kept.iter().filter(|n| n.starts_with("x-noise-")).count() < 12,
+        "something was taken out: {kept:?}"
+    );
+    lab.stop();
+}
+
+#[test]
+fn findings_are_taken_severity_first_and_repro_max_bounds_each_and_the_stage() {
+    let lab = Lab::start_with(&[("repro", REPRO_CHECKS)], "[scan]\nrepro-max = 4\n");
+    let flow = lab.capture_with("GET", "/app/vuln/xss/html?page=1", "", &noise(12));
+    let args = json!({"target": flow.0.to_string(),
+                      "checks": "lab.sev-a,lab.sev-b,lab.sev-c", "profile": "thorough"});
+    let bound = at_most(&lab, &args);
+    let before = lab.requests();
+    let mut run = args;
+    run["wait"] = json!(true);
+    let report = lab.ok("scan.start", &run);
+    let peer = lab.requests() - before;
+    let repros = &report["reproductions"];
+    // low, high and medium were found in id order (a, b, c): taken high,
+    // medium, low.
+    let id = |check: &str| {
+        lab.query(&format!(
+            "SELECT id FROM findings WHERE check_id = '{check}'"
+        ))
+    };
+    let (low, high, medium) = (id("lab.sev-a"), id("lab.sev-b"), id("lab.sev-c"));
+    assert_eq!(repros["order"], json!([high, medium, low]), "{report}");
+    let made = [
+        repro_flow(&lab, "lab.sev-b"),
+        repro_flow(&lab, "lab.sev-c"),
+        repro_flow(&lab, "lab.sev-a"),
+    ];
+    assert!(
+        0 < made[0] && made[0] < made[1] && made[1] < made[2],
+        "reproduction flows were made high, medium, low: {made:?}"
+    );
+    // At most repro-max (4) for each finding, and for the stage 4 for each
+    // work item run (3).
+    assert_eq!(repros["limit"], 4, "{report}");
+    assert_eq!(repros["budget"], 12, "{report}");
+    for check in ["lab.sev-a", "lab.sev-b", "lab.sev-c"] {
+        let n: i64 = repro_note(&lab, check, "sent").parse().expect("sent");
+        assert!((2..=4).contains(&n), "{check} sent {n}");
+    }
+    assert!(repros["sent"].as_u64().expect("sent") <= 12, "{report}");
+    assert_eq!(
+        peer,
+        3 + 3 + 3 + repros["sent"].as_u64().expect("sent"),
+        "{report}"
+    );
+    assert!(peer <= bound, "{peer} <= {bound}");
+    lab.stop();
+}
+
+#[test]
+fn a_finding_with_no_condition_keeps_its_full_request_and_sends_nothing() {
+    let lab = Lab::start(&[("repro", REPRO_CHECKS)]);
+    let flow = lab.capture_with("GET", "/app/vuln/xss/html?page=1", "", &noise(12));
+    let (report, peer) = scan_one(&lab, "lab.nocond", flow);
+    let repros = &report["reproductions"];
+    assert_eq!(repros["findings"], 1, "{report}");
+    assert_eq!(repros["full"], 1, "{report}");
+    assert_eq!(
+        repros["full_by_reason"][0]["reason"], "no-condition",
+        "{report}"
+    );
+    assert_eq!(repros["sent"], 0, "{report}");
+    assert_eq!(peer, 3 + 3 + 1, "nothing beyond the scan itself");
+    assert_eq!(repro_state(&lab, "lab.nocond"), "not-minimised");
+    assert_eq!(repro_flow(&lab, "lab.nocond"), 0);
+    lab.stop();
+}
+
+#[test]
+fn a_post_finding_without_methods_all_is_not_minimised_and_says_why() {
+    let lab = Lab::start(&[("repro", REPRO_CHECKS)]);
+    lab.base("/app/vuln/xss/html?page=1");
+    lab.capture("POST", "/app/vuln/xss/html?page=2", "a=1");
+    let report = lab.ok(
+        "scan.start",
+        &json!({"target": "host:127.0.0.1", "checks": "lab.nocond", "profile": "thorough",
+                "passive": true, "active": true, "wait": true}),
+    );
+    let repros = &report["reproductions"];
+    assert_eq!(
+        repro_state(&lab, "lab.post-find"),
+        "not-minimised",
+        "{report}"
+    );
+    assert_eq!(repro_note(&lab, "lab.post-find", "reason"), "method");
+    assert!(
+        repro_note(&lab, "lab.post-find", "fix").contains("--methods all"),
+        "the note says how"
+    );
+    let methods = repros["full_by_reason"]
+        .as_array()
+        .expect("reasons")
+        .iter()
+        .find(|r| r["reason"] == "method")
+        .unwrap_or_else(|| panic!("a method reason: {report}"));
+    assert_eq!(methods["count"], 1, "{report}");
+    lab.stop();
+}
+
+#[test]
+fn a_reproduction_under_a_session_keeps_its_credential_as_every_flow_of_it_does() {
+    const TOKEN: &str = "tok-zjj3-0123456789";
+    let lab = Lab::start(&[("repro", REPRO_CHECKS)]);
+    lab.ok(
+        "sessions.create",
+        &json!({"name": "ops", "origin": [format!("http://{}", lab.testbed.http_addr())],
+                "header": [format!("X-Auth: {TOKEN}")]}),
+    );
+    let flow = lab.capture_with("GET", "/app/vuln/xss/html?page=1", "", &noise(12));
+    let report = lab.ok(
+        "scan.start",
+        &json!({"target": flow.0.to_string(), "checks": "lab.sev-a", "profile": "thorough",
+                "session": "ops", "wait": true}),
+    );
+    assert_eq!(report["reproductions"]["minimised"], 1, "{report}");
+    let evidence = lab.query(
+        "SELECT flow FROM finding_evidence WHERE finding = (SELECT id FROM findings) LIMIT 1",
+    );
+    let repro = repro_flow(&lab, "lab.sev-a");
+    let value = |flow: i64| {
+        let Ok(OpValue::Flow(f)) = flows::get(&*lab.started.engine, FlowId(flow.unsigned_abs()))
+        else {
+            panic!("flow {flow}");
+        };
+        f.flow.request.headers.get(b"x-auth").map(<[u8]>::to_vec)
+    };
+    assert!(
+        value(evidence).is_some(),
+        "the session's header is on the evidence flow"
+    );
+    assert_eq!(
+        value(repro),
+        value(evidence),
+        "the reproduction stores the credential as the scan's own flows do"
+    );
+    let kept = request_names(&lab, repro);
+    assert!(kept.iter().all(|n| !n.starts_with("x-noise-")), "{kept:?}");
+    // The finding itself holds no value.
+    let leaks = lab.query(&format!(
+        "SELECT count(*) FROM findings WHERE detail LIKE '%{TOKEN}%' \
+         OR repro_note LIKE '%{TOKEN}%' OR title LIKE '%{TOKEN}%'"
+    ));
+    assert_eq!(leaks, 0);
     lab.stop();
 }
