@@ -1,0 +1,24 @@
+ teapot shop  proxy :8080  intercept -  session: none
+ Flows │ Sitemap │ Sessions │ Scripts
+  Sessions   Matrix   Macros   Tab: next panel
+ No sessions yet. Create one with teapot sessions create NAME (or capture a log…
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ q quit  Ctrl+c quit  Ctrl+x stop  : command  Ctrl+p palette  ? help  ↑↓←→ move

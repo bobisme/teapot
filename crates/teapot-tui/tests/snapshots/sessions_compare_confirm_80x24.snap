@@ -1,0 +1,24 @@
+ teapot shop  proxy :8080  intercept -  session: alice
+ Flows │ Sitemap │ Sessions │ Scripts
+  Sessions   Matrix   Macros   Tab: next panel
+ Authorization matrix · row 1 of 3 · 1 surprising · every row (s: surprising on…
+Endpoint                   alice   bob     anon
+GET /api/orders/{id}       R       !So 200 N 401
+GET /api/profile           R       D 200   .
+PO┌Compare as other sessions─────────────────────────────────────────────────┐
+  │                                                                          │
+  │ Compare 4 flows (one per endpoint, of 9 matched by the Flows filter      │
+  │ `noise:none (host:shop.test)`) as carol, anon? That is 16 requests (16   │
+  │ units; 84 left under the pass ceiling). Only GET and HEAD are sent; 1    │
+  │ state-changing flow skipped.                                             │
+  │                                                                          │
+  │ [ Compare ]  [ Cancel ]                                                  │
+  │ y: Compare   n, Esc or Enter: Cancel                                     │
+  └──────────────────────────────────────────────────────────────────────────┘
+
+alice on GET /api/orders/{id} https://shop.test: the reference session of this …
+seen in: alice · no diff (Enter says why)
+Sp public · So seen only as · S! check · D different · N denied · B blocked · K…
+ filter: host:shop.test                                                 0 shown
+ authz compare: counted; nothing is sent before the yes
+ q quit  Ctrl+c quit  Ctrl+x stop  : command  Ctrl+p palette  ? help  ↑↓←→ move

@@ -37,6 +37,7 @@ expression: "steady(&root, &serde_json::to_string_pretty(&show).expect(\"json\")
     "origins": [
       "https://app.example.test"
     ],
+    "paused_evidence": [],
     "paused_reason": null,
     "secrets": [
       "password"

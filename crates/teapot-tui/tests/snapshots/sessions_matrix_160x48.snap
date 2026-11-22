@@ -1,0 +1,48 @@
+ teapot shop  proxy :8080  intercept -  session: alice
+ Flows │ Sitemap │ Sessions │ Scripts
+  Sessions   Matrix   Macros   Tab: next panel
+ Authorization matrix · row 1 of 3 · 1 surprising · every row (s: surprising only)
+Endpoint                                 alice   bob     anon
+GET /api/orders/{id}                     R       !So 200 N 401
+GET /api/profile                         R       D 200   .
+POST /api/cart                           R       K       K
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+alice on GET /api/orders/{id} https://shop.test: the reference session of this endpoint
+seen in: alice · no diff (Enter says why)
+Sp public · So seen only as · S! check · D different · N denied · B blocked · K skipped · R reference · . untested · ! surprising
+
+
+ q quit  Ctrl+c quit  Ctrl+x stop  : command  Ctrl+p palette  ? help  L log  i intercept  1 flows  2 scripts  3 sitemap  ↑↓←→ move  Tab panel  BackTab panel

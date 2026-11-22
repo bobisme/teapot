@@ -102,6 +102,8 @@ pub const SCRIPTS: &str = "scripts";
 pub const SITEMAP: &str = "sitemap";
 
 // bn-1upj: the Sessions view (`SESSIONS`).
+/// The Sessions view (bn-1upj).
+pub const SESSIONS: &str = "sessions";
 
 /// What an action does.
 #[derive(Debug, Clone, Copy)]
@@ -737,7 +739,155 @@ pub const ACTIONS: &[ActionDef] = &[
     .hint("flows")
     .help("Take in the flows of the endpoint a worker read"),
     // bn-1upj: Sessions view (check, compare, macros run, use; the matrix cell's diff).
-
+    ActionDef::ui(crate::views::sessions::SHOW, crate::views::sessions::show)
+        .keys(&[(FLOWS, "4"), (SCRIPTS, "4"), (SITEMAP, "4")])
+        .hint("sessions")
+        .help("Show the Sessions view (sessions, authorization matrix, macros)"),
+    ActionDef::ui("sessions-view.to-flows", crate::views::sessions::show_flows)
+        .keys(&[(SESSIONS, "1")])
+        .hint("flows")
+        .help("Show the Flows view"),
+    ActionDef::ui(
+        "sessions-view.to-scripts",
+        crate::views::sessions::show_scripts,
+    )
+    .keys(&[(SESSIONS, "2")])
+    .hint("scripts")
+    .help("Show the Scripts view"),
+    ActionDef::ui(
+        "sessions-view.to-sitemap",
+        crate::views::sessions::show_sitemap,
+    )
+    .keys(&[(SESSIONS, "3")])
+    .hint("sitemap")
+    .help("Show the Sitemap view"),
+    ActionDef::ui("sessions-view.down", crate::views::sessions::down)
+        .keys(&[(SESSIONS, "j"), (SESSIONS, "Down")])
+        .hint("down")
+        .help("Select the next row")
+        .group(crate::views::sessions::MOVE),
+    ActionDef::ui("sessions-view.up", crate::views::sessions::up)
+        .keys(&[(SESSIONS, "k"), (SESSIONS, "Up")])
+        .hint("up")
+        .help("Select the previous row")
+        .group(crate::views::sessions::MOVE),
+    ActionDef::ui("sessions-view.left", crate::views::sessions::left)
+        .keys(&[(SESSIONS, "h"), (SESSIONS, "Left")])
+        .hint("left")
+        .help("Select the cell to the left (Matrix panel)")
+        .group(crate::views::sessions::MOVE),
+    ActionDef::ui("sessions-view.right", crate::views::sessions::right)
+        .keys(&[(SESSIONS, "l"), (SESSIONS, "Right")])
+        .hint("right")
+        .help("Select the cell to the right (Matrix panel)")
+        .group(crate::views::sessions::MOVE),
+    ActionDef::ui("sessions-view.page-down", crate::views::sessions::page_down)
+        .keys(&[(SESSIONS, "PageDown")])
+        .hint("page")
+        .help("Move a page down")
+        .group(crate::views::sessions::MOVE),
+    ActionDef::ui("sessions-view.page-up", crate::views::sessions::page_up)
+        .keys(&[(SESSIONS, "PageUp")])
+        .hint("page")
+        .help("Move a page up")
+        .group(crate::views::sessions::MOVE),
+    ActionDef::ui("sessions-view.first", crate::views::sessions::first)
+        .keys(&[(SESSIONS, "Home"), (SESSIONS, "g g")])
+        .hint("first")
+        .help("Select the first row")
+        .group(crate::views::sessions::MOVE),
+    ActionDef::ui("sessions-view.last", crate::views::sessions::last)
+        .keys(&[(SESSIONS, "End"), (SESSIONS, "G")])
+        .hint("last")
+        .help("Select the last row")
+        .group(crate::views::sessions::MOVE),
+    ActionDef::ui(
+        "sessions-view.next-panel",
+        crate::views::sessions::next_panel,
+    )
+    .keys(&[(SESSIONS, "Tab")])
+    .hint("panel")
+    .help("Show the next panel: Sessions, Matrix, Macros"),
+    ActionDef::ui(
+        "sessions-view.prev-panel",
+        crate::views::sessions::prev_panel,
+    )
+    .keys(&[(SESSIONS, "BackTab")])
+    .hint("panel")
+    .help("Show the previous panel"),
+    ActionDef::ui("sessions-view.enter", crate::views::sessions::enter)
+        .keys(&[(SESSIONS, "Enter")])
+        .hint("open")
+        .help(
+            "Sessions: show or hide the details; on an evidence flow, open it in Flows. \
+             Matrix: diff the cell's reference and candidate flows. Macros: show the steps",
+        ),
+    ActionDef::ui("sessions-view.check", crate::views::sessions::check)
+        .keys(&[(SESSIONS, "c")])
+        .hint("check")
+        .help("Check the selected session is logged in (sessions check: 2 requests)"),
+    ActionDef::ui("sessions-view.use", crate::views::sessions::use_default)
+        .keys(&[(SESSIONS, "u")])
+        .hint("use")
+        .help("Make the selected session the project default (sessions use)"),
+    ActionDef::ui("sessions-view.resume", crate::views::sessions::resume)
+        .keys(&[(SESSIONS, "R")])
+        .hint("resume")
+        .help("Make the selected paused session active again (sessions resume; asks first)"),
+    ActionDef::ui("sessions-view.compare", crate::views::sessions::compare)
+        .keys(&[(SESSIONS, "a")])
+        .hint("compare")
+        .help(
+            "Compare the flows of the Flows filter as other sessions (authz compare, GET and \
+             HEAD only; counts first, then asks)",
+        ),
+    ActionDef::ui(
+        "sessions-view.surprising",
+        crate::views::sessions::toggle_surprising,
+    )
+    .keys(&[(SESSIONS, "s")])
+    .hint("surprising")
+    .help("Show only the surprising rows of the matrix, or every row"),
+    ActionDef::ui("sessions-view.run-macro", crate::views::sessions::run_macro)
+        .keys(&[(SESSIONS, "r")])
+        .hint("run")
+        .help(
+            "Run the selected macro (macros run; asks first, naming the steps that change state)",
+        ),
+    ActionDef::ui("sessions-view.reread", crate::views::sessions::reread)
+        .keys(&[(SESSIONS, "Ctrl+r")])
+        .hint("reread")
+        .help("Read the sessions, the matrix and the macros again"),
+    ActionDef::ui(
+        crate::views::sessions::ARRIVED,
+        crate::views::sessions::arrived,
+    )
+    .hint("sessions")
+    .help("Take in what a Sessions view worker read or ran"),
+    ActionDef::ui(
+        crate::views::sessions::RESUME_CONFIRMED,
+        crate::views::sessions::resume_confirmed,
+    )
+    .hint("resume")
+    .help("Resume the session the dialog asked about"),
+    ActionDef::ui(
+        crate::views::sessions::COMPARE_CHOSEN,
+        crate::views::sessions::compare_chosen,
+    )
+    .hint("compare")
+    .help("Count what a comparison as the chosen sessions would send"),
+    ActionDef::ui(
+        crate::views::sessions::COMPARE_CONFIRMED,
+        crate::views::sessions::compare_confirmed,
+    )
+    .hint("compare")
+    .help("Start the comparison the dialog asked about"),
+    ActionDef::ui(
+        crate::views::sessions::MACRO_CONFIRMED,
+        crate::views::sessions::macro_confirmed,
+    )
+    .hint("run")
+    .help("Run the macro the dialog asked about"),
     // bn-31vi: the jobs count opens the jobs in the result overlay; the editor's
     // session selector.
     ActionDef::ui(

@@ -114,6 +114,7 @@ pub struct App {
     // bn-1ygk: the Sitemap view.
     pub(crate) sitemap: crate::views::sitemap::SitemapView,
     // bn-1upj: the Sessions view.
+    pub(crate) sessions: crate::views::sessions::SessionsView,
 
     // bn-31vi: the default session and the running jobs count for the header.
     pub(crate) session_state: crate::shell::session_state::SessionsHandle,
@@ -174,6 +175,7 @@ impl App {
             // bn-1ygk.
             sitemap: crate::views::sitemap::SitemapView::default(),
             // bn-1upj.
+            sessions: crate::views::sessions::SessionsView::default(),
 
             // bn-31vi.
             session_state: crate::shell::session_state::SessionsHandle::default(),
@@ -271,6 +273,12 @@ impl App {
     /// Puts `text` on the status line (the text is escaped).
     pub fn set_status(&mut self, role: crate::render_backend::Role, text: &str) {
         self.shell.set_status(role, text);
+    }
+
+    /// Puts a command's result or refusal on the status line, in place of
+    /// what is there (bn-1upj: the Sessions view's actions).
+    pub fn show_result(&mut self, role: crate::render_backend::Role, text: &str) {
+        self.shell.show_result(role, text);
     }
 
     /// Sets the intercept state the header shows (bn-317).
@@ -419,6 +427,10 @@ impl App {
                 if self.shell.view() == crate::views::View::Sitemap {
                     return crate::views::sitemap::on_mouse(self, &mouse);
                 }
+                // bn-1upj: the Sessions view's panels, lists and grid.
+                if self.shell.view() == crate::views::View::Sessions {
+                    return crate::views::sessions::on_mouse(self, &mouse);
+                }
                 return crate::views::flows::on_mouse(self, &mouse);
             }
 
@@ -452,12 +464,13 @@ impl App {
                 let sitemap = crate::views::sitemap::on_tick(self, dt);
 
                 // bn-1upj: the Sessions view.
+                let sessions = crate::views::sessions::on_tick(self, dt);
 
                 // bn-31vi: the default session, now and then (at most every 2 s
                 // of tick time); the running jobs ride on the status poll.
                 let session = crate::shell::session_state::on_tick(self, dt);
                 return Cmd::Batch(vec![
-                    shell, intercept, noise, offer, scripts, sitemap, session,
+                    shell, intercept, noise, offer, scripts, sitemap, sessions, session,
                 ]);
             }
 
@@ -477,7 +490,9 @@ impl App {
                 let intercept = crate::overlays::intercept::on_dirty(self);
                 // bn-1ygk: the site map is stale; a flow Enter asked for is selected.
                 let sitemap = crate::views::sitemap::on_dirty(self);
-                return Cmd::Batch(vec![flows, intercept, sitemap]);
+                // bn-1upj: an evidence flow Enter asked Flows for is selected.
+                let sessions = crate::views::sessions::on_dirty(self);
+                return Cmd::Batch(vec![flows, intercept, sitemap, sessions]);
             }
 
             Event::Resize { .. } | Event::Paste(_) | Event::Focus(_) => {}
@@ -570,6 +585,7 @@ impl Model for App {
             // bn-1ygk: the Sitemap view.
             crate::views::View::Sitemap => self.draw_sitemap(surface, areas.body),
             // bn-1upj: the Sessions view.
+            crate::views::View::Sessions => self.draw_sessions(surface, areas.body),
         }
         self.shell.draw_toasts(surface, areas.body);
 

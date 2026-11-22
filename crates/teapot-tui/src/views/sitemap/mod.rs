@@ -80,11 +80,11 @@ use crate::app::actions::ActionId;
 use crate::app::client::{Call, SharedClient};
 use crate::app::{App, Msg};
 use crate::bridge::store::ViewStore;
+use crate::render_backend::surface::needs_escape;
 use crate::render_backend::tree::{Expander, Tree, TreeColumn, TreeEvent, TreeRow};
 use crate::render_backend::{Cmd, Direction, Line, Mouse, Rect, Role, Span, Split, Surface, Wrap};
 use crate::shell::toasts::Level;
 use crate::views::View;
-use crate::views::flows::body::needs_escape;
 use crate::views::flows::table::FlowTable;
 
 /// The action that takes in what a site map read brought.

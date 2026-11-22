@@ -473,49 +473,10 @@ pub fn grouped(n: u64) -> String {
     out
 }
 
-/// Whether `c` is shown escaped: C0 (but tab), DEL, C1, and the invisible
-/// or reordering characters (the same set the CLI escapes).
-#[must_use]
-pub const fn needs_escape(c: char) -> bool {
-    matches!(c as u32, 0x00..=0x08 | 0x0A..=0x1F | 0x7F..=0x9F) || is_hidden(c)
-}
-
-/// Whether `c` is an invisible or reordering character.
-///
-/// Format characters (bidirectional controls, zero-width characters, tags),
-/// line and paragraph separators, the combining grapheme joiner and the
-/// Hangul fillers. Kept in step with the CLI's list (`teapot`
-/// `format/escape.rs`).
-#[must_use]
-pub const fn is_hidden(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x00AD
-            | 0x034F
-            | 0x0600..=0x0605
-            | 0x061C
-            | 0x06DD
-            | 0x070F
-            | 0x0890..=0x0891
-            | 0x08E2
-            | 0x115F..=0x1160
-            | 0x17B4..=0x17B5
-            | 0x180B..=0x180F
-            | 0x200B..=0x200F
-            | 0x2028..=0x202E
-            | 0x2060..=0x206F
-            | 0x3164
-            | 0xFEFF
-            | 0xFFA0
-            | 0xFFF9..=0xFFFB
-            | 0x110BD
-            | 0x110CD
-            | 0x13430..=0x1343F
-            | 0x1BCA0..=0x1BCA3
-            | 0x1D173..=0x1D17A
-            | 0xE0000..=0xE0FFF
-    )
-}
+// bn-1upj: the escape set lives in `render_backend::surface` now (the grid
+// and tree adapters use it, and an adapter must not depend on a view); it is
+// re-exported here for the flow body's callers.
+pub use crate::render_backend::surface::{is_hidden, needs_escape};
 
 /// One line's pieces with every control and invisible character shown as an
 /// escape in its own [`Class::Escape`] piece, tabs as spaces, and a `\r`

@@ -297,6 +297,10 @@ pub struct SessionInfo {
     pub state: String,
     /// Why it is paused, when it is.
     pub paused_reason: Option<String>,
+    /// bn-1upj: the flows that showed it was logged out (IDs only, as
+    /// `sessions resume` lists them); empty when it is active.
+    #[serde(default)]
+    pub paused_evidence: Vec<u64>,
     /// `cookies-only` (no origins) or `headers-to-origins`.
     pub sends: String,
     /// The origins its headers and secrets may go to.

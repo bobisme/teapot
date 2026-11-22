@@ -32,7 +32,7 @@
 //!   `TERM=dumb`;
 //! - cell text is untrusted (captured traffic, session names): control,
 //!   bidirectional and invisible characters are shown as escapes (the set
-//!   `views::flows::body` escapes), a combining mark at the start of a cell is
+//!   `surface::needs_escape` names), a combining mark at the start of a cell is
 //!   shown as an escape too (it could attach to the cell before), and the
 //!   text is cut to the cell's width in display columns (wide characters
 //!   count two, combining marks none, measured with [`Span::width`] as the
@@ -56,8 +56,7 @@ use std::fmt::Write as _;
 use super::event::{Key, KeyCode, Mouse, MouseButton, MouseKind};
 use super::hit::wheel_over_any;
 use super::style::{Role, Style};
-use super::surface::{Rect, Span, Surface};
-use crate::views::flows::body::needs_escape;
+use super::surface::{Rect, Span, Surface, needs_escape};
 
 /// The character a surprising cell starts with.
 pub const SURPRISE_MARK: char = '!';
@@ -491,9 +490,13 @@ fn put(surface: &mut Surface<'_, '_>, rect: Rect, text: &str, mark: Option<char>
 }
 
 /// `text` shown in exactly `width` display columns: escaped, cut with `…` if
-/// too long, padded with blanks if short. `mark` goes first. The tree
-/// adapter (bn-1ygk) draws its labels with it too.
-pub(in crate::render_backend) fn fit(text: &str, width: usize, mark: Option<char>) -> String {
+/// too long, padded with blanks if short. `mark` goes first.
+///
+/// The tree adapter (bn-1ygk) draws its labels with it too, and the
+/// Sessions view (bn-1upj) its list columns, so all target text escapes
+/// alike.
+#[must_use]
+pub fn fit(text: &str, width: usize, mark: Option<char>) -> String {
     if width == 0 {
         return String::new();
     }

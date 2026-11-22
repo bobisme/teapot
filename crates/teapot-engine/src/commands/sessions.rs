@@ -761,15 +761,21 @@ fn show(
     } else {
         None
     };
-    let (state, paused_reason) = match &session.state {
-        SessionState::Active => ("active", None),
-        SessionState::Paused { reason, .. } => ("paused", Some(reason.clone())),
+    let (state, paused_reason, paused_evidence) = match &session.state {
+        SessionState::Active => ("active", None, Vec::new()),
+        // bn-1upj: the evidence flow IDs too, for the TUI's Sessions view.
+        SessionState::Paused { reason, evidence } => (
+            "paused",
+            Some(reason.clone()),
+            evidence.iter().map(|f| f.0).collect(),
+        ),
     };
     let info = SessionInfo {
         name: name.to_string(),
         default: sessions.default.as_deref() == Some(name.as_str()),
         state: state.to_owned(),
         paused_reason,
+        paused_evidence,
         sends: sends(&session).to_owned(),
         origins: origin_texts(&session),
         cookies: session

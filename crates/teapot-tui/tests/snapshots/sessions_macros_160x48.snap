@@ -1,0 +1,48 @@
+ teapot shop  proxy :8080  intercept -  session: alice
+ Flows │ Sitemap │ Sessions │ Scripts
+  Sessions   Matrix   Macros   Tab: next panel
+Name                           Steps  Status                         Logs in                  Last run
+login-alice                    2      verified                       alice                    2026-11-21T09:30:00Z (completed)
+checkout                       3      unverified (changed since)     -                        never
+    1. GET https://shop.test/cart
+    2. [changes state] POST https://shop.test/checkout?t={{csrf}}
+    3. [changes state] POST https://shop.test/pay
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Enter steps · r run (asks first)
+
+
+ q quit  Ctrl+c quit  Ctrl+x stop  : command  Ctrl+p palette  ? help  L log  i intercept  1 flows  2 scripts  3 sitemap  ↑↓←→ move  Tab panel  BackTab panel

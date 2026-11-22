@@ -63,6 +63,21 @@ pub const CLI_LINES: &[(&str, &[&str])] = &[
             "teapot intercept queue resume <id> --response -   an edited response",
         ],
     ),
+    // bn-1upj: the Sessions view (panels Sessions, Matrix, Macros; Tab).
+    (
+        actions::SESSIONS,
+        &[
+            "teapot sessions list      the Sessions panel; sessions show NAME for one",
+            "teapot sessions resume NAME   make a paused session active (R here)",
+            "teapot authz matrix       the Matrix panel; --surprising, --after CURSOR",
+            "teapot authz compare F --sessions a,anon   what `a` runs (GET and HEAD)",
+            "teapot authz compare ... --methods all   state-changing too: CLI only",
+            "teapot flows diff A B     a cell's reference and candidate (Enter here)",
+            "teapot macros list        the Macros panel; macros show NAME for the steps",
+            "teapot macros run NAME --dry-run   what a run sends (r here asks first)",
+            "teapot guide authz        the walkthrough for comparing sessions",
+        ],
+    ),
     (
         actions::GLOBAL,
         &[

@@ -1,0 +1,202 @@
+//! The small dialog `a` opens: which sessions `authz compare` sends as.
+//!
+//! One line per session the view read, then `anon` (no credentials); Space
+//! (or a click) chooses or unchooses the selected line, `j`/`k` or the
+//! arrows move, Enter goes on to the dry run, Esc cancels. At most
+//! [`MAX_SESSIONS`](teapot_api::commands::authz_compare::MAX_SESSIONS) can
+//! be chosen. Names are target-free but still the person's own text: drawn
+//! escaped and cut.
+
+use std::sync::{Arc, Mutex};
+
+use teapot_api::commands::authz_compare::MAX_SESSIONS;
+
+use super::COMPARE_CHOSEN;
+use super::load::Inbox;
+use crate::app::Msg;
+use crate::render_backend::grid::fit;
+use crate::render_backend::{
+    Event, Handled, KeyCode, Line, Modal, MouseButton, MouseKind, Rect, Role, Span, Style, Surface,
+};
+
+/// The dialog's name on the modal stack.
+pub const NAME: &str = "sessions.compare";
+
+/// Hit target of a line; the index is the line.
+pub const CHOICE: &str = "sessions.compare.choice";
+
+/// One session the comparison can send as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choice {
+    /// The session (`anon` for no credentials).
+    pub name: String,
+    /// What to say beside it (`paused: its sends are skipped`).
+    pub note: Option<String>,
+    /// Chosen.
+    pub on: bool,
+}
+
+/// The dialog. See the module docs.
+#[derive(Debug)]
+pub struct CompareDialog {
+    choices: Vec<Choice>,
+    selected: usize,
+    filter: String,
+    problem: Option<String>,
+    inbox: Arc<Mutex<Inbox>>,
+}
+
+impl CompareDialog {
+    /// The dialog over `choices`; `filter` says which flows, in words.
+    pub(super) const fn new(
+        choices: Vec<Choice>,
+        filter: String,
+        inbox: Arc<Mutex<Inbox>>,
+    ) -> Self {
+        Self {
+            choices,
+            selected: 0,
+            filter,
+            problem: None,
+            inbox,
+        }
+    }
+
+    fn chosen(&self) -> Vec<String> {
+        self.choices
+            .iter()
+            .filter(|c| c.on)
+            .map(|c| c.name.clone())
+            .collect()
+    }
+
+    fn toggle(&mut self, i: usize) {
+        let on = self.chosen().len();
+        if let Some(choice) = self.choices.get_mut(i) {
+            if !choice.on && on >= MAX_SESSIONS {
+                self.problem = Some(format!("at most {MAX_SESSIONS} sessions in one comparison"));
+                return;
+            }
+            choice.on = !choice.on;
+            self.problem = None;
+        }
+    }
+
+    fn go_on(&mut self) -> Handled<Msg> {
+        let chosen = self.chosen();
+        if chosen.is_empty() {
+            self.problem = Some("choose at least one session (Space)".to_owned());
+            return Handled::Consumed;
+        }
+        super::lock(&self.inbox).chosen = Some(chosen);
+        Handled::CloseWith(Msg::Action(COMPARE_CHOSEN))
+    }
+}
+
+impl Modal<Msg> for CompareDialog {
+    fn name(&self) -> &'static str {
+        NAME
+    }
+
+    fn handle(&mut self, event: &Event) -> Handled<Msg> {
+        match event {
+            Event::Key(key) => match (key.code, key.typed()) {
+                (KeyCode::Esc, _) => Handled::Close,
+                (KeyCode::Enter, _) => self.go_on(),
+                (KeyCode::Down, _) | (_, Some('j')) => {
+                    self.selected = (self.selected + 1).min(self.choices.len().saturating_sub(1));
+                    Handled::Consumed
+                }
+                (KeyCode::Up, _) | (_, Some('k')) => {
+                    self.selected = self.selected.saturating_sub(1);
+                    Handled::Consumed
+                }
+                (_, Some(' ')) => {
+                    self.toggle(self.selected);
+                    Handled::Consumed
+                }
+                _ => Handled::Consumed,
+            },
+            Event::Mouse(m) if m.kind == MouseKind::Down(MouseButton::Left) => {
+                if let Some(hit) = m.hit.filter(|h| h.target == CHOICE) {
+                    self.selected = hit.index;
+                    self.toggle(hit.index);
+                }
+                Handled::Consumed
+            }
+            _ => Handled::Consumed,
+        }
+    }
+
+    fn view(&self, surface: &mut Surface<'_, '_>, screen: Rect) {
+        let width = screen.width.saturating_sub(4).clamp(24, 76);
+        let shown = u16::try_from(self.choices.len().min(12)).unwrap_or(12);
+        let area = screen.centered(width, shown + 8);
+        surface.fill(area, Style::new());
+        let inner = surface.panel(area, "Compare as which sessions?", Style::new());
+        let w = usize::from(inner.width.saturating_sub(2));
+        let x = inner.x + 1;
+        let mut y = inner.y;
+        let put = |surface: &mut Surface<'_, '_>, y: u16, text: &str, role: Role| {
+            surface.line(
+                Rect::new(x, y, inner.width.saturating_sub(2), 1),
+                &Line::from_spans([Span::role(fit(text, w, None), role)]),
+            );
+        };
+        put(surface, y, &format!("Flows: {}", self.filter), Role::Text);
+        y += 1;
+        put(
+            surface,
+            y,
+            "Reference: each flow's own session. GET and HEAD only.",
+            Role::Muted,
+        );
+        y += 1;
+        // The window of choices that holds the selection.
+        let first = self
+            .selected
+            .saturating_sub(usize::from(shown).saturating_sub(1));
+        for (i, choice) in self
+            .choices
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(usize::from(shown))
+        {
+            let mut text = format!("[{}] {}", if choice.on { 'x' } else { ' ' }, choice.name);
+            if let Some(note) = &choice.note {
+                text.push_str(" (");
+                text.push_str(note);
+                text.push(')');
+            }
+            let line = fit(&text, w, None);
+            let style = if i == self.selected {
+                Role::Selected.style()
+            } else {
+                Style::new()
+            };
+            let rect = Rect::new(x, y, inner.width.saturating_sub(2), 1);
+            surface.print(x, y, &line, style);
+            surface.record_hit(rect, CHOICE, i);
+            y += 1;
+        }
+        y += 1;
+        if let Some(problem) = &self.problem {
+            put(surface, y, problem, Role::Error);
+        }
+        y += 1;
+        put(
+            surface,
+            y,
+            "Space: choose   Enter: count the requests   Esc: cancel",
+            Role::Muted,
+        );
+        y += 1;
+        put(
+            surface,
+            y,
+            "--methods all is not offered here: run it with teapot authz compare.",
+            Role::Muted,
+        );
+    }
+}

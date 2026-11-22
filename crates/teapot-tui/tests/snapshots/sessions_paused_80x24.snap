@@ -1,0 +1,24 @@
+ teapot shop  proxy :8080  intercept -  session: alice
+ Flows │ Sitemap │ Sessions │ Scripts
+  Sessions   Matrix   Macros   Tab: next panel
+  Name             State                  Sends        Login macro  Logged-out…
+* alice            active                 1 origin     login-alice  status:401
+  bob              paused: logged out tw… cookies only -            status:401
+    paused: logged out twice in a row (status:401)
+    evidence: flow 41 (Enter shows it in Flows)
+    evidence: flow 42 (Enter shows it in Flows)
+    fix: R resumes it (sessions resume bob); c checks it (sessions check bob)
+    cookies only: no origins, so it sends its cookies by cookie rules and never…
+  carol            active                 cookies only -            status:401
+
+
+
+
+
+
+
+
+* the project default · c check · u use · R resume · Enter details
+
+
+ q quit  Ctrl+c quit  Ctrl+x stop  : command  Ctrl+p palette  ? help  ↑↓←→ move
