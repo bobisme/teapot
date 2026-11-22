@@ -178,8 +178,10 @@ pub struct RunFailed {
 pub struct MacroVerified {
     /// The macro.
     pub name: String,
-    /// The session the steps went as; null for none.
-    pub session: Option<String>,
+    /// The session the steps went as and where the choice came from, as
+    /// every sending command reports it (`{"name": "alice", "source":
+    /// "flag"}`; `name` is null with no session, `--session none` included).
+    pub session: super::sessions::SessionUsed,
     /// The job; null with `--dry-run`.
     pub job: Option<u64>,
     /// True when nothing was sent.
@@ -244,7 +246,7 @@ impl Command for MacrosVerify {
          an unknown outcome in the first run (the step was written and no complete answer came) stops everything and the second run never starts. \
          --session NAME runs as that session; `--session anon` sends with no credentials; `--session none` sends no session, \
          overriding the project default (`teapot sessions use`), which applies without the flag; a macro that names `{{secret:...}}` or \
-         `{{session...}}` needs a real session (`macro-needs-session`). \
+         `{{session...}}` needs a real session (`macro-foreign-secret`, exit 4, for a secret; `macro-needs-session`, exit 1, for a session cookie or header). \
          The comparison holds at most 32 MiB of bodies in all (1 MiB each, both runs); once that is spent, later bodies count as cut and the result has an `incomplete` finding (exit 3) saying how many bytes were read and at which step the budget ended, and no marker is written. \
          On success the macro file is rewritten in canonical form (hand formatting and comments are not kept). \
          Exit 0 verified; exit 3 findings. Needs a running engine.",
@@ -257,7 +259,7 @@ impl Command for MacrosVerify {
     .ascii_text()
     .args(&[
         ArgHint::positional("name").value_name("NAME"),
-        ArgHint::flag("session").value_name("SESSION"),
+        ArgHint::flag("session").value_name("NAME|anon|none"),
     ])
     .examples(&[
         Example::new(
@@ -280,7 +282,7 @@ impl Command for MacrosVerify {
             "teapot macros verify checkout --session alice --yes --json",
         )
         .output(
-            r#"{"verification":{"name":"checkout","session":"alice","job":12,"dry_run":false,"outcome":"findings","verified":false,"runs":2,"runs_started":2,"state_changing":[2,3],"state_changing_sends":4,"units":6,"units_left":94,"steps":[...],"findings":[{"step":3,"kind":"unexplained","location":"json","name":"$.checkout_token","size":"<8 bytes>","detail":"step 3 sends json `$.checkout_token` (<8 bytes>) as the file writes it, and no response of the run held it: ...","fix":"..."}],"marker":null,"run_failure":null},"advice":[...]}"#,
+            r#"{"verification":{"name":"checkout","session":{"name":"alice","source":"flag"},"job":12,"dry_run":false,"outcome":"findings","verified":false,"runs":2,"runs_started":2,"state_changing":[2,3],"state_changing_sends":4,"units":6,"units_left":94,"steps":[...],"findings":[{"step":3,"kind":"unexplained","location":"json","name":"$.checkout_token","size":"<8 bytes>","detail":"step 3 sends json `$.checkout_token` (<8 bytes>) as the file writes it, and no response of the run held it: ...","fix":"..."}],"marker":null,"run_failure":null},"advice":[...]}"#,
         ),
         Example::new("The marker shows in the list", "teapot macros list"),
     ]);

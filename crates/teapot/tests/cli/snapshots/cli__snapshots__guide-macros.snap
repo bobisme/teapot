@@ -25,14 +25,14 @@ Record and replay a multi-step action
 7. One macro: steps, what each reads and substitutes, references
    teapot macros show checkout
 
-8. Delete a macro file (needs --yes off a terminal)
-   teapot macros remove checkout --dry-run
-
-9. What a run would send and cost, then run it as a session
+8. What a run would send and cost, then run it as a session
    teapot macros run checkout --session alice --dry-run
 
-10. Run it twice and compare: what would break tomorrow, state-changing steps sent twice (needs --yes off a terminal); success writes the verified marker
+9. Run it twice and compare: what would break tomorrow, state-changing steps sent twice (needs --yes off a terminal); success writes the verified marker and rewrites the file in canonical TOML (comments and hand formatting are not kept)
    teapot macros verify checkout --session alice --yes
 
-11. Test one step with a tampered value: the steps before it run fresh, then the edited step is sent (nothing is sent with --dry-run)
-   teapot flows replay --macro checkout --step 3 --set json:qty=-1 --dry-run
+10. Test one step with a tampered value: the steps before it run fresh, then the edited step is sent (nothing is sent with --dry-run)
+   teapot flows replay --macro checkout --step 3 --session alice --set json:qty=-1 --dry-run
+
+11. Delete a macro file (needs --yes off a terminal)
+   teapot macros remove checkout --dry-run

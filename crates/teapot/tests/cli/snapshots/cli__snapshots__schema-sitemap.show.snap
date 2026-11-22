@@ -66,7 +66,7 @@ expression: pretty(schema)
           },
           "limit": {
             "default": 50,
-            "description": "Most node rows, 1 to 10000.",
+            "description": "Most rows of the reply (host, directory, fold and node rows), 1 to\n10000.",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
@@ -505,7 +505,7 @@ expression: pretty(schema)
             "type": "string"
           },
           "more": {
-            "description": "Nodes left out by `--limit`.",
+            "description": "Nodes left out by `--limit` (with `--depth`, the nodes below a row\nthat was left out too).",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"

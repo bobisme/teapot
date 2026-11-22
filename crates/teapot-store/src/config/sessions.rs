@@ -169,6 +169,12 @@ impl Section for Sessions {
     }
 }
 
+/// A `[sessions] default` of `anon`: not a session, so no default.
+#[must_use]
+pub const fn is_anon_default(default: &str) -> bool {
+    default.eq_ignore_ascii_case("anon")
+}
+
 impl Sessions {
     /// Every declared session, checked.
     ///
@@ -177,7 +183,12 @@ impl Sessions {
     /// [`SessionError`] for a bad or reserved session name, too many
     /// sessions, or a bad declaration.
     pub fn resolve(&self) -> Result<BTreeMap<SessionName, Resolved>, SessionError> {
-        if let Some(default) = &self.default {
+        // `default = "anon"`, written before `sessions use` refused it, is
+        // treated as no default (bn-slr6: `sessions list` says so and gives
+        // `sessions use --none`); any other reserved or bad name is refused.
+        if let Some(default) = &self.default
+            && !is_anon_default(default)
+        {
             SessionName::new(default)?;
         }
         if self.named.len() > MAX_SESSIONS {

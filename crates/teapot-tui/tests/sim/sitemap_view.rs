@@ -542,7 +542,8 @@ fn a_branch_opens_by_key_and_by_a_click_and_asks_for_that_branch_only() {
     assert_eq!(last.path.as_deref(), Some("/api"));
     assert_eq!(
         (last.depth, last.limit, last.all),
-        (Some(2), EXPAND_LIMIT, false)
+        // bn-slr6: `--limit` counts the host row and the `/api` row too.
+        (Some(2), EXPAND_LIMIT + 2, false)
     );
     let labels = r.labels();
     for want in ["/cart", "/orders"] {
@@ -917,7 +918,8 @@ fn a_30000_node_host_keeps_the_rows_held_and_the_queries_sent_bounded() {
     assert!(
         asked
             .iter()
-            .all(|a| a.limit <= ROOT_LIMIT.max(EXPAND_LIMIT))
+            // bn-slr6: plus the host row and the `/items` row.
+            .all(|a| a.limit <= ROOT_LIMIT.max(EXPAND_LIMIT + 2))
     );
     assert!(asked[2].all);
 

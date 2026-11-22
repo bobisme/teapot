@@ -20,17 +20,18 @@ use serde_json::json;
 use teapot_api::commands::macros_run::{
     MACRO_SETTING, MacroRun, MacrosRun, MacrosRunArgs, StepRun, VariableSet,
 };
+use teapot_api::commands::sessions::SessionUsed;
 use teapot_api::registry::{
     Advice, AdviceLevel, CommandError, Failure as _, Handler, Reply, reason,
 };
 use teapot_core::macros::Macro;
-use teapot_core::session::SessionRef;
 use teapot_store::annotate::Connection;
 use teapot_store::export::redact::Redactor;
 use teapot_store::macros::MacroDir;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+use super::session_flag::Chosen;
 use crate::engine::EngineCtx;
 use crate::jobs::JobSpec;
 use crate::macros::run::{
@@ -208,21 +209,21 @@ fn last_step(mac: &Macro, until: Option<u32>) -> Result<usize, CommandError> {
     }
 }
 
-// bn-2ife: choose (`session_flag::choose` replaces this; `macros verify`
-// resolves through it too).
+// bn-2ife: NAME / anon / none / the project default, as every sender
+// (`macros verify` resolves through it too). An unknown name is
+// `no-such-session` with the nearest names; the result's `session` is the
+// shared `{name, source}` (bn-slr6).
 pub(crate) fn session_of(
     ctx: &EngineCtx,
     given: Option<&str>,
-) -> Result<Option<SessionRef>, CommandError> {
-    // bn-2ife: NAME / anon / none / the project default, as every sender.
-    // The result keeps its own `session` field (the name, null for none).
-    super::session_flag::choose(ctx.sessions.sessions(), given, false).map(|c| c.reference)
+) -> Result<super::session_flag::Chosen, CommandError> {
+    super::session_flag::choose(ctx.sessions.sessions(), given, false)
 }
 
-fn base_run(mac: &Macro, session: Option<&SessionRef>, last: usize) -> MacroRun {
+fn base_run(mac: &Macro, session: &SessionUsed, last: usize) -> MacroRun {
     MacroRun {
         name: mac.name.clone(),
-        session: session.map(|s| s.as_str().to_owned()),
+        session: session.clone(),
         job: None,
         dry_run: false,
         outcome: String::new(),
@@ -243,17 +244,17 @@ fn base_run(mac: &Macro, session: Option<&SessionRef>, last: usize) -> MacroRun 
 fn dry_run(
     ctx: &EngineCtx,
     mac: &Macro,
-    session: Option<&SessionRef>,
+    session: &Chosen,
     last: usize,
 ) -> Result<Reply<MacroRun>, CommandError> {
     check(
         mac,
-        session,
+        session.reference.as_ref(),
         ctx.sessions.sessions(),
         &StoreSecrets(ctx.project.clone()),
     )
     .map_err(|f| f.error)?;
-    let mut run = base_run(mac, session, last);
+    let mut run = base_run(mac, &session.used, last);
     run.dry_run = true;
     "planned".clone_into(&mut run.outcome);
     let plan = ctx.jobs.plan(last as u64, None);
@@ -319,10 +320,11 @@ async fn run(ctx: &EngineCtx, args: MacrosRunArgs) -> Result<Reply<MacroRun>, Co
         .map_err(|e| super::macros::load_error(name, &e))?
         .mac;
     let last = last_step(&mac, args.until)?;
-    let session = session_of(ctx, args.session.as_deref())?;
+    let chosen = session_of(ctx, args.session.as_deref())?;
     if args.dry_run {
-        return dry_run(ctx, &mac, session.as_ref(), last);
+        return dry_run(ctx, &mac, &chosen, last);
     }
+    let session = chosen.reference.clone();
     let secrets = StoreSecrets(ctx.project.clone());
     // The load checks before the job: a refused macro starts no job.
     check(&mac, session.as_ref(), ctx.sessions.sessions(), &secrets).map_err(|f| f.error)?;
@@ -366,7 +368,7 @@ async fn run(ctx: &EngineCtx, args: MacrosRunArgs) -> Result<Reply<MacroRun>, Co
     .await;
     // The flows can be read at once (`flows show`).
     ctx.sessions.committed().await;
-    let mut result = finished(base_run(&mac, session.as_ref(), last), &mac, &outcome, last);
+    let mut result = finished(base_run(&mac, &chosen.used, last), &mac, &outcome, last);
     result.job = Some(job.id().0);
     result.units_left = ctx.allocator.left();
     let stored = serde_json::to_value(&result).unwrap_or_else(|_| json!({}));

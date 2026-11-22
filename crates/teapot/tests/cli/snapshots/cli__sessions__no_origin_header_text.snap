@@ -3,4 +3,4 @@ source: crates/teapot/tests/cli/sessions.rs
 expression: "steady(&root, &refused)"
 ---
 Error: session carol would hold headers and no origin: its headers and secrets go only to the origins it names, so they could never be sent. Name where they may go, such as `--origin https://app.example.test`, or leave them out for a session that sends cookies only (session-no-origin)
-Fix: teapot sessions create carol --origin https://app.example.test
+Fix: teapot sessions create --help

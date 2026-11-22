@@ -38,11 +38,11 @@ use teapot_api::commands::macros_verify::{
     FINDINGS_REASON, JOB_KIND, MacroVerified, MacrosVerify, MacrosVerifyArgs, Marker, RUNS,
     RunFailed, RunStep, VerifyFinding, VerifyStep, kinds,
 };
+use teapot_api::commands::sessions::SessionUsed;
 use teapot_api::registry::{
     Advice, AdviceLevel, CommandError, Failure as _, Handler, Reply, reason,
 };
 use teapot_core::macros::Macro;
-use teapot_core::session::SessionRef;
 use teapot_store::export::redact::Redactor;
 use teapot_store::macros::{MacroDir, WriteMode, digest};
 use teapot_store::query::FlowReader;
@@ -52,6 +52,7 @@ use super::flows::open_reader;
 use super::macros::{esc, load_error};
 use super::macros_check::{Budget, Read, read_flow};
 use super::macros_run::session_of;
+use super::session_flag::Chosen;
 use crate::engine::EngineCtx;
 use crate::jobs::JobSpec;
 use crate::macros::run::{
@@ -122,10 +123,10 @@ fn api_finding(f: &Finding) -> VerifyFinding {
     }
 }
 
-fn base(mac: &Macro, session: Option<&SessionRef>) -> MacroVerified {
+fn base(mac: &Macro, session: &SessionUsed) -> MacroVerified {
     MacroVerified {
         name: mac.name.clone(),
-        session: session.map(|s| s.as_str().to_owned()),
+        session: session.clone(),
         job: None,
         dry_run: false,
         outcome: String::new(),
@@ -175,16 +176,16 @@ fn step_rows(mac: &Macro, runs: &[MacroOutcome], findings: &[Finding]) -> Vec<Ve
 fn dry_run(
     ctx: &EngineCtx,
     mac: &Macro,
-    session: Option<&SessionRef>,
+    session: &Chosen,
 ) -> Result<Reply<MacroVerified>, CommandError> {
     check(
         mac,
-        session,
+        session.reference.as_ref(),
         ctx.sessions.sessions(),
         &StoreSecrets(ctx.project.clone()),
     )
     .map_err(|f| f.error)?;
-    let mut out = base(mac, session);
+    let mut out = base(mac, &session.used);
     out.dry_run = true;
     "planned".clone_into(&mut out.outcome);
     let plan = ctx.jobs.plan(units(mac.steps.len()), None);
@@ -303,10 +304,11 @@ async fn verify(
         .map_err(|e| load_error(name, &e))?
         .mac;
     // NAME / anon / none / the project default (`session_flag::choose`).
-    let session = session_of(ctx, args.session.as_deref())?;
+    let chosen = session_of(ctx, args.session.as_deref())?;
     if args.dry_run {
-        return dry_run(ctx, &mac, session.as_ref());
+        return dry_run(ctx, &mac, &chosen);
     }
+    let session = chosen.reference.clone();
     let secrets = StoreSecrets(ctx.project.clone());
     // The load checks before the job: a refused macro starts no job.
     check(&mac, session.as_ref(), ctx.sessions.sessions(), &secrets).map_err(|f| f.error)?;
@@ -389,7 +391,7 @@ async fn verify(
         .filter(|f| f.kind != kinds::INCOMPLETE)
         .collect();
 
-    let mut out = base(&mac, session.as_ref());
+    let mut out = base(&mac, &chosen.used);
     out.job = Some(job.id().0);
     out.runs_started = count(outcomes.len());
     out.units = sent;

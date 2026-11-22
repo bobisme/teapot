@@ -102,7 +102,9 @@ fn parse_flows(args: &MacrosCheckArgs) -> Result<Vec<FlowId>, CommandError> {
                     reasons::FLOWS_MISMATCH,
                     format!("more than {MAX_FLOWS} flows: a macro has at most {MAX_FLOWS} steps"),
                 )
-                .with_fix("teapot macros show"));
+                // bn-slr6: `macros show` needs a name: the list gives each
+                // macro's steps.
+                .with_fix("teapot macros list"));
             }
             ids.push(FlowId(id));
         }
@@ -612,7 +614,7 @@ fn check_references(
                 Some(step_no),
                 kinds::SESSION_ORIGIN,
                 format!(
-                    "step {step_no}: {shown} would go to {}, which the session `{}` does not send credentials to (reason session-origin)",
+                    "step {step_no}: {shown} would go to {}, which the session `{}` does not send credentials to (reason session-origin): add the origin to the session, or remove the reference",
                     esc(&origin),
                     found.name.as_str()
                 ),
@@ -620,7 +622,8 @@ fn check_references(
             f.location = Some(esc(&site.field));
             f.name = Some(esc(&session_name));
             f.fix = Some(format!(
-                "teapot sessions set {} --add-origin {}, or remove the reference",
+                // bn-slr6: a command only, so it runs as printed.
+                "teapot sessions set {} --add-origin {}",
                 found.name.as_str(),
                 esc(&origin)
             ));

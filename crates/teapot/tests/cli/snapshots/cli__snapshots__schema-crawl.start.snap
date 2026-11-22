@@ -117,7 +117,7 @@ expression: pretty(schema)
           },
           "rate": {
             "default": null,
-            "description": "Requests a second to one host, at most `[jobs] rate`.",
+            "description": "Requests a second to one host, at most `[jobs] rate`. The crawl is\nsequential (one request at a time), so this is a ceiling, not a\nconcurrency.",
             "format": "uint32",
             "minimum": 0,
             "type": [
@@ -849,7 +849,7 @@ expression: pretty(schema)
             "type": "string"
           },
           "state_changing": {
-            "description": "`POST` forms sent (only with `--forms all`).",
+            "description": "`POST` forms sent (only with `--forms all`). With `--dry-run` it is\nan upper bound: the whole request budget (forms are found as pages\nare read).",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"

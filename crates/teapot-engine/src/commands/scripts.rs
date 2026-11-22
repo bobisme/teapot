@@ -521,13 +521,44 @@ list_handler!(EngineCtx, |ctx: &EngineCtx| Ok(list_engine(ctx)));
 
 // ---- reload -------------------------------------------------------------------
 
-fn load_error(error: &LoadError) -> CommandError {
+fn load_error(error: &LoadError, disabling: &[String]) -> CommandError {
     match error {
+        LoadError::Busy if !disabling.is_empty() => busy_disabling(disabling),
         LoadError::Busy => {
             CommandError::system("reload-busy", error.to_string()).with_fix("teapot scripts reload")
         }
         other => CommandError::system("reload-failed", other.to_string()),
     }
+}
+
+/// bn-slr6: `reload-busy` while the trust watcher disables project scripts
+/// that changed on disk (or lost their approval): the same refusal (exit 2,
+/// try again), worded for what is happening, with the trust command that
+/// lets the changed script run again. Text only.
+fn busy_disabling(names: &[String]) -> CommandError {
+    let shown: Vec<String> = names
+        .iter()
+        .take(3)
+        .map(|n| {
+            n.chars()
+                .take(64)
+                .collect::<String>()
+                .escape_default()
+                .to_string()
+        })
+        .collect();
+    let first = names
+        .first()
+        .map_or_else(String::new, |n| super::flows::shell_word(n));
+    CommandError::system(
+        "reload-busy",
+        format!(
+            "the trust watcher is disabling project script {} right now: it changed on disk (or its approval went) since it was trusted, so it stops until it is trusted again; try the reload again when that is done",
+            shown.join(", ")
+        ),
+    )
+    .with_fix("teapot scripts reload")
+    .with_advice(Advice::next(format!("teapot scripts trust {first} --dry-run")))
 }
 
 impl Handler<EngineCtx> for ScriptsReload {
@@ -545,7 +576,7 @@ impl Handler<EngineCtx> for ScriptsReload {
             .lua
             .reload_scripts(&cx, Some(&ctx.bus))
             .await
-            .map_err(|e| load_error(&e))?;
+            .map_err(|e| load_error(&e, &ctx.lua.scripts_being_disabled()))?;
         let mut all = rows_of(&set, &ctx.lua.health().report());
         // bn-17me: the sends the pass or the scope refused.
         with_refusals(&mut all, ctx.lua.refusals());
@@ -862,6 +893,47 @@ impl Handler<EngineCtx> for ScriptsRun {
             .next("teapot flows list --limit 20")),
             Err(e) => Err(job_error(&e, &shown)),
         }
+    }
+}
+
+#[cfg(test)]
+mod busy_tests {
+    use super::*;
+
+    /// bn-slr6: a reload refused while the trust watcher disables a changed
+    /// script says so and names the trust command; any other busy load
+    /// keeps the plain words. Same reason and exit either way.
+    #[test]
+    fn a_busy_reload_says_when_the_trust_watcher_is_disabling_a_script() {
+        let plain = load_error(&LoadError::Busy, &[]);
+        assert_eq!(plain.reason(), "reload-busy");
+        assert!(plain.message().contains("already running"), "{plain:?}");
+        let watcher = load_error(&LoadError::Busy, &["sum".to_owned()]);
+        assert_eq!(watcher.reason(), "reload-busy");
+        assert_eq!(watcher.exit(), plain.exit());
+        assert!(
+            watcher
+                .message()
+                .contains("trust watcher is disabling project script sum"),
+            "{watcher:?}"
+        );
+        assert_eq!(watcher.fix(), Some("teapot scripts reload"));
+        let next: Vec<&str> = watcher
+            .advice()
+            .iter()
+            .filter(|a| a.kind == "next")
+            .map(|a| a.message.as_str())
+            .collect();
+        assert_eq!(next, ["teapot scripts trust sum --dry-run"]);
+        // A hostile name is escaped in the message and quoted in the command.
+        let odd = load_error(&LoadError::Busy, &["a b\u{1b}".to_owned()]);
+        assert!(!odd.message().contains('\u{1b}'), "{odd:?}");
+        assert!(
+            odd.advice()
+                .iter()
+                .any(|a| a.message.starts_with("teapot scripts trust 'a b")),
+            "{odd:?}"
+        );
     }
 }
 

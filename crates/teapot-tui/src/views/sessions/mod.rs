@@ -1072,6 +1072,7 @@ fn macro_line(run: &MacroRun) -> String {
     let done = run.steps.iter().filter(|s| s.outcome == "complete").count();
     let as_session = run
         .session
+        .name
         .as_deref()
         .map_or_else(|| "with no session".to_owned(), |s| format!("as {s}"));
     let job = run.job.map_or_default(|j| format!(", job {j}"));

@@ -437,7 +437,10 @@ fn limit_depth_and_path_bound_the_view_and_say_what_they_left_out() {
     let fx = Fixture::with(&shop(), true);
     let json = fx.json(&["sitemap", "show", "shop.test", "--limit", "4"]);
     let s = &json["sitemap"];
-    assert_eq!(s["shown"], 4);
+    // bn-slr6: `--limit` bounds every row; the host row takes one of them.
+    assert_eq!(s["rows"].as_array().expect("rows").len(), 4, "{s}");
+    assert_eq!(s["shown"], kinds(&json, "node").len(), "{s}");
+    assert_eq!(s["shown"], 3, "{s}");
     // Nodes of shop.test: 6 + 25 = 31; folding takes 5 of the users.
     assert_eq!(s["nodes"], 31);
     // Nodes are shown, left for the limit, or folded: every one is counted.
@@ -519,11 +522,12 @@ fn a_huge_map_is_printed_in_a_bounded_number_of_rows() {
     let json = fx.json(&["sitemap", "show"]);
     let s = &json["sitemap"];
     assert_eq!(s["nodes"], 30_000);
-    assert_eq!(s["shown"], 50);
     let rows = s["rows"].as_array().expect("rows").len();
-    // 50 nodes, their directories, folds and the host: not one row per node
-    // of the map.
-    assert!(rows <= 2 * 50 + 1, "{rows} rows for 50 nodes");
+    // bn-slr6: the nodes, their directories, folds and the host together
+    // are at most `--limit` (50) rows: not one row per node of the map.
+    assert!(rows <= 50, "{rows} rows for --limit 50");
+    assert_eq!(s["shown"], kinds(&json, "node").len(), "{s}");
+    assert!(s["shown"].as_u64().expect("shown") >= 40, "{s}");
     // Every count is exact: nodes are shown, folded or left for the limit.
     let accounted = s["shown"].as_u64().expect("s")
         + s["more"].as_u64().expect("m")
@@ -533,6 +537,61 @@ fn a_huge_map_is_printed_in_a_bounded_number_of_rows() {
     for fold in kinds(&json, "fold") {
         assert_eq!(fold["hidden"], 80, "{fold}");
     }
+}
+
+/// bn-slr6: `--limit` bounds every row of the reply. A directory of 5,000
+/// children, each with a node below `--depth`, shown with `--all`: one
+/// `dir` row per child before, now at most `--limit` rows in all, and
+/// `more` says how many nodes were left out.
+#[test]
+fn limit_bounds_the_directory_rows_of_depth_and_all_too() {
+    let mut nodes = Vec::new();
+    for c in 0..5_000 {
+        nodes.push(n("wide.test", "GET", &format!("/d/c{c:04}/x")));
+    }
+    let fx = Fixture::with(&nodes, false);
+    for limit in ["50", "7", "1"] {
+        let json = fx.json(&["sitemap", "show", "--all", "--depth", "2", "--limit", limit]);
+        let s = &json["sitemap"];
+        let rows = s["rows"].as_array().expect("rows");
+        let want: usize = limit.parse().expect("limit");
+        assert!(
+            rows.len() <= want,
+            "{} rows for --limit {limit}",
+            rows.len()
+        );
+        assert!(!rows.is_empty(), "{s}");
+        assert_eq!(s["nodes"], 5_000, "{s}");
+        // Every node is either below a row shown or counted in `more`.
+        let below: u64 = rows.iter().filter_map(|r| r["below"].as_u64()).sum();
+        assert_eq!(below + s["more"].as_u64().expect("more"), 5_000, "{s}");
+        let more = json["advice"]
+            .as_array()
+            .expect("advice")
+            .iter()
+            .find(|a| a["type"] == "more")
+            .unwrap_or_else(|| panic!("no more advice: {json:#}"));
+        assert!(
+            more["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("directory and fold rows included")),
+            "{more}"
+        );
+        // The command it gives runs as printed and shows more.
+        let command = bare(more["command"].as_str().expect("command"));
+        let words: Vec<&str> = command.split(' ').skip(1).collect();
+        let wider = fx.json(&words);
+        assert!(
+            wider["sitemap"]["rows"].as_array().expect("rows").len() > rows.len(),
+            "{command}"
+        );
+    }
+    // Text holds the same bound.
+    let text = fx.text(
+        &["sitemap", "show", "--all", "--depth", "2", "--limit", "7"],
+        0,
+    );
+    assert!(text.contains("more nodes are not shown"), "{text}");
 }
 
 #[test]

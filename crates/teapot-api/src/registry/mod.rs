@@ -555,6 +555,12 @@ fn check_args(info: &CommandInfo, args: &Value) -> Result<Value, CommandError> {
 /// the same line with `--dry-run`, which an agent may run and show a person
 /// before the person confirms.
 fn person_command(info: &CommandInfo, args: &Value) -> String {
+    command_line(info, args, true)
+}
+
+/// The call's own words and arguments as the CLI takes them (secret
+/// arguments left out); with `preview`, a command's look ([`person_command`]).
+fn command_line(info: &CommandInfo, args: &Value, preview: bool) -> String {
     let spec = info.spec();
     let mut line = format!("teapot {}", spec.words());
     let Value::Object(map) = args else {
@@ -600,8 +606,8 @@ fn person_command(info: &CommandInfo, args: &Value) -> String {
             }
         }
     }
-    if let Some(preview) = spec.preview {
-        let _ = write!(line, " --{}", preview.flag.replace('_', "-"));
+    if let Some(look) = spec.preview.as_ref().filter(|_| preview) {
+        let _ = write!(line, " --{}", look.flag.replace('_', "-"));
         return line;
     }
     for arg in info
@@ -646,7 +652,12 @@ fn confirm(info: &CommandInfo, level: Destructive, request: &Request) -> Result<
             reason::CONFIRMATION_REQUIRED,
             format!("teapot {words} is destructive; confirm it with --yes"),
         )
-        .with_fix(format!("teapot {words} --yes")),
+        // bn-slr6 (bn-7121): the whole call with --yes, so the fix runs as
+        // printed (it was the command's words alone).
+        .with_fix(format!(
+            "{} --yes",
+            command_line(info, &request.args, false)
+        )),
     })
 }
 

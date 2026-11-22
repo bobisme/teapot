@@ -22,7 +22,9 @@
 //! | `session-origin` | 4 | a `{{secret:...}}` or `{{session.header...}}` reference of a step whose URL is not one of the session's origins; nothing of that step was sent |
 //! | the refusal's own (`out-of-scope`, `ceiling-reached`, ...) | 4 | scope, the pass, the window or the job's budget refused the step; it cost nothing |
 //! | the command's own | its own | a `compute` command failed |
-//! | `macro-foreign-secret`, `macro-needs-session`, `secret-missing` | 1 | found when the run is loaded, before anything is sent |
+//! | `macro-needs-session`, `secret-missing` | 1 | found when the run is loaded, before anything is sent |
+//! | `macro-foreign-secret` | 4 | the macro names another session's secrets (or any secret, as anon or none); found when the run is loaded, before anything is sent |
+//! | `no-such-session` | 1 | `--session` (or the project default) names no session; the fix is `teapot sessions list` |
 //!
 //! # Confirmation
 //!
@@ -137,8 +139,10 @@ pub struct StepRun {
 pub struct MacroRun {
     /// The macro.
     pub name: String,
-    /// The session the steps went as; null for none.
-    pub session: Option<String>,
+    /// The session the steps went as and where the choice came from, as
+    /// every sending command reports it (`{"name": "alice", "source":
+    /// "flag"}`; `name` is null with no session, `--session none` included).
+    pub session: super::sessions::SessionUsed,
     /// The job; null with `--dry-run`.
     pub job: Option<u64>,
     /// True when nothing was sent.
@@ -199,7 +203,8 @@ impl Command for MacrosRun {
          overriding the project default; without it the project default \
          (`teapot sessions use`) applies. A macro that names `{{secret:...}}` or \
          `{{session...}}` needs a real session: anon and none refuse it \
-         (`macro-needs-session`). Pass --session explicitly. Needs a running engine.",
+         (`macro-foreign-secret`, exit 4, for a secret; `macro-needs-session`, exit 1, \
+         for a session cookie or header). Pass --session explicitly. Needs a running engine.",
     )
     .mutating()
     .sends()
@@ -234,7 +239,7 @@ impl Command for MacrosRun {
             "teapot macros run checkout --session alice --yes --json",
         )
         .output(
-            r#"{"run":{"name":"checkout","session":"alice","job":12,"dry_run":false,"outcome":"completed","state_changing":[2,3],"units":3,"units_left":97,"steps":[{"step":1,"method":"GET","url":"https://shop.test/checkout","outcome":"complete","status":200,"class":"2xx","flow":41,"set":[{"name":"csrf","len":9,"by":"extract"}],...}],...},"advice":[...]}"#,
+            r#"{"run":{"name":"checkout","session":{"name":"alice","source":"flag"},"job":12,"dry_run":false,"outcome":"completed","state_changing":[2,3],"units":3,"units_left":97,"steps":[{"step":1,"method":"GET","url":"https://shop.test/checkout","outcome":"complete","status":200,"class":"2xx","flow":41,"set":[{"name":"csrf","len":9,"by":"extract"}],...}],...},"advice":[...]}"#,
         ),
         Example::new("When it last ran", "teapot macros list"),
     ]);

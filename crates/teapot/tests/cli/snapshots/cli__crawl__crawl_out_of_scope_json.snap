@@ -7,7 +7,7 @@ expression: w.pretty(&refused)
   "error": {
     "code": 4,
     "fix": "teapot scope add 127.0.0.1 --project <root>/p",
-    "message": "127.0.0.1 is not in scope, so the crawl would send nothing; nothing was sent",
+    "message": "127.0.0.1 is not in scope, so the crawl would send nothing; nothing was sent; adding it to the scope (the fix) is right only if 127.0.0.1 belongs to the engagement",
     "reason": "out-of-scope"
   }
 }

@@ -122,17 +122,32 @@ fn depth_cuts_deep_nodes_and_says_where() {
     );
     assert_eq!(shown(&w), ["/a", "/a/b"]);
     assert_eq!(w.counted, 5);
-    let below: Vec<&Vec<String>> = w
+    // bn-slr6: one event per directory, with how many nodes are below it.
+    let below: Vec<(&Vec<String>, u64)> = w
         .events
         .iter()
         .filter_map(|e| match e {
-            Event::Below(path) => Some(path),
+            Event::Below(path, n) => Some((path, *n)),
             Event::Node(_) => None,
         })
         .collect();
-    assert_eq!(below.len(), 3);
-    assert_eq!(below[0], &["a".to_owned(), "b".to_owned()]);
-    assert_eq!(below[2], &["z".to_owned(), "y".to_owned()]);
+    assert_eq!(below.len(), 2);
+    assert_eq!(below[0], (&vec!["a".to_owned(), "b".to_owned()], 2));
+    assert_eq!(below[1], (&vec!["z".to_owned(), "y".to_owned()], 1));
+    assert_eq!(w.below_dirs, 2);
+}
+
+#[test]
+fn a_directory_below_the_depth_takes_room_like_a_node() {
+    // bn-slr6: 50 directories each with a node below `--depth 2`, room 10:
+    // 10 directory events, the other 40 nodes are `more`.
+    let templates: Vec<String> = (0..50).map(|i| format!("/d/c{i:02}/x")).collect();
+    let refs: Vec<&str> = templates.iter().map(String::as_str).collect();
+    let w = walk(u32::MAX, Some(2), 10, &refs);
+    assert_eq!(w.below_dirs, 10);
+    assert_eq!(w.events.len(), 10);
+    assert_eq!(w.more, 40);
+    assert_eq!(w.counted, 50);
 }
 
 #[test]

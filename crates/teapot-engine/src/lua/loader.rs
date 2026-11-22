@@ -221,6 +221,10 @@ pub struct Loader {
     dirs: Mutex<Option<ScriptDirs>>,
     trust: Mutex<TrustCheck>,
     loading: AtomicBool,
+    /// The project scripts the trust watcher is disabling now (while it
+    /// holds the load guard), so a `scripts reload` refused as busy can say
+    /// what the load is (bn-slr6). Empty otherwise.
+    disabling: Mutex<Vec<String>>,
 }
 
 impl fmt::Debug for Loader {
@@ -241,7 +245,17 @@ impl Loader {
             dirs: Mutex::new(None),
             trust: Mutex::new(untrusted()),
             loading: AtomicBool::new(false),
+            disabling: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The project scripts the trust watcher is disabling right now; empty
+    /// when the load that runs (if any) is another kind.
+    pub(super) fn disabling(&self) -> Vec<String> {
+        self.disabling
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// The set running now.
@@ -292,7 +306,36 @@ impl Drop for Loading<'_> {
     }
 }
 
+/// Holds the names [`Loader::disabling`] reports while the trust watcher
+/// disables them, and clears them however the disable ends.
+struct Disabling<'a>(&'a Mutex<Vec<String>>);
+
+impl<'a> Disabling<'a> {
+    fn new(slot: &'a Mutex<Vec<String>>, names: &[(String, bool)]) -> Self {
+        *slot.lock().unwrap_or_else(PoisonError::into_inner) =
+            names.iter().map(|(n, _)| n.clone()).collect();
+        Self(slot)
+    }
+}
+
+impl Drop for Disabling<'_> {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+}
+
 impl super::Lua {
+    /// The project scripts the trust watcher is disabling at this moment
+    /// (a changed file, a withdrawn approval); empty when it is not. A
+    /// `scripts reload` refused as busy reads it to say what the load is.
+    #[must_use]
+    pub fn scripts_being_disabled(&self) -> Vec<String> {
+        self.scripts.disabling()
+    }
+
     /// The script set running now: the pipeline matches hook calls in its
     /// [`ScriptSet::table`]; `scripts list` shows its entries.
     #[must_use]
@@ -662,6 +705,8 @@ impl super::Lua {
         bus: Option<&EventBus>,
     ) -> Result<Arc<ScriptSet>, LoadError> {
         let _guard = self.scripts.begin().ok_or(LoadError::Busy)?;
+        // Dropped before `_guard` (declared after it).
+        let _disabling = Disabling::new(&self.scripts.disabling, names);
         let previous = self.scripts.current();
         // bn-2eis: off at once on the hook thread, for the calls already
         // queued and those queued while the swap below waits its turn (the

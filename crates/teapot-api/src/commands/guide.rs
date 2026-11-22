@@ -581,13 +581,17 @@ pub const TOPICS: &[Topic] = &[
                 "teapot sessions capture alice --from @last --dry-run",
             ),
             step(
+                "Capture it: the session alice and its login macro",
+                "teapot sessions capture alice --from @last",
+            ),
+            step(
                 "Or capture the next login you make through the proxy (needs a running engine)",
-                "teapot sessions capture alice --wait --timeout 300",
+                "teapot sessions capture carol --wait --timeout 300",
             ),
             // bn-4rt6: sessions create|list|show|use|remove.
             step(
-                "Store the login as a session: the value comes from a file, and its headers go only to the origin named",
-                "teapot sessions create alice --origin https://app.example.test --domain app.example.test --cookie sid=@sid.txt",
+                "Or store a login you have as a file: the value comes from the file, and its headers go only to the origin named",
+                "teapot sessions create bob --origin https://app.example.test --domain app.example.test --cookie sid=@sid.txt",
             ),
             step(
                 "See every session and which is the default",
@@ -601,32 +605,40 @@ pub const TOPICS: &[Topic] = &[
                 "Let its headers go to one more origin (without it they are never sent there)",
                 "teapot sessions set alice --add-origin https://api.example.test",
             ),
-            step(
-                "Send as it by default (agents: pass --session instead)",
-                "teapot sessions use alice",
-            ),
-            step(
-                "Throw the session and its values away",
-                "teapot sessions remove alice --dry-run",
-            ),
             // bn-2pcb: sessions check.
             step(
                 "Check it is still logged in; with no rule, a logged-out rule is proposed (2 units)",
                 "teapot sessions check alice --url https://app.example.test/app/account --dry-run",
+            ),
+            step(
+                "Send as it by default (agents: pass --session instead)",
+                "teapot sessions use alice",
+            ),
+            // bn-2ife: --session on flows replay and requests send.
+            step(
+                "Send a new request as a session (agents: always pass --session, so the result does not depend on the project default); the result names the session and any header its origins kept off",
+                "teapot requests send GET https://app.example.test/app/account --session alice",
+            ),
+            step(
+                "Replay a captured flow as a session (`--session anon`: with no credentials)",
+                "teapot flows replay 412 --session alice",
+            ),
+            step(
+                "Replay it as recorded, past the project default: the result's session is {\"name\": null, \"source\": \"flag\"}",
+                "teapot flows replay 412 --session none --json",
             ),
             // bn-k64x: sessions resume.
             step(
                 "A session logged out again straight after its login is paused: once the reason is dealt with, make it active again (it does not log in or test it)",
                 "teapot sessions resume alice --dry-run",
             ),
-            // bn-2ife: --session on flows replay and requests send.
             step(
-                "Send a new request as a session (agents: always pass --session, so the result does not depend on the project default); the result names the session and any header its origins kept off",
-                "teapot requests send GET https://app.example.test/account --session alice",
+                "Stop sending as a default session",
+                "teapot sessions use --none",
             ),
             step(
-                "Replay a captured flow as a session (`--session anon`: with no credentials; `--session none`: as recorded)",
-                "teapot flows replay 412 --session alice",
+                "Throw a session and its values away (needs --yes off a terminal)",
+                "teapot sessions remove bob --dry-run",
             ),
         ],
     },
@@ -652,6 +664,10 @@ pub const TOPICS: &[Topic] = &[
             step(
                 "Read every stored result as a grid of endpoints by session, surprising rows first (`So`: an endpoint seen only in another session's traffic that this one gets)",
                 "teapot authz matrix 'host:app.example.test' --sessions alice,bob,anon",
+            ),
+            step(
+                "Read one cell's two answers side by side: the reference flow and the session's (compare and the matrix give the IDs)",
+                "teapot flows diff 401 412",
             ),
         ],
     },
@@ -691,10 +707,6 @@ pub const TOPICS: &[Topic] = &[
                 "One macro: steps, what each reads and substitutes, references",
                 "teapot macros show checkout",
             ),
-            step(
-                "Delete a macro file (needs --yes off a terminal)",
-                "teapot macros remove checkout --dry-run",
-            ),
             // bn-3v8u: macros run.
             step(
                 "What a run would send and cost, then run it as a session",
@@ -702,13 +714,17 @@ pub const TOPICS: &[Topic] = &[
             ),
             // bn-1ocx: macros verify.
             step(
-                "Run it twice and compare: what would break tomorrow, state-changing steps sent twice (needs --yes off a terminal); success writes the verified marker",
+                "Run it twice and compare: what would break tomorrow, state-changing steps sent twice (needs --yes off a terminal); success writes the verified marker and rewrites the file in canonical TOML (comments and hand formatting are not kept)",
                 "teapot macros verify checkout --session alice --yes",
             ),
             // bn-wyh7: flows replay --macro NAME --step N.
             step(
                 "Test one step with a tampered value: the steps before it run fresh, then the edited step is sent (nothing is sent with --dry-run)",
-                "teapot flows replay --macro checkout --step 3 --set json:qty=-1 --dry-run",
+                "teapot flows replay --macro checkout --step 3 --session alice --set json:qty=-1 --dry-run",
+            ),
+            step(
+                "Delete a macro file (needs --yes off a terminal)",
+                "teapot macros remove checkout --dry-run",
             ),
         ],
     },
@@ -736,19 +752,19 @@ pub const TOPICS: &[Topic] = &[
             ),
             step("Stop it", "teapot crawl stop"),
             step("What it found", "teapot sitemap show app.example.test"),
-            // bn-11yf: crawl start --mode browser.
-            step(
-                "A single-page app: crawl it in a headless browser (its sandbox always on; slow by design, about 25 loads a page; logout and delete buttons are never clicked)",
-                "teapot crawl start https://app.example.test/ --mode browser --session alice --max-actions 200 --wait",
-            ),
-            step(
-                "The browser's flags, without launching it",
-                "teapot crawl start https://app.example.test/ --mode browser --dry-run --json",
-            ),
             // bn-3572, bn-2jcp: the mode guess.
             step(
                 "Give no --mode and the crawl guesses from the first page (a JavaScript shell and a Chromium found: browser, in the same job; else http) and says which and why; --mode http or --mode browser forces one, and mode_guess in the result shows the reason, what the page held and the override commands",
                 "teapot crawl start https://app.example.test/ --session alice --wait",
+            ),
+            // bn-11yf: crawl start --mode browser.
+            step(
+                "The browser's flags, without launching it",
+                "teapot crawl start https://app.example.test/ --mode browser --dry-run --json",
+            ),
+            step(
+                "A single-page app: crawl it in a headless browser (its sandbox always on; slow by design, about 25 loads a page; logout and delete buttons are never clicked)",
+                "teapot crawl start https://app.example.test/ --mode browser --session alice --max-actions 200 --wait",
             ),
             // bn-19mi: jobs list|stop.
             step(

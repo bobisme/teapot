@@ -679,7 +679,7 @@ expression: pretty(schema)
             "type": "string"
           },
           "state_changing": {
-            "description": "`POST` forms sent (only with `--forms all`).",
+            "description": "`POST` forms sent (only with `--forms all`). With `--dry-run` it is\nan upper bound: the whole request budget (forms are found as pages\nare read).",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
