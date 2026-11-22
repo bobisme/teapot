@@ -6,6 +6,10 @@ Reviewer roles: security
 
 <!-- Add project-specific context below: architecture, conventions, key files, etc. -->
 
+### Project rules
+
+- **A docs-only change may skip `just check`** (the owner, 2026-11-21). Docs-only means every changed file is `README.md`, `AGENTS.md`, another top-level `*.md`, or a file under `notes/` or `docs/`. Confirm it from the diff against `main`, not from memory. The exception is `notes/plan.md`: `crates/teapot/tests/cli/m3_exit.rs` reads its section 8.1 script at test time, so a change to it takes the full check. Everything else in the Rules below still applies: a bone, a workspace named after it, and the lead merges.
+
 <!-- edict:managed-start -->## Edict Workflow
 
 Tools teach their own commands: bones `bn tldr` · maw `maw tldr` (`maw --help`) · seal `seal --help` · rite `rite tldr` · edict `edict protocol --help`. Some tool docs are out of date: where a tool's quick start differs from the Rules below, the Rules win. Identity: `$AGENT`, set by the launcher; manual sessions use `<project>-dev`.
