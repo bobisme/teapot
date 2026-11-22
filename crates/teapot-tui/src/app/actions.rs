@@ -110,6 +110,8 @@ pub const SESSIONS: &str = "sessions";
 pub const FINDINGS: &str = "findings";
 
 // bn-26xc: the Leads view (`LEADS`).
+/// The Leads view (bn-26xc).
+pub const LEADS: &str = "leads";
 
 // bn-20dy: the Jobs view (`JOBS`).
 
@@ -1047,7 +1049,105 @@ pub const ACTIONS: &[ActionDef] = &[
     .hint("verify")
     .help("Send the verification the dialog asked about"),
     // bn-26xc: Leads view (show it, move, Enter to the `:` line, dismiss).
-
+    ActionDef::ui(crate::views::leads::SHOW, crate::views::leads::show)
+        .keys(&[
+            (FLOWS, "6"),
+            (SCRIPTS, "6"),
+            (SITEMAP, "6"),
+            (SESSIONS, "6"),
+            (FINDINGS, "6"),
+        ])
+        .hint("leads")
+        .help("Show the Leads view (the ranked leads, with the command that follows each up)"),
+    ActionDef::ui("leads-view.to-flows", crate::views::leads::show_flows)
+        .keys(&[(LEADS, "1")])
+        .hint("flows")
+        .help("Show the Flows view"),
+    ActionDef::ui("leads-view.to-scripts", crate::views::leads::show_scripts)
+        .keys(&[(LEADS, "2")])
+        .hint("scripts")
+        .help("Show the Scripts view"),
+    ActionDef::ui("leads-view.to-sitemap", crate::views::leads::show_sitemap)
+        .keys(&[(LEADS, "3")])
+        .hint("sitemap")
+        .help("Show the Sitemap view"),
+    ActionDef::ui("leads-view.to-sessions", crate::views::leads::show_sessions)
+        .keys(&[(LEADS, "4")])
+        .hint("sessions")
+        .help("Show the Sessions view"),
+    ActionDef::ui("leads-view.to-findings", crate::views::leads::show_findings)
+        .keys(&[(LEADS, "5")])
+        .hint("findings")
+        .help("Show the Findings view"),
+    ActionDef::ui("leads-view.down", crate::views::leads::down)
+        .keys(&[(LEADS, "j"), (LEADS, "Down")])
+        .hint("down")
+        .help("Select the next lead")
+        .group(crate::views::leads::MOVE),
+    ActionDef::ui("leads-view.up", crate::views::leads::up)
+        .keys(&[(LEADS, "k"), (LEADS, "Up")])
+        .hint("up")
+        .help("Select the previous lead")
+        .group(crate::views::leads::MOVE),
+    ActionDef::ui("leads-view.page-down", crate::views::leads::page_down)
+        .keys(&[(LEADS, "PageDown")])
+        .hint("page")
+        .help("Move a page down")
+        .group(crate::views::leads::MOVE),
+    ActionDef::ui("leads-view.page-up", crate::views::leads::page_up)
+        .keys(&[(LEADS, "PageUp")])
+        .hint("page")
+        .help("Move a page up")
+        .group(crate::views::leads::MOVE),
+    ActionDef::ui("leads-view.first", crate::views::leads::first)
+        .keys(&[(LEADS, "Home"), (LEADS, "g g")])
+        .hint("first")
+        .help("Select the first (best) lead")
+        .group(crate::views::leads::MOVE),
+    ActionDef::ui("leads-view.last", crate::views::leads::last)
+        .keys(&[(LEADS, "End"), (LEADS, "G")])
+        .hint("last")
+        .help("Select the last lead held (more are read as you move down)")
+        .group(crate::views::leads::MOVE),
+    ActionDef::ui("leads-view.enter", crate::views::leads::enter)
+        .keys(&[(LEADS, "Enter")])
+        .hint("follow up")
+        .help(
+            "Put the lead's follow-up command on the : line to run or edit (it is never run \
+             for you)",
+        ),
+    ActionDef::ui("leads-view.open-flow", crate::views::leads::open_first_flow)
+        .keys(&[(LEADS, "o")])
+        .hint("flow")
+        .help("Show the lead's first flow in Flows"),
+    ActionDef::ui("leads-view.dismiss", crate::views::leads::dismiss)
+        .keys(&[(LEADS, "d")])
+        .hint("dismiss")
+        .help(
+            "Dismiss the selected lead, its rule on its endpoint, or its rule everywhere \
+             (leads dismiss; reversible)",
+        ),
+    ActionDef::ui("leads-view.state", crate::views::leads::cycle_state)
+        .keys(&[(LEADS, "s")])
+        .hint("state")
+        .help("Show open leads, dismissed ones, promoted ones, or every state"),
+    ActionDef::ui("leads-view.tested", crate::views::leads::cycle_tested)
+        .keys(&[(LEADS, "t")])
+        .hint("tested")
+        .help("Show every lead, only the untested ones, or only the tested ones"),
+    ActionDef::ui("leads-view.reread", crate::views::leads::reread)
+        .keys(&[(LEADS, "Ctrl+r")])
+        .hint("reread")
+        .help("Read the leads again"),
+    ActionDef::ui(crate::views::leads::ARRIVED, crate::views::leads::arrived)
+        .hint("leads")
+        .help("Take in what a Leads view worker read or ran"),
+    ActionDef::ui(
+        crate::views::leads::DISMISS_CHOSEN,
+        crate::views::leads::dismiss_chosen,
+    )
+    .hint("dismiss")
+    .help("Dismiss with the scope and reason the prompt took"),
     // bn-20dy: Jobs view (show it, move, stop; the header's `jobs: N` opens
     // it, replacing bn-31vi's overlay action above).
 

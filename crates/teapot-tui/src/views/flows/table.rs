@@ -29,7 +29,9 @@
 //!   pane shows (bn-2un). **Marks** are a set of flow ids (`Space`), for
 //!   views that act on two flows (bn-3lf diff).
 //! - **Look.** A three-cell marker column: `*` marked, `●` in scope, `‖`
-//!   intercepted. In-scope rows (the row's `in_scope`, which the engine
+//!   intercepted or, in the same cell, `◆` a flow an open lead was raised on
+//!   (bn-26xc: the set of flow ids comes from the Leads view's read, never a
+//!   query per row; a paused flow has no lead yet). In-scope rows (the row's `in_scope`, which the engine
 //!   answers with the same test as `in:scope`) have their host in the
 //!   success colour; a host the scope suggestion names (not in scope) has
 //!   `◇` in place of `●` and its host in the accent colour, a hint that is
@@ -333,6 +335,8 @@ pub struct FlowTable {
     marked: BTreeSet<u64>,
     /// Lower-case hosts of the last scope suggestion (bn-11e7).
     suggested: BTreeSet<String>,
+    /// Flow ids an open lead was raised on (bn-26xc), for the `◆` mark.
+    lead_flows: BTreeSet<u64>,
 }
 
 impl Default for FlowTable {
@@ -357,6 +361,7 @@ impl FlowTable {
             follow: true,
             marked: BTreeSet::new(),
             suggested: BTreeSet::new(),
+            lead_flows: BTreeSet::new(),
         }
     }
 
@@ -412,6 +417,7 @@ impl FlowTable {
             follow: self.follow,
             marked: self.marked.clone(),
             suggested: self.suggested.clone(),
+            lead_flows: self.lead_flows.clone(),
         };
         copy.sync(store);
         copy
@@ -781,6 +787,17 @@ impl FlowTable {
         self.suggested = hosts;
     }
 
+    /// The flows an open lead was raised on (bn-26xc): they get the `◆` mark.
+    pub fn set_lead_flows(&mut self, flows: BTreeSet<u64>) {
+        self.lead_flows = flows;
+    }
+
+    /// Whether flow `id` carries the lead mark.
+    #[must_use]
+    pub fn has_lead(&self, id: u64) -> bool {
+        self.lead_flows.contains(&id)
+    }
+
     fn row<'a>(&self, row: &'a FlowRow, cols: &[(Column, u16)], selected: bool) -> ListRow<'a> {
         let intercepted = row.state == "intercepted";
         let scoped = row.in_scope == Some(true);
@@ -817,7 +834,15 @@ impl FlowTable {
                             } else {
                                 ' '
                             },
-                            if intercepted { '‖' } else { ' ' },
+                            // A paused flow is not yet judged by any rule, so
+                            // the lead mark shares its cell.
+                            if intercepted {
+                                '‖'
+                            } else if self.lead_flows.contains(&row.id) {
+                                '◆'
+                            } else {
+                                ' '
+                            },
                         ]
                         .iter()
                         .collect();

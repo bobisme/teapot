@@ -45,7 +45,8 @@ pub enum View {
     /// The findings by severity, with a detail pane.
     Findings,
     // bn-26xc: Leads (key 6).
-
+    /// The leads, ranked, with a detail pane.
+    Leads,
     // bn-20dy: Jobs (key 7).
 }
 
@@ -66,7 +67,7 @@ impl View {
         // bn-3u30: Findings.
         Self::Findings,
         // bn-26xc: Leads.
-
+        Self::Leads,
         // bn-20dy: Jobs.
     ];
 
@@ -85,7 +86,7 @@ impl View {
             // bn-3u30: Findings.
             Self::Findings => "Findings",
             // bn-26xc: Leads.
-
+            Self::Leads => "Leads",
             // bn-20dy: Jobs.
         }
     }
@@ -105,7 +106,7 @@ impl View {
             // bn-3u30: actions::FINDINGS.
             Self::Findings => actions::FINDINGS,
             // bn-26xc: actions::LEADS.
-
+            Self::Leads => actions::LEADS,
             // bn-20dy: actions::JOBS.
         }
     }
