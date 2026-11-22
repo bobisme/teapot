@@ -933,6 +933,14 @@ pub const TOPICS: &[Topic] = &[
                 "teapot scripts check my-passive-check",
             ),
             // bn-2kig: scripts list --json and scripts check counts.
+            step(
+                "The hooks, checks and lead rules of each script as JSON (each hook has its event, filter and line)",
+                "teapot scripts list --json",
+            ),
+            step(
+                "The error and warning counts of a script check, as JSON",
+                "teapot scripts check --json",
+            ),
         ],
     },
     Topic {

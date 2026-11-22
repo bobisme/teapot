@@ -64,7 +64,20 @@ pub struct ScriptFinding {
     pub fix: Option<String>,
 }
 
-const EXAMPLE_JSON: &str = r#"{"findings":[{"script":"orders","file":".teapot/scripts/orders.lua","line":4,"severity":"error","code":"unknown-event","message":"t.on: unknown event `reqeust`. Did you mean `request`? Valid events are: request_headers, request, ...","fix":"t.on(\"request\", ...)"}],"advice":[...]}"#;
+/// What `scripts check` found, with the counts an agent reaches for first
+/// (bn-2kig): `errors` and `warnings` are the findings of each severity,
+/// and `findings` is the list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScriptsChecked {
+    /// Findings of severity `error`.
+    pub errors: u64,
+    /// Findings of severity `warning`.
+    pub warnings: u64,
+    /// Every finding, in script order.
+    pub findings: Vec<ScriptFinding>,
+}
+
+const EXAMPLE_JSON: &str = r#"{"checked":{"errors":1,"warnings":0,"findings":[{"script":"orders","file":".teapot/scripts/orders.lua","line":4,"severity":"error","code":"unknown-event","message":"t.on: unknown event `reqeust`. Did you mean `request`? Valid events are: request_headers, request, ...","fix":"t.on(\"request\", ...)"}]},"advice":[...]}"#;
 
 /// `teapot scripts check`.
 #[derive(Debug)]
@@ -72,11 +85,11 @@ pub struct ScriptsCheck;
 
 impl Command for ScriptsCheck {
     type Args = ScriptsCheckArgs;
-    type Output = Vec<ScriptFinding>;
+    type Output = ScriptsChecked;
     const SPEC: CommandSpec = CommandSpec::new(
         NAME,
         "Find syntax and API mistakes in scripts without running them",
-        "findings",
+        "checked",
     )
     .about(
         "Reads each script and reports what is wrong without running a line of it, so it is safe on a script you have not trusted: \
@@ -97,6 +110,7 @@ impl Command for ScriptsCheck {
          Read-only; works with no engine running.",
     )
     .args(&[ArgHint::positional("targets").value_name("NAME|FILE")])
+    .rows_field("findings")
     .columns(&["file", "line", "severity", "code", "message", "detail", "fix"])
     .ascii_text()
     .wide_as_blocks()

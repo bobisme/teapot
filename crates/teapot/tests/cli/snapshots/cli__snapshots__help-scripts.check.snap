@@ -46,7 +46,7 @@ Examples:
 Agent workflow:
   # Check what you wrote
   teapot scripts check orders --json
-  {"findings":[{"script":"orders","file":".teapot/scripts/orders.lua","line":4,"severity":"error","code":"unknown-event","message":"t.on: unknown event `reqeust`. Did you mean `request`? Valid events are: request_headers, request, ...","fix":"t.on(\"request\", ...)"}],"advice":[...]}
+  {"checked":{"errors":1,"warnings":0,"findings":[{"script":"orders","file":".teapot/scripts/orders.lua","line":4,"severity":"error","code":"unknown-event","message":"t.on: unknown event `reqeust`. Did you mean `request`? Valid events are: request_headers, request, ...","fix":"t.on(\"request\", ...)"}]},"advice":[...]}
 
   # Fix the finding, check again
   teapot scripts check orders

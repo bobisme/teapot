@@ -352,7 +352,7 @@ flow.message  [both]
   In a websocket_message hook, the message: `direction` (client_to_server, server_to_client), `type` (text, binary), `seq`, `length`, `payload` and `text` (the bytes); nil in every other hook. Assignable there: `flow.message.payload = bytes` (or `.text`, the same) replaces the payload, 16 MiB at most, same opcode (a text message needs valid UTF-8); it is sent in the message's place only while the flow is in the confirmed scope (a content edit), else the original goes on, tagged script-ws-refused.
 
 t.command  [both]
-  t.command(name, {help = "...", args = {{name = "id", type = "flow", required = true, help = "...", positional = false}}, mutates = true, level = 2}, function(args) ... return value end)
+  t.command(name, {summary = "...", args = {{name = "id", type = "flow", required = true, help = "...", positional = false}}, mutates = true, level = 2}, function(args) ... return value end)
   Register a command at a script's top level: it is then `teapot <name words>` in the CLI, in the socket's `commands list` and in the palette, while an engine that loaded the script runs. Argument types: string, integer, number, boolean (a switch), flow (a flow ID). `mutates` (default true) and `level` (1 or 2, default 2: needs --yes off a terminal) are declared here. The handler runs as a job in the check state with the arguments table; its return value is the JSON result. A name that collides with a built-in fails the load.
 
 t.cmd  [check]

@@ -20,9 +20,10 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use asupersync::Cx;
+use teapot_api::commands::checks::state as check_state;
 use teapot_api::commands::scripts::{
-    ReloadResult, RunResult, ScriptRow, ScriptsList, ScriptsListArgs, ScriptsReload,
-    ScriptsReloadArgs, ScriptsRun, ScriptsRunArgs, state,
+    HookRow, ReloadResult, RunResult, ScriptCheckRow, ScriptLeadRow, ScriptRow, ScriptsList,
+    ScriptsListArgs, ScriptsReload, ScriptsReloadArgs, ScriptsRun, ScriptsRunArgs, state,
 };
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply};
 use teapot_core::dirs::Env;
@@ -34,9 +35,10 @@ use teapot_lua::script::{ScriptId, Source};
 
 use super::Offline;
 use super::projects::{ProjectCtx, located};
+use crate::checks::Registry;
 use crate::engine::EngineCtx;
 use crate::lua::commands::run_job;
-use crate::lua::health::{self, HealthReport, ScriptHealth};
+use crate::lua::health::{self, CheckHealth, HealthReport, ScriptHealth};
 use crate::lua::loader::{
     LoadError, ScriptDirs, ScriptEntry, ScriptSet, ScriptStatus, TrustCheck, off_worker,
 };
@@ -70,7 +72,9 @@ fn located_error(id: &ScriptId, error: &ScriptError) -> String {
     at_line(&at, error.line, &error.message)
 }
 
-fn hooks_of(registrations: &Registrations) -> Vec<String> {
+/// The hooks of a script, structured (bn-2kig): the event, the filter and
+/// the line as fields, and the display string the text table shows.
+fn hooks_of(registrations: &Registrations) -> Vec<HookRow> {
     registrations
         .hooks
         .iter()
@@ -83,7 +87,61 @@ fn hooks_of(registrations: &Registrations) -> Vec<String> {
             if let Some(line) = h.line {
                 let _ = write!(text, " (line {line})");
             }
-            text
+            HookRow {
+                event: h.event.as_str().to_owned(),
+                filter: h.filter.clone(),
+                line: h.line,
+                text,
+            }
+        })
+        .collect()
+}
+
+/// The checks of a script (bn-2kig), each with its state in the check
+/// registry: the registration of this script and id, when the registry has
+/// it, else `not-loaded`.
+fn checks_of(
+    registrations: &Registrations,
+    script: &str,
+    registry: &Registry,
+) -> Vec<ScriptCheckRow> {
+    registrations
+        .checks
+        .iter()
+        .map(|c| {
+            let state = registry
+                .entries()
+                .iter()
+                .find(|e| e.origin.script() == Some(script) && e.check.id == c.id)
+                .map_or(check_state::NOT_LOADED, |e| e.state.as_str());
+            ScriptCheckRow {
+                id: c.id.clone(),
+                kind: c.kind.as_str().to_owned(),
+                severity: c.severity.as_str().to_owned(),
+                line: c.line,
+                state: state.to_owned(),
+            }
+        })
+        .collect()
+}
+
+/// The lead rules of a script (bn-2kig). A rule runs while its script does:
+/// `state` is the script row's state (`running` runs them, `disabled` stops
+/// them, anything else means nothing of the script runs).
+fn leads_of(registrations: &Registrations, script_state: &str) -> Vec<ScriptLeadRow> {
+    let state = match script_state {
+        state::RUNNING => check_state::ENABLED,
+        state::DISABLED => check_state::DISABLED,
+        _ => check_state::NOT_LOADED,
+    };
+    registrations
+        .leads
+        .iter()
+        .map(|l| ScriptLeadRow {
+            id: l.id.clone(),
+            weight: l.weight,
+            line: l.line,
+            state: state.to_owned(),
         })
         .collect()
 }
@@ -97,6 +155,8 @@ fn blank(id: &ScriptId, state: &str, generation: Option<u64>) -> ScriptRow {
         file: id.path.as_ref().map(|p| p.display().to_string()),
         generation,
         hooks: Vec::new(),
+        checks: Vec::new(),
+        leads: Vec::new(),
         commands: Vec::new(),
         signatures: Vec::new(),
         error: None,
@@ -227,9 +287,15 @@ fn failure_text(failure: &health::Failure) -> String {
 }
 
 /// One row of what the engine loaded.
-fn engine_row(entry: &ScriptEntry, generation: u64, health: &HealthReport) -> ScriptRow {
+fn engine_row(
+    entry: &ScriptEntry,
+    generation: u64,
+    health: &HealthReport,
+    registry: &Registry,
+) -> ScriptRow {
     let mut row = blank(&entry.id, state::RUNNING, Some(generation));
     row.hooks = hooks_of(&entry.registrations);
+    row.checks = checks_of(&entry.registrations, &entry.id.name, registry);
     row.commands = entry
         .registrations
         .commands
@@ -277,15 +343,30 @@ fn engine_row(entry: &ScriptEntry, generation: u64, health: &HealthReport) -> Sc
     {
         with_health(&mut row, h, health.lua_off.is_some());
     }
+    // bn-2kig: lead rules follow their script's final state (after health).
+    row.leads = leads_of(&entry.registrations, &row.state);
     row
 }
 
+/// bn-2kig: each check's and lead rule's state as `checks list` shows it,
+/// quarantine included (bn-gmw9).
+fn with_check_health(rows: &mut [ScriptRow], health: &CheckHealth) {
+    for row in rows {
+        for check in &mut row.checks {
+            check.state = super::checks::overlaid_state(&check.id, &check.state, health);
+        }
+        for lead in &mut row.leads {
+            lead.state = super::checks::overlaid_state(&lead.id, &lead.state, health);
+        }
+    }
+}
+
 /// The rows of a loaded set, in load order.
-fn rows_of(set: &ScriptSet, health: &HealthReport) -> Vec<ScriptRow> {
+fn rows_of(set: &ScriptSet, health: &HealthReport, registry: &Registry) -> Vec<ScriptRow> {
     set.scripts
         .iter()
         .take(MAX_ROWS)
-        .map(|e| engine_row(e, set.generation.0, health))
+        .map(|e| engine_row(e, set.generation.0, health, registry))
         .collect()
 }
 
@@ -401,7 +482,9 @@ fn list_offline(ctx: &Offline) -> Result<Reply<Vec<ScriptRow>>, CommandError> {
 fn list_engine(ctx: &EngineCtx) -> Reply<Vec<ScriptRow>> {
     let set = ctx.lua.scripts();
     let report = ctx.lua.health().report();
-    let mut rows = rows_of(&set, &report);
+    let registry = ctx.checks.registry(&set);
+    let mut rows = rows_of(&set, &report, &registry);
+    with_check_health(&mut rows, ctx.lua.check_health());
     // bn-17me: the sends the pass or the scope refused.
     with_refusals(&mut rows, ctx.lua.refusals());
     // bn-1s43: the scripts the engine follows (`scripts trust --follow`).
@@ -577,7 +660,9 @@ impl Handler<EngineCtx> for ScriptsReload {
             .reload_scripts(&cx, Some(&ctx.bus))
             .await
             .map_err(|e| load_error(&e, &ctx.lua.scripts_being_disabled()))?;
-        let mut all = rows_of(&set, &ctx.lua.health().report());
+        let registry = ctx.checks.registry(&set);
+        let mut all = rows_of(&set, &ctx.lua.health().report(), &registry);
+        with_check_health(&mut all, ctx.lua.check_health());
         // bn-17me: the sends the pass or the scope refused.
         with_refusals(&mut all, ctx.lua.refusals());
         let (running, failed, untrusted) = counts(&all);
@@ -992,7 +1077,7 @@ mod health_tests {
 
     #[test]
     fn a_disabled_script_says_why_where_and_the_fix() {
-        let row = engine_row(&entry(), 1, &health(health::DISABLED));
+        let row = engine_row(&entry(), 1, &health(health::DISABLED), &Registry::default());
         assert_eq!(row.state, state::DISABLED);
         assert_eq!((row.calls, row.errors, row.timeouts), (20, 18, 2));
         assert_eq!(row.p95_us, Some(40));
@@ -1027,7 +1112,7 @@ mod health_tests {
             line: None,
             message: "held the hook thread for more than 1200 ms".to_owned(),
         });
-        let row = engine_row(&left, 2, &report);
+        let row = engine_row(&left, 2, &report, &Registry::default());
         assert_eq!(row.state, state::DISABLED);
         assert_eq!(row.fix.as_deref(), Some("teapot scripts reload"));
         assert!(
@@ -1046,7 +1131,7 @@ mod health_tests {
         off.lua_off = Some("Lua is off: x".to_owned());
         off.scripts[0].state = health::DISABLED.to_owned();
         off.scripts[0].reason = Some("Lua is off: x".to_owned());
-        let row = engine_row(&entry(), 3, &off);
+        let row = engine_row(&entry(), 3, &off, &Registry::default());
         assert_eq!(row.state, state::DISABLED);
         assert_eq!(row.fix.as_deref(), Some(health::FIX_RESTART));
         assert!(
@@ -1059,7 +1144,7 @@ mod health_tests {
 
     #[test]
     fn a_running_script_with_failures_stays_running() {
-        let row = engine_row(&entry(), 1, &health("running"));
+        let row = engine_row(&entry(), 1, &health("running"), &Registry::default());
         assert_eq!(row.state, state::RUNNING);
         assert_eq!(row.error, None);
         assert_eq!(
@@ -1107,5 +1192,64 @@ mod health_tests {
         assert_eq!(next(&[row("a", state::RUNNING, &[])]), None);
         assert_eq!(next_step(&[], true).as_deref(), Some("teapot proxy stop"));
         // bn-20av: `--project` is the CLI's to add, not the next step's.
+    }
+
+    #[test]
+    fn two_hooks_and_a_check_list_structured_with_their_lines() {
+        use teapot_lua::api::check::{CheckKind, CheckReg, Profile};
+        use teapot_lua::handoff::HookEvent;
+        use teapot_lua::registrations::HookReg;
+
+        let regs = Registrations {
+            hooks: vec![
+                HookReg {
+                    event: HookEvent::Request,
+                    filter: Some("host:example.com".to_owned()),
+                    line: Some(4),
+                },
+                HookReg {
+                    event: HookEvent::Response,
+                    filter: None,
+                    line: Some(9),
+                },
+            ],
+            checks: vec![CheckReg {
+                id: "headers.csp".to_owned(),
+                kind: CheckKind::Passive,
+                title: "No CSP".to_owned(),
+                severity: teapot_core::findings::Severity::Low,
+                confidence: teapot_core::findings::Confidence::Firm,
+                description: None,
+                remediation: None,
+                profile: Profile::Quick,
+                methods: Vec::new(),
+                points: Vec::new(),
+                timing: false,
+                line: Some(12),
+            }],
+            ..Registrations::default()
+        };
+        let hooks = hooks_of(&regs);
+        assert_eq!(hooks.len(), 2);
+        assert_eq!(hooks[0].event, "request");
+        assert_eq!(hooks[0].filter.as_deref(), Some("host:example.com"));
+        assert_eq!(hooks[0].line, Some(4));
+        assert_eq!(hooks[0].text, "request host:example.com (line 4)");
+        assert_eq!(hooks[1].event, "response");
+        assert_eq!(hooks[1].filter, None);
+        assert_eq!(hooks[1].line, Some(9));
+        assert_eq!(hooks[1].text, "response (line 9)");
+        // No registry holds the check (nothing is loaded): not-loaded.
+        let checks = checks_of(&regs, "noisy", &Registry::default());
+        assert_eq!(
+            checks,
+            vec![ScriptCheckRow {
+                id: "headers.csp".to_owned(),
+                kind: "passive".to_owned(),
+                severity: "low".to_owned(),
+                line: Some(12),
+                state: "not-loaded".to_owned(),
+            }]
+        );
     }
 }

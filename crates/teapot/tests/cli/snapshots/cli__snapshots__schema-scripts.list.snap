@@ -175,6 +175,112 @@ expression: pretty(schema)
           }
         ]
       },
+      "HookRow": {
+        "description": "One hook a script registered with `t.on`, as `scripts list` shows it\n(bn-2kig: structured, so an agent reads the event and the line without\nparsing the display string).",
+        "properties": {
+          "event": {
+            "description": "The event, such as `request` or `response`.",
+            "type": "string"
+          },
+          "filter": {
+            "description": "The filter text, when the hook has one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "line": {
+            "description": "The line of the `t.on` call, when Lua gave one.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "text": {
+            "description": "The display string the text table shows: the event, the filter, and\n`(line N)`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "event",
+          "text"
+        ],
+        "type": "object"
+      },
+      "ScriptCheckRow": {
+        "description": "One check a script registered with `t.check.passive` or\n`t.check.active` (bn-2kig).",
+        "properties": {
+          "id": {
+            "description": "`<family>.<name>`.",
+            "type": "string"
+          },
+          "kind": {
+            "description": "`passive` or `active`.",
+            "type": "string"
+          },
+          "line": {
+            "description": "The line of the `t.check` call, when Lua gave one.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "severity": {
+            "description": "`info`, `low`, `medium`, `high` or `critical`.",
+            "type": "string"
+          },
+          "state": {
+            "description": "The check's state in the check registry (`checks list` says the\nsame): `enabled`, `overridden`, `file-replaced`, `conflict`,\n`not-loaded` or `disabled`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "severity",
+          "state"
+        ],
+        "type": "object"
+      },
+      "ScriptLeadRow": {
+        "description": "One lead rule a script registered with `t.lead` (bn-2kig).",
+        "properties": {
+          "id": {
+            "description": "`<family>.<name>`.",
+            "type": "string"
+          },
+          "line": {
+            "description": "The line of the `t.lead` call, when Lua gave one.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "state": {
+            "description": "`enabled` while the script runs, `disabled` when its hooks are\nstopped, `not-loaded` when nothing of it runs.",
+            "type": "string"
+          },
+          "weight": {
+            "description": "1 to 10.",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "weight",
+          "state"
+        ],
+        "type": "object"
+      },
       "ScriptRow": {
         "description": "One script, as `scripts list` and `scripts reload` show it.",
         "properties": {
@@ -191,6 +297,14 @@ expression: pretty(schema)
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "checks": {
+            "default": [],
+            "description": "The checks it registered with `t.check` (bn-2kig), in call order.",
+            "items": {
+              "$ref": "#/$defs/ScriptCheckRow"
+            },
+            "type": "array"
           },
           "commands": {
             "description": "The commands it registered (dotted names).",
@@ -260,9 +374,9 @@ expression: pretty(schema)
             ]
           },
           "hooks": {
-            "description": "The hooks it registered, such as `request` or `response (line 12)`\nwith the filter when it has one. Empty when nothing of it runs.",
+            "description": "The hooks it registered, in call order. Empty when nothing of it runs.",
             "items": {
-              "type": "string"
+              "$ref": "#/$defs/HookRow"
             },
             "type": "array"
           },
@@ -281,6 +395,14 @@ expression: pretty(schema)
               "string",
               "null"
             ]
+          },
+          "leads": {
+            "default": [],
+            "description": "The lead rules it registered with `t.lead` (bn-2kig), in call order.",
+            "items": {
+              "$ref": "#/$defs/ScriptLeadRow"
+            },
+            "type": "array"
           },
           "limit_hits": {
             "default": 0,

@@ -142,12 +142,14 @@ pub struct ArgSpec {
     pub positional: bool,
 }
 
-/// One `t.command(name, {help = ..., args = ..., mutates = ..., level = ...}, fn)`.
+/// One `t.command(name, {summary = ..., args = ..., mutates = ..., level = ...}, fn)`
+/// (`help` is accepted for `summary`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CommandReg {
     /// The dotted name (`orders.dump`).
     pub name: String,
-    /// One line of help.
+    /// The one-line summary the command lists show (`summary` in the script;
+    /// the field keeps its older name).
     pub help: String,
     /// The arguments, in declaration order.
     pub args: Vec<ArgSpec>,

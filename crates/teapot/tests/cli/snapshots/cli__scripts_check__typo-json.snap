@@ -15,24 +15,28 @@ expression: "serde_json::to_string_pretty(&fx.json(&[\"scripts\", \"check\", \"o
       "type": "gate-failed"
     }
   ],
-  "findings": [
-    {
-      "code": "unknown-event",
-      "file": "<project>/.teapot/scripts/orders.lua",
-      "fix": "t.on(\"request\", ...)",
-      "line": 2,
-      "message": "t.on: unknown event `reqeust`. Did you mean `request`? Valid events are: request_headers, request, response_headers, response, websocket_message, flow_error, tls_connect, start, stop",
-      "script": "orders",
-      "severity": "error"
-    },
-    {
-      "code": "bad-filter",
-      "detail": "error: unknown field `hots`\n  |\n1 | hots:api.example.com\n  | ^^^^\n  = help: did you mean `host`? To search for the text itself, put it in quotes",
-      "file": "<project>/.teapot/scripts/orders.lua",
-      "line": 3,
-      "message": "t.on: bad filter: unknown field `hots`",
-      "script": "orders",
-      "severity": "error"
-    }
-  ]
+  "checked": {
+    "errors": 2,
+    "findings": [
+      {
+        "code": "unknown-event",
+        "file": "<project>/.teapot/scripts/orders.lua",
+        "fix": "t.on(\"request\", ...)",
+        "line": 2,
+        "message": "t.on: unknown event `reqeust`. Did you mean `request`? Valid events are: request_headers, request, response_headers, response, websocket_message, flow_error, tls_connect, start, stop",
+        "script": "orders",
+        "severity": "error"
+      },
+      {
+        "code": "bad-filter",
+        "detail": "error: unknown field `hots`\n  |\n1 | hots:api.example.com\n  | ^^^^\n  = help: did you mean `host`? To search for the text itself, put it in quotes",
+        "file": "<project>/.teapot/scripts/orders.lua",
+        "line": 3,
+        "message": "t.on: bad filter: unknown field `hots`",
+        "script": "orders",
+        "severity": "error"
+      }
+    ],
+    "warnings": 0
+  }
 }

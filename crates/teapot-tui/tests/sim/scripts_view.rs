@@ -27,7 +27,8 @@ fn script(name: &str, source: &str, state: &str) -> Value {
 fn running() -> Value {
     let mut s = script("orders", "user", "running");
     s["file"] = json!("/home/u/.config/teapot/scripts/orders.lua");
-    s["hooks"] = json!(["response (line 4)"]);
+    s["hooks"] =
+        json!([{"event": "response", "filter": null, "line": 4, "text": "response (line 4)"}]);
     s["commands"] = json!(["orders.dump"]);
     s
 }
@@ -378,7 +379,8 @@ fn the_rows_own_fix_is_the_command_shown() {
 fn disabled() -> Value {
     let mut s = script("flaky", "user", "disabled");
     s["file"] = json!("/home/u/.config/teapot/scripts/flaky.lua");
-    s["hooks"] = json!(["request (line 2)"]);
+    s["hooks"] =
+        json!([{"event": "request", "filter": null, "line": 2, "text": "request (line 2)"}]);
     s["error"] = json!("/home/u/.config/teapot/scripts/flaky.lua:3: boom\u{1b}[31m");
     s["error_line"] = json!(3);
     s["error_kind"] = json!("error");
