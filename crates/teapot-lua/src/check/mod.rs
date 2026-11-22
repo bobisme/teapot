@@ -1330,6 +1330,8 @@ pub use crate::error::error_table;
 #[cfg(test)]
 mod bundled_passive_tests;
 #[cfg(test)]
+mod bundled_passive_tokens_tests;
+#[cfg(test)]
 mod passive_tests;
 #[cfg(test)]
 mod tests;

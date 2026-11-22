@@ -30,7 +30,7 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
     "failed": 1,
     "generation": 2,
     "hooks": 2,
-    "running": 5,
+    "running": 7,
     "scripts": [
       {
         "busy": 0,
@@ -252,6 +252,101 @@ expression: "redact(&w, &serde_json::to_string_pretty(&v).expect(\"json\"))"
         "leads": [],
         "limit_hits": 0,
         "name": "passive-cors",
+        "note": null,
+        "overridden_by": null,
+        "p95_us": null,
+        "previous_running": false,
+        "refused_sends": 0,
+        "signatures": [],
+        "source": "bundled",
+        "state": "running",
+        "timeouts": 0
+      },
+      {
+        "busy": 0,
+        "calls": 0,
+        "checks": [
+          {
+            "id": "jwt.alg-none",
+            "kind": "passive",
+            "line": 165,
+            "severity": "medium",
+            "state": "enabled"
+          },
+          {
+            "id": "jwt.long-expiry",
+            "kind": "passive",
+            "line": 185,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "jwt.no-expiry",
+            "kind": "passive",
+            "line": 209,
+            "severity": "low",
+            "state": "enabled"
+          },
+          {
+            "id": "jwt.sensitive-claims",
+            "kind": "passive",
+            "line": 253,
+            "severity": "medium",
+            "state": "enabled"
+          }
+        ],
+        "commands": [],
+        "consecutive_failures": 0,
+        "error": null,
+        "error_kind": null,
+        "error_line": null,
+        "errors": 0,
+        "file": null,
+        "fix": null,
+        "generation": 2,
+        "hooks": [],
+        "last_failure": null,
+        "last_refused_send": null,
+        "leads": [],
+        "limit_hits": 0,
+        "name": "passive-jwt",
+        "note": null,
+        "overridden_by": null,
+        "p95_us": null,
+        "previous_running": false,
+        "refused_sends": 0,
+        "signatures": [],
+        "source": "bundled",
+        "state": "running",
+        "timeouts": 0
+      },
+      {
+        "busy": 0,
+        "calls": 0,
+        "checks": [
+          {
+            "id": "csrf.form-no-token",
+            "kind": "passive",
+            "line": 234,
+            "severity": "low",
+            "state": "enabled"
+          }
+        ],
+        "commands": [],
+        "consecutive_failures": 0,
+        "error": null,
+        "error_kind": null,
+        "error_line": null,
+        "errors": 0,
+        "file": null,
+        "fix": null,
+        "generation": 2,
+        "hooks": [],
+        "last_failure": null,
+        "last_refused_send": null,
+        "leads": [],
+        "limit_hits": 0,
+        "name": "passive-csrf",
         "note": null,
         "overridden_by": null,
         "p95_us": null,
