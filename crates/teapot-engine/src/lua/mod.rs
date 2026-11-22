@@ -456,6 +456,20 @@ pub fn next_job_id() -> JobId {
     JobId(NEXT_JOB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
 }
 
+/// The next id for one passive check call (`checks::passive`).
+///
+/// Its own counter, from a range [`next_job_id`] never reaches. A bundled
+/// pack runs tens of calls on every flow; taking those ids from the one job
+/// counter made the job numbers a person sees (`crawl start`, `jobs list`)
+/// jump by the number of calls the follower happened to have made (bn-3j26).
+#[must_use]
+pub fn next_call_id() -> JobId {
+    JobId(NEXT_CALL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Passive call ids start at 2^62: far above any job id, below `i64::MAX`.
+static NEXT_CALL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 62);
+
 /// The one job counter: Lua jobs and the engine's jobs (`crate::jobs`) take
 /// their ids here, so job-scoped stops never collide (bn-2ci).
 static NEXT_JOB_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);

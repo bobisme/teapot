@@ -978,3 +978,36 @@ fn every_stop_reason_is_in_the_audit_log_and_in_status() {
         ]
     );
 }
+
+/// bn-3j26: a passive check call is the engine's own work. A stop ends it
+/// (its interrupt callback runs) but the stop's report, `in_flight` and the
+/// history list only the operator's work.
+#[test]
+fn a_stop_ends_internal_work_but_neither_counts_nor_lists_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let clock = ManualClock::new(datetime!(2030-01-01 00:00:00 UTC));
+    let (gate, _) = gate_on(
+        dir.path(),
+        &pass_text(UNTIL, false, "stop-lab"),
+        clock.shared(),
+    );
+    let stop = StopController::new(gate, clock.shared());
+    let replay = stop
+        .admit(Work::new(WorkKind::Replay, "replay of flow 1"))
+        .expect("admitted");
+    let call = stop
+        .admit(Work::new(WorkKind::Job, "lua job 9 (passive-cookies)").internal())
+        .expect("admitted");
+    let ended = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&ended);
+    call.on_interrupt(Box::new(move |_| flag.store(true, Ordering::SeqCst)));
+    assert_eq!(stop.status().in_flight, 1, "the call is not in flight work");
+
+    let record = stop.stop(StopReason::Operator, "stop key");
+    assert!(ended.load(Ordering::SeqCst), "the stop still ends the call");
+    assert_eq!(record.cancelled.len(), 1, "{:?}", record.cancelled);
+    assert_eq!(record.cancelled[0].work.label, "replay of flow 1");
+    let listed = serde_json::to_string(&stop.status().history).expect("json");
+    assert!(!listed.contains("passive-cookies"), "{listed}");
+    drop((replay, call));
+}

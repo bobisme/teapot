@@ -267,6 +267,11 @@ pub struct Work {
     pub label: String,
     /// The job it belongs to, if any.
     pub job: Option<JobId>,
+    /// Internal work (a passive check call, bn-3j26): a stop ends it like
+    /// any other, but it is not counted or listed in the stop's report, the
+    /// history, `in_flight` or the audit row: it is not operator work.
+    #[serde(skip)]
+    pub internal: bool,
 }
 
 impl Work {
@@ -277,7 +282,15 @@ impl Work {
             kind,
             label: label.into(),
             job: None,
+            internal: false,
         }
+    }
+
+    /// The same work, marked internal (see [`Work::internal`]).
+    #[must_use]
+    pub const fn internal(mut self) -> Self {
+        self.internal = true;
+        self
     }
 
     /// The same work, in `job`.
@@ -692,9 +705,10 @@ impl StopController {
                 .collect();
             (reg.generation, cells)
         };
+        // Every ticket is cancelled; internal work is not reported.
         let cancelled: Vec<Cancelled> = cells
             .iter()
-            .filter_map(|c| c.cancel(reason, message, &at))
+            .filter_map(|c| c.cancel(reason, message, &at).filter(|_| !c.work.internal))
             .collect();
         tracing::warn!(
             reason = reason.as_str(),
@@ -801,7 +815,11 @@ impl StopController {
         StopStatus {
             latched: self.latched(),
             generation: self.generation(),
-            in_flight: locked(&self.inner.registry).live.len(),
+            in_flight: locked(&self.inner.registry)
+                .live
+                .values()
+                .filter(|c| !c.work.internal)
+                .count(),
             history: locked(&self.inner.history).iter().cloned().collect(),
             audit_pending: locked(&self.inner.audit_pending).len(),
             audit_dropped: self.inner.audit_dropped.load(Ordering::Relaxed),

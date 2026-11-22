@@ -291,7 +291,12 @@ pub fn submit(stop: &StopController, check: &CheckHost, job: Job) -> Result<(), 
         .script
         .clone()
         .unwrap_or_else(|| EVAL_NAME.to_owned());
-    let work = Work::new(WorkKind::Job, job_label(id, &script)).in_job(stop_job(id));
+    let mut work = Work::new(WorkKind::Job, job_label(id, &script)).in_job(stop_job(id));
+    // A passive check call is the engine's own work, not the operator's: a
+    // stop ends it but does not list or count it (bn-3j26).
+    if matches!(job.kind, teapot_lua::ops::JobKind::Passive(_)) {
+        work = work.internal();
+    }
     let ticket = match stop.admit(work) {
         Ok(ticket) => ticket,
         Err(refused) => {

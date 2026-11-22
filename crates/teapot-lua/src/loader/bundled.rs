@@ -31,7 +31,18 @@ pub const ALL: &[Bundled] = &[
     // slot, one file per row in `crates/teapot-lua/bundled/`, named by the
     // check family (`passive-headers.lua`, `active-xss.lua`, ...).
     // bn-3j26: passive security headers, cookies, CORS.
-
+    Bundled {
+        name: "passive-headers",
+        text: include_str!("../../bundled/passive-headers.lua"),
+    },
+    Bundled {
+        name: "passive-cookies",
+        text: include_str!("../../bundled/passive-cookies.lua"),
+    },
+    Bundled {
+        name: "passive-cors",
+        text: include_str!("../../bundled/passive-cors.lua"),
+    },
     // bn-3cr6: passive information disclosure and transport.
 
     // bn-zuh1: passive JWT and CSRF.

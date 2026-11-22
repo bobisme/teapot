@@ -148,9 +148,12 @@ pub fn status<'a>(set: &'a ScriptSet, name: &str, source: Source) -> &'a ScriptS
         .status
 }
 
+/// The scripts that run, as `source:name`, without the binary's bundled ones
+/// (the passive packs, bn-3j26 and the other bundled checks).
 pub fn running(set: &ScriptSet) -> Vec<String> {
     set.running
         .iter()
+        .filter(|id| id.source != Source::Bundled)
         .map(|id| format!("{}:{}", id.source, id.name))
         .collect()
 }

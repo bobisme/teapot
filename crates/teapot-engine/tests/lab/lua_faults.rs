@@ -1063,7 +1063,13 @@ fn fifty_matching_flows_behind_a_stuck_hook_each_wait_one_deadline_and_only_the_
     std::thread::scope(|s| {
         s.spawn(|| exchanges(&host.lua, &[REQUEST.to_vec()], RESPONSE));
         wait_until("the staller to hold the thread", || {
-            host.lua.scripts().table.running_script() == Some(0)
+            // The staller is the first user script: after the bundled ones.
+            host.lua
+                .scripts()
+                .table
+                .running_script()
+                .and_then(|at| usize::try_from(at).ok())
+                == Some(teapot_lua::loader::bundled::ALL.len())
         });
     });
     let setup = Setup {

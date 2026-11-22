@@ -736,9 +736,14 @@ fn a_websocket_hook_that_always_errors_is_disabled_frames_pass_and_stop_runs_onc
     assert_eq!(stats.websocket_message.failed, 3, "{stats:?}");
     let health = host.lua.health().report();
     assert_eq!(health.disabled, 1);
-    assert_eq!(health.scripts[0].state, "disabled");
-    assert_eq!(health.scripts[0].hooks[0].hook, "websocket_message");
-    assert_eq!(health.scripts[0].total.errors, 3);
+    let broken = health
+        .scripts
+        .iter()
+        .find(|s| s.name == "broken")
+        .expect("the broken script");
+    assert_eq!(broken.state, "disabled");
+    assert_eq!(broken.hooks[0].hook, "websocket_message");
+    assert_eq!(broken.total.errors, 3);
 
     // Its `stop` hook ran once in each state (queued: wait for it).
     let began = std::time::Instant::now();
@@ -752,7 +757,9 @@ fn a_websocket_hook_that_always_errors_is_disabled_frames_pass_and_stop_runs_onc
     on_runtime(async |cx| host.lua.reload_scripts(cx, None).await.expect("reload"));
     assert_eq!(counts(&host.lua, "broken"), [2, 2, 1, 1]);
     assert_eq!(host.lua.health().report().disabled, 0);
-    assert_eq!(host.lua.health().report().scripts[0].state, "running");
+    let report = host.lua.health().report();
+    let broken = report.scripts.iter().find(|s| s.name == "broken");
+    assert_eq!(broken.map(|s| s.state.as_str()), Some("running"));
     // At engine stop the new revision stops, once.
     host.lua.stop();
     assert_eq!(counts(&host.lua, "broken"), [2, 2, 2, 2]);

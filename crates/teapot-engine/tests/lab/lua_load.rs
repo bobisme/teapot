@@ -188,7 +188,12 @@ fn load_order_and_override_with_a_script_in_each_place() {
         );
         assert_eq!(status(&set, "u-only", Source::User), &ScriptStatus::Loaded);
         assert_eq!(status(&set, "common", Source::User), &ScriptStatus::Loaded);
-        let names: Vec<&str> = set.running.iter().map(|id| id.name.as_str()).collect();
+        let names: Vec<&str> = set
+            .running
+            .iter()
+            .filter(|id| id.source != Source::Bundled)
+            .map(|id| id.name.as_str())
+            .collect();
         assert_eq!(names, ["common", "u-only"]);
 
         // Trusted: user, then project, and the project's `common` replaces
@@ -312,7 +317,12 @@ fn the_same_file_is_loaded_into_both_states_and_a_top_level_yield_fails_it() {
         let (error, kept) = failure(&set, "yields", Source::User);
         assert_eq!(error.message, outside_coroutine("coroutine.yield"));
         assert!(!kept);
-        let names: Vec<&str> = set.running.iter().map(|id| id.name.as_str()).collect();
+        let names: Vec<&str> = set
+            .running
+            .iter()
+            .filter(|id| id.source != Source::Bundled)
+            .map(|id| id.name.as_str())
+            .collect();
         assert_eq!(names, ["counted", "zz-report"]);
     });
     lua.stop();
@@ -370,7 +380,12 @@ fn a_thousand_flows_during_twenty_reloads_see_the_old_or_the_new_hooks() {
             flip(n);
             let set = lua.reload_scripts(cx, None).await.expect("reload");
             assert_eq!(set.generation.0, n + 1);
-            assert_eq!(set.running.len(), 3, "{:?}", set.scripts);
+            let user = set
+                .running
+                .iter()
+                .filter(|id| id.source != Source::Bundled)
+                .count();
+            assert_eq!(user, 3, "{:?}", set.scripts);
         }
     });
     reloads_done.store(true, Ordering::Release);

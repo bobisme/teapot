@@ -534,7 +534,15 @@ fn capture_run(n: u64, method: &str, after: impl FnOnce(&Running)) -> (u64, u64,
 fn checks_that_burn_their_budgets_fail_alone_and_capture_writes_the_same() {
     const N: u64 = 30;
     let quiet = capture_run(N, "PUT", |engine| {
-        assert!(engine.passive().checks.values().all(|c| c.calls == 0));
+        // The lab's own checks only: the bundled packs match every method.
+        assert!(
+            engine
+                .passive()
+                .checks
+                .iter()
+                .filter(|(id, _)| id.starts_with("lab."))
+                .all(|(_, c)| c.calls == 0)
+        );
     });
     let busy = capture_run(N, "GET", |engine| {
         let spin = engine.counters("lab.a-spin");
