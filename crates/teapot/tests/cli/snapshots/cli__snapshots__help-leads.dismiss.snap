@@ -1,0 +1,59 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Dismiss a lead, or a rule on one endpoint, or a rule everywhere
+
+Usage: teapot leads dismiss [OPTIONS] <ID>
+
+Arguments:
+  <ID>  The lead's id (from `leads list`).
+
+Options:
+      --reason <TEXT>               Why it is not worth a look (at most 4 KiB).
+      --scope <lead|endpoint|rule>  What to hide: `lead` (this lead; the default), `endpoint` (this rule on
+                                    this endpoint) or `rule` (this rule everywhere).
+  -h, --help                        Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Hides a lead from `leads list`. `--scope lead` (the default) hides this lead; `--scope endpoint` hides the lead's rule on this endpoint, every point; `--scope rule` hides the rule everywhere. A dismissal outlives the lead: a lead raised again stays hidden, and `leads list --state dismissed` shows what was hidden. `--reason` says why (optional). It never asks for a confirmation: it deletes nothing. Dismissing again changes nothing and says `already dismissed`. With no engine running the command takes the project lock; with one it goes through the engine's leads handle.
+
+Examples:
+  # Dismiss one lead
+  teapot leads dismiss 3
+
+  # Hide a noisy rule on this endpoint
+  teapot leads dismiss 3 --scope endpoint --reason "static page"
+
+  # Hide a rule everywhere
+  teapot leads dismiss 3 --scope rule --json
+
+Agent workflow:
+  # Read it first
+  teapot leads show 3
+
+  # Dismiss it
+  teapot leads dismiss 3 --scope lead --json
+  {"lead":{"id":3,"scope":"lead","state":"dismissed","hidden":1,"changed":true,"result":"dismissed",...},"advice":[...]}
+
+  # See what is left
+  teapot leads list
+
+Changes state; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

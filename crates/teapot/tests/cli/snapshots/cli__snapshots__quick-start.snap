@@ -77,6 +77,10 @@ Commands:
   teapot intercept status        Is intercepting on
   teapot jobs list               List jobs: what is running, what ended and how
   teapot jobs stop               Stop one job, or every job, and wait for it to end
+  teapot leads dismiss           Dismiss a lead, or a rule on one endpoint, or a rule everywhere
+  teapot leads list              List leads, ranked: what to look at next, with the command that follows it up
+  teapot leads promote           Promote a lead to a finding, with your note
+  teapot leads show              Show one lead: where, why it ranks, its flows and the command that follows it up
   teapot lua eval                Run a Lua chunk once in the running engine and print what it returns
   teapot macros check            Check a macro against its recorded responses, sending nothing
   teapot macros create           Write a macro from captured flows

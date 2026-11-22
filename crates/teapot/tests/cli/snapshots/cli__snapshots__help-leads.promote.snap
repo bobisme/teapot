@@ -1,0 +1,54 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Promote a lead to a finding, with your note
+
+Usage: teapot leads promote [OPTIONS] <ID>
+
+Arguments:
+  <ID>  The lead's id (from `leads list`).
+
+Options:
+      --note <TEXT>  What you found: kept on the finding (at most 4 KiB).
+  -h, --help         Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Turns the lead into one finding: its check id is the lead's rule, its confidence `tentative`, its severity `info` (a person grades it later), its source `lead`, the lead's title and detail are kept and the flows the lead was raised on are its evidence. `--note` is what you found; it is kept on the finding. The lead is then `promoted` and leaves `leads list`. Promoting a promoted lead changes nothing and says `already promoted`. It needs the running engine (the findings recorder lives there) and never asks for a confirmation: it deletes nothing and sends nothing.
+
+Examples:
+  # Keep a lead as a finding
+  teapot leads promote 3 --note "reflects unescaped in an attribute"
+
+  # As JSON for an agent
+  teapot leads promote 3 --json
+
+Agent workflow:
+  # Read it first
+  teapot leads show 3
+
+  # Promote it
+  teapot leads promote 3 --note "confirmed by hand" --json
+  {"lead":{"id":3,"state":"promoted","finding":9,"changed":true,"result":"promoted",...},"advice":[{"type":"next","command":"teapot findings show 9",...}]}
+
+  # Read the finding
+  teapot findings show 9
+
+Changes state; needs a running engine.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.
