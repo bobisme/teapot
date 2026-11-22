@@ -2,12 +2,15 @@
 source: crates/teapot/tests/cli/scripts.rs
 expression: text
 ---
-name             source   state     hooks             calls  errors  p95_us  note
-passive-headers  bundled  running   -                 0      0       -       -
-passive-cookies  bundled  running   -                 0      0       -       -
-passive-cors     bundled  running   -                 0      0       -       -
-passive-jwt      bundled  running   -                 0      0       -       -
-passive-csrf     bundled  running   -                 0      0       -       -
-flaky            user     disabled  request (line 2)  3      3       <p95>  disabled: 3 failures in a row, the last in its request hook at line 3: boom; its hooks are not called. Fix the script, then run `teapot scripts reload` (a reload enables it again)
+name                source   state     hooks             calls  errors  p95_us  note
+passive-headers     bundled  running   -                 0      0       -       -
+passive-cookies     bundled  running   -                 0      0       -       -
+passive-cors        bundled  running   -                 0      0       -       -
+passive-disclosure  bundled  running   -                 0      0       -       -
+passive-secrets     bundled  running   -                 0      0       -       -
+passive-transport   bundled  running   -                 0      0       -       -
+passive-jwt         bundled  running   -                 0      0       -       -
+passive-csrf        bundled  running   -                 0      0       -       -
+flaky               user     disabled  request (line 2)  3      3       <p95>  disabled: 3 failures in a row, the last in its request hook at line 3: boom; its hooks are not called. Fix the script, then run `teapot scripts reload` (a reload enables it again)
 Warn: flaky: disabled: 3 failures in a row, the last in its request hook at line 3: boom; its hooks are not called. Fix the script, then run `teapot scripts reload --project <root>/p` (a reload enables it again)
 Next: teapot scripts reload --project <root>/p

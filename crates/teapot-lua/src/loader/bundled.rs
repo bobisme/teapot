@@ -44,7 +44,18 @@ pub const ALL: &[Bundled] = &[
         text: include_str!("../../bundled/passive-cors.lua"),
     },
     // bn-3cr6: passive information disclosure and transport.
-
+    Bundled {
+        name: "passive-disclosure",
+        text: include_str!("../../bundled/passive-disclosure.lua"),
+    },
+    Bundled {
+        name: "passive-secrets",
+        text: include_str!("../../bundled/passive-secrets.lua"),
+    },
+    Bundled {
+        name: "passive-transport",
+        text: include_str!("../../bundled/passive-transport.lua"),
+    },
     // bn-zuh1: passive JWT and CSRF.
     Bundled {
         name: "passive-jwt",

@@ -1331,6 +1331,8 @@ pub fn set_current_script(lua: &Lua, script: Option<String>) {
 pub use crate::error::error_table;
 
 #[cfg(test)]
+mod bundled_disclosure_tests;
+#[cfg(test)]
 mod bundled_passive_tests;
 #[cfg(test)]
 mod bundled_passive_tokens_tests;
