@@ -47,6 +47,22 @@ pub struct Advice {
     pub command: Option<String>,
 }
 
+/// The command a UI offers as the default action for `advice` (Enter on a
+/// result).
+///
+/// bn-wg0a, one rule: when the result has a `next`, the default is the
+/// `next`; another advice's command (`flows replay N`, a recording, a
+/// `--help`) is offered, never the default. Without a `next`, the first
+/// command any advice has.
+#[must_use]
+pub fn default_command(advice: &[Advice]) -> Option<&str> {
+    advice
+        .iter()
+        .find(|a| a.kind == "next")
+        .and_then(|a| a.command.as_deref())
+        .or_else(|| advice.iter().find_map(|a| a.command.as_deref()))
+}
+
 impl Advice {
     /// Advice with the given level, type and message.
     ///

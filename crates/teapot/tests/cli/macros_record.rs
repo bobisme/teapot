@@ -425,6 +425,16 @@ fn run_printed(world: &World, line: &str, want: i32) -> Output {
     out
 }
 
+/// bn-wg0a: the command a UI offers as the default action for the
+/// envelope's advice (the TUI's Enter), by the one rule.
+fn default_of(v: &Value) -> String {
+    let advice: Vec<teapot_api::registry::Advice> =
+        serde_json::from_value(v["advice"].clone()).expect("advice");
+    teapot_api::registry::default_command(&advice)
+        .unwrap_or_else(|| panic!("no default command: {v:#}"))
+        .to_owned()
+}
+
 /// The advice of one type, if the envelope has it.
 fn advice_of<'a>(v: &'a Value, kind: &str) -> Option<&'a Value> {
     v["advice"]
@@ -496,6 +506,19 @@ fn without_the_page(world: &World, ids: &[u64]) {
     let message = advice["message"].as_str().expect("message");
     let record = "teapot macros record partial --session alice";
     assert!(message.ends_with(record), "{message}");
+    // bn-wg0a: only the page's tokens, not alice's cookie, and the default
+    // action stays the result's `next`, not this advice's command.
+    assert!(
+        !message.contains("(sid") && !message.contains(", sid"),
+        "{message}"
+    );
+    let next = next_line(&v);
+    let shown = default_of(&v);
+    assert_eq!(
+        shown.split(" --project ").next(),
+        Some(next.as_str()),
+        "{v:#}"
+    );
     // Both run as printed: the list finds the page; the recording starts.
     let mut words: Vec<&str> = find.split_whitespace().skip(1).collect();
     words.push("--json");
@@ -1136,6 +1159,21 @@ fn the_testbed_checkout_records_as_three_steps_with_every_rotating_value_a_rule_
         .collect();
     assert_eq!(unexplained, [], "{v:#}");
     assert_eq!(r["secrets"], serde_json::json!([]), "{v:#}");
+    // bn-wg0a: the session cookie is explained (the file takes it from the
+    // session): no advice to record again; the default action is the check.
+    assert!(
+        r["unexplained"].as_array().is_some_and(|u| !u.is_empty()),
+        "{v:#}"
+    );
+    assert!(advice_of(&v, "unexplained-values").is_none(), "{v:#}");
+    assert!(
+        next_line(&v).starts_with("teapot macros check checkout --flows "),
+        "{v:#}"
+    );
+    assert!(
+        default_of(&v).starts_with("teapot macros check checkout --flows "),
+        "{v:#}"
+    );
     without_the_page(&world, &ids);
     let rules: Vec<&str> = r["rules"]
         .as_array()

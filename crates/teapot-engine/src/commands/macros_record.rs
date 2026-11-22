@@ -701,6 +701,15 @@ fn result_of(
     }
 }
 
+/// bn-wg0a: whether a value note's written reference is the session's own
+/// (`{{session.cookie.sid}}`): read from what the file has, not re-derived.
+fn from_session(reference: Option<&str>) -> bool {
+    use teapot_core::macros::template::{Reference, Template};
+    reference
+        .and_then(|r| Template::parse(r).ok())
+        .is_some_and(|t| t.has_references() && t.references().all(Reference::from_session))
+}
+
 /// Builds the macro from `candidates` and, unless a dry run, writes it.
 #[allow(
     clippy::too_many_lines,
@@ -775,9 +784,12 @@ fn make(
         reply_advice.push(Advice::new(AdviceLevel::Warn, "compute-needed", esc(need)));
     }
     // bn-32pm: values no rule reproduces: the usual cause and what to do.
+    // bn-wg0a: a value the macro takes from the session, by the reference
+    // the file has for it, is explained.
     let unexplained: Vec<(&str, &str)> = view
         .unexplained
         .iter()
+        .filter(|n| !from_session(n.reference.as_deref()))
         .map(|n| (n.location.as_str(), n.name.as_str()))
         .collect();
     if let Some(advice) =

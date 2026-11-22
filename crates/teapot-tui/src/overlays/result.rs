@@ -4,8 +4,10 @@
 //! the CLI's `--json` would print, readably: `ok` or the error (message,
 //! exit code, reason and fix), the result value as indented JSON, then the
 //! advice, each with the command it suggests. Enter (or `n`) opens the `:`
-//! line with the first suggested command typed (the error's fix when there is
-//! no advice), so the next step is one key away; Escape or `q` closes.
+//! line with the default command typed ([`default_command`]: the `next`
+//! when there is one, else the first suggested command; the error's fix
+//! when no advice has one), so the next step is one key away; Escape or `q`
+//! closes.
 //! Up/Down, PageUp/PageDown, Home/End scroll.
 //!
 //! A reply that asks for a yes (`confirmation-required`) does not open it:
@@ -17,7 +19,7 @@
 
 use std::cell::Cell;
 
-use teapot_api::registry::{Advice, Confirmation, Exit, reason};
+use teapot_api::registry::{Advice, Confirmation, Exit, default_command, reason};
 
 use super::command_line::Request;
 use crate::app::actions::CommandDone;
@@ -128,7 +130,8 @@ impl ResultView {
                     lines.push((format!("    {command}"), Role::Accent));
                 }
             }
-            if let Some(command) = advice.iter().find_map(|a| a.command.as_deref()) {
+            // bn-wg0a: the `next`, when there is one (the one rule).
+            if let Some(command) = default_command(advice) {
                 next = Some(command.to_owned());
             }
         }

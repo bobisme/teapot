@@ -362,6 +362,66 @@ fn the_result_shows_the_envelope_and_enter_takes_the_advice() {
     assert!(small(&mut sim).contains(":config get log.level"));
 }
 
+/// bn-wg0a: the `macros stop` overlay. An Info advice with a command comes
+/// before the `next` (as `unexplained-values` did); Enter is the `next`,
+/// the check, and the advice's own command is shown, not the default.
+#[test]
+fn enter_after_macros_stop_is_the_next_not_an_earlier_advice_command() {
+    let client = FakeClient::new();
+    client.reply(Ok(Envelope {
+        key: Cow::Borrowed("macro"),
+        value: json!({"name": "checkout", "written": true}),
+        advice: vec![
+            Advice::new(
+                AdviceLevel::Info,
+                "unexplained-values",
+                "a value is unexplained (checkout_token)",
+            )
+            .with_command("teapot macros record checkout --session alice"),
+            Advice::next("teapot macros check checkout --flows 3,4,5"),
+        ],
+        exit: Exit::Success,
+    }));
+    let mut sim = app_with(&client);
+    run_line(&mut sim, "macros stop");
+    let screen = small(&mut sim);
+    assert!(
+        screen.contains("Enter :macros check checkout --flows 3,4,5"),
+        "{}",
+        screen.text()
+    );
+    assert!(screen.contains("teapot macros record checkout --session alice"));
+    sim.key(enter());
+    assert_eq!(sim.model().overlays().top(), Some("command"));
+    assert!(small(&mut sim).contains(":macros check checkout --flows 3,4,5"));
+}
+
+/// bn-wg0a: the same rule for an error: `flows replay`'s outcome-unknown
+/// error has the advice that sends again (Warn, with its command) before
+/// the `next` (`flows show`); Enter is the `flows show`, never the resend.
+#[test]
+fn enter_after_an_unknown_outcome_is_the_show_not_the_resend() {
+    let client = FakeClient::new();
+    client.reply(Err(CommandError::usage(
+        "outcome-unknown",
+        "flow 7's outcome is unknown",
+    )
+    .with_advice(
+        Advice::new(
+            AdviceLevel::Warn,
+            "outcome-unknown",
+            "look at the target first",
+        )
+        .with_command("teapot flows replay 7"),
+    )
+    .with_advice(Advice::next("teapot flows show 7"))));
+    let mut sim = app_with(&client);
+    run_line(&mut sim, "flows replay 7");
+    let screen = small(&mut sim);
+    assert!(screen.contains("Enter :flows show 7"), "{}", screen.text());
+    assert!(screen.contains("teapot flows replay 7"));
+}
+
 #[test]
 fn a_failed_command_shows_the_error_and_its_fix() {
     let mut sim = Simulator::new(App::new(LogBuffer::default()));
