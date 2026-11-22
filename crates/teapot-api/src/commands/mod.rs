@@ -260,6 +260,7 @@ pub const ALL: &[Describe] = &[
     // bn-31fz: flows race.
 
     // bn-ouj1: flows minimise.
+    CommandInfo::of::<flows_minimise::FlowsMinimise>,
 ];
 
 /// The descriptions of every public command.

@@ -481,7 +481,10 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
     // bn-31fz: flows race.
 
     // bn-ouj1: flows minimise.
-
+    (
+        "flows.minimise",
+        "originated traffic in a job: replays one captured request with parts removed through the session sender, scope and the pass decide and a unit is spent per request, under the job's budget; stores the flows it sends; changes no pass, scope or policy",
+    ),
     // bn-2abw: findings dismiss.
     (
         "findings.dismiss",

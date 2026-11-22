@@ -120,8 +120,8 @@ fn check_args(args: &FlowsReplayArgs) -> Result<(), CommandError> {
     Ok(())
 }
 
-/// The flow `given` names, read whole.
-fn resolve(
+/// The flow `given` names, read whole. bn-ouj1: `flows minimise` too.
+pub(crate) fn resolve(
     reader: &FlowReader,
     written: &Written,
     given: &str,
@@ -138,7 +138,7 @@ fn resolve(
 
 /// The stored body of `kind`, whole, or an error when it is larger than one
 /// read.
-fn stored_body(
+pub(crate) fn stored_body(
     reader: &FlowReader,
     id: FlowId,
     kind: MessageKind,
@@ -193,7 +193,7 @@ pub(crate) struct Built {
     notes: Vec<String>,
 }
 
-fn incomplete(completeness: Completeness) -> CommandError {
+pub(crate) fn incomplete(completeness: Completeness) -> CommandError {
     CommandError::from(&SendError::BodyIncomplete(completeness))
 }
 
@@ -251,7 +251,7 @@ fn raw_target(bytes: &[u8]) -> Option<&[u8]> {
 /// absolute-form target names another (`Destination::edited` with
 /// `HostEdit::HeaderOnly`, the reading intercept edits share; an edited
 /// `Host` alone only changes the header, lead decision 2026-11-20).
-fn destination(id: FlowId, flow: &Flow) -> Result<Destination, CommandError> {
+pub(crate) fn destination(id: FlowId, flow: &Flow) -> Result<Destination, CommandError> {
     flow.destination.clone().ok_or_else(|| {
         CommandError::usage(
             "no-destination",

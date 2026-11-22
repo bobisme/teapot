@@ -117,6 +117,7 @@ pub const SURFACES: &[&Surface] = &[
     // bn-31fz: flows race (`flows_race.rs`).
 
     // bn-ouj1: flows minimise (`flows_minimise.rs`).
+    &crate::flows_minimise::SURFACE,
 ];
 
 /// The nouns whose every command is an M5 command.

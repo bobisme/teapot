@@ -9,3 +9,6 @@ Scan what you browsed
 
 2. What a standard scan runs: the active and passive checks of that profile
    teapot checks list --profile standard
+
+3. Find which headers, cookies and parameters a request needs (the upper bound first)
+   teapot flows minimise 412 --dry-run

@@ -828,6 +828,10 @@ pub const TOPICS: &[Topic] = &[
             // bn-31fz: flows race --once on a coupon.
 
             // bn-ouj1: flows minimise.
+            step(
+                "Find which headers, cookies and parameters a request needs (the upper bound first)",
+                "teapot flows minimise 412 --dry-run",
+            ),
         ],
     },
     Topic {
