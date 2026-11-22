@@ -28,9 +28,9 @@
 //!
 //! # Seams left
 //!
-//! `FlowMeta::name_restricted` is false: no helper says yet whether the
-//! pass names a destination by host name (a foreign-Host send to one is
-//! refused at no cost by the gate, so only the estimate is high). The
+//! `FlowMeta::name_restricted` is the gate's `host_names_restricted`
+//! (bn-3vn4): a check that declares `foreign_host` is skipped where a
+//! destination of the pass lists names for the flow's host. The
 //! session's cookie names are not given to the points reader
 //! (`points::Options::session_cookies`): no ambient cookie points yet.
 //! `--macro` and `--step` are refused until bn-2ouu.
@@ -397,8 +397,8 @@ fn select(
                 answered: flow.state == FlowState::Complete && flow.response.is_some(),
                 in_scope,
                 session,
-                // Module docs: no helper says it yet.
-                name_restricted: false,
+                // bn-3vn4: the gate's own answer, with no name lookup.
+                name_restricted: ctx.gate.host_names_restricted(&dest.host, dest.port),
             },
         });
     }

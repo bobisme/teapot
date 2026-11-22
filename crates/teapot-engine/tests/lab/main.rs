@@ -5,6 +5,8 @@
 mod active_exposed;
 // bn-1yet: the bundled reflected-XSS check through a real scan.
 mod active_xss;
+// bn-3vn4: the bundled host-header and CORS checks through a real scan.
+mod active_host_cors;
 mod allocator;
 mod authz_compare;
 mod capture;
