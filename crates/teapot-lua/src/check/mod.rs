@@ -1369,8 +1369,11 @@ mod bundled_disclosure_tests;
 mod bundled_lead_tests;
 #[cfg(test)]
 mod bundled_passive_tests;
+// bn-1yet: the bundled reflected-XSS check on built answers.
 #[cfg(test)]
 mod bundled_passive_tokens_tests;
+#[cfg(test)]
+mod bundled_xss_tests;
 #[cfg(test)]
 mod passive_tests;
 #[cfg(test)]

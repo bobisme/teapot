@@ -1,6 +1,8 @@
 //! Engine tests on the lab runtime (teapot-lab). One test binary, one module per
 //! bone, so each bone edits only its own file.
 
+// bn-1yet: the bundled reflected-XSS check through a real scan.
+mod active_xss;
 mod allocator;
 mod authz_compare;
 mod capture;
