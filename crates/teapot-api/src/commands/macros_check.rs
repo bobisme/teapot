@@ -90,7 +90,8 @@ pub struct MacrosCheckArgs {
     #[serde(default)]
     pub flows: Vec<String>,
     /// The session the macro runs in: `{{session.header.<name>}}`
-    /// references are checked against its headers and origins.
+    /// references are checked against its headers and origins. A stored
+    /// session's name (`anon` and `none` are not taken).
     #[serde(default)]
     pub session: Option<String>,
     /// Check only what the file alone can tell (sessions, secrets, origins,
@@ -121,9 +122,10 @@ pub struct CheckFinding {
     /// For `unexplained`: the size of the value (`<16 bytes>`). Never a
     /// byte of it.
     pub size: Option<String>,
-    /// What is wrong, in one line. Never a credential value.
+    /// What is wrong, in one line, and what to do about it when that is not
+    /// a command. Never a credential value.
     pub detail: String,
-    /// What to do about it, when teapot knows.
+    /// A command that runs as printed and fixes it, when there is one.
     pub fix: Option<String>,
 }
 
@@ -198,7 +200,7 @@ impl Command for MacrosCheck {
     .args(&[
         ArgHint::positional("name").value_name("NAME"),
         ArgHint::flag("flows").value_name("ID,..."),
-        ArgHint::flag("session").value_name("SESSION"),
+        ArgHint::flag("session").value_name("NAME"),
         ArgHint::flag("no_responses"),
     ])
     .examples(&[

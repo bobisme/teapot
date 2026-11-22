@@ -187,6 +187,7 @@ impl Command for JobsList {
          (default 50, at most 1000) and a `more` line that names the command for the next \
          page. `--state` and `--kind` filter. Read-only; no credential is ever shown.",
     )
+    .args(&[ArgHint::flag("limit").short('n')])
     .columns(&[
         "id",
         "kind",

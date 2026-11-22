@@ -133,38 +133,23 @@ pub fn decide(pending: &ModeGuess, read: &SeedRead, may_switch: bool) -> ModeGue
 /// already shell-quoted).
 #[must_use]
 pub fn describe(guess: &ModeGuess) -> String {
-    let overrides = guess.overrides.join("  or  ");
+    // bn-2u5h (lead item 15): one short sentence: the mode, the reason code
+    // and the override; the facts and the Chromium probe stay in the
+    // `mode_guess` block.
     if !guess.decided {
-        let chromium = guess.browser_unavailable.as_ref().map_or_else(
-            || "a Chromium was found".to_owned(),
-            |why| format!("no usable Chromium ({why})"),
-        );
-        return format!(
-            "mode: decided at the first fetch (a JavaScript shell and a Chromium: browser; \
-             else http); {chromium}. To choose: {overrides}"
-        );
+        let overrides = guess.overrides.join(" or ");
+        return format!("mode: decided at the first fetch; to choose one: {overrides}");
     }
     let mode = guess.mode.as_deref().unwrap_or("http");
     let reason = guess.reason.as_deref().unwrap_or("-");
-    let facts = guess.facts.as_ref().map_or_else(String::new, |f| {
-        format!(
-            " ({} visible chars, {} script(s){})",
-            f.visible_chars,
-            f.scripts,
-            f.mount
-                .as_ref()
-                .map_or_else(String::new, |m| format!(", mount {m}"))
-        )
-    });
-    let unused = guess
-        .browser_unavailable
-        .as_ref()
-        .map_or_else(String::new, |why| {
-            format!("; browser mode was indicated but not used: {why}")
-        });
-    format!(
-        "mode: {mode}, guessed from the first page: {reason}{facts}{unused}. To choose: {overrides}"
-    )
+    let other = if mode == "browser" { "http" } else { "browser" };
+    let suffix = format!("--mode {other}");
+    let force = guess
+        .overrides
+        .iter()
+        .find(|o| o.ends_with(&suffix))
+        .map_or_else(String::new, |o| format!("; to force {other}: {o}"));
+    format!("mode: {mode} ({reason}){force}")
 }
 
 #[cfg(test)]
@@ -203,7 +188,13 @@ mod tests {
         assert_eq!(no.indicated.as_deref(), Some("browser"));
         assert_eq!(no.browser_unavailable.as_deref(), Some("no Chromium found"));
         assert!(!no.browser_available);
-        assert!(describe(&no).contains("indicated but not used: no Chromium found"));
+        // bn-2u5h: the advice is the mode, the reason code and the other
+        // mode's override; why browser was not used is in the block.
+        assert!(
+            describe(&no).starts_with("mode: http ("),
+            "{}",
+            describe(&no)
+        );
     }
 
     #[test]
@@ -236,6 +227,5 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("--mode http") && text.contains("--mode browser"));
-        assert!(describe(&pend(Some("none"))).contains("no usable Chromium (none)"));
     }
 }

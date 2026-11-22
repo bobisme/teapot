@@ -10,16 +10,17 @@ Arguments:
   <NAME>  The macro: its file name without `.toml`.
 
 Options:
-      --flows <ID,...>     The flows the macro's steps were recorded from, one per step in step
-                           order: ids, repeatable or separated by commas (the ids
-                           `macros create --from` takes). Without them the recorded responses
-                           are not checked.
-      --no-responses       Check only what the file alone can tell (sessions, secrets, origins,
-                           state-changing steps). Without this and without `--flows`, the check
-                           fails: it looked at no response.
-      --session <SESSION>  The session the macro runs in: `{{session.header.<name>}}`
-                           references are checked against its headers and origins.
-  -h, --help               Print help
+      --flows <ID,...>  The flows the macro's steps were recorded from, one per step in step
+                        order: ids, repeatable or separated by commas (the ids
+                        `macros create --from` takes). Without them the recorded responses
+                        are not checked.
+      --no-responses    Check only what the file alone can tell (sessions, secrets, origins,
+                        state-changing steps). Without this and without `--flows`, the check
+                        fails: it looked at no response.
+      --session <NAME>  The session the macro runs in: `{{session.header.<name>}}`
+                        references are checked against its headers and origins. A stored
+                        session's name (`anon` and `none` are not taken).
+  -h, --help            Print help
 
 Global options:
       --project <DIR>       Project directory [default: nearest .teapot/ upward from here]

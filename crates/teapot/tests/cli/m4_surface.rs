@@ -679,22 +679,6 @@ fn the_crawl_guide_walks_from_the_scope_to_the_map_and_the_jobs() {
     )
     .out;
     assert!(guessed.contains("http"), "{guessed}");
-    // The guess's override commands (`teapot crawl start {} --mode {}`):
-    // the http one, run as printed.
-    let (exit, status) = w.json(&["crawl", "status"]);
-    assert_eq!(exit, 0, "{status:#}");
-    let overrides: Vec<&str> = status["crawl"]["mode_guess"]["overrides"]
-        .as_array()
-        .unwrap_or_else(|| panic!("no overrides: {status:#}"))
-        .iter()
-        .filter_map(Value::as_str)
-        .collect();
-    let http = overrides
-        .iter()
-        .find(|o| o.ends_with("--mode http"))
-        .expect("the http override");
-    let out = run_printed(&w, http);
-    assert_eq!(code(&out), 0, "{http}: {}{}", stdout(&out), stderr(&out));
     // The out-of-scope refusal carries the engagement caution (bn-7121).
     let (exit, value) = w.json(&[
         "crawl",
@@ -718,6 +702,78 @@ fn the_crawl_guide_walks_from_the_scope_to_the_map_and_the_jobs() {
         assert_eq!(code(&run_printed(&w, fix)), 0, "{fix}");
     }
     crawl_examples_run(&w);
+    overrides_keep_the_call(&w);
+}
+
+/// The guess's override commands (bn-2u5h): the call's own words and
+/// arguments with --mode set, so the session and the budgets stay; the
+/// http one, run as printed, is the same crawl as alice. Run after the
+/// crawl examples, whose `crawl stop 7` wants no job 7.
+fn overrides_keep_the_call(w: &World) {
+    let mut words = args_of(
+        w,
+        "teapot crawl start https://app.example.test/ --session alice --max-requests 40 --wait",
+        &[],
+    );
+    words.push("--json".to_owned());
+    let out = run_args(w, &words);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    let value: Value = serde_json::from_str(
+        stdout(&out)
+            .lines()
+            .rev()
+            .find(|l| l.starts_with('{'))
+            .unwrap_or("null"),
+    )
+    .unwrap_or(Value::Null);
+    let overrides: Vec<String> = value["crawl"]["mode_guess"]["overrides"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no overrides: {value:#}"))
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    // The flags come in the order of the arguments (`--max-requests 40
+    // --session alice --wait`), then --mode.
+    for mode in ["http", "browser"] {
+        let want = format!("/ --max-requests 40 --session alice --wait --mode {mode}");
+        assert!(
+            overrides.iter().any(|o| o.ends_with(&want)),
+            "{want}: {overrides:?}"
+        );
+    }
+    let advice = value["advice"]
+        .as_array()
+        .and_then(|a| a.iter().find(|a| a["type"] == "mode-guess"))
+        .and_then(|a| a["message"].as_str())
+        .unwrap_or_else(|| panic!("no mode-guess advice: {value:#}"));
+    let browser = overrides
+        .iter()
+        .find(|o| o.ends_with("--mode browser"))
+        .expect("the browser override");
+    assert!(advice.ends_with(browser.as_str()), "{advice}");
+    let http = overrides
+        .iter()
+        .find(|o| o.ends_with("--mode http"))
+        .expect("the http override");
+    let out = run_printed(w, http);
+    assert_eq!(code(&out), 0, "{http}: {}{}", stdout(&out), stderr(&out));
+    // The same line with --json: the crawl it made is alice's, in 40.
+    let mut words = split_command_line(http);
+    words.push("--json".to_owned());
+    let out = run_args(w, &words[1..]);
+    assert_eq!(code(&out), 0, "{http}: {}{}", stdout(&out), stderr(&out));
+    let ran: Value = serde_json::from_str(
+        stdout(&out)
+            .lines()
+            .rev()
+            .find(|l| l.starts_with('{'))
+            .unwrap_or("null"),
+    )
+    .unwrap_or(Value::Null);
+    assert_eq!(ran["crawl"]["session"]["name"], "alice", "{ran:#}");
+    assert_eq!(ran["crawl"]["settings"]["max_requests"], 40, "{ran:#}");
+    assert_eq!(ran["crawl"]["settings"]["mode"], "http", "{ran:#}");
 }
 
 /// The help examples of `crawl start` and `crawl stop` (snapshots.rs'
@@ -1063,10 +1119,9 @@ const PRINTED_TEMPLATES: &[(&str, &str)] = &[
     ("teapot projects init", "teapot/tests/cli/m4_surface.rs"),
     ("teapot proxy capture resume", "teapot/tests/cli/proxy.rs"),
     ("teapot crawl status {}", "teapot/tests/cli/m4_surface.rs"),
-    (
-        "teapot crawl start {} --mode {}",
-        "teapot/tests/cli/m4_surface.rs",
-    ),
+    // bn-2u5h: the mode-guess overrides are the call's own line (the
+    // registry's `call_line`) with --mode set; this is its fallback.
+    ("teapot crawl start", "teapot/tests/cli/m4_surface.rs"),
     (
         "teapot flows diff {} {}",
         "teapot/tests/cli/authz_compare.rs",
@@ -1546,6 +1601,18 @@ const EXAMPLES: &[(&str, &str, i32)] = &[
         "teapot macros verify checkout --session alice --yes",
         0,
     ),
+    // bn-2u5h: the `--macro` examples of `flows replay` (its others run in
+    // m2_surface.rs, whose lab has no macro).
+    (
+        "flows.replay",
+        "teapot flows replay --macro checkout --step 3 --session alice --set json:qty=-1 --dry-run",
+        0,
+    ),
+    (
+        "flows.replay",
+        "teapot flows replay --macro checkout --step 3 --session alice --set json:qty=-1 --yes",
+        0,
+    ),
     (
         "authz.compare",
         "teapot authz compare 'host:app.example.test' --sessions bob,anon --dry-run",
@@ -1595,6 +1662,20 @@ fn help_examples_of_the_m4_engine_commands_run_against_the_testbed() {
         sorted.sort_unstable();
         assert_eq!(examples, sorted, "{name}: give every example its row");
     }
+    // bn-2u5h: and every `flows replay --macro` example.
+    let replay = infos
+        .iter()
+        .find(|i| i.name() == "flows.replay")
+        .expect("flows.replay");
+    for e in replay.spec().examples {
+        if e.command.contains("--macro") {
+            assert!(
+                EXAMPLES.iter().any(|(_, l, _)| *l == e.command),
+                "{}: give it its row",
+                e.command
+            );
+        }
+    }
     let w = World::new(&[]);
     // alice logs in through the engine: the flows the compare replays, and
     // the cookie the session check sends.
@@ -1606,7 +1687,14 @@ fn help_examples_of_the_m4_engine_commands_run_against_the_testbed() {
     }
     for (name, line, want) in EXAMPLES {
         let _ = name;
-        let mut args = args_of(&w, line, &[]);
+        // bn-2u5h: the JSON step of the testbed checkout is its 4th (a
+        // login comes first), where the example's shop has it 3rd.
+        let ids: Vec<(&str, String)> = if line.starts_with("teapot flows replay --macro") {
+            vec![("3", "4".to_owned())]
+        } else {
+            Vec::new()
+        };
+        let mut args = args_of(&w, line, &ids);
         if !args.iter().any(|a| a == "--json") {
             args.push("--json".to_owned());
         }

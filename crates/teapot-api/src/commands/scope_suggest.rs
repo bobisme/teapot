@@ -99,7 +99,7 @@ impl Command for ScopeSuggest {
         "entry",
         "refused",
     ])
-    .args(&[ArgHint::flag("limit").value_name("N")])
+    .args(&[ArgHint::flag("limit").short('n').value_name("N")])
     .examples(&[
         Example::new("What to put in scope", "teapot scope suggest"),
         Example::new("As JSON for an agent", "teapot scope suggest --json"),

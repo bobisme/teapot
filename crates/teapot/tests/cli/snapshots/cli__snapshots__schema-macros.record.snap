@@ -19,7 +19,7 @@ expression: pretty(schema)
           },
           "session": {
             "default": null,
-            "description": "The session whose secrets hold the recording's credentials (used by\n`macros stop` unless it names another).",
+            "description": "The session whose secrets hold the recording's credentials (used by\n`macros stop` unless it names another). A stored session's name\n(`anon` and `none` are not taken).",
             "type": [
               "string",
               "null"

@@ -347,13 +347,13 @@ expression: pretty(schema)
             "type": "string"
           },
           "units": {
-            "description": "The requests the comparison needs: 2 per flow plus one per\ncandidate session.",
+            "description": "The requests the comparison needs: 2 per flow plus one per\ncandidate session, with or without a pass `requests` ceiling.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
           },
           "units_left": {
-            "description": "Units of the pass's `requests` ceiling left; null when requests are\nnot metered.",
+            "description": "Units of the pass's `requests` ceiling left; null when the pass has\nno `requests` ceiling (units are not metered).",
             "format": "uint64",
             "minimum": 0,
             "type": [

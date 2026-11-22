@@ -27,7 +27,7 @@ expression: pretty(schema)
           },
           "session": {
             "default": null,
-            "description": "The session the macro runs in: `{{session.header.<name>}}`\nreferences are checked against its headers and origins.",
+            "description": "The session the macro runs in: `{{session.header.<name>}}`\nreferences are checked against its headers and origins. A stored\nsession's name (`anon` and `none` are not taken).",
             "type": [
               "string",
               "null"
@@ -209,11 +209,11 @@ expression: pretty(schema)
         "description": "One thing the check found wrong or could not check.",
         "properties": {
           "detail": {
-            "description": "What is wrong, in one line. Never a credential value.",
+            "description": "What is wrong, in one line, and what to do about it when that is not\na command. Never a credential value.",
             "type": "string"
           },
           "fix": {
-            "description": "What to do about it, when teapot knows.",
+            "description": "A command that runs as printed and fixes it, when there is one.",
             "type": [
               "string",
               "null"

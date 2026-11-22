@@ -383,6 +383,10 @@ pub struct CrawlReport {
     /// Hosts the job stopped work on after blocked answers in a row.
     pub blocked_hosts: Vec<String>,
     /// Pass units spent (with `--dry-run`: the most the crawl may spend).
+    /// Units are counted only against a pass `requests` ceiling: with none,
+    /// a crawl's `units` is 0 (a dry run's is still the most it may spend)
+    /// and `units_left` null (`pages`, `failed` and `blocked` count what was
+    /// sent).
     pub units: u64,
     /// Units of the pass's `requests` ceiling left; null when requests are
     /// not metered.
@@ -580,6 +584,8 @@ impl Command for CrawlStart {
          seed first (the request an HTTP crawl sends first, once) and guesses: a page that \
          is a JavaScript shell (little text, a mount element such as #root, a script \
          bundle) and a Chromium found: the same job goes on in browser mode; else HTTP. \
+         The seed is requested once to decide, and once more by the browser when the guess \
+         is browser (two requests for the seed). \
          The result (mode_guess) and a note say which mode, the reason and what the page \
          held, and the commands that force either mode. A page can only choose the mode; \
          budgets, scope, the pass and --forms hold in both. --mode http \
@@ -615,7 +621,9 @@ impl Command for CrawlStart {
          --max-pages, --rate (requests a second per host; the crawl sends one request at a \
          time, so it is a ceiling, not a concurrency), --max-actions (browser). Bodies, \
          links per page, the frontier and nested sitemaps are bounded, and the result says \
-         what was cut. --dry-run shows the seeds, the settings and the units (and the \
+         what was cut. Units are counted only against a pass `requests` ceiling: with \
+         none, a crawl's units is 0 and units_left null, and pages, failed and blocked \
+         count what was sent. --dry-run shows the seeds, the settings and the units (and the \
          browser's flags), and sends and launches nothing. Needs a running engine.",
     )
     .mutating()
@@ -726,7 +734,9 @@ impl Command for CrawlStatus {
                  refusals, own traffic, never-quiet pages, caps, sandbox). While the crawl \
                  runs the numbers are live; after, they are the \
                  job's stored result. It reads the job's row and the crawl's counters only, \
-                 never the flows, so it is cheap to call often. Works with or without a \
+                 never the flows, so it is cheap to call often. Units are counted only \
+                 against a pass `requests` ceiling: with none, units is 0 and units_left \
+                 null (pages, failed and blocked count what was sent). Works with or without a \
                  running engine (without one, a crawl left running is shown as \
                  interrupted).",
     )
