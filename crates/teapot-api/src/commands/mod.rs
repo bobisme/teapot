@@ -250,7 +250,7 @@ pub const ALL: &[Describe] = &[
     // bn-2zjr: findings export.
     CommandInfo::of::<findings_export::FindingsExport>,
     // bn-29js: findings repro.
-
+    CommandInfo::of::<findings_repro::FindingsRepro>,
     // bn-1ae3: leads list|show|dismiss|promote.
 
     // bn-8gw9: scan start|status|stop.

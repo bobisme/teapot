@@ -1,0 +1,25 @@
+---
+source: crates/teapot/tests/cli/findings_repro.rs
+expression: text
+---
+# finding 1 xss.reflected: the reproduction (flow 1), complete (not redacted): it contains the credentials that were sent, so that it can be run again
+teapot requests send \
+  GET \
+  'https://api.example.com/search?q=%3Cb%3E&page=2' \
+  --header 'cookie: sid=MARK-cookie-7c1e9a' \
+  --header 'x-api-key: MARK-apikey-4d2b8f' \
+  --session 'none'
+
+# teapot flow 1: curl, complete (not redacted), contains the credentials that were sent
+curl \
+  --noproxy '*' \
+  --globoff \
+  --path-as-is \
+  --http1.1 \
+  -X 'GET' \
+  --url 'https://api.example.com/search?q=%3Cb%3E&page=2' \
+  -H 'host: api.example.com' \
+  -H 'cookie: sid=MARK-cookie-7c1e9a' \
+  -H 'x-api-key: MARK-apikey-4d2b8f' \
+  -H 'User-Agent:' \
+  -H 'Accept:'

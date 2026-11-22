@@ -1,0 +1,35 @@
+---
+source: crates/teapot/tests/cli/findings_repro.rs
+expression: shown
+---
+{
+  "advice": [
+    {
+      "level": "warn",
+      "message": "this export is complete, not redacted: it contains the credentials that were sent, so that it can be run again; a file is written with mode 0600",
+      "type": "not-redacted"
+    },
+    {
+      "command": "teapot findings repro 1 --verify --project <project>",
+      "level": "info",
+      "message": "teapot findings repro 1 --verify --project <project>",
+      "type": "next"
+    }
+  ],
+  "repro": {
+    "check": "xss.reflected",
+    "complete": true,
+    "curl": "# teapot flow 1: curl, complete (not redacted), contains the credentials that were sent\ncurl \\\n  --noproxy '*' \\\n  --globoff \\\n  --path-as-is \\\n  --http1.1 \\\n  -X 'GET' \\\n  --url 'https://api.example.com/search?q=%3Cb%3E&page=2' \\\n  -H 'host: api.example.com' \\\n  -H 'cookie: sid=MARK-cookie-7c1e9a' \\\n  -H 'x-api-key: MARK-apikey-4d2b8f' \\\n  -H 'User-Agent:' \\\n  -H 'Accept:'\n",
+    "fingerprint": "f1-58cd04e83718cbb7fbda0aefbdbc1ab6",
+    "flow": 1,
+    "id": 1,
+    "method": "GET",
+    "notes": [],
+    "repro_state": "minimised",
+    "session": "none",
+    "source": "reproduction",
+    "state": "open",
+    "teapot": "teapot requests send \\\n  GET \\\n  'https://api.example.com/search?q=%3Cb%3E&page=2' \\\n  --header 'cookie: sid=MARK-cookie-7c1e9a' \\\n  --header 'x-api-key: MARK-apikey-4d2b8f' \\\n  --session 'none'\n",
+    "text": "# finding 1 xss.reflected: the reproduction (flow 1), complete (not redacted): it contains the credentials that were sent, so that it can be run again\nteapot requests send \\\n  GET \\\n  'https://api.example.com/search?q=%3Cb%3E&page=2' \\\n  --header 'cookie: sid=MARK-cookie-7c1e9a' \\\n  --header 'x-api-key: MARK-apikey-4d2b8f' \\\n  --session 'none'\n\n# teapot flow 1: curl, complete (not redacted), contains the credentials that were sent\ncurl \\\n  --noproxy '*' \\\n  --globoff \\\n  --path-as-is \\\n  --http1.1 \\\n  -X 'GET' \\\n  --url 'https://api.example.com/search?q=%3Cb%3E&page=2' \\\n  -H 'host: api.example.com' \\\n  -H 'cookie: sid=MARK-cookie-7c1e9a' \\\n  -H 'x-api-key: MARK-apikey-4d2b8f' \\\n  -H 'User-Agent:' \\\n  -H 'Accept:'\n"
+  }
+}

@@ -864,7 +864,14 @@ pub const TOPICS: &[Topic] = &[
                 "teapot findings list --fail-on high",
             ),
             // bn-29js: findings repro and --verify.
-
+            step(
+                "The smallest request that shows it, complete, as teapot and curl lines to run again",
+                "teapot findings repro 1",
+            ),
+            step(
+                "After a fix, send it once: reproduces, fixed, changed or blocked",
+                "teapot findings repro 1 --verify",
+            ),
             // bn-2zjr: findings export --as sarif|markdown.
             step(
                 "Export a redacted report for the people who approved the test",

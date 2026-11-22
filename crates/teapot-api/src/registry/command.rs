@@ -125,6 +125,18 @@ pub trait Handler<C>: Command {
         let _ = (ctx, args);
         None
     }
+
+    /// bn-29js: lowers the destructive level `declared` (from
+    /// [`Command::destructive`]) by what only the context knows. `findings
+    /// repro --verify` asks for `--yes` only when the stored request is not a
+    /// `GET` or `HEAD`, and the method is in the project, not in the
+    /// arguments. It may lower the level, never raise it (the registry keeps
+    /// the lower of the two), and it must answer `declared` or lower when it
+    /// cannot tell: the handler then reports the real error.
+    fn confirm_level(ctx: &C, args: &Self::Args, declared: Destructive) -> Destructive {
+        let _ = (ctx, args);
+        declared
+    }
 }
 
 /// The handler of a [`Streaming`] command for a context type `C`.

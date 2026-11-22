@@ -171,12 +171,12 @@ fn finding_error(error: &FindingError) -> CommandError {
     }
 }
 
-fn reader(ctx: &impl ProjectCtx) -> Result<Connection, CommandError> {
+pub(super) fn reader(ctx: &impl ProjectCtx) -> Result<Connection, CommandError> {
     let dir = existing(ctx)?;
     open::open_read(&dir).map_err(|e| open_error(&e))
 }
 
-fn no_such_finding(what: &str) -> CommandError {
+pub(super) fn no_such_finding(what: &str) -> CommandError {
     CommandError::usage(
         "no-such-finding",
         format!("there is no finding {what}; `findings list --state all` lists every finding"),
@@ -290,12 +290,12 @@ fn filters(args: &FindingsListArgs) -> Result<Filters, CommandError> {
 }
 
 /// A finding named by id or by fingerprint.
-enum Target {
+pub(super) enum Target {
     Id(i64),
     Fingerprint(Fingerprint),
 }
 
-fn target(text: &str) -> Result<Target, CommandError> {
+pub(super) fn target(text: &str) -> Result<Target, CommandError> {
     let text = text.trim();
     if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
         return text
@@ -315,7 +315,7 @@ fn target(text: &str) -> Result<Target, CommandError> {
     })
 }
 
-fn find(conn: &Connection, target: &Target) -> Result<Option<FindingRow>, CommandError> {
+pub(super) fn find(conn: &Connection, target: &Target) -> Result<Option<FindingRow>, CommandError> {
     match target {
         Target::Id(id) => store::get(conn, *id),
         Target::Fingerprint(f) => store::get_by_fingerprint(conn, f),

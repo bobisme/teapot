@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use teapot_api::commands::findings_repro::{FindingReproduced, ReproVerified};
 use teapot_api::registry::{
     Advice, AdviceLevel, CommandError, Confirmation, Envelope, ItemSink, WILL_DO, reason,
 };
@@ -191,9 +192,38 @@ impl Engine {
             .with_advice(Advice::new(AdviceLevel::Info, WILL_DO, words))
             .with_fix(format!("teapot findings repro {id} --verify --yes")));
         }
-        Ok(envelope(
-            json!({"id": id, "verify": "reproduces", "sent": 1}),
-        ))
+        // The real result type (bn-29js): the view reads `verify.verdict`,
+        // and a change of the type's shape fails here, not on a screen.
+        let real = FindingReproduced {
+            id,
+            fingerprint: "f1-0".to_owned(),
+            check: "xss.reflected".to_owned(),
+            state: "open".to_owned(),
+            source: "reproduction".to_owned(),
+            repro_state: "minimised".to_owned(),
+            flow: 7,
+            method: "GET".to_owned(),
+            session: "none".to_owned(),
+            complete: true,
+            teapot: String::new(),
+            curl: String::new(),
+            notes: Vec::new(),
+            path: None,
+            mode: None,
+            verify: Some(ReproVerified {
+                verdict: "reproduces".to_owned(),
+                judged_by: "baseline".to_owned(),
+                summary: "the answer is the same as the reproduction's recorded answer".to_owned(),
+                flow: Some(8),
+                status: Some(200),
+                reference_status: Some(200),
+                state_before: "open".to_owned(),
+                state_after: "open".to_owned(),
+                blocked_by: None,
+            }),
+            text: String::new(),
+        };
+        Ok(envelope(serde_json::to_value(real).expect("serializes")))
     }
 
     fn answer(&mut self, call: &Call) -> Result<Envelope, CommandError> {
