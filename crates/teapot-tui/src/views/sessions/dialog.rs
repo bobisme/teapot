@@ -176,7 +176,9 @@ impl Modal<Msg> for CompareDialog {
                 Style::new()
             };
             let rect = Rect::new(x, y, inner.width.saturating_sub(2), 1);
-            surface.print(x, y, &line, style);
+            // Within the dialog's own width (bn-1eo8): `print` runs to the
+            // screen's edge and erased the right border and what is beside it.
+            surface.line(rect, &Line::styled(line.as_str(), style));
             surface.record_hit(rect, CHOICE, i);
             y += 1;
         }

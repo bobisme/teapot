@@ -21,4 +21,4 @@ seen in: alice · no diff (Enter says why)
 Sp public · So seen only as · S! check · D different · N denied · B blocked · K…
  filter: host:shop.test                                                 0 shown
  authz compare: counted; nothing is sent before the yes
- q quit  Ctrl+c quit  Ctrl+x stop  : command  Ctrl+p palette  ? help  ↑↓←→ move
+ q quit  Ctrl+c quit  Ctrl+x stop  ↑↓←→ move  Tab panel  BackTab panel  ? help

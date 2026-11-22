@@ -45,4 +45,4 @@ seen in: alice · no diff (Enter says why)
 Sp public · So seen only as · S! check · D different · N denied · B blocked · K skipped · R reference · . untested · ! surprising
 
 
- q quit  Ctrl+c quit  Ctrl+x stop  : command  Ctrl+p palette  ? help  L log  i intercept  1 flows  2 scripts  3 sitemap  ↑↓←→ move  Tab panel  BackTab panel
+ q quit  Ctrl+c quit  Ctrl+x stop  ↑↓←→ move  Tab panel  BackTab panel  Enter open  c check  u use  R resume  a compare  s surprising  r run  ? help

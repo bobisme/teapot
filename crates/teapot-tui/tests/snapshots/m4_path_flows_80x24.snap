@@ -1,0 +1,24 @@
+ teapot shop  proxy :8080  intercept -  session: alice
+ Flows │ Sitemap │ Sessions │ Scripts
+             # Host       Path               St│ Request   Response   Timing   N
+            57 shop.test  /api/orders/1001  200│#60 GET https://shop.test/api/or
+            58 shop.test  /api/orders/1001  200│GET /api/orders/1001 HTTP/1.1
+            59 shop.test  /api/orders/1001  200│Host: shop.test
+            60 shop.test  /api/orders/1001  401│Cookie: (redacted)
+                                               │
+                                               │body: json · 2 bytes · applicati
+                                               │on/json
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+ filter: shape:s1-00000000000000000000000000000002                      4 shown
+                                                       noise shown · n hides it
+ q quit  Ctrl+c quit  Ctrl+x stop  r replay  f filter  / search  ? help  ↑↓ move

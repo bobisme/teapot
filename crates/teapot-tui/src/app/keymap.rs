@@ -225,12 +225,12 @@ impl Keymap {
 
     /// The keys that work now, for the footer: global bindings and those of
     /// `contexts`, a context binding hiding a global one on the same chord,
-    /// in table order.
+    /// in table order; see [`Self::footer_order`] for the one exception.
     #[must_use]
     pub fn footer(&self, contexts: &[&str]) -> Vec<FooterKey> {
         let mut seen: Vec<&'static str> = Vec::new();
         let mut out = Vec::new();
-        for (info, def) in self.applicable(contexts) {
+        for (info, def) in self.footer_order(contexts) {
             let Some(def) = def else { continue };
             // A group is one entry.
             if let Some(group) = def.group {
@@ -278,6 +278,63 @@ impl Keymap {
                     help: def.help,
                 });
             }
+        }
+        out
+    }
+
+    /// The footer's order (bn-1eo8). Table order puts the Flows view's first
+    /// keys ahead of the second block of global keys (`:`, `Ctrl+p`, `?`,
+    /// ...), but a view whose actions were added later (Scripts, Sitemap,
+    /// Sessions) has every key behind that block, and the footer drops from
+    /// the end: at any width it showed global keys and navigation, never the
+    /// view's own actions. So when no binding of `contexts` comes before
+    /// that block, the context's bindings move up behind the leading global
+    /// keys (quit and stop), keeping their own order, with the keys that
+    /// show another view last among them. Flows is unchanged.
+    fn footer_order(
+        &self,
+        contexts: &[&str],
+    ) -> Vec<(BindingInfo<ActionId>, Option<&'static ActionDef>)> {
+        let mut out = self.applicable(contexts);
+        let position = |id: ActionId| {
+            self.table
+                .iter()
+                .position(|d| d.id == id)
+                .unwrap_or(usize::MAX)
+        };
+        let has =
+            |def: &ActionDef, global: bool| def.keys.iter().any(|(c, _)| c.is_empty() == global);
+        // The table's first context action: the global keys before it lead.
+        let lead = self.table.iter().position(|d| has(d, false)).unwrap_or(0);
+        // The first global action after it: the second global block.
+        let block = self
+            .table
+            .iter()
+            .enumerate()
+            .skip(lead)
+            .find(|(_, d)| has(d, true))
+            .map_or(usize::MAX, |(i, _)| i);
+        let early = out
+            .iter()
+            .any(|(info, _)| info.context.is_some() && position(info.action) < block);
+        if !early {
+            // The keys that only show another view come after the view's own
+            // actions: the tab bar names the views already.
+            let switches = |def: Option<&ActionDef>| {
+                def.is_some_and(|d| {
+                    crate::views::View::ALL
+                        .iter()
+                        .any(|v| v.title().eq_ignore_ascii_case(d.hint))
+                })
+            };
+            out.sort_by_key(|(info, def)| {
+                let at = position(info.action);
+                if info.context.is_some() {
+                    (lead, usize::from(switches(*def)), at)
+                } else {
+                    (at, 0, at)
+                }
+            });
         }
         out
     }

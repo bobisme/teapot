@@ -70,15 +70,15 @@ const HANG: Duration = Duration::from_secs(60);
 /// Requests a second through the proxy.
 const RATE: u64 = 5_000;
 /// The stall.
-const STALL: Duration = Duration::from_secs(10);
+pub const STALL: Duration = Duration::from_secs(10);
 /// Load before the stall: 100,000 flows, five store-lengths of the
 /// TUI's 20,000-row view, so the allocator has reached its high water (with
 /// 5 s, 25,000 flows, the TUI's RSS was still rising by about 4 MiB).
-const WARM_UP: Duration = Duration::from_secs(20);
+pub const WARM_UP: Duration = Duration::from_secs(20);
 /// After the stall.
-const SETTLE: Duration = Duration::from_secs(5);
+pub const SETTLE: Duration = Duration::from_secs(5);
 /// The memory budget: growth of resident memory.
-const LIMIT_KIB: u64 = 1024;
+pub const LIMIT_KIB: u64 = 1024;
 /// Keep-alive connections the load uses.
 const LOAD_CONNECTIONS: usize = 32;
 /// The child's working directory, in its environment.
@@ -86,7 +86,7 @@ const DIR_VAR: &str = "TEAPOT_STALL_DIR";
 /// A pass the child's engine is bound to (and then it runs no load).
 const PASS_VAR: &str = "TEAPOT_STALL_PASS";
 
-fn rss_kib(pid: &str) -> u64 {
+pub fn rss_kib(pid: &str) -> u64 {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("proc status");
     status
         .lines()
@@ -291,7 +291,7 @@ pub struct Engine {
 }
 
 impl Engine {
-    fn start(root: &Path) -> Self {
+    pub fn start(root: &Path) -> Self {
         Self::spawn(root, None)
     }
 
@@ -519,7 +519,7 @@ impl Drop for WriteLock {
 }
 
 /// The TUI as `teapot tui` builds it on an engine it attaches to.
-fn tui(engine: &Engine) -> (Simulator<App>, Attachment) {
+pub fn tui(engine: &Engine) -> (Simulator<App>, Attachment) {
     let (bridge, feed) = Bridge::new(20_000);
     let attachment = Attachment::start_with(
         engine.endpoint(),
@@ -538,7 +538,7 @@ fn tui(engine: &Engine) -> (Simulator<App>, Attachment) {
 
 /// The UI loop for `period`: a Dirty and a frame every 33 ms (the active
 /// tick), as the runtime would.
-fn run_ui(sim: &mut Simulator<App>, period: Duration) {
+pub fn run_ui(sim: &mut Simulator<App>, period: Duration) {
     let until = Instant::now() + period;
     while Instant::now() < until {
         sim.event(&Event::Dirty);

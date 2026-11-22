@@ -1,0 +1,24 @@
+ teapot shop  proxy :8080  intercept -  session: alice
+ Flows │ Sitemap │ Sessions │ Scripts
+ 1 host, 5 endpoints · the map is up to date
+Site map ▸ keys here     Method   Flows Blk/Ref│ Select an endpoint (a row with…
+▾ https://shop.test (5)                        │
+    /                    GET          1        │
+  ▸ /api (3)                                   │
+    /login               GET          1        │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+                                               │
+
+
+ q quit  Ctrl+c quit  Ctrl+x stop  ↑↓ move  l open  Right open  h close  ? help

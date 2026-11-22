@@ -1,0 +1,24 @@
+ teapot shop  proxy :8080  intercept -  session: alice  jobs: 1
+ Flows │ Sitemap │ Sessions │ Scripts
+  Sessions   Matrix   Macros   Tab: next panel
+ Authorization matrix · row 1 of 2 · 1 surprising · every row (s: surprising on…
+Endpoint                   alice   bob     anon
+GET /api/orders/{id}       R       !So 200 N 401
+GET /api/invoices/{id}     R       N 403   .
+
+
+
+
+
+
+
+
+
+
+
+bob on GET /api/orders/{id} https://shop.test: same: got what alice got · SURPR…
+status 200 · 131 bytes · at 2026-11-21T10:05:00Z · seen in: alice · Enter: diff…
+Sp public · So seen only as · S! check · D different · N denied · B blocked · K…
+ filter: shape:s1-00000000000000000000000000000002                      4 shown
+ authz compare started as job 12: 4 flows, 8 requests; the matrix is read again
+ q quit  Ctrl+c quit  Ctrl+x stop  ↑↓←→ move  Tab panel  BackTab panel  ? help
