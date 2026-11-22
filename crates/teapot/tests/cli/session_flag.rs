@@ -635,7 +635,8 @@ fn a_fresh_engine_starts_with_the_default_and_a_paused_session_is_refused() {
     assert!(
         value["error"]["fix"]
             .as_str()
-            .is_some_and(|c| c.starts_with("teapot sessions show eve")),
+            // bn-k64x: resume it once the reason is dealt with.
+            .is_some_and(|c| c.starts_with("teapot sessions resume eve")),
         "{value:#}"
     );
     let (exit, made) = w.requests(&["--session", "anon"]);

@@ -114,7 +114,8 @@ pub async fn run(cx: &Cx, engine: Option<&EngineCtx>, job: JobId, request: OpReq
         }
         // M4 (notes/m4-layout.md): one arm per bone, under its own slot.
         // bn-1vwh: `t.sessions.list`, `get`, `check` (`sessions.rs`).
-        OpRequest::Sessions(op) => sessions::run(engine, op).await,
+        // bn-k64x: with the job, so the check's probes carry it and the tag.
+        OpRequest::Sessions(op) => sessions::run(engine, job, op).await,
         other => Err(OpError {
             code: 1,
             reason: "not-available".to_owned(),

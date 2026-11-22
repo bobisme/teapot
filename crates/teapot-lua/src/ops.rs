@@ -223,6 +223,9 @@ pub enum SessionsOp {
     Check {
         /// The session.
         name: String,
+        /// bn-k64x: the calling script ([`crate::check::current_script`]):
+        /// the probe flows are tagged `script:<name>`.
+        script: Option<String>,
     },
 }
 

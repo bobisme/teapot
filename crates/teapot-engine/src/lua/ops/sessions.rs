@@ -48,7 +48,7 @@ use teapot_api::registry::{
 };
 use teapot_core::session::{Session, SessionName};
 use teapot_lua::access::{CookieInfo, NamedInfo, SessionInfo, SessionView};
-use teapot_lua::ops::{OpError, OpResult, OpValue, SessionCheck, SessionsOp};
+use teapot_lua::ops::{JobId, OpError, OpResult, OpValue, SessionCheck, SessionsOp};
 use teapot_store::sessions as stored;
 use time::OffsetDateTime;
 
@@ -173,7 +173,7 @@ fn op_error(error: &CommandError) -> OpError {
 /// unreadable store, `audit-unavailable` when the row of a values read
 /// cannot be written (no value is given then), or not-available without an
 /// engine.
-pub async fn run(engine: Option<&EngineCtx>, op: SessionsOp) -> OpResult {
+pub async fn run(engine: Option<&EngineCtx>, job: JobId, op: SessionsOp) -> OpResult {
     let Some(engine) = engine else {
         return Err(error(
             1,
@@ -188,7 +188,9 @@ pub async fn run(engine: Option<&EngineCtx>, op: SessionsOp) -> OpResult {
             values,
             script,
         } => get(engine, &name, values, script.as_deref()).await,
-        SessionsOp::Check { name } => check(engine, &name).await,
+        SessionsOp::Check { name, script } => {
+            check(engine, &name, job, script.as_deref().unwrap_or(UNNAMED)).await
+        }
         _ => Err(error(1, "not-available", "not a sessions operation")),
     }
 }
@@ -305,7 +307,7 @@ fn record_values_read(engine: &EngineCtx, script: &str, info: &SessionInfo) -> R
     Ok(())
 }
 
-async fn check(engine: &EngineCtx, name: &str) -> OpResult {
+async fn check(engine: &EngineCtx, name: &str, job: JobId, script: &str) -> OpResult {
     let known = SessionName::new(name)
         .ok()
         .filter(|n| engine.sessions.sessions().with(n, |_| ()).is_some());
@@ -314,15 +316,24 @@ async fn check(engine: &EngineCtx, name: &str) -> OpResult {
             name.chars().take(64).collect(),
         ))));
     };
-    probe(engine, &session).await.map(OpValue::SessionCheck)
+    probe(engine, &session, job, script)
+        .await
+        .map(OpValue::SessionCheck)
 }
 
 /// The engine's logged-out probe (`crate::sessions::logged_out::check`,
 /// bn-2pcb), as `teapot sessions check NAME` runs it with no `--url`: the
 /// session's last good page, 2 units, origin `script`. A refusal before
 /// sending (no probe URL yet, scope, the pass, a stop) is raised with the
-/// command's reason and fix; nothing is spent then.
-async fn probe(engine: &EngineCtx, session: &SessionName) -> Result<SessionCheck, OpError> {
+/// command's reason and fix; nothing is spent then. bn-k64x: both probes
+/// are the job's work (its stop path, `flows.job`) and tagged
+/// `script:<name>`, as `t.http.send` flows are.
+async fn probe(
+    engine: &EngineCtx,
+    session: &SessionName,
+    job: JobId,
+    script: &str,
+) -> Result<SessionCheck, OpError> {
     let cx = asupersync::Cx::current().ok_or_else(|| {
         error(
             1,
@@ -332,6 +343,8 @@ async fn probe(engine: &EngineCtx, session: &SessionName) -> Result<SessionCheck
     })?;
     let mut probe = crate::sessions::logged_out::Probe::new(session.as_str(), None);
     probe.origin = teapot_core::flow::Origin::Script;
+    probe.job = Some(crate::lua::runner::stop_job(job));
+    probe.tags = vec![format!("{}{script}", super::http::SCRIPT_TAG_PREFIX)];
     let checked = crate::sessions::logged_out::check(&cx, &engine.sessions, &probe)
         .await
         .map_err(|e| op_error(&e))?;

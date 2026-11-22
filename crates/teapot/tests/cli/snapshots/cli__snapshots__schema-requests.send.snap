@@ -313,6 +313,104 @@ expression: pretty(schema)
         ],
         "type": "object"
       },
+      "ReloginUsed": {
+        "description": "bn-k64x: what the session sender did about a logged-out answer; null in\na result when no answer was logged-out. Names, words and flow IDs only,\nnever a cookie or secret value.",
+        "properties": {
+          "action": {
+            "description": "What was done: `re-logged-in` (this send ran the login),\n`login-shared` (another send's login, or one already done since this\nrequest went, gave the new cookies), `login-failed` (the login ran\nand did not finish; the session is paused when its answers showed\nit), `login-stopped` (a stop or a refusal cut the login: nothing is\npaused), `paused` (logged out again straight after a login, or in a\njob with no login macro), `reported` (no login macro, or none that\ncan run, outside a job: nothing was done).",
+            "type": "string"
+          },
+          "generation": {
+            "description": "The session's login generation after it (each login adds one).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "logged_out_flow": {
+            "description": "The flow whose answer matched the session's logged-out rule.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "login": {
+            "description": "The session's login macro, when it has one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "login_flows": {
+            "description": "The flows of the login's steps, in order, when this send ran it.",
+            "items": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "login_job": {
+            "description": "The job the login ran in (the caller's, or one of kind `relogin`\nfor a send outside a job).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "not_retried": {
+            "description": "Why it was not sent again: `state-changing` (only `GET` and `HEAD`\nare), `times` (`--times N`), `retried-once`, `login-failed`,\n`login-stopped`, `paused`, `no-login`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "paused": {
+            "description": "True when the session is paused now.",
+            "type": "boolean"
+          },
+          "ran": {
+            "description": "True when this send ran the login.",
+            "type": "boolean"
+          },
+          "reason": {
+            "description": "The reason word of a login that did not finish.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retried": {
+            "description": "True when the request was sent again with the new cookies.",
+            "type": "boolean"
+          },
+          "retry_flow": {
+            "description": "The flow of that second send.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "rule": {
+            "description": "The rule that matched, as written.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "rule",
+          "action",
+          "ran",
+          "generation",
+          "login_flows",
+          "retried",
+          "paused"
+        ],
+        "type": "object"
+      },
       "RequestSent": {
         "description": "`requests send`: what was sent, or with `--dry-run` what would be.",
         "properties": {
@@ -350,6 +448,17 @@ expression: pretty(schema)
               "$ref": "#/$defs/SentHop"
             },
             "type": "array"
+          },
+          "relogin": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ReloginUsed"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "bn-k64x: what was done about a logged-out answer (a login, a retry,\na pause); null when no answer was logged-out."
           },
           "request": {
             "description": "The request as written to the wire (head and body), lossy text.\nWith `--raw-file` these are the file's bytes.",

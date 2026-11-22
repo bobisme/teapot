@@ -1249,6 +1249,14 @@ pub fn run(
     // bn-3v8u: hand the macro runner the registry, for `compute` through a
     // Lua-defined command (`crate::macros::run`).
 
+    // bn-k64x: the session sender runs a session's login macro on a
+    // logged-out answer (`crate::sessions::login`).
+    engine_ctx
+        .sessions
+        .attach_login(Arc::new(crate::sessions::login::EngineLogin::new(
+            &engine_ctx,
+        )));
+
     // bn-1jao: the scripts' challenge signatures reach the matcher after
     // each load (`crate::challenge::signatures`).
     {

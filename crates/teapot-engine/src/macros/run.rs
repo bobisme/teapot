@@ -330,6 +330,9 @@ pub struct StepReport {
     /// What CSRF tracking did in the step's send; `None` when nothing was
     /// sent.
     pub csrf: Option<CsrfReport>,
+    /// bn-k64x: what the session sender did about a logged-out answer to
+    /// it (`crate::sessions::sender`).
+    pub relogin: Option<teapot_api::commands::sessions::ReloginUsed>,
 }
 
 impl StepReport {
@@ -345,6 +348,7 @@ impl StepReport {
             reason: None,
             withheld: None,
             csrf: None,
+            relogin: None,
         }
     }
 }
@@ -1230,6 +1234,11 @@ async fn run_step<R: NameResolve + 'static, D: Dial>(
     let blocked = answered.blocked().cloned();
     job.record_block(&target.host, blocked.as_ref());
     let blocked = blocked.is_some();
+    // bn-k64x: a logged-out answer was handled by the sender (a login, the
+    // one retry of a GET or HEAD step, or a pause); the step's answer is
+    // the last one.
+    report.relogin.clone_from(&answered.relogin);
+    let still_logged_out = answered.logged_out.is_some();
     let Some(hop) = answered.replayed.hops.into_iter().next() else {
         let e = CommandError::system(
             "outcome-unknown",
@@ -1286,6 +1295,28 @@ async fn run_step<R: NameResolve + 'static, D: Dial>(
                 step_words(index, step)
             ),
         );
+        fail(report, e.reason());
+        return Err(with_flow(e));
+    }
+    // bn-k64x: still logged out (a state-changing step is not sent again
+    // after a login, or the session is paused): the run cannot go on.
+    if still_logged_out {
+        report.outcome = StepOutcome::Failed;
+        let what = report
+            .relogin
+            .as_ref()
+            .and_then(|r| r.not_retried.clone())
+            .map_or_else(String::new, |why| {
+                format!(" and was not sent again ({why})")
+            });
+        let e = CommandError::refused(
+            "logged-out",
+            format!(
+                "{} was answered logged-out ({flow_words}){what}; the run stopped",
+                step_words(index, step)
+            ),
+        )
+        .with_fix(format!("teapot macros run {}", mac.name));
         fail(report, e.reason());
         return Err(with_flow(e));
     }

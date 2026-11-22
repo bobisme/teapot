@@ -148,9 +148,12 @@ pub fn install(lua: &Lua, t: &Table, role: Role) -> mlua::Result<()> {
                 yielding(
                     lua,
                     "t.sessions.check",
-                    |_, args| {
+                    |lua, args| {
                         let name = name_arg(args, "t.sessions.check")?;
-                        Ok(OpRequest::Sessions(SessionsOp::Check { name }))
+                        Ok(OpRequest::Sessions(SessionsOp::Check {
+                            name,
+                            script: crate::check::current_script(lua),
+                        }))
                     },
                     |lua, value| match value {
                         OpValue::SessionCheck(found) => {

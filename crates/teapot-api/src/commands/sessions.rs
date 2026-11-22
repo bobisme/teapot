@@ -37,6 +37,7 @@
 //!
 //! Owner: bn-4rt6 (M4, notes/m4-layout.md).
 
+use std::fmt::Write as _;
 use std::io::Read;
 use std::path::Path;
 
@@ -137,6 +138,97 @@ pub struct CsrfUsed {
     pub note: Option<String>,
     /// Tokens learned from the responses.
     pub learned: u64,
+}
+
+/// bn-k64x: what the session sender did about a logged-out answer; null in
+/// a result when no answer was logged-out. Names, words and flow IDs only,
+/// never a cookie or secret value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReloginUsed {
+    /// The flow whose answer matched the session's logged-out rule.
+    pub logged_out_flow: Option<u64>,
+    /// The rule that matched, as written.
+    pub rule: String,
+    /// What was done: `re-logged-in` (this send ran the login),
+    /// `login-shared` (another send's login, or one already done since this
+    /// request went, gave the new cookies), `login-failed` (the login ran
+    /// and did not finish; the session is paused when its answers showed
+    /// it), `login-stopped` (a stop or a refusal cut the login: nothing is
+    /// paused), `paused` (logged out again straight after a login, or in a
+    /// job with no login macro), `reported` (no login macro, or none that
+    /// can run, outside a job: nothing was done).
+    pub action: String,
+    /// The session's login macro, when it has one.
+    pub login: Option<String>,
+    /// True when this send ran the login.
+    pub ran: bool,
+    /// The session's login generation after it (each login adds one).
+    pub generation: u64,
+    /// The flows of the login's steps, in order, when this send ran it.
+    pub login_flows: Vec<u64>,
+    /// The job the login ran in (the caller's, or one of kind `relogin`
+    /// for a send outside a job).
+    pub login_job: Option<u64>,
+    /// True when the request was sent again with the new cookies.
+    pub retried: bool,
+    /// The flow of that second send.
+    pub retry_flow: Option<u64>,
+    /// Why it was not sent again: `state-changing` (only `GET` and `HEAD`
+    /// are), `times` (`--times N`), `retried-once`, `login-failed`,
+    /// `login-stopped`, `paused`, `no-login`.
+    pub not_retried: Option<String>,
+    /// The reason word of a login that did not finish.
+    pub reason: Option<String>,
+    /// True when the session is paused now.
+    pub paused: bool,
+}
+
+impl ReloginUsed {
+    /// One line for text output, after the session line:
+    /// `relogin  logged-out (flow 12), re-logged-in (login-alice: flows 13, 14; generation 2), retried (flow 15)`.
+    #[must_use]
+    pub fn line(&self) -> String {
+        let flows = |ids: &[u64]| {
+            ids.iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut out = String::from("relogin  logged-out");
+        if let Some(id) = self.logged_out_flow {
+            let _ = write!(out, " (flow {id})");
+        }
+        let _ = write!(out, ", {}", self.action);
+        match (&self.login, self.ran) {
+            (Some(login), true) => {
+                let _ = write!(
+                    out,
+                    " ({login}: flows {}; generation {})",
+                    flows(&self.login_flows),
+                    self.generation
+                );
+            }
+            (Some(login), false) => {
+                let _ = write!(out, " ({login}; generation {})", self.generation);
+            }
+            (None, _) => {}
+        }
+        if let Some(reason) = &self.reason {
+            let _ = write!(out, " ({reason})");
+        }
+        if self.retried {
+            out.push_str(", retried");
+            if let Some(id) = self.retry_flow {
+                let _ = write!(out, " (flow {id})");
+            }
+        } else if let Some(why) = &self.not_retried {
+            let _ = write!(out, ", not retried: {why}");
+        }
+        if self.paused {
+            out.push_str("; the session is paused");
+        }
+        out
+    }
 }
 
 // ---- Results ------------------------------------------------------------------
@@ -715,6 +807,104 @@ impl Command for SessionsRemove {
             Destructive::Confirm
         }
     }
+}
+
+// ---- resume (bn-k64x) -------------------------------------------------------------
+
+/// Arguments of `teapot sessions resume`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionsResumeArgs {
+    /// The session name.
+    pub name: String,
+    /// Say what would change without changing it.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// What `sessions resume` did: names and flow IDs, never a value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionResumed {
+    /// The session name.
+    pub name: String,
+    /// True for a dry run: nothing was changed.
+    pub dry_run: bool,
+    /// The session was paused.
+    pub was_paused: bool,
+    /// It is active now because of this command (false for a dry run and
+    /// for a session that was not paused).
+    pub resumed: bool,
+    /// Why it had been paused; null when it was not.
+    pub reason: Option<String>,
+    /// The flows that showed it (IDs only).
+    pub evidence: Vec<u64>,
+}
+
+impl SessionResumed {
+    /// The text for people.
+    #[must_use]
+    pub fn text(&self) -> String {
+        if !self.was_paused {
+            return format!("session {} is not paused; nothing changed", self.name);
+        }
+        let evidence = if self.evidence.is_empty() {
+            String::new()
+        } else {
+            let ids: Vec<String> = self.evidence.iter().map(ToString::to_string).collect();
+            format!(" (flows {})", ids.join(", "))
+        };
+        let reason = self.reason.as_deref().unwrap_or("no reason recorded");
+        if self.resumed {
+            format!(
+                "session {} resumed; it was paused: {reason}{evidence}",
+                self.name
+            )
+        } else {
+            format!(
+                "session {} would be resumed; it is paused: {reason}{evidence}",
+                self.name
+            )
+        }
+    }
+}
+
+/// `teapot sessions resume <name>`.
+#[derive(Debug)]
+pub struct SessionsResume;
+
+impl Command for SessionsResume {
+    type Args = SessionsResumeArgs;
+    type Output = SessionResumed;
+    const SPEC: CommandSpec = CommandSpec::new(
+        "sessions.resume",
+        "Make a paused session active again",
+        "resumed",
+    )
+    .about(
+        "Sets a paused session back to active, so sends as it are no longer refused \
+         (session-paused), and the next logged-out answer is handled as a first one: one \
+         login with its login macro and one retry of a GET or HEAD, then a pause again if \
+         it is still logged out. Use it after dealing with why it was paused (the reason \
+         and evidence flows are in the result and in `sessions show`). It does NOT log in \
+         and does NOT test the session: `sessions capture` logs in again, `sessions check` \
+         tests it. A session that is not paused is left as it is (exit 0). It sends \
+         nothing. --dry-run says what would change. A running engine sees the change at \
+         once. Recorded in the audit log without any value.",
+    )
+    .mutating()
+    .offline()
+    .args(&[ArgHint::positional("name").value_name("NAME")])
+    .examples(&[
+        Example::new(
+            "See why it is paused and what would change",
+            "teapot sessions resume alice --dry-run",
+        ),
+        Example::new("Make it active again", "teapot sessions resume alice"),
+    ])
+    .workflow(&[
+        Example::new("See why it is paused", "teapot sessions show alice"),
+        Example::new("Resume it", "teapot sessions resume alice --json"),
+        Example::new("Test it", "teapot sessions check alice"),
+    ]);
 }
 
 // ---- Reading values from files and standard input ----------------------------------

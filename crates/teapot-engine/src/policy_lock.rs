@@ -420,6 +420,11 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
         "sessions.check",
         "originated traffic: two GETs, each judged by scope and the pass and spending a unit; with --save it writes a session's logged-out rule; changes no pass, scope or policy",
     ),
+    // bn-k64x: sessions resume.
+    (
+        "sessions.resume",
+        "makes a paused session active again; it sends nothing itself, and the pass and scope still decide what may be sent as it",
+    ),
     // bn-yur1: authz compare.
     // bn-1752: macros record|stop|create.
     (

@@ -126,6 +126,10 @@ pub struct StepRun {
     /// step's request (names only; empty when none).
     #[serde(default)]
     pub csrf_refreshed: Vec<String>,
+    /// bn-k64x: what the session sender did about a logged-out answer to
+    /// this step (a login, a retry of a `GET` or `HEAD` step, a pause);
+    /// null when its answer was not logged-out.
+    pub relogin: Option<super::sessions::ReloginUsed>,
 }
 
 /// What `macros run` did, or with `--dry-run` would do.

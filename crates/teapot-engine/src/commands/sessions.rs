@@ -55,10 +55,10 @@ use std::collections::BTreeMap;
 use std::future::{Future, ready};
 
 use teapot_api::commands::sessions::{
-    CookieInfo, CookieValue, DefaultChange, NamedValue, SessionInfo, SessionRemoved, SessionRow,
-    SessionValues, SessionWritten, SessionsCreate, SessionsCreateArgs, SessionsList,
-    SessionsRemove, SessionsRemoveArgs, SessionsSet, SessionsSetArgs, SessionsShow,
-    SessionsShowArgs, SessionsUse, SessionsUseArgs,
+    CookieInfo, CookieValue, DefaultChange, NamedValue, SessionInfo, SessionRemoved,
+    SessionResumed, SessionRow, SessionValues, SessionWritten, SessionsCreate, SessionsCreateArgs,
+    SessionsList, SessionsRemove, SessionsRemoveArgs, SessionsResume, SessionsResumeArgs,
+    SessionsSet, SessionsSetArgs, SessionsShow, SessionsShowArgs, SessionsUse, SessionsUseArgs,
 };
 use teapot_api::registry::{CommandError, Handler, NoArgs, Reply};
 use teapot_core::cookie::CookieRequest;
@@ -113,6 +113,34 @@ pub(crate) trait SessionHost: ProjectCtx {
     /// session changed). A running engine learns of it here.
     fn changed(&self, _session: Option<&SessionName>) {
         // Offline there is no engine holding a copy: nothing to tell.
+    }
+
+    /// bn-k64x: the state of `session` as the sends see it now, when it
+    /// differs from what `project.db` may hold yet (a running engine pauses
+    /// in memory and writes the row behind). `None`: read the row.
+    fn live_state(&self, _session: &SessionName) -> Option<SessionState> {
+        None
+    }
+
+    /// bn-k64x: makes `session` active (`sessions resume`) and, in a
+    /// running engine, makes its login rules forget what they remembered,
+    /// so the next logged-out answer is handled as a first one. Offline:
+    /// the row is written, there is nothing else to tell.
+    ///
+    /// # Errors
+    ///
+    /// The write's, or no such session.
+    fn make_active(&self, session: &SessionName) -> Result<(), CommandError> {
+        let name = session.clone();
+        self.write(move |conn| {
+            let mut stored = store::load(conn, &name)?
+                .ok_or_else(|| SessionStoreError::NotFound(name.to_string()))?;
+            stored.state = SessionState::Active;
+            store::save(conn, &stored)
+        })?
+        .map_err(|e| store_error(&e))?;
+        self.changed(Some(session));
+        Ok(())
     }
 
     /// Puts what a recorded macro needs into session `fill.name` (bn-1752):
@@ -223,6 +251,33 @@ impl SessionHost for EngineCtx {
                 tracing::error!(error = %e, "sessions: no thread to take up a session change; a restart picks it up");
             }
         }
+    }
+
+    fn live_state(&self, session: &SessionName) -> Option<SessionState> {
+        self.sessions.sessions().with(session, |s| s.state.clone())
+    }
+
+    /// In memory, so the pause the engine has not written yet cannot come
+    /// back after it; the registry writes the row behind, in order.
+    fn make_active(&self, session: &SessionName) -> Result<(), CommandError> {
+        let changed = self
+            .sessions
+            .sessions()
+            .update(session, |s| s.state = SessionState::Active);
+        if changed.is_none() {
+            // Not in memory: the row, and the engine rereads it.
+            let name = session.clone();
+            self.write(move |conn| {
+                let mut stored = store::load(conn, &name)?
+                    .ok_or_else(|| SessionStoreError::NotFound(name.to_string()))?;
+                stored.state = SessionState::Active;
+                store::save(conn, &stored)
+            })?
+            .map_err(|e| store_error(&e))?;
+            self.changed(Some(session));
+        }
+        self.sessions.resumed(session);
+        Ok(())
     }
 
     fn write<R: Send + 'static>(
@@ -645,6 +700,24 @@ fn list(ctx: &impl ProjectCtx) -> Result<Reply<Vec<SessionRow>>, CommandError> {
     Ok(Reply::new(rows).next(next))
 }
 
+/// bn-k64x: the way back from a pause, after the person has dealt with the
+/// reason: resume it, or log in again.
+fn paused_advice<T>(reply: Reply<T>, name: &SessionName) -> Reply<T> {
+    reply
+        .advise(
+            teapot_api::registry::Advice::new(
+                teapot_api::registry::AdviceLevel::Warn,
+                "session-paused",
+                format!(
+                    "session {name} is paused: its sends are refused; resume it once the reason is dealt with, or log in again"
+                ),
+            )
+            .with_command(format!("teapot sessions resume {name}")),
+        )
+        .next(format!("teapot sessions resume {name}"))
+        .next(format!("teapot sessions capture {name} --wait --replace"))
+}
+
 fn show(
     ctx: &impl ProjectCtx,
     args: &SessionsShowArgs,
@@ -726,7 +799,11 @@ fn show(
         last_used_at: session.last_used_at.map(time_text),
         values,
     };
+    let paused = matches!(session.state, SessionState::Paused { .. });
     let mut reply = Reply::new(info);
+    if paused {
+        reply = paused_advice(reply, &name);
+    }
     if args.values {
         reply = reply.advise(teapot_api::registry::Advice::new(
             teapot_api::registry::AdviceLevel::Warn,
@@ -734,7 +811,10 @@ fn show(
             "this output holds credential values: keep it out of reports, tickets and chats",
         ));
     }
-    Ok(reply.next("teapot sessions list"))
+    if !paused {
+        reply = reply.next("teapot sessions list");
+    }
+    Ok(reply)
 }
 
 // ---- set ------------------------------------------------------------------------------
@@ -944,6 +1024,52 @@ fn remove(
     Ok(Reply::new(result).next("teapot sessions list"))
 }
 
+// ---- resume (bn-k64x) -----------------------------------------------------------------
+
+fn resume(
+    ctx: &impl SessionHost,
+    args: &SessionsResumeArgs,
+) -> Result<Reply<SessionResumed>, CommandError> {
+    let name = session_name(&args.name)?;
+    let sessions = declared(&load_config(ctx)?)?;
+    let conn = reader(ctx)?;
+    let session = load_session(&conn, &name, &sessions)?;
+    drop(conn);
+    let state = ctx.live_state(&name).unwrap_or(session.state);
+    let (was_paused, reason, evidence) = match &state {
+        SessionState::Active => (false, None, Vec::new()),
+        SessionState::Paused { reason, evidence } => (
+            true,
+            Some(reason.clone()),
+            evidence.iter().map(|f| f.0).collect(),
+        ),
+    };
+    let mut result = SessionResumed {
+        name: name.to_string(),
+        dry_run: args.dry_run,
+        was_paused,
+        resumed: false,
+        reason,
+        evidence,
+    };
+    if was_paused && !args.dry_run {
+        ctx.make_active(&name)?;
+        result.resumed = true;
+    }
+    let text = result.text();
+    let mut reply = Reply::new(result).advise(teapot_api::registry::Advice::new(
+        teapot_api::registry::AdviceLevel::Info,
+        if was_paused { "resumed" } else { "not-paused" },
+        text,
+    ));
+    reply = if was_paused && args.dry_run {
+        reply.next(format!("teapot sessions resume {name}"))
+    } else {
+        reply.next(format!("teapot sessions check {name}"))
+    };
+    Ok(reply)
+}
+
 // ---- Handlers ---------------------------------------------------------------------------
 
 macro_rules! session_handlers {
@@ -994,6 +1120,15 @@ macro_rules! session_handlers {
                 args: SessionsRemoveArgs,
             ) -> impl Future<Output = Result<Reply<SessionRemoved>, CommandError>> + Send {
                 ready(remove(ctx, &args))
+            }
+        }
+        // bn-k64x: sessions resume.
+        impl Handler<$ctx> for SessionsResume {
+            fn run(
+                ctx: &$ctx,
+                args: SessionsResumeArgs,
+            ) -> impl Future<Output = Result<Reply<SessionResumed>, CommandError>> + Send {
+                ready(resume(ctx, &args))
             }
         }
     };

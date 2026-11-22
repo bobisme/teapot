@@ -678,6 +678,228 @@ url = "http://TB/hello"
     assert_eq!(find(&result, "units"), Some(&Value::from(1)), "{result:#}");
 }
 
+/// bn-k64x: every flow of the project's store, with its tags.
+fn flow_rows(world: &World) -> Vec<(i64, String, Vec<String>)> {
+    let conn = teapot_store::open::open_read(&ProjectDir::new(world.project())).expect("store");
+    let rows: Vec<(i64, String)> = conn
+        .prepare("SELECT id, COALESCE(path, '') FROM flows ORDER BY id")
+        .expect("prepare")
+        .query_map((), |r| Ok((r.get(0)?, r.get(1)?)))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows");
+    rows.into_iter()
+        .map(|(id, path)| {
+            let tags: Vec<String> = conn
+                .prepare("SELECT tag FROM flow_tags WHERE flow_id = ?1 ORDER BY tag")
+                .expect("prepare")
+                .query_map([id], |r| r.get(0))
+                .expect("query")
+                .collect::<Result<_, _>>()
+                .expect("tags");
+            (id, path, tags)
+        })
+        .collect()
+}
+
+#[test]
+fn act_then_drop_replayed_as_a_session_is_sent_once_and_never_again() {
+    // bn-k64x: `flows replay` of a GET that acts and drops, as alice (the
+    // retry rules apply to it): the peer counts one, the flow is tagged
+    // outcome-unknown, and no second flow is made. This is the only test
+    // here that counts `act_drop_get`.
+    let world = World::new(&[]);
+    let url = format!("{}/app/api/act-drop", world.tb_origin());
+    let before = state::counter("act_drop_get");
+    let (exit, sent) = world.json(&["requests", "send", "GET", &url, "--session", "none"]);
+    assert_eq!(exit, 2, "{sent:#}");
+    assert_eq!(state::counter("act_drop_get"), before + 1);
+    let first = flow_rows(&world);
+    assert_eq!(first.len(), 1, "{first:?}");
+    let id = first[0].0.to_string();
+    let (exit, replayed) = world.json(&["flows", "replay", &id, "--session", "alice"]);
+    assert_eq!(exit, 2, "{replayed:#}");
+    assert_eq!(
+        replayed["error"]["reason"], "outcome-unknown",
+        "{replayed:#}"
+    );
+    // At the peer: once more, not twice.
+    assert_eq!(state::counter("act_drop_get"), before + 2);
+    let rows = flow_rows(&world);
+    assert_eq!(rows.len(), 2, "one new flow, no second: {rows:?}");
+    assert!(rows[1].2.iter().any(|t| t == "outcome-unknown"), "{rows:?}");
+    assert!(
+        !rows[1].2.iter().any(|t| t.starts_with("retry:")),
+        "{rows:?}"
+    );
+}
+
+/// bn-k64x: a login macro that does not log in: alice's `token` secret
+/// ([`SECRET_MARK`]) as the password.
+const BAD_LOGIN: &str = r#"format = 1
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "http://TB/app/login"
+
+[[steps.extract]]
+name = "login_csrf"
+from = "css_selector"
+expr = "input[name=csrf_token]"
+
+[[steps]]
+state_changing = true
+
+[steps.request]
+method = "POST"
+url = "http://TB/app/login"
+headers = [
+    ["Content-Type", "application/x-www-form-urlencoded"],
+]
+body = { text = "username=alice&password={{secret:alice.token}}&csrf_token={{login_csrf}}&next=/app/account" }
+"#;
+
+#[test]
+fn a_paused_session_resumes_and_its_next_logged_out_answer_gets_one_login_and_one_retry() {
+    // bn-k64x: `sessions resume`. Only this test counts `login_failed`.
+    let world = World::new(&[]);
+    world.macro_file("login-bad", BAD_LOGIN);
+    let (exit, set) = world.json(&[
+        "sessions",
+        "set",
+        "alice",
+        "--login",
+        "login-bad",
+        "--logged-out",
+        "status:401",
+    ]);
+    assert_eq!(exit, 0, "{set:#}");
+    let me = format!("{}/app/api/me", world.tb_origin());
+    let send = || world.json(&["requests", "send", "GET", &me, "--session", "alice"]);
+    let mut printed: Vec<String> = Vec::new();
+
+    // Logged out, one login that does not log in, one retry: paused.
+    let failed = state::counter("login_failed");
+    let (exit, first) = send();
+    printed.push(first.to_string());
+    assert_eq!(exit, 0, "{first:#}");
+    let relogin = find(&first, "relogin").expect("relogin");
+    assert_eq!(relogin["retried"], true, "{first:#}");
+    assert_eq!(relogin["paused"], true, "{first:#}");
+    assert_eq!(state::counter("login_failed"), failed + 1);
+
+    // Refused, with the resume as the fix.
+    let (exit, refused) = send();
+    printed.push(refused.to_string());
+    assert_eq!(exit, 4, "{refused:#}");
+    assert_eq!(refused["error"]["reason"], "session-paused", "{refused:#}");
+    assert!(
+        refused["error"]["fix"]
+            .as_str()
+            .is_some_and(|f| f.starts_with("teapot sessions resume alice")),
+        "{refused:#}"
+    );
+
+    // A dry run changes nothing.
+    let (exit, dry) = world.checked(&["sessions", "resume", "alice", "--dry-run"]);
+    printed.push(dry.to_string());
+    assert_eq!(exit, 0, "{dry:#}");
+    // The result is under the envelope's `resumed` key.
+    assert_eq!(dry["resumed"]["was_paused"], true, "{dry:#}");
+    assert_eq!(dry["resumed"]["resumed"], false, "{dry:#}");
+    let (exit, still) = send();
+    assert_eq!(exit, 4, "{still:#}");
+
+    // Resumed: the reason and the evidence flows, and `sessions check` next.
+    let (exit, resumed) = world.checked(&["sessions", "resume", "alice"]);
+    printed.push(resumed.to_string());
+    assert_eq!(exit, 0, "{resumed:#}");
+    let result = &resumed["resumed"];
+    assert_eq!(result["was_paused"], true, "{resumed:#}");
+    assert_eq!(result["resumed"], true, "{resumed:#}");
+    assert!(
+        result["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("logged out again")),
+        "{resumed:#}"
+    );
+    assert!(
+        result["evidence"]
+            .as_array()
+            .is_some_and(|e| !e.is_empty() && e.iter().all(Value::is_u64)),
+        "{resumed:#}"
+    );
+    assert!(
+        resumed.to_string().contains("teapot sessions check alice"),
+        "{resumed:#}"
+    );
+
+    // Not refused any more: it reaches the peer, and the logged-out answer
+    // is a first one again: one login, one retry, then paused again.
+    let before = state::counter("login_failed");
+    let (exit, again) = send();
+    printed.push(again.to_string());
+    assert_eq!(exit, 0, "{again:#}");
+    let relogin = find(&again, "relogin").expect("relogin");
+    assert_eq!(relogin["ran"], true, "{again:#}");
+    assert_eq!(relogin["retried"], true, "{again:#}");
+    assert_eq!(relogin["paused"], true, "{again:#}");
+    assert_eq!(state::counter("login_failed"), before + 1, "one login");
+
+    // Not paused: says so, changes nothing; unknown: no-such-session.
+    let (exit, _) = world.checked(&["sessions", "resume", "alice"]);
+    assert_eq!(exit, 0);
+    let (exit, active) = world.checked(&["sessions", "resume", "alice"]);
+    printed.push(active.to_string());
+    assert_eq!(exit, 0, "{active:#}");
+    assert_eq!(active["resumed"]["was_paused"], false, "{active:#}");
+    assert_eq!(active["resumed"]["resumed"], false, "{active:#}");
+    assert!(active.to_string().contains("not paused"), "{active:#}");
+    let (exit, unknown) = world.checked(&["sessions", "resume", "nobody"]);
+    assert_eq!(exit, 1, "{unknown:#}");
+    assert_eq!(unknown["error"]["reason"], "no-such-session", "{unknown:#}");
+    let out = world.run(&["sessions", "resume", "alice"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(stdout(&out).contains("not paused"), "{}", stdout(&out));
+    printed.push(stdout(&out));
+    assert_no_session_values(&world, printed);
+}
+
+/// bn-k64x: no secret, password or cookie value in `printed` or in the
+/// audit rows of `sessions resume`.
+fn assert_no_session_values(world: &World, mut printed: Vec<String>) {
+    let rows = world.audited("sessions.resume", 3);
+    assert!(
+        rows.iter()
+            .filter(|e| e.command == "sessions.resume")
+            .count()
+            >= 3,
+        "{rows:?}"
+    );
+    printed.extend(rows.iter().map(|e| format!("{e:?}")));
+    let (_, values) = world.json(&["sessions", "show", "alice", "--values", "--yes"]);
+    let cookies: Vec<String> = values["values"]["cookies"]
+        .as_array()
+        .or_else(|| find(&values, "cookies").and_then(Value::as_array))
+        .map_or_default(|c| {
+            c.iter()
+                .filter_map(|c| c["value"].as_str().map(str::to_owned))
+                .collect()
+        });
+    // The failed login sets no cookie, so the jar may be empty; the
+    // password marker went out in each login's POST (not vacuous).
+    for text in &printed {
+        assert!(!text.contains(SECRET_MARK), "{text}");
+        assert!(!text.contains("alice-pass-1"), "{text}");
+        for cookie in cookies.iter().filter(|c| c.len() >= 8) {
+            assert!(!text.contains(cookie.as_str()), "{text}");
+        }
+    }
+}
+
 #[test]
 fn a_missing_extraction_names_the_step_and_the_rule() {
     let world = World::new(&[]);

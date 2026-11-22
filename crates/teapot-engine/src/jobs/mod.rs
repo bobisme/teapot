@@ -705,6 +705,7 @@ impl Jobs {
             job: JobRef {
                 jobs: self.clone(),
                 shared,
+                nested: false,
             },
             life: Some(life),
         })
@@ -1020,9 +1021,30 @@ impl RequestTarget {
 pub struct JobRef {
     jobs: Jobs,
     shared: Arc<Shared>,
+    /// bn-k64x: admits without a turn of the per-host limiter
+    /// ([`JobRef::nested`]).
+    nested: bool,
 }
 
 impl JobRef {
+    /// bn-k64x: the same job, for requests made INSIDE one of its admitted
+    /// requests while that request's admission is still held: a session's
+    /// re-login and its one retry, a job's one retry of an unknown-outcome
+    /// `GET` (`crate::sessions::sender`). Its [`JobRef::admit`] checks the
+    /// same things (the job not ended, the host not stopped, the budgets,
+    /// the stop, the window) and counts the same way, but takes no turn of
+    /// the per-host limiter: the caller already holds the host's slot, and
+    /// waiting for a second one while every slot is held by senders that
+    /// wait on this one would never end.
+    #[must_use]
+    pub fn nested(&self) -> Self {
+        Self {
+            jobs: self.jobs.clone(),
+            shared: Arc::clone(&self.shared),
+            nested: true,
+        }
+    }
+
     /// The job's id: on its row, its flows (`flows.job`) and its work.
     #[must_use]
     pub fn id(&self) -> JobId {
@@ -1110,6 +1132,10 @@ impl JobRef {
             .into());
         }
         let mut admission = self.admit_now(label)?;
+        // bn-k64x: inside a held admission, no second turn (`nested`).
+        if self.nested {
+            return Ok(admission);
+        }
         let turn = self
             .jobs
             .inner

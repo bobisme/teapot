@@ -1,0 +1,52 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Make a paused session active again
+
+Usage: teapot sessions resume [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  The session name.
+
+Options:
+  -h, --help  Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Sets a paused session back to active, so sends as it are no longer refused (session-paused), and the next logged-out answer is handled as a first one: one login with its login macro and one retry of a GET or HEAD, then a pause again if it is still logged out. Use it after dealing with why it was paused (the reason and evidence flows are in the result and in `sessions show`). It does NOT log in and does NOT test the session: `sessions capture` logs in again, `sessions check` tests it. A session that is not paused is left as it is (exit 0). It sends nothing. --dry-run says what would change. A running engine sees the change at once. Recorded in the audit log without any value.
+
+Examples:
+  # See why it is paused and what would change
+  teapot sessions resume alice --dry-run
+
+  # Make it active again
+  teapot sessions resume alice
+
+Agent workflow:
+  # See why it is paused
+  teapot sessions show alice
+
+  # Resume it
+  teapot sessions resume alice --json
+
+  # Test it
+  teapot sessions check alice
+
+Changes state; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

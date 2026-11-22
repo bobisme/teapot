@@ -617,7 +617,8 @@ pub async fn check<R: Resolve + 'static, D: Dial>(
         send.tags.clone_from(&probe.tags);
         send.keep_answer = true;
         send.follow = 0;
-        SessionRequest::new(send, Some(who))
+        // bn-k64x: a probe reports the state; it never logs in or pauses.
+        SessionRequest::new(send, Some(who)).with_options(super::SendOptions::default().probe())
     };
     // Both admitted before either is written: a refusal spends nothing
     // (a dropped prepared send gives its unit back). Each step is boxed, so

@@ -706,6 +706,7 @@ fn dry_run(
         session: chosen.used.clone(),
         withheld: None,
         csrf: None,
+        relogin: None,
     });
     let reply = default_replaces_cookie(reply, request_has_cookie(&built.message), &chosen.used);
     let reply = resolved_advice(reply, sel, id);
@@ -782,6 +783,57 @@ fn send_advice(
     }
 }
 
+/// What a send through the session sender gave the replay.
+type SentParts = (
+    Batch,
+    Option<crate::sessions::Withheld>,
+    crate::sessions::CsrfReport,
+    Option<teapot_api::commands::sessions::ReloginUsed>,
+);
+
+/// The send (`--times N` or one), through `ctx.sessions`. bn-k64x: with
+/// `relogin`, what the sender did about a logged-out answer.
+async fn send_through(
+    ctx: &EngineCtx,
+    cx: &Cx,
+    request: crate::sessions::SessionRequest,
+    times: u32,
+) -> Result<SentParts, CommandError> {
+    if times > 1 {
+        ctx.sessions
+            .send_times(cx, request, times)
+            .await
+            .map(|sent| (sent.batch, sent.withheld, sent.csrf, sent.relogin))
+    } else {
+        ctx.sessions.send(cx, request).await.map(|sent| {
+            (
+                Batch {
+                    sent: vec![sent.replayed],
+                    ended_by: None,
+                },
+                sent.withheld,
+                sent.csrf,
+                sent.relogin,
+            )
+        })
+    }
+    .map_err(|e| CommandError::from(&e))
+}
+
+/// bn-k64x: the relogin line and its advice (`crate::sessions::sender`).
+fn relogin_advice(mut reply: Reply<FlowReplayed>, used: &SessionUsed) -> Reply<FlowReplayed> {
+    let Some(relogin) = reply.value.relogin.clone() else {
+        return reply;
+    };
+    let _ = writeln!(reply.value.text, "{}", relogin.line());
+    if let Some(name) = &used.name {
+        for advice in crate::sessions::sender::advice(&relogin, name) {
+            reply = reply.advise(advice);
+        }
+    }
+    reply
+}
+
 async fn replay(
     ctx: &EngineCtx,
     args: FlowsReplayArgs,
@@ -816,24 +868,7 @@ async fn replay(
     // bn-wef0: through `SessionSend`; a raw replay goes as written.
     let had_cookie = request_has_cookie(&send.message);
     let request = crate::sessions::SessionRequest::new(send, chosen.reference.clone());
-    let (batch, withheld, csrf) = if args.times > 1 {
-        ctx.sessions
-            .send_times(&cx, request, args.times)
-            .await
-            .map(|sent| (sent.batch, sent.withheld, sent.csrf))
-    } else {
-        ctx.sessions.send(&cx, request).await.map(|sent| {
-            (
-                Batch {
-                    sent: vec![sent.replayed],
-                    ended_by: None,
-                },
-                sent.withheld,
-                sent.csrf,
-            )
-        })
-    }
-    .map_err(|e| CommandError::from(&e))?;
+    let (batch, withheld, csrf, relogin) = send_through(ctx, &cx, request, args.times).await?;
     let withheld = withheld.map(withheld_headers);
     let csrf = csrf_used(&csrf);
 
@@ -875,6 +910,7 @@ async fn replay(
         session: chosen.used.clone(),
         withheld: withheld.clone(),
         csrf,
+        relogin,
         dry_run: false,
         destination: destination.clone(),
         notes: built.notes,
@@ -887,6 +923,7 @@ async fn replay(
     if let Some(w) = &withheld {
         reply = reply.advise(withheld_advice(&chosen.used, w, &destination));
     }
+    let reply = relogin_advice(reply, &chosen.used);
     let reply = challenge_advice(ctx, &batch, resolved_advice(reply, sel, id));
     Ok(send_advice(reply, ended_by, id))
 }

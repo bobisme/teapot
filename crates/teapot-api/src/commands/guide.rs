@@ -614,6 +614,11 @@ pub const TOPICS: &[Topic] = &[
                 "Check it is still logged in; with no rule, a logged-out rule is proposed (2 units)",
                 "teapot sessions check alice --url https://app.example.test/app/account --dry-run",
             ),
+            // bn-k64x: sessions resume.
+            step(
+                "A session logged out again straight after its login is paused: once the reason is dealt with, make it active again (it does not log in or test it)",
+                "teapot sessions resume alice --dry-run",
+            ),
             // bn-2ife: --session on flows replay and requests send.
             step(
                 "Send a new request as a session (agents: always pass --session, so the result does not depend on the project default); the result names the session and any header its origins kept off",

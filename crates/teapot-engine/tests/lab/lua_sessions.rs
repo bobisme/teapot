@@ -625,6 +625,63 @@ fn check_answers_for_a_known_session_and_raises_session_unknown_for_the_rest() {
     engine.stop();
 }
 
+/// bn-k64x: the flows tagged `tag`, with their job (rows go through the
+/// store writer; waits until there are at least `n`, a hang guard of about
+/// 60 s).
+fn tagged_flows(engine: &Running, tag: &str, n: usize) -> Vec<(i64, Option<i64>)> {
+    for _ in 0..600 {
+        let conn = open_read(&ProjectDir::new(engine.root.join("p"))).expect("reader");
+        let rows: Vec<(i64, Option<i64>)> = conn
+            .prepare(
+                "SELECT f.id, f.job FROM flows f JOIN flow_tags t ON t.flow_id = f.id \
+                 WHERE t.tag = ?1 ORDER BY f.id",
+            )
+            .expect("prepare")
+            .query_map([tag], |r| Ok((r.get(0)?, r.get(1)?)))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows");
+        if rows.len() >= n {
+            return rows;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("fewer than {n} flows tagged {tag}");
+}
+
+#[test]
+fn a_scripts_check_probes_carry_its_job_and_script_tag() {
+    // bn-k64x: the two probes of `t.sessions.check` are the script's
+    // sends: the job of its command and the `script:<name>` tag.
+    let _turn = crate::testbed_spa::turn();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let peer = Testbed::start().expect("testbed");
+    let at = peer.http_addr();
+    let engine = Running::start(tmp.path(), false);
+    engine.ok("scope.add", &json!({"target": "127.0.0.1"}));
+    let sid = testbed_login(at);
+    engine.ok(
+        "sessions.create",
+        &json!({"name": "live", "domain": ["127.0.0.1"], "cookie": [format!("sid={sid}")]}),
+    );
+    let page = engine.send(at, "/app/account", Some("live"));
+    assert_eq!(page["status"], 200, "{page}");
+    let before = tagged_flows(&engine, "script:sesslab", 1);
+    let live = engine.ok("sesslab.check", &json!({"name": "live"}));
+    assert_eq!(live["ok"], true, "{live}");
+    let after = tagged_flows(&engine, "script:sesslab", before.len() + 2);
+    let probes: Vec<_> = after.iter().filter(|r| !before.contains(r)).collect();
+    assert_eq!(probes.len(), 2, "as the session and as anon: {after:?}");
+    let job = probes[0].1.expect("the probe is in the script's job");
+    assert!(probes.iter().all(|p| p.1 == Some(job)), "{probes:?}");
+    // The script's send before ran in its own command's job, not this one.
+    assert!(
+        before.iter().all(|b| b.1.is_some() && b.1 != Some(job)),
+        "{before:?}"
+    );
+    engine.stop();
+}
+
 #[test]
 fn a_sessions_values_appear_in_no_scripts_output_no_log_line_and_no_audit_row() {
     let tmp = tempfile::tempdir().expect("tempdir");
