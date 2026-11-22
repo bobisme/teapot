@@ -123,8 +123,12 @@ pub struct Lua {
     // M5 (notes/m5-layout.md): one field per bone, under its own slot.
     // bn-hga0: the passive calls' queue into the check state.
 
-    // bn-gmw9: health per check id and lead rule id lives in `health.rs`
-    // (no field here unless the bone needs one).
+    // bn-gmw9: health per check id and lead rule id (`health.rs`); the
+    // passive runner is given it (`Passive::attach_health`) so it asks it
+    // before each passive call and quarantines a check failing in a row.
+    /// Check and lead-rule quarantine (bn-gmw9), shared with the passive
+    /// runner through `attach_health`.
+    check_health: Arc<health::CheckHealth>,
 }
 
 impl Lua {
@@ -139,6 +143,10 @@ impl Lua {
         // bn-30oe: the health record; `t.log` lines are counted in it.
         let health = Arc::new(health::Health::new(config.disable_after));
         access.count_lines_in(Arc::clone(&health));
+        // bn-gmw9: check and lead-rule health, the same threshold as the
+        // hooks' (`[lua] disable-after-failures`); the passive runner attaches
+        // it in `engine.rs`.
+        let check_health = Arc::new(health::CheckHealth::new(config.disable_after));
         // bn-2f2m: the re-match count, shared with every hook state.
         let rematched: Arc<std::sync::atomic::AtomicU64> = Arc::default();
         // bn-2zkj: start the hook thread.
@@ -206,6 +214,8 @@ impl Lua {
             challenge_signatures: std::sync::OnceLock::new(),
             // bn-1vwh.
             session_value_reads: std::sync::atomic::AtomicU64::new(0),
+            // bn-gmw9: check and lead-rule health (M5).
+            check_health,
         };
         // bn-240q: watch both states from now on.
         lua.watch_states();

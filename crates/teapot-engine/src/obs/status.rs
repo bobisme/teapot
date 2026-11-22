@@ -102,7 +102,14 @@ pub struct HealthSnapshot {
     // M5 (notes/m5-layout.md): one field per bone, under its own slot (and its
     // `None` in `new`). A new field changes the `proxy status` schema
     // snapshot: regenerate it.
-    // bn-gmw9: the disabled checks and lead rules, with the reason.
+    // bn-gmw9: the quarantined checks and lead rules, with the reason.
+    /// Check and lead-rule health (bn-gmw9).
+    ///
+    /// The quarantine threshold and the checks (and lead rules) a passive
+    /// call has run for, those failing too often in a row marked
+    /// `quarantined` with the reason; set by the engine, `None` until a
+    /// passive call has run, and in a bare snapshot.
+    pub checks: Option<crate::lua::health::CheckHealthReport>,
 
     // bn-89xq: the findings count by severity (the TUI header).
     /// Open findings by severity (bn-89xq); set by the engine, `None` in a
@@ -408,7 +415,7 @@ impl HealthSnapshot {
             macro_recording: None,
             // M5 (notes/m5-layout.md), as in the struct.
             // bn-gmw9.
-
+            checks: None,
             // bn-89xq.
             findings: None,
         }

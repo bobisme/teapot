@@ -12,7 +12,8 @@
 use std::future::{Future, ready};
 
 use teapot_api::commands::checks::{
-    CheckDetail, CheckOrigin, CheckRow, ChecksList, ChecksListArgs, ChecksShow, ChecksShowArgs,
+    CheckDetail, CheckHealthView, CheckOrigin, CheckRow, ChecksList, ChecksListArgs, ChecksShow,
+    ChecksShowArgs, state as api_state,
 };
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply};
 use teapot_core::dirs::Env;
@@ -24,6 +25,7 @@ use super::Offline;
 use super::projects::located;
 use crate::checks::{Entry, Place, Registry, State, Unloaded, builtins, bundled_catalogue};
 use crate::engine::EngineCtx;
+use crate::lua::health::{CheckHealth, CheckHealthRow, QUARANTINED};
 use crate::lua::loader::ScriptDirs;
 use crate::lua::trust::{Verdict, open_nonblocking};
 
@@ -93,6 +95,9 @@ fn row(entry: &Entry) -> CheckRow {
         line: c.line,
         replaced_by: replaced_by(entry),
         replaces: entry.replaces.iter().map(origin_of).collect(),
+        // bn-gmw9: filled by the engine handlers from `CheckHealth`
+        // ([`overlay_health`]); offline there is no health.
+        health: None,
     }
 }
 
@@ -277,6 +282,8 @@ pub fn show_reply(registry: &Registry, id: &str) -> Result<Reply<CheckDetail>, C
         methods: c.methods.clone(),
         points: c.points.iter().map(|p| p.as_str().to_owned()).collect(),
         timing: c.timing,
+        // bn-gmw9: filled by the engine handler from `CheckHealth`.
+        health: None,
         others: all.map(row).collect(),
     };
     Ok(registry_advice(Reply::new(detail), registry))
@@ -309,6 +316,59 @@ fn engine_registry(ctx: &EngineCtx) -> std::sync::Arc<Registry> {
     ctx.checks.registry(&ctx.lua.scripts())
 }
 
+// ---- Health overlay (bn-gmw9) --------------------------------------------------
+
+/// The wire view of one id's health.
+fn health_view(hr: &CheckHealthRow) -> CheckHealthView {
+    CheckHealthView {
+        state: hr.state.clone(),
+        calls: hr.calls,
+        failures: hr.failures,
+        consecutive_failures: hr.consecutive_failures,
+        quarantines: hr.quarantines,
+        last_failure: hr.last_failure.clone(),
+    }
+}
+
+/// bn-gmw9: puts the check/lead-rule health onto one row the engine built.
+/// Only the registration that runs (`enabled`) carries health, since only it
+/// is called; a quarantined one shows state `disabled` with the quarantine
+/// reason, like any other disabled check.
+fn overlay_row(row: &mut CheckRow, health: &CheckHealth) {
+    if row.state != api_state::ENABLED {
+        return;
+    }
+    let Some(hr) = health.row(&row.id) else {
+        return;
+    };
+    if hr.state == QUARANTINED {
+        api_state::DISABLED.clone_into(&mut row.state);
+        row.reason.clone_from(&hr.reason);
+    }
+    row.health = Some(health_view(&hr));
+}
+
+/// bn-gmw9: overlays health onto every row of a `checks list` answer.
+fn overlay_list(rows: &mut [CheckRow], health: &CheckHealth) {
+    for row in rows {
+        overlay_row(row, health);
+    }
+}
+
+/// bn-gmw9: overlays health onto a `checks show` detail and its other rows.
+fn overlay_detail(detail: &mut CheckDetail, health: &CheckHealth) {
+    if detail.state == api_state::ENABLED
+        && let Some(hr) = health.row(&detail.id)
+    {
+        if hr.state == QUARANTINED {
+            api_state::DISABLED.clone_into(&mut detail.state);
+            detail.reason.clone_from(&hr.reason);
+        }
+        detail.health = Some(health_view(&hr));
+    }
+    overlay_list(&mut detail.others, health);
+}
+
 impl Handler<Offline> for ChecksList {
     fn run(
         ctx: &Offline,
@@ -323,7 +383,11 @@ impl Handler<EngineCtx> for ChecksList {
         ctx: &EngineCtx,
         args: ChecksListArgs,
     ) -> impl Future<Output = Result<Reply<Vec<CheckRow>>, CommandError>> + Send {
-        ready(list_reply(&engine_registry(ctx), &args))
+        // bn-gmw9: overlay the check/lead-rule health onto the rows.
+        ready(list_reply(&engine_registry(ctx), &args).map(|mut reply| {
+            overlay_list(&mut reply.value, ctx.lua.check_health());
+            reply
+        }))
     }
 }
 
@@ -341,6 +405,12 @@ impl Handler<EngineCtx> for ChecksShow {
         ctx: &EngineCtx,
         args: ChecksShowArgs,
     ) -> impl Future<Output = Result<Reply<CheckDetail>, CommandError>> + Send {
-        ready(show_reply(&engine_registry(ctx), &args.id))
+        // bn-gmw9: overlay the check/lead-rule health onto the detail.
+        ready(
+            show_reply(&engine_registry(ctx), &args.id).map(|mut reply| {
+                overlay_detail(&mut reply.value, ctx.lua.check_health());
+                reply
+            }),
+        )
     }
 }

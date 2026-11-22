@@ -45,8 +45,34 @@ pub mod state {
     pub const CONFLICT: &str = "conflict";
     /// No engine is running, so nothing is loaded (offline).
     pub const NOT_LOADED: &str = "not-loaded";
-    /// Its runs failed too often in a row (bn-gmw9); `reason` says why.
+    /// Its runs failed too often in a row (bn-gmw9); `reason` says why, and
+    /// `health` carries the counters. A quarantined check shows this state.
     pub const DISABLED: &str = "disabled";
+}
+
+/// The passive-call health of a running check or lead rule (bn-gmw9).
+///
+/// How its passive calls have gone and whether the quarantine has stopped
+/// it. Present on a `checks list`/`checks show` row once a passive call has
+/// run for the check that runs this id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CheckHealthView {
+    /// `running`, or `quarantined` (failed too often in a row; its row's
+    /// `state` is then `disabled` and `reason` says why).
+    pub state: String,
+    /// Passive calls the runner made for it (one per flow it applied to).
+    pub calls: u64,
+    /// Calls that failed: a runtime error, a bad result, or a budget limit
+    /// (an instruction or time limit), all counted the same.
+    pub failures: u64,
+    /// Failures in a row up to the last call.
+    pub consecutive_failures: u64,
+    /// Times it has been quarantined since the last `scripts reload`.
+    pub quarantines: u64,
+    /// The reason word of the last failure (`error`, `timeout`,
+    /// `instruction-limit`, `not-in-passive`, `bad-result`, ...); never a
+    /// message.
+    pub last_failure: Option<String>,
 }
 
 /// Where a registration of a check is: place, script, file and line.
@@ -99,6 +125,13 @@ pub struct CheckRow {
     /// replaced (empty when none).
     #[serde(default)]
     pub replaces: Vec<CheckOrigin>,
+    /// Its passive-call health (bn-gmw9).
+    ///
+    /// Present once a passive call has run for the check that runs this id; a
+    /// quarantined check's `state` is `disabled` and `reason` says why.
+    /// Absent for a check with no call and with no engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<CheckHealthView>,
 }
 
 /// Arguments of `teapot checks list`.
@@ -215,6 +248,13 @@ pub struct CheckDetail {
     pub points: Vec<String>,
     /// An active check that uses `ctx:timing`.
     pub timing: bool,
+    /// Its passive-call health (bn-gmw9).
+    ///
+    /// Present once a passive call has run for it; a quarantined check's
+    /// `state` is `disabled` and `reason` says why. Absent for a check with
+    /// no call and with no engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<CheckHealthView>,
     /// The other registrations of this id (replaced, or replacing it).
     pub others: Vec<CheckRow>,
 }

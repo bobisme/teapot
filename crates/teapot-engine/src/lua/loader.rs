@@ -576,6 +576,10 @@ impl super::Lua {
         let names = set.running.iter().map(|id| id.name.as_str());
         if keep_previous {
             self.health.reset(set.generation, names);
+            // bn-gmw9: a person's reload lifts every check/lead-rule
+            // quarantine and zeroes its counters; a replacement (bn-240q)
+            // keeps them, as it keeps the hook records.
+            self.check_health.reset();
         } else {
             self.health.replace(set.generation, names);
         }

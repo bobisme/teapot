@@ -598,7 +598,10 @@ impl EngineCtx {
         // bn-hga0: `pending.passive_backlog`.
         health.pending.passive_backlog = self.passive.backlog();
 
-        // bn-gmw9: the disabled checks and lead rules (`Health::disabled`).
+        // bn-gmw9: the quarantined checks and lead rules (`CheckHealth`):
+        // those whose passive calls failed too often in a row, with the
+        // reason; `None` until a passive call has run.
+        health.checks = self.lua.check_health().report();
 
         // bn-89xq: the findings count by severity, for the TUI header.
         health.findings = Some(self.findings.counts());
@@ -1353,6 +1356,12 @@ pub fn run(
             tracing::error!(error = %e, "the scripts did not load");
         }
     }
+    // bn-gmw9: give the passive runner the check/lead-rule health, so it
+    // asks it before each call and a check failing on every flow is
+    // quarantined (skipped) instead of running forever.
+    engine_ctx
+        .passive
+        .attach_health(engine_ctx.lua.check_health().clone());
     // bn-hga0: the passive follower starts once the first load is in, so
     // the first flows meet the loaded checks (`crate::checks::passive`).
     engine_ctx.passive.start(&engine_ctx);
