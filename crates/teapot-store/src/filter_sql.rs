@@ -87,7 +87,10 @@
 //! - The odd rows, whatever the node says: an oversized or non-ASCII host or
 //!   method (the key writes those cut, escaped or folded beyond ASCII), and a
 //!   host with no method (the per-row test was NULL there, which kept the
-//!   row). No index finds them, so they are read once per lookup from the
+//!   row), and a host the key writes other than lower-cased without trailing
+//!   dots (two trailing dots, `127.1`, `[::1]`, a port: bn-iq7y; the host
+//!   `core::shape::canonical_host` gives is compared with it, so canonical
+//!   addresses stay out). No index finds them, so they are read once per lookup from the
 //!   two covering indexes ([`odd_rows`]; a `FlowReader` keeps them while the
 //!   database does not change) and bound as ids; past [`MAX_ODD_IDS`] each
 //!   statement reads them itself.
@@ -110,6 +113,7 @@ use teapot_core::filter::fields::REFUSED_PREFIX;
 use teapot_core::flow::{FlowState, Origin, Scheme};
 use teapot_core::noise::NoiseClass;
 use teapot_core::scope::Scope;
+use teapot_core::shape::canonical_host;
 
 use crate::index::{BACKLOG_SQL, NOT_COVERED_SQL, fts_is_exact, fts_match, fts_match_in};
 
@@ -177,13 +181,35 @@ impl CompiledFilter {
     }
 }
 
+/// The hosts a key may write other than lower-cased without trailing dots
+/// (bn-iq7y): a host ending in a dot, with a port or brackets, or whose last
+/// label is a number or starts `0x` (an address `core::names` rewrites).
+/// More than the hosts that differ (a canonical dotted quad ends in a
+/// digit), so [`odd_rows`] checks each distinct one with
+/// `core::shape::canonical_host`; the per-statement form ([`ODD_ROWS`]) keeps
+/// them all.
+macro_rules! host_candidates {
+    () => {
+        "(flows.host GLOB '*.' OR instr(flows.host, ':') > 0 \
+         OR instr(flows.host, '[') > 0 OR instr(flows.host, ']') > 0 \
+         OR flows.host GLOB '*[0-9]' OR flows.host GLOB '0[xX]*' OR flows.host GLOB '*.0[xX]*')"
+    };
+}
+pub(crate) const HOST_CANDIDATES: &str = host_candidates!();
+
 /// Every row a node's narrowing keeps whatever the node says (module docs,
 /// "Shapes through the host index"): a host or method the key may write
 /// cut, escaped or case-folded beyond ASCII (over 255 or 32 characters, or a
-/// character outside space..`~`), or a host with no method.
-const ODD_ROWS: &str = "(length(flows.host) > 255 OR flows.host GLOB '*[^ -~]*' \
+/// character outside space..`~`), a host with no method, or a host the key
+/// may write otherwise than lower-cased without trailing dots
+/// ([`HOST_CANDIDATES`]).
+const ODD_ROWS: &str = concat!(
+    "(length(flows.host) > 255 OR flows.host GLOB '*[^ -~]*' \
      OR length(flows.method) > 32 OR flows.method GLOB '*[^ -~]*' \
-     OR (flows.host IS NOT NULL AND flows.method IS NULL))";
+     OR (flows.host IS NOT NULL AND flows.method IS NULL) OR ",
+    host_candidates!(),
+    ")"
+);
 /// [`ODD_ROWS`] read through the two covering indexes, not the table: a
 /// scan of each, once per lookup ([`odd_rows`]).
 const ODD_ROWS_BY_INDEX: &str = "SELECT id FROM flows INDEXED BY flows_host \
@@ -319,6 +345,41 @@ pub fn odd_rows(conn: &rusqlite::Connection) -> rusqlite::Result<OddRows> {
     ids.dedup();
     if cut || ids.len() > MAX_ODD_IDS {
         return Ok(OddRows::Many);
+    }
+    // Rows whose host the key writes differently (bn-iq7y): the candidates'
+    // distinct hosts (the index groups them without regard to case), each
+    // against the host the key would carry. Over-long and non-ASCII hosts
+    // are odd already.
+    let mut hosts = conn.prepare_cached(&format!(
+        "SELECT flows.host FROM flows INDEXED BY flows_host \
+         WHERE ({HOST_CANDIDATES}) AND length(flows.host) <= 255 \
+         AND flows.host NOT GLOB '*[^ -~]*' GROUP BY flows.host"
+    ))?;
+    let differing: Vec<String> = hosts
+        .query_map([], |r| r.get::<_, String>(0))?
+        .filter(|h| {
+            h.as_ref().map_or(true, |h| {
+                let plain = h.to_ascii_lowercase();
+                canonical_host(h) != plain.trim_end_matches('.')
+            })
+        })
+        .collect::<rusqlite::Result<_>>()?;
+    let mut by_host =
+        conn.prepare_cached("SELECT id FROM flows INDEXED BY flows_host WHERE host = ?1 LIMIT ?2")?;
+    for host in differing {
+        let room = MAX_ODD_IDS.saturating_sub(ids.len()) + 1;
+        let found = by_host.query_map(
+            rusqlite::params![host, i64::try_from(room).unwrap_or(i64::MAX)],
+            |r| r.get::<_, i64>(0),
+        )?;
+        for id in found {
+            ids.push(id?);
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.len() > MAX_ODD_IDS {
+            return Ok(OddRows::Many);
+        }
     }
     Ok(OddRows::Ids(ids))
 }

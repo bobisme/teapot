@@ -878,7 +878,11 @@ fn word(bytes: &[u8]) -> String {
 
 /// The canonical host (`core::names`), or the text lower-cased when it does
 /// not canonicalize.
-fn canonical_host(host: &str) -> String {
+///
+/// This is the host a [`Shape`] (and so a `shape:` key) carries for a
+/// destination host. The store narrows `shape:` by it (bn-iq7y).
+#[must_use]
+pub fn canonical_host(host: &str) -> String {
     match canonicalize_authority(host.as_bytes()) {
         Ok(WireHost::Name(name)) => name.as_str().to_owned(),
         Ok(WireHost::Address(ip)) => ip.to_string(),
