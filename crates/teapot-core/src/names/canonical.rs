@@ -364,6 +364,8 @@ fn canonicalize_host(host: &str) -> Result<WireHost, NameError> {
 
 /// UTS 46 `ToASCII` with the options of the module docs, then ASCII lower case.
 fn to_ascii(host: &str) -> Result<String, NameError> {
+    #[cfg(test)]
+    tests::UTS46_CALLS.with(|n| n.set(n.get() + 1));
     let ascii = Uts46::new()
         .to_ascii(host.as_bytes(), DENY, Hyphens::Allow, DnsLength::Ignore)
         .map_err(|_| NameError::Idna)?;
@@ -469,9 +471,22 @@ fn parse_ipv4(host: &str) -> Option<Ipv4Addr> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    thread_local! {
+        /// bn-2476: UTS 46 passes ([`to_ascii`]) on this thread, test builds
+        /// only: the count of IDNA work a test can assert.
+        pub static UTS46_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The UTS 46 passes `f` made on this thread, and its result.
+    pub fn uts46_calls<T>(f: impl FnOnce() -> T) -> (u64, T) {
+        let before = UTS46_CALLS.with(std::cell::Cell::get);
+        let out = f();
+        (UTS46_CALLS.with(std::cell::Cell::get) - before, out)
+    }
 
     /// A copy of hallpass `HostName::from_str` (df90119, `src/name.rs`), the
     /// rules `notes/hallpass-api.md` records. Returns the normalized name.

@@ -52,6 +52,25 @@
 //! is sent ([`HookTable::handoffs`]). The body is buffered only while some
 //! hook of that direction exists ([`Stage::wants_request_body`]).
 //!
+//! # Filters answered from the request head (bn-2476)
+//!
+//! Before a request phase builds its snapshot, the hook filters are asked
+//! about the request head alone (`HookTable::may_match_request_head`,
+//! `teapot_core::filter::eval::Matcher::on_request_head`): `host`,
+//! `method`, `path`, `scheme`, `port`, `url`, `header` and `type` are
+//! decided from the working request and destination, everything else
+//! (scope, noise, tags, bodies, state, ...) is unknown, and the filter is
+//! evaluated in three values. When every hook of the event is certainly
+//! false, the phase builds nothing and sends nothing, and the request body
+//! is not asked for ([`Stage::wants_request_body_for`]): a flow with five
+//! `host:nope.test` hooks costs what a flow with none does. Anything the
+//! head does not decide falls through to the snapshot and the full
+//! evaluation, as before. A certain "no" from the head is the full
+//! evaluation's "no": the snapshot's request and destination are copies of
+//! the very head the check read, the head terms are evaluated by the same
+//! code on the same values, and a three-valued answer holds whatever the
+//! unknown terms turn out to be. Response hooks are not checked early.
+//!
 //! # What a reply does
 //!
 //! `teapot_engine::lua::change` applies the change (one edit model with
@@ -160,6 +179,11 @@ pub struct LuaStage {
     /// reads the flow's own (`none` for a flow in hand).
     noise: Option<Arc<dyn NoiseSource>>,
     snapshots: Arc<AtomicU64>,
+    /// bn-2476: request bodies the stage was handed buffered.
+    bodies: Arc<AtomicU64>,
+    /// bn-2476: answer hook filters from the request head first (on, but
+    /// for the equivalence tests, [`LuaStage::without_head_check`]).
+    head_check: bool,
     /// Counts every call's outcome per script and withholds the calls of a
     /// disabled script (bn-30oe).
     health: Arc<Health>,
@@ -186,6 +210,8 @@ impl super::Lua {
             intercept: None,
             noise: None,
             snapshots: Arc::new(AtomicU64::new(0)),
+            bodies: Arc::new(AtomicU64::new(0)),
+            head_check: true,
             health: Arc::clone(&self.health),
         }
     }
@@ -203,8 +229,43 @@ impl LuaStage {
             intercept: None,
             noise: None,
             snapshots: Arc::new(AtomicU64::new(0)),
+            bodies: Arc::new(AtomicU64::new(0)),
+            head_check: true,
             health: Arc::new(Health::new(LuaConfig::default().disable_after)),
         }
+    }
+
+    /// The stage without the head check (bn-2476): every request phase with
+    /// a hook for its event builds a snapshot and the body is buffered, as
+    /// before the check existed. For the tests that hold the two equal.
+    #[must_use]
+    pub const fn without_head_check(mut self) -> Self {
+        self.head_check = false;
+        self
+    }
+
+    /// Request bodies the stage was handed buffered, by this stage and its
+    /// clones (bn-2476).
+    #[must_use]
+    pub fn buffered_bodies(&self) -> u64 {
+        self.bodies.load(Ordering::Relaxed)
+    }
+
+    /// False when it is certain that no hook of the request event `event`
+    /// matches the request in hand (`HookTable::may_match_request_head`):
+    /// then nothing is built and nothing is sent. True otherwise, and
+    /// always without the head check.
+    fn may_match(
+        &self,
+        set: &ScriptSet,
+        event: HookEvent,
+        request: &Request,
+        destination: &Destination,
+    ) -> bool {
+        !self.head_check
+            || set
+                .table
+                .may_match_request_head(event, request, Some(destination))
     }
 
     /// Counts hook outcomes in `health` instead (tests; the engine's is the
@@ -394,13 +455,26 @@ impl Stage for LuaStage {
         self.scripts.current().table.wants(HookEvent::Request)
     }
 
+    fn wants_request_body_for(&self, request: &Request, destination: &Destination) -> bool {
+        let set = self.scripts.current();
+        set.table.wants(HookEvent::Request)
+            && self.may_match(&set, HookEvent::Request, request, destination)
+    }
+
     fn wants_response_body(&self) -> bool {
         self.scripts.current().table.wants(HookEvent::Response)
     }
 
     fn request_headers(&self, edit: &mut RequestEdit<'_>) -> StageOutcome {
         let set = self.scripts.current();
-        if !set.table.wants(HookEvent::RequestHeaders) {
+        if !set.table.wants(HookEvent::RequestHeaders)
+            || !self.may_match(
+                &set,
+                HookEvent::RequestHeaders,
+                edit.request(),
+                edit.destination(),
+            )
+        {
             return StageOutcome::Continue;
         }
         let snapshot = self.request_snapshot(edit, BodyState::NotRead);
@@ -418,8 +492,13 @@ impl Stage for LuaStage {
     }
 
     fn request_body(&self, edit: &mut RequestEdit<'_>) -> StageOutcome {
+        if edit.body().flatten().is_some() {
+            self.bodies.fetch_add(1, Ordering::Relaxed);
+        }
         let set = self.scripts.current();
-        if !set.table.wants(HookEvent::Request) {
+        if !set.table.wants(HookEvent::Request)
+            || !self.may_match(&set, HookEvent::Request, edit.request(), edit.destination())
+        {
             return StageOutcome::Continue;
         }
         let Some(wire) = edit.body_mut().map(Option::take) else {
@@ -453,7 +532,9 @@ impl Stage for LuaStage {
 
     fn request_streamed(&self, edit: &RequestEdit<'_>) -> Option<String> {
         let set = self.scripts.current();
-        if !set.table.wants(HookEvent::Request) {
+        if !set.table.wants(HookEvent::Request)
+            || !self.may_match(&set, HookEvent::Request, edit.request(), edit.destination())
+        {
             return None;
         }
         let snapshot = self.request_snapshot(edit, BodyState::Streamed);

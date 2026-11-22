@@ -619,6 +619,36 @@ impl HookTable {
         self.hooks.iter().any(|h| h.event == event)
     }
 
+    /// bn-2476: false only when it is certain that no hook of `event` (a
+    /// request event: `request` or `request_headers`) matches a flow whose
+    /// request is `request` going to `destination`, so the engine need not
+    /// build a snapshot nor buffer the body for this table.
+    ///
+    /// Every hook of the event must have a filter that is false on the head
+    /// alone (`Matcher::on_request_head`: `host`, `method`, `path`,
+    /// `scheme`, `port`, `url`, `header`, `type` decided from the head, in
+    /// three values). A hook with no filter, a filter the head decides true,
+    /// or one that reads anything more (scope, noise, body, tags, ...) makes
+    /// it true, as does any other event: the full evaluation
+    /// ([`HookTable::matching`] on a snapshot) then decides, as before.
+    #[must_use]
+    pub fn may_match_request_head(
+        &self,
+        event: HookEvent,
+        request: &teapot_core::flow::Request,
+        destination: Option<&teapot_core::flow::Destination>,
+    ) -> bool {
+        if !matches!(event, HookEvent::Request | HookEvent::RequestHeaders) {
+            return self.wants(event);
+        }
+        let mut scratch = Scratch::new();
+        self.hooks.iter().filter(|h| h.event == event).any(|h| {
+            h.filter.as_ref().is_none_or(|m| {
+                m.on_request_head(&mut scratch, request, destination) != Some(false)
+            })
+        })
+    }
+
     /// The hooks of `event` whose filter matches `flow`, in load order.
     /// With no flow (`start`, `stop`), every hook of the event.
     ///
@@ -1986,5 +2016,103 @@ mod tests {
             7,
             "armed as the old one"
         );
+    }
+
+    // ---- bn-2476: hook filters answered from the request head ------------------
+
+    const FILTERS: &[Option<&str>] = &[
+        None,
+        Some("host:nope.test"),
+        Some("host:app.test"),
+        Some("method:post"),
+        Some("path:/admin*"),
+        Some("host:nope.test or in:scope"),
+        Some("host:nope.test body:secret"),
+        Some("not host:app.test"),
+        Some("req.header:x-a"),
+        Some("is:noise"),
+        Some("body:secret"),
+        Some("port:8443 or method:get"),
+    ];
+
+    fn hooks_script(filters: &[Option<&str>], event: &str) -> String {
+        use std::fmt::Write as _;
+        let mut s = String::from("local t = require('teapot')\n");
+        for f in filters {
+            let options = f.map_or_else(String::new, |f| format!("{{ filter = '{f}' }}, "));
+            let _ = writeln!(s, "t.on('{event}', {options}function(flow) end)");
+        }
+        s
+    }
+
+    #[test]
+    fn five_unmatched_host_filters_are_answered_from_the_head() {
+        let five = [Some("host:nope.test"); 5];
+        let (_lua, loaded) = load(&[("five", &hooks_script(&five, "request"))]);
+        let table = loaded.expect("load").table;
+        let snap = snapshot("GET", "app.test", "/a", None);
+        let (req, dest) = (&snap.flow.request, snap.flow.destination.as_ref());
+        assert!(!table.may_match_request_head(HookEvent::Request, req, dest));
+        assert_eq!(table.matching(HookEvent::Request, Some(&snap)), vec![]);
+        // No hook of the event at all: false too; a response event is never
+        // answered from a request head.
+        assert!(!table.may_match_request_head(HookEvent::RequestHeaders, req, dest));
+        assert!(!table.may_match_request_head(HookEvent::Response, req, dest));
+        let (_lua, loaded) = load(&[("r", &hooks_script(&[Some("status:500")], "response"))]);
+        let table = loaded.expect("load").table;
+        assert!(table.may_match_request_head(HookEvent::Response, req, dest));
+        // One hook the head cannot decide: the full path.
+        let (_lua, loaded) = load(&[(
+            "mixed",
+            &hooks_script(&[Some("host:nope.test"), Some("in:scope")], "request"),
+        )]);
+        let table = loaded.expect("load").table;
+        assert!(table.may_match_request_head(HookEvent::Request, req, dest));
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+
+        /// bn-2476: for generated hooks and requests, "the head says no" means
+        /// the full evaluation on the snapshot matches no hook, whatever the
+        /// snapshot's scope flag, noise class and body say.
+        #[test]
+        fn the_head_says_no_only_when_no_hook_matches(
+            picks in proptest::collection::vec(0..FILTERS.len(), 1..6),
+            method in proptest::sample::select(vec!["GET", "POST"]),
+            host in proptest::sample::select(vec!["app.test", "nope.test", "x.test"]),
+            path in proptest::sample::select(vec!["/a", "/admin/x", "/"]),
+            in_scope: bool,
+            noisy: bool,
+            body in proptest::sample::select(vec![None, Some("secret"), Some("plain")]),
+            headers_event: bool,
+        ) {
+            let filters: Vec<Option<&str>> = picks.iter().map(|&i| FILTERS[i]).collect();
+            let (event, name) = if headers_event {
+                (HookEvent::RequestHeaders, "request_headers")
+            } else {
+                (HookEvent::Request, "request")
+            };
+            let (_lua, loaded) = load(&[("gen", &hooks_script(&filters, name))]);
+            let table = loaded.expect("load").table;
+            let mut snap = snapshot(method, host, path, None);
+            snap.in_scope = in_scope;
+            if noisy {
+                snap.flow.annotations.noise = teapot_core::noise::NoiseClass::Static;
+            }
+            snap.request_body = body.map_or(BodyState::None, |b| BodyState::Buffered {
+                decoded: b.as_bytes().to_vec(),
+                raw: None,
+            });
+            let may = table.may_match_request_head(
+                event,
+                &snap.flow.request,
+                snap.flow.destination.as_ref(),
+            );
+            let matched = table.matching(event, Some(&snap));
+            if !may {
+                proptest::prop_assert!(matched.is_empty(), "{:?} matched {:?}", filters, matched);
+            }
+        }
     }
 }

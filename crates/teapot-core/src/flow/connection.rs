@@ -91,18 +91,13 @@ impl Destination {
     /// that is not a plain host.
     #[must_use]
     pub fn of_absolute_target(target: &[u8]) -> Option<Self> {
-        let at = target.windows(3).position(|w| w == b"://")?;
-        let scheme = match &target[..at] {
+        let (scheme, authority) = absolute_parts(target)?;
+        let scheme = match scheme {
             s if s.eq_ignore_ascii_case(b"http") => Scheme::Http,
             s if s.eq_ignore_ascii_case(b"https") => Scheme::Https,
             _ => return None,
         };
-        let rest = &target[at + 3..];
-        let end = rest
-            .iter()
-            .position(|b| matches!(b, b'/' | b'?' | b'#'))
-            .unwrap_or(rest.len());
-        Self::of_authority(&rest[..end], scheme)
+        Self::of_authority(authority, scheme)
     }
 
     /// Where an edited request goes, given where the request it was edited
@@ -150,11 +145,35 @@ impl Destination {
     /// raw bytes, and the TUI editor's text): the destination `after` names
     /// when it is absolute-form and names another one than `before` did;
     /// `None` when the request stays where it was going.
+    ///
+    /// bn-2476: when both targets carry the same scheme and authority bytes,
+    /// the answer is `None` without reading the authority (no IDNA work):
+    /// [`Destination::of_absolute_target`] reads only those bytes, so the two
+    /// readings would be equal, and equal readings move nothing. Any other
+    /// pair, a change of letter case included, is read in full.
     #[must_use]
     pub fn retargeted(before: Option<&[u8]>, after: Option<&[u8]>) -> Option<Self> {
-        let to = Self::of_absolute_target(after?)?;
+        let after = after?;
+        let parts = absolute_parts(after)?;
+        if before.and_then(absolute_parts) == Some(parts) {
+            return None;
+        }
+        let to = Self::of_absolute_target(after)?;
         (before.and_then(Self::of_absolute_target).as_ref() != Some(&to)).then_some(to)
     }
+}
+
+/// The scheme and authority bytes of an absolute-form target, as written:
+/// everything [`Destination::of_absolute_target`] reads. `None` when the
+/// target has no `://`.
+fn absolute_parts(target: &[u8]) -> Option<(&[u8], &[u8])> {
+    let at = target.windows(3).position(|w| w == b"://")?;
+    let rest = &target[at + 3..];
+    let end = rest
+        .iter()
+        .position(|b| matches!(b, b'/' | b'?' | b'#'))
+        .unwrap_or(rest.len());
+    Some((&target[..at], &rest[..end]))
 }
 
 /// Whether an edited `Host` header moves the request ([`Destination::edited`]).
@@ -405,5 +424,247 @@ mod tests {
             serde_json::from_str::<CertificateDer>(&json).ok(),
             Some(cert)
         );
+    }
+
+    // ---- bn-2476: no IDNA work for an unchanged host ----------------------------
+
+    use crate::names::canonical::tests::uts46_calls;
+
+    /// `Destination::edited` as it was before bn-2476, kept as the oracle.
+    fn reference_edited(
+        current: &Destination,
+        before: &Request,
+        after: &Request,
+        host: HostEdit,
+    ) -> Destination {
+        fn target(r: &Request) -> Option<&[u8]> {
+            r.line.as_ref().map(|l| l.target.as_bytes())
+        }
+        let retargeted = target(after)
+            .and_then(Destination::of_absolute_target)
+            .filter(|to| {
+                target(before)
+                    .and_then(Destination::of_absolute_target)
+                    .as_ref()
+                    != Some(to)
+            });
+        if let Some(to) = retargeted {
+            return to;
+        }
+        if host == HostEdit::MovesDestination {
+            let was = before.headers.get(b"host");
+            if let Some(to) = after
+                .headers
+                .get(b"host")
+                .filter(|&a| Some(a) != was)
+                .and_then(|a| Destination::of_authority(a, current.scheme))
+            {
+                return to;
+            }
+        }
+        current.clone()
+    }
+
+    fn with_header(mut r: Request, name: &str, value: &str) -> Request {
+        r.headers.push(name, value);
+        r
+    }
+
+    /// The edits the lead named (bn-2476), each against the oracle, with the
+    /// UTS 46 passes it made. `true` in the table: the host bytes are
+    /// unchanged, so no IDNA work is allowed.
+    #[test]
+    fn an_edit_that_leaves_the_host_unchanged_does_no_idna_work() {
+        let current = d(Scheme::Http, "app.test", 80);
+        let cases: Vec<(&str, Request, Request, bool)> = vec![
+            (
+                "path only, absolute form",
+                request("http://app.test/a", Some("app.test")),
+                request("http://app.test/b?x=1", Some("app.test")),
+                true,
+            ),
+            (
+                "path only, origin form",
+                request("/a", Some("app.test")),
+                request("/b", Some("app.test")),
+                true,
+            ),
+            (
+                "a header only",
+                request("http://app.test/a", Some("app.test")),
+                with_header(request("http://app.test/a", Some("app.test")), "X-A", "1"),
+                true,
+            ),
+            (
+                "unchanged, trailing dot",
+                request("http://app.test./a", Some("app.test.")),
+                request("http://app.test./b", Some("app.test.")),
+                true,
+            ),
+            (
+                "unchanged, upper case",
+                request("http://APP.Test/a", Some("APP.Test")),
+                request("http://APP.Test/b", Some("APP.Test")),
+                true,
+            ),
+            (
+                "unchanged, percent-encoded (not a host)",
+                request("http://app%2etest/a", Some("app.test")),
+                request("http://app%2etest/b", Some("app.test")),
+                true,
+            ),
+            (
+                "unchanged IDN",
+                request("http://b\u{fc}cher.test/a", Some("xn--bcher-kva.test")),
+                request("http://b\u{fc}cher.test/b", Some("xn--bcher-kva.test")),
+                true,
+            ),
+            (
+                "the host's case",
+                request("http://app.test/a", Some("app.test")),
+                request("http://APP.test/a", Some("app.test")),
+                false,
+            ),
+            (
+                "the host to an IDN",
+                request("http://app.test/a", Some("app.test")),
+                request("http://b\u{fc}cher.test/a", Some("app.test")),
+                false,
+            ),
+            (
+                "the port",
+                request("http://app.test/a", Some("app.test")),
+                request("http://app.test:8080/a", Some("app.test")),
+                false,
+            ),
+            (
+                "the Host header's case",
+                request("/a", Some("app.test")),
+                request("/a", Some("APP.test")),
+                false,
+            ),
+            (
+                "the Host header to an IDN",
+                request("/a", Some("app.test")),
+                request("/a", Some("b\u{fc}cher.test")),
+                false,
+            ),
+            (
+                "the Host header's port",
+                request("/a", Some("app.test")),
+                request("/a", Some("app.test:81")),
+                false,
+            ),
+            (
+                "the Host header, trailing dot added",
+                request("/a", Some("app.test")),
+                request("/a", Some("app.test.")),
+                false,
+            ),
+        ];
+        for (what, before, after, unchanged) in cases {
+            for host in [HostEdit::MovesDestination, HostEdit::HeaderOnly] {
+                let want = reference_edited(&current, &before, &after, host);
+                let (calls, got) =
+                    uts46_calls(|| Destination::edited(&current, &before, &after, host));
+                assert_eq!(got, want, "{what} ({host:?}): same destination");
+                if unchanged {
+                    assert_eq!(calls, 0, "{what} ({host:?}): no IDNA work");
+                }
+            }
+        }
+    }
+
+    fn target_text() -> impl proptest::strategy::Strategy<Value = String> {
+        use proptest::prelude::*;
+        let host = proptest::sample::select(vec![
+            "app.test",
+            "APP.test",
+            "app.test.",
+            "b\u{fc}cher.test",
+            "xn--bcher-kva.test",
+            "app%2etest",
+            "127.0.0.1",
+            "[::1]",
+            "",
+        ]);
+        let port = proptest::sample::select(vec!["", ":80", ":8080", ":0", ":x"]);
+        let scheme = proptest::sample::select(vec!["http", "HTTPS", "https", "ftp"]);
+        let path = proptest::sample::select(vec!["", "/", "/a", "/b?x", "?q", "#f"]);
+        prop_oneof![
+            path.clone().prop_map(|p| format!("/{p}")),
+            (scheme, host, port, path).prop_map(|(s, h, p, x)| format!("{s}://{h}{p}{x}")),
+        ]
+    }
+
+    fn host_header() -> impl proptest::strategy::Strategy<Value = Option<&'static str>> {
+        proptest::sample::select(vec![
+            None,
+            Some("app.test"),
+            Some("APP.test"),
+            Some("app.test:8080"),
+            Some("b\u{fc}cher.test"),
+            Some("app.test."),
+        ])
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(4096))]
+
+        /// bn-2476: the skip changes no destination, for every pair of
+        /// targets and `Host` headers, both edit kinds.
+        #[test]
+        fn the_edited_destination_is_the_reference_one(
+            before in target_text(),
+            after in target_text(),
+            same_target: bool,
+            host_before in host_header(),
+            host_after in host_header(),
+        ) {
+            let after = if same_target { before.clone() } else { after };
+            let current = d(Scheme::Https, "app.test", 443);
+            let b = request(&before, host_before);
+            let a = request(&after, host_after);
+            for host in [HostEdit::MovesDestination, HostEdit::HeaderOnly] {
+                proptest::prop_assert_eq!(
+                    Destination::edited(&current, &b, &a, host),
+                    reference_edited(&current, &b, &a, host)
+                );
+            }
+            proptest::prop_assert_eq!(
+                Destination::retargeted(Some(before.as_bytes()), Some(after.as_bytes())),
+                Destination::of_absolute_target(after.as_bytes()).filter(|to| {
+                    Destination::of_absolute_target(before.as_bytes()).as_ref() != Some(to)
+                })
+            );
+        }
+    }
+
+    /// What the gate's scope decision costs in UTS 46 passes on the
+    /// benchmark's request (`GET http://127.0.0.1:<port>/hello`, `Host` the
+    /// same), recorded for `notes/m4-perf.md`: the names are read once per
+    /// `extract_names`, and `Scope::check` reads the destination and
+    /// extracts again. Not changed by bn-2476 (the gate's own work).
+    #[test]
+    fn the_gate_share_of_idna_work_on_the_bench_request() {
+        use crate::names::extract::extract_names;
+        use crate::scope::Scope;
+        use crate::scope::entry::ScopeEntry;
+        let r = request("http://127.0.0.1:18481/hello", Some("127.0.0.1:18481"));
+        let facts = ConnectionFacts::default();
+        let dest = d(Scheme::Http, "127.0.0.1", 18481);
+        let mut scope = Scope::default();
+        assert_eq!(
+            scope.add(ScopeEntry::parse("127.0.0.1").expect("entry")),
+            Ok(true)
+        );
+        let (extract, _) = uts46_calls(|| extract_names(&r, &facts));
+        let (check, verdict) = uts46_calls(|| scope.check(&r, &facts, Some(&dest)));
+        assert!(verdict.is_ok());
+        assert_eq!(extract, 2, "the target's authority and the Host header");
+        assert_eq!(check, 3, "the destination, then the two names again");
+        let name = request("http://app.test/hello", Some("app.test"));
+        let (extract, _) = uts46_calls(|| extract_names(&name, &facts));
+        assert_eq!(extract, 4, "a name is read twice (the fixed-point check)");
     }
 }

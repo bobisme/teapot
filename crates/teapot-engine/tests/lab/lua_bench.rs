@@ -27,7 +27,7 @@
 //!
 //! Environment: `LUA_BENCH_SECS` (seconds per `oha` run, default 6),
 //! `LUA_BENCH_ROUNDS` (default 3), `LUA_BENCH_ONLY` (a scenario name to run
-//! alone), `OHA` (the `oha` binary). Scratch data goes under the target
+//! alone, or several separated by commas), `OHA` (the `oha` binary). Scratch data goes under the target
 //! directory and is removed.
 
 use std::io::{Read as _, Write as _};
@@ -528,7 +528,11 @@ fn proxied_requests() {
     let config = std::env::var("LUA_BENCH_CONFIG").unwrap_or_default();
     let all: Vec<Scenario> = scenarios()
         .into_iter()
-        .filter(|s| only.as_deref().is_none_or(|o| o == s.name))
+        // bn-2476: a comma-separated list runs those scenarios only.
+        .filter(|s| {
+            only.as_deref()
+                .is_none_or(|o| o.split(',').any(|o| o.trim() == s.name))
+        })
         .collect();
     println!(
         "proxied requests: {secs} s per run, {rounds} rounds, load average at start {}",
