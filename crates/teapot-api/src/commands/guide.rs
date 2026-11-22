@@ -1121,6 +1121,30 @@ fn render_api(rows: &[ApiRow]) -> String {
     out
 }
 
+/// The topic that also prints the bundled payload lists.
+pub const FUZZ: &str = "fuzz";
+
+/// The payload sources and the bundled lists with their sizes, as the text
+/// `teapot guide fuzz` ends with (bn-3ihl). Built from the lists
+/// themselves (`teapot_core::fuzz::payloads`), so it cannot drift.
+#[must_use]
+pub fn render_payload_sources() -> String {
+    use teapot_core::fuzz::payloads::{MAX_PAYLOADS, bundled_lists};
+    let mut out = format!(
+        "\nPayload sources (--payloads): a file path (one payload per line), range:A-B[:step], \
+         list:<name> or cmd:<name> (a Lua command that returns a list). At most {MAX_PAYLOADS} \
+         payloads are used from any source; the plan says when that cut something.\n\n\
+         Bundled lists (--payloads list:<name>):\n"
+    );
+    for l in bundled_lists() {
+        let purpose = l.purpose();
+        let purpose = purpose.strip_prefix(l.name).unwrap_or(purpose);
+        let purpose = purpose.trim_start_matches(':').trim();
+        let _ = writeln!(out, "  {:<14}{:>4} payloads  {purpose}", l.name, l.len());
+    }
+    out
+}
+
 /// What `teapot guide` prints: the topics, or one recipe.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(untagged)]
@@ -1208,6 +1232,9 @@ pub fn answer(infos: &[CommandInfo], name: Option<&str>) -> Result<GuideOutput, 
         }
     }
     let mut content = render(t);
+    if t.name == FUZZ {
+        content.push_str(&render_payload_sources());
+    }
     let reference = if t.name == LUA_API {
         let rows = api_rows();
         content.push_str(&render_api(&rows));
@@ -1269,6 +1296,47 @@ mod tests {
                 "teapot", "flows", "list", "--filter", "a b", "c d", "e f", ""
             ]
         );
+    }
+
+    /// bn-3ihl: `teapot guide fuzz` lists every bundled payload list with its
+    /// size, and the guide, the directory and the README stay in step.
+    #[test]
+    #[allow(clippy::unwrap_used, reason = "tests")]
+    fn the_fuzz_guide_lists_the_bundled_payload_lists_with_their_sizes() {
+        let Ok(GuideOutput::One(detail)) = answer(&[], Some("fuzz")) else {
+            panic!("no fuzz topic");
+        };
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../teapot-core/payloads");
+        let mut on_disk: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        on_disk.sort();
+        let mut want: Vec<String> = teapot_core::fuzz::payloads::bundled_lists()
+            .iter()
+            .map(|l| format!("{}.txt", l.name))
+            .collect();
+        want.push("README.md".to_owned());
+        want.sort();
+        assert_eq!(
+            on_disk, want,
+            "a list is missing from the catalog or the directory"
+        );
+        for l in teapot_core::fuzz::payloads::bundled_lists() {
+            let file = std::fs::read_to_string(dir.join(format!("{}.txt", l.name))).unwrap();
+            let lines = file
+                .lines()
+                .skip_while(|x| x.starts_with('#'))
+                .filter(|x| !x.is_empty())
+                .count();
+            let row = format!("  {:<14}{:>4} payloads", l.name, lines);
+            assert!(
+                detail.content.contains(&row),
+                "no row {row:?} in:\n{}",
+                detail.content
+            );
+        }
+        assert!(detail.content.contains("100000"), "{}", detail.content);
     }
 
     #[test]
