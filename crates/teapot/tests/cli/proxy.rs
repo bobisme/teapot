@@ -580,6 +580,17 @@ fn start_twice_returns_the_same_engine_and_status_shows_its_health() {
         text.contains(engine["listener"].as_str().expect("listener")),
         "{text}"
     );
+    // bn-32pm: one fact per line, as `pass show`: no `key=value, ...` run.
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("health.capture.state ") && l.trim_end().ends_with("capturing")),
+        "{text}"
+    );
+    assert!(
+        text.lines().any(|l| l.starts_with("engine.instance ")),
+        "{text}"
+    );
+    assert!(!text.lines().any(|l| l.starts_with("health ")), "{text}");
 
     // version: the engine answers and names itself.
     let (exit, version) = world.json(&["version"]);

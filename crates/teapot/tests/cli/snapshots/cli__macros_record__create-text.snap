@@ -26,3 +26,4 @@ step  flow  method  url                                 state_changing  extracts
 2     3     POST    https://shop.example.test/cart      changes-state   cart <- json_pointer /cart                 form:nonce = {{nonce}}
 3     5     POST    https://shop.example.test/confirm   changes-state   -                                          json:cart = {{cart}}
 Next: teapot macros check checkout --flows 1,3,5 --project <project>
+Note: the steps are in flow order, not the order --from gave (5,1,2,3,4): 1,2,3,4,5

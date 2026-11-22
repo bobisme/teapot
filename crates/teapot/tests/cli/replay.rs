@@ -736,6 +736,25 @@ fn unknown_outcome_exits_2(engine: &Engine, server: &Server) {
         "{:?}",
         flow.annotations.tags
     );
+    // bn-32pm: the error and `flows show` of the flow carry one advice:
+    // the server may have acted; look first; the command that sends it
+    // again. The command is not run: it would send.
+    let again = format!("teapot flows replay {id}");
+    let said = |v: &Value| {
+        v["advice"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|a| a["type"] == "outcome-unknown")
+            .cloned()
+    };
+    let in_error = said(&error).unwrap_or_else(|| panic!("no advice: {error}"));
+    assert_eq!(in_error["command"], again, "{in_error}");
+    let message = in_error["message"].as_str().expect("message");
+    assert!(message.contains("the server may have acted"), "{message}");
+    assert!(message.contains("look at the target before"), "{message}");
+    let shown = engine.json(&["flows", "show", &id.to_string()], 0);
+    assert_eq!(said(&shown), Some(in_error), "{shown}");
 }
 
 /// Every acceptance criterion against one engine: refused while scope is

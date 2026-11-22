@@ -28,7 +28,7 @@ Replay with a change and compare
 8. A request that was never captured: preview it
    teapot requests send POST https://app.example.test/api/items --body '{"qty":1}' --dry-run
 
-9. Send it (scope and the pass still decide; exit 2 `outcome-unknown` means bytes were written and no answer came, and it is never sent again)
+9. Send it (scope and the pass still decide). Exit 2 `outcome-unknown` means bytes were written and no answer came: the server may have acted on it, so look at the target before sending it again (`teapot flows show` of the flow says so, with the `teapot flows replay` that sends it again); teapot does not send it again by itself
    teapot requests send POST https://app.example.test/api/items --body '{"qty":1}'
 
 10. Compare the two sends

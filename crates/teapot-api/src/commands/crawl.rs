@@ -382,7 +382,8 @@ pub struct CrawlReport {
     pub login_redirects: Vec<LoginRedirect>,
     /// Hosts the job stopped work on after blocked answers in a row.
     pub blocked_hosts: Vec<String>,
-    /// Pass units spent (with `--dry-run`: the most the crawl may spend).
+    /// Pass units spent (with `--dry-run`: the most the crawl may spend, the
+    /// smaller of its request budget and the pass's units left).
     /// Units are counted only against a pass `requests` ceiling: with none,
     /// a crawl's `units` is 0 (a dry run's is still the most it may spend)
     /// and `units_left` null (`pages`, `failed` and `blocked` count what was

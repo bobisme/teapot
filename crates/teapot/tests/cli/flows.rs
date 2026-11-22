@@ -337,6 +337,40 @@ fn list_pages_with_a_cursor_and_says_how_to_continue() {
     assert_eq!(seen, [5, 4, 3, 2, 1]);
 }
 
+/// bn-32pm: one bare word that is an `is:` value or a filter key, and no
+/// match: what was meant, with the command (run as printed). A bare word
+/// still matches what it did; a match or another word gets no advice.
+#[test]
+fn a_bare_word_that_names_a_flag_says_what_was_meant() {
+    let (_tmp, root) = project(vec![spec("/"), spec("/refused-page")]);
+    let advice = |args: &[&str]| -> Option<Value> {
+        let out = run(&root, &[args, &["--json"]].concat());
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+        json(&out)["advice"]
+            .as_array()
+            .and_then(|a| a.iter().find(|a| a["type"] == "bare-word").cloned())
+    };
+    // `refused` is in a URL here: it matches, no advice.
+    assert!(advice(&["flows", "list", "refused"]).is_none());
+    let hint = advice(&["flows", "list", "intercepted"]).expect("the is: hint");
+    assert_eq!(
+        hint["command"], "teapot flows list is:intercepted",
+        "{hint}"
+    );
+    assert!(
+        hint["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("did you mean is:intercepted")),
+        "{hint}"
+    );
+    let out = run(&root, &["flows", "list", "is:intercepted"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    // A filter key: the help, which runs.
+    let key = advice(&["flows", "list", "status"]).expect("the key hint");
+    assert_eq!(key["command"], "teapot flows list --help", "{key}");
+    assert!(advice(&["flows", "list", "nothing-like-it"]).is_none());
+}
+
 #[test]
 fn a_filter_syntax_error_is_a_usage_error() {
     let (_tmp, root) = project(vec![spec("/")]);

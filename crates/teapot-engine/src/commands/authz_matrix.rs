@@ -74,6 +74,9 @@ const MIN_PATH: usize = 24;
 /// Width of the method column.
 const METHOD: usize = 7;
 
+/// Rows a shared note names before it counts the rest (bn-32pm).
+const SHARED_ROWS: usize = 3;
+
 /// What the filter asks, as the store can answer it.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Terms {
@@ -112,9 +115,54 @@ fn refused(what: &str) -> CommandError {
     ))
 }
 
+/// bn-32pm: a `path:` glob as the prefix it means, if it is one: a
+/// trailing `*` after a `/` and no other wildcard (`/app/api/*` is the
+/// prefix `/app/api`; `/*` is every path: the empty prefix, no term).
+fn trailing_star(text: &str) -> Option<&str> {
+    text.strip_suffix("/*").filter(|head| !head.contains('*'))
+}
+
+/// bn-32pm: the prefix left when a `path:` glob is cut at its first
+/// wildcard and back to a segment boundary, if one is left that a filter
+/// can carry bare (`/app/*/orders` gives `/app`).
+fn cut_prefix(text: &str) -> Option<String> {
+    let before = &text[..text.find('*')?];
+    let head = before.rsplit_once('/').map_or("", |(head, _)| head);
+    let usable = head.starts_with('/')
+        && head
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/-_.~{}%".contains(c));
+    usable.then(|| head.to_owned())
+}
+
+/// A wildcard the matrix cannot answer: refused; the fix, when the term
+/// cut at the wildcard leaves a usable prefix, is the same call with it.
+fn wildcard(
+    text: &str,
+    prefix: Option<&str>,
+    call: &dyn Fn(&str) -> Option<String>,
+) -> CommandError {
+    let terms = "the matrix takes host: (a host, no wildcard), path: (a template prefix; a trailing \
+                 /* is the same prefix), method: and shape:";
+    let message = format!(
+        "`{text}` has a wildcard the matrix cannot answer from the site map: {terms}; \
+         `teapot flows list` takes every term"
+    );
+    let error = CommandError::usage(reason::INVALID_ARGUMENTS, message);
+    match prefix.and_then(|p| call(&format!("path:{p}"))) {
+        Some(fix) => error.with_fix(fix),
+        None => error,
+    }
+}
+
 /// The filter's terms (module docs of the types: an AND of host:, path:,
-/// method: and shape:, each once, no wildcards).
-fn terms(filter: &[String]) -> Result<Terms, CommandError> {
+/// method: and shape:, each once, no wildcards but a path's trailing `/*`),
+/// with `call`: the call's own line with one term (the one cut at a
+/// wildcard) replaced, for a refusal's fix.
+fn terms_with(
+    filter: &[String],
+    call: &dyn Fn(&str, &str) -> Option<String>,
+) -> Result<Terms, CommandError> {
     let source = filter.join(" ");
     if source.len() > MAX_FILTER {
         return Err(usage(format!(
@@ -145,8 +193,17 @@ fn terms(filter: &[String]) -> Result<Terms, CommandError> {
                 let StrTest::Glob(pattern) = s.test else {
                     return Err(refused(&format!("`{text}` (a regular expression)")));
                 };
+                let path = s.field == StrField::Path;
                 if pattern.has_wildcards {
-                    return Err(refused(&format!("`{text}` (a wildcard)")));
+                    // bn-32pm: `path:/app/api/*` is the prefix it means.
+                    if let Some(prefix) = trailing_star(&pattern.text).filter(|_| path) {
+                        if !prefix.is_empty() {
+                            set_once(&mut out.path, prefix, "path")?;
+                        }
+                        continue;
+                    }
+                    let prefix = cut_prefix(&pattern.text).filter(|_| path);
+                    return Err(wildcard(&text, prefix.as_deref(), &|new| call(&text, new)));
                 }
                 match s.field {
                     StrField::Host => set_once(&mut out.host, &pattern.text, "host")?,
@@ -502,7 +559,16 @@ pub fn build(
     if args.limit == 0 || args.limit > MAX_LIMIT {
         return Err(usage(format!("--limit must be 1 to {MAX_LIMIT}")));
     }
-    let terms = terms(&args.filter)?;
+    // bn-32pm: a refused wildcard's fix is this call with the term cut.
+    let source = args.filter.join(" ");
+    let call = |old: &str, new: &str| {
+        let filter = source.replacen(old, new, 1);
+        teapot_api::registry::call_line::<AuthzMatrixCommand>(&AuthzMatrixArgs {
+            filter: vec![filter],
+            ..args.clone()
+        })
+    };
+    let terms = terms_with(&args.filter, &call)?;
     let given = args.sessions.as_deref().map(given_sessions).transpose()?;
     let after = args.after.as_deref().map(cursor).transpose()?;
 
@@ -816,6 +882,42 @@ fn note_of(row: &MatrixRow) -> String {
     parts.join("; ")
 }
 
+/// bn-32pm: each note that several rows share (`notes`, one per row), once:
+/// how many rows, then the first [`SHARED_ROWS`] of them.
+fn shared_notes(out: &mut String, matrix: &AuthzMatrix, notes: &[String]) {
+    let mut printed: Vec<&str> = Vec::new();
+    for note in notes {
+        let rows: Vec<String> = matrix
+            .rows
+            .iter()
+            .zip(notes)
+            .filter(|(_, n)| *n == note)
+            .map(|(row, _)| {
+                format!(
+                    "{} {}",
+                    row.method.as_deref().unwrap_or("?"),
+                    row.path.as_deref().unwrap_or(&row.shape_key)
+                )
+            })
+            .collect();
+        if note.is_empty() || rows.len() < 2 || printed.contains(&note.as_str()) {
+            continue;
+        }
+        printed.push(note);
+        push_line(
+            out,
+            &cut_end(&format!("Note on {} rows: {note}", rows.len()), WIDTH),
+        );
+        for shown in rows.iter().take(SHARED_ROWS) {
+            push_line(out, &format!("    {}", cut_middle(shown, WIDTH - 4)));
+        }
+        let more = rows.len().saturating_sub(SHARED_ROWS);
+        if more > 0 {
+            push_line(out, &format!("    and {more} more"));
+        }
+    }
+}
+
 /// The grid as text: at most [`WIDTH`] columns of printable ASCII per line
 /// (module docs of the types).
 #[must_use]
@@ -866,8 +968,12 @@ pub fn render(matrix: &AuthzMatrix) -> String {
             ),
         );
     }
+    // bn-32pm: a note that several rows share is printed once, after the
+    // grid, with the rows it applies to; a row's own note stays under it.
+    let notes: Vec<String> = matrix.rows.iter().map(note_of).collect();
+    let shared = |note: &str| notes.iter().filter(|n| n.as_str() == note).count() > 1;
     let mut host: Option<&str> = None;
-    for row in &matrix.rows {
+    for (row, note) in matrix.rows.iter().zip(&notes) {
         let row_host = row.host.as_deref().unwrap_or("(not in the site map)");
         if host != Some(row_host) {
             push_line(&mut out, &cut_middle(row_host, WIDTH));
@@ -889,11 +995,11 @@ pub fn render(matrix: &AuthzMatrix) -> String {
                 cells(&marks)
             ),
         );
-        let note = note_of(row);
-        if !note.is_empty() {
-            push_line(&mut out, &format!("    {}", cut_end(&note, WIDTH - 4)));
+        if !note.is_empty() && !shared(note) {
+            push_line(&mut out, &format!("    {}", cut_end(note, WIDTH - 4)));
         }
     }
+    shared_notes(&mut out, matrix, &notes);
     // The columns, in full.
     let mut line = String::from("Sessions:");
     for (abbr, name) in matrix.abbreviations.iter().zip(&matrix.sessions) {
@@ -945,6 +1051,11 @@ matrix_handler!(EngineCtx);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`terms_with`] with no call to build a fix from.
+    fn terms(filter: &[String]) -> Result<Terms, CommandError> {
+        terms_with(filter, &|_, _| None)
+    }
 
     #[test]
     fn units_escape_everything_outside_printable_ascii() {
@@ -1021,6 +1132,33 @@ mod tests {
             assert_eq!(e.exit().code(), 1, "{bad}");
         }
         assert_eq!(terms(&[]).expect("empty"), Terms::default());
+    }
+
+    #[test]
+    fn a_trailing_star_is_the_prefix_and_another_wildcard_is_refused_with_the_cut_call() {
+        // bn-32pm: `path:/app/api/*` is `path:/app/api`; `path:/*` no term.
+        let t = terms(&["path:/app/api/*".to_owned()]).expect("a prefix");
+        assert_eq!(t.path.as_deref(), Some("/app/api"));
+        assert_eq!(
+            terms(&["path:/*".to_owned()]).expect("all"),
+            Terms::default()
+        );
+        // Another wildcard: the fix is the call with the term cut.
+        let call = |old: &str, new: &str| {
+            Some(format!(
+                "teapot authz matrix {}",
+                "path:/app/*/x".replacen(old, new, 1)
+            ))
+        };
+        let e = terms_with(&["path:/app/*/x".to_owned()], &call).expect_err("refused");
+        assert_eq!(e.fix(), Some("teapot authz matrix path:/app"));
+        // Nothing usable left (a host, or no segment): no fix line, and the
+        // message names the terms the matrix takes.
+        for bad in ["host:*.test", "path:/ord*", "path:*"] {
+            let e = terms_with(&[bad.to_owned()], &call).expect_err(bad);
+            assert_eq!(e.fix(), None, "{bad}");
+            assert!(e.message().contains("the matrix takes host:"), "{bad}");
+        }
     }
 
     #[test]

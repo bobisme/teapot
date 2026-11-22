@@ -590,11 +590,15 @@ fn dry_run(ctx: &EngineCtx, prepared: Prepared) -> Reply<CrawlReport> {
         prepared.stored.settings.max_pages,
         Some(prepared.stored.settings.max_requests),
     );
-    report.units = plan.would_send;
+    // bn-32pm: the most the crawl may spend: its budget, or what the pass
+    // has left when that is less (a dry run's units are not a cost).
+    let budget = plan.would_send;
+    let most = plan.ceiling_left.map_or(budget, |left| budget.min(left));
+    report.units = most;
     report.units_left = plan.ceiling_left;
     // Forms are found as pages are read: with `--forms all`, every request
     // may be a POST form, so the most is the whole budget.
-    report.state_changing = if all { plan.would_send } else { 0 };
+    report.state_changing = if all { most } else { 0 };
     report.browser = prepared.browser.as_ref().map(BrowserPrep::shown);
     let mut reply = Reply::new(report.clone());
     if prepared.browser.is_some() {
@@ -634,12 +638,14 @@ fn dry_run(ctx: &EngineCtx, prepared: Prepared) -> Reply<CrawlReport> {
             report.units
         ),
     ));
-    if plan.within_ceiling == Some(false) {
+    if let Some(left) = plan.ceiling_left.filter(|left| budget > *left) {
         reply = reply.advise(Advice::new(
             AdviceLevel::Warn,
-            "ceiling-short",
-            "the pass's requests ceiling has fewer units left than the crawl may spend; it ends \
-             when the ceiling does",
+            "budget-over-pass",
+            format!(
+                "the crawl's budget is {budget} request(s) and the pass has {left} unit(s) left: \
+                 it sends at most {left}, and ends when the pass's ceiling does"
+            ),
         ));
     }
     reply

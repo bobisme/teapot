@@ -7,7 +7,7 @@ Find IDORs
 1. The requests to compare: browse as one user first
    teapot flows list 'host:app.example.test'
 
-2. Count what replaying them as bob and as nobody costs (2 units per endpoint plus one per session)
+2. Count what replaying them as bob and as nobody costs (2 units per endpoint plus one per session). The compare takes the newest flow of each endpoint shape; --all takes every flow the filter matches, and costs as much per flow. A dry run previews only the run with the same filter and flags (--all, --methods, --reference, --sessions)
    teapot authz compare 'host:app.example.test' --sessions bob,anon --dry-run
 
 3. Replay them and read one line per endpoint and session (`same` marked `check` is the one to look at)

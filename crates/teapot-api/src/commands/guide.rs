@@ -237,7 +237,7 @@ pub const TOPICS: &[Topic] = &[
                 "teapot requests send POST https://app.example.test/api/items --body '{\"qty\":1}' --dry-run",
             ),
             step(
-                "Send it (scope and the pass still decide; exit 2 `outcome-unknown` means bytes were written and no answer came, and it is never sent again)",
+                "Send it (scope and the pass still decide). Exit 2 `outcome-unknown` means bytes were written and no answer came: the server may have acted on it, so look at the target before sending it again (`teapot flows show` of the flow says so, with the `teapot flows replay` that sends it again); teapot does not send it again by itself",
                 "teapot requests send POST https://app.example.test/api/items --body '{\"qty\":1}'",
             ),
             step("Compare the two sends", "teapot flows diff @-1 @last"),
@@ -653,7 +653,7 @@ pub const TOPICS: &[Topic] = &[
             ),
             // bn-yur1: authz compare.
             step(
-                "Count what replaying them as bob and as nobody costs (2 units per endpoint plus one per session)",
+                "Count what replaying them as bob and as nobody costs (2 units per endpoint plus one per session). The compare takes the newest flow of each endpoint shape; --all takes every flow the filter matches, and costs as much per flow. A dry run previews only the run with the same filter and flags (--all, --methods, --reference, --sessions)",
                 "teapot authz compare 'host:app.example.test' --sessions bob,anon --dry-run",
             ),
             step(

@@ -72,6 +72,9 @@ pub struct Style {
     /// The result field that holds a table's rows inside a record
     /// (`CommandSpec::rows_field`).
     pub rows_field: Option<String>,
+    /// bn-32pm: nested objects one fact per line
+    /// (`CommandSpec::facts_as_lines`).
+    pub facts: bool,
 }
 
 /// Writes a finished result.
@@ -277,6 +280,7 @@ mod tests {
             header: true,
             bool_words: &[],
             rows_field: None,
+            facts: false,
         }
     }
 

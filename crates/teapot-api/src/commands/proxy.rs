@@ -370,8 +370,10 @@ impl Command for ProxyStatusCommand {
          refused since the engine started: `total`, the audit rows written for them \
          (`rows`; the first per script, reason and destination at once, repeats as \
          one counted row a minute), `pending` (counted, not written yet) and \
-         `failed_writes`; `scripts list` has the count per script.",
+         `failed_writes`; `scripts list` has the count per script. The text output is one \
+         fact per line (`health.flows.total  12`).",
     )
+    .facts_as_lines()
     .examples(&[
         Example::new("Show the engine", "teapot proxy status"),
         Example::new("Everything, as JSON", "teapot proxy status --json"),

@@ -58,10 +58,16 @@ struct World {
     hostile: SocketAddr,
     /// Everything the binary printed, for the "no value" check.
     seen: std::cell::RefCell<Vec<String>>,
+    /// The pass's `requests` ceiling, if it has one (bn-32pm).
+    ceiling: Option<u64>,
 }
 
 impl World {
     fn new(testbed: SocketAddr, hostile: SocketAddr) -> Self {
+        Self::with_ceiling(testbed, hostile, None)
+    }
+
+    fn with_ceiling(testbed: SocketAddr, hostile: SocketAddr, ceiling: Option<u64>) -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
         for dir in ["bin", "run", "p"] {
             fs::create_dir(tmp.path().join(dir)).expect("dir");
@@ -73,6 +79,7 @@ impl World {
             testbed,
             hostile,
             seen: std::cell::RefCell::new(Vec::new()),
+            ceiling,
         };
         world.write_pass();
         let (exit, value) = world.json(&[
@@ -108,12 +115,15 @@ impl World {
                 .expect("format")
         };
         let now = OffsetDateTime::now_utc();
+        let ceilings = self
+            .ceiling
+            .map_or_else(String::new, |n| format!("\n[ceilings]\nrequests = {n}\n"));
         let text = format!(
             "format = 1\nid = \"teapot-crawl-cli\"\nname = \"teapot crawl cli tests\"\n\n\
              [approval]\nowner = \"teapot tests (loopback only)\"\nreference = \"bn-32p3\"\n\
              operator = \"teapot tests\"\nvalid_from = {}\nvalid_until = {}\nrevoked = false\n\n\
              [[destination]]\nlabel = \"testbed\"\naddress = \"127.0.0.1\"\nprotocol = \"tcp\"\nports = {}\n\n\
-             [[destination]]\nlabel = \"hostile\"\naddress = \"127.0.0.1\"\nprotocol = \"tcp\"\nports = {}\n",
+             [[destination]]\nlabel = \"hostile\"\naddress = \"127.0.0.1\"\nprotocol = \"tcp\"\nports = {}\n{ceilings}",
             stamp(now - time::Duration::hours(1)),
             stamp(now + time::Duration::days(1)),
             self.testbed.port(),
@@ -829,4 +839,43 @@ fn the_crawl_of_the_testbed_finds_every_http_endpoint_and_never_logs_out() {
     for printed in w.seen.borrow().iter() {
         assert!(!printed.contains(&sid), "{printed}");
     }
+}
+
+/// bn-32pm: a dry run's units are the most the crawl may spend, the
+/// smaller of its budget and what the pass has left, and a budget over
+/// what the pass has left says so with both numbers (`budget-over-pass`).
+#[test]
+fn a_dry_run_under_a_pass_ceiling_shows_what_the_pass_lets_it_spend() {
+    let testbed = teapot_testbed::server::Testbed::start().expect("testbed");
+    let w = World::with_ceiling(testbed.http_addr(), hostile_origin(), Some(600));
+    let (exit, value) = w.json(&["scope", "add", "127.0.0.1"]);
+    assert_eq!(exit, 0, "{value:#}");
+    let seed = w.url("/app/account");
+    let over = |value: &Value| {
+        value["advice"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|a| a["type"] == "budget-over-pass")
+            .and_then(|a| a["message"].as_str())
+            .map(str::to_owned)
+    };
+    // The budget (10000) is over what the pass has left (600).
+    let dry = w.crawl("start", &[&seed, "--mode", "http", "--dry-run"], 0);
+    assert_eq!(dry["crawl"]["units"], 600, "{dry:#}");
+    assert_eq!(dry["crawl"]["units_left"], 600, "{dry:#}");
+    let message = over(&dry).unwrap_or_else(|| panic!("no budget-over-pass: {dry:#}"));
+    assert!(
+        message.contains("10000") && message.contains("600"),
+        "{message}"
+    );
+    // A budget under it: its own number, and no advice.
+    let dry = w.crawl(
+        "start",
+        &[&seed, "--mode", "http", "--max-requests", "40", "--dry-run"],
+        0,
+    );
+    assert_eq!(dry["crawl"]["units"], 40, "{dry:#}");
+    assert!(over(&dry).is_none(), "{dry:#}");
+    assert_eq!(w.flows(), 0, "a dry run sends nothing");
 }

@@ -14,7 +14,7 @@ expression: pretty(schema)
             "type": "boolean"
           },
           "from": {
-            "description": "The flows, as comma-separated IDs (`401,405,412`).",
+            "description": "The flows, as comma-separated IDs (`401,405,412`). The steps are\nin flow order whatever the order given (later steps use values from\nearlier answers).",
             "type": "string"
           },
           "keep_literals": {

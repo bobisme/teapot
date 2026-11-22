@@ -360,6 +360,7 @@ fn apply_spec(style: &mut format::Style, spec: &teapot_api::registry::CommandSpe
     style.ascii = spec.ascii_text;
     style.bool_words = spec.bool_words;
     style.rows_field = spec.rows_field.map(str::to_owned);
+    style.facts = spec.facts_as_lines;
     if style.fields.is_empty() {
         style.fields = spec.columns.iter().map(|c| (*c).to_owned()).collect();
     }

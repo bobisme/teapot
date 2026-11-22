@@ -440,7 +440,16 @@ fn the_planted_idor_is_same_the_controls_denied_and_no_value_is_shown() {
     // The IDOR: bob's order as alice is the reference's answer.
     let idor = cell(&got, order, "alice");
     assert_eq!(idor["class"], "same", "{idor:#}");
-    assert_eq!(idor["note"], "check: another session got the same answer");
+    // bn-32pm: the matrix's word for the cell: `seen-only-as` once the site
+    // map has bob's order (seen only in his traffic), `check` before.
+    let word = idor["surprise"].as_str().expect("surprising");
+    assert!(["seen-only-as", "check"].contains(&word), "{idor:#}");
+    assert!(
+        idor["note"]
+            .as_str()
+            .is_some_and(|n| n.starts_with(&format!("{word}:"))),
+        "{idor:#}"
+    );
     let diff = idor["diff"].as_str().expect("a diff command");
     assert!(diff.starts_with("teapot flows diff "), "{diff}");
     assert_eq!(cell(&got, order, "anon")["class"], "denied");
@@ -449,13 +458,14 @@ fn the_planted_idor_is_same_the_controls_denied_and_no_value_is_shown() {
     assert_eq!(cell(&got, users, "alice")["class"], "denied");
     assert_eq!(cell(&got, users, "bob")["class"], "denied");
     assert_eq!(cell(&got, users, "anon")["class"], "denied");
-    // The public catalog: everyone gets it, and anonymous too: `public?`.
+    // The public catalog: everyone gets it, and anonymous too: `public`.
     let public = cell(&got, catalog, "bob");
     assert_eq!(public["class"], "same", "{public:#}");
+    assert_eq!(public["surprise"], "public", "{public:#}");
     assert!(
         public["note"]
             .as_str()
-            .is_some_and(|n| n.starts_with("public?")),
+            .is_some_and(|n| n.starts_with("public:")),
         "{public:#}"
     );
     // No reference session: skipped, nothing sent for it.
@@ -516,8 +526,10 @@ fn the_planted_idor_is_same_the_controls_denied_and_no_value_is_shown() {
     assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
     let text = stdout(&out);
     assert!(text.contains("same"), "{text}");
+    // bn-32pm: the matrix's word (`seen-only-as` once the site map has it).
     assert!(
-        text.contains("check: another session got the same answer"),
+        text.contains("seen-only-as: the site map saw it only")
+            || text.contains("check: another session got the same answer"),
         "{text}"
     );
     assert!(text.contains("teapot flows diff "), "{text}");

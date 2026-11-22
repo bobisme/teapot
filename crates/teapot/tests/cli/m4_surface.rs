@@ -1131,6 +1131,15 @@ const PRINTED_TEMPLATES: &[(&str, &str)] = &[
     ),
     ("teapot flows list {}", "teapot/tests/cli/sitemap.rs"),
     ("teapot flows list shape:{}", "teapot/tests/cli/sitemap.rs"),
+    // bn-32pm: the `unexplained-values` advice of a create or check.
+    (
+        "teapot flows list res.body:{}",
+        "teapot/tests/cli/macros_record.rs",
+    ),
+    (
+        "teapot macros record {} --session {}",
+        "teapot/tests/cli/macros_record.rs",
+    ),
     (
         "teapot flows replay {} --session {}",
         "teapot/tests/cli/session_flag.rs",

@@ -425,6 +425,95 @@ fn run_printed(world: &World, line: &str, want: i32) -> Output {
     out
 }
 
+/// The advice of one type, if the envelope has it.
+fn advice_of<'a>(v: &'a Value, kind: &str) -> Option<&'a Value> {
+    v["advice"]
+        .as_array()
+        .and_then(|a| a.iter().find(|a| a["type"] == kind))
+}
+
+/// bn-32pm (the M4 exit's agent): the testbed checkout's basket and
+/// confirm without the page before them, named confirm first. The steps
+/// are in flow order and an advice says so (`steps-in-flow-order`); the
+/// page's tokens are unexplained and an advice (`unexplained-values`)
+/// gives the `flows list` that finds the page (run as printed: it lists
+/// it) and the recording of the whole sequence (run as printed too).
+fn without_the_page(world: &World, ids: &[u64]) {
+    let (page, basket, confirm) = (ids[2], ids[3], ids[4]);
+    let from = format!("{confirm},{basket}");
+    let (v, _) = world.json(
+        &[
+            "macros",
+            "create",
+            "partial",
+            "--from",
+            &from,
+            "--session",
+            "alice",
+            "--dry-run",
+        ],
+        0,
+    );
+    let steps: Vec<u64> = v["recorded"]["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .filter_map(|s| s["flow"].as_u64())
+        .collect();
+    assert_eq!(steps, [basket, confirm], "{v:#}");
+    let order = advice_of(&v, "steps-in-flow-order")
+        .and_then(|a| a["message"].as_str())
+        .unwrap_or_else(|| panic!("no steps-in-flow-order: {v:#}"));
+    assert!(order.ends_with(&format!(": {basket},{confirm}")), "{order}");
+    // In flow order already: no such advice.
+    let (same, _) = world.json(
+        &[
+            "macros",
+            "create",
+            "partial",
+            "--from",
+            &format!("{basket},{confirm}"),
+            "--session",
+            "alice",
+            "--dry-run",
+        ],
+        0,
+    );
+    assert!(
+        advice_of(&same, "steps-in-flow-order").is_none(),
+        "{same:#}"
+    );
+
+    let advice = advice_of(&v, "unexplained-values")
+        .unwrap_or_else(|| panic!("no unexplained-values: {v:#}"));
+    let find = advice["command"].as_str().expect("a command");
+    // The CLI adds the project it ran in; this world adds its own.
+    let find = find.split(" --project ").next().unwrap_or(find);
+    assert_eq!(
+        find, "teapot flows list res.body:checkout_token",
+        "{advice:#}"
+    );
+    let message = advice["message"].as_str().expect("message");
+    let record = "teapot macros record partial --session alice";
+    assert!(message.ends_with(record), "{message}");
+    // Both run as printed: the list finds the page; the recording starts.
+    let mut words: Vec<&str> = find.split_whitespace().skip(1).collect();
+    words.push("--json");
+    let out = world.run(&words);
+    assert_eq!(code(&out), 0, "{find}: {}", stderr(&out));
+    let listed: Value = serde_json::from_str(stdout(&out).trim()).expect("json");
+    assert!(
+        listed["flows"]
+            .as_array()
+            .expect("flows")
+            .iter()
+            .any(|f| f["id"] == page),
+        "{find} does not list the page {page}: {listed:#}"
+    );
+    run_printed(world, record, 0);
+    run_printed(world, "teapot macros stop --discard", 0);
+}
+
 fn audit_commands(root: &Path) -> Vec<(String, i64, String)> {
     let conn = teapot_store::open::open_read(&ProjectDir::new(root)).expect("open");
     teapot_store::audit::recent(&conn, 1000)
@@ -1047,6 +1136,7 @@ fn the_testbed_checkout_records_as_three_steps_with_every_rotating_value_a_rule_
         .collect();
     assert_eq!(unexplained, [], "{v:#}");
     assert_eq!(r["secrets"], serde_json::json!([]), "{v:#}");
+    without_the_page(&world, &ids);
     let rules: Vec<&str> = r["rules"]
         .as_array()
         .expect("rules")

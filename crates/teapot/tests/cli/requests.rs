@@ -665,4 +665,19 @@ fn a_lost_connection_after_the_write_exits_2_outcome_unknown_and_keeps_the_flow(
     let flows = w.flows();
     assert_eq!(flows.len(), 1, "{flows:?}");
     assert_eq!(flows[0]["state"], "interrupted", "{flows:?}");
+    // bn-32pm: the advice `flows show` gives such a flow, with the command
+    // that would send it again (not run: it would send).
+    let id = flows[0]["id"].as_u64().expect("id");
+    let advice = value["advice"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|a| a["type"] == "outcome-unknown")
+        .unwrap_or_else(|| panic!("no outcome-unknown advice: {value:#}"));
+    let command = advice["command"].as_str().expect("command");
+    assert_eq!(
+        command.split(" --project ").next(),
+        Some(format!("teapot flows replay {id}").as_str()),
+        "{advice:#}"
+    );
 }

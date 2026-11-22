@@ -842,18 +842,23 @@ pub async fn compare_flow<R: Resolve + 'static, D: Dial>(
     out
 }
 
-/// The note on each cell of one flow: `check` or `public?`.
+/// The mark on each cell of one flow: `public`, `seen-only-as` or `check`.
 ///
-/// A `same` of a session other than the reference is marked `check`
-/// (module docs of `teapot_api::commands::authz_compare`). When anonymous
-/// got the same answer too, every such cell says `public?` instead.
+/// A `same` of a session other than the reference is marked (module docs
+/// of `teapot_api::commands::authz_compare`); when anonymous got the same
+/// answer too, every such cell is `public`.
 ///
 /// bn-10kq: the rule is `teapot_core::authz::surprise`, which `authz
 /// matrix` applies for its `surprising` flag, so the two never disagree on
-/// which cells are marked. The compare has no sessions-seen data, so its
-/// codes are `public` (`public?`) or `check`.
+/// which cells are marked. bn-32pm: with `seen_in`, the site map's
+/// sessions seen for the shape (what the matrix reads), the code is the
+/// one the matrix shows: `public`, `seen-only-as` or `check`.
 #[must_use]
-pub fn notes(reference: Option<&SessionRef>, cells: &[Cell]) -> Vec<Option<&'static str>> {
+pub fn notes(
+    reference: Option<&SessionRef>,
+    cells: &[Cell],
+    seen_in: Option<&[String]>,
+) -> Vec<Option<teapot_core::authz::Surprise>> {
     let anon_same = cells
         .iter()
         .any(|c| c.session == teapot_core::session::ANON && c.class == "same");
@@ -865,9 +870,8 @@ pub fn notes(reference: Option<&SessionRef>, cells: &[Cell]) -> Vec<Option<&'sta
                 class: c.class,
                 reference: reference.map(SessionRef::as_str),
                 anon_same,
-                seen_in: None,
+                seen_in,
             })
-            .map(teapot_core::authz::Surprise::compare_note)
         })
         .collect()
 }
@@ -1034,29 +1038,25 @@ mod tests {
 
     #[test]
     fn a_same_of_another_session_is_marked_and_anonymous_same_makes_it_public() {
+        use teapot_core::authz::Surprise;
         let bob = SessionRef::parse("bob").expect("name");
-        let marked = notes(
+        let cells = [
+            cell("alice", "same"),
+            cell("anon", "denied"),
+            cell("admin", "different"),
+        ];
+        let marked = notes(Some(&bob), &cells, None);
+        assert_eq!(marked, vec![Some(Surprise::Check), None, None]);
+        // bn-32pm: seen only in bob's traffic: the matrix's `seen-only-as`.
+        let seen = ["bob".to_owned()];
+        let marked = notes(Some(&bob), &cells, Some(&seen));
+        assert_eq!(marked, vec![Some(Surprise::SeenOnlyAs), None, None]);
+        let public = notes(
             Some(&bob),
-            &[
-                cell("alice", "same"),
-                cell("anon", "denied"),
-                cell("admin", "different"),
-            ],
+            &[cell("alice", "same"), cell("anon", "same")],
+            Some(&seen),
         );
-        assert_eq!(
-            marked,
-            vec![
-                Some("check: another session got the same answer"),
-                None,
-                None
-            ]
-        );
-        let public = notes(Some(&bob), &[cell("alice", "same"), cell("anon", "same")]);
-        assert!(
-            public
-                .iter()
-                .all(|n| n.is_some_and(|t| t.starts_with("public?")))
-        );
+        assert!(public.iter().all(|n| *n == Some(Surprise::Public)));
     }
 
     #[test]

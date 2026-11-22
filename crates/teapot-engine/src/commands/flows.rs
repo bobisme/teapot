@@ -518,17 +518,66 @@ fn list(ctx: &impl ProjectCtx, args: &FlowsListArgs) -> Result<Reply<FlowsListed
                 .with_command(list_command(args, Some(c))),
         );
     }
-    Ok(match first {
-        Some(id) => reply.next(format!("teapot flows show {id}")),
-        None => reply.advise(Advice::new(
+    if let Some(id) = first {
+        return Ok(reply.next(format!("teapot flows show {id}")));
+    }
+    let reply = reply.advise(Advice::new(
+        AdviceLevel::Info,
+        "no-flows",
+        if args.filter.is_empty() && after.is_none() {
+            "no flows are captured yet; send traffic through the proxy"
+        } else {
+            "no flow matches"
+        },
+    ));
+    Ok(match bare_word_advice(args) {
+        Some(advice) => reply.advise(advice),
+        None => reply,
+    })
+}
+
+/// bn-32pm: a filter that is one bare word matched nothing, and the word
+/// is an `is:` value or a filter key: what was probably meant. A bare word
+/// still matches what it always did (the URL); this only says.
+fn bare_word_advice(args: &FlowsListArgs) -> Option<Advice> {
+    let [word] = args.filter.as_slice() else {
+        return None;
+    };
+    let word = word.trim();
+    if word.is_empty() || !word.chars().all(|c| c.is_ascii_alphabetic() || c == '-') {
+        return None;
+    }
+    let lower = word.to_ascii_lowercase();
+    if teapot_core::filter::fields::IS_FLAGS
+        .iter()
+        .any(|(name, _)| *name == lower)
+    {
+        let meant = FlowsListArgs {
+            filter: vec![format!("is:{lower}")],
+            after: None,
+            ..args.clone()
+        };
+        return Some(
+            Advice::new(
+                AdviceLevel::Info,
+                "bare-word",
+                format!(
+                    "`{word}` is a bare word, matched against the URL; did you mean is:{lower}"
+                ),
+            )
+            .with_command(list_command(&meant, None)),
+        );
+    }
+    teapot_core::filter::fields::lookup(&lower).map(|_| {
+        Advice::new(
             AdviceLevel::Info,
-            "no-flows",
-            if args.filter.is_empty() && after.is_none() {
-                "no flows are captured yet; send traffic through the proxy"
-            } else {
-                "no flow matches"
-            },
-        )),
+            "bare-word",
+            format!(
+                "`{word}` is a bare word, matched against the URL; the key {lower}: takes a \
+                 value ({lower}:VALUE; the keys and values are in the help)"
+            ),
+        )
+        .with_command("teapot flows list --help")
     })
 }
 
@@ -1007,6 +1056,35 @@ fn absent_body(flow: &Flow, id: FlowId, kind: MessageKind) -> BodyView {
     }
 }
 
+/// The advice on a flow whose outcome is unknown, in one line.
+///
+/// bn-32pm: the server may have acted; look at the target first; the
+/// command that sends it again. `flows show` of such a flow and the
+/// `outcome-unknown` errors of `requests send` and `flows replay` carry it.
+#[must_use]
+pub fn outcome_unknown_advice(flow: u64) -> Advice {
+    Advice::new(
+        AdviceLevel::Warn,
+        "outcome-unknown",
+        format!(
+            "flow {flow}'s outcome is unknown: the server may have acted on it; look at the \
+             target before sending it again"
+        ),
+    )
+    .with_command(format!("teapot flows replay {flow}"))
+}
+
+/// bn-32pm: [`outcome_unknown_advice`] for a flow whose outcome is unknown
+/// and that was not sent again (one that was says so by its `retried_as`
+/// link).
+fn not_sent_again(detail: &FlowDetail) -> Option<Advice> {
+    let unknown = detail
+        .tags
+        .iter()
+        .any(|t| t == crate::replay::OUTCOME_UNKNOWN_TAG);
+    (unknown && detail.retried_as.is_none()).then(|| outcome_unknown_advice(detail.id))
+}
+
 /// bn-jo96: the job's one resend of `id`'s unknown outcome, by its link.
 fn with_retry_link(
     reader: &FlowReader,
@@ -1220,8 +1298,10 @@ fn same_body(received: Option<&Body>, sent: &Body) -> bool {
 }
 
 /// Says which body is which when teapot changed a message, so the client's
-/// is not read as the one sent (bn-3akz).
+/// is not read as the one sent (bn-3akz), and what to do before sending
+/// again a flow whose outcome is unknown (bn-32pm).
 fn changed_advice(detail: &FlowDetail, id: FlowId, advice: &mut Vec<Advice>) {
+    advice.extend(not_sent_again(detail));
     if detail.request_sent_body_info.is_some() || detail.request_sent_head.is_some() {
         advice.push(Advice::new(
             AdviceLevel::Info,

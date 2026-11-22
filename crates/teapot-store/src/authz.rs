@@ -497,6 +497,28 @@ pub fn matrix_shapes(
     rows.collect()
 }
 
+/// The sessions the site map saw a shape in (its node's `sessions`).
+///
+/// The facts `authz matrix` marks `seen-only-as` from (bn-32pm: the compare
+/// names a cell as the matrix does). `None` when the site map has no node
+/// for it; a damaged column reads as unknown.
+///
+/// # Errors
+///
+/// SQLite errors.
+pub fn seen_in(conn: &Connection, shape_key: &str) -> rusqlite::Result<Option<Vec<String>>> {
+    let mut stmt =
+        conn.prepare_cached("SELECT sessions FROM sitemap_nodes WHERE shape_key = ?1 LIMIT 1")?;
+    let text: Option<String> = stmt
+        .query_row([shape_key], |r| r.get(0))
+        .map(Some)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(other),
+        })?;
+    Ok(text.and_then(|t| serde_json::from_str(&t).ok()))
+}
+
 /// The session names that have a result, in byte order, at most `limit`.
 ///
 /// # Errors
