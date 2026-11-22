@@ -421,6 +421,10 @@ fn capture_from_the_testbed_login_makes_a_session_whose_jar_opens_the_account_pa
         0,
     );
     assert!(again.contains("replaced"), "{again}");
+    // bn-ptz7: the login's response set the cookie the session already held;
+    // replacing it is not "set no cookie", and no failed-login warning shows.
+    assert!(!again.contains("set no cookie"), "{again}");
+    assert!(!again.contains("may have failed"), "{again}");
     printed.push(again);
 
     // The user name, when named a secret, is kept out too.
