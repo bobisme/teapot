@@ -157,6 +157,14 @@ pub const KNOWN_COUNTERS: &[&str] = &[
     "vuln_delayed",
     "vuln_fix_switched",
     // bn-22hg: coupons redeemed (the race's proof), jitter and sleeper calls.
+    "coupon_racy_granted",
+    "coupon_racy_refused",
+    "coupon_safe_granted",
+    "coupon_safe_refused",
+    "jitter_calls",
+    "sleeper_calls",
+    "record_reads",
+    "record_foreign",
 ];
 
 /// A live session: who it belongs to.
@@ -183,7 +191,8 @@ pub struct State {
     // M5 (notes/m5-layout.md): one field per bone (and its line in `fresh`).
     // bn-1pp7: the fix switches.
     pub(super) active: super::active::ActiveState,
-    // bn-22hg: the coupons and the jitter RNG's seed.
+    // bn-22hg: the coupons, the jitter sequence's next index and the record steps.
+    pub(super) race: super::race::RaceState,
 }
 
 impl State {
@@ -211,6 +220,7 @@ impl State {
             // bn-1pp7.
             active: super::active::ActiveState::default(),
             // bn-22hg.
+            race: super::race::RaceState::default(),
         }
     }
 

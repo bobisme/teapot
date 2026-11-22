@@ -53,7 +53,7 @@
 //! match, and `why` is why firing on it would be wrong. Every other check
 //! must stay silent on it too.
 
-use crate::endpoints::app::{active, passive};
+use crate::endpoints::app::{active, passive, race};
 
 /// The scheme a row holds on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -284,6 +284,7 @@ pub fn expected() -> Vec<&'static Planted> {
     out.extend(active::EXPECTED.iter());
 
     // bn-22hg: the coupon race, jitter and sleeper.
+    out.extend(race::EXPECTED.iter());
 
     out
 }
@@ -300,6 +301,7 @@ pub fn clean() -> Vec<&'static Clean> {
     out.extend(active::CLEAN.iter());
 
     // bn-22hg: the coupon control and the rest.
+    out.extend(race::CLEAN.iter());
 
     out
 }

@@ -485,7 +485,9 @@ pub fn status_line(status: u16) -> String {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
         413 => "Payload Too Large",
+        429 => "Too Many Requests",
         417 => "Expectation Failed",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
@@ -618,6 +620,12 @@ mod tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().expect("test input is valid")
+    }
+
+    #[test]
+    fn status_line_names_409_and_429() {
+        assert_eq!(status_line(409), "HTTP/1.1 409 Conflict\r\n");
+        assert_eq!(status_line(429), "HTTP/1.1 429 Too Many Requests\r\n");
     }
 
     #[test]
