@@ -51,7 +51,9 @@ pub use command::{
     Example, Handler, ItemSink, Items, NoArgs, NoItems, Preview, Secret, StreamClosed,
     StreamHandler, Streaming, ValueHint,
 };
-pub use envelope::{Advice, AdviceLevel, Envelope, EnvelopeError, GateFailed, Reply};
+pub use envelope::{
+    Advice, AdviceLevel, Envelope, EnvelopeError, GateFailed, Reply, default_command,
+};
 pub use error::{CommandError, ErrorBody, ErrorClass, Exit, Failure, RegistryError, reason};
 pub use middleware::{Invocation, Middleware, Outcome, Prepare, Prepared};
 pub use schema::{ArgKind, ArgSpec, CommandInfo, CommandSchema, ValueType, error_schema};

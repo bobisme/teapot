@@ -77,6 +77,16 @@ pub enum Reference {
     SessionHeader(String),
 }
 
+impl Reference {
+    /// Whether the running session supplies the value when the macro runs
+    /// (its cookie or its header): such a value is explained, the session
+    /// holds the current one (bn-wg0a). A secret is a value stored once.
+    #[must_use]
+    pub const fn from_session(&self) -> bool {
+        matches!(self, Self::SessionCookie(_) | Self::SessionHeader(_))
+    }
+}
+
 impl fmt::Display for Reference {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
