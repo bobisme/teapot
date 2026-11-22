@@ -1,5 +1,5 @@
  teapot shop  proxy :8080  intercept -
- Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
  4 leads · open · tested or not · best first
  #2       9.0 w9  - lead.idor              GET shop.test/api/orders/{id} id  → teapot f…│ Detail
  #1       8.0 w8  - lead.reflection        GET shop.test/search q  → teapot flows show …│ #2 lead.idor on /api/orders/{id}

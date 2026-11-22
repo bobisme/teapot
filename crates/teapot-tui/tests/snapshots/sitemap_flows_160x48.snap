@@ -1,5 +1,5 @@
  teapot  proxy offline  intercept on  session: none
- Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
  2 hosts, 33 endpoints · 1 host out of scope hidden, 1 endpoint (o shows them) · the map is up to date
 Site map ▸ keys here                                         Method   Flows Blk/Ref Status     │ 12 flows of GET /api/orders/{id}
 ▾ http://new.test:8080 (1)                                                                     │             # Method  Host        Path               St    Size

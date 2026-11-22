@@ -1,0 +1,24 @@
+ teapot shop  proxy :8080  intercept -
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
+ 6 jobs · 2 running · every state · newest first
+ #9     fuzz          running       [........]    40/500 ref 0 blk 0  1m05s
+ #8     scan          running       [#.......]  143/1000 ref 3 blk 2  1m05s
+ #7     crawl         completed     [#.......]    89/500 ref 14 blk 0  1m05s
+ #6     race          completed                       20 ref 0 blk 0  1m05s
+ Detail
+ #8 scan · running
+ sent 143/1000 · refused 3 · blocked 2 · errors 1
+ units 143 · waiting 1 · elapsed 1m05s of 10m00s
+ started 2026-11-22T10:00:00Z · session alice
+
+ Scan
+ stage checking · incomplete: running
+ endpoints 2/6 done · 1 blocked · work run 17/40 · check errors 0
+ work not run: silent 5
+ probe: 12 points · 3 reacted · 8 silent · 1 blocked
+ 8 skipped as silent
+ refused 3: out-of-scope 3
+x stop · Tab pane · s sort · m matched · o flow · f running · Ctrl-R reread
+
+
+ q quit  Ctrl+c quit  Ctrl+x stop  ↑↓ move  h column  Left column  ? help

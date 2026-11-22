@@ -177,22 +177,9 @@ pub fn refreshed(app: &mut App) -> Cmd<Msg> {
     Cmd::None
 }
 
-/// The id of the action the `jobs: N` item and its key run.
+/// The id of the action the `jobs: N` item and its key run (bn-20dy: it shows
+/// the Jobs view, `views::jobs::show`; it opened the result overlay before).
 pub const JOBS_OPEN: &str = "jobs.open";
-
-/// The command `jobs: N` opens in the result overlay.
-// bn-32p3: crawl status
-pub const JOBS_COMMAND: &str = "jobs.list";
-
-/// `B` or a click on `jobs: N`: the running jobs in the command result
-/// overlay (the same reply the `:` line opens).
-pub fn open_jobs(app: &mut App) -> Cmd<Msg> {
-    crate::app::actions::run_call(
-        app,
-        crate::overlays::command_line::RUN,
-        Call::new(JOBS_COMMAND, json!({"state": "running"})),
-    )
-}
 
 #[cfg(test)]
 mod tests {

@@ -1,0 +1,24 @@
+ teapot shop  proxy :8080  intercept -
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
+ 6 jobs · 2 running · every state · newest first
+ #9     fuzz          running       [........]    40/500 ref 0 blk 0  1m05s
+ #8     scan          running       [#.......]  143/1000 ref 3 blk 2  1m05s
+ #7     crawl         completed     [#.......]    89/500 ref 14 blk 0  1m05s
+ #6     race          completed                       20 ref 0 blk 0  1m05s
+ Detail
+ #6 race · completed
+ sent 20 · refused 0 · blocked 0 · errors 1
+ units 20 · waiting 0 · elapsed 1m05s of 10m00s
+ started 2026-11-22T10:00:00Z · session alice · numbers as stored
+
+ Race
+ POST /coupon/redeem on https://shop.test:443 · 20 requests · released
+ last bytes released 20 · spread 1200 ns · other traffic to the host while
+   held 0
+ 3 counted as success (2xx) · --once: more than one is a finding
+
+ How the answers ended (the largest group last)
+x stop · Tab pane · s sort · m matched · o flow · f running · Ctrl-R reread
+
+
+ q quit  Ctrl+c quit  Ctrl+x stop  ↑↓ move  h column  Left column  ? help

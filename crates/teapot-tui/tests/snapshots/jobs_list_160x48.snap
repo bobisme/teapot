@@ -1,0 +1,48 @@
+ teapot shop  proxy :8080  intercept -
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
+ 6 jobs · 2 running · every state · newest first
+ #9     fuzz          running       [........]    40/500 ref 0 blk 0  1m05s             │ Detail
+ #8     scan          running       [#.......]  143/1000 ref 3 blk 2  1m05s             │ #9 fuzz · running
+ #7     crawl         completed     [#.......]    89/500 ref 14 blk 0  1m05s            │ GET /api/items?id=1 · sniper · p1:query:id
+ #6     race          completed                       20 ref 0 blk 0  1m05s             │ rows 3/500 planned · matched 2 · different 2 · unknown 0 · skipped 0
+ #5     authz-compare stopped       [##......]    30/100 ref 1 blk 0  1m05s  operator   │ statuses: 200 x2 · 404 x1
+ #4     macro-run     failed        [#.......]     12/50 ref 0 blk 0  1m05s  step-failed│ sent 40/500 · refused 0 · blocked 0 · errors 1
+                                                                                        │ units 40 · waiting 1 · elapsed 1m05s of 10m00s
+                                                                                        │ 3 rows · by seq ascending
+                                                                                        │seq     payload                  status length    time ms  similar diff
+                                                                                        │0       p0                       404    100       3.0      1.00    same
+                                                                                        │1       !admin                   200    137       4.0      0.90    same
+                                                                                        │2       p2                       500    174       5.0      0.80    same
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+x stop · Tab pane · s sort · m matched · o flow · f running · Ctrl-R reread
+
+
+ q quit  Ctrl+c quit  Ctrl+x stop  ↑↓ move  h column  Left column  l column  Right column  Tab pane  BackTab pane  Enter open  o flow  s sort  m matched  ? help

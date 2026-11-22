@@ -1,5 +1,5 @@
  teapot  proxy offline  intercept on  session: none
- Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
  1 host, 4 endpoints · the map is up to date
 Site map ▸ keys here                                         Method   Flows Blk/Ref Status     │ 1 flow of POST /graphql
 ▾ https://evil\x1b[2J\x07\u{202e}.test (4)                                                     │             # Method  Host        Path               St    Size

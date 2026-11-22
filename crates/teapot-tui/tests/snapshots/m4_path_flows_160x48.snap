@@ -1,5 +1,5 @@
  teapot shop  proxy :8080  intercept -  session: alice
- Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
              # Method  Host              Path                         St    Size Type      Time│ Request   Response   Timing   Notes
             57 GET     shop.test         /api/orders/1001            200    131b json       8ms│#60 GET https://shop.test/api/orders/1001 → 200 OK · 8 ms
             58 GET     shop.test         /api/orders/1001            200    131b json       8ms│GET /api/orders/1001 HTTP/1.1

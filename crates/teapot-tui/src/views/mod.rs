@@ -48,6 +48,8 @@ pub enum View {
     /// The leads, ranked, with a detail pane.
     Leads,
     // bn-20dy: Jobs (key 7).
+    /// The jobs: progress and results of crawls, scans, fuzz runs and races.
+    Jobs,
 }
 
 impl View {
@@ -69,6 +71,7 @@ impl View {
         // bn-26xc: Leads.
         Self::Leads,
         // bn-20dy: Jobs.
+        Self::Jobs,
     ];
 
     /// The tab's text.
@@ -88,6 +91,7 @@ impl View {
             // bn-26xc: Leads.
             Self::Leads => "Leads",
             // bn-20dy: Jobs.
+            Self::Jobs => "Jobs",
         }
     }
 
@@ -108,6 +112,7 @@ impl View {
             // bn-26xc: actions::LEADS.
             Self::Leads => actions::LEADS,
             // bn-20dy: actions::JOBS.
+            Self::Jobs => actions::JOBS,
         }
     }
 }

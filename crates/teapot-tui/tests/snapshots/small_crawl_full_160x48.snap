@@ -1,5 +1,5 @@
  teapot  proxy ?  intercept -
- Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
              # Method  Host   ┌ crawl start ─────────────────────────────────────────────────────────────────────────────────────┐es
                               │ ok                                                                                               │
                               │ crawl job 7: running, http, as alice, 12 pages, 1 failed, 2 refused, 137 units                   │

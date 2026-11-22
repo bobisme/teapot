@@ -1,0 +1,48 @@
+ teapot shop  proxy :8080  intercept -
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings │ Leads │ Jobs
+ 6 jobs · 2 running · every state · newest first
+ #9     fuzz          running       [........]    40/500 ref 0 blk 0  1m05s             │ Detail
+ #8     scan          running       [#.......]  143/1000 ref 3 blk 2  1m05s             │ #8 scan · running
+ #7     crawl         completed     [#.......]    89/500 ref 14 blk 0  1m05s            │ sent 143/1000 · refused 3 · blocked 2 · errors 1
+ #6     race          completed                       20 ref 0 blk 0  1m05s             │ units 143 · waiting 1 · elapsed 1m05s of 10m00s
+ #5     authz-compare stopped       [##......]    30/100 ref 1 blk 0  1m05s  operator   │ started 2026-11-22T10:00:00Z · session alice
+ #4     macro-run     failed        [#.......]     12/50 ref 0 blk 0  1m05s  step-failed│
+                                                                                        │ Scan
+                                                                                        │ stage checking · incomplete: running
+                                                                                        │ endpoints 2/6 done · 1 blocked · work run 17/40 · check errors 0
+                                                                                        │ work not run: silent 5
+                                                                                        │ probe: 12 points · 3 reacted · 8 silent · 1 blocked
+                                                                                        │ 8 skipped as silent
+                                                                                        │ refused 3: out-of-scope 3
+                                                                                        │ stopped on blocked hosts: cdn.shop.test
+                                                                                        │ findings so far: 3 reported (2 new)
+                                                                                        │ critical 0 · high 1 · medium 1 · low 1 · info 0
+                                                                                        │ 4 points skipped for their method (not GET or HEAD)
+                                                                                        │ to include them: teapot scan start --methods all --yes
+                                                                                        │
+                                                                                        │ Endpoints (2 of 6)
+                                                                                        │ done     GET    https://shop.test:443/api/orders/{id} 8/8 work
+                                                                                        │ running  GET    https://shop.test:443/search 1/4 work
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+                                                                                        │
+x stop · Tab pane · s sort · m matched · o flow · f running · Ctrl-R reread
+
+
+ q quit  Ctrl+c quit  Ctrl+x stop  ↑↓ move  h column  Left column  l column  Right column  Tab pane  BackTab pane  Enter open  o flow  s sort  m matched  ? help

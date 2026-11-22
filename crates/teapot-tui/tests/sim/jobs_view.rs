@@ -1,2 +1,1671 @@
-//! Simulator tests of the Jobs view. Owner: bn-20dy (M5,
-//! notes/m5-layout.md).
+//! Simulator tests of the Jobs view. Owner: bn-20dy (M5, notes/m5-layout.md).
+//!
+//! A stand-in engine answers by command name and records every call. Its
+//! replies are the real types of `teapot_api::commands` (`jobs`, `scan`,
+//! `fuzz`, `crawl`, `flows_race`) serialised through serde, so a change of a
+//! shape fails to compile here, not on a screen. `jobs list` is newest first
+//! and honours `--state`, `--before` and `--limit`; `fuzz results` sorts,
+//! filters and pages as the store does (and can generate 200,000 rows without
+//! holding them); `jobs stop` ends a running job.
+//!
+//! Covered: the list with kind, state, budget, refused and blocked at both
+//! sizes (snapshots); a running fuzz job's grid appending rows while shown;
+//! sorting by length (the command sorts, the view asks) and the matched-only
+//! filter; stop asking first and then showing `stopped`; the header count
+//! opening the view; 10,000 and 200,000 rows virtualised and paged; the detail
+//! of a scan, a crawl and a race; the calls per tick; a session that never
+//! opens the view costing nothing; hostile text (escape sequences, bidi and
+//! zero-width characters, megabyte strings); refusals with their fix; the
+//! keys that reach the view.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use teapot_api::commands::crawl::{CrawlAuth, CrawlCut, CrawlReport, CrawlSettings, ReasonCount};
+use teapot_api::commands::findings::SeverityCounts;
+use teapot_api::commands::flows::FlowRow;
+use teapot_api::commands::flows_race::{FlowRaced, RaceGroup};
+use teapot_api::commands::fuzz::{
+    FuzzPosition, FuzzReport, FuzzResults, FuzzRow, FuzzSort, StatusCount,
+};
+use teapot_api::commands::jobs::{JobListed, JobStopped, JobsStopped};
+use teapot_api::commands::scan::{
+    MethodSkips, ScanEndpoint, ScanFindings, ScanPlanned, ScanProbe, ScanProgress, ScanReport,
+    ScanRepros, ScanSelection, ScanSettings,
+};
+use teapot_api::commands::sessions::{SessionSource, SessionUsed};
+use teapot_api::registry::{CommandError, Confirmation, Envelope, ItemSink};
+use teapot_tui::app::App;
+use teapot_tui::app::actions::ACTIONS;
+use teapot_tui::app::client::{Call, CommandClient, SharedClient};
+use teapot_tui::bridge::{Bridge, Feed};
+use teapot_tui::render_backend::grid::GridPos;
+use teapot_tui::render_backend::{
+    Event, Key, KeyCode, LogBuffer, Mouse, MouseKind, Screen, Simulator,
+};
+use teapot_tui::views::View;
+use teapot_tui::views::jobs::{MAX_CELL_CHARS, PAGE, Pane, WINDOW};
+
+use super::support::{LARGE, SMALL, assert_snapshot, done, noise_count_reply};
+
+/// The marker a fixture carries in fields the view must never draw.
+const MARKER: &str = "marker-credential-5e1a";
+
+// ---- a stand-in engine -----------------------------------------------------------
+
+/// How a fuzz job's rows are made.
+#[derive(Debug)]
+enum Rows {
+    /// Rows held, sorted and filtered as the store does.
+    Held(Vec<FuzzRow>),
+    /// `n` rows made on demand (order `seq` only): a big run held nowhere.
+    Generated(u64),
+}
+
+#[derive(Debug, Default)]
+struct Engine {
+    calls: Vec<Call>,
+    /// Every job; `jobs list` gives them newest (highest id) first.
+    jobs: Vec<JobListed>,
+    rows: BTreeMap<u64, Rows>,
+    fuzz: BTreeMap<u64, FuzzReport>,
+    scans: BTreeMap<u64, ScanReport>,
+    crawls: BTreeMap<u64, CrawlReport>,
+    races: BTreeMap<u64, FlowRaced>,
+    active_jobs: u64,
+    refuse: BTreeMap<String, CommandError>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Fake(Arc<Mutex<Engine>>);
+
+impl Fake {
+    fn with(&self, f: impl FnOnce(&mut Engine)) {
+        f(&mut self.0.lock().expect("lock"));
+    }
+
+    fn calls(&self, command: &str) -> Vec<Call> {
+        self.0
+            .lock()
+            .expect("lock")
+            .calls
+            .iter()
+            .filter(|c| c.command == command)
+            .cloned()
+            .collect()
+    }
+
+    fn all_calls(&self) -> Vec<Call> {
+        self.0.lock().expect("lock").calls.clone()
+    }
+
+    /// Calls of the commands this view makes.
+    fn jobs_calls(&self) -> usize {
+        self.all_calls()
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c.command.as_str(),
+                    "jobs.list"
+                        | "jobs.stop"
+                        | "crawl.status"
+                        | "scan.status"
+                        | "fuzz.status"
+                        | "fuzz.results"
+                )
+            })
+            .count()
+    }
+
+    fn refuse(&self, command: &str, error: CommandError) {
+        self.with(|e| {
+            e.refuse.insert(command.to_owned(), error);
+        });
+    }
+
+    fn handle(&self) -> SharedClient {
+        SharedClient::new(self.clone())
+    }
+}
+
+fn envelope(value: Value) -> Envelope {
+    Envelope { value, ..done() }
+}
+
+/// A real command type as the registry would serialise it.
+macro_rules! to_value {
+    ($t:expr) => {
+        serde_json::to_value($t).expect("serializes")
+    };
+}
+
+/// A small count as a float (the fixtures stay far below `u32::MAX`).
+fn num(n: u64) -> f64 {
+    f64::from(u32::try_from(n).unwrap_or(u32::MAX))
+}
+
+fn sort_key(row: &FuzzRow, by: &str) -> f64 {
+    match by {
+        "status" => row.status.map_or(f64::MAX, f64::from),
+        "length" => row.length.map_or(f64::MAX, num),
+        "time" => row.time_ms.unwrap_or(f64::MAX),
+        "similarity" => row.similarity.unwrap_or(f64::MAX),
+        _ => num(row.seq),
+    }
+}
+
+impl Engine {
+    fn job(&self, id: u64) -> Option<&JobListed> {
+        self.jobs.iter().find(|j| j.id == id)
+    }
+
+    fn list(&self, args: &Value) -> Envelope {
+        let running = args["state"] == json!("running");
+        let limit = usize::try_from(args["limit"].as_u64().unwrap_or(50)).expect("limit");
+        let before = args["before"].as_u64();
+        let mut rows: Vec<&JobListed> = self
+            .jobs
+            .iter()
+            .filter(|j| !running || j.state == "running")
+            .filter(|j| before.is_none_or(|b| j.id < b))
+            .collect();
+        rows.sort_by_key(|a| std::cmp::Reverse(a.id));
+        let page: Vec<&JobListed> = rows.into_iter().take(limit).collect();
+        envelope(to_value!(&page))
+    }
+
+    fn results(&self, args: &Value) -> Result<Envelope, CommandError> {
+        let job = args["job"].as_u64().expect("a job");
+        let by = args["sort"].as_str().unwrap_or("seq").to_owned();
+        let desc = args["desc"] == json!(true);
+        let matched = args["matched"] == json!(true);
+        let limit = usize::try_from(args["limit"].as_u64().unwrap_or(50)).expect("limit");
+        let offset = usize::try_from(args["offset"].as_u64().unwrap_or(0)).expect("offset");
+        let Some(rows) = self.rows.get(&job) else {
+            return Err(CommandError::usage("no-such-job", "no such job"));
+        };
+        let (total, page) = match rows {
+            Rows::Held(all) => {
+                let mut rows: Vec<&FuzzRow> =
+                    all.iter().filter(|r| !matched || r.matched).collect();
+                rows.sort_by(|a, b| {
+                    sort_key(a, &by)
+                        .total_cmp(&sort_key(b, &by))
+                        .then(a.seq.cmp(&b.seq))
+                });
+                if desc {
+                    rows.reverse();
+                }
+                let total = rows.len();
+                (
+                    total,
+                    rows.into_iter()
+                        .skip(offset)
+                        .take(limit)
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                )
+            }
+            Rows::Generated(n) => {
+                let n = usize::try_from(*n).expect("n");
+                let seqs: Vec<usize> = if desc {
+                    (0..n).rev().skip(offset).take(limit).collect()
+                } else {
+                    (0..n).skip(offset).take(limit).collect()
+                };
+                (n, seqs.into_iter().map(|s| generated(s as u64)).collect())
+            }
+        };
+        let state = self.job(job).map_or("running", |j| j.state.as_str());
+        Ok(envelope(to_value!(&FuzzResults {
+            job,
+            state: state.to_owned(),
+            sort: by,
+            desc,
+            matched_only: matched,
+            total: total as u64,
+            offset: offset as u64,
+            more: offset + page.len() < total,
+            rows: page,
+            positions: positions(),
+        })))
+    }
+
+    fn stop(&mut self, args: &Value) -> Result<Envelope, CommandError> {
+        let id = args["id"].as_u64().expect("an id");
+        let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) else {
+            return Err(CommandError::usage("no-such-job", "no such job"));
+        };
+        let stopped_now = job.state == "running";
+        if stopped_now {
+            "stopped".clone_into(&mut job.state);
+            job.reason = Some("operator".to_owned());
+        }
+        let listed = JobStopped {
+            id,
+            kind: job.kind.clone(),
+            state: job.state.clone(),
+            reason: job.reason.clone(),
+            stopped_now,
+            ended: true,
+            sent: job.sent,
+        };
+        Ok(envelope(to_value!(&JobsStopped {
+            engine_running: true,
+            wait_secs: 10,
+            jobs: vec![listed],
+        })))
+    }
+
+    fn answer(&mut self, call: &Call) -> Result<Envelope, CommandError> {
+        if let Some(error) = self.refuse.get(&call.command) {
+            return Err(error.clone());
+        }
+        let job = call.args["job"].as_u64().unwrap_or(0);
+        let missing = || CommandError::usage("no-such-job", "no such job");
+        match call.command.as_str() {
+            "proxy.status" => Ok(envelope(json!({
+                "running": true, "project": "/work/shop",
+                "engine": {"project": "/work/shop", "listener": "127.0.0.1:8080"},
+                "health": {"pending": {"active_jobs": self.active_jobs, "index_backlog": null,
+                    "playpen_last_drops": null}}
+            }))),
+            "jobs.list" => Ok(self.list(&call.args)),
+            "jobs.stop" => self.stop(&call.args),
+            "fuzz.status" => self
+                .fuzz
+                .get(&job)
+                .map(|r| envelope(to_value!(r)))
+                .ok_or_else(missing),
+            "fuzz.results" => self.results(&call.args),
+            "scan.status" => self
+                .scans
+                .get(&job)
+                .map(|r| envelope(to_value!(r)))
+                .ok_or_else(missing),
+            "crawl.status" => self
+                .crawls
+                .get(&job)
+                .map(|r| envelope(to_value!(r)))
+                .ok_or_else(missing),
+            "flows.race" => self
+                .races
+                .values()
+                .last()
+                .map(|r| envelope(to_value!(r)))
+                .ok_or_else(missing),
+            "flows.list" => Ok(envelope(if call.args["count"] == json!(true) {
+                json!({"matched": 0, "at_most": 0, "complete": true})
+            } else {
+                json!([])
+            })),
+            _ => Ok(envelope(json!({}))),
+        }
+    }
+}
+
+impl CommandClient for Fake {
+    fn invoke(
+        &mut self,
+        call: &Call,
+        _items: &mut (dyn ItemSink + Send),
+    ) -> Result<Envelope, CommandError> {
+        let mut e = self.0.lock().expect("lock");
+        e.calls.push(call.clone());
+        if let Some(count) = noise_count_reply(call) {
+            return Ok(count);
+        }
+        e.answer(call)
+    }
+}
+
+// ---- fixtures --------------------------------------------------------------------
+
+fn session() -> SessionUsed {
+    SessionUsed {
+        name: Some("alice".to_owned()),
+        source: SessionSource::Default,
+    }
+}
+
+fn positions() -> Vec<FuzzPosition> {
+    vec![FuzzPosition {
+        index: 0,
+        at: "p1:query:id".to_owned(),
+        location: Some("query".to_owned()),
+    }]
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a test fixture: one argument per field that matters"
+)]
+fn job(
+    id: u64,
+    kind: &str,
+    state: &str,
+    sent: u64,
+    max: Option<u64>,
+    refused: u64,
+    blocked: u64,
+    reason: Option<&str>,
+) -> JobListed {
+    JobListed {
+        id,
+        kind: kind.to_owned(),
+        state: state.to_owned(),
+        started: "2026-11-22T10:00:00Z".to_owned(),
+        ended: (state != "running").then(|| "2026-11-22T10:05:00Z".to_owned()),
+        elapsed_secs: Some(65),
+        sent,
+        max_requests: max,
+        max_time_secs: Some(600),
+        refused,
+        blocked,
+        errors: 1,
+        units: sent,
+        waiting: u64::from(state == "running"),
+        session: Some("alice".to_owned()),
+        reason: reason.map(str::to_owned),
+        live: state == "running",
+    }
+}
+
+/// A generated row: every 7th answers 404, every 1,000th is matched.
+fn generated(seq: u64) -> FuzzRow {
+    FuzzRow {
+        seq,
+        payloads: vec![format!("p{seq}")],
+        status: Some(if seq.is_multiple_of(7) { 404 } else { 200 }),
+        length: Some(100 + seq * 37 % 900),
+        time_ms: Some(3.0 + num(seq % 11)),
+        similarity: Some(1.0 - num(seq % 10) / 10.0),
+        diff: Some("same".to_owned()),
+        matched: seq.is_multiple_of(1000),
+        extracted: BTreeMap::new(),
+        outcome: "sent".to_owned(),
+        reason: None,
+        flow: Some(40 + seq % 3),
+    }
+}
+
+fn fuzz_rows(n: u64) -> Vec<FuzzRow> {
+    (0..n).map(generated).collect()
+}
+
+fn fuzz_report(job: u64, state: &str, rows: u64, matched: u64) -> FuzzReport {
+    FuzzReport {
+        job: Some(job),
+        state: state.to_owned(),
+        reason: None,
+        session: session(),
+        flow: Some(40),
+        method: "GET".to_owned(),
+        path: "/api/items?id=1".to_owned(),
+        mode: "sniper".to_owned(),
+        source: "points".to_owned(),
+        positions: positions(),
+        payloads: vec!["range:0-500".to_owned()],
+        planned: 500,
+        baseline_samples: 3,
+        max_requests: 500,
+        units: rows,
+        units_left: None,
+        within_ceiling: None,
+        state_changing: 0,
+        sent: rows,
+        rows,
+        matched,
+        different: 2,
+        refused: 0,
+        unknown: 0,
+        skipped: 0,
+        statuses: vec![
+            StatusCount {
+                status: 200,
+                count: rows.saturating_sub(1),
+            },
+            StatusCount {
+                status: 404,
+                count: 1,
+            },
+        ],
+        matching: Some("status:200".to_owned()),
+        extract: Vec::new(),
+        started: Some("2026-11-22T10:00:00Z".to_owned()),
+        ended: None,
+        results: format!("teapot fuzz results {job}"),
+        notes: Vec::new(),
+    }
+}
+
+fn scan_report(job: u64) -> ScanReport {
+    ScanReport {
+        job: Some(job),
+        state: "running".to_owned(),
+        reason: None,
+        stage: "checking".to_owned(),
+        complete: false,
+        incomplete: Some("running".to_owned()),
+        session: session(),
+        selection: ScanSelection::default(),
+        settings: ScanSettings::default(),
+        // bn-zjj3 added the reproduction summary to ScanReport.
+        reproductions: ScanRepros::default(),
+        plan: ScanPlanned {
+            endpoints: 6,
+            work: 40,
+            ..ScanPlanned::default()
+        },
+        endpoints: vec![
+            ScanEndpoint {
+                method: "GET".to_owned(),
+                origin: "https://shop.test:443".to_owned(),
+                template: "/api/orders/{id}".to_owned(),
+                flow: 41,
+                points: 2,
+                work: 8,
+                ran: 8,
+                state: "done".to_owned(),
+            },
+            ScanEndpoint {
+                method: "GET".to_owned(),
+                origin: "https://shop.test:443".to_owned(),
+                template: "/search".to_owned(),
+                flow: 42,
+                points: 1,
+                work: 4,
+                ran: 1,
+                state: "running".to_owned(),
+            },
+        ],
+        progress: ScanProgress {
+            endpoints_done: 2,
+            endpoints_blocked: 1,
+            work_ran: 17,
+            work_skipped: vec![ReasonCount {
+                reason: "silent".to_owned(),
+                count: 5,
+            }],
+            check_errors: 0,
+        },
+        probe: ScanProbe {
+            points: 12,
+            reacted: 3,
+            silent: 8,
+            blocked: 1,
+            incomplete: 0,
+            skipped_silent: 8,
+            requests: 30,
+        },
+        sent: 143,
+        errors: 0,
+        blocked: 2,
+        refused_by_reason: vec![ReasonCount {
+            reason: "out-of-scope".to_owned(),
+            count: 3,
+        }],
+        refused_total: 3,
+        blocked_hosts: vec!["cdn.shop.test".to_owned()],
+        units: 143,
+        units_left: None,
+        methods: MethodSkips {
+            points: 4,
+            command: Some("teapot scan start --methods all --yes".to_owned()),
+        },
+        findings: ScanFindings {
+            reported: 3,
+            new: 2,
+            by_severity: SeverityCounts {
+                critical: 0,
+                high: 1,
+                medium: 1,
+                low: 1,
+                info: 0,
+            },
+            ids: vec![7, 8, 9],
+        },
+        passive: None,
+        started: Some("2026-11-22T10:00:00Z".to_owned()),
+        ended: None,
+    }
+}
+
+fn crawl_report(job: u64) -> CrawlReport {
+    CrawlReport {
+        job: Some(job),
+        state: "completed".to_owned(),
+        reason: None,
+        session: session(),
+        seeds: vec!["https://shop.test/".to_owned()],
+        settings: CrawlSettings {
+            mode: "http".to_owned(),
+            max_requests: 500,
+            max_time_secs: 600,
+            depth: 3,
+            max_pages: 200,
+            rate: None,
+            forms: "get".to_owned(),
+            robots: "list".to_owned(),
+        },
+        pages: 87,
+        failed: 2,
+        blocked: 0,
+        frontier: 0,
+        queued: 91,
+        shapes: 23,
+        state_changing: 0,
+        refused_by_reason: vec![ReasonCount {
+            reason: "out-of-scope".to_owned(),
+            count: 14,
+        }],
+        refused_total: 14,
+        avoided: Vec::new(),
+        avoided_count: 0,
+        skipped: Vec::new(),
+        cut: CrawlCut::default(),
+        redirects: 5,
+        login_redirects: Vec::new(),
+        blocked_hosts: Vec::new(),
+        units: 89,
+        units_left: None,
+        logged_out: None,
+        withheld: None,
+        auth: Some(CrawlAuth {
+            using: "cookies-and-header".to_owned(),
+            cookies: 2,
+            headers: vec!["X-Api-Key".to_owned()],
+            origins: vec!["https://shop.test".to_owned()],
+            header_seeds: 1,
+            how: "the header goes to https://shop.test only".to_owned(),
+        }),
+        started: Some("2026-11-22T09:00:00Z".to_owned()),
+        ended: Some("2026-11-22T09:04:00Z".to_owned()),
+        sitemap: "teapot sitemap show".to_owned(),
+        retries: None,
+        browser: None,
+        mode_guess: None,
+    }
+}
+
+fn race_reply(job: u64) -> FlowRaced {
+    FlowRaced {
+        job: Some(job),
+        state: "released".to_owned(),
+        dry_run: false,
+        flow: Some(40),
+        with: Vec::new(),
+        macro_name: None,
+        step: None,
+        method: "POST".to_owned(),
+        path: "/coupon/redeem".to_owned(),
+        host: "https://shop.test:443".to_owned(),
+        session: session(),
+        requested: 20,
+        state_changing: 20,
+        earlier_steps: 0,
+        units: 20,
+        units_left: None,
+        within_ceiling: None,
+        released: 20,
+        release_spread_ns: Some(1200),
+        relayed_during: 0,
+        once: true,
+        success_class: "2xx".to_owned(),
+        successes: 3,
+        groups: vec![
+            RaceGroup {
+                state: "answered".to_owned(),
+                status: Some(200),
+                length: Some(31),
+                success: true,
+                count: 3,
+                flows: vec![101, 102, 103],
+            },
+            RaceGroup {
+                state: "answered".to_owned(),
+                status: Some(409),
+                length: Some(18),
+                success: false,
+                count: 17,
+                flows: vec![104, 105],
+            },
+        ],
+        finding: None,
+        summary: "20 requests, 17 x 409, 3 x 200: 3 successes".to_owned(),
+    }
+}
+
+/// The shop's jobs, newest first: a running fuzz run (9, three rows, one
+/// matched), a running scan (8), a crawl that completed (7), a race (6), an
+/// authorization compare that was stopped (5) and a macro run that failed (4).
+fn shop(fake: &Fake) {
+    fake.with(|e| {
+        e.jobs = vec![
+            job(
+                4,
+                "macro-run",
+                "failed",
+                12,
+                Some(50),
+                0,
+                0,
+                Some("step-failed"),
+            ),
+            job(
+                5,
+                "authz-compare",
+                "stopped",
+                30,
+                Some(100),
+                1,
+                0,
+                Some("operator"),
+            ),
+            job(6, "race", "completed", 20, None, 0, 0, None),
+            job(7, "crawl", "completed", 89, Some(500), 14, 0, None),
+            job(8, "scan", "running", 143, Some(1000), 3, 2, None),
+            job(9, "fuzz", "running", 40, Some(500), 0, 0, None),
+        ];
+        let mut rows = fuzz_rows(3);
+        rows[0].matched = false;
+        rows[1].matched = true;
+        rows[1].payloads = vec!["admin".to_owned()];
+        rows[2].status = Some(500);
+        e.rows.insert(9, Rows::Held(rows));
+        e.fuzz.insert(9, fuzz_report(9, "running", 3, 2));
+        e.scans.insert(8, scan_report(8));
+        e.crawls.insert(7, crawl_report(7));
+    });
+}
+
+fn flow_row(id: u64) -> FlowRow {
+    serde_json::from_value(json!({
+        "id": id, "state": "complete", "started_at": "2026-11-20T10:00:00Z",
+        "websocket": false, "method": "GET", "scheme": "https", "host": "shop.test",
+        "port": 443, "path": "/api/items", "status": 200, "size": "2b",
+        "length": 2, "type": "json", "time": "8ms", "time_ms": 8,
+    }))
+    .expect("a flow row")
+}
+
+/// The app on `fake` with flows 39 to 42 in the flow list.
+fn app(fake: &Fake) -> (Simulator<App>, Feed) {
+    let (bridge, feed) = Bridge::new(100);
+    let app = App::new(LogBuffer::default())
+        .with_bridge(bridge)
+        .with_client(fake.handle());
+    let mut sim = Simulator::new(app);
+    feed.commit((39..=42).map(flow_row).collect());
+    sim.event(&Event::Dirty);
+    (sim, feed)
+}
+
+/// The app with the Jobs view shown and read, its period of reading zero so
+/// every tick reads (the tests count what a tick asks).
+fn opened(fake: &Fake) -> (Simulator<App>, Feed) {
+    let (mut sim, feed) = app(fake);
+    sim.key(Key::char('7'));
+    sim.event(&Event::Tick);
+    (sim, feed)
+}
+
+fn tick(sim: &mut Simulator<App>) {
+    sim.model_mut().jobs_mut().set_refresh(Duration::ZERO);
+    sim.event(&Event::Tick);
+}
+
+fn key(sim: &mut Simulator<App>, code: KeyCode) {
+    sim.key(Key::new(code));
+}
+
+fn status(sim: &Simulator<App>) -> String {
+    sim.model().shell().status().unwrap_or("").to_owned()
+}
+
+fn flat(screen: &Screen) -> String {
+    screen
+        .text()
+        .replace(['│', '┃', '║'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Selects job `id` in the list.
+fn select(sim: &mut Simulator<App>, id: u64) {
+    if sim.model().jobs().pane() == Pane::Detail {
+        key(sim, KeyCode::Tab);
+    }
+    key(sim, KeyCode::Home);
+    for _ in 0..40 {
+        if sim.model().jobs().selected_id() == Some(id) {
+            return;
+        }
+        key(sim, KeyCode::Down);
+    }
+    panic!(
+        "job {id} is not in the list: {:?}",
+        sim.model().jobs().ids()
+    );
+}
+
+// ---- the list --------------------------------------------------------------------
+
+#[test]
+fn the_list_has_every_job_with_its_budget_refused_and_blocked_at_both_sizes() {
+    let fake = Fake::default();
+    shop(&fake);
+    let (mut sim, _feed) = opened(&fake);
+    assert_eq!(sim.model().shell().view(), View::Jobs);
+    // Newest first, as `jobs list` gave them.
+    assert_eq!(sim.model().jobs().ids(), vec![9, 8, 7, 6, 5, 4]);
+    let first = &fake.calls("jobs.list")[0];
+    assert_eq!(first.args["limit"], json!(PAGE));
+    assert!(first.args["state"].is_null(), "every state");
+    let small = sim.screen(SMALL.0, SMALL.1);
+    let large = sim.screen(LARGE.0, LARGE.1);
+    let words = flat(&large);
+    for needle in [
+        "#9 fuzz running",
+        "40/500",
+        "#8 scan running",
+        "143/1000",
+        "ref 3 blk 2",
+        "#7 crawl completed",
+        "#5 authz-compare stopped",
+        "operator",
+        "#4 macro-run failed",
+        "step-failed",
+        "6 jobs",
+        "2 running",
+    ] {
+        assert!(words.contains(needle), "{needle}: {words}");
+    }
+    // A budget bar for a job with a budget; none for the race (no budget).
+    assert!(words.contains("[#"), "{words}");
+    assert_snapshot("jobs_list_80x24", &small);
+    assert_snapshot("jobs_list_160x48", &large);
+}
+
+#[test]
+fn an_empty_project_a_refused_read_and_no_engine_say_so() {
+    let fake = Fake::default();
+    let (mut sim, _feed) = opened(&fake);
+    let text = sim.screen(SMALL.0, SMALL.1).text();
+    assert!(text.contains("No jobs"), "{text}");
+    let fake = Fake::default();
+    shop(&fake);
+    fake.refuse(
+        "jobs.list",
+        CommandError::system("engine-busy", "the engine is busy").with_fix("teapot proxy status"),
+    );
+    let (mut sim, _feed) = opened(&fake);
+    let text = flat(&sim.screen(SMALL.0, SMALL.1));
+    assert!(
+        text.contains("could not be read: jobs list: the engine is busy (engine-busy)"),
+        "{text}"
+    );
+    assert!(text.contains("fix: teapot proxy status"), "{text}");
+    // With no engine.
+    let mut sim = Simulator::new(App::new(LogBuffer::default()));
+    sim.key(Key::char('7'));
+    sim.event(&Event::Tick);
+    let text = flat(&sim.screen(SMALL.0, SMALL.1));
+    assert!(text.contains("no engine is connected"), "{text}");
+}
+
+#[test]
+fn the_list_pages_with_before_and_holds_what_it_read() {
+    let fake = Fake::default();
+    fake.with(|e| {
+        e.jobs = (1..=250)
+            .map(|i| job(i, "crawl", "completed", i, Some(500), 0, 0, None))
+            .collect();
+    });
+    let (mut sim, _feed) = opened(&fake);
+    assert_eq!(sim.model().jobs().rows_held(), PAGE as usize);
+    assert_eq!(sim.model().jobs().ids()[0], 250);
+    let small = sim.screen(SMALL.0, SMALL.1);
+    assert!(small.contains("100+ jobs"), "{}", small.text());
+    assert!(sim.model().jobs().rows_built() <= usize::from(SMALL.1));
+    for _ in 0..10 {
+        sim.key(Key::char('G'));
+        let _ = sim.screen(SMALL.0, SMALL.1);
+        assert!(sim.model().jobs().rows_built() <= usize::from(SMALL.1));
+        if sim.model().jobs().rows_held() == 250 {
+            break;
+        }
+    }
+    assert_eq!(sim.model().jobs().rows_held(), 250);
+    let befores: Vec<u64> = fake
+        .calls("jobs.list")
+        .iter()
+        .filter_map(|c| c.args["before"].as_u64())
+        .collect();
+    assert_eq!(befores, vec![151, 51]);
+    sim.key(Key::char('g'));
+    sim.key(Key::char('g'));
+    assert_eq!(sim.model().jobs().selected_id(), Some(250));
+}
+
+#[test]
+fn f_shows_only_the_running_jobs() {
+    let fake = Fake::default();
+    shop(&fake);
+    let (mut sim, _feed) = opened(&fake);
+    sim.key(Key::char('f'));
+    assert!(sim.model().jobs().running_only());
+    assert_eq!(sim.model().jobs().ids(), vec![9, 8]);
+    assert_eq!(
+        fake.calls("jobs.list").last().expect("a call").args["state"],
+        "running"
+    );
+    sim.key(Key::char('f'));
+    assert_eq!(sim.model().jobs().ids().len(), 6);
+}
+
+// ---- the fuzz grid ---------------------------------------------------------------
+
+#[test]
+fn a_running_fuzz_jobs_grid_appends_rows_while_shown_and_follows_the_tail() {
+    let fake = Fake::default();
+    shop(&fake);
+    let (mut sim, _feed) = opened(&fake);
+    assert_eq!(sim.model().jobs().selected_id(), Some(9));
+    let small = sim.screen(SMALL.0, SMALL.1);
+    assert_eq!(sim.model().jobs().fuzz_total(), 3);
+    let words = flat(&small);
+    assert!(words.contains("3 rows"), "{words}");
+    assert!(words.contains("admin"), "{words}");
+    assert_snapshot("jobs_fuzz_80x24", &small);
+    // The person puts the selection on the last row.
+    key(&mut sim, KeyCode::Tab);
+    assert_eq!(sim.model().jobs().pane(), Pane::Detail);
+    sim.key(Key::char('G'));
+    assert_eq!(
+        sim.model().jobs().fuzz_selected(),
+        GridPos { row: 2, col: 0 }
+    );
+    // Five more rows land while the view is shown.
+    fake.with(|e| {
+        e.rows.insert(9, Rows::Held(fuzz_rows(8)));
+        e.fuzz.insert(9, fuzz_report(9, "running", 8, 0));
+    });
+    tick(&mut sim);
+    let large = sim.screen(LARGE.0, LARGE.1);
+    assert_eq!(sim.model().jobs().fuzz_total(), 8);
+    let words = flat(&large);
+    assert!(words.contains("8 rows"), "{words}");
+    assert!(words.contains("p7"), "the newest row is drawn: {words}");
+    assert_eq!(
+        sim.model().jobs().fuzz_selected().row,
+        7,
+        "the selection followed the tail"
+    );
+    assert_snapshot("jobs_fuzz_160x48", &large);
+}
+
+#[test]
+fn matched_rows_are_highlighted_and_marked() {
+    let fake = Fake::default();
+    shop(&fake);
+    let (mut sim, _feed) = opened(&fake);
+    let screen = sim.screen(LARGE.0, LARGE.1);
+    let (x, y) = screen
+        .find("!admin")
+        .expect("the matched row's payload is marked");
+    let style = screen.style_at(x, y).expect("a style");
+    let plain = screen.find("p0").expect("an unmatched payload");
+    let plain_style = screen.style_at(plain.0, plain.1).expect("a style");
+    assert_ne!(
+        format!("{style:?}"),
+        format!("{plain_style:?}"),
+        "the matched row is drawn in another role"
+    );
+    // `m` asks for only the matched rows.
+    sim.key(Key::char('m'));
+    let call = fake.calls("fuzz.results").last().cloned().expect("a call");
+    assert_eq!(call.args["matched"], json!(true));
+    assert_eq!(sim.model().jobs().fuzz_total(), 1);
+    let words = flat(&sim.screen(LARGE.0, LARGE.1));
+    assert!(words.contains("1 rows the match rule held on"), "{words}");
+    assert!(!words.contains("p0"), "{words}");
+}
+
+#[test]
+fn the_grid_sorts_by_length_because_the_command_sorts_it() {
+    let fake = Fake::default();
+    shop(&fake);
+    fake.with(|e| {
+        let mut rows = fuzz_rows(6);
+        // Lengths out of order: seq 0..5 -> 500, 100, 900, 300, 700, 200.
+        for (r, len) in rows.iter_mut().zip([500, 100, 900, 300, 700, 200]) {
+            r.length = Some(len);
+        }
+        e.rows.insert(9, Rows::Held(rows));
+        e.fuzz.insert(9, fuzz_report(9, "running", 6, 0));
+    });
+    let (mut sim, _feed) = opened(&fake);
+    let seq_order = fake.calls("fuzz.results")[0].args.clone();
+    assert_eq!(seq_order["sort"], "seq");
+    key(&mut sim, KeyCode::Tab);
+    // The length column: payload, status, length.
+    sim.key(Key::char('l'));
+    sim.key(Key::char('l'));
+    assert_eq!(sim.model().jobs().fuzz_selected().col, 2);
+    sim.key(Key::char('s'));
+    let call = fake.calls("fuzz.results").last().cloned().expect("a call");
+    assert_eq!(call.args["sort"], "length");
+    assert_eq!(call.args["desc"], json!(false));
+    assert_eq!(sim.model().jobs().fuzz_order(), (FuzzSort::Length, false));
+    let screen = sim.screen(LARGE.0, LARGE.1);
+    let text = screen.text();
+    // Ascending: 100 before 200 before 300 ... before 900, in the order the
+    // engine gave the page (the view held no copy to sort).
+    // (the payloads p1 p5 p3 p0 p4 p2 have lengths 100 200 300 500 700 900).
+    let header = text.find("length↑").expect("the sorted column's header");
+    let grid = &text[header..];
+    let at: Vec<usize> = ["p1", "p5", "p3", "p0", "p4", "p2"]
+        .iter()
+        .map(|n| grid.find(n).unwrap_or_else(|| panic!("{n} in {text}")))
+        .collect();
+    assert!(at.windows(2).all(|w| w[0] < w[1]), "{text}");
+    assert!(flat(&screen).contains("by length ascending"), "{text}");
+    // Again on the same column: largest first.
+    sim.key(Key::char('s'));
+    let call = fake.calls("fuzz.results").last().cloned().expect("a call");
+    assert_eq!(call.args["desc"], json!(true));
+    let text = sim.screen(LARGE.0, LARGE.1).text();
+    let grid = &text[text.find("length↓").expect("the descending header")..];
+    assert!(
+        grid.find("p2").expect("p2") < grid.find("p1").expect("p1"),
+        "{text}"
+    );
+    // A column that cannot be sorted by says so and asks nothing.
+    let before = fake.calls("fuzz.results").len();
+    sim.key(Key::char('l'));
+    sim.key(Key::char('l'));
+    sim.key(Key::char('l'));
+    assert_eq!(sim.model().jobs().fuzz_selected().col, 5);
+    sim.key(Key::char('s'));
+    assert_eq!(fake.calls("fuzz.results").len(), before);
+    assert!(
+        status(&sim).contains("Sort by the payload column"),
+        "{}",
+        status(&sim)
+    );
+}
+
+#[test]
+fn the_selected_rows_flow_opens_in_flows() {
+    let fake = Fake::default();
+    shop(&fake);
+    let (mut sim, _feed) = opened(&fake);
+    key(&mut sim, KeyCode::Tab);
+    // Row 0 sent flow 40, which the flow list holds.
+    sim.key(Key::char('o'));
+    assert_eq!(sim.model().shell().view(), View::Flows);
+    // A row with no flow says so.
+    fake.with(|e| {
+        let mut rows = fuzz_rows(3);
+        rows[0].flow = None;
+        rows[0].outcome = "refused".to_owned();
+        e.rows.insert(9, Rows::Held(rows));
+    });
+    sim.key(Key::char('7'));
+    tick(&mut sim);
+    key(&mut sim, KeyCode::Tab);
+    sim.key(Key::char('o'));
+    assert!(status(&sim).contains("sent no request"), "{}", status(&sim));
+    assert_eq!(sim.model().shell().view(), View::Jobs);
+}
+
+// ---- stop ------------------------------------------------------------------------
+
+#[test]
+fn stop_asks_first_and_then_shows_stopped() {
+    let fake = Fake::default();
+    shop(&fake);
+    let (mut sim, _feed) = opened(&fake);
+    assert_eq!(sim.model().jobs().selected_id(), Some(9));
+    sim.key(Key::char('x'));
+    assert_eq!(sim.model().overlays().top(), Some("confirm"));
+    let text = flat(&sim.screen(SMALL.0, SMALL.1));
+    assert!(text.contains("Stop job #9 (fuzz, running"), "{text}");
+    assert!(text.contains("40 of 500 requests sent"), "{text}");
+    assert!(text.contains("nothing more is sent"), "{text}");
+    assert!(text.contains("ends `stopped`"), "{text}");
+    assert!(text.contains("Only this job stops"), "{text}");
+    assert_eq!(fake.calls("jobs.stop").len(), 0, "asked, nothing sent yet");
+    // No: nothing is sent.
+    sim.key(Key::char('n'));
+    assert_eq!(fake.calls("jobs.stop").len(), 0);
+    assert_eq!(sim.model().jobs().state_of(9), Some("running"));
+    // Escape is a no too.
+    sim.key(Key::char('x'));
+    key(&mut sim, KeyCode::Esc);
+    assert_eq!(fake.calls("jobs.stop").len(), 0);
+    // Yes: one `jobs stop` for that job, with the person's yes.
+    sim.key(Key::char('x'));
+    sim.key(Key::char('y'));
+    let stops = fake.calls("jobs.stop");
+    assert_eq!(stops.len(), 1);
+    assert_eq!(stops[0].args["id"], json!(9));
+    assert_eq!(stops[0].args["all"], json!(false));
+    assert_eq!(stops[0].confirmation, Confirmation::Yes);
+    // The list was read again: the job is `stopped`, with its reason.
+    assert_eq!(sim.model().jobs().state_of(9), Some("stopped"));
+    let words = flat(&sim.screen(LARGE.0, LARGE.1));
+    assert!(words.contains("#9 fuzz stopped"), "{words}");
+    assert!(words.contains("operator"), "{words}");
+    assert!(status(&sim).contains("job #9: stopped"), "{}", status(&sim));
+    // An ended job has nothing to stop: no dialog.
+    sim.key(Key::char('x'));
+    assert_eq!(sim.model().overlays().top(), None);
+    assert!(status(&sim).contains("nothing to stop"), "{}", status(&sim));
+    assert_eq!(fake.calls("jobs.stop").len(), 1);
+}
+
+#[test]
+fn a_refused_stop_says_why_with_the_fix() {
+    let fake = Fake::default();
+    shop(&fake);
+    fake.refuse(
+        "jobs.stop",
+        CommandError::system("engine-busy", "the engine is busy").with_fix("teapot jobs list"),
+    );
+    let (mut sim, _feed) = opened(&fake);
+    sim.key(Key::char('x'));
+    sim.key(Key::char('y'));
+    assert_eq!(sim.model().jobs().state_of(9), Some("running"));
+    let text = status(&sim);
+    assert!(
+        text.contains("jobs stop: the engine is busy (engine-busy)"),
+        "{text}"
+    );
+    assert!(text.contains("fix: teapot jobs list"), "{text}");
+}
+
+#[test]
+fn nothing_but_the_stop_ever_sends_and_no_call_asks_for_values() {
+    let fake = Fake::default();
+    shop(&fake);
+    let (mut sim, _feed) = opened(&fake);
+    for key_ in ['j', 'k', 'f', 'f', 's', 'm', 'm', 'o', 'G', 'g'] {
+        sim.key(Key::char(key_));
+    }
+    key(&mut sim, KeyCode::Tab);
+    key(&mut sim, KeyCode::Enter);
+    tick(&mut sim);
+    // Whatever else the app polls, nothing here started, stopped or sent.
+    let forbidden = [
+        "jobs.stop",
+        "scan.start",
+        "scan.stop",
+        "fuzz.start",
+        "fuzz.stop",
+        "crawl.start",
+        "crawl.stop",
+        "flows.race",
+        "flows.replay",
+        "flows.minimise",
+        "requests.send",
+    ];
+    for call in fake.all_calls() {
+        assert!(
+            !forbidden.contains(&call.command.as_str()),
+            "{}",
+            call.command
+        );
+        assert_eq!(call.confirmation, Confirmation::None, "{}", call.command);
+        let text = call.args.to_string();
+        assert!(
+            !text.contains("values") && !text.contains("unmask"),
+            "{}: {text}",
+            call.command
+        );
+    }
+}
+
+// ---- the header ------------------------------------------------------------------
+
+#[test]
+fn the_header_count_opens_the_view_and_b_and_7_do_too() {
+    let fake = Fake::default();
+    shop(&fake);
+    fake.with(|e| e.active_jobs = 2);
+    let (mut sim, _feed) = app(&fake);
+    sim.event(&Event::Tick);
+    let screen = sim.screen(SMALL.0, SMALL.1);
+    let (x, y) = screen.find("jobs: 2").expect("the header's count");
+    assert_eq!(sim.model().shell().view(), View::Flows);
+    sim.click(x, y);
+    assert_eq!(sim.model().shell().view(), View::Jobs);
+    assert_eq!(sim.model().overlays().top(), None, "not the result overlay");
+    assert_eq!(sim.model().jobs().rows_held(), 6);
+    // The header keeps its own count while the view is open.
+    assert!(sim.screen(SMALL.0, SMALL.1).row(0).contains("jobs: 2"));
+    sim.key(Key::char('1'));
+    sim.key(Key::char('B'));
+    assert_eq!(sim.model().shell().view(), View::Jobs);
+    sim.key(Key::char('1'));
+    sim.key(Key::char('7'));
+    assert_eq!(sim.model().shell().view(), View::Jobs);
+}
+
+#[test]
+fn the_view_keys_reach_every_view_and_back() {
+    let fake = Fake::default();
+    shop(&fake);
+    let (mut sim, _feed) = opened(&fake);
+    for (digit, view) in [
+        ('1', View::Flows),
+        ('2', View::Scripts),
+        ('3', View::Sitemap),
+        ('4', View::Sessions),
+        ('5', View::Findings),
+        ('6', View::Leads),
+    ] {
+        sim.key(Key::char('7'));
+        assert_eq!(sim.model().shell().view(), View::Jobs);
+        sim.key(Key::char(digit));
+        assert_eq!(sim.model().shell().view(), view, "{digit}");
+    }
+    // From each of them, 7 shows the Jobs view.
+    for digit in ['1', '2', '3', '4', '5', '6'] {
+        sim.key(Key::char(digit));
+        sim.key(Key::char('7'));
+        assert_eq!(sim.model().shell().view(), View::Jobs, "from {digit}");
+    }
+    // Key 7 has one owner, apart from the views' own "go to" actions.
+    let owners: Vec<&str> = ACTIONS
+        .iter()
+        .filter(|a| a.keys.iter().any(|(_, chord)| *chord == "7"))
+        .map(|a| a.id)
+        .filter(|id| !id.ends_with(".to-jobs"))
+        .collect();
+    assert_eq!(owners, ["jobs-view.show"]);
+    let global = ACTIONS
+        .iter()
+        .flat_map(|a| a.keys.iter())
+        .any(|(c, chord)| c.is_empty() && *chord == "7");
+    assert!(!global, "7 is not a global key");
+    // Every view-switch action of the view is named `jobs-view.to-...`.
+    let switches: Vec<&str> = ACTIONS
+        .iter()
+        .filter(|a| a.id.starts_with("jobs-view.to-"))
+        .map(|a| a.id)
+        .collect();
+    assert_eq!(switches.len(), 6, "{switches:?}");
+    // The tab bar lists the seventh tab.
+    let bar = sim.screen(LARGE.0, LARGE.1).row(1);
+    assert!(bar.contains("Jobs"), "{bar}");
+}
+
+// ---- the other kinds --------------------------------------------------------------
+
+#[test]
+fn a_scan_shows_its_endpoints_and_findings_so_far() {
+    let fake = Fake::default();
+    shop(&fake);
+    let (mut sim, _feed) = opened(&fake);
+    sim.key(Key::char('j'));
+    assert_eq!(sim.model().jobs().selected_id(), Some(8));
+    let small = sim.screen(SMALL.0, SMALL.1);
+    let call = fake.calls("scan.status").last().cloned().expect("a call");
+    assert_eq!(call.args["job"], json!(8));
+    let words = flat(&sim.screen(LARGE.0, LARGE.1));
+    for needle in [
+        "stage checking",
+        "endpoints 2/6 done",
+        "1 blocked",
+        "work run 17/40",
+        "work not run: silent 5",
+        "findings so far: 3 reported (2 new)",
+        "critical 0 · high 1 · medium 1 · low 1",
+        "4 points skipped for their method",
+        "to include them: teapot scan start --methods all --yes",
+        "stopped on blocked hosts: cdn.shop.test",
+        "done GET https://shop.test:443/api/orders/{id}",
+        "running GET https://shop.test:443/search 1/4 work",
+        "refused 3: out-of-scope 3",
+        "sent 143/1000 · refused 3 · blocked 2 · errors 1",
+    ] {
+        assert!(words.contains(needle), "{needle}: {words}");
+    }
+    assert_snapshot("jobs_scan_80x24", &small);
+    assert_snapshot("jobs_scan_160x48", &sim.screen(LARGE.0, LARGE.1));
+}
+
+#[test]
+fn a_crawl_shows_its_pages_and_refusals() {
+    let fake = Fake::default();
+    shop(&fake);
+    let (mut sim, _feed) = opened(&fake);
+    select(&mut sim, 7);
+    let words = flat(&sim.screen(LARGE.0, LARGE.1));
+    for needle in [
+        "pages 87 · failed 2",
+        "frontier 0 · queued 91 · shapes 23",
+        "refused 14: out-of-scope 14",
+        "what it found: teapot sitemap show",
+        "authenticates by cookies-and-header · 2 cookies · header names X-Api-Key",
+        "seeds https://shop.test/",
+    ] {
+        assert!(words.contains(needle), "{needle}: {words}");
+    }
+    assert_eq!(
+        fake.calls("crawl.status").last().expect("a call").args["job"],
+        json!(7)
+    );
+}
+
+#[test]
+fn a_race_shows_the_grouped_table_of_the_reply_this_session_ran() {
+    let fake = Fake::default();
+    shop(&fake);
+    fake.with(|e| {
+        e.races.insert(6, race_reply(6));
+    });
+    let (mut sim, _feed) = app(&fake);
+    // Another race (job 6), run from the `:` line of this session.
+    sim.key(Key::char(':'));
+    sim.type_text("flows race 40 --once --yes");
+    key(&mut sim, KeyCode::Enter);
+    key(&mut sim, KeyCode::Esc);
+    sim.event(&Event::Tick);
+    assert_eq!(sim.model().jobs().races_held(), 1);
+    sim.key(Key::char('7'));
+    sim.event(&Event::Tick);
+    select(&mut sim, 6);
+    let small = sim.screen(SMALL.0, SMALL.1);
+    let words = flat(&sim.screen(LARGE.0, LARGE.1));
+    for needle in [
+        "POST /coupon/redeem on https://shop.test:443 · 20 requests · released",
+        "3 counted as success (2xx) · --once: more than one is a finding",
+        "3 answered 200 31 success 101, 102, 103",
+        "17 answered 409 18 104, 105",
+    ] {
+        assert!(words.contains(needle), "{needle}: {words}");
+    }
+    // A race this session did not run shows its row and says why.
+    fake.with(|e| {
+        e.jobs
+            .push(job(10, "race", "completed", 20, None, 0, 0, None));
+    });
+    tick(&mut sim);
+    select(&mut sim, 10);
+    let words = flat(&sim.screen(LARGE.0, LARGE.1));
+    assert!(
+        words.contains("grouped answers of this race are not held"),
+        "{words}"
+    );
+    assert_snapshot("jobs_race_80x24", &small);
+}
+
+#[test]
+fn a_kind_with_no_status_command_shows_its_numbers_and_asks_nothing() {
+    let fake = Fake::default();
+    shop(&fake);
+    let (mut sim, _feed) = opened(&fake);
+    select(&mut sim, 5);
+    let words = flat(&sim.screen(LARGE.0, LARGE.1));
+    assert!(
+        words.contains("#5 authz-compare · stopped · operator"),
+        "{words}"
+    );
+    assert!(
+        words.contains("sent 30/100 · refused 1 · blocked 0"),
+        "{words}"
+    );
+    assert!(
+        words.contains("No status command reads this kind of job"),
+        "{words}"
+    );
+    // Staying there asks no status command, tick after tick.
+    let statuses = |fake: &Fake| {
+        fake.all_calls()
+            .iter()
+            .filter(|c| c.command.ends_with(".status") && c.command != "proxy.status")
+            .count()
+    };
+    let before = statuses(&fake);
+    tick(&mut sim);
+    tick(&mut sim);
+    assert_eq!(statuses(&fake), before);
+}
+
+// ---- virtualisation ---------------------------------------------------------------
+
+#[test]
+fn ten_thousand_fuzz_rows_render_without_materialising() {
+    let fake = Fake::default();
+    fake.with(|e| {
+        e.jobs = vec![job(
+            1,
+            "fuzz",
+            "completed",
+            10_000,
+            Some(20_000),
+            0,
+            0,
+            None,
+        )];
+        e.rows.insert(1, Rows::Generated(10_000));
+        e.fuzz.insert(1, fuzz_report(1, "completed", 10_000, 10));
+    });
+    let (mut sim, _feed) = opened(&fake);
+    for (w, h) in [SMALL, LARGE] {
+        let _ = sim.screen(w, h);
+        // Only a screenful of rows was built, and only one window held.
+        assert!(
+            sim.model().jobs().grid_rows_built() <= usize::from(h),
+            "{w}x{h}"
+        );
+        assert!(sim.model().jobs().grid_rows_built() > 0, "{w}x{h}");
+    }
+    assert_eq!(sim.model().jobs().fuzz_total(), 10_000);
+    assert!(sim.model().jobs().fuzz_held() <= WINDOW);
+    assert_eq!(fake.calls("fuzz.results").len(), 1);
+    assert_eq!(fake.calls("fuzz.results")[0].args["limit"], json!(WINDOW));
+    // A jump to the last row asks for the window there, not the rows between.
+    key(&mut sim, KeyCode::Tab);
+    sim.key(Key::char('G'));
+    let _ = sim.screen(SMALL.0, SMALL.1);
+    assert_eq!(sim.model().jobs().fuzz_selected().row, 9_999);
+    assert!(sim.model().jobs().fuzz_held() <= WINDOW);
+    assert!(sim.model().jobs().grid_rows_built() <= usize::from(SMALL.1));
+    let last = fake.calls("fuzz.results").last().cloned().expect("a call");
+    assert!(last.args["offset"].as_u64().expect("offset") >= 9_800);
+    assert!(flat(&sim.screen(SMALL.0, SMALL.1)).contains("p9999"));
+    // Paging through the middle holds one window at a time.
+    sim.key(Key::char('g'));
+    sim.key(Key::char('g'));
+    for _ in 0..200 {
+        key(&mut sim, KeyCode::PageDown);
+        let _ = sim.screen(SMALL.0, SMALL.1);
+        assert!(sim.model().jobs().fuzz_held() <= WINDOW);
+        assert!(sim.model().jobs().grid_rows_built() <= usize::from(SMALL.1));
+    }
+    let row = sim.model().jobs().fuzz_selected().row;
+    assert!(row > 1_000, "{row}");
+    assert!(flat(&sim.screen(SMALL.0, SMALL.1)).contains(&format!("p{row}")));
+    // Every call asked for one window, never for the whole run.
+    for call in fake.calls("fuzz.results") {
+        assert_eq!(call.args["limit"], json!(WINDOW));
+    }
+    // The 40 windows of the page-through are far fewer than the rows.
+    assert!(fake.calls("fuzz.results").len() < 200);
+}
+
+#[test]
+fn two_hundred_thousand_fuzz_rows_are_paged_by_the_command() {
+    let fake = Fake::default();
+    fake.with(|e| {
+        e.jobs = vec![job(
+            1,
+            "fuzz",
+            "running",
+            200_000,
+            Some(300_000),
+            0,
+            0,
+            None,
+        )];
+        e.rows.insert(1, Rows::Generated(200_000));
+        e.fuzz.insert(1, fuzz_report(1, "running", 200_000, 200));
+    });
+    let (mut sim, _feed) = opened(&fake);
+    let _ = sim.screen(LARGE.0, LARGE.1);
+    assert_eq!(sim.model().jobs().fuzz_total(), 200_000);
+    assert!(sim.model().jobs().fuzz_held() <= WINDOW);
+    assert!(sim.model().jobs().grid_rows_built() <= usize::from(LARGE.1));
+    key(&mut sim, KeyCode::Tab);
+    sim.key(Key::char('G'));
+    let words = flat(&sim.screen(LARGE.0, LARGE.1));
+    assert!(words.contains("p199999"), "{words}");
+    assert!(sim.model().jobs().fuzz_held() <= WINDOW);
+    // A running job refreshes only its window.
+    let before = fake.calls("fuzz.results").len();
+    tick(&mut sim);
+    assert_eq!(fake.calls("fuzz.results").len(), before + 1);
+    // The view sorts nothing itself: a sort is a new ask for the same window.
+    sim.key(Key::char('l'));
+    sim.key(Key::char('l'));
+    sim.key(Key::char('s'));
+    assert_eq!(
+        fake.calls("fuzz.results").last().expect("a call").args["sort"],
+        "length"
+    );
+    assert!(sim.model().jobs().fuzz_held() <= WINDOW);
+}
+
+// ---- calls ------------------------------------------------------------------------
+
+#[test]
+fn a_tick_asks_at_most_the_list_the_status_and_one_window() {
+    let fake = Fake::default();
+    shop(&fake);
+    let (mut sim, _feed) = opened(&fake);
+    // A running fuzz job selected: three calls per tick.
+    let count = |sim: &mut Simulator<App>, fake: &Fake| {
+        let before = fake.jobs_calls();
+        tick(sim);
+        fake.jobs_calls() - before
+    };
+    assert_eq!(
+        count(&mut sim, &fake),
+        3,
+        "jobs list, fuzz status, one window"
+    );
+    assert_eq!(count(&mut sim, &fake), 3);
+    // A running scan: the list and its status.
+    sim.key(Key::char('j'));
+    assert_eq!(sim.model().jobs().selected_id(), Some(8));
+    assert_eq!(count(&mut sim, &fake), 2, "jobs list, scan status");
+    // A crawl that has ended: read once, then the list alone.
+    select(&mut sim, 7);
+    assert_eq!(count(&mut sim, &fake), 1, "the ended job is not read again");
+    // A race or a compare: no status command, the list alone.
+    select(&mut sim, 5);
+    assert_eq!(count(&mut sim, &fake), 1);
+    // A tick before the period is over asks nothing.
+    sim.model_mut()
+        .jobs_mut()
+        .set_refresh(Duration::from_secs(3600));
+    let before = fake.jobs_calls();
+    for _ in 0..20 {
+        sim.event(&Event::Tick);
+    }
+    assert_eq!(fake.jobs_calls(), before);
+}
+
+#[test]
+fn a_job_that_ends_while_shown_is_read_once_more() {
+    let fake = Fake::default();
+    shop(&fake);
+    let (mut sim, _feed) = opened(&fake);
+    sim.key(Key::char('j'));
+    let before = fake.calls("scan.status").len();
+    fake.with(|e| {
+        let j = e.jobs.iter_mut().find(|j| j.id == 8).expect("job 8");
+        "completed".clone_into(&mut j.state);
+        e.scans.get_mut(&8).expect("scan").state = "completed".to_owned();
+    });
+    tick(&mut sim);
+    // The list showed it ended: its status is read for the new state (the
+    // tick's own read began before the list answered, so one more may follow)...
+    let after = fake.calls("scan.status").len();
+    assert!(
+        (before + 1..=before + 2).contains(&after),
+        "{before} {after}"
+    );
+    // ...and then none while it stays ended.
+    tick(&mut sim);
+    tick(&mut sim);
+    assert_eq!(fake.calls("scan.status").len(), after);
+}
+
+#[test]
+fn a_session_that_never_opens_the_view_costs_nothing() {
+    let fake = Fake::default();
+    shop(&fake);
+    let (mut sim, _feed) = app(&fake);
+    sim.model_mut().jobs_mut().set_refresh(Duration::ZERO);
+    for digit in ['1', '2', '3', '4', '5', '6', '1'] {
+        sim.key(Key::char(digit));
+        for _ in 0..10 {
+            sim.event(&Event::Tick);
+        }
+    }
+    assert_eq!(fake.jobs_calls(), 0, "{:?}", fake.all_calls());
+    assert_eq!(sim.model().jobs().list_calls(), 0);
+    // After the view was open and left, it reads nothing either.
+    sim.key(Key::char('7'));
+    sim.event(&Event::Tick);
+    sim.key(Key::char('1'));
+    let after_open = fake.jobs_calls();
+    assert!(after_open > 0);
+    for _ in 0..50 {
+        sim.event(&Event::Tick);
+    }
+    assert_eq!(fake.jobs_calls(), after_open);
+}
+
+// ---- hostile text -----------------------------------------------------------------
+
+#[test]
+fn hostile_text_is_escaped_and_bounded_everywhere_it_is_drawn() {
+    let fake = Fake::default();
+    shop(&fake);
+    let evil = "a\u{1b}[31mred\u{202e}rtl\u{200b}z\u{7}";
+    let huge = format!("{}\u{1b}[2J", "A".repeat(1 << 20));
+    fake.with(|e| {
+        let mut jobs = job(
+            11,
+            "fu\u{1b}[2Jzz",
+            "running",
+            5,
+            Some(10),
+            0,
+            0,
+            Some(evil),
+        );
+        jobs.session = Some(evil.to_owned());
+        e.jobs.push(jobs);
+        e.jobs
+            .push(job(12, "crawl", "completed", 1, None, 0, 0, Some(&huge)));
+        let mut rows = fuzz_rows(4);
+        rows[0].payloads = vec![evil.to_owned(), huge.clone()];
+        rows[1].payloads = vec![huge.clone()];
+        rows[1].extracted.insert(evil.to_owned(), huge.clone());
+        rows[2].outcome = evil.to_owned();
+        rows[2].diff = Some(huge.clone());
+        rows[3].matched = true;
+        rows[3].payloads = vec![format!("{evil}{evil}")];
+        e.rows.insert(9, Rows::Held(rows));
+        let mut report = fuzz_report(9, "running", 4, 1);
+        report.path = format!("/x{evil}{huge}");
+        report.method = evil.to_owned();
+        e.fuzz.insert(9, report);
+        let mut scan = scan_report(8);
+        scan.endpoints[0].template = format!("/{evil}{huge}");
+        scan.endpoints[0].origin = evil.to_owned();
+        scan.blocked_hosts = vec![evil.to_owned(), huge.clone()];
+        scan.methods.command = Some(format!("teapot scan start {evil}"));
+        e.scans.insert(8, scan);
+        let mut crawl = crawl_report(7);
+        crawl.seeds = vec![huge.clone()];
+        crawl.sitemap = evil.to_owned();
+        e.crawls.insert(7, crawl);
+    });
+    let (mut sim, _feed) = opened(&fake);
+    let mut seen = Vec::new();
+    for id in [9, 8, 7, 11, 12] {
+        select(&mut sim, id);
+        for (w, h) in [SMALL, LARGE] {
+            seen.push(sim.screen(w, h).text());
+        }
+    }
+    sim.key(Key::char('7'));
+    select(&mut sim, 9);
+    key(&mut sim, KeyCode::Tab);
+    for _ in 0..4 {
+        for (w, h) in [SMALL, LARGE] {
+            seen.push(sim.screen(w, h).text());
+        }
+        key(&mut sim, KeyCode::Down);
+    }
+    // The stop dialog of the hostile job.
+    select(&mut sim, 11);
+    sim.key(Key::char('x'));
+    seen.push(sim.screen(SMALL.0, SMALL.1).text());
+    for text in &seen {
+        for bad in ['\u{1b}', '\u{7}', '\u{202e}', '\u{200b}'] {
+            assert!(!text.contains(bad), "{bad:?} reached the screen:\n{text}");
+        }
+    }
+    let all = seen.join("\n");
+    assert!(
+        all.contains("\\x1b") || all.contains("\\u{1b}") || all.contains("␛"),
+        "{all}"
+    );
+    // A megabyte string is never held whole.
+    assert!(sim.model().jobs().fuzz_longest_value() <= MAX_CELL_CHARS);
+}
+
+#[test]
+fn a_field_the_view_does_not_know_is_never_drawn() {
+    let fake = Fake::default();
+    shop(&fake);
+    fake.with(|e| {
+        let mut j = job(13, "fuzz", "completed", 1, None, 0, 0, None);
+        j.session = Some("alice".to_owned());
+        e.jobs.push(j);
+        let mut report = fuzz_report(13, "completed", 1, 0);
+        report.notes = vec![MARKER.to_owned()];
+        report.results = MARKER.to_owned();
+        e.fuzz.insert(13, report);
+        e.rows.insert(13, Rows::Held(fuzz_rows(1)));
+    });
+    let (mut sim, _feed) = opened(&fake);
+    select(&mut sim, 13);
+    for (w, h) in [SMALL, LARGE] {
+        assert!(!sim.screen(w, h).text().contains(MARKER));
+    }
+}
+
+// ---- the mouse ----------------------------------------------------------------------
+
+#[test]
+fn a_click_selects_a_job_or_a_result_cell_and_the_wheel_moves() {
+    let fake = Fake::default();
+    shop(&fake);
+    let (mut sim, _feed) = opened(&fake);
+    let screen = sim.screen(LARGE.0, LARGE.1);
+    // A click on a job's line selects it and reads its status.
+    let (x, y) = screen.find("#7 ").expect("job 7's line");
+    sim.click(x, y);
+    assert_eq!(sim.model().jobs().selected_id(), Some(7));
+    assert_eq!(sim.model().jobs().pane(), Pane::List);
+    assert_eq!(fake.calls("crawl.status").len(), 1);
+    // A click on a result cell selects the cell and moves the keys there.
+    let (x, y) = screen.find("#9 ").expect("job 9's line");
+    sim.click(x, y);
+    assert_eq!(sim.model().jobs().selected_id(), Some(9));
+    let screen = sim.screen(LARGE.0, LARGE.1);
+    let (x, y) = screen.find("!admin").expect("the matched payload");
+    sim.click(x + 1, y);
+    assert_eq!(sim.model().jobs().pane(), Pane::Detail);
+    assert_eq!(
+        sim.model().jobs().fuzz_selected(),
+        GridPos { row: 1, col: 0 }
+    );
+    // The wheel over the list moves the selection.
+    let (x, y) = screen.find("#8 ").expect("job 8's line");
+    sim.event(&Event::Mouse(Mouse::new(MouseKind::ScrollDown, x, y)));
+    assert_ne!(sim.model().jobs().selected_id(), Some(9));
+}
