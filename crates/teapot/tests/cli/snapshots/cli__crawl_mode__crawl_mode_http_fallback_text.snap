@@ -1,0 +1,30 @@
+---
+source: crates/teapot/tests/cli/crawl_mode.rs
+expression: "w.steady(&text, &[at.port()])"
+---
+job                2
+state              budget
+reason             budget-requests
+session            name=alice, source=flag
+seeds              http://127.0.0.1:<port0>/app/spa
+pages              3
+failed             0
+blocked            0
+frontier           3
+shapes             3
+state_changing     0
+refused_by_reason  -
+avoided            -
+avoided_count      0
+login_redirects    -
+blocked_hosts      -
+units              0
+units_left         -
+logged_out         -
+started            <time>
+ended              <time>
+browser            -
+mode_guess         browser_available=false, browser_unavailable=no Chromium, Chrome, Brave or Edge found; teapot browser and the browser crawl cannot run (HTTP mode works); fix: install Chromium or Chrome (any of chromium, google-chrome, brave-browser, microsoft-edge on PATH), or set browser.path: teapot config set browser.path /path/to/chrome, decided=true, facts=(cut=false, mount=#root, noscript_hint=true, scripts=1, visible_chars=0), indicated=browser, mode=http, overrides=(teapot crawl start http://127.0.0.1:<port0>/app/spa --mode http; teapot crawl start http://127.0.0.1:<port0>/app/spa --mode browser), reason=mount-element
+sitemap            teapot sitemap show 127.0.0.1
+Note: mode: http, guessed from the first page: mount-element (0 visible chars, 1 script(s), mount #root); browser mode was indicated but not used: no Chromium, Chrome, Brave or Edge found; teapot browser and the browser crawl cannot run (HTTP mode works); fix: install Chromium or Chrome (any of chromium, google-chrome, brave-browser, microsoft-edge on PATH), or set browser.path: teapot config set browser.path /path/to/chrome. To choose: teapot crawl start http://127.0.0.1:<port0>/app/spa --mode http  or  teapot crawl start http://127.0.0.1:<port0>/app/spa --mode browser
+Next: teapot sitemap show 127.0.0.1 --project <root>/p

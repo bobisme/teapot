@@ -48,6 +48,17 @@
 //! max-kept-bytes, max-pages, per-shape, siblings, max-depth) above it.
 //! The page-to-flow map for parents holds at most [`MAX_PARENTS`] pages.
 //!
+//! # The mode guess (bn-2jcp)
+//!
+//! [`run_in_job_auto`] is the same loop for a crawl with no `--mode`: its
+//! first request is the seed (and, if it redirects, the redirect chain),
+//! sent like any other, and the page that answers is inspected once
+//! (`teapot_core::crawl::shell`, bounded by the HTML cap above). The
+//! decision is in `crate::crawl::guess`; on a shell and a usable Chromium
+//! the loop stops after that page and the caller runs the browser crawl in
+//! the same job. Nothing else changes: the same sender, admission and
+//! budgets.
+//!
 //! # Retries and re-login (bn-1lsm)
 //!
 //! The retry rules of the session sender (`crate::sessions::sender`) run
@@ -80,11 +91,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use asupersync::Cx;
 use teapot_api::commands::crawl::{
     Avoided, CrawlCut, CrawlReport, CrawlRetries, CrawlSettings, LISTED, LoggedOutSeen,
-    LoginRedirect, ReasonCount,
+    LoginRedirect, ModeGuess, ReasonCount,
 };
 use teapot_api::commands::sessions::{SessionUsed, WithheldHeaders};
 use teapot_api::registry::CommandError;
-use teapot_core::crawl::{Expect, Frontier, Item, Method, Options, Reason, Summary, Verdict};
+use teapot_core::crawl::shell;
+use teapot_core::crawl::{
+    Expect, Frontier, Item, Method, Options, Reason, Source, Summary, Verdict,
+};
 use teapot_core::decode::{Limits as DecodeLimits, decode_body};
 use teapot_core::discover::{self, Discovery};
 use teapot_core::flow::{Completeness, FlowId, Origin};
@@ -95,6 +109,7 @@ use teapot_core::session::SessionRef;
 
 use crate::challenge::HostVerdict;
 use crate::commands::requests::{base_request, parse_url};
+use crate::crawl::guess::{self, SeedRead};
 use crate::gate::scope::ScopeSnapshot;
 use crate::jobs::{AdmitError, JobRef, RequestTarget};
 use crate::replay::{Message, Outcome, Send};
@@ -255,6 +270,7 @@ pub fn blank(
         // bn-1lsm: the retry rules.
         retries: None,
         browser: None,
+        mode_guess: None,
     }
 }
 
@@ -290,6 +306,13 @@ struct Tally {
     parents: HashMap<String, FlowId>,
     /// What the retry rules did (bn-1lsm).
     retries: CrawlRetries,
+    /// The mode guess (bn-2jcp): this step is the seed's (or one hop of its
+    /// redirect chain), so what it read is kept for the guess.
+    watch: bool,
+    /// What the watched step read of the page.
+    seed_read: Option<SeedRead>,
+    /// The watched step was a redirect whose target was queued.
+    seed_redirect: bool,
 }
 
 fn clip(text: &str) -> String {
@@ -523,7 +546,86 @@ pub async fn run_in_job<R: Resolve + 'static, D: Dial>(
     plan: CrawlPlan,
     live: &Live,
 ) -> (CrawlReport, Option<CrawlFailure>) {
+    let (report, failure, _) = run_loop(cx, env, job, plan, live, None).await;
+    (report, failure)
+}
+
+/// The mode guess of a crawl with no `--mode` (bn-2jcp, `crate::crawl::guess`).
+#[derive(Debug, Clone)]
+pub struct Auto {
+    /// A usable Chromium exists: a shell ends this HTTP run after its
+    /// first page, for the caller to go on in browser mode.
+    pub may_switch: bool,
+    /// The guess before the seed is read (the commands that force a mode,
+    /// whether a Chromium is usable).
+    pub pending: ModeGuess,
+}
+
+/// [`run_in_job`] for a crawl with no `--mode`.
+///
+/// The first request of the
+/// frontier is the seed (and its redirect chain), whose page is inspected
+/// once ([`SeedRead`]); the decision is written into the report
+/// (`mode_guess`, `settings.mode`) and `live` at once. The third value is
+/// true when the page is a shell and `auto.may_switch`: the run stopped
+/// after that page, the job is still open, and the caller runs the browser
+/// crawl in it (the report's `pages` and the job's units already hold the
+/// seed's fetch).
+pub async fn run_in_job_auto<R: Resolve + 'static, D: Dial>(
+    cx: &Cx,
+    env: &CrawlEnv<'_, R, D>,
+    job: &JobRef,
+    plan: CrawlPlan,
+    live: &Live,
+    auto: &Auto,
+) -> (CrawlReport, Option<CrawlFailure>, bool) {
+    run_loop(cx, env, job, plan, live, Some(auto)).await
+}
+
+/// The watch over the seed's page while the guess is open.
+struct Guessing<'a> {
+    auto: &'a Auto,
+    /// The shown URL of the last item of the redirect chain, once there is
+    /// one.
+    chain: Option<String>,
+    hops: u32,
+    first: bool,
+}
+
+/// Writes the decision of `read` into `report` and `live`; true when the
+/// crawl must switch to the browser.
+fn decide_guess(report: &mut CrawlReport, live: &Live, auto: &Auto, read: &SeedRead) -> bool {
+    let guess = guess::decide(&auto.pending, read, auto.may_switch);
+    let switch = guess.mode.as_deref() == Some("browser");
+    guess
+        .mode
+        .as_deref()
+        .unwrap_or("http")
+        .clone_into(&mut report.settings.mode);
+    report.mode_guess = Some(guess);
+    live.set(report);
+    switch
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "the one crawl loop, with the guess's watch in it"
+)]
+async fn run_loop<R: Resolve + 'static, D: Dial>(
+    cx: &Cx,
+    env: &CrawlEnv<'_, R, D>,
+    job: &JobRef,
+    plan: CrawlPlan,
+    live: &Live,
+    auto: Option<&Auto>,
+) -> (CrawlReport, Option<CrawlFailure>, bool) {
     let mut report = live.snapshot();
+    let mut guessing = auto.map(|auto| Guessing {
+        auto,
+        chain: None,
+        hops: 0,
+        first: true,
+    });
     let scope = env.scope.clone();
     let in_scope = move |url: &Url| host_in_scope(&scope, url);
     let mut frontier = match Frontier::new(plan.options, in_scope) {
@@ -535,16 +637,34 @@ pub async fn run_in_job<R: Resolve + 'static, D: Dial>(
                     reason: "bad-option".to_owned(),
                     message: e.to_string(),
                 }),
+                false,
             );
         }
     };
     seed(&mut frontier, &plan.seeds);
     let mut tally = Tally::default();
     let mut failure = None;
+    let mut switch = false;
     while job.ending().is_none() {
         let Some(item) = frontier.next() else {
             break;
         };
+        // The mode guess watches the first item (the seed) and, if it
+        // redirects, the redirect chain.
+        let mut watched = false;
+        if let Some(g) = guessing.as_mut() {
+            watched = g.first
+                || (item.why.source == Source::Redirect
+                    && g.chain.is_some()
+                    && item.why.parent == g.chain);
+            g.first = false;
+            if watched {
+                g.chain = Some(item.shown_url());
+            }
+        }
+        tally.watch = watched;
+        tally.seed_read = None;
+        tally.seed_redirect = false;
         match step(
             cx,
             env,
@@ -565,12 +685,38 @@ pub async fn run_in_job<R: Resolve + 'static, D: Dial>(
         }
         summary_fields(&mut report, &frontier.summary());
         tally_fields(&mut report, &tally, job);
+        let mut decided = None;
+        if watched && let Some(g) = guessing.as_mut() {
+            if tally.seed_redirect && g.hops < guess::MAX_SEED_HOPS {
+                // The page that answers is the one read: wait for the
+                // redirect's target.
+                g.hops += 1;
+            } else {
+                let read = if tally.seed_redirect {
+                    SeedRead::Failed
+                } else {
+                    tally.seed_read.take().unwrap_or(SeedRead::Failed)
+                };
+                decided = Some((g.auto, read));
+            }
+        }
+        if let Some((auto, read)) = decided {
+            guessing = None;
+            if decide_guess(&mut report, live, auto, &read) {
+                switch = true;
+                break;
+            }
+        }
         live.set(&report);
+    }
+    if let Some(g) = guessing {
+        // The crawl ended before the seed's page was read.
+        decide_guess(&mut report, live, g.auto, &SeedRead::Failed);
     }
     summary_fields(&mut report, &frontier.summary());
     tally_fields(&mut report, &tally, job);
     live.set(&report);
-    (report, failure)
+    (report, failure, switch)
 }
 
 enum Step {
@@ -802,7 +948,10 @@ async fn step<R: Resolve + 'static, D: Dial, S: teapot_core::crawl::InScope>(
                 });
             }
         }
-        if frontier.redirected(item, location) == Verdict::Skipped(Reason::OutOfScope) {
+        let verdict = frontier.redirected(item, location);
+        // The mode guess waits for the page the redirect leads to.
+        tally.seed_redirect = tally.watch && verdict.queued();
+        if verdict == Verdict::Skipped(Reason::OutOfScope) {
             // A redirect off the scope is a refusal: listed, nothing spent.
             if job.refuse("out-of-scope", &clip(location)).is_err() {
                 return Step::End;
@@ -823,6 +972,9 @@ async fn step<R: Resolve + 'static, D: Dial, S: teapot_core::crawl::InScope>(
         response.headers.get(b"content-type"),
         wire.first().copied(),
     );
+    if tally.watch && (kind != Kind::Html || wire.is_empty()) {
+        tally.seed_read = Some(SeedRead::NotHtml);
+    }
     if kind == Kind::Nothing || wire.is_empty() {
         return Step::Next;
     }
@@ -849,6 +1001,11 @@ async fn step<R: Resolve + 'static, D: Dial, S: teapot_core::crawl::InScope>(
         return Step::Next;
     }
     let bytes = &bytes[..bytes.len().min(cap)];
+    if tally.watch && kind == Kind::Html {
+        // The mode guess: this page, once (bn-2jcp). Bounded by the HTML
+        // cap above and the reader's own caps.
+        tally.seed_read = Some(SeedRead::Inspected(shell::inspect(bytes)));
+    }
     read_body(frontier, item, kind, bytes);
     Step::Next
 }

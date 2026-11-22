@@ -28,8 +28,11 @@ Crawl a site
 8. The browser's flags, without launching it
    teapot crawl start https://app.example.test/ --mode browser --dry-run --json
 
-9. See what the jobs are doing and how finished ones ended
+9. Give no --mode and the crawl guesses from the first page (a JavaScript shell and a Chromium found: browser, in the same job; else http) and says which and why; --mode http or --mode browser forces one, and mode_guess in the result shows the reason, what the page held and the override commands
+   teapot crawl start https://app.example.test/ --session alice --wait
+
+10. See what the jobs are doing and how finished ones ended
    teapot jobs list
 
-10. Stop a running job by its id from the list, or every job
+11. Stop a running job by its id from the list, or every job
    teapot jobs stop --all

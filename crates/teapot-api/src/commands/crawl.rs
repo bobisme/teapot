@@ -32,6 +32,23 @@
 //! `browser-sandbox-off` (or `browser-sandbox-unavailable`) and the sandbox
 //! report; it is never run another way.
 //!
+//! # The mode guess (bn-2jcp)
+//!
+//! With no `--mode` the crawl job starts in HTTP mode and sends the seed as
+//! its first request (one unit, never sent twice). The decoded answer goes
+//! to `teapot_core::crawl::shell::inspect` once. A shell and a usable
+//! Chromium: the same job (same id, the budgets spent so far carried over,
+//! the seed's fetch counted as a page) goes on in browser mode, which
+//! starts from the seed. A shell and no Chromium: HTTP goes on and the
+//! result says browser mode was indicated and why it was not used. Anything
+//! else: HTTP. A redirect of the seed is followed by the crawl's own rule
+//! and the page that answers is the one read; a seed that fails or is not
+//! HTML means HTTP. [`CrawlReport::mode_guess`] holds the decision; it is
+//! absent when `--mode` was given. The page is attacker-controlled: it can
+//! only choose the mode, and both modes hold the same budgets, scope, pass,
+//! `--forms` and avoid rules; a browser start caused by a guess passes the
+//! same sandbox check as `--mode browser`.
+//!
 //! # Browser mode (bn-11yf)
 //!
 //! The result's [`CrawlReport::browser`] holds what only a browser crawl
@@ -146,7 +163,9 @@ pub struct CrawlStartArgs {
     /// filter language of `flows list`), instead of one URL.
     #[serde(default)]
     pub from: Option<String>,
-    /// `http` (the default in this build) or `browser`.
+    /// `http` or `browser`. Without it the crawl guesses from the seed page
+    /// (a JavaScript shell and a Chromium found: browser; else http) and
+    /// says what it guessed.
     #[serde(default)]
     pub mode: Option<CrawlMode>,
     /// Browser mode: show the browser window.
@@ -383,6 +402,54 @@ pub struct CrawlReport {
     /// crawl.
     #[serde(default)]
     pub browser: Option<BrowserCrawl>,
+    // bn-2jcp: the mode guess.
+    /// What the mode guess decided and why; absent when `--mode` was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_guess: Option<ModeGuess>,
+}
+
+/// What `crawl start` with no `--mode` decided from the seed page (module
+/// docs, "The mode guess"). Counts and selectors of a fixed table only:
+/// never page text.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ModeGuess {
+    /// False until the seed's answer was read (`--dry-run`, and a crawl
+    /// that has not fetched it yet): the other fields are then empty.
+    pub decided: bool,
+    /// The mode the crawl runs in (`http` or `browser`); null until decided.
+    pub mode: Option<String>,
+    /// The mode the page indicated; differs from `mode` only when a shell
+    /// was found and no usable Chromium exists.
+    pub indicated: Option<String>,
+    /// Why: a shell reason code (`mount-element`, `noscript-hint`,
+    /// `little-text`), or `not-a-shell`, `seed-not-html` (not an HTML page),
+    /// `seed-failed` (no answer to read).
+    pub reason: Option<String>,
+    /// What the page held (a shell reading was made).
+    pub facts: Option<ShellFacts>,
+    /// A Chromium was found (the one `teapot browser` and `--mode browser`
+    /// use) and usable.
+    pub browser_available: bool,
+    /// Why browser mode was indicated but not used: the browser's own
+    /// message and fix. Null otherwise.
+    pub browser_unavailable: Option<String>,
+    /// The commands that run this crawl in either mode.
+    pub overrides: Vec<String>,
+}
+
+/// What the shell reading found (`teapot_core::crawl::shell::Facts`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ShellFacts {
+    /// Visible characters of the page, whitespace collapsed.
+    pub visible_chars: u64,
+    /// The mount element matched: one of a fixed list of selectors.
+    pub mount: Option<String>,
+    /// Module, deferred or end-of-body scripts.
+    pub scripts: u64,
+    /// A `<noscript>` mentions JavaScript.
+    pub noscript_hint: bool,
+    /// The page was read only in part (a cap cut it).
+    pub cut: bool,
 }
 
 /// An action the explorer did not try because the avoid rule matched it.
@@ -505,7 +572,13 @@ impl Command for CrawlStart {
         "Starts a crawl job from a URL (or from the URLs of the captured flows a filter \
          matches, --from) and returns its job id at once; the crawl runs in the engine. \
          --wait follows it to the end and prints its result; Ctrl-C stops the waiting, not \
-         the crawl (`teapot crawl stop` stops it). --mode http (the default in this build) \
+         the crawl (`teapot crawl stop` stops it). With no --mode the crawl fetches the \
+         seed first (the request an HTTP crawl sends first, once) and guesses: a page that \
+         is a JavaScript shell (little text, a mount element such as #root, a script \
+         bundle) and a Chromium found: the same job goes on in browser mode; else HTTP. \
+         The result (mode_guess) and a note say which mode, the reason and what the page \
+         held, and the commands that force either mode. A page can only choose the mode; \
+         budgets, scope, the pass and --forms hold in both. --mode http \
          sends plain requests and reads pages, scripts, JSON, source maps, robots.txt and \
          sitemap.xml as text. --mode browser drives a headless Chromium (its sandbox always \
          on: a browser whose renderers lack it is ended and the crawl fails with the sandbox \
@@ -568,6 +641,8 @@ impl Command for CrawlStart {
         "started",
         "ended",
         "browser",
+        // bn-2jcp: shown only when there was no --mode.
+        "mode_guess",
         "sitemap",
     ])
     .ascii_text()
@@ -670,6 +745,7 @@ impl Command for CrawlStatus {
         "started",
         "ended",
         "browser",
+        "mode_guess",
         "sitemap",
     ])
     .ascii_text()
