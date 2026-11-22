@@ -1,0 +1,53 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Show a scan's progress or result
+
+Usage: teapot scan status [OPTIONS] [JOB]
+
+Arguments:
+  [JOB]  The scan's job id; default: the latest scan.
+
+Options:
+  -h, --help  Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Shows one scan (the latest when no job id is given): its state and stage, the plan and its estimate, the endpoints and how far each got, the probe stage's counts (silent points skipped), requests sent and refused by reason, blocked hosts, units, the points skipped for their method and the command that includes them, and the findings it reported by severity. While the scan runs the numbers are live; after, they are the job's stored result. It reads the job's row and the scan's counters only, never the flows, so it is cheap to call often. Works with or without a running engine (without one, a scan left running is shown as interrupted).
+
+Examples:
+  # The latest scan
+  teapot scan status
+
+  # One scan, as JSON
+  teapot scan status 9 --json
+
+Agent workflow:
+  # Start a scan
+  teapot scan start https://app.example.test/ --yes
+
+  # Watch it
+  teapot scan status --json
+  {"scan":{"job":9,"state":"running","stage":"checking","progress":{"endpoints_done":4,"work_ran":17,...},"sent":143,...}}
+
+  # Stop it
+  teapot scan stop
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

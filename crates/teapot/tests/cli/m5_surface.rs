@@ -113,7 +113,7 @@ pub const SURFACES: &[&Surface] = &[
     // bn-1ae3: leads list|show|dismiss|promote (`leads.rs`).
     &crate::leads::SURFACE,
     // bn-8gw9: scan start|status|stop (`scan.rs`).
-
+    &crate::scan::SURFACE,
     // bn-1hcj: fuzz start|status|results|stop (`fuzz.rs`).
     &crate::fuzz::SURFACE,
     // bn-31fz: flows race (`flows_race.rs`).

@@ -1,0 +1,53 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Stop a running scan and show what ran and what did not
+
+Usage: teapot scan stop [OPTIONS] [JOB]
+
+Arguments:
+  [JOB]  The scan's job id; default: the latest running scan.
+
+Options:
+  -h, --help  Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Stops a running scan (the latest one when no job id is given): its requests in flight are cut, every check run in progress is dropped, nothing more is sent, and the job ends `stopped`. Waits up to 10 seconds for the end, then prints the scan as `scan status` does: what ran (endpoints done, work items run, requests sent) and what did not. Only that scan stops; `teapot stop` stops everything. It only narrows, so it asks for no confirmation. A scan that already ended is a no-op that says how it ended. Run it again later: findings are matched by fingerprint, so nothing is reported twice. Needs a running engine.
+
+Examples:
+  # Stop the running scan
+  teapot scan stop
+
+  # Stop scan 9, as JSON
+  teapot scan stop 9 --json
+
+Agent workflow:
+  # Find it
+  teapot scan status
+
+  # Stop it
+  teapot scan stop --json
+  {"scan":{"job":9,"state":"stopped","reason":"operator","complete":false,"incomplete":"stopped",...}}
+
+  # Read what it found so far
+  teapot findings list --job 9
+
+Changes state; needs a running engine.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

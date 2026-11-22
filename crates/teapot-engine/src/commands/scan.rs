@@ -1,10 +1,1411 @@
 //! Handlers of `scan start|status|stop`.
 //!
-//! `start` runs `crate::scan::run`;
-//! with `--passive` it calls bn-hga0's history replay in
-//! `crate::checks::passive` as a job (bn-8gw9 wires it; bn-hga0 lands
-//! first); `--macro` runs the steps before the base request inside the job
-//! (bn-2ouu). Sequential edits of this file: bn-8gw9, then bn-2ouu.
+//! Types: `teapot_api::commands::scan`. The job: `crate::scan::run`.
 //!
-//! Owner: bn-8gw9 (M5, notes/m5-layout.md). Types:
-//! `teapot_api::commands::scan`.
+//! # Before a job exists
+//!
+//! `scan start` checks every flag, reads the selection from history (at
+//! most [`MAX_FLOWS`] flows, newest first; teapot's own flows never seeds),
+//! loads each endpoint's representative with its body, reads its insertion
+//! points with `[scan] headers`, takes the active checks of the profile
+//! from the registry (`--checks` narrows them), and builds the plan
+//! (`teapot_core::scan`). A dry run answers here and sends nothing. A real
+//! scan that cannot finish inside the pass's units left even when nothing
+//! reacts is refused whole (`ceiling-reached`) before a job starts.
+//!
+//! # The job outlives the command
+//!
+//! As `crawl start` does: the job is started from a task on the engine's
+//! runtime and the command answers with its id; `--wait` polls (every
+//! [`POLL`], counted in polls, never the wall clock) until the end row is
+//! written, then applies `--fail-on` and the completeness gate (exit 3).
+//!
+//! # Status is cheap
+//!
+//! `scan status` reads one job row and, while the scan runs, its live
+//! report (`crate::scan::run::Live`). The job's stored result is the same
+//! report.
+//!
+//! # Seams left
+//!
+//! `FlowMeta::name_restricted` is false: no helper says yet whether the
+//! pass names a destination by host name (a foreign-Host send to one is
+//! refused at no cost by the gate, so only the estimate is high). The
+//! session's cookie names are not given to the points reader
+//! (`points::Options::session_cookies`): no ambient cookie points yet.
+//! `--macro` and `--step` are refused until bn-2ouu.
+//!
+//! Owner: bn-8gw9 (M5, notes/m5-layout.md).
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use asupersync::Cx;
+use asupersync::channel::oneshot;
+use asupersync::time::sleep;
+use hallpass::stamp;
+use serde_json::json;
+use teapot_api::commands::crawl::ReasonCount;
+use teapot_api::commands::scan::{
+    LISTED, MethodSkips, ScanFindings, ScanPlanned, ScanProgress, ScanReport, ScanSelection,
+    ScanSettings, ScanStart, ScanStartArgs, ScanStatus, ScanStatusArgs, ScanStop, ScanStopArgs,
+    reasons,
+};
+use teapot_api::commands::sessions::{SessionSource, SessionUsed};
+use teapot_api::registry::{
+    Advice, AdviceLevel, CommandError, Failure as _, Handler, Reply, reason,
+};
+use teapot_core::filter::Filter;
+use teapot_core::findings::{FindingState, Severity};
+use teapot_core::flow::{FlowId, FlowState};
+use teapot_core::html::Url;
+use teapot_core::points::{self, Parts, PointClass};
+use teapot_core::scan::{
+    CheckSpec, FlowInput, FlowMeta, Methods, OverLevel, Profile, ScanPlan, representatives,
+};
+use teapot_core::shape::{Input, Shape};
+use teapot_lua::handoff::FlowSnapshot;
+use teapot_lua::ops::OpValue;
+use teapot_store::config::Config;
+use teapot_store::config::scan::Scan as ScanConfig;
+use teapot_store::findings::{self as store_findings, FindingQuery};
+use teapot_store::jobs::{self as store, ENGINE_CRASHED, JobFilter, JobRow, JobState};
+use teapot_store::open;
+use teapot_store::project::ProjectDir;
+use teapot_store::query::ListOptions;
+use time::OffsetDateTime;
+
+use super::Offline;
+use super::flows::{filter_error, open_reader, query_error, shell_word, written};
+use super::flows_replay::resolve;
+use super::jobs::JobsCtx;
+use super::projects::existing;
+use crate::checks::passive::skipped_origin;
+use crate::clock::Clock as _;
+use crate::engine::EngineCtx;
+use crate::jobs::JobSpec;
+use crate::lua::ops::check::ActiveTarget;
+use crate::scan::run::{JOB_KIND, Live, ScanCheck, ScanJob, conclude, end, endpoint_row};
+use crate::stop::JobId;
+
+/// How often `--wait` and `scan stop` look whether the job ended.
+pub const POLL: Duration = Duration::from_millis(25);
+/// How long `scan stop` waits for the end row.
+pub const STOP_WAIT_SECS: u64 = 10;
+/// `--wait` gives up this long after the scan's time budget.
+const WAIT_GRACE_SECS: u64 = 60;
+/// Most flows of history a scan reads (newest first).
+pub const MAX_FLOWS: usize = 2_000;
+/// Bytes of target text quoted in a message or a listed row.
+const CLIP: usize = 200;
+/// Rounds of picking representatives again when one cannot be loaded.
+const LOAD_ROUNDS: usize = 8;
+
+fn clip(text: &str) -> String {
+    text.chars()
+        .take(CLIP)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
+fn at(ns: i64) -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(ns))
+        .unwrap_or_else(|_| OffsetDateTime::new_utc(time::Date::MIN, time::Time::MIDNIGHT))
+}
+
+fn usage(reason: &'static str, message: impl Into<String>) -> CommandError {
+    CommandError::usage(reason, message).with_fix("teapot scan start --help")
+}
+
+// ---- The flags ----------------------------------------------------------------------
+
+/// The options after the flags and `[scan]`.
+struct Flags {
+    profile: Profile,
+    classes: Option<Vec<PointClass>>,
+    methods: Methods,
+    headers: Vec<String>,
+    fail_on: Option<Severity>,
+    active: bool,
+    passive: bool,
+}
+
+fn flags(ctx: &EngineCtx, args: &ScanStartArgs) -> Result<Flags, CommandError> {
+    if args.macro_name.is_some() || args.step.is_some() {
+        return Err(usage(
+            "macro-not-available",
+            "--macro and --step (a macro's steps before each tested request) are not available \
+             yet; scan the flows of history without them",
+        ));
+    }
+    let fail_on = args
+        .fail_on
+        .as_deref()
+        .map(|w| {
+            w.trim().parse::<Severity>().map_err(|_| {
+                usage(
+                    "bad-severity",
+                    format!(
+                        "--fail-on takes info, low, medium, high or critical, not `{}`",
+                        clip(w)
+                    ),
+                )
+            })
+        })
+        .transpose()?;
+    if fail_on.is_some() && !args.wait {
+        return Err(usage(
+            "fail-on-without-wait",
+            "--fail-on judges the scan's findings when it ends, so it needs --wait",
+        ));
+    }
+    let config = Config::load(&ctx.project.config_path())
+        .and_then(|c| c.section::<ScanConfig>())
+        .map_err(|e| {
+            CommandError::usage("config-invalid", e.to_string()).with_fix("teapot config list")
+        })?;
+    let profile = match args.profile.as_deref() {
+        None => config.profile(),
+        Some(word) if word.trim().eq_ignore_ascii_case("light") => {
+            return Err(usage(
+                "bad-profile",
+                "`light` is not a scan profile: quick is the lightest (quick, standard, thorough)",
+            ));
+        }
+        Some(word) => word.trim().parse::<Profile>().map_err(|_| {
+            usage(
+                "bad-profile",
+                format!(
+                    "--profile takes quick, standard or thorough, not `{}`",
+                    clip(word)
+                ),
+            )
+        })?,
+    };
+    let classes = args
+        .points
+        .as_deref()
+        .map(|text| {
+            PointClass::parse_list(text).map_err(|e| usage("bad-points", format!("--points: {e}")))
+        })
+        .transpose()?;
+    let methods = match args.methods.as_deref().map(str::trim) {
+        None => Methods::Get,
+        Some(m) if m.eq_ignore_ascii_case("get") => Methods::Get,
+        Some(m) if m.eq_ignore_ascii_case("all") => Methods::All,
+        Some(m) => {
+            return Err(usage(
+                "bad-methods",
+                format!("--methods takes get or all, not `{}`", clip(m)),
+            ));
+        }
+    };
+    let headers = config.headers().map_err(|e| {
+        CommandError::usage("config-invalid", e.to_string()).with_fix("teapot config list")
+    })?;
+    Ok(Flags {
+        profile,
+        classes,
+        methods,
+        headers,
+        fail_on,
+        active: args.active || !args.passive,
+        passive: args.passive,
+    })
+}
+
+// ---- The selection ------------------------------------------------------------------
+
+/// What the positional argument named.
+enum Asked {
+    All,
+    Flow(String),
+    Url(Url),
+    Filter(String),
+}
+
+fn asked(target: Option<&str>) -> Result<Asked, CommandError> {
+    let Some(text) = target.map(str::trim).filter(|t| !t.is_empty()) else {
+        return Ok(Asked::All);
+    };
+    if text.starts_with('@') || text.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(Asked::Flow(text.to_owned()));
+    }
+    let lower = text.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let url = Url::parse(text)
+            .map_err(|e| usage("bad-url", format!("`{}` is not a URL: {e}", clip(text))))?;
+        if url.host_str().is_none() {
+            return Err(usage("bad-url", format!("`{}` has no host", clip(text))));
+        }
+        return Ok(Asked::Url(url));
+    }
+    Ok(Asked::Filter(text.to_owned()))
+}
+
+/// A host or path that a filter word takes as is.
+fn plain(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~/".contains(&b))
+}
+
+/// The host of a URL without IPv6 brackets.
+fn bare_host(url: &Url) -> String {
+    url.host_str()
+        .unwrap_or_default()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase()
+}
+
+/// The `flows list` filter of a URL prefix: as narrow as the filter words
+/// take it as is (the flows are matched exactly afterwards).
+fn url_filter(url: &Url) -> String {
+    let host = bare_host(url);
+    let mut words = vec![format!("scheme:{}", url.scheme())];
+    if let Some(port) = url.port_or_known_default() {
+        words.push(format!("port:{port}"));
+    }
+    if plain(&host) {
+        words.push(format!("host:{host}"));
+    }
+    let path = url.path();
+    if path != "/" && plain(path) {
+        words.push(format!("path:{path}"));
+    }
+    words.join(" ")
+}
+
+/// Whether a stored flow is under the URL prefix.
+fn under(url: &Url, summary: &teapot_store::query::Summary) -> bool {
+    let host = bare_host(url);
+    summary.scheme.as_deref() == Some(url.scheme())
+        && summary.host.as_deref().is_some_and(|h| {
+            h.trim_start_matches('[')
+                .trim_end_matches(']')
+                .eq_ignore_ascii_case(&host)
+        })
+        && summary.port == url.port_or_known_default()
+        && summary
+            .path
+            .as_deref()
+            .unwrap_or("/")
+            .starts_with(url.path())
+}
+
+/// One flow of the selection.
+struct Selected {
+    meta: FlowMeta,
+}
+
+/// The selection: its flows (metadata only), what it was, whether it was
+/// cut, and the passive filter for the same flows.
+struct Selection {
+    flows: Vec<Selected>,
+    shown: ScanSelection,
+    passive: String,
+}
+
+/// The selected flows' metadata. Synchronous: the reader never lives
+/// across an `await`.
+fn select(
+    ctx: &EngineCtx,
+    asked: &Asked,
+    written: &super::flows::Written,
+    text: &str,
+) -> Result<Selection, CommandError> {
+    let reader = open_reader(ctx)?;
+    let mut ids: Vec<(FlowId, Option<String>)> = Vec::new();
+    let mut cut = false;
+    let (kind, passive) = match asked {
+        Asked::Flow(given) => {
+            let (id, flow, _) = resolve(&reader, written, given)?;
+            let passive = flow.destination.as_ref().map_or_else(
+                || "in:scope".to_owned(),
+                |d| {
+                    let host = d.host.trim_start_matches('[').trim_end_matches(']');
+                    let scheme = d.scheme.as_str();
+                    if plain(host) {
+                        format!("scheme:{scheme} port:{} host:{host}", d.port)
+                    } else {
+                        format!("scheme:{scheme} port:{}", d.port)
+                    }
+                },
+            );
+            ids.push((id, None));
+            ("flow", passive)
+        }
+        other => {
+            let (source, kind) = match other {
+                Asked::Url(url) => (url_filter(url), "url"),
+                Asked::Filter(text) => (text.clone(), "filter"),
+                _ => ("in:scope".to_owned(), "all"),
+            };
+            let filter = Filter::parse(&source).map_err(|e| filter_error(&source, &e, "list"))?;
+            let page = reader
+                .list(
+                    &filter,
+                    &ListOptions {
+                        limit: MAX_FLOWS * 2,
+                        ..ListOptions::default()
+                    },
+                )
+                .map_err(query_error)?;
+            cut = page.next.is_some() || page.scan.stopped.is_some();
+            for s in &page.flows {
+                if skipped_origin(&s.origin) {
+                    continue;
+                }
+                if let Asked::Url(url) = other
+                    && !under(url, s)
+                {
+                    continue;
+                }
+                if ids.len() == MAX_FLOWS {
+                    cut = true;
+                    break;
+                }
+                ids.push((s.id, s.session.clone()));
+            }
+            (kind, source)
+        }
+    };
+    let mut flows = Vec::with_capacity(ids.len());
+    for (id, session) in ids {
+        let Some(flow) = reader.get(id).map_err(query_error)? else {
+            continue;
+        };
+        let Some(dest) = flow.destination.as_ref() else {
+            continue;
+        };
+        let Some(input) = Input::from_request(dest, &flow.request, &[]) else {
+            continue;
+        };
+        let shape = Shape::of(&input);
+        let in_scope = reader
+            .id_in_scope(id)
+            .map_err(query_error)?
+            .unwrap_or(false);
+        flows.push(Selected {
+            meta: FlowMeta {
+                id: id.0,
+                shape,
+                answered: flow.state == FlowState::Complete && flow.response.is_some(),
+                in_scope,
+                session,
+                // Module docs: no helper says it yet.
+                name_restricted: false,
+            },
+        });
+    }
+    let count = flows.len() as u64;
+    Ok(Selection {
+        flows,
+        shown: ScanSelection {
+            asked: clip(text),
+            kind: kind.to_owned(),
+            flows: count,
+            cut,
+        },
+        passive,
+    })
+}
+
+/// The representatives' targets and the planner's inputs. A flow whose
+/// body was not kept whole cannot be a target: it is left out and the
+/// shape's next flow stands for it.
+fn load(
+    ctx: &EngineCtx,
+    mut flows: Vec<Selected>,
+    options: &points::Options,
+) -> (Vec<FlowInput>, BTreeMap<u64, Arc<ActiveTarget>>, u64) {
+    let mut targets: BTreeMap<u64, Arc<ActiveTarget>> = BTreeMap::new();
+    let mut extractions: BTreeMap<u64, points::Extraction> = BTreeMap::new();
+    let mut unusable = 0u64;
+    for _ in 0..LOAD_ROUNDS {
+        let metas: Vec<FlowMeta> = flows.iter().map(|f| f.meta.clone()).collect();
+        let mut dropped = Vec::new();
+        for id in representatives(&metas) {
+            if targets.contains_key(&id) {
+                continue;
+            }
+            let Ok(OpValue::Flow(snapshot)) = crate::lua::ops::flows::get(ctx, FlowId(id)) else {
+                dropped.push(id);
+                continue;
+            };
+            let snapshot: FlowSnapshot = *snapshot;
+            match ActiveTarget::from_snapshot(Arc::new(snapshot), options) {
+                Ok(target) => {
+                    let extraction =
+                        points::extract(&Parts::of(&target.request, &target.body), options);
+                    extractions.insert(id, extraction);
+                    targets.insert(id, Arc::new(target));
+                }
+                Err(_) => dropped.push(id),
+            }
+        }
+        if dropped.is_empty() {
+            break;
+        }
+        unusable += dropped.len() as u64;
+        flows.retain(|f| !dropped.contains(&f.meta.id));
+    }
+    let inputs = flows
+        .into_iter()
+        .map(|f| {
+            let extraction = extractions.get(&f.meta.id).cloned().unwrap_or_default();
+            FlowInput {
+                meta: f.meta,
+                extraction,
+            }
+        })
+        .collect();
+    (inputs, targets, unusable)
+}
+
+/// The active checks of the profile, narrowed by `--checks`.
+fn checks(
+    ctx: &EngineCtx,
+    profile: Profile,
+    wanted: Option<&str>,
+) -> Result<(Vec<CheckSpec>, BTreeMap<String, ScanCheck>), CommandError> {
+    let registry = ctx.checks.registry(&ctx.lua.scripts());
+    let lua_profile = teapot_lua::api::check::Profile::parse(profile.as_str())
+        .unwrap_or(teapot_lua::api::check::Profile::Standard);
+    let words: Vec<String> = wanted.map_or_else(Vec::new, |w| {
+        w.split(',')
+            .map(str::trim)
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned)
+            .collect()
+    });
+    let matches = |id: &str, word: &str| {
+        id == word
+            || id
+                .strip_prefix(word)
+                .is_some_and(|rest| rest.starts_with('.'))
+    };
+    for word in &words {
+        if registry
+            .active(lua_profile)
+            .any(|e| matches(&e.check.id, word))
+        {
+            continue;
+        }
+        let other = registry.running().find(|e| {
+            e.check.kind == teapot_lua::api::check::CheckKind::Active && matches(&e.check.id, word)
+        });
+        let error = other.map_or_else(
+            || {
+                CommandError::usage(
+                    "unknown-check",
+                    format!("no active check is named `{}` or under it", clip(word)),
+                )
+            },
+            |e| {
+                CommandError::usage(
+                    "check-not-in-profile",
+                    format!(
+                        "{} runs only in profile {} and up; this scan's profile is {}",
+                        clip(&e.check.id),
+                        e.check.profile.as_str(),
+                        profile.as_str()
+                    ),
+                )
+            },
+        );
+        return Err(error.with_fix("teapot checks list"));
+    }
+    let mut specs = Vec::new();
+    let mut by_id = BTreeMap::new();
+    for entry in registry.active(lua_profile) {
+        if !words.is_empty() && !words.iter().any(|w| matches(&entry.check.id, w)) {
+            continue;
+        }
+        // A check written in Rust has no script to run here (bn-3twn runs
+        // its own).
+        let (Some(script), Some(spec)) = (entry.origin.script(), entry.check.spec()) else {
+            continue;
+        };
+        specs.push(spec);
+        by_id.insert(
+            entry.check.id.clone(),
+            ScanCheck {
+                reg: entry.check.clone(),
+                script: script.to_owned(),
+            },
+        );
+    }
+    Ok((specs, by_id))
+}
+
+// ---- start: the plan -----------------------------------------------------------------
+
+/// Everything `start` decided before a job exists.
+struct Prepared {
+    report: ScanReport,
+    job: ScanJob,
+    spec: JobSpec,
+    advice: Vec<Advice>,
+    fail_on: Option<Severity>,
+    exact: u64,
+}
+
+/// The same scan with every method (the lead's rule: always said, with
+/// the command that includes them).
+fn methods_command(args: &ScanStartArgs) -> Option<String> {
+    teapot_api::registry::call_line::<ScanStart>(&ScanStartArgs {
+        methods: Some("all".to_owned()),
+        dry_run: false,
+        wait: false,
+        fail_on: None,
+        ..args.clone()
+    })
+    .map(|line| format!("{line} --yes"))
+}
+
+fn planned_of(plan: &ScanPlan, max_requests: u64, left: Option<u64>) -> ScanPlanned {
+    let e = plan.estimate();
+    let mut skipped: Vec<ReasonCount> = plan
+        .skipped_counts
+        .iter()
+        .map(|(reason, count)| ReasonCount {
+            reason: reason.as_str().to_owned(),
+            count: *count,
+        })
+        .collect();
+    skipped.truncate(LISTED);
+    let mut notes: Vec<ReasonCount> = e
+        .notes
+        .iter()
+        .map(|n| ReasonCount {
+            reason: serde_json::to_value(n.note)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default(),
+            count: n.endpoints,
+        })
+        .collect();
+    notes.truncate(LISTED);
+    ScanPlanned {
+        endpoints: e.endpoints,
+        flows: e.flows,
+        points: e.points,
+        work: e.work,
+        stages: e.stages,
+        requests: e.requests,
+        units: e.units_under(max_requests, left),
+        units_left: left,
+        state_changing: e.state_changing,
+        methods_all_adds: e.methods_all_adds,
+        skipped,
+        notes,
+    }
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "every check of the command line in the order the help gives them"
+)]
+async fn prepare(ctx: &EngineCtx, args: &ScanStartArgs) -> Result<Prepared, CommandError> {
+    let flags = flags(ctx, args)?;
+    let asked = asked(args.target.as_deref())?;
+    let chosen =
+        super::session_flag::choose(ctx.sessions.sessions(), args.session.as_deref(), false)?;
+    let written = written(ctx).await?;
+    let text = args.target.clone().unwrap_or_default();
+    let selection = select(ctx, &asked, &written, &text)?;
+    if let Asked::Url(url) = &asked
+        && selection.flows.is_empty()
+    {
+        return Err(CommandError::usage(
+            reasons::NO_HISTORY,
+            format!(
+                "no flow of history is under {}: a scan tests what was captured and never \
+                 crawls on its own; crawl it (or browse it through the proxy) first",
+                clip(url.as_str())
+            ),
+        )
+        .with_fix(format!("teapot crawl start {}", shell_word(url.as_str()))));
+    }
+    if !selection.flows.is_empty() && selection.flows.iter().all(|f| !f.meta.in_scope) {
+        let host = selection
+            .flows
+            .first()
+            .map_or_else(String::new, |f| f.meta.shape.host().to_owned());
+        return Err(CommandError::refused(
+            "out-of-scope",
+            format!(
+                "no selected flow is in scope ({} is not), so the scan would send nothing; \
+                 nothing was sent; adding it to the scope (the fix) is right only if {} belongs \
+                 to the engagement",
+                clip(&host),
+                clip(&host)
+            ),
+        )
+        .with_fix(format!("teapot scope add {}", shell_word(&host))));
+    }
+    let point_options = points::Options {
+        headers: flags.headers.clone(),
+        // Module docs: no session cookie names yet.
+        session_cookies: Vec::new(),
+    };
+    let (specs, by_id) = checks(ctx, flags.profile, args.checks.as_deref())?;
+    let shown = selection.shown;
+    let passive_source = selection.passive;
+    let (inputs, targets, unusable) = load(ctx, selection.flows, &point_options);
+    let options = teapot_core::scan::Options {
+        profile: flags.profile,
+        points: flags.classes.clone(),
+        methods: flags.methods,
+        ..teapot_core::scan::Options::default()
+    };
+    let active_specs = if flags.active { specs } else { Vec::new() };
+    let plan = ScanPlan::build(&inputs, &active_specs, &options);
+    let budget = ctx
+        .jobs
+        .budget(args.max_requests, args.max_time.map(Duration::from_secs));
+    let left = ctx.allocator.left();
+    let mut advice = Vec::new();
+    if shown.cut {
+        advice.push(Advice::new(
+            AdviceLevel::Warn,
+            "selection-cut",
+            format!(
+                "more flows match than a scan reads; the newest {} were used",
+                shown.flows
+            ),
+        ));
+    }
+    if unusable > 0 {
+        advice.push(Advice::new(
+            AdviceLevel::Info,
+            "flows-unusable",
+            format!(
+                "{unusable} representative flow(s) could not be read whole (a body too large or \
+                 not kept); the next flow of the same endpoint stands for each"
+            ),
+        ));
+    }
+    if flags.active && by_id.is_empty() {
+        advice.push(Advice::new(
+            AdviceLevel::Warn,
+            "no-active-checks",
+            format!(
+                "no active check runs in profile {}; `teapot checks list` lists them",
+                flags.profile.as_str()
+            ),
+        ));
+    }
+    let skipped_method = plan.skipped_for_method();
+    let methods = MethodSkips {
+        points: skipped_method,
+        command: (skipped_method > 0)
+            .then(|| methods_command(args))
+            .flatten(),
+    };
+    let passive_filter = if flags.passive {
+        Some(
+            Filter::parse(&passive_source)
+                .map_err(|e| filter_error(&passive_source, &e, "list"))?,
+        )
+    } else {
+        None
+    };
+    let work = work_counts(&plan);
+    let report = ScanReport {
+        job: None,
+        state: "planned".to_owned(),
+        reason: None,
+        stage: "planned".to_owned(),
+        complete: false,
+        incomplete: None,
+        session: chosen.used.clone(),
+        selection: shown,
+        settings: ScanSettings {
+            profile: flags.profile.as_str().to_owned(),
+            active: flags.active,
+            passive: flags.passive,
+            checks: by_id.keys().take(LISTED).cloned().collect(),
+            classes: plan.classes.iter().map(|c| c.as_str().to_owned()).collect(),
+            methods: match flags.methods {
+                Methods::Get => "get",
+                Methods::All => "all",
+            }
+            .to_owned(),
+            max_requests: budget.max_requests,
+            max_time_secs: budget.max_time.as_secs(),
+            rate: args.rate,
+            fail_on: flags.fail_on.map(|s| s.as_str().to_owned()),
+            sessions: args.sessions.as_deref().map_or_else(Vec::new, |s| {
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .take(LISTED)
+                    .map(clip)
+                    .collect()
+            }),
+        },
+        plan: planned_of(&plan, budget.max_requests, left),
+        endpoints: plan
+            .endpoints
+            .iter()
+            .zip(&work)
+            .take(LISTED)
+            .map(|(e, w)| {
+                let mut row = endpoint_row(e, *w);
+                row.template = clip(&row.template);
+                row
+            })
+            .collect(),
+        progress: ScanProgress::default(),
+        probe: teapot_api::commands::scan::ScanProbe::default(),
+        sent: 0,
+        errors: 0,
+        blocked: 0,
+        refused_by_reason: Vec::new(),
+        refused_total: 0,
+        blocked_hosts: Vec::new(),
+        units: 0,
+        units_left: left,
+        methods,
+        findings: ScanFindings::default(),
+        passive: None,
+        started: None,
+        ended: None,
+    };
+    let exact = plan
+        .estimate()
+        .requests
+        .exact_if_silent
+        .min(budget.max_requests);
+    let mut spec = JobSpec::new(
+        JOB_KIND,
+        serde_json::to_value(&report).unwrap_or_else(|_| json!({})),
+    )
+    .max_requests(budget.max_requests)
+    .max_time(budget.max_time);
+    if let Some(rate) = args.rate {
+        spec = spec.rate(rate);
+    }
+    if let Some(s) = &chosen.reference {
+        spec = spec.session(s.as_str());
+    }
+    Ok(Prepared {
+        report: report.clone(),
+        job: ScanJob {
+            plan,
+            targets,
+            checks: by_id,
+            session: chosen.reference,
+            active: flags.active,
+            passive: passive_filter,
+            report,
+        },
+        spec,
+        advice,
+        fail_on: flags.fail_on,
+        exact,
+    })
+}
+
+/// Work items per planned endpoint, in plan order.
+fn work_counts(plan: &ScanPlan) -> Vec<u64> {
+    plan.endpoints
+        .iter()
+        .map(|e| {
+            let at_points: usize = e.points.iter().map(|p| p.checks.len()).sum();
+            (at_points + e.checks.len()) as u64
+        })
+        .collect()
+}
+
+/// The pass advice of a plan (`budget-over-pass`, two levels).
+fn over_pass_advice(plan: &ScanPlan, max_requests: u64, left: Option<u64>) -> Option<Advice> {
+    plan.estimate().over_pass(max_requests, left).map(|over| {
+        let level = match over.level {
+            OverLevel::Warn => AdviceLevel::Warn,
+            OverLevel::Info => AdviceLevel::Info,
+        };
+        Advice::new(level, teapot_core::scan::ADVICE_OVER_PASS, over.message())
+    })
+}
+
+fn method_advice(report: &ScanReport) -> Option<Advice> {
+    report.methods.command.as_ref().map(|command| {
+        Advice::new(
+            AdviceLevel::Info,
+            "methods-skipped",
+            format!(
+                "{} point(s) of endpoints that are not GET or HEAD were not tested; `{command}` \
+                 includes them (state-changing requests are repeated)",
+                report.methods.points
+            ),
+        )
+    })
+}
+
+fn dry_run(prepared: &Prepared) -> Reply<ScanReport> {
+    let report = prepared.report.clone();
+    let plan = &prepared.job.plan;
+    let mut reply = Reply::new(report.clone());
+    for note in &prepared.advice {
+        reply = reply.advise(note.clone());
+    }
+    let e = plan.estimate();
+    reply = reply.advise(Advice::new(
+        AdviceLevel::Info,
+        "dry-run",
+        format!(
+            "{}; the pass has {} left",
+            e.describe(),
+            report
+                .plan
+                .units_left
+                .map_or_else(|| "no ceiling".to_owned(), |l| format!("{l} unit(s)")),
+        ),
+    ));
+    if let Some(note) = over_pass_advice(plan, report.settings.max_requests, report.plan.units_left)
+    {
+        reply = reply.advise(note);
+    }
+    if plan.methods == Methods::All {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Warn,
+            "state-changing",
+            format!(
+                "with --methods all, {} request(s) go to endpoints that are not GET or HEAD if \
+                 nothing reacts, at most {}: each repeats a state-changing request",
+                e.state_changing.exact_if_silent, e.state_changing.at_most
+            ),
+        ));
+    }
+    if let Some(note) = method_advice(&report) {
+        reply = reply.advise(note);
+    }
+    reply
+}
+
+fn start_error(e: &crate::jobs::StartError) -> CommandError {
+    let mut error = CommandError::new(e.class(), e.reason(), e.to_string());
+    if let Some(fix) = e.fix() {
+        error = error.with_fix(fix);
+    }
+    error
+}
+
+/// Starts the job from a task of the engine's runtime and answers its id.
+async fn spawn(ctx: &EngineCtx, prepared: Prepared, cx: &Cx) -> Result<u64, CommandError> {
+    let engine = ctx.lua.engine().ok_or_else(|| {
+        CommandError::system(reason::INTERNAL, "the engine is not ready to run a scan")
+    })?;
+    let (tx, mut rx) = oneshot::channel::<Result<u64, CommandError>>();
+    let Prepared {
+        job: scan, spec, ..
+    } = prepared;
+    ctx.tasks
+        .0
+        .try_spawn_with_cx(move |cx| async move {
+            let job = match engine.jobs.start(&cx, spec).await {
+                Ok(job) => job,
+                Err(e) => {
+                    let _ = tx.send_blocking(Err(start_error(&e)));
+                    return;
+                }
+            };
+            let id = job.id().0;
+            let mut first = scan.report.clone();
+            first.job = Some(id);
+            "running".clone_into(&mut first.state);
+            "planned".clone_into(&mut first.stage);
+            first.started = Some(stamp(engine.clock.now_utc()));
+            let mut scan = scan;
+            scan.report = first.clone();
+            let live = Live::register(id, first);
+            let _ = tx.send_blocking(Ok(id));
+            let jr = job.job_ref();
+            let report =
+                Box::pin(crate::scan::run::run_in_job(&cx, &engine, &jr, scan, &live)).await;
+            // The flows can be read (`flows list`, evidence) once it ended.
+            engine.sessions.committed().await;
+            end(&engine, job, report);
+        })
+        .map_err(|e| {
+            CommandError::system(
+                reason::INTERNAL,
+                format!("the scan could not be started on the engine's runtime: {e}"),
+            )
+        })?;
+    rx.recv(cx).await.unwrap_or_else(|_| {
+        Err(CommandError::system(
+            reason::INTERNAL,
+            "the scan's task ended before its job started",
+        ))
+    })
+}
+
+/// True once the scan `id` has no live report and its end row is written.
+fn ended(dir: &ProjectDir, id: u64) -> bool {
+    Live::of(id).is_none()
+        && open::open_read(dir)
+            .ok()
+            .and_then(|conn| store::get(&conn, id).ok().flatten())
+            .is_some_and(|row| row.state != JobState::Running.as_str())
+}
+
+/// Waits (counted in polls) at most `secs` for the scan `id` to end.
+async fn wait_end(cx: &Cx, dir: &ProjectDir, id: u64, secs: u64) -> bool {
+    let polls = Duration::from_secs(secs).as_millis() / POLL.as_millis();
+    for _ in 0..polls {
+        if ended(dir, id) {
+            return true;
+        }
+        sleep(cx.now(), POLL).await;
+    }
+    ended(dir, id)
+}
+
+/// Open findings of scan `job` at `threshold` or worse.
+fn failing(ctx: &impl JobsCtx, job: u64, threshold: Severity) -> Result<u64, CommandError> {
+    let dir: ProjectDir = existing(ctx)?;
+    let conn = open::open_read(&dir).map_err(|e| {
+        CommandError::system("store-unreadable", e.to_string()).with_fix("teapot projects verify")
+    })?;
+    let open_only = [FindingState::Open];
+    store_findings::count(
+        &conn,
+        &FindingQuery {
+            job: Some(job),
+            states: &open_only,
+            min_severity: Some(threshold),
+            ..FindingQuery::default()
+        },
+    )
+    .map_err(|e| {
+        CommandError::system("store-unreadable", e.to_string()).with_fix("teapot projects verify")
+    })
+}
+
+/// A real scan whose plan has no work: refused before a job, with the
+/// skips by reason and the command that would include the most.
+fn nothing_to_scan(prepared: &Prepared) -> CommandError {
+    let skipped = prepared
+        .report
+        .plan
+        .skipped
+        .iter()
+        .map(|r| format!("{} {}", r.count, r.reason))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let why = if skipped.is_empty() {
+        String::new()
+    } else {
+        format!(" (skipped: {skipped})")
+    };
+    CommandError::usage(
+        reasons::NOTHING_TO_SCAN,
+        format!(
+            "the selection gives no work: {} flow(s), {} endpoint(s) planned, no point with a \
+             check{why}; nothing was sent",
+            prepared.report.selection.flows, prepared.report.plan.endpoints
+        ),
+    )
+    .with_fix(
+        prepared
+            .report
+            .methods
+            .command
+            .clone()
+            .unwrap_or_else(|| "teapot checks list".to_owned()),
+    )
+}
+
+/// `--wait`'s gates on the ended scan: `findings` first, then
+/// `incomplete`.
+fn gated(
+    ctx: &EngineCtx,
+    mut reply: Reply<ScanReport>,
+    report: &ScanReport,
+    fail_on: Option<Severity>,
+) -> Result<Reply<ScanReport>, CommandError> {
+    let id = report.job.unwrap_or_default();
+    let failing = match fail_on {
+        Some(threshold) => Some((threshold, failing(ctx, id, threshold)?)),
+        None => None,
+    };
+    if let Some((threshold, n)) = failing.filter(|(_, n)| *n > 0) {
+        reply = reply.fail_gate(
+            reasons::FINDINGS,
+            format!(
+                "scan {id}: {n} open finding(s) of severity {} or worse",
+                threshold.as_str()
+            ),
+        );
+    } else if !report.complete {
+        reply = reply.fail_gate(
+            reasons::INCOMPLETE,
+            format!(
+                "scan {id} is incomplete ({}): {} of {} endpoint(s) done, {} request(s) sent; its \
+                 findings so far are kept",
+                report.incomplete.as_deref().unwrap_or("unknown"),
+                report.progress.endpoints_done,
+                report.plan.endpoints,
+                report.sent
+            ),
+        );
+    }
+    Ok(reply)
+}
+
+async fn start(ctx: &EngineCtx, args: ScanStartArgs) -> Result<Reply<ScanReport>, CommandError> {
+    let prepared = prepare(ctx, &args).await?;
+    if args.dry_run {
+        return Ok(dry_run(&prepared));
+    }
+    let plan = &prepared.job.plan;
+    if prepared.job.active && prepared.job.passive.is_none() && plan.estimate().work == 0 {
+        return Err(nothing_to_scan(&prepared));
+    }
+    let left = ctx.allocator.left();
+    if let Some(left) = left.filter(|&l| prepared.exact > l) {
+        return Err(CommandError::refused(
+            reasons::CEILING_REACHED,
+            format!(
+                "the scan sends {} request(s) even if nothing reacts and the pass has {left} \
+                 unit(s) left, so it cannot finish; nothing was sent (a scan over the ceiling is \
+                 refused whole); lower --max-requests to scan part of it",
+                prepared.exact
+            ),
+        )
+        .with_fix("teapot pass show"));
+    }
+    let cx = Cx::current().ok_or_else(|| {
+        CommandError::system(reason::INTERNAL, "scan start has no runtime context")
+    })?;
+    let mut notes = prepared.advice.clone();
+    if let Some(note) = over_pass_advice(plan, prepared.report.settings.max_requests, left) {
+        notes.push(note);
+    }
+    let max_time = prepared.report.settings.max_time_secs;
+    let fail_on = prepared.fail_on;
+    let id = spawn(ctx, prepared, &cx).await?;
+    if args.wait {
+        let dir: ProjectDir = existing(ctx)?;
+        if !wait_end(&cx, &dir, id, max_time.saturating_add(WAIT_GRACE_SECS)).await {
+            notes.push(Advice::new(
+                AdviceLevel::Warn,
+                "still-running",
+                format!(
+                    "scan {id} has not ended after its time budget; it is still shown as running"
+                ),
+            ));
+        }
+    }
+    let report = report_of(ctx, id)?;
+    let mut reply = Reply::new(report.clone());
+    if let Some(note) = method_advice(&report) {
+        notes.push(note);
+    }
+    if !args.wait {
+        notes.push(Advice::new(
+            AdviceLevel::Info,
+            "scan-started",
+            format!(
+                "scan {id} runs in the engine; `teapot scan status {id}` shows its progress and \
+                 `teapot scan stop {id}` stops it"
+            ),
+        ));
+    }
+    for note in notes {
+        reply = reply.advise(note);
+    }
+    if !args.wait {
+        return Ok(reply.next(format!("teapot scan status {id}")));
+    }
+    let reply = gated(ctx, reply, &report, fail_on)?;
+    Ok(reply.next(format!("teapot findings list --job {id}")))
+}
+
+// ---- status -----------------------------------------------------------------------
+
+/// The scan as its row and (if it runs here) its live report say.
+fn shown(row: &JobRow, engine: bool) -> ScanReport {
+    let live = (row.state == JobState::Running.as_str() && engine)
+        .then(|| Live::of(row.id))
+        .flatten();
+    let mut report = live
+        .or_else(|| {
+            row.result
+                .clone()
+                .and_then(|r| serde_json::from_value::<ScanReport>(r).ok())
+        })
+        .or_else(|| serde_json::from_value::<ScanReport>(row.settings.clone()).ok())
+        .unwrap_or_else(|| empty(row));
+    report.job = Some(row.id);
+    report.started = Some(stamp(at(row.started_at_ns)));
+    report.sent = report.sent.max(row.counters.sent);
+    report.refused_total = report.refused_total.max(row.counters.refused);
+    report.units = report.units.max(row.counters.units);
+    if row.state == JobState::Running.as_str() {
+        if !engine {
+            conclude(&mut report, "interrupted");
+            report.reason = Some(ENGINE_CRASHED.to_owned());
+        } else if Live::of(row.id).is_none() {
+            conclude(&mut report, "ending");
+        } else {
+            conclude(&mut report, "running");
+        }
+        report.ended = None;
+    } else {
+        let state = row.state.clone();
+        conclude(&mut report, &state);
+        report.reason.clone_from(&row.end_reason);
+        report.ended = row.ended_at_ns.map(|ns| stamp(at(ns)));
+    }
+    report
+}
+
+/// A scan whose row holds nothing readable (a row written by another
+/// version).
+fn empty(row: &JobRow) -> ScanReport {
+    ScanReport {
+        job: Some(row.id),
+        state: row.state.clone(),
+        reason: None,
+        stage: "planned".to_owned(),
+        complete: false,
+        incomplete: None,
+        session: SessionUsed {
+            name: row.session.clone(),
+            source: SessionSource::None,
+        },
+        selection: ScanSelection::default(),
+        settings: ScanSettings {
+            max_requests: row.max_requests.unwrap_or(0),
+            max_time_secs: row.max_time_ns.map_or(0, |ns| ns / 1_000_000_000),
+            ..ScanSettings::default()
+        },
+        plan: ScanPlanned::default(),
+        endpoints: Vec::new(),
+        progress: ScanProgress::default(),
+        probe: teapot_api::commands::scan::ScanProbe::default(),
+        sent: row.counters.sent,
+        errors: row.counters.errors,
+        blocked: row.counters.blocked,
+        refused_by_reason: Vec::new(),
+        refused_total: row.counters.refused,
+        blocked_hosts: Vec::new(),
+        units: row.counters.units,
+        units_left: None,
+        methods: MethodSkips::default(),
+        findings: ScanFindings::default(),
+        passive: None,
+        started: None,
+        ended: None,
+    }
+}
+
+fn store_error(error: &store::JobsError) -> CommandError {
+    CommandError::system("store-unreadable", error.to_string()).with_fix("teapot projects verify")
+}
+
+/// The scan `id`, or the latest one; `running` only the running ones.
+fn row_of(ctx: &impl JobsCtx, id: Option<u64>, running: bool) -> Result<JobRow, CommandError> {
+    let dir: ProjectDir = existing(ctx)?;
+    let conn = open::open_read(&dir).map_err(|e| {
+        CommandError::system("store-unreadable", e.to_string()).with_fix("teapot projects verify")
+    })?;
+    if let Some(id) = id {
+        return match store::get(&conn, id).map_err(|e| store_error(&e))? {
+            Some(row) if row.kind == JOB_KIND => Ok(row),
+            Some(row) => Err(CommandError::usage(
+                "not-a-scan",
+                format!("job {id} is a {} job, not a scan", clip(&row.kind)),
+            )
+            .with_fix("teapot jobs list --kind scan")),
+            None => Err(CommandError::usage("no-such-job", format!("no job {id}"))
+                .with_fix("teapot jobs list --kind scan")),
+        };
+    }
+    let rows = store::list(
+        &conn,
+        &JobFilter {
+            state: running.then_some(JobState::Running),
+            kind: Some(JOB_KIND.to_owned()),
+            before: None,
+            limit: 1,
+        },
+    )
+    .map_err(|e| store_error(&e))?;
+    rows.into_iter().next().ok_or_else(|| {
+        let what = if running {
+            "no scan is running"
+        } else {
+            "no scan has run in this project yet"
+        };
+        CommandError::usage("no-scan", what).with_fix("teapot scan start --help")
+    })
+}
+
+fn report_of(ctx: &impl JobsCtx, id: u64) -> Result<ScanReport, CommandError> {
+    let row = row_of(ctx, Some(id), false)?;
+    Ok(shown(&row, ctx.live().is_some()))
+}
+
+fn status(ctx: &impl JobsCtx, args: &ScanStatusArgs) -> Result<Reply<ScanReport>, CommandError> {
+    let row = row_of(ctx, args.job, false)?;
+    let report = shown(&row, ctx.live().is_some());
+    let id = row.id;
+    let mut reply = Reply::new(report.clone());
+    if report.state == "interrupted" {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Warn,
+            ENGINE_CRASHED,
+            "the engine that ran this scan is gone; the numbers are those of its last write",
+        ));
+    }
+    if let Some(note) = method_advice(&report) {
+        reply = reply.advise(note);
+    }
+    Ok(reply.next(format!("teapot findings list --job {id}")))
+}
+
+// ---- stop -------------------------------------------------------------------------
+
+async fn stop(ctx: &EngineCtx, args: ScanStopArgs) -> Result<Reply<ScanReport>, CommandError> {
+    let row = row_of(ctx, args.job, args.job.is_none())?;
+    let id = row.id;
+    if row.state != JobState::Running.as_str() {
+        let report = shown(&row, true);
+        let reply = Reply::new(report.clone()).advise(Advice::new(
+            AdviceLevel::Info,
+            "already-ended",
+            format!("scan {id} already ended: {}; nothing to stop", report.state),
+        ));
+        return Ok(reply.next(format!("teapot findings list --job {id}")));
+    }
+    let stopped = ctx.jobs.stop_job(JobId(id), "teapot scan stop").is_some();
+    let dir: ProjectDir = existing(ctx)?;
+    let gone = match Cx::current() {
+        Some(cx) if stopped => wait_end(&cx, &dir, id, STOP_WAIT_SECS).await,
+        _ => ended(&dir, id),
+    };
+    let mut reply = Reply::new(report_of(ctx, id)?);
+    if !gone {
+        reply = reply.advise(Advice::new(
+            AdviceLevel::Warn,
+            "still-ending",
+            format!(
+                "scan {id} was cut and has not ended after {STOP_WAIT_SECS} s; it ends after its \
+                 request in flight"
+            ),
+        ));
+    }
+    Ok(reply.next(format!("teapot findings list --job {id}")))
+}
+
+impl Handler<EngineCtx> for ScanStart {
+    fn run(
+        ctx: &EngineCtx,
+        args: ScanStartArgs,
+    ) -> impl Future<Output = Result<Reply<ScanReport>, CommandError>> + Send {
+        start(ctx, args)
+    }
+
+    /// What the confirmation says: active payloads, the budget, and the
+    /// methods.
+    fn confirm_detail(ctx: &EngineCtx, args: &ScanStartArgs) -> Option<String> {
+        let budget = ctx
+            .jobs
+            .budget(args.max_requests, args.max_time.map(Duration::from_secs));
+        let all = args
+            .methods
+            .as_deref()
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("all"));
+        let methods = if all {
+            "; with --methods all, state-changing requests (POST, PUT, DELETE, ...) are repeated \
+             with payloads"
+        } else {
+            "; GET and HEAD endpoints only"
+        };
+        Some(format!(
+            "active checks send payloads to the selected endpoints of history, up to the request \
+             budget of {}{methods}",
+            budget.max_requests
+        ))
+    }
+}
+
+impl Handler<EngineCtx> for ScanStop {
+    fn run(
+        ctx: &EngineCtx,
+        args: ScanStopArgs,
+    ) -> impl Future<Output = Result<Reply<ScanReport>, CommandError>> + Send {
+        stop(ctx, args)
+    }
+}
+
+impl Handler<EngineCtx> for ScanStatus {
+    fn run(
+        ctx: &EngineCtx,
+        args: ScanStatusArgs,
+    ) -> impl Future<Output = Result<Reply<ScanReport>, CommandError>> + Send {
+        std::future::ready(status(ctx, &args))
+    }
+}
+
+impl Handler<Offline> for ScanStatus {
+    fn run(
+        ctx: &Offline,
+        args: ScanStatusArgs,
+    ) -> impl Future<Output = Result<Reply<ScanReport>, CommandError>> + Send {
+        std::future::ready(status(ctx, &args))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_target_is_a_flow_a_url_or_a_filter() {
+        assert!(matches!(asked(None), Ok(Asked::All)));
+        assert!(matches!(asked(Some("  ")), Ok(Asked::All)));
+        assert!(matches!(asked(Some("412")), Ok(Asked::Flow(_))));
+        assert!(matches!(asked(Some("@last")), Ok(Asked::Flow(_))));
+        assert!(matches!(
+            asked(Some("https://app.example.test/a/")),
+            Ok(Asked::Url(_))
+        ));
+        assert!(matches!(
+            asked(Some("host:app.example.test")),
+            Ok(Asked::Filter(_))
+        ));
+    }
+
+    #[test]
+    fn a_url_filter_takes_only_plain_words() {
+        let url = Url::parse("http://127.0.0.1:8080/app/vuln/").expect("url");
+        assert_eq!(
+            url_filter(&url),
+            "scheme:http port:8080 host:127.0.0.1 path:/app/vuln/"
+        );
+        let odd = Url::parse("https://app.example.test/a b\"c/").expect("url");
+        assert_eq!(
+            url_filter(&odd),
+            "scheme:https port:443 host:app.example.test"
+        );
+    }
+
+    #[test]
+    fn hostile_text_is_clipped_and_has_no_controls() {
+        let text = format!("\u{1b}[31m{}", "a".repeat(500));
+        let out = clip(&text);
+        assert!(!out.contains('\u{1b}'));
+        assert_eq!(out.chars().count(), CLIP);
+    }
+}

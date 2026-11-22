@@ -260,7 +260,9 @@ pub const ALL: &[Describe] = &[
     CommandInfo::of::<leads::LeadsDismiss>,
     CommandInfo::of::<leads::LeadsPromote>,
     // bn-8gw9: scan start|status|stop.
-
+    CommandInfo::of::<scan::ScanStart>,
+    CommandInfo::of::<scan::ScanStatus>,
+    CommandInfo::of::<scan::ScanStop>,
     // bn-1hcj: fuzz start|status|results|stop.
     CommandInfo::of::<fuzz::FuzzStart>,
     CommandInfo::of::<fuzz::FuzzStatus>,

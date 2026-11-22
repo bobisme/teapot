@@ -66,7 +66,8 @@ const NONE_TOKEN: &str = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiIxIn0.";
 
 /// The commands the CLI does not have yet and the grammar their bones
 /// document (the module doc): `(command words, flags that must be there)`.
-const PENDING: &[(&str, &[&str])] = &[("scan start", &["--checks"])];
+/// bn-8gw9: `scan start` landed and its lines go through the parser.
+const PENDING: &[(&str, &[&str])] = &[];
 
 struct Running {
     started: Started,

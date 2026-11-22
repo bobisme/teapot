@@ -536,12 +536,34 @@ fn scan_units_and_the_pass() {
     assert_eq!(e.units_under(u64::MAX, Some(7)), 7);
     assert_eq!(e.over_pass(u64::MAX, None), None);
     assert_eq!(e.over_pass(u64::MAX, Some(units)), None);
+    let exact = e.requests.exact_if_silent;
+    assert!(exact > 5 && exact < units, "{exact} {units}");
+    // Even a silent scan is over: warn (it cannot finish).
     let over = e.over_pass(u64::MAX, Some(5)).expect("over");
-    assert_eq!(over, OverPass { units, left: 5 });
+    assert_eq!(
+        over,
+        OverPass {
+            level: OverLevel::Warn,
+            exact,
+            units,
+            left: 5
+        }
+    );
     let message = over.message();
     assert!(
-        message.contains(&units.to_string()) && message.contains(" 5 unit"),
+        message.contains(&units.to_string())
+            && message.contains(&exact.to_string())
+            && message.contains(" 5 unit"),
         "{message}"
+    );
+    // Only the upper bound is over: info (it may end early).
+    let over = e.over_pass(u64::MAX, Some(exact)).expect("over");
+    assert_eq!(over.level, OverLevel::Info);
+    assert_eq!((over.exact, over.units, over.left), (exact, units, exact));
+    assert!(
+        over.message().contains("may end early"),
+        "{}",
+        over.message()
     );
     // The budget caps what is compared, as the crawl does.
     assert_eq!(e.over_pass(5, Some(5)), None);

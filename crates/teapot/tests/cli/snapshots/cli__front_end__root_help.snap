@@ -36,6 +36,7 @@ Commands:
   resume     Lift a pass stop once the pass file is valid again
   rules      add, approve, list, remove, revoke, toggle
   run        Run a command with the proxy and CA variables set
+  scan       start, status, stop
   schema     Print the JSON schema of a command's arguments and result
   scope      add, clear, list, remove, suggest
   scripts    approvals, check, list, new, reload, run, trust, untrust
