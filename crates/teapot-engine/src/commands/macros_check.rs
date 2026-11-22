@@ -48,7 +48,9 @@ use teapot_api::commands::macros_check::{
     StateChangingStep, kinds, reasons,
 };
 use teapot_api::registry::{Advice, AdviceLevel, CommandError, Handler, Reply};
-use teapot_core::correlate::{self, Exchange, MAX_BODY, Reply as Recorded, Unexplained, Why};
+use teapot_core::correlate::{
+    self, Exchange, Explained, MAX_BODY, Reply as Recorded, Unexplained, Why,
+};
 use teapot_core::flow::{Destination, Flow, FlowId};
 use teapot_core::macros::{Body, Macro, Reference, Step, decode_base64};
 use teapot_core::session::{Session, SessionName};
@@ -78,6 +80,8 @@ fn finding(step: Option<usize>, kind: &str, detail: String) -> CheckFinding {
         name: None,
         why: None,
         size: None,
+        rule_kind: None,
+        rule_step: None,
         detail,
         fix: None,
     }
@@ -93,9 +97,9 @@ fn to_do(f: &mut CheckFinding, what: &str) {
 // ---- flows ----------------------------------------------------------------------
 
 /// The ids of `--flows`: numbers, separated by commas or repeated.
-fn parse_flows(args: &MacrosCheckArgs) -> Result<Vec<FlowId>, CommandError> {
+fn parse_flows(items: &[String]) -> Result<Vec<FlowId>, CommandError> {
     let mut ids = Vec::new();
-    for item in &args.flows {
+    for item in items {
         for word in item.split(',').map(str::trim).filter(|w| !w.is_empty()) {
             let id = word.parse::<u64>().ok().filter(|n| *n > 0).ok_or_else(|| {
                 CommandError::usage(
@@ -489,6 +493,8 @@ fn unexplained_finding(u: &Unexplained) -> CheckFinding {
         name: Some(name.clone()),
         why: Some(why_word(u.why).to_owned()),
         size: Some(size.clone()),
+        rule_kind: None,
+        rule_step: None,
         detail: format!(
             "step {} sends {} `{name}` ({size}), which {}; {}",
             u.step + 1,
@@ -729,6 +735,8 @@ fn check_recording(
     ctx: &impl ProjectCtx,
     mac: &Macro,
     ids: &[FlowId],
+    second: Option<&[FlowId]>,
+    fix: &str,
     findings: &mut Vec<CheckFinding>,
     budget_total: usize,
 ) -> Result<bool, CommandError> {
@@ -824,29 +832,13 @@ fn check_recording(
     if !all_there {
         return Ok(complete);
     }
-    let mut exchanges: Vec<Exchange<'_>> = Vec::new();
-    for (i, (id, read)) in flows.iter().enumerate() {
-        let Read::Ok(loaded) = read else { continue };
-        let response = loaded
-            .flow
-            .response
-            .as_ref()
-            .zip(loaded.response_body.as_deref());
-        let Some(exchange) = Exchange::from_flow(
-            &loaded.destination,
-            &loaded.flow.request,
-            &loaded.request_body,
-            response,
-        ) else {
-            findings.push(finding(
-                Some(i + 1),
-                kinds::FLOW_GONE,
-                format!("step {}: flow {} cannot be read as a request", i + 1, id.0),
-            ));
+    let exchanges = match exchanges_of(&flows) {
+        Ok(e) => e,
+        Err(f) => {
+            findings.push(*f);
             return Ok(false);
-        };
-        exchanges.push(exchange);
-    }
+        }
+    };
     let correlation = correlate::correlate(&exchanges);
     if correlation.stats.limited {
         complete = false;
@@ -868,7 +860,184 @@ fn check_recording(
         }
         findings.push(unexplained_finding(u));
     }
+    // bn-36pg: values correlation explains that the file writes literally.
+    let again = match second {
+        Some(ids) => match second_recording(&reader, ids, &mut budget, findings)? {
+            Some(values) => Some(values),
+            None => return Ok(false),
+        },
+        None => None,
+    };
+    let constant = again.as_ref();
+    for e in &correlation.explained {
+        let Some(step) = mac.steps.get(e.step) else {
+            continue;
+        };
+        if substituted_at(step, e.location.as_str(), &e.name)
+            || !written_literally(step, e.value().expose_secret())
+        {
+            continue;
+        }
+        if constant.is_some_and(|c| is_constant(e, c)) {
+            continue;
+        }
+        findings.push(stale_finding(e, again.is_some(), fix));
+    }
     Ok(complete)
+}
+
+/// The exchanges of the flows read, in step order; the finding for the
+/// first flow that cannot be read as a request otherwise.
+fn exchanges_of(flows: &[(FlowId, Read)]) -> Result<Vec<Exchange<'_>>, Box<CheckFinding>> {
+    let mut exchanges: Vec<Exchange<'_>> = Vec::new();
+    for (i, (id, read)) in flows.iter().enumerate() {
+        let Read::Ok(loaded) = read else { continue };
+        let response = loaded
+            .flow
+            .response
+            .as_ref()
+            .zip(loaded.response_body.as_deref());
+        let Some(exchange) = Exchange::from_flow(
+            &loaded.destination,
+            &loaded.flow.request,
+            &loaded.request_body,
+            response,
+        ) else {
+            return Err(Box::new(finding(
+                Some(i + 1),
+                kinds::FLOW_GONE,
+                format!("step {}: flow {} cannot be read as a request", i + 1, id.0),
+            )));
+        };
+        exchanges.push(exchange);
+    }
+    Ok(exchanges)
+}
+
+/// The values the second recording explains, by place: what a value of the
+/// first recording is compared with to tell a constant. The values stay in
+/// memory and are never printed.
+struct Second {
+    /// `(step, location, name, occurrence)` and the value.
+    values: Vec<((usize, String, String, usize), String)>,
+}
+
+/// Reads `--again`'s flows and correlates them. `None` (a finding added)
+/// when a flow is gone, cut or not a request: the check fails already.
+fn second_recording(
+    reader: &FlowReader,
+    ids: &[FlowId],
+    budget: &mut Budget,
+    findings: &mut Vec<CheckFinding>,
+) -> Result<Option<Second>, CommandError> {
+    let mut flows: Vec<(FlowId, Read)> = Vec::new();
+    for (i, id) in ids.iter().enumerate() {
+        flows.push((*id, read_flow(reader, *id, budget, i + 1)?));
+    }
+    let mut usable = true;
+    for (i, (_, read)) in flows.iter().enumerate() {
+        match read {
+            Read::Gone(why) => {
+                usable = false;
+                let mut f = finding(
+                    Some(i + 1),
+                    kinds::FLOW_GONE,
+                    format!("step {}: --again: {why}", i + 1),
+                );
+                to_do(
+                    &mut f,
+                    "name flows that are still there, or leave --again out",
+                );
+                findings.push(f);
+            }
+            Read::Ok(loaded) if loaded.cut => {
+                usable = false;
+                findings.push(finding(
+                    Some(i + 1),
+                    kinds::INCOMPLETE,
+                    format!(
+                        "step {}: --again: a recorded body was cut at the read limit",
+                        i + 1
+                    ),
+                ));
+            }
+            Read::Ok(_) => {}
+        }
+    }
+    if !usable {
+        return Ok(None);
+    }
+    let exchanges = match exchanges_of(&flows) {
+        Ok(e) => e,
+        Err(f) => {
+            findings.push(*f);
+            return Ok(None);
+        }
+    };
+    let correlation = correlate::correlate(&exchanges);
+    let values = correlation
+        .explained
+        .iter()
+        .map(|e| {
+            (
+                (
+                    e.step,
+                    e.location.as_str().to_owned(),
+                    e.name.clone(),
+                    e.occurrence,
+                ),
+                e.value().expose_secret().to_owned(),
+            )
+        })
+        .collect();
+    Ok(Some(Second { values }))
+}
+
+/// Whether the second recording holds the same value at the same place: the
+/// server sends it every time, so a literal is not stale.
+fn is_constant(e: &Explained, second: &Second) -> bool {
+    second
+        .values
+        .iter()
+        .any(|((step, location, name, occurrence), value)| {
+            *step == e.step
+                && location == e.location.as_str()
+                && *name == e.name
+                && *occurrence == e.occurrence
+                && value == e.value().expose_secret()
+        })
+}
+
+/// The finding for a value the file writes literally that a response of
+/// step `explained.source_step + 1` issued.
+fn stale_finding(e: &Explained, compared: bool, fix: &str) -> CheckFinding {
+    let size = format!("<{} bytes>", e.len);
+    let name = esc(&e.name);
+    let kind = e.from.name();
+    let source = e.source_step + 1;
+    let mut f = CheckFinding {
+        step: Some(count(e.step + 1)),
+        kind: kinds::STALE_LITERAL.to_owned(),
+        location: Some(e.location.as_str().to_owned()),
+        name: Some(name.clone()),
+        why: None,
+        size: Some(size.clone()),
+        rule_kind: Some(kind.to_owned()),
+        rule_step: Some(count(source)),
+        detail: format!(
+            "step {} sends {} `{name}` ({size}) written literally, but the response of step {source} issued it (a `{kind}` rule would read it): the replay sends the old value",
+            e.step + 1,
+            e.location.as_str(),
+        ),
+        fix: Some(fix.to_owned()),
+    };
+    if !compared {
+        to_do(
+            &mut f,
+            "a second recording (--again) tells a constant the server always sends from a value that rotates",
+        );
+    }
+    f
 }
 
 #[allow(
@@ -882,7 +1051,19 @@ fn check(
     let name = args.name.as_str();
     let (_, loaded) = load_macro(ctx, name)?;
     let mac = &loaded.mac;
-    let ids = parse_flows(args)?;
+    let ids = parse_flows(&args.flows)?;
+    let again = parse_flows(&args.again)?;
+    if !again.is_empty() && (ids.is_empty() || again.len() != mac.steps.len()) {
+        return Err(CommandError::usage(
+            reasons::FLOWS_MISMATCH,
+            format!(
+                "--again takes one flow per step ({} for macro `{}`), together with --flows",
+                mac.steps.len(),
+                esc(name)
+            ),
+        )
+        .with_fix(format!("teapot macros show {}", esc(name))));
+    }
     if !ids.is_empty() && ids.len() != mac.steps.len() {
         return Err(CommandError::usage(
             reasons::FLOWS_MISMATCH,
@@ -904,8 +1085,20 @@ fn check(
     }
     let mut findings: Vec<CheckFinding> = Vec::new();
     let responses_checked = !ids.is_empty();
+    // bn-36pg: the fix of a stale literal: the rules `macros create` would
+    // write from these flows, shown without writing anything.
+    let from = ids
+        .iter()
+        .map(|i| i.0.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut fix = format!("teapot macros create {} --from {from} --dry-run", esc(name));
+    if let Some(s) = &args.session {
+        let _ = write!(fix, " --session {s}");
+    }
     let mut complete = if responses_checked {
-        check_recording(ctx, mac, &ids, &mut findings, BODY_BUDGET)?
+        let second = (!again.is_empty()).then_some(again.as_slice());
+        check_recording(ctx, mac, &ids, second, &fix, &mut findings, BODY_BUDGET)?
     } else {
         true
     };
@@ -1017,7 +1210,19 @@ fn check(
             ),
         );
     }
-    Ok(reply.next(format!("teapot macros show {}", esc(name))))
+    // bn-36pg: with a stale literal, the next step is the one that shows the
+    // rules; else the macro.
+    Ok(reply.next(
+        if checked
+            .findings
+            .iter()
+            .any(|f| f.kind == kinds::STALE_LITERAL)
+        {
+            fix
+        } else {
+            format!("teapot macros show {}", esc(name))
+        },
+    ))
 }
 
 impl Handler<Offline> for MacrosCheck {

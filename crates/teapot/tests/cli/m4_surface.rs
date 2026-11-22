@@ -1163,6 +1163,11 @@ const PRINTED_TEMPLATES: &[(&str, &str)] = &[
         "teapot macros create {} --from {}",
         "teapot/tests/cli/m4_surface.rs",
     ),
+    // bn-36pg: the fix and Next of a `stale-literal` finding.
+    (
+        "teapot macros create {} --from {} --dry-run",
+        "teapot/tests/cli/macros_check.rs",
+    ),
     ("teapot macros record {}", "teapot/tests/cli/m4_surface.rs"),
     ("teapot macros run {}", "teapot/tests/cli/macros_run.rs"),
     (
