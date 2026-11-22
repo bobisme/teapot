@@ -2291,6 +2291,25 @@ pub struct ParamGroup {
     pub samples: Vec<String>,
 }
 
+/// The page's groups of one host: the parameters join their nodes.
+const HEADS_BY_HOST: &str = "SELECT p.location, p.name, sum(p.count), count(*) \
+     FROM params AS p JOIN sitemap_nodes AS n ON n.id = p.node \
+     WHERE (?1 IS NULL OR n.host = ?1) AND (?2 IS NULL OR p.location = ?2) \
+     AND (?3 IS NULL OR instr(lower(p.name), ?3) > 0) \
+     GROUP BY p.location, p.name \
+     ORDER BY sum(p.count) DESC, p.location, p.name LIMIT ?4 OFFSET ?5";
+
+/// The page's groups of every host (bn-22fg): no join, since every
+/// parameter has its node (`ON DELETE CASCADE`), so the groups are read from
+/// the covering index `params_group (location, name, count)` in group order.
+/// `?1` is not used; the numbering is [`HEADS_BY_HOST`]'s.
+const HEADS_PLAIN: &str = "SELECT p.location, p.name, sum(p.count), count(*) \
+     FROM params AS p \
+     WHERE (?2 IS NULL OR p.location = ?2) \
+     AND (?3 IS NULL OR instr(lower(p.name), ?3) > 0) \
+     GROUP BY p.location, p.name \
+     ORDER BY sum(p.count) DESC, p.location, p.name LIMIT ?4 OFFSET ?5";
+
 /// Parameters grouped by location and name, most carried first (then by
 /// location and name), one page.
 ///
@@ -2309,14 +2328,11 @@ pub fn param_groups(
     let host = query.host.map(str::to_ascii_lowercase);
     let location = query.location.map(Location::as_str);
     let contains = query.name_contains.map(str::to_ascii_lowercase);
-    let mut stmt = conn.prepare_cached(
-        "SELECT p.location, p.name, sum(p.count), count(*) \
-         FROM params AS p JOIN sitemap_nodes AS n ON n.id = p.node \
-         WHERE (?1 IS NULL OR n.host = ?1) AND (?2 IS NULL OR p.location = ?2) \
-         AND (?3 IS NULL OR instr(lower(p.name), ?3) > 0) \
-         GROUP BY p.location, p.name \
-         ORDER BY sum(p.count) DESC, p.location, p.name LIMIT ?4 OFFSET ?5",
-    )?;
+    let mut stmt = conn.prepare_cached(if host.is_some() {
+        HEADS_BY_HOST
+    } else {
+        HEADS_PLAIN
+    })?;
     let heads: Vec<(String, String, i64, i64)> = stmt
         .query_map(
             params![

@@ -186,9 +186,31 @@ fn sets(conn: &Connection, c: &CompiledFilter) -> (Vec<i64>, Vec<i64>) {
     (run(c.maybe()), run(c.sure()))
 }
 
+/// The rows whose stored host is not the one the key writes (bn-iq7y): the
+/// host `core::shape` carries differs from the stored host lower-cased
+/// without trailing dots. The reference form misses them; the looked-up form
+/// keeps them.
+fn non_canonical_rows(conn: &Connection) -> BTreeSet<i64> {
+    let mut stmt = conn
+        .prepare("SELECT id, host FROM flows WHERE host IS NOT NULL")
+        .expect("prepare");
+    stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+        .expect("rows")
+        .map(|r| r.expect("row"))
+        .filter(|(_, h)| {
+            h.len() <= 255
+                && h.is_ascii()
+                && teapot_core::shape::canonical_host(h)
+                    != h.to_ascii_lowercase().trim_end_matches('.')
+        })
+        .map(|(id, _)| id)
+        .collect()
+}
+
 /// For every key of the case (and one with no node), and with the odd rows
 /// bound as ids and read per statement: the looked-up form selects the
-/// reference's rows, alone and inside a larger filter.
+/// reference's rows and the rows with a non-canonical host (bn-iq7y, which
+/// the reference misses), alone and inside a larger filter.
 fn same_sets(conn: &Connection, keys: &[String]) -> Result<usize, TestCaseError> {
     let mut nonempty = 0;
     for key in keys {
@@ -221,7 +243,61 @@ fn same_sets(conn: &Connection, keys: &[String]) -> Result<usize, TestCaseError>
                 .expect("lookup")
                 .expect("a shape term");
                 let after = crate::filter_sql::compile_looked_up(&filter, None, Some(&lookup));
-                prop_assert_eq!(sets(conn, &after), want.clone(), "{} (many: {})", src, many);
+                let got = sets(conn, &after);
+                // Read per statement, the narrowing keeps every candidate
+                // host (over-inclusive, never wrong); by id, the rows whose
+                // host really differs.
+                let extra = if many {
+                    ids_of(
+                        conn,
+                        &format!(
+                            "SELECT id FROM flows WHERE flows.host IS NOT NULL AND {}",
+                            crate::filter_sql::HOST_CANDIDATES
+                        ),
+                        &[],
+                    )
+                    .into_iter()
+                    .collect()
+                } else {
+                    non_canonical_rows(conn)
+                };
+                // A row kept more is no longer sure for `not`.
+                for id in &got.1 {
+                    prop_assert!(want.1.contains(id), "{} (many: {}): sure {}", src, many, id);
+                }
+                for id in &want.1 {
+                    prop_assert!(
+                        got.1.contains(id) || extra.contains(id),
+                        "{} (many: {}): sure lost {}",
+                        src,
+                        many,
+                        id
+                    );
+                }
+                // Nothing the reference keeps is dropped; what is added is
+                // a non-canonical row.
+                for id in &want.0 {
+                    prop_assert!(got.0.contains(id), "{} (many: {}): lost {}", src, many, id);
+                }
+                for id in &got.0 {
+                    prop_assert!(
+                        want.0.contains(id) || extra.contains(id),
+                        "{} (many: {}): added {}",
+                        src,
+                        many,
+                        id
+                    );
+                }
+                if src.starts_with("shape:") && !many {
+                    let both: BTreeSet<i64> = reference.iter().copied().chain(extra).collect();
+                    prop_assert_eq!(
+                        got.0.iter().copied().collect::<BTreeSet<_>>(),
+                        both,
+                        "{} (many: {})",
+                        src,
+                        many
+                    );
+                }
             }
         }
     }
@@ -352,10 +428,10 @@ fn odd_flow(rng: &mut Rng, i: usize) -> Flow {
     flow
 }
 
-/// A flow the narrowing misses, before bn-2epn as after (bn-iq7y): its
-/// key's host is not its stored host lower-cased without trailing dots
-/// (`Example.COM..` is refused by `core::names`, so the key keeps both
-/// dots), and the host is not odd, so nothing else keeps the row.
+/// A flow the per-row form misses (bn-iq7y): its key's host is not its
+/// stored host lower-cased without trailing dots (`Example.COM..` is refused
+/// by `core::names`, so the key keeps both dots), and the host is not odd
+/// otherwise. The looked-up reader finds it.
 fn known_miss(world: &World, id: FlowId) -> bool {
     let Some((_, flow)) = world.flows.iter().find(|(i, _)| *i == id) else {
         return false;
@@ -448,14 +524,15 @@ fn shape_queries_answer_as_before() {
             let filter = parse(&src);
             let want = world.want(&filter);
             let got = all_ids(&reader, &filter, Order::OldestFirst);
-            // The answer before bn-2epn, exactly.
-            assert_eq!(got, all_ids(&before, &filter, Order::OldestFirst), "{src}");
-            // The evaluator's, but for the flows both forms miss (bn-iq7y),
-            // which `not` then lists.
-            let differ = want
+            // The evaluator's answer, exactly (bn-iq7y).
+            assert_eq!(got, want, "{src}");
+            // The answer before bn-iq7y, but for the flows the per-row form
+            // misses (which `not` then lists).
+            let then_ids = all_ids(&before, &filter, Order::OldestFirst);
+            let differ = then_ids
                 .iter()
                 .filter(|id| !got.contains(id))
-                .chain(got.iter().filter(|id| !want.contains(id)));
+                .chain(got.iter().filter(|id| !then_ids.contains(id)));
             for id in differ {
                 assert!(known_miss(&world, *id), "{src}: {id:?} differs");
                 if !missed.contains(id) {
@@ -463,20 +540,10 @@ fn shape_queries_answer_as_before() {
                 }
             }
             let count = reader.count(&filter, ScanLimits::default()).expect("count");
-            let then = before.count(&filter, ScanLimits::default()).expect("count");
+            // Complete, so exact: `at_most` equals `matched` (its doc).
             assert_eq!(
-                (
-                    count.matched,
-                    count.at_most,
-                    count.complete,
-                    count.scan.examined
-                ),
-                (
-                    then.matched,
-                    then.at_most,
-                    then.complete,
-                    then.scan.examined
-                ),
+                (count.matched, count.at_most, count.complete),
+                (want.len() as u64, want.len() as u64, true),
                 "{src}"
             );
             matched += usize::from(!got.is_empty());
@@ -497,10 +564,22 @@ fn shape_queries_answer_as_before() {
             };
             let page = reader.list(&filter, &opts).expect("check");
             let then = before.list(&filter, &opts).expect("check");
-            let ids = |p: &Page| p.flows.iter().map(|s| s.id).collect::<Vec<_>>();
-            assert_eq!(ids(&page), ids(&then), "{source} {key}");
-            assert_eq!(page.scan.stopped, then.scan.stopped, "{source} {key}");
-            assert_eq!(page.scan.examined, then.scan.examined, "{source} {key}");
+            // A page of one holds the evaluator's first flow in the order
+            // asked (newest first, by id), and is full (`next`) exactly when
+            // the evaluator has more; no limit stopped it.
+            let mut want = world.want(&filter);
+            want.sort_by_key(|id| std::cmp::Reverse(id.to_rowid()));
+            let got: Vec<FlowId> = page.flows.iter().map(|s| s.id).collect();
+            assert_eq!(
+                got,
+                want.iter().take(1).copied().collect::<Vec<_>>(),
+                "{source} {key}"
+            );
+            // `next` is set when the page is full (its doc), even if the
+            // row was the last one.
+            assert_eq!(page.next.is_some(), !got.is_empty(), "{source} {key}");
+            assert!(page.scan.stopped.is_none(), "{source} {key}");
+            assert!(!got.is_empty() || then.flows.is_empty(), "{source} {key}");
         }
     }
     assert!(
@@ -508,8 +587,8 @@ fn shape_queries_answer_as_before() {
         "{} shapes, {matched}",
         shapes.len()
     );
-    // The corpus holds the bn-iq7y case (`Example.COM..`); when that bone
-    // is fixed the misses go and this turns around.
+    // The corpus holds the bn-iq7y case (`Example.COM..`): the per-row form
+    // misses it, the reader does not.
     assert!(
         !missed.is_empty(),
         "no flow of the bn-iq7y class in the corpus"
@@ -524,6 +603,179 @@ fn shape_queries_answer_as_before() {
         })
         .count();
     assert!(odd_found >= 10, "{odd_found}");
+}
+
+// ---------------------------------------------------------------------------
+// bn-iq7y: hosts stored in a form the key does not write.
+
+/// Stored hosts `core::names` rewrites or refuses: two trailing dots, a
+/// refused host ending in a dot, odd IPv4 forms, a non-canonical IPv6, a
+/// port or brackets in the column.
+const NON_CANONICAL: &[&str] = &[
+    "Example.COM..",
+    "example.com..",
+    "-bad.com.",
+    "127.1",
+    "0x7f.0.0.1",
+    "2130706433",
+    "010.0.0.1",
+    "0:0:0:0:0:0:0:1",
+    "[::1]",
+    "example.com:8080",
+];
+
+/// Hosts the key writes as they are stored (lower case, at most one
+/// trailing dot).
+const CANONICAL: &[&str] = &[
+    "example.com",
+    "Example.COM",
+    "example.com.",
+    "10.0.0.1",
+    "10.0.0.1.",
+    "::1",
+];
+
+/// Every stored host, alone in its project and with a node whose host is
+/// what `core::shape` writes for it: the narrowing keeps the flow, through
+/// the odd rows or the host index, as an evaluator that matches it would
+/// need. Canonical forms (an IP literal among them) are not odd rows.
+#[test]
+fn flows_with_non_canonical_hosts_are_found_by_their_shape() {
+    let (_tmp, dir, acquired) = project();
+    let conn = crate::open::open_write(&dir, &acquired.lock).expect("write");
+    for host in NON_CANONICAL.iter().chain(CANONICAL) {
+        conn.execute_batch("DELETE FROM sitemap_nodes; DELETE FROM flows;")
+            .expect("clear");
+        conn.execute(
+            "INSERT INTO flows (state, origin, provenance, started_at, scheme, host, host_rev, port, method) \
+             VALUES ('complete', 'proxy', 'relayed', 0, 'https', ?1, ?2, 443, 'GET')",
+            rusqlite::params![host, crate::filter_sql::host_key(host)],
+        )
+        .expect("flow");
+        let id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO sitemap_nodes (shape_key, scheme, host, port, method, template) \
+             VALUES (?1, 'https', ?2, 443, 'GET', '/')",
+            rusqlite::params![key_of(0), teapot_core::shape::canonical_host(host)],
+        )
+        .expect("node");
+        let filter = parse(&format!("shape:{}", key_of(0)));
+        let found = |many: bool| {
+            let lookup = crate::filter_sql::look_up_shapes(&conn, &filter, |c| {
+                if many {
+                    Ok(OddRows::Many)
+                } else {
+                    crate::filter_sql::odd_rows(c)
+                }
+            })
+            .expect("lookup")
+            .expect("a shape term");
+            let c = crate::filter_sql::compile_looked_up(&filter, None, Some(&lookup));
+            sets(&conn, &c).0.contains(&id)
+        };
+        assert!(found(false), "{host:?} not found (odd rows by id)");
+        assert!(found(true), "{host:?} not found (odd rows per statement)");
+        let odd = crate::filter_sql::odd_rows(&conn).expect("odd");
+        let is_odd = odd != OddRows::Ids(Vec::new());
+        assert_eq!(
+            is_odd,
+            NON_CANONICAL.contains(host),
+            "{host:?}: odd rows {odd:?}"
+        );
+    }
+}
+
+/// Canonical IP literals are never odd rows, however many there are: a
+/// project of addresses must not push the odd set past `MAX_ODD_IDS`.
+#[test]
+fn canonical_ip_hosts_are_not_odd_rows() {
+    let (_tmp, dir, acquired) = project();
+    let conn = crate::open::open_write(&dir, &acquired.lock).expect("write");
+    for i in 0..(crate::filter_sql::MAX_ODD_IDS + 50) {
+        let host = format!("10.{}.{}.{}", i / 65_536, (i / 256) % 256, i % 256);
+        conn.execute(
+            "INSERT INTO flows (state, origin, provenance, started_at, scheme, host, host_rev, port, method) \
+             VALUES ('complete', 'proxy', 'relayed', 0, 'http', ?1, ?2, 80, 'GET')",
+            rusqlite::params![host, crate::filter_sql::host_key(&host)],
+        )
+        .expect("flow");
+    }
+    assert_eq!(
+        crate::filter_sql::odd_rows(&conn).expect("odd"),
+        OddRows::Ids(Vec::new())
+    );
+}
+
+/// The fix costs an ordinary project nothing: with no non-canonical host
+/// stored, `shape:` examines exactly the rows the per-row form does, for a
+/// list, a page of one and a count.
+#[test]
+#[allow(
+    clippy::used_underscore_binding,
+    reason = "the world keeps the project lock in a field it otherwise only holds"
+)]
+fn the_fix_costs_nothing_without_non_canonical_hosts() {
+    let world = world(0x2e9a_0001, 80, 20);
+    let conn = crate::open::open_write(&world.dir, &world._acquired.lock).expect("write");
+    assert!(non_canonical_rows(&conn).is_empty(), "the premise");
+    let mut shapes: Vec<teapot_core::shape::Shape> = Vec::new();
+    for (_, flow) in &world.flows {
+        if let Some(shape) = shape_of_flow(flow)
+            && !shapes.iter().any(|s| s.key() == shape.key())
+        {
+            shapes.push(shape);
+        }
+    }
+    for shape in &shapes {
+        conn.execute(
+            "INSERT INTO sitemap_nodes (shape_key, scheme, host, port, method, template) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                shape.key().as_str(),
+                shape.scheme(),
+                shape.host(),
+                shape.port(),
+                shape.method(),
+                shape.template()
+            ],
+        )
+        .expect("node");
+    }
+    drop(conn);
+    let reader = world.reader();
+    let before = world.reader().without_shape_lookup();
+    let mut examined = 0;
+    for shape in &shapes {
+        let key = shape.key().as_str();
+        for src in [
+            format!("shape:{key}"),
+            format!("method:GET shape:{key}"),
+            format!("status:200 shape:{key}"),
+        ] {
+            let filter = parse(&src);
+            let (now, then) = (
+                reader.count(&filter, ScanLimits::default()).expect("count"),
+                before.count(&filter, ScanLimits::default()).expect("count"),
+            );
+            assert_eq!(now, then, "{src}");
+            examined += now.scan.examined;
+            let opts = ListOptions {
+                limit: 1,
+                ..ListOptions::default()
+            };
+            let (now, then) = (
+                reader.list(&filter, &opts).expect("list"),
+                before.list(&filter, &opts).expect("list"),
+            );
+            assert_eq!(now.scan.examined, then.scan.examined, "{src}");
+            assert_eq!(
+                now.flows.iter().map(|s| s.id).collect::<Vec<_>>(),
+                then.flows.iter().map(|s| s.id).collect::<Vec<_>>(),
+                "{src}"
+            );
+        }
+    }
+    assert!(examined > 0, "nothing was examined");
 }
 
 // ---------------------------------------------------------------------------

@@ -1550,6 +1550,138 @@ fn parameter_groups_add_up_over_nodes_in_a_fixed_order_and_page() {
     assert_eq!(percent.len(), 0);
 }
 
+/// The page's groups before bn-22fg: always joined to the nodes, whatever
+/// the query asks.
+const HEADS_BEFORE: &str = "SELECT p.location, p.name, sum(p.count), count(*) \
+     FROM params AS p JOIN sitemap_nodes AS n ON n.id = p.node \
+     WHERE (?1 IS NULL OR n.host = ?1) AND (?2 IS NULL OR p.location = ?2) \
+     AND (?3 IS NULL OR instr(lower(p.name), ?3) > 0) \
+     GROUP BY p.location, p.name \
+     ORDER BY sum(p.count) DESC, p.location, p.name LIMIT ?4 OFFSET ?5";
+
+/// A project of parameters written straight into the tables: nodes on three
+/// hosts, parameters of every location over them, equal counts to exercise
+/// the tie order.
+fn params_project() -> (tempfile::TempDir, Connection) {
+    let (tmp, dir, acquired) = project();
+    let conn = crate::open::open_write(&dir, &acquired.lock).expect("write");
+    let hosts = ["a.test", "B.test", "c.test"];
+    for n in 0..9_i64 {
+        conn.execute(
+            "INSERT INTO sitemap_nodes (id, shape_key, scheme, host, port, method, template) \
+             VALUES (?1, ?2, 'https', ?3, 443, 'GET', ?4)",
+            rusqlite::params![
+                n + 1,
+                format!("s1-{n:032x}"),
+                hosts[usize::try_from(n).expect("small") % 3],
+                format!("/p{n}")
+            ],
+        )
+        .expect("node");
+        for location in ["query", "form", "json", "cookie"] {
+            for name in ["id", "Token", "page", "q"] {
+                let count = 1 + (n + i64::try_from(name.len()).expect("small")) % 4;
+                conn.execute(
+                    "INSERT OR IGNORE INTO params (node, location, name, count, samples) \
+                     VALUES (?1, ?2, ?3, ?4, '[]')",
+                    rusqlite::params![n + 1, location, name, count],
+                )
+                .expect("param");
+            }
+        }
+    }
+    (tmp, conn)
+}
+
+/// bn-22fg: with no `--host` the groups are read from the covering index
+/// `params_group` alone (no join, no scan of `params_name`), and the groups
+/// are what the always-joined query gave, for every filter and page.
+#[test]
+fn parameter_groups_without_a_host_read_the_covering_index_and_equal_the_joined_query() {
+    let (_tmp, conn) = params_project();
+    let explain = |sql: &str| {
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("explain");
+        stmt.query_map(
+            rusqlite::params![
+                None::<String>,
+                None::<String>,
+                None::<String>,
+                50_i64,
+                0_i64
+            ],
+            |r| r.get::<_, String>(3),
+        )
+        .expect("plan")
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .expect("rows")
+        .join("\n")
+    };
+    let plain = explain(HEADS_PLAIN);
+    assert!(
+        plain.contains("USING COVERING INDEX params_group"),
+        "{plain}"
+    );
+    assert!(!plain.contains("sitemap_nodes"), "{plain}");
+    assert!(!plain.contains("params_name"), "{plain}");
+    assert!(!plain.contains("TEMP B-TREE FOR GROUP BY"), "{plain}");
+    // The shipped query joins and does not read the covering index.
+    let joined = explain(HEADS_BEFORE);
+    assert!(joined.contains("SEARCH n "), "{joined}");
+
+    let heads = |query: &GroupQuery<'_>| -> Vec<(String, String, u64, u64)> {
+        param_groups(&conn, query)
+            .expect("groups")
+            .into_iter()
+            .map(|g| (g.location, g.name, g.count, g.nodes))
+            .collect()
+    };
+    let before = |query: &GroupQuery<'_>| -> Vec<(String, String, u64, u64)> {
+        let mut stmt = conn.prepare(HEADS_BEFORE).expect("prepare");
+        stmt.query_map(
+            rusqlite::params![
+                query.host.map(str::to_ascii_lowercase),
+                query.location.map(Location::as_str),
+                query.name_contains.map(str::to_ascii_lowercase),
+                limit_of(query.limit),
+                limit_of(query.offset)
+            ],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    u64_of(r.get(2)?),
+                    u64_of(r.get(3)?),
+                ))
+            },
+        )
+        .expect("rows")
+        .collect::<rusqlite::Result<_>>()
+        .expect("rows")
+    };
+    let mut compared = 0;
+    for host in [None, Some("a.test"), Some("B.TEST"), Some("none.test")] {
+        for location in [None, Some(Location::Query), Some(Location::Cookie)] {
+            for name_contains in [None, Some("TOK"), Some("zz")] {
+                for (limit, offset) in [(50, 0), (3, 0), (3, 5), (1, 15), (50, 100)] {
+                    let query = GroupQuery {
+                        host,
+                        location,
+                        name_contains,
+                        limit,
+                        offset,
+                    };
+                    let want = before(&query);
+                    assert_eq!(heads(&query), want, "{query:?}");
+                    compared += usize::from(!want.is_empty());
+                }
+            }
+        }
+    }
+    assert!(compared > 30, "{compared}");
+}
+
 /// bn-ybs6: the read side of `sitemap show`: hosts with their scope tallies,
 /// nodes in tree order (a path before the paths below it, whole segments
 /// compared), a subtree by path, and nodes by id.
