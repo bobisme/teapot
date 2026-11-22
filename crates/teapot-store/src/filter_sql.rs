@@ -55,7 +55,7 @@
 //! | any `~/regex/` | unknown (narrowed where cheap: a body regex needs a body) | SQLite has no regex |
 //! | `in:scope` | compiled with [`compile_with_scope`] and a non-empty scope: `maybe` is "has a destination", `sure` is false, so the evaluator decides each row in memory with the same scope (bn-1dh, no column); with [`compile`] or an empty scope: false, exact | scope changes at any time and every wire name of the row decides, so a stored flag would need a recompute on each change; narrowing `maybe` by the entries' hosts is a later step |
 //! | `noise:`, `is:noise` | `flows.noise`, the class the writer stored at capture; `none` also matches NULL (not classified yet): exact | |
-//! | `has:finding` | false, as the evaluator's context answers in M1 | M3 adds the column (bn-55p seam) |
+//! | `has:finding` | `flows.id IN` the set of `evidence`-role flows of `finding_evidence` ([`crate::findings::HAS_FINDING_SET`], its `(flow, role)` index): exact; the evaluator's store context answers per flow from the same rows (bn-2xvu) | |
 //!
 //! # Index-backed terms are one set
 //!
@@ -1169,7 +1169,15 @@ impl Builder<'_> {
             // M3: findings come from the context, which answers "no" (bn-55p seam).
             // bn-2xvu (M5, notes/m5-layout.md): EXISTS in `finding_evidence`
             // (role 'evidence'), and the evaluator's context answers the same.
-            HasFlag::Finding => Cond::exact(Sql::False),
+            // One set of flow ids read from the `(flow, role)` index, so a
+            // list by id walks it in order (module docs, "Index-backed
+            // terms are one set").
+            HasFlag::Finding => {
+                let set = self.set("has:finding", |_| {
+                    crate::findings::HAS_FINDING_SET.to_owned()
+                });
+                Cond::exact(in_set(&set))
+            }
             HasFlag::Response => Cond::exact(Sql::expr(HAS_RESPONSE)),
             HasFlag::Body => Cond::exact(Sql::expr(
                 "EXISTS (SELECT 1 FROM messages AS m WHERE m.flow_id = flows.id \
@@ -1276,7 +1284,9 @@ mod tests {
             assert!(!compiled(src).is_exact(), "{src}");
         }
         assert!(compiled("in:scope").matches_nothing());
-        assert!(compiled("status:200 has:finding").matches_nothing());
+        // bn-2xvu: `has:finding` reads `finding_evidence`, exactly.
+        assert!(compiled("status:200 has:finding").is_exact());
+        assert!(!compiled("status:200 has:finding").matches_nothing());
     }
 
     #[test]

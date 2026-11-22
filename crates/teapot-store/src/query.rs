@@ -1408,8 +1408,9 @@ impl<'a> Residual<'a> {
 /// The evaluator's context over the store: bodies read through the blob
 /// store and read as `filter::eval::inline_body_text` reads an inline body;
 /// `in:scope` from the reader's scope (as `filter::eval::ScopedContext`, "no"
-/// without one); noise and findings "no" (as `DefaultContext`, until M3 adds
-/// them: `crate::filter_sql` compiles those terms to the same answers).
+/// without one); noise as stored on the flow; `has:finding` from
+/// `finding_evidence` (bn-2xvu; `crate::filter_sql` compiles those terms to
+/// the same answers).
 struct StoreContext<'a> {
     conn: &'a Connection,
     blobs: &'a BlobStore,
@@ -1504,6 +1505,12 @@ impl<'a> StoreContext<'a> {
 impl FlowContext for StoreContext<'_> {
     fn in_scope(&self, flow: &Flow) -> bool {
         self.scope.is_some_and(|s| s.contains_flow(flow))
+    }
+
+    // bn-2xvu (M5): from `finding_evidence`, as `crate::filter_sql` compiles
+    // the term; a read error answers no, as an unreadable body has no text.
+    fn has_finding(&self, flow: &Flow) -> bool {
+        crate::findings::has_finding(self.conn, flow.id).unwrap_or(false)
     }
 
     fn body_text<'b>(&'b self, flow: &'b Flow, side: BodySide, max: usize) -> BodyText<'b> {

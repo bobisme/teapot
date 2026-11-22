@@ -13,6 +13,9 @@ workspace = true
 # I/O runtime. Owners per dependency: notes/m1-layout.md.
 [dependencies]
 base64.workspace = true
+# bn-2xvu (M5): finding fingerprints and lead merge keys (core/findings) are
+# BLAKE3, stored and compared across runs; teapot-store already uses it.
+blake3.workspace = true
 brotli.workspace = true
 flate2.workspace = true
 # bn-4914: core/html wraps scraper's tree sink (caps); same version scraper uses.

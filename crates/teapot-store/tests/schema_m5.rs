@@ -122,6 +122,16 @@ fn a_version_seven_project_migrates_keeps_its_data_and_verifies_clean() {
             ),
             1
         );
+        // bn-2xvu: `has:finding` reads the evidence flows from the
+        // `(flow, role)` index alone.
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT group_concat(name, ',') = 'flow,role' FROM \
+                 pragma_index_info('finding_evidence_flow')"
+            ),
+            1
+        );
     }
     drop(acquired);
 
