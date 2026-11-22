@@ -3010,3 +3010,7 @@
 1795318121765896	teapot-gyf0rt	itc:AQ		item.move	bn-2uew	{"reason":"Merged 3cbde984; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:iVe9OXMFKmfTXZ2xeagXh1_at0CBwz2hIrSApgdOzBU
 1795318129721244	teapot-gyf0rt	itc:AQ		item.move	bn-shc9	{"reason":"Merged 3cbde984 with bn-2uew (one workspace); reviewed by lead, just check re-run after sync.","state":"done"}	blake3:Jgl52f7e_KEEmtglpIu38A57bJumxVQwIV65XqujxQY
 1795318129768539	teapot-gyf0rt	itc:AQ		item.move	bn-2ij6	{"reason":"Merged 3cbde984 with bn-2uew (one workspace); reviewed by lead, just check re-run after sync.","state":"done"}	blake3:_0YhzlZsPopBFlhfaNoMZ4Kzk99Ja0qSyN2v-mqwhPY
+1795318160770730	teapot-gyf0rt	itc:AQ		item.move	bn-2bre	{"state":"doing"}	blake3:oGzmrW8hP-Hpgj8x7DUgcGc_pohdKNht_eIA_lUpogQ
+1795318160781475	teapot-gyf0rt	itc:AQ		item.assign	bn-2bre	{"action":"assign","agent":"teapot-gyf0rt"}	blake3:6zjvXYJw9YvSXlF1rxVgAwIjsGvmCBDCX1RqfUtfLZA
+1795318767215303	teapot-gyf0rt	itc:AQ		item.move	bn-2iph	{"reason":"Merged 94f3c60a; reviewed by lead, just check re-run after sync.","state":"done"}	blake3:gsJ7GatMddLLKQHx3Jd8ZLYCcZTAvFC-EIiIRdswtqA
+1795318774398950	teapot-gyf0rt	itc:AQ		item.move	bn-2avz	{"reason":"Merged 94f3c60a with bn-2iph (one workspace); reviewed by lead, just check re-run after sync.","state":"done"}	blake3:FQa94HEdxNAra0WQ05bb6xlktdbIoK1gkTqF5AuCi5k
