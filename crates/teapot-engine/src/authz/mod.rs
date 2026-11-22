@@ -281,6 +281,15 @@ fn consider(
     let Some(flow) = reader.get(id).map_err(|e| e.to_string())? else {
         return Ok(());
     };
+    // bn-y140: a refused flow was never sent (no answer to compare, and the
+    // gate refuses it again); it is no one's traffic (no session).
+    if flow
+        .error
+        .as_deref()
+        .is_some_and(|e| e.starts_with("refused ("))
+    {
+        return Ok(());
+    }
     let (Some(destination), Some(line)) = (flow.destination.as_ref(), flow.request.line.as_ref())
     else {
         return Ok(());

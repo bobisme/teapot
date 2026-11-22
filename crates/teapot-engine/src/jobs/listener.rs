@@ -68,6 +68,17 @@
 //!    after step 3) is the job's refusal, listed with its code, its unit
 //!    given back (`JobSend::refused`, bn-1u4m).
 //!
+//! # The session (bn-y140)
+//!
+//! A listener bound to session NAME ([`SessionBound`], learn-only for the
+//! browser crawl) records every request of the job that was admitted and
+//! had its connection with session NAME (`flows.session`, `connect_job`,
+//! next to the unit): the session the job ran as, from the binding, never
+//! from the request's cookies, another in-scope origin included (no
+//! credential is applied there). A refused request (own traffic, scope,
+//! pass, the dial) keeps none. `authz compare` then takes NAME as the
+//! reference with no `--reference`.
+//!
 //! # Challenges (bn-2iph)
 //!
 //! The classify stage (`crate::challenge::ChallengeStage`, first on the
@@ -391,6 +402,8 @@ fn fixed_refusal(code: &str, words: &str) -> LocalReply {
 pub struct JobTraffic {
     job: JobRef,
     origin: Origin,
+    /// The session the listener is bound to (bn-y140), when one is.
+    session: Option<String>,
 }
 
 /// An accepted request of a job: its permit, its stop ticket and its
@@ -532,7 +545,26 @@ impl JobTraffic {
     /// The traffic of `job`, with flows of `origin`.
     #[must_use]
     pub const fn new(job: JobRef, origin: Origin) -> Self {
-        Self { job, origin }
+        Self {
+            job,
+            origin,
+            session: None,
+        }
+    }
+
+    /// The same, for a listener bound to the session `name` (bn-y140).
+    #[must_use]
+    pub fn with_session(mut self, name: Option<&str>) -> Self {
+        self.session = name.map(str::to_owned);
+        self
+    }
+
+    /// The session the job runs as on this listener: every request of the
+    /// job that was sent is recorded with it (bn-y140), learn-only or not,
+    /// whatever cookies the browser sent. A refused request has none.
+    #[must_use]
+    pub fn session(&self) -> Option<&str> {
+        self.session.as_deref()
     }
 
     /// The job.
@@ -1011,6 +1043,7 @@ pub enum JobListenerError {
 pub struct SessionBound {
     sessions: Sessions,
     addr: SocketAddr,
+    session: SessionRef,
 }
 
 impl SessionBound {
@@ -1025,11 +1058,22 @@ impl SessionBound {
                 return None;
             }
         };
-        sessions.bind_listener(addr, session, ListenerUse::LearnOnly);
+        sessions.bind_listener(addr, session.clone(), ListenerUse::LearnOnly);
         Some(Self {
             sessions: sessions.clone(),
             addr,
+            session,
         })
+    }
+
+    /// The named session bound (`None` for `anon`, which has no row): what
+    /// the listener's sent flows are recorded with (bn-y140).
+    #[must_use]
+    pub fn name(&self) -> Option<&str> {
+        match &self.session {
+            SessionRef::Named(name) => Some(name.as_str()),
+            SessionRef::Anon => None,
+        }
     }
 }
 
@@ -1114,7 +1158,11 @@ impl JobListener {
         D: Dial,
     {
         let addr = listener.local_addr().map_err(JobListenerError::Address)?;
-        let traffic = Arc::new(JobTraffic::new(job.clone(), origin));
+        let bound = sessions.and_then(|s| SessionBound::bind(s, addr, job.session()?));
+        let traffic = Arc::new(
+            JobTraffic::new(job.clone(), origin)
+                .with_session(bound.as_ref().and_then(SessionBound::name)),
+        );
         let ctx = Arc::new(ConnContext {
             job: Some(Arc::clone(&traffic)),
             ..main.sibling(None)
@@ -1127,7 +1175,6 @@ impl JobListener {
         let serve_stats = Arc::clone(&stats);
         let joined = ctx.listeners.join(addr);
         let listed = Listed::new(job, addr, Arc::clone(&stats));
-        let bound = sessions.and_then(|s| SessionBound::bind(s, addr, job.session()?));
         let id = job.id().0;
         let task = job.spawn(move |cx: Cx| async move {
             // In the set, in `proxy status` and bound to the job's session

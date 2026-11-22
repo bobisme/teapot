@@ -1070,6 +1070,14 @@ where
             if let Some(send) = fl.job.as_mut() {
                 send.connected();
             }
+            // bn-y140: an admitted request with its connection is the job's
+            // own, sent as the session the listener is bound to (from the
+            // binding, never the request's cookies). Refused rows (own
+            // traffic, scope, pass, a refusal at the dial) never get here.
+            if let Some(name) = job.session() {
+                let session = crate::pipeline::capture::CaptureEvent::Session(name.to_owned());
+                let _ = fl.recorder.record(session, std::future::ready(())).await;
+            }
         } else if let Got::Input(Input::ConnectFailed(ConnectFailure::Refused(refusal))) = &got
             && let Some(send) = fl.job.take()
         {

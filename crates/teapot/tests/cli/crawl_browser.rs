@@ -493,6 +493,11 @@ fn exchange(at: SocketAddr, request: &str) -> String {
 
 /// Logs alice in at the testbed; her `sid` value.
 fn log_in(at: SocketAddr) -> String {
+    log_in_as(at, "alice", "alice-pass-1")
+}
+
+/// Logs `user` in at the testbed; the `sid` value.
+fn log_in_as(at: SocketAddr, user: &str, password: &str) -> String {
     let form = exchange(
         at,
         &format!("GET /app/login HTTP/1.1\r\nHost: {at}\r\nConnection: close\r\n\r\n"),
@@ -501,7 +506,7 @@ fn log_in(at: SocketAddr) -> String {
     let start = form.find(marker).expect("a token") + marker.len();
     let token = &form[start..start + form[start..].find('"').expect("quote")];
     let body =
-        format!("username=alice&password=alice-pass-1&csrf_token={token}&next=%2Fapp%2Faccount");
+        format!("username={user}&password={password}&csrf_token={token}&next=%2Fapp%2Faccount");
     let posted = exchange(
         at,
         &format!(
@@ -662,6 +667,30 @@ fn real_chromium_crawls_the_testbed_spa_as_alice_and_refuses_the_off_scope_fetch
     assert!(w.profiles().is_empty(), "{:?}", w.profiles());
     // The credential is printed nowhere.
     assert!(!value.to_string().contains(&sid));
+    // bn-y140: the browser crawl's flows are alice's, so the SPA's API
+    // compares as bob and as nobody with no `--reference`: no shape is
+    // skipped `no-reference-session`, and every reference is alice.
+    let bob = log_in_as(at, "bob", "bob-pass-1");
+    session(&w, "bob", &bob);
+    let (exit, compared) = w.json(&[
+        "authz",
+        "compare",
+        "path:/app/api/spa/",
+        "--sessions",
+        "bob,anon",
+        "--wait",
+    ]);
+    assert_eq!(exit, 0, "{compared:#}");
+    let c = &compared["comparison"];
+    eprintln!("{}", c["summary"]);
+    assert_eq!(c["skipped_no_reference"], 0, "{c:#}");
+    let rows = c["rows"].as_array().expect("rows");
+    assert!(!rows.is_empty(), "{c:#}");
+    for row in rows {
+        assert_ne!(row["reason"], "no-reference-session", "{row:#}");
+        assert_eq!(row["reference"], "alice", "{row:#}");
+    }
+    assert!(!compared.to_string().contains(&sid) && !compared.to_string().contains(&bob));
     drop(testbed);
 }
 
