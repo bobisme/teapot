@@ -119,6 +119,16 @@ pub const SURFACE: Surface = Surface {
         ("teapot leads show {}", "teapot/tests/cli/leads.rs"),
         ("teapot flows show {}", "teapot/tests/cli/leads.rs"),
         ("teapot findings show {}", "teapot/tests/cli/leads.rs"),
+        // bn-mnn6: the cross-flow rules' follow-ups, parsed by the real CLI
+        // parser in the engine's lab test.
+        (
+            "teapot authz compare {} --sessions {}",
+            "teapot-engine/tests/lab/leads.rs",
+        ),
+        (
+            "teapot requests send GET {}://{}{}",
+            "teapot-engine/tests/lab/leads.rs",
+        ),
     ],
     ..Surface::EMPTY
 };
