@@ -584,8 +584,44 @@ t.check.passive  [both]
   Register a passive check at a script's top level (from a hook or a command it raises). run(flow) is called in the check state for in-scope flows and never sends. id is <family>.<name>: lower-case ASCII, digits and -, at most 64 bytes, unique across checks and lead rules; authz.idor is built in. severity is info, low, medium, high or critical; confidence tentative, firm (default) or certain; profile quick, standard (default) or thorough; methods limits the flows by method (default every method). An id used twice in one script, or by two scripts of one place, fails the load naming both lines; a user or project check with a bundled check's id replaces that check alone, and `teapot checks list` shows which one runs and why. An untrusted project script is not loaded, so its checks are not registered.
 
 t.check.active  [both]
-  t.check.active{ id = "xss.reflected", title = "...", severity = "high", points = {"query", "body"}, timing = false, run = function(ctx) ... end }
-  Register an active check at a script's top level: the passive keys plus points (the point classes it tests: query, body, path, cookie, header, ambient; default every class) and timing (true when run uses ctx:timing). run(ctx) is called by a scan once per selected endpoint and insertion point; it sends only through ctx:send, within the scan's budget, scope and pass. The same id rules as t.check.passive.
+  t.check.active{ id = "xss.reflected", title = "...", severity = "high", points = {"query", "body"}, timing = false, payloads = {quick = 4, standard = 12, thorough = 40}, baselines = 0, needs_reaction = false, foreign_host = false, run = function(ctx) ... end }
+  Register an active check at a script's top level: the passive keys plus points (the point classes it tests: query, body, path, cookie, header, ambient; default every class) and timing (true when run uses ctx:timing). payloads is the most ctx:send calls one run makes, one number or {quick, standard, thorough} (default 8, 16, 32; at most 1000): the scan's estimate counts it and ctx:send refuses past it (refused = "payload-ceiling"). baselines is how many times ctx:baseline may send the unmodified request when the scan gave the run no baseline (default 0, at most 8). needs_reaction = true: in the quick and standard profiles the scan runs it only where its probe saw a reaction. foreign_host = true: it writes a Host that is not the destination's, so the scan skips it where the pass names the host. run(ctx) is called by a scan once per selected endpoint and insertion point; it sends only through ctx:send, within the scan's budget, scope and pass. The same id rules as t.check.passive.
+
+ctx.point  [check]
+  ctx.point.id, .location, .name, .class, .value, .present, .file, .encoding, .probe
+  The insertion point an active check's run(ctx) tests (a scan calls run once per endpoint and point): its stable id (p1:query:id), location, name, class (query, body, path, cookie, header, ambient), the original value (decoded), present (false for a configured header the request lacks), file (a multipart file name), encoding (a nested point's chain, outermost first) and probe (what the scan's probe stage saw, or nil). nil for a run with no point.
+
+ctx.point:with  [check]
+  local edit = ctx.point:with(payload, {jwt = false})
+  The point with payload (a string of bytes, at most 4 MiB) written in, for ctx:send: nothing is sent yet. The bytes go in as given with only the escaping the location needs; jwt = true writes inside a JWT payload (read-only otherwise).
+
+ctx.flow  [check]
+  ctx.flow
+  The endpoint's base flow, read only (the object t.flows.get gives).
+
+ctx.check  [check]
+  ctx.check
+  The id of the check being run.
+
+ctx:send  [check]
+  local r = ctx:send(ctx.point:with(payload))
+  Send the edit through the scan job (its request budget, the per-host lane, the stop and the window, then the session sender, the gate and the allocator; origin scan, the job's id on the flow). Returns a response object: r.class (answered, blocked, unknown, refused), r.status, r.headers (lower-case name to value), r:header(name), r.body (decoded text, at most 1 MiB), r.length, r.truncated, r.time_ms, r.blocked and r.challenge (a challenge or egress-blocked: never an answer to compare), r.flow, r.refused and r.message. A refusal that ends nothing is data and costs no unit: out-of-scope and the gate's words, host-blocked, a write the point cannot take (unwritable-bytes, read-only, ...), payload-ceiling (past the registration's payloads). A job that ended raises {reason = budget, stopped, pass-stop or refused-limit}.
+
+ctx:baseline  [check]
+  local base = ctx:baseline()
+  The point's baseline: the scan's, or the unmodified request sent the registration's baselines times (each admitted and counted like a send); raises no-baseline with neither. Fields: samples, statuses, blocked, notes, median_ms, flows. Use it as the first argument of ctx:differs and as evidence (role baseline).
+
+ctx:differs  [check]
+  local different, verdict = ctx:differs(base_or_response, response)
+  Baseline-aware comparison in the check state (sends nothing): different is true only when the response changed outside what varies on its own; verdict = {class = same, different, blocked or not-sent, similarity, changes = {region names}, more, notes}. A blocked response or baseline (a challenge) is never different.
+
+ctx:report  [check]
+  ctx:report{ confidence = "firm", title = "...", severity = "high", evidence = {base, r}, detail = {payload = "..."} }
+  Record a finding for this check, endpoint and point (one finding per check, endpoint shape and point id; a later report merges). confidence (tentative, firm, certain) is required; title and severity replace the registration's; detail is a string or table (at most 64 KiB as JSON; pass names, not credential values); evidence lists response objects (role evidence), baseline objects (role baseline) or {response, role = "control"} tables, at most 64, flows of this run only. Returns {finding = id, new = bool}; a recorder refusal raises its word; more than 16 reports in one run raises report-limit.
+
+ctx:timing  [later M5 (bn-bgg0, the timing lane)]
+  ctx:timing{...}
+  Timing confirmation on the exclusive timing lane; raises not-available until the timing lane lands.
 
 t.lead  [both]
   t.lead{ id = "lead.reflection", title = "...", weight = 5, follow_up = "teapot fuzz start {flow} --at {point} --payloads xss", run = function(flow) ... end }

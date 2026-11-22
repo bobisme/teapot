@@ -122,6 +122,10 @@ pub async fn run(cx: &Cx, engine: Option<&EngineCtx>, job: JobId, request: OpReq
         OpRequest::Sessions(op) => sessions::run(engine, job, op).await,
         // M5 (notes/m5-layout.md): one arm per bone, under its own slot.
         // bn-2hj1: `OpRequest::Check(_)`: ctx:send, ctx:baseline, ctx:report (`check.rs`).
+        OpRequest::Check(op) => match engine {
+            Some(engine) => check::run(cx, engine, job, op).await,
+            None => Err(no_engine("ctx:send")),
+        },
 
         // bn-bgg0: `ctx:timing` (an arm of `check.rs`'s op, or its own variant there).
 
@@ -168,6 +172,7 @@ const fn name(request: &OpRequest) -> &'static str {
         OpRequest::Sleep(_) => "sleep",
         // M5 (notes/m5-layout.md): one arm per bone, under its own slot.
         // bn-2hj1: "ctx:send", "ctx:baseline", "ctx:report".
+        OpRequest::Check(_) => "ctx",
 
         // bn-3jf5: "t.findings".
         OpRequest::Findings(_) => "t.findings",

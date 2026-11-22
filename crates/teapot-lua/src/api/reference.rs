@@ -700,7 +700,15 @@ pub const REFERENCE: &[ApiEntry] = &[
     crate::api::check::REFERENCE[0],
     crate::api::check::REFERENCE[1],
     // bn-2hj1: the active check's ctx (bn-bgg0 adds ctx:timing to its rows).
-
+    crate::api::check_ctx::REFERENCE[0],
+    crate::api::check_ctx::REFERENCE[1],
+    crate::api::check_ctx::REFERENCE[2],
+    crate::api::check_ctx::REFERENCE[3],
+    crate::api::check_ctx::REFERENCE[4],
+    crate::api::check_ctx::REFERENCE[5],
+    crate::api::check_ctx::REFERENCE[6],
+    crate::api::check_ctx::REFERENCE[7],
+    crate::api::check_ctx::REFERENCE[8],
     // bn-3jf5: t.lead, t.findings.list, t.findings.get.
     crate::api::lead::REFERENCE[0],
     crate::api::findings::REFERENCE[0],

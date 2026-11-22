@@ -15,18 +15,20 @@
 --                 sends `value` there
 --   ctx.flow      the base flow (read only)
 --   ctx:send(r)   send an edited request; returns a response (status, headers,
---                 body text cut to a limit, time, blocked). `blocked` is true when
---                 the answer is a challenge or the send was refused: it is not
---                 the page's content, so compare nothing with it
+--                 body text cut to a limit, time, blocked, refused). `blocked` is
+--                 true when the answer is a challenge, and `refused` names why a
+--                 send was not made: neither is the page's content, so compare
+--                 nothing with it
 --   ctx:baseline()      what the point's answers look like without a payload
 --   ctx:differs(a, b)   whether two responses differ more than the baseline's noise
 --   ctx:report{...}     record a finding: confidence, detail, evidence = responses
 --   Every call can wait for the network; the scan runs many checks at once.
 --
 -- PAYLOADS
---   Keep the payloads of a check few and harmless: a scan's profile (quick,
---   standard, thorough) decides which checks run, not how many payloads a check
---   sends. This template sends one marker made of letters and digits that no
+--   Keep the payloads of a check few and harmless. `payloads` declares the
+--   most ctx:send calls one run makes (default 8, 16, 32 for quick, standard,
+--   thorough): the scan's estimate counts it and a send past it is refused.
+--   This template sends one marker made of letters and digits that no
 --   server runs as code, and reports only when it comes back unchanged.
 --
 -- NEXT STEPS
@@ -48,13 +50,14 @@ t.check.active{
   remediation = "Encode a value for the place where it is written into the page.",
   profile = "standard",       -- quick standard thorough
   points = { "query", "body" }, -- the point classes this check tests (default: all)
+  payloads = 1,               -- ctx:send calls one run makes (or {quick = .., standard = .., thorough = ..})
 
   run = function(ctx)
     -- A marker: letters and digits only, with nothing a parser or a shell reads.
     local marker = "tpt" .. "probe" .. "9137"
     local response = ctx:send(ctx.point:with(marker))
     -- A challenge or a refused send says nothing about the page.
-    if response.blocked then
+    if response.blocked or response.refused then
       return
     end
     local body = response.body
