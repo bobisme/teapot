@@ -607,6 +607,8 @@ async fn follow(
     let mut decided: Option<u64> = None;
     let mut stored = 0u64;
     let mut warned = false;
+    // bn-mnn6: the cross-flow lead rules, run once per pass (incremental).
+    let cross = crate::leads::cross::Cross::new(project.clone());
     loop {
         if stopping(&shared) {
             return;
@@ -668,6 +670,10 @@ async fn follow(
             stored = done;
             publish(&shared, stored, done, newest.max(done), &mut warned);
         }
+        // bn-mnn6: after the site map follower, a bounded pass of the
+        // cross-flow lead rules (`crate::leads::cross`): two indexed reads
+        // when nothing is new.
+        cross_pass(&ctx, &cross);
         let idle = retry || rows.is_empty() || done == at;
         drop(ctx);
         if idle {
@@ -676,6 +682,14 @@ async fn follow(
             }
             sleep(cx.now(), if retry { RETRY } else { IDLE }).await;
         }
+    }
+}
+
+/// One pass of the cross-flow lead rules. A refusal (the writer busy or
+/// gone, a read that failed) is tried again at the next pass.
+fn cross_pass(ctx: &EngineCtx, cross: &crate::leads::cross::Cross) {
+    if let Err(e) = cross.run(&ctx.leads, ctx.scope.current()) {
+        tracing::debug!(error = %e, "the cross-flow lead rules will try again");
     }
 }
 

@@ -510,3 +510,873 @@ fn a_promoted_lead_with_no_flow_left_falls_back_to_the_port() {
     // Flow 99 is not in the store, so the lead links no flow.
     assert_eq!(promoted_scheme(&w, 99, 80), "http");
 }
+
+// ---- Cross-flow rules (bn-mnn6) ----------------------------------------------------
+//
+// `teapot_engine::leads::cross`: a value that differs between two sessions on
+// one endpoint, and endpoints a script names that nobody requested. The first
+// group runs `Cross::run` over a store with planted flows and site-map nodes
+// (cost, bounds, merging, redaction); the second runs a real engine against
+// the testbed and a planted script server on loopback (where the rules run,
+// what the follow-ups are, that nothing is sent).
+
+// Path templates are written `/orders/{id}`; they are not format strings.
+#[allow(clippy::literal_string_with_formatting_args)]
+mod cross_rules {
+    use std::collections::BTreeSet;
+    use std::fmt::Write as _;
+    use std::io::{Read as _, Write as _};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, mpsc};
+    use std::thread::JoinHandle;
+
+    use serde_json::Value;
+    use teapot_api::registry::argv::Catalog;
+    use teapot_api::registry::{ClientKind, CollectItems, Confirmation};
+    use teapot_api::socket::client::{ClientConfig, Connection};
+    use teapot_api::socket::protocol::Hello;
+    use teapot_core::dirs::Env;
+    use teapot_core::flow::Headers;
+    use teapot_core::scope::{Scope, ScopeEntry};
+    use teapot_core::shape::{self, Input};
+    use teapot_engine::engine::{self, EngineError, EngineOptions, Started, Stopped};
+    use teapot_engine::leads::MAX_LEADS;
+    use teapot_engine::leads::cross::{
+        BUNDLE_RULE, Cross, MAX_ENDPOINTS, MAX_FLOWS, MAX_PARAMS, MAX_WALK, Outcome, SESSION_RULE,
+    };
+    use teapot_store::open::open_read;
+    use teapot_testbed::endpoints::app::{spa, state};
+    use teapot_testbed::server::Testbed;
+
+    use super::{Arc, Duration, LeadQuery, LeadRow, ProjectDir, World, json, sleads, world};
+
+    /// A hang guard for every wait here, not a performance bound.
+    const GUARD: Duration = Duration::from_secs(90);
+
+    // ---- Planted flows in a store ---------------------------------------------------
+
+    fn scope() -> Arc<Scope> {
+        Arc::new(
+            Scope::from_entries(vec![ScopeEntry::parse("shop.example").expect("entry")])
+                .expect("scope"),
+        )
+    }
+
+    /// The shape key and template of a GET of `target` on `shop.example`.
+    fn shape_of(target: &str) -> (String, String) {
+        let input = Input::new(b"GET", "https", "shop.example", 443, target.as_bytes());
+        let analysis = shape::analyze(&input);
+        (
+            analysis.shape.key().as_str().to_owned(),
+            analysis.shape.template().to_owned(),
+        )
+    }
+
+    /// One flow of `session` (or none) asking for `target` (path and
+    /// query), a node for its shape when there is none, and the site map's
+    /// watermark moved up to the flow.
+    fn plant(w: &World, id: u64, session: Option<&str>, target: &str, cookie: Option<&str>) {
+        let (key, template) = shape_of(target);
+        let (path, query) = target
+            .split_once('?')
+            .map_or((target, None), |(p, q)| (p, Some(q)));
+        let headers: Headers = cookie
+            .map(|c| ("Cookie", c.as_bytes().to_vec()))
+            .into_iter()
+            .collect();
+        let blob = headers.to_blob();
+        let session = session.map(str::to_owned);
+        let (path, query, target) = (path.to_owned(), query.map(str::to_owned), target.to_owned());
+        w.read(move |conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO sitemap_nodes (shape_key, scheme, host, port, method, \
+                 template, count, sessions) VALUES (?1, 'https', 'shop.example', 443, 'GET', ?2, \
+                 1, '[\"alice\",\"bob\"]')",
+                (&key, &template),
+            )
+            .expect("node");
+            conn.execute(
+                "INSERT INTO flows (id, state, origin, provenance, started_at, scheme, host, \
+                 host_rev, port, method, path, query, status, noise, session) \
+                 VALUES (?1, 'complete', 'proxy', 'relayed', ?1, 'https', 'shop.example', \
+                 'elpmaxe.pohs', 443, 'GET', ?2, ?3, 200, 'none', ?4)",
+                (i64::try_from(id).expect("id"), &path, &query, &session),
+            )
+            .expect("flow");
+            conn.execute(
+                "INSERT INTO messages (flow_id, kind, method, target, version, headers, \
+                 raw_head, started_at) VALUES (?1, 'request', X'474554', ?2, X'485454502f312e31', ?3, X'', ?1)",
+                (i64::try_from(id).expect("id"), target.as_bytes(), &blob),
+            )
+            .expect("message");
+            conn.execute(
+                "UPDATE sitemap_state SET watermark = ?1",
+                [i64::try_from(id).expect("id")],
+            )
+            .expect("watermark");
+        });
+    }
+
+    #[allow(
+        clippy::used_underscore_binding,
+        reason = "the fixture's temp dir: its path is the project"
+    )]
+    fn cross_for(w: &World) -> Cross {
+        Cross::new(ProjectDir::new(w._tmp.path()))
+    }
+
+    fn cross_leads(w: &World) -> Vec<LeadRow> {
+        w.all_leads()
+            .into_iter()
+            .filter(|l| l.rule.starts_with("cross."))
+            .collect()
+    }
+
+    fn points(rows: &[LeadRow]) -> BTreeSet<String> {
+        rows.iter()
+            .filter_map(|l| l.point.as_ref().map(|p| p.id.clone()))
+            .collect()
+    }
+
+    /// Every field of the row a person reads: nothing from the wire in it.
+    fn text_of(rows: &[LeadRow]) -> String {
+        rows.iter()
+            .map(|l| {
+                format!(
+                    "{}|{}|{}|{}|{}",
+                    l.title,
+                    l.detail,
+                    l.follow_up.as_deref().unwrap_or(""),
+                    l.point
+                        .as_ref()
+                        .map_or_else(String::new, |p| p.point.to_string()),
+                    l.template
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn parses(line: &str) {
+        let catalog = Catalog::new(teapot_api::commands::all().expect("valid"), Vec::new())
+            .expect("the catalog builds");
+        let rest = line
+            .strip_prefix("teapot ")
+            .unwrap_or_else(|| panic!("not a teapot command: {line}"));
+        catalog
+            .parse_line(rest)
+            .unwrap_or_else(|e| panic!("`{line}` does not parse: {e:?}"));
+    }
+
+    #[test]
+    fn different_values_in_two_sessions_are_one_lead_per_parameter_and_run_twice_adds_nothing() {
+        let w = world();
+        plant(
+            &w,
+            7,
+            Some("alice"),
+            "/orders/1001?ref=MARKER-ALICE-7731",
+            Some("sid=COOKIE-ALICE-5521"),
+        );
+        plant(
+            &w,
+            8,
+            Some("bob"),
+            "/orders/1003?ref=MARKER-BOB-9918",
+            Some("sid=COOKIE-BOB-6642"),
+        );
+        let cross = cross_for(&w);
+        let first = cross.run(&w.leads, scope()).expect("run");
+        assert_eq!(first.raised, 2, "{first:?}");
+        let rows = cross_leads(&w);
+        assert_eq!(
+            points(&rows),
+            BTreeSet::from(["path:id".to_owned(), "query:ref".to_owned()])
+        );
+        for row in &rows {
+            assert_eq!(row.rule, SESSION_RULE);
+            assert_eq!(row.source.as_str(), "cross");
+            assert_eq!(row.state.as_str(), "open");
+            assert_eq!(row.weight, 6);
+            assert_eq!(row.seen, 1);
+            assert_eq!(row.template, "/orders/{id}");
+            let follow_up = row.follow_up.as_deref().expect("a follow-up");
+            assert_eq!(
+                follow_up,
+                "teapot authz compare host:shop.example path:/orders --sessions alice,bob"
+            );
+            parses(follow_up);
+        }
+        // No value, no cookie, no session credential in anything a person reads.
+        let everything = format!(
+            "{}{}",
+            text_of(&rows),
+            serde_json::to_string(&rows).expect("json")
+        );
+        for secret in [
+            "MARKER-ALICE-7731",
+            "MARKER-BOB-9918",
+            "COOKIE-ALICE-5521",
+            "COOKIE-BOB-6642",
+        ] {
+            assert!(!everything.contains(secret), "{secret} is in a lead");
+        }
+        let said = text_of(&rows);
+        for id in ["1001", "1003"] {
+            assert!(!said.contains(id), "{id} is in a lead: {said}");
+        }
+        // The cookie differs between the sessions and is never a lead.
+        assert!(!points(&rows).iter().any(|p| p.contains("sid")));
+
+        // A second run with nothing new reads nothing and raises nothing.
+        let second = cross.run(&w.leads, scope()).expect("run");
+        assert_eq!(second.flows, 0, "{second:?}");
+        assert_eq!(second.walked, 0);
+        assert_eq!(second.raised, 0);
+        // A third value in a session changes nothing either: the lead exists.
+        plant(
+            &w,
+            9,
+            Some("alice"),
+            "/orders/1002?ref=MARKER-ALICE-0002",
+            None,
+        );
+        let third = cross.run(&w.leads, scope()).expect("run");
+        assert_eq!(third.flows, 1);
+        assert_eq!(third.raised, 0, "{third:?}");
+        // A restart (a new Cross over the same store) sees the same flows
+        // again and finds the leads in the store: nothing is raised again.
+        let restarted = cross_for(&w).run(&w.leads, scope()).expect("run");
+        assert_eq!(restarted.raised, 0, "{restarted:?}");
+        assert_eq!(restarted.known, 2, "{restarted:?}");
+        let rows = cross_leads(&w);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.seen == 1), "seen is not inflated");
+    }
+
+    #[test]
+    fn the_same_values_in_two_sessions_and_one_session_alone_raise_nothing() {
+        let w = world();
+        plant(&w, 7, Some("alice"), "/orders/1001", None);
+        plant(&w, 8, Some("bob"), "/orders/1001", None);
+        plant(&w, 9, Some("alice"), "/orders/1002", None);
+        plant(&w, 10, Some("alice"), "/lonely/5", None);
+        let out = cross_for(&w).run(&w.leads, scope()).expect("run");
+        // bob saw 1001 only, alice 1001 and 1002: the sets differ.
+        assert_eq!(out.raised, 1, "{out:?}");
+        let w = world();
+        plant(&w, 7, Some("alice"), "/orders/1001", None);
+        plant(&w, 8, Some("bob"), "/orders/1001", None);
+        let out = cross_for(&w).run(&w.leads, scope()).expect("run");
+        assert_eq!(out.raised, 0, "{out:?}");
+        assert_eq!(cross_leads(&w).len(), 0);
+    }
+
+    #[test]
+    fn an_endpoint_with_many_parameters_keeps_the_cap_and_counts_the_rest() {
+        let w = world();
+        let query = |v: &str| {
+            (0..100)
+                .map(|i| format!("p{i:03}={v}"))
+                .collect::<Vec<_>>()
+                .join("&")
+        };
+        plant(
+            &w,
+            7,
+            Some("alice"),
+            &format!("/search?{}", query("one")),
+            None,
+        );
+        plant(
+            &w,
+            8,
+            Some("bob"),
+            &format!("/search?{}", query("two")),
+            None,
+        );
+        let out = cross_for(&w).run(&w.leads, scope()).expect("run");
+        let cap = u64::try_from(MAX_PARAMS).expect("cap");
+        // Each of the two flows drops what is past the cap.
+        assert_eq!(out.dropped.params, 2 * (100 - cap), "{out:?}");
+        assert_eq!(out.raised, MAX_PARAMS, "{out:?}");
+    }
+
+    #[test]
+    fn a_flow_out_of_scope_or_of_no_session_or_already_compared_raises_nothing() {
+        let w = world();
+        // Out of scope: the scope names another host.
+        plant(&w, 7, Some("alice"), "/orders/1001", None);
+        plant(&w, 8, Some("bob"), "/orders/1003", None);
+        let other = Arc::new(
+            Scope::from_entries(vec![ScopeEntry::parse("other.example").expect("entry")])
+                .expect("scope"),
+        );
+        let out = cross_for(&w).run(&w.leads, other).expect("run");
+        assert_eq!(out.raised, 0, "{out:?}");
+        // No session on either flow.
+        let w = world();
+        plant(&w, 7, None, "/orders/1001", None);
+        plant(&w, 8, None, "/orders/1003", None);
+        let out = cross_for(&w).run(&w.leads, scope()).expect("run");
+        assert_eq!((out.flows, out.raised), (0, 0), "{out:?}");
+        // The shape has authz results: the follow-up has been done.
+        let w = world();
+        plant(&w, 7, Some("alice"), "/orders/1001", None);
+        plant(&w, 8, Some("bob"), "/orders/1003", None);
+        let (key, _) = shape_of("/orders/1001");
+        w.read(move |conn| {
+            conn.execute(
+                "INSERT INTO authz_results (shape_key, session, class, at) \
+                 VALUES (?1, 'bob', 'denied', 1)",
+                [&key],
+            )
+            .expect("result");
+        });
+        let out = cross_for(&w).run(&w.leads, scope()).expect("run");
+        assert_eq!(out.raised, 0, "{out:?}");
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one scenario: plant 100,000 flows, run to the end, check the bounds"
+    )]
+    fn a_site_with_100000_endpoints_is_cut_at_the_caps_and_says_what_it_dropped() {
+        let w = world();
+        let n: u64 = 100_000;
+        // Distinct endpoints `/<letters>?p=<i>` of session "alice", and a
+        // value from "bob" on the first three.
+        let word = |mut i: u64| {
+            let mut s = String::new();
+            for _ in 0..5 {
+                s.push(char::from(b'a' + u8::try_from(i % 26).expect("digit")));
+                i /= 26;
+            }
+            s
+        };
+        let blob = Headers::default().to_blob();
+        let rows: Vec<(u64, String, String, String, &'static str)> = (0..n + 3)
+            .map(|i| {
+                let (j, session, value) = if i < n {
+                    (i, "alice", i)
+                } else {
+                    (i - n, "bob", 999_999)
+                };
+                let path = format!("/{}", word(j));
+                let target = format!("{path}?p={value}");
+                let (key, template) = shape_of(&target);
+                (
+                    7 + i,
+                    path,
+                    format!("p={value}"),
+                    format!("{key}\t{template}"),
+                    session,
+                )
+            })
+            .collect();
+        w.read(move |conn| {
+            let tx = conn.transaction().expect("tx");
+            for (id, path, query, key_template, session) in &rows {
+                let (key, template) = key_template.split_once('\t').expect("tab");
+                let id = i64::try_from(*id).expect("id");
+                tx.execute(
+                    "INSERT OR IGNORE INTO sitemap_nodes (shape_key, scheme, host, port, method, \
+                     template, count, sessions) VALUES (?1, 'https', 'shop.example', 443, \
+                     'GET', ?2, 1, '[\"alice\",\"bob\"]')",
+                    (key, template),
+                )
+                .expect("node");
+                tx.execute(
+                    "INSERT INTO flows (id, state, origin, provenance, started_at, scheme, host, \
+                     host_rev, port, method, path, query, status, noise, session) \
+                     VALUES (?1, 'complete', 'proxy', 'relayed', ?1, 'https', 'shop.example', \
+                     'elpmaxe.pohs', 443, 'GET', ?2, ?3, 200, 'none', ?4)",
+                    (id, path, query, session),
+                )
+                .expect("flow");
+                tx.execute(
+                    "INSERT INTO messages (flow_id, kind, method, target, version, headers, \
+                     raw_head, started_at) VALUES (?1, 'request', X'474554', ?2, X'485454502f312e31', ?3, \
+                     X'', ?1)",
+                    (id, format!("{path}?{query}").into_bytes(), &blob),
+                )
+                .expect("message");
+            }
+            tx.execute(
+                "UPDATE sitemap_state SET watermark = ?1",
+                [i64::try_from(7 + n + 3).expect("n")],
+            )
+            .expect("watermark");
+            tx.commit().expect("commit");
+        });
+        let cross = cross_for(&w);
+        let mut runs = 0u64;
+        let mut flows = 0u64;
+        let mut max_lookups = 0usize;
+        let mut raised = 0usize;
+        let mut capped = 0usize;
+        loop {
+            let out: Outcome = cross.run(&w.leads, scope()).expect("run");
+            // The bounds hold on every run, whatever the store holds.
+            assert!(out.flows <= MAX_FLOWS, "{out:?}");
+            assert!(out.walked <= MAX_WALK, "{out:?}");
+            assert!(out.bodies <= MAX_FLOWS, "{out:?}");
+            assert!(out.lookups <= 3 * MAX_FLOWS + 1, "{out:?}");
+            max_lookups = max_lookups.max(out.lookups);
+            flows += u64::try_from(out.flows).expect("flows");
+            raised += out.raised;
+            capped += out.capped;
+            runs += 1;
+            if out.flows == 0 && out.walked == 0 {
+                break;
+            }
+            assert!(runs < 5_000, "the walk does not end");
+        }
+        assert_eq!(flows, n + 3, "every flow is read once");
+        assert!(
+            runs >= (n / u64::try_from(MAX_FLOWS).expect("cap")),
+            "{runs} runs"
+        );
+        let dropped = cross.dropped();
+        assert!(
+            dropped.endpoints == n - u64::try_from(MAX_ENDPOINTS).expect("cap"),
+            "the endpoints past the cap are counted: {dropped:?}"
+        );
+        // Only the three endpoints with two sessions' values raised a lead.
+        assert_eq!(raised, 3, "capped {capped}");
+        assert!(cross_leads(&w).len() <= MAX_LEADS);
+        eprintln!(
+            "100000 endpoints: {runs} runs, at most {max_lookups} lookups a run, {dropped:?}"
+        );
+    }
+
+    // ---- A real engine --------------------------------------------------------------
+
+    /// The user script of the engine tests: sends a request as a session.
+    const SCRIPT: &str = r#"local t = require("teapot")
+t.command("xlab.send", {
+  help = "Sends a request as a session",
+  mutates = false,
+  level = 1,
+  args = {
+    { name = "url", type = "string", required = true },
+    { name = "session", type = "string" },
+  },
+}, function(args)
+  local ok, r = pcall(t.http.send, { url = args.url, session = args.session })
+  if not ok then return { ok = false } end
+  return { ok = true, status = r.status }
+end)
+"#;
+
+    struct Running {
+        started: Started,
+        thread: JoinHandle<Result<Stopped, EngineError>>,
+        project: PathBuf,
+    }
+
+    impl Running {
+        fn start(root: &Path) -> Self {
+            let project = root.join("p");
+            std::fs::create_dir_all(project.join(".teapot")).expect("project dir");
+            std::fs::create_dir_all(root.join("run")).expect("run dir");
+            let scripts = root.join("config/teapot/scripts");
+            std::fs::create_dir_all(&scripts).expect("scripts dir");
+            std::fs::write(scripts.join("xlab.lua"), SCRIPT).expect("script");
+            std::fs::write(
+                project.join(".teapot/config.toml"),
+                "[proxy]\nport = 0\nworkers = 2\n",
+            )
+            .expect("config");
+            let env = Env::new()
+                .with("XDG_RUNTIME_DIR", root.join("run"))
+                .with("XDG_DATA_HOME", root.join("data"))
+                .with("XDG_STATE_HOME", root.join("state"))
+                .with("XDG_CONFIG_HOME", root.join("config"));
+            let mut options = EngineOptions::new(ProjectDir::new(&project), env);
+            options.handle_signals = false;
+            options.log = None;
+            let (tx, rx) = mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                engine::run(options, |started| {
+                    tx.send(started.clone()).expect("send started");
+                })
+            });
+            let started = rx.recv_timeout(GUARD).expect("the engine started");
+            Self {
+                started,
+                thread,
+                project,
+            }
+        }
+
+        fn ok(&self, command: &str, args: &Value) -> Value {
+            let mut conn = Connection::connect(
+                &self.started.control_socket,
+                &Hello::new(ClientKind::Cli, None),
+                &ClientConfig::default(),
+            )
+            .expect("control socket");
+            conn.call(
+                command,
+                args,
+                Confirmation::Yes,
+                &mut CollectItems::default(),
+            )
+            .unwrap_or_else(|e| panic!("{command}: {e:?}"))
+            .value
+        }
+
+        /// A GET through the proxy; the status.
+        fn get(&self, origin: SocketAddr, path: &str) -> u16 {
+            let mut stream = TcpStream::connect(self.started.listener).expect("connect");
+            stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+            write!(
+                stream,
+                "GET http://{origin}{path} HTTP/1.1\r\nhost: {origin}\r\nconnection: close\r\n\r\n"
+            )
+            .expect("write");
+            let mut reply = Vec::new();
+            stream.read_to_end(&mut reply).expect("read");
+            let head = String::from_utf8_lossy(&reply);
+            head.get(9..12)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or_else(|| panic!("not a response: {}", &head[..head.len().min(80)]))
+        }
+
+        /// A GET as `session`, sent by the engine.
+        fn send_as(&self, origin: SocketAddr, path: &str, session: &str) {
+            let out = self.ok(
+                "xlab.send",
+                &json!({"url": format!("http://{origin}{path}"), "session": session}),
+            );
+            assert_eq!(out["ok"], true, "{out}");
+        }
+
+        fn leads(&self) -> Vec<LeadRow> {
+            let conn = open_read(&ProjectDir::new(&self.project)).expect("reader");
+            sleads::list(&conn, &LeadQuery::default()).expect("leads")
+        }
+
+        /// The lead rows of `rule` once `done` says so (a hang guard).
+        fn wait_for(&self, what: &str, done: impl Fn(&[LeadRow]) -> bool) -> Vec<LeadRow> {
+            let deadline = std::time::Instant::now() + GUARD;
+            loop {
+                let rows = self.leads();
+                if done(&rows) {
+                    return rows;
+                }
+                assert!(std::time::Instant::now() < deadline, "no {what}: {rows:?}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        /// Waits until the passive runner and the site map have both passed
+        /// every flow, so the cross rules have had their pass.
+        fn settle(&self) {
+            let deadline = std::time::Instant::now() + GUARD;
+            loop {
+                let s = self.started.engine.passive.status();
+                let conn = open_read(&ProjectDir::new(&self.project)).expect("reader");
+                let (mark, newest): (i64, i64) = conn
+                    .query_row(
+                        "SELECT (SELECT watermark FROM sitemap_state), \
+                                (SELECT coalesce(max(id), 0) FROM flows)",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .expect("marks");
+                if mark >= newest && s.decided >= s.newest {
+                    return;
+                }
+                assert!(std::time::Instant::now() < deadline, "never caught up");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        fn stop(self) {
+            self.started.shutdown.request();
+            self.thread
+                .join()
+                .expect("engine thread")
+                .expect("engine stopped cleanly");
+        }
+    }
+
+    fn exchange(at: SocketAddr, request: &str) -> String {
+        let mut stream = TcpStream::connect(at).expect("connect");
+        stream.set_read_timeout(Some(GUARD)).expect("hang guard");
+        stream.write_all(request.as_bytes()).expect("write");
+        let mut got = Vec::new();
+        stream.read_to_end(&mut got).expect("read");
+        String::from_utf8_lossy(&got).into_owned()
+    }
+
+    /// Logs `user` in straight to the testbed; the `sid` value.
+    fn testbed_login(at: SocketAddr, user: &str, password: &str) -> String {
+        let form = exchange(
+            at,
+            &format!("GET /app/login HTTP/1.1\r\nHost: {at}\r\nConnection: close\r\n\r\n"),
+        );
+        let marker = "name=\"csrf_token\" value=\"";
+        let start = form.find(marker).expect("a token") + marker.len();
+        let token = &form[start..start + form[start..].find('"').expect("quote")];
+        let body =
+            format!("username={user}&password={password}&csrf_token={token}&next=%2Fapp%2Faccount");
+        let posted = exchange(
+            at,
+            &format!(
+                "POST /app/login HTTP/1.1\r\nHost: {at}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        let line = posted
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("set-cookie: sid="))
+            .unwrap_or_else(|| panic!("no session cookie: {posted}"));
+        line["set-cookie: sid=".len()..]
+            .split(';')
+            .next()
+            .expect("value")
+            .trim()
+            .to_owned()
+    }
+
+    /// A small origin on loopback that serves fixed bodies and logs the paths
+    /// it was asked for.
+    struct Planted {
+        addr: SocketAddr,
+        seen: Arc<Mutex<Vec<String>>>,
+        stop: Arc<AtomicBool>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl Planted {
+        fn start(routes: Vec<(&'static str, &'static str, Vec<u8>)>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            listener.set_nonblocking(true).expect("nonblocking");
+            let addr = listener.local_addr().expect("addr");
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (log, flag) = (Arc::clone(&seen), Arc::clone(&stop));
+            let thread = std::thread::spawn(move || {
+                while !flag.load(Ordering::Acquire) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    };
+                    stream.set_nonblocking(false).expect("blocking");
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(10)))
+                        .expect("timeout");
+                    let mut head = Vec::new();
+                    let mut byte = [0_u8; 1];
+                    while head.len() < 16 * 1024 && !head.ends_with(b"\r\n\r\n") {
+                        match stream.read(&mut byte) {
+                            Ok(1) => head.push(byte[0]),
+                            _ => break,
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&head).into_owned();
+                    let path = head.split(' ').nth(1).unwrap_or("").to_owned();
+                    log.lock().expect("log").push(path.clone());
+                    let (status, kind, body) =
+                        routes.iter().find(|(p, _, _)| *p == path).map_or_else(
+                            || (404, "text/plain", b"no".to_vec()),
+                            |(_, k, b)| (200, *k, b.clone()),
+                        );
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(&body);
+                }
+            });
+            Self {
+                addr,
+                seen,
+                stop,
+                thread: Some(thread),
+            }
+        }
+
+        fn seen(&self) -> Vec<String> {
+            self.seen.lock().expect("log").clone()
+        }
+    }
+
+    impl Drop for Planted {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+
+    #[test]
+    fn two_sessions_with_different_ids_on_the_orders_endpoint_give_one_lead_with_an_authz_compare_followup()
+     {
+        let _turn = crate::testbed_spa::turn();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let testbed = Testbed::start().expect("testbed");
+        let at = testbed.http_addr();
+        let engine = Running::start(tmp.path());
+        engine.ok("scope.add", &json!({"target": "127.0.0.1"}));
+        let alice = testbed_login(at, "alice", "alice-pass-1");
+        let bob = testbed_login(at, "bob", "bob-pass-1");
+        for (name, sid) in [("alice", &alice), ("bob", &bob)] {
+            engine.ok(
+                "sessions.create",
+                &json!({"name": name, "domain": ["127.0.0.1"], "cookie": [format!("sid={sid}")]}),
+            );
+        }
+        let before = state::counter("app_requests");
+        engine.send_as(at, "/app/api/orders/1001", "alice");
+        engine.send_as(at, "/app/api/orders/1003", "bob");
+        engine.wait_for("a session lead", |rows| {
+            rows.iter().any(|l| l.rule == SESSION_RULE)
+        });
+        engine.settle();
+        let rows: Vec<LeadRow> = engine
+            .leads()
+            .into_iter()
+            .filter(|l| l.rule.starts_with("cross."))
+            .collect();
+        assert_eq!(rows.len(), 1, "one lead for the id: {rows:?}");
+        let row = &rows[0];
+        assert_eq!(row.rule, SESSION_RULE);
+        assert_eq!(row.point.as_ref().map(|p| p.id.as_str()), Some("path:id"));
+        assert_eq!(row.template, "/app/api/orders/{id}");
+        assert_eq!(row.source.as_str(), "cross");
+        assert_eq!(row.seen, 1);
+        let follow_up = row.follow_up.as_deref().expect("a follow-up");
+        assert_eq!(
+            follow_up,
+            "teapot authz compare host:127.0.0.1 path:/app/api/orders --sessions alice,bob"
+        );
+        parses(follow_up);
+        // No value from the wire.
+        let said = text_of(&rows);
+        for secret in [alice.as_str(), bob.as_str(), "1001", "1003"] {
+            assert!(!said.contains(secret), "{secret} is in {said}");
+        }
+        let all = serde_json::to_string(&rows).expect("json");
+        assert!(!all.contains(&alice) && !all.contains(&bob));
+        // The rules sent nothing: the testbed saw our two requests only.
+        assert_eq!(
+            state::counter("app_requests"),
+            before + 2,
+            "the testbed saw a request that was not the test's"
+        );
+        engine.stop();
+    }
+
+    #[test]
+    fn a_script_that_names_an_endpoint_nobody_requested_is_a_lead_with_a_requests_send_followup() {
+        let _turn = crate::testbed_spa::turn();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let testbed = Testbed::start().expect("testbed");
+        let at = testbed.http_addr();
+        // The testbed's own single-page bundle, with two API paths written
+        // out the way a bundler that does not hide them would: one the
+        // crawl goes on to request, one it never does.
+        let bundle = format!(
+            "{}\nfetch('/app/api/spa/items');\nfetch('/app/api/spa/summary');\n",
+            spa::SCRIPT
+        );
+        let mut big = String::new();
+        for i in 0..100_000_u32 {
+            let mut name = String::new();
+            let mut rest = i;
+            for _ in 0..5 {
+                name.push(char::from(b'a' + u8::try_from(rest % 26).expect("digit")));
+                rest /= 26;
+            }
+            writeln!(big, "fetch('/api/{name}');").expect("a string");
+        }
+        let planted = Planted::start(vec![
+            ("/app/spa/app.js", "text/javascript", bundle.into_bytes()),
+            ("/app/api/spa/items", "application/json", b"[]".to_vec()),
+            ("/big/app.js", "application/javascript", big.into_bytes()),
+        ]);
+        let engine = Running::start(tmp.path());
+        engine.ok("scope.add", &json!({"target": "127.0.0.1"}));
+        // The real bundle first: it names no API path, so no lead comes of it.
+        assert_eq!(engine.get(at, "/app/spa/app.js"), 200);
+        assert_eq!(engine.get(planted.addr, "/app/spa/app.js"), 200);
+        assert_eq!(engine.get(planted.addr, "/app/api/spa/items"), 200);
+        assert_eq!(engine.get(planted.addr, "/big/app.js"), 200);
+        engine.wait_for("two bundle leads", |rows| {
+            rows.iter().filter(|l| l.rule == BUNDLE_RULE).count() >= 2
+        });
+        engine.settle();
+        let rows: Vec<LeadRow> = engine
+            .leads()
+            .into_iter()
+            .filter(|l| l.rule == BUNDLE_RULE)
+            .collect();
+        assert_eq!(
+            rows.len(),
+            2,
+            "one lead per script, none for the testbed's: {rows:?}"
+        );
+        let port = planted.addr.port();
+        assert!(
+            rows.iter().all(|l| l.port == port && l.host == "127.0.0.1"),
+            "{rows:?}"
+        );
+        let small = rows
+            .iter()
+            .find(|l| l.template == "/app/spa/app.js")
+            .expect("the small bundle");
+        let follow_up = small.follow_up.as_deref().expect("a follow-up");
+        eprintln!("small bundle lead: {}", small.detail);
+        assert_eq!(
+            follow_up,
+            format!("teapot requests send GET http://127.0.0.1:{port}/app/api/spa/summary")
+        );
+        parses(follow_up);
+        assert_eq!(small.source.as_str(), "cross");
+        assert_eq!(small.weight, 4);
+        assert_eq!(small.seen, 1);
+        let big_lead = rows
+            .iter()
+            .find(|l| l.template == "/big/app.js")
+            .expect("the big bundle");
+        assert!(
+            big_lead.detail.to_string().contains("dropped"),
+            "a cut list says so: {}",
+            big_lead.detail
+        );
+        if let Some(f) = big_lead.follow_up.as_deref() {
+            parses(f);
+        }
+        // Nothing but the paths of the script's names and the routes asked
+        // for in the lead's own text: no path of the script in any lead.
+        // (The follow-up names a words-only prefix, which is the point of it.)
+        for row in &rows {
+            let said = format!("{} {}", row.title, row.detail);
+            assert!(
+                !said.contains("summary") && !said.contains("/api/"),
+                "{said}"
+            );
+        }
+        // The rules sent nothing: the planted origin saw our three requests
+        // and the testbed our one. (The testbed's counters are per process:
+        // this holds when each test has its own process, as `just check`
+        // runs them with nextest, not when the binary's tests share one
+        // process with tests that do not take `testbed_spa::turn`.)
+        assert_eq!(
+            planted.seen(),
+            vec!["/app/spa/app.js", "/app/api/spa/items", "/big/app.js"]
+        );
+        assert_eq!(state::counter("spa_script"), 1);
+        assert_eq!(state::counter("app_requests"), 1);
+        engine.stop();
+    }
+}
