@@ -6,12 +6,28 @@ default:
 # cargo-nextest (.config/nextest.toml; about 7 times faster here than
 # `cargo test`, notes/build-speed.md); nextest does not run doctests, so they
 # run after it.
-check:
-    @cargo nextest --version >/dev/null 2>&1 || { echo "just check needs cargo-nextest: cargo install cargo-nextest --locked"; exit 1; }
+# CI runs `lint` and `test` as two jobs (bn-31ks).
+check: _nextest lint test
+
+# Formatting and clippy: the first half of `check`.
+lint:
     cargo fmt --all --check
     cargo clippy --workspace --all-targets --locked -- -D warnings
+
+# The tests and doctests: the second half of `check`.
+test: _nextest
     cargo nextest run --workspace --locked
     cargo test --workspace --locked --doc
+
+# bn-31ks: a property test that fails one run in a few passes a single `check`
+# (points::tests::the_cap_is_never_exceeded failed one run in three on main).
+# About 15 s a run on the workstation; CI runs it on pushes to main.
+# The unit and property tests RUNS times over, each run with fresh random seeds.
+soak runs="5": _nextest
+    cargo nextest run --workspace --locked --stress-count {{runs}} -E 'kind(lib) | binary(codec_props) | binary(discover)'
+
+_nextest:
+    @cargo nextest --version >/dev/null 2>&1 || { echo "just check needs cargo-nextest: cargo install cargo-nextest --locked"; exit 1; }
 
 # Hook throughput benchmark (bn-26qc, notes/m3-exit.md): slow, never part of `check`. Needs `oha`.
 # Knobs: LUA_BENCH_SECS, LUA_BENCH_ROUNDS, LUA_BENCH_ONLY, LUA_BENCH_CALLS; run it on a quiet machine.
