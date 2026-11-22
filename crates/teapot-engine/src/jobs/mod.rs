@@ -169,8 +169,8 @@ use time::OffsetDateTime;
 
 pub use budget::{Account, Budget, Exhausted, JobPlan, RefusedRequest};
 pub use lanes::{
-    HostHold, HostKey, JobLane, JobWaiting, LaneError, LaneLapsed, LaneLimits, Lanes, LanesStatus,
-    ProbeError, TimingLane,
+    GroupError, HostHold, HostKey, JobLane, JobWaiting, LaneError, LaneLapsed, LaneLimits,
+    LaneSlot, Lanes, LanesStatus, ProbeError, TimingLane,
 };
 pub use record::{JobRecords, MemoryRecords, RecordOp, RowAck, WriterRecords};
 pub use region::{JobRegion, RegionError};
@@ -1310,7 +1310,7 @@ impl JobRef {
             self.jobs
                 .inner
                 .lanes
-                .acquire_as(cx, key, self.shared.id, self.shared.lane, probe);
+                .acquire_as(cx, key, self.shared.id, self.shared.lane, probe, 1);
         match admission.ticket.cut(cx, turn).await {
             Ok(lanes::Turn::Slot(slot)) => {
                 admission.slot = Some(slot);

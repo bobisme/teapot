@@ -54,7 +54,7 @@ use time::OffsetDateTime;
 
 use super::outcome::{Answered, Hop, OUTCOME_UNKNOWN_TAG, Outcome, SendError};
 use super::raw::HOST_NONCANONICAL_TAG;
-use super::{Leg, Prepared, ReplayClient, prepare_request};
+use super::{Leg, Prepared, ReplayClient, hold, prepare_request};
 use crate::allocator::{AllocError, Units};
 use crate::capture::flow::FlowCapture;
 use crate::gate::decide::Permit;
@@ -156,6 +156,9 @@ enum Read {
     Unknown(String),
     /// A stop cut it.
     Stopped(Interruption),
+    /// bn-ubh3: a held request whose race ended before the release; the
+    /// last byte was never written.
+    Withheld(String),
 }
 
 /// The response as it is read.
@@ -166,6 +169,8 @@ struct Answer {
     body: Vec<u8>,
     observed: u64,
     trailers: Option<Headers>,
+    /// bn-ubh3: the engine's monotonic time of the first byte read.
+    first_byte_at: Option<Duration>,
 }
 
 impl Answer {
@@ -184,6 +189,28 @@ impl Answer {
         } else {
             Completeness::Complete
         }
+    }
+}
+
+/// The most body bytes a held request releases with the last byte of its
+/// head.
+///
+/// Up to it, the held byte is the head's last (`\n` of the blank line), so
+/// a server that acts on the head alone (it never reads the body) is held
+/// too, and the release is one small write of that byte and the body. A
+/// larger body would make the release a long write, so there the last byte
+/// of the body is held instead.
+pub const RELEASE_TAIL_MAX: usize = 16 * 1024;
+
+/// Where a held request stops: everything before this offset is written
+/// while staging, everything from it on at the release.
+fn stage_point(prepared: &Prepared) -> usize {
+    let total = prepared.bytes.len();
+    let head = prepared.head_len.min(total);
+    if head > 0 && total - head <= RELEASE_TAIL_MAX {
+        head - 1
+    } else {
+        total.saturating_sub(1)
     }
 }
 
@@ -222,17 +249,50 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             job,
             session,
             resend,
+            hold,
         } = *leg;
-        let target = target_of(destination)?;
+        let target = target_of(destination).inspect_err(|e| {
+            if let Some(hold) = hold {
+                hold.fail(e.to_string());
+            }
+        })?;
         let started = cx.now();
-        let connected = match ticket
+        let mut connected = match ticket
             .cut(cx, self.connector.connect_fresh_for(cx, &target, permit))
             .await
         {
-            Err(interruption) => return Err(SendError::Stopped(Box::new(interruption))),
-            Ok(Err(error)) => return Err(SendError::connect(&error)),
+            Err(interruption) => {
+                if let Some(hold) = hold {
+                    hold.fail(format!("stopped ({})", interruption.reason));
+                }
+                return Err(SendError::Stopped(Box::new(interruption)));
+            }
+            Ok(Err(error)) => {
+                let error = SendError::connect(&error);
+                if let Some(hold) = hold {
+                    hold.fail(format!("a connection was refused or failed: {error}"));
+                }
+                return Err(error);
+            }
             Ok(Ok(connected)) => connected,
         };
+        // bn-ubh3: a held request writes nothing until every connection of
+        // its race is open and has passed the gate.
+        if let Some(hold) = hold {
+            match hold.connected(cx, ticket, &mut connected.stream).await {
+                Ok(()) => {}
+                Err(hold::Held::Stopped(interruption)) => {
+                    return Err(SendError::Stopped(interruption));
+                }
+                Err(hold::Held::Aborted(reason)) => {
+                    return Err(SendError::RaceAborted {
+                        reason,
+                        flow: None,
+                        written: 0,
+                    });
+                }
+            }
+        }
         units
             .as_mut()
             .ok_or(AllocError::Exhausted)
@@ -317,36 +377,62 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         let mut written = 0_usize;
         let mut failed: Option<Read> = None;
         let piece = self.settings.piece.max(1);
-        for chunk in prepared.bytes.chunks(piece) {
-            if let Err(interruption) = ticket.check() {
-                failed = Some(Read::Stopped(interruption));
-                break;
-            }
-            let write = timeout(
-                cx.now(),
-                self.settings.time.head,
-                write_all(&mut stream, chunk),
-            );
-            match ticket.cut(cx, write).await {
-                Err(interruption) => failed = Some(Read::Stopped(interruption)),
-                Ok(Err(_)) => {
-                    failed = Some(Read::Unknown(format!(
-                        "the server took no more request bytes within {} s",
-                        self.settings.time.head.as_secs()
-                    )));
-                }
-                Ok(Ok(Err(error))) => {
-                    failed = Some(Read::Unknown(format!(
-                        "the connection failed while the request was written: {error}"
-                    )));
-                }
-                Ok(Ok(Ok(()))) => {
-                    written += chunk.len();
-                    ticket.sent(chunk.len() as u64);
-                    continue;
+        // bn-ubh3: a held request keeps its last byte back ([`stage_point`]).
+        let staged_to = if hold.is_some() {
+            stage_point(prepared)
+        } else {
+            prepared.bytes.len()
+        };
+        for chunk in prepared.bytes[..staged_to].chunks(piece) {
+            match self.write_piece(cx, ticket, hold, &mut stream, chunk).await {
+                Ok(()) => written += chunk.len(),
+                Err(read) => {
+                    failed = Some(read);
+                    break;
                 }
             }
-            break;
+        }
+        let mut released_at = None;
+        let mut released_step = None;
+        if let Some(hold) = hold {
+            if let Some(read) = failed.take() {
+                // Written short, the request is incomplete at the server
+                // whatever stopped it: held, not unknown.
+                let (reason, read) = match read {
+                    Read::Stopped(i) => (format!("stopped ({})", i.reason), Read::Stopped(i)),
+                    Read::Unknown(why) | Read::Malformed(why) | Read::Withheld(why) => {
+                        (why.clone(), Read::Withheld(why))
+                    }
+                    Read::Complete => (
+                        "a request failed".to_owned(),
+                        Read::Withheld("a request failed".to_owned()),
+                    ),
+                };
+                hold.fail(reason);
+                failed = Some(read);
+            } else {
+                match hold.staged(cx, ticket, &mut stream).await {
+                    Ok(()) => {
+                        // The release: the last byte, now.
+                        let last = &prepared.bytes[staged_to..];
+                        match self
+                            .write_piece(cx, ticket, Some(hold), &mut stream, last)
+                            .await
+                        {
+                            Ok(()) => {
+                                written += last.len();
+                                released_at = Some(self.clock.monotonic());
+                                released_step = Some(hold.rendezvous().step());
+                            }
+                            Err(read) => failed = Some(read),
+                        }
+                    }
+                    Err(hold::Held::Stopped(interruption)) => {
+                        failed = Some(Read::Stopped(*interruption));
+                    }
+                    Err(hold::Held::Aborted(reason)) => failed = Some(Read::Withheld(reason)),
+                }
+            }
         }
 
         // The request as written.
@@ -481,6 +567,19 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 rec.end(cx, FlowState::Interrupted, end, Some(error)).await;
                 (outcome, FlowState::Interrupted)
             }
+            Read::Withheld(reason) => {
+                // The last byte was never written: no answer was asked
+                // for, so this is no hop. The partial request is kept.
+                rec.tag(cx, super::outcome::RACE_WITHHELD_TAG).await;
+                let error = SendError::RaceAborted {
+                    reason,
+                    flow: rec.capture.recorder().flow(),
+                    written: written as u64,
+                };
+                rec.end(cx, FlowState::Interrupted, end, Some(error.to_string()))
+                    .await;
+                return Err(error);
+            }
             Read::Stopped(interruption) => {
                 for event in interruption.capture_events(end) {
                     if let CaptureEvent::Tag(tag) = &event {
@@ -510,6 +609,9 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             tags: rec.tags,
             blocked: challenge.map(crate::challenge::Blocked::from),
             location,
+            released_at,
+            released_step,
+            first_byte_at: answer.first_byte_at,
             answer: kept_given.zip(kept_sent).map(|(request, request_sent)| {
                 Box::new(Answered {
                     request,
@@ -521,6 +623,60 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 })
             }),
         })
+    }
+
+    /// Writes one piece of the request: the stop checked first, the write
+    /// bounded by `time.head` and cut by a stop, counted on the ticket.
+    async fn write_piece<S>(
+        &self,
+        cx: &Cx,
+        ticket: &Ticket,
+        hold: Option<&hold::HoldSlot>,
+        stream: &mut S,
+        chunk: &[u8],
+    ) -> Result<(), Read>
+    where
+        S: asupersync::io::AsyncWrite + Unpin + Send,
+    {
+        ticket.check().map_err(Read::Stopped)?;
+        let write = timeout(cx.now(), self.settings.time.head, write_all(stream, chunk));
+        // bn-ubh3: a held request does not wait on a peer that takes no
+        // bytes once its race is aborted.
+        let write = async {
+            let mut write = pin!(write);
+            let mut gone = pin!(async {
+                match hold {
+                    Some(hold) => hold.aborted().await,
+                    None => std::future::pending().await,
+                }
+            });
+            poll_fn(|task| {
+                if let Poll::Ready(done) = write.as_mut().poll(task) {
+                    return Poll::Ready(Ok(done));
+                }
+                gone.as_mut().poll(task).map(Err)
+            })
+            .await
+        };
+        let write = match ticket.cut(cx, write).await {
+            Ok(Ok(done)) => Ok(done),
+            Ok(Err(reason)) => return Err(Read::Withheld(reason)),
+            Err(interruption) => Err(interruption),
+        };
+        match write {
+            Err(interruption) => Err(Read::Stopped(interruption)),
+            Ok(Err(_)) => Err(Read::Unknown(format!(
+                "the server took no more request bytes within {} s",
+                self.settings.time.head.as_secs()
+            ))),
+            Ok(Ok(Err(error))) => Err(Read::Unknown(format!(
+                "the connection failed while the request was written: {error}"
+            ))),
+            Ok(Ok(Ok(()))) => {
+                ticket.sent(chunk.len() as u64);
+                Ok(())
+            }
+        }
     }
 
     /// Reads the response (module docs): the head within `time.head`, each
@@ -560,7 +716,12 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                         limit.as_secs()
                     ));
                 }
-                Ok(Ok(Ok(n))) => n,
+                Ok(Ok(Ok(n))) => {
+                    if n > 0 && answer.first_byte_at.is_none() {
+                        answer.first_byte_at = Some(self.clock.monotonic());
+                    }
+                    n
+                }
                 Ok(Ok(Err(error))) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
                     // TLS without close_notify: an end of stream.
                     0
