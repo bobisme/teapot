@@ -164,6 +164,9 @@ pub enum Reason {
     /// A script command called more than 8 deep
     /// ([`crate::api::cmd::DEPTH_REASON`]).
     CallTooDeep,
+    /// A call that only works while a script loads (`t.check.passive`,
+    /// `t.check.active`) made later, from a command or a job (bn-2324).
+    LoadOnly,
 }
 
 impl Reason {
@@ -182,6 +185,7 @@ impl Reason {
         Self::NotFromScript,
         Self::NeedsStdin,
         Self::CallTooDeep,
+        Self::LoadOnly,
     ];
 
     /// The stable kebab-case word a script sees in `e.reason`.
@@ -198,6 +202,7 @@ impl Reason {
             Self::NotFromScript => crate::api::cmd::REFUSED_REASON,
             Self::NeedsStdin => crate::api::cmd::STDIN_REASON,
             Self::CallTooDeep => crate::api::cmd::DEPTH_REASON,
+            Self::LoadOnly => "load-only",
         }
     }
 
@@ -318,7 +323,7 @@ pub fn raised(error: OpError) -> mlua::Error {
 /// The reference rows of the error shape and of each [`Reason`], in
 /// [`Reason::ALL`] order after the shape's own row (`teapot guide lua-api`).
 /// A test keeps them equal to [`Reason::ALL`].
-pub const REFERENCE: [ApiEntry; 11] = [
+pub const REFERENCE: [ApiEntry; 12] = [
     ApiEntry {
         name: "error",
         availability: Availability::Both,
@@ -384,6 +389,12 @@ pub const REFERENCE: [ApiEntry; 11] = [
         availability: Availability::CheckOnly,
         signature: "e.reason == \"call-too-deep\"",
         summary: "A script command called from a script command more than 8 deep.",
+    },
+    ApiEntry {
+        name: "error.reason.load-only",
+        availability: Availability::CheckOnly,
+        signature: "e.reason == \"load-only\"",
+        summary: "t.check.passive or t.check.active called from a command or a job: a check is registered while its script loads, at the top level.",
     },
 ];
 
@@ -701,7 +712,7 @@ mod tests {
             assert!(seen.insert(word), "{word} twice");
         }
         // The exhaustive match in `as_str` and this count move together.
-        assert_eq!(Reason::ALL.len(), 10);
+        assert_eq!(Reason::ALL.len(), 11);
     }
 
     #[test]

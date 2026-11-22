@@ -74,7 +74,6 @@ impl Role {
 pub const NOT_YET: &[&str] = &[
     // M5 (notes/m5-layout.md): each bone deletes only its own line, never the
     // comment line between them, so the two deletions never touch.
-    "check", // bn-2324 deletes this line with `t.check`.
     // (Untouched: keeps the two deletions apart.)
     "lead",     // bn-3jf5 deletes this line and the next with `t.lead` and `t.findings`.
     "findings", // bn-3jf5.
@@ -118,6 +117,7 @@ pub fn module(lua: &Lua, role: Role) -> mlua::Result<Table> {
     challenge::install(lua, &t, role)?;
     // M5 (notes/m5-layout.md): one call per bone, under its own slot.
     // bn-2324: t.check.passive, t.check.active (registration; both states).
+    check::install(lua, &t, role)?;
 
     // bn-3jf5: t.lead (registration) and t.findings.list, get (check state).
 
@@ -174,14 +174,14 @@ mod tests {
             .expect("set");
         let (ok, message): (bool, String) = lua
             .load(
-                r#"local ok, e = pcall(function() return t.check.passive{ id = "x" } end)
+                r#"local ok, e = pcall(function() return t.findings.list("x") end)
                 return ok, tostring(e)"#,
             )
             .eval()
             .expect("runs");
         assert!(!ok);
         assert!(
-            message.contains("t.check is not available in this version of teapot"),
+            message.contains("t.findings is not available in this version of teapot"),
             "{message}"
         );
         let (ok, message): (bool, String) = lua

@@ -6,3 +6,6 @@ Scan what you browsed
 
 1. A scan starts from history: browse the site through the proxy first
    teapot flows list 'host:app.example.test'
+
+2. What a standard scan runs: the active and passive checks of that profile
+   teapot checks list --profile standard

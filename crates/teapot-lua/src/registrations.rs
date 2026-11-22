@@ -25,7 +25,9 @@ pub struct Registrations {
     // M5 (notes/m5-layout.md): one field per bone, under its own slot (the
     // type defaults, so every `Registrations { .. }` keeps building).
     // bn-2324: `checks: Vec<CheckReg>` (`t.check.passive|active`).
-
+    /// `t.check.passive{...}` and `t.check.active{...}` calls (bn-2324), in
+    /// call order, each checked at the call (`crate::api::check`).
+    pub checks: Vec<crate::api::check::CheckReg>,
     // bn-3jf5: `leads: Vec<LeadReg>` (`t.lead`).
 }
 

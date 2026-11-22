@@ -149,7 +149,7 @@ mod tests {
         assert!(matches!(known.resolve(&segs("util")), Resolution::Fine));
         assert!(matches!(
             known.resolve(&segs("check.passive")),
-            Resolution::Entry(e) if e.name == "t.check"
+            Resolution::Entry(e) if e.name == "t.check.passive"
         ));
     }
 }

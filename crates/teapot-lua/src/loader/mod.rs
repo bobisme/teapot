@@ -268,6 +268,8 @@ pub fn prepare(
     let mut commands: HashMap<String, String> = HashMap::new();
     // bn-1jao: so is a challenge signature id.
     let mut signatures: HashMap<String, String> = HashMap::new();
+    // bn-2324: check (and lead rule) ids, one namespace per load.
+    let mut rule_ids = crate::api::check::RuleIds::new();
     let answers = files
         .iter()
         .map(|file| {
@@ -283,6 +285,7 @@ pub fn prepare(
             let instance = loaded?;
             claim_commands(&mut commands, &file.id.name, &instance.registrations)?;
             claim_signatures(&mut signatures, &file.id.name, &instance.registrations)?;
+            rule_ids.claim(&file.id, &instance.registrations)?;
             let registrations = instance.registrations.clone();
             staged.insert(file.id.name.clone(), instance);
             Ok(registrations)
@@ -459,6 +462,8 @@ pub fn decide(
                     commands: commands.commands,
                     // bn-1jao: both states run the same top level.
                     signatures: hooks.signatures,
+                    // bn-2324: the check state's (it keeps the functions).
+                    checks: commands.checks,
                 }));
             }
             (Err(error), _) | (Ok(_), Err(error)) => {
@@ -591,12 +596,33 @@ pub fn command_handler(lua: &Lua, name: &str) -> Option<(String, Function)> {
     })
 }
 
+/// bn-2324: the `run` function of check `id` of the running script `script`.
+///
+/// Check state only; `None` when that script does not run or registered no
+/// such check, or in another state.
+///
+/// The engine's check registry (`teapot_engine::checks`) says which script's
+/// check runs for an id (a later place's check replaces an earlier one, and
+/// both scripts stay loaded), so the lookup names the script.
+#[must_use]
+pub fn check_handler(lua: &Lua, script: &str, id: &str) -> Option<Function> {
+    let store = lua.app_data_ref::<Store>()?;
+    let instance = store.current.iter().find(|i| i.id.name == script)?;
+    instance
+        .checks
+        .iter()
+        .find(|(n, _)| n == id)
+        .map(|(_, f)| f.clone())
+}
+
 /// One loaded revision of a script in one state.
 struct Instance {
     id: ScriptId,
     hooks: ScriptHooks,
     /// bn-6keo: its command handlers by name (check state only).
     commands: Vec<(String, Function)>,
+    /// bn-2324: its checks' `run` functions by id (check state only).
+    checks: Vec<(String, Function)>,
     registrations: Registrations,
     /// bn-2nel: its `stop` hooks ran (it is stopped for good).
     stopped: bool,
@@ -814,6 +840,7 @@ fn load_one(
     on::begin(lua, name);
     crate::api::command::begin(lua, name);
     crate::api::challenge::begin(lua, name);
+    crate::api::check::begin(lua, name);
     let ran = lua
         .load(file.text.as_slice())
         .set_name(format!("={name}"))
@@ -828,18 +855,26 @@ fn load_one(
     let collected = crate::api::command::finish(lua);
     // bn-1jao: and the challenge signatures (`t.challenge.signature`).
     let signatures = crate::api::challenge::finish(lua);
+    // bn-2324: and the checks (`t.check.passive|active`).
+    let checks = crate::api::check::finish(lua);
     ran.map_err(|e| top_level_error(name, &e))?;
     let mut registrations = hooks.registrations();
     registrations.signatures = signatures;
     registrations.commands = collected.iter().map(|c| c.reg.clone()).collect();
+    registrations.checks = checks.iter().map(|c| c.reg.clone()).collect();
     let commands = collected
         .into_iter()
         .filter_map(|c| c.function.map(|f| (c.reg.name, f)))
+        .collect();
+    let checks = checks
+        .into_iter()
+        .filter_map(|c| c.function.map(|f| (c.reg.id, f)))
         .collect();
     Ok(Instance {
         id: file.id.clone(),
         hooks,
         commands,
+        checks,
         registrations,
         stopped: false,
         _env: env,

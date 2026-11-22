@@ -507,11 +507,9 @@ fn the_lua_api_topic_prints_every_row_of_the_reference() {
     // The other topics carry no reference.
     let other = lab.valid(&["guide", "scripts"], 0);
     assert!(other["guide"].get("reference").is_none(), "{other}");
-    // `t.check` is of a later version, and says which.
-    let check = rows
-        .iter()
-        .find(|r| r["name"] == "t.check")
-        .expect("t.check");
+    // `t.lead` is of a later version, and says which (`t.check` came in
+    // M5, bn-2324).
+    let check = rows.iter().find(|r| r["name"] == "t.lead").expect("t.lead");
     assert_eq!(check["works_in"], "later", "{check}");
     assert_eq!(check["available_in"], "M5", "{check}");
 }

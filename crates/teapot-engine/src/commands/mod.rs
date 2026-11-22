@@ -256,7 +256,8 @@ pub const OFFLINE: &[Register<Offline>] = &[
     // M5 (notes/m5-layout.md): each bone adds its lines directly under its own
     // slot; a command that needs an engine has no line here (say so).
     // bn-2324: checks list|show (from the scripts on disk).
-
+    Registry::register::<teapot_api::commands::checks::ChecksList>,
+    Registry::register::<teapot_api::commands::checks::ChecksShow>,
     // bn-2abw: findings list|show|dismiss.
 
     // bn-2zjr: findings export.
@@ -437,7 +438,8 @@ pub const ENGINE: &[Register<EngineCtx>] = &[
     Registry::register::<teapot_api::commands::crawl::CrawlStop>,
     // M5 (notes/m5-layout.md): each bone adds its lines directly under its own slot.
     // bn-2324: checks list|show.
-
+    Registry::register::<teapot_api::commands::checks::ChecksList>,
+    Registry::register::<teapot_api::commands::checks::ChecksShow>,
     // bn-2abw: findings list|show|dismiss.
 
     // bn-2zjr: findings export.

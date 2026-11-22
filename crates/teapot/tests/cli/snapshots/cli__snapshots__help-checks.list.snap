@@ -1,0 +1,59 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+List the passive and active checks, where each comes from, and which one runs
+
+Usage: teapot checks list [OPTIONS]
+
+Options:
+      --kind <passive|active>
+          Only `passive` or only `active` checks.
+      --profile <quick|standard|thorough>
+          Only the checks a scan of this profile runs: `quick`, `standard`
+          (quick and standard checks) or `thorough` (all).
+  -h, --help
+          Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Lists every check registration: the built-in checks, the bundled scripts' checks, and with a running engine the checks of the user's (~/.config/teapot/scripts/) and the project's (.teapot/scripts/) scripts. One row per registration, so when a user or project check reuses a bundled check's id (it replaces that check alone), both rows are listed: the one that runs is `enabled` and names what it `replaces`, the other is `overridden` and names the winner in `replaced_by`, and the advice warns. A user or project file with a bundled script's name replaces that whole file: a bundled check it does not register again is `file-replaced`. Ids are <family>.<name> and unique across checks and lead rules. An untrusted project script is not loaded, so none of its checks is registered; the advice names it. With no engine the list comes from the binary and the file names on disk: user and project scripts are not run by a read-only command, so their checks are not shown, and every row is `not-loaded`. `--kind` keeps passive or active checks, `--profile` the checks a scan of that profile runs. Read-only; it is not audited.
+
+Examples:
+  # Every check and where it comes from
+  teapot checks list
+
+  # What a quick scan runs
+  teapot checks list --profile quick
+
+  # Active checks as JSON for an agent
+  teapot checks list --kind active --json
+
+Agent workflow:
+  # See what is loaded
+  teapot scripts list
+
+  # List the checks
+  teapot checks list --json
+  {"checks":[{"id":"headers.csp","kind":"passive","severity":"low","source":"project","state":"enabled","script":"my-headers","file":".../.teapot/scripts/my-headers.lua","line":3,"replaces":[{"source":"bundled","script":"passive-headers",...}],...}],"advice":[...]}
+
+  # Read one
+  teapot checks show headers.csp
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.

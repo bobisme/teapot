@@ -821,7 +821,10 @@ pub const TOPICS: &[Topic] = &[
             // bn-hga0: scan start --passive.
 
             // bn-2324: checks list (what a profile runs).
-
+            step(
+                "What a standard scan runs: the active and passive checks of that profile",
+                "teapot checks list --profile standard",
+            ),
             // bn-31fz: flows race --once on a coupon.
 
             // bn-ouj1: flows minimise.
@@ -881,7 +884,18 @@ pub const TOPICS: &[Topic] = &[
                 "teapot scripts list",
             ),
             // bn-2324: checks list|show.
-
+            step(
+                "Every check, where it comes from, and which one runs when two share an id",
+                "teapot checks list",
+            ),
+            step(
+                "The active checks as JSON",
+                "teapot checks list --kind active --json",
+            ),
+            step(
+                "One check in full: what it reports, its file and line, what it replaced",
+                "teapot checks show xss.reflected",
+            ),
             // bn-dev6: scripts new passive-check|active-check|lead.
 
             // bn-2kig: scripts list --json and scripts check counts.

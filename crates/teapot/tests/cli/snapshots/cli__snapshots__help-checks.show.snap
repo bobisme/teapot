@@ -1,0 +1,50 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: help
+---
+Show one check: what it reports, where it is registered, and what it replaced
+
+Usage: teapot checks show [OPTIONS] <ID>
+
+Arguments:
+  <ID>  The check id (`headers.csp`).
+
+Options:
+  -h, --help  Print help
+
+Global options:
+      --project <DIR>       Project directory [default: nearest .teapot/ upward from here]
+      --pass <FILE>         hallpass pass file to start the engine with
+      --enforce             Run the engine under playpen
+      --no-enforce          Do not run the engine under playpen
+      --lock-policy         Lock the engine's policy for its lifetime
+      --format <FORMAT>     Output format [default: pretty at a terminal, text otherwise] [possible values: text, pretty, json]
+      --json                Same as --format json: the JSON envelope
+      --no-color            No colour (also NO_COLOR, TERM=dumb)
+      --quiet               Leave out Next: and note lines
+      --yes                 Confirm a level-2 destructive command without a prompt
+      --dry-run             Show what would change and change nothing
+      --raw                 Print captured data unescaped (terminal control sequences included)
+      --no-header           Leave out the header row of a table (text and pretty)
+      --fields <FIELD,...>  Columns to show, in order (text and pretty)
+      --client <CLIENT>     The attached TUI whose selection @sel is, when several are (teapot clients list)
+
+Shows the check with this id: kind, title, severity, default confidence, profile, the methods and point classes it applies to, its description and remediation as declared, and where it is registered (place, script, file and line). When another place registers the same id, `others` lists those registrations and the state and reason say which one runs. Never the script's source. An unknown id is an error with the nearest id. With no engine, only built-in and bundled checks are known (see `checks list`). Read-only; it is not audited.
+
+Examples:
+  # Read a check
+  teapot checks show headers.csp
+
+  # As JSON for an agent
+  teapot checks show headers.csp --json
+
+Agent workflow:
+  # Find the id
+  teapot checks list
+
+  # Read it
+  teapot checks show headers.csp --json
+  {"check":{"id":"headers.csp","kind":"passive","state":"enabled","source":"project","file":".../.teapot/scripts/my-headers.lua","line":3,"others":[{"source":"bundled","state":"overridden",...}],...},"advice":[...]}
+
+Read-only; runs without an engine when none is running.
+Exit codes: 0 ok, 1 usage error, 2 system error, 3 gate failed, 4 refused.
