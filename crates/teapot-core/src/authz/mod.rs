@@ -71,17 +71,19 @@
 //!
 //! # Masking
 //!
-//! With a second reference the parts that differ between the two references
-//! (a timestamp, a request id, a CSRF token) are removed from the reference
-//! and the candidate before the similarity, so a page that rotates a token
-//! is `Same`, not `Different`. Bodies are cut into tokens (runs of
-//! alphanumerics and `_`, as in the similarity). If both references and the
-//! candidate have the same token count, the token *positions* where the
-//! references differ are removed from the reference and the candidate (the
-//! candidate's own rotating value is not in either reference, so positions
-//! are the only way to find it; a real difference at any other position
-//! stays). Otherwise the tokens whose count differs between the references
-//! are removed wherever they occur. The [`Verdict`] says `masked: true`. Without a second reference nothing is masked and the
+//! With a second reference the similarity is the baseline-aware one of
+//! [`crate::baseline`] (bn-bwr2; one implementation for authz and the
+//! scanner): a [`Baseline`] of the two references, and
+//! [`Baseline::similarity`] of the candidate against it. What varies on its
+//! own is left out on both sides: regions (JSON leaves by path, HTML tags
+//! and text runs, lines) and token positions where the two references
+//! differ (a CSRF token, a request id), timestamps by their shape even when
+//! both references agreed on them (a minute that rolls over before the
+//! candidate is sent is not a difference: the bn-2p5n lead note), and JSON
+//! leaves named as ids or clocks (`request_id`, `fetched_at`). A real
+//! difference anywhere else stays, so a page that rotates a token is
+//! `Same`, and another user's name or amount is not. The [`Verdict`] says
+//! `masked: true`. Without a second reference nothing is masked and the
 //! verdict says `masked: false`: the caller states lower confidence.
 //! Binary bodies are compared by their bytes and never masked.
 //!
@@ -96,11 +98,10 @@
 //!
 //! Owner: bn-1tjd (M4, notes/m4-layout.md).
 
-use std::collections::{HashMap, HashSet};
-
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::baseline::{Baseline, Sample};
 use crate::challenge::{Challenge, Matcher};
 use crate::diff::similarity::token_similarity;
 use crate::diff::{Budget, DiffLimits};
@@ -416,71 +417,6 @@ struct Compared {
     partial: bool,
 }
 
-fn is_token_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
-}
-
-fn tokens(text: &str) -> impl Iterator<Item = &str> {
-    text.split(|c: char| !is_token_char(c))
-        .filter(|t| !t.is_empty())
-}
-
-/// The first `max` tokens of `text`; true when more were left.
-fn collect<'a>(text: &'a str, max: usize, budget: &mut Budget) -> (Vec<&'a str>, bool) {
-    let mut out = Vec::new();
-    let mut it = tokens(text);
-    for token in it.by_ref().take(max) {
-        out.push(token);
-        budget.count(1);
-    }
-    (out, it.next().is_some())
-}
-
-/// The tokens for which `keep(index, token)` holds, joined by one space.
-fn join(tokens: &[&str], keep: impl Fn(usize, &str) -> bool) -> String {
-    let mut out = String::new();
-    for (i, token) in tokens.iter().enumerate() {
-        if keep(i, token) {
-            if !out.is_empty() {
-                out.push(' ');
-            }
-            out.push_str(token);
-        }
-    }
-    out
-}
-
-/// The reference and the candidate with what varies on its own removed.
-///
-/// When the two references and the candidate have the same token count, the
-/// slots (token positions) where the references differ are removed from the
-/// reference and the candidate: a rotating value is removed whatever it
-/// holds in the candidate, and a candidate token at any other position is
-/// kept, so a real difference is never masked. Otherwise the tokens whose
-/// count differs between the references are removed wherever they occur.
-fn mask(a: &[&str], other: &[&str], b: &[&str]) -> (String, String) {
-    if a.len() == other.len() && a.len() == b.len() {
-        let varies = |i: usize| a.get(i) != other.get(i);
-        return (join(a, |i, _| !varies(i)), join(b, |i, _| !varies(i)));
-    }
-    let mut counts: HashMap<&str, (u32, u32)> = HashMap::new();
-    for t in a {
-        counts.entry(t).or_default().0 += 1;
-    }
-    for t in other {
-        counts.entry(t).or_default().1 += 1;
-    }
-    let volatile: HashSet<&str> = counts
-        .into_iter()
-        .filter(|(_, (x, y))| x != y)
-        .map(|(t, _)| t)
-        .collect();
-    (
-        join(a, |_, t| !volatile.contains(t)),
-        join(b, |_, t| !volatile.contains(t)),
-    )
-}
-
 fn compare(
     reference: Reply<'_>,
     candidate: Reply<'_>,
@@ -515,17 +451,29 @@ fn compare(
             partial: cut || s.partial,
         };
     };
-    let other = String::from_utf8_lossy(second.body.get(..MAX_COMPARE_BODY).unwrap_or(second.body));
+    let other = second.body.get(..MAX_COMPARE_BODY).unwrap_or(second.body);
     let cut = cut || other.len() < second.body.len();
-    let (ta, more_a) = collect(&text_a, max, budget);
-    let (to, more_o) = collect(&other, max, budget);
-    let (tb, more_b) = collect(&text_b, max, budget);
-    let (ma, mb) = mask(&ta, &to, &tb);
-    let s = token_similarity(&ma, &mb, max, budget);
+    // One implementation of "what varies on its own": the baseline's
+    // (crate::baseline, bn-bwr2). Challenges were decided above, so only its
+    // similarity is read.
+    let first = Sample::new(reference.status, reference.headers, a);
+    let again = Sample::new(second.status, second.headers, other);
+    let Ok(base) = Baseline::of(&[first, again]) else {
+        // Two samples always build; keep the unmasked answer if not.
+        let s = token_similarity(&text_a, &text_b, max, budget);
+        return Compared {
+            value: s.value,
+            masked: false,
+            partial: cut || s.partial,
+        };
+    };
+    budget.count(base.steps());
+    let (value, steps) = base.similarity(&Sample::new(candidate.status, candidate.headers, b));
+    budget.count(steps);
     Compared {
-        value: s.value,
+        value,
         masked: true,
-        partial: cut || more_a || more_o || more_b || s.partial,
+        partial: cut,
     }
 }
 
