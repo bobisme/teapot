@@ -120,9 +120,9 @@ use teapot_store::config::budget::BudgetConfig;
 use teapot_store::config::challenge::ChallengeConfig;
 use teapot_store::config::jobs::JobLimits;
 use teapot_store::jobs::JobCounters;
-use teapot_store::open::open_read;
+use teapot_store::open::{open_read, open_write};
 use teapot_store::project::{Acquired, ProjectDir};
-use teapot_store::sitemap::Builder;
+use teapot_store::sitemap::{Builder, NodeQuery, apply_batch, nodes};
 use teapot_store::writer::WriterConfig;
 use time::OffsetDateTime;
 
@@ -551,7 +551,7 @@ fn forbidden() -> Vec<SocketAddr> {
 struct Store {
     _tmp: tempfile::TempDir,
     dir: ProjectDir,
-    _acquired: Acquired,
+    acquired: Acquired,
     supervisor: Option<CaptureSupervisor>,
 }
 
@@ -590,7 +590,7 @@ impl Store {
         Self {
             _tmp: tmp,
             dir,
-            _acquired: acquired,
+            acquired,
             supervisor: Some(supervisor),
         }
     }
@@ -601,14 +601,14 @@ impl Store {
 
     /// Stops the writer and reads every flow, and what the site map's
     /// follower folds from them (nodes, parameters).
-    fn finish(mut self) -> (Vec<FlowRow>, (usize, usize)) {
+    fn finish(mut self) -> (Vec<FlowRow>, (usize, usize), Vec<SitemapRow>) {
         if let Some(supervisor) = self.supervisor.take() {
             supervisor.shutdown().expect("writer");
         }
         let conn = open_read(&self.dir).expect("reader");
         let mut stmt = conn
             .prepare(
-                "SELECT id, state, origin, provenance, host, status, error, job \
+                "SELECT id, state, origin, provenance, host, status, error, job, session \
                  FROM flows ORDER BY id",
             )
             .expect("prepare");
@@ -626,6 +626,7 @@ impl Store {
                         status: r.get(5)?,
                         code: error.as_deref().map(code_of),
                         job: job.is_some(),
+                        session: r.get(8)?,
                         tags: Vec::new(),
                     },
                 ))
@@ -651,7 +652,17 @@ impl Store {
             .expect("builder")
             .next_batch(None)
             .expect("batch");
-        (flows, (batch.nodes(), batch.params()))
+        let counts = (batch.nodes(), batch.params());
+        // bn-y140: the fold applied as the follower does, read back as
+        // `sitemap show` reads it: each node's host, template and sessions.
+        let mut conn = open_write(&self.dir, &self.acquired.lock).expect("writer");
+        apply_batch(&mut conn, &batch).expect("apply");
+        let shown = nodes(&conn, &NodeQuery::default())
+            .expect("nodes")
+            .into_iter()
+            .map(|n| (n.host, n.template, n.sessions))
+            .collect();
+        (flows, counts, shown)
     }
 }
 
@@ -670,6 +681,9 @@ fn code_of(error: &str) -> String {
         .join(" ")
 }
 
+/// A site map node as `sitemap show` lists it: host, template, sessions.
+type SitemapRow = (String, String, Vec<String>);
+
 /// One flow as the store has it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FlowRow {
@@ -682,6 +696,8 @@ struct FlowRow {
     code: Option<String>,
     /// `flows.job` is set.
     job: bool,
+    /// `flows.session` (bn-y140).
+    session: Option<String>,
     tags: Vec<String>,
 }
 
@@ -793,6 +809,8 @@ struct Trace<T> {
     flows: Vec<FlowRow>,
     /// What the site map's follower folds: nodes, parameters.
     sitemap: (usize, usize),
+    /// The site map's nodes once folded (bn-y140).
+    nodes: Vec<SitemapRow>,
     /// Units spent.
     units: u64,
 }
@@ -1088,7 +1106,7 @@ where
         });
     let LabRun { output, report } = lab;
     let (out, peers, dials, units) = output;
-    let (flows, sitemap) = store.finish();
+    let (flows, sitemap, nodes) = store.finish();
     drop(dir);
     LabRun {
         output: Trace {
@@ -1097,6 +1115,7 @@ where
             dials,
             flows,
             sitemap,
+            nodes,
             units,
         },
         report,
@@ -2764,6 +2783,96 @@ fn any_connection_to_a_job_listener_is_the_jobs_and_a_late_one_is_refused_at_the
             assert_eq!(end.counters.sent, 2);
             assert_eq!(end.counters.refused, 2);
             assert_eq!(t.units, 2);
+        },
+    );
+}
+
+/// bn-y140: every request a job's listener bound to a session sent is
+/// recorded with that session (`flows.session`, from the binding: the
+/// listener is learn-only, the browser's own cookies are what it sends),
+/// another in-scope origin included; the site map lists the session for
+/// them. Refused rows keep none: off scope, Chromium's own traffic, a
+/// refusal at the dial. A listener bound to no session records none.
+#[test]
+fn a_job_listener_bound_to_a_session_records_its_sent_flows_with_it() {
+    seeds(
+        |seed| {
+            world(seed, PLAIN, |cx, ctl| async move {
+                let (a, la) = ctl.start(&cx, listener_spec().session("alice"), JOB).await;
+                let (b, lb) = ctl.start(&cx, listener_spec(), JOB_B).await;
+                let got = [
+                    browse(&ctl, JOB, get("http://app.example.test/as-alice")).await,
+                    browse(&ctl, JOB, get("http://shop.example.test/other-origin")).await,
+                    browse(&ctl, JOB, get("http://third.example.net/off")).await,
+                    browse(&ctl, JOB, get("http://accounts.google.com/own")).await,
+                    browse(&ctl, JOB, connect("accounts.google.com:443")).await,
+                    browse(&ctl, JOB, get("http://named-rebind.example.test/r")).await,
+                    browse(&ctl, JOB_B, get("http://app.example.test/no-session")).await,
+                ];
+                let ends = (close(&cx, a, la).await, close(&cx, b, lb).await);
+                (got, ends)
+            })
+        },
+        |t| {
+            let (got, _) = &t.out;
+            assert_eq!(
+                got,
+                &[
+                    "200",
+                    "200",
+                    "403 out-of-scope",
+                    "403 browser-own-traffic",
+                    "403 browser-own-traffic",
+                    "403 address-not-listed",
+                    "200",
+                ]
+                .map(str::to_owned)
+            );
+            let alice = Some("alice".to_owned());
+            let rows: Vec<(Option<i64>, Option<&str>, Option<String>)> = t
+                .flows
+                .iter()
+                .map(|f| (f.status, f.code.as_deref(), f.session.clone()))
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    (Some(200), None, alice.clone()),
+                    (Some(200), None, alice),
+                    (None, Some("out-of-scope"), None),
+                    (None, Some("browser-own-traffic"), None),
+                    (None, Some("browser-own-traffic"), None),
+                    (None, Some("address-not-listed"), None),
+                    (Some(200), None, None),
+                ],
+                "{:#?}",
+                t.flows
+            );
+            // The other origin got none of alice's credentials: the
+            // listener learns only; the browser sent no cookie.
+            assert!(t.peers.iter().all(|g| g.cookie.is_none()), "{:#?}", t.peers);
+            // `sitemap show`: the session on the rows the job sent as it.
+            let shown = |template: &str| {
+                t.nodes
+                    .iter()
+                    .find(|(_, tpl, _)| tpl == template)
+                    .map(|(_, _, s)| s.clone())
+            };
+            assert_eq!(
+                shown("/as-alice"),
+                Some(vec!["alice".to_owned()]),
+                "{:#?}",
+                t.nodes
+            );
+            assert_eq!(shown("/other-origin"), Some(vec!["alice".to_owned()]));
+            assert_eq!(shown("/no-session"), Some(vec![]));
+            assert!(
+                t.nodes.iter().all(|(_, tpl, s)| tpl.starts_with("/as-")
+                    || tpl == "/other-origin"
+                    || s.is_empty()),
+                "{:#?}",
+                t.nodes
+            );
         },
     );
 }
