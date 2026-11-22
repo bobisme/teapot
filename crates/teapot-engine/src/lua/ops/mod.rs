@@ -126,6 +126,7 @@ pub async fn run(cx: &Cx, engine: Option<&EngineCtx>, job: JobId, request: OpReq
         // bn-bgg0: `ctx:timing` (an arm of `check.rs`'s op, or its own variant there).
 
         // bn-3jf5: `OpRequest::Findings(_)`: t.findings.list, get (`findings.rs`).
+        request @ OpRequest::Findings(_) => findings::run(cx, engine, request).await,
         other => Err(OpError {
             code: 1,
             reason: "not-available".to_owned(),
@@ -169,6 +170,7 @@ const fn name(request: &OpRequest) -> &'static str {
         // bn-2hj1: "ctx:send", "ctx:baseline", "ctx:report".
 
         // bn-3jf5: "t.findings".
+        OpRequest::Findings(_) => "t.findings",
         _ => "operation",
     }
 }

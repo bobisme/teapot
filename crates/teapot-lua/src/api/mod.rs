@@ -8,9 +8,10 @@
 //! read.
 //!
 //! In the hook state a waiting call (`t.http.send`, `t.cmd`, `t.flows`)
-//! raises [`crate::error::NOT_IN_HOOK`]. The APIs of later milestones
-//! (`t.check`, `t.lead`, `t.findings`: M5) exist only to raise
-//! [`crate::error::NOT_AVAILABLE`] (lead decision, bn-3pqx). `t.sessions`
+//! raises [`crate::error::NOT_IN_HOOK`]. The APIs of later milestones exist
+//! only to raise [`crate::error::NOT_AVAILABLE`] (lead decision, bn-3pqx);
+//! none is left since M5 made `t.check`, `t.lead` and `t.findings` real, and
+//! `t.later` is a reserved name that keeps the path tested. `t.sessions`
 //! (M4, bn-1vwh) is real: `list` and `get` in both states (no values in a
 //! hook), `check` and `get` with values in the check state.
 //!
@@ -75,8 +76,11 @@ pub const NOT_YET: &[&str] = &[
     // M5 (notes/m5-layout.md): each bone deletes only its own line, never the
     // comment line between them, so the two deletions never touch.
     // (Untouched: keeps the two deletions apart.)
-    "lead",     // bn-3jf5 deletes this line and the next with `t.lead` and `t.findings`.
-    "findings", // bn-3jf5.
+    // bn-3jf5: `t.lead` and `t.findings` are real; no later API is left, so
+    // `later` is a name kept for the purpose (`t.later`, documented as
+    // reserved): the not-available path of `unavailable`, the lint's
+    // `not-available` finding and the guide's `works_in: later` stay tested.
+    "later",
 ];
 
 /// Builds `t` for one state.
@@ -120,6 +124,8 @@ pub fn module(lua: &Lua, role: Role) -> mlua::Result<Table> {
     check::install(lua, &t, role)?;
 
     // bn-3jf5: t.lead (registration) and t.findings.list, get (check state).
+    lead::install(lua, &t, role)?;
+    findings::install(lua, &t, role)?;
 
     // bn-hpz2: t.html.parse (both states).
     html::install(lua, &t, role)?;
@@ -175,21 +181,21 @@ mod tests {
             .expect("set");
         let (ok, message): (bool, String) = lua
             .load(
-                r#"local ok, e = pcall(function() return t.findings.list("x") end)
+                r#"local ok, e = pcall(function() return t.later.list("x") end)
                 return ok, tostring(e)"#,
             )
             .eval()
             .expect("runs");
         assert!(!ok);
         assert!(
-            message.contains("t.findings is not available in this version of teapot"),
+            message.contains("t.later is not available in this version of teapot"),
             "{message}"
         );
         let (ok, message): (bool, String) = lua
-            .load(r#"local ok, e = pcall(t.lead, { id = "x" }); return ok, tostring(e)"#)
+            .load(r#"local ok, e = pcall(t.later, { id = "x" }); return ok, tostring(e)"#)
             .eval()
             .expect("runs");
         assert!(!ok);
-        assert!(message.contains("t.lead is not available"), "{message}");
+        assert!(message.contains("t.later is not available"), "{message}");
     }
 }

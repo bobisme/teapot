@@ -15,13 +15,9 @@ The Lua API reference
 
 The API: every field of `t` (= require("teapot")) and of flow objects. `both` works in hooks and commands; `check` only inside a command or job (in a hook it raises); `hook` only in hooks; `later` raises "not available" until that milestone.
 
-t.lead  [later M5]
-  t.lead{id, title, weight, run}
-  lead rules
-
-t.findings  [later M5]
-  t.findings
-  findings
+t.later  [later a later version]
+  t.later
+  A reserved name, not an API: it raises not-available in every state. It exists so that the way a script meets an API of a later version of teapot stays defined and tested.
 
 flow  [both]
   flow
@@ -590,6 +586,18 @@ t.check.passive  [both]
 t.check.active  [both]
   t.check.active{ id = "xss.reflected", title = "...", severity = "high", points = {"query", "body"}, timing = false, run = function(ctx) ... end }
   Register an active check at a script's top level: the passive keys plus points (the point classes it tests: query, body, path, cookie, header, ambient; default every class) and timing (true when run uses ctx:timing). run(ctx) is called by a scan once per selected endpoint and insertion point; it sends only through ctx:send, within the scan's budget, scope and pass. The same id rules as t.check.passive.
+
+t.lead  [both]
+  t.lead{ id = "lead.reflection", title = "...", weight = 5, follow_up = "teapot fuzz start {flow} --at {point} --payloads xss", run = function(flow) ... end }
+  Register a lead rule at a script's top level (from a hook or a command it raises). run(flow) is called in the check state for in-scope flows, beside the passive checks, and never sends; return nothing, one lead {title?, detail, point?, follow_up?} or a list of them (at most 16): detail is a string (at most 2,048 bytes), point is "<class>:<name>" such as "query:q", title defaults to the rule's. id is <family>.<name> as for checks and unique across checks and lead rules; weight is 1 to 10. follow_up is a one-line `teapot ...` template with {flow}, {host} and {point}, filled (and shell-quoted) when the lead is raised. The same rule on the same endpoint and point raises one lead, seen more than once, not two. A lead is never a finding: `teapot leads list` ranks them and `leads promote` makes a finding of one. An untrusted project script is not loaded, so its rules are not registered.
+
+t.findings.list  [check]
+  t.findings.list(filter, {limit = 100, after = cursor, values = false})
+  Read findings, oldest first, as an array of finding tables {id, check_id, group_key, severity, confidence, state, title, description, remediation, detail, source, endpoint, point, first_seen_at, last_seen_at, seen_count, evidence = {{flow, role, job, note, at}}} (the stored row; at most 8 evidence rows each; fields without a value are absent). filter is text: space-separated key:value terms, several values with commas, all anded: severity:high, severity:>=medium, state:open, check:xss.reflected, host:shop.example, job:12, group:KEY; nil or "" is every finding. limit is 1 to 500; list.cut says more matched, list.next continues it (after = list.next). Read only: no dismiss and no write. Strings are what the store holds, redacted when the recorder wrote them: no credential value, and no request or response value the store does not hold; values = true is accepted and audited but returns the same strings today. Check state only (a passive check, a lead rule, a command or a job); in a hook it raises not-in-hook.
+
+t.findings.get  [check]
+  t.findings.get(id, {values = false})
+  One finding as t.findings.list gives it, with all its evidence (at most 256 rows); raises {reason = "no-such-finding"} when there is none. Read only, the same redacted strings, check state only; in a hook it raises not-in-hook.
 
 t.html.parse  [both]
   t.html.parse(text [, url])

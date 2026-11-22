@@ -770,8 +770,12 @@ pub fn rules_of(registrations: &Registrations) -> impl Iterator<Item = Rule<'_>>
         id: &c.id,
         line: c.line,
     });
-    // bn-3jf5: `.chain(registrations.leads.iter().map(|l| Rule { kind: RuleKind::Lead, id: &l.id, line: l.line }))`.
-    checks
+    let leads = registrations.leads.iter().map(|l| Rule {
+        kind: RuleKind::Lead,
+        id: &l.id,
+        line: l.line,
+    });
+    checks.chain(leads)
 }
 
 /// Who holds an id.
@@ -811,6 +815,38 @@ impl RuleIds {
         script: &ScriptId,
         registrations: &Registrations,
     ) -> Result<(), ScriptError> {
+        // bn-3jf5: a check and a lead rule of this one script with one id
+        // (each kind already refuses its own repeats at the call).
+        let own: Vec<Rule<'_>> = rules_of(registrations).collect();
+        for (n, rule) in own.iter().enumerate() {
+            if let Some(first) = own[..n]
+                .iter()
+                .find(|r| r.id == rule.id && r.kind != rule.kind)
+            {
+                let at =
+                    |line: Option<u32>| line.map_or_else(String::new, |l| format!(" line {l}"));
+                let e = ScriptError::new(
+                    script.name.clone(),
+                    ErrorKind::Load,
+                    format!(
+                        "{}: id `{}` is already the id of a {} of this script ({}{}); check and lead rule ids are unique, choose another id",
+                        if rule.kind == RuleKind::Lead {
+                            "t.lead"
+                        } else {
+                            "t.check"
+                        },
+                        rule.id,
+                        first.kind.noun(),
+                        script.source,
+                        at(first.line)
+                    ),
+                );
+                return Err(match rule.line {
+                    Some(line) => e.at_line(line),
+                    None => e,
+                });
+            }
+        }
         for rule in rules_of(registrations) {
             if let Some(why) = self.clash(script, rule) {
                 let e = ScriptError::new(script.name.clone(), ErrorKind::Load, why);

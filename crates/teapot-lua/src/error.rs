@@ -683,10 +683,10 @@ mod tests {
     #[test]
     fn later_apis_are_not_available_in_both_states() {
         for role in [Role::Hook, Role::Check] {
-            let (ty, code, reason, message, _, text) = caught(role, "return t.lead.x");
+            let (ty, code, reason, message, _, text) = caught(role, "return t.later.x");
             assert_eq!(ty, "table");
             assert_eq!((code, reason.as_str()), (1, "not-available"));
-            assert_eq!(message, not_available("t.lead"));
+            assert_eq!(message, not_available("t.later"));
             assert_eq!(text, message);
         }
     }

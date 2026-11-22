@@ -239,6 +239,9 @@ pub enum OpRequest {
     // adds ctx:timing as a `CheckOp` variant, not a new one here).
 
     // bn-3jf5: `Findings(FindingsOp)`: t.findings.list, get.
+    /// `t.findings.list` and `t.findings.get` in the check state (bn-3jf5):
+    /// read only; answered with [`OpValue::Json`].
+    Findings(crate::api::findings::FindingsOp),
 }
 
 /// The three `t.sessions` operations of the check state (bn-1vwh).

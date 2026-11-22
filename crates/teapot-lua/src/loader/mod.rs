@@ -464,6 +464,8 @@ pub fn decide(
                     signatures: hooks.signatures,
                     // bn-2324: the check state's (it keeps the functions).
                     checks: commands.checks,
+                    // bn-3jf5: and its lead rules.
+                    leads: commands.leads,
                 }));
             }
             (Err(error), _) | (Ok(_), Err(error)) => {
@@ -615,6 +617,23 @@ pub fn check_handler(lua: &Lua, script: &str, id: &str) -> Option<Function> {
         .map(|(_, f)| f.clone())
 }
 
+/// bn-3jf5: the `run` function of lead rule `id` of the running script
+/// `script`.
+///
+/// Check state only; `None` when that script does not run or registered no
+/// such rule, or in another state. As [`check_handler`]: the engine's
+/// registry says which script's rule runs for an id.
+#[must_use]
+pub fn lead_handler(lua: &Lua, script: &str, id: &str) -> Option<Function> {
+    let store = lua.app_data_ref::<Store>()?;
+    let instance = store.current.iter().find(|i| i.id.name == script)?;
+    instance
+        .leads
+        .iter()
+        .find(|(n, _)| n == id)
+        .map(|(_, f)| f.clone())
+}
+
 /// One loaded revision of a script in one state.
 struct Instance {
     id: ScriptId,
@@ -623,6 +642,8 @@ struct Instance {
     commands: Vec<(String, Function)>,
     /// bn-2324: its checks' `run` functions by id (check state only).
     checks: Vec<(String, Function)>,
+    /// bn-3jf5: its lead rules' `run` functions by id (check state only).
+    leads: Vec<(String, Function)>,
     registrations: Registrations,
     /// bn-2nel: its `stop` hooks ran (it is stopped for good).
     stopped: bool,
@@ -841,6 +862,7 @@ fn load_one(
     crate::api::command::begin(lua, name);
     crate::api::challenge::begin(lua, name);
     crate::api::check::begin(lua, name);
+    crate::api::lead::begin(lua, name);
     let ran = lua
         .load(file.text.as_slice())
         .set_name(format!("={name}"))
@@ -857,11 +879,14 @@ fn load_one(
     let signatures = crate::api::challenge::finish(lua);
     // bn-2324: and the checks (`t.check.passive|active`).
     let checks = crate::api::check::finish(lua);
+    // bn-3jf5: and the lead rules (`t.lead`).
+    let leads = crate::api::lead::finish(lua);
     ran.map_err(|e| top_level_error(name, &e))?;
     let mut registrations = hooks.registrations();
     registrations.signatures = signatures;
     registrations.commands = collected.iter().map(|c| c.reg.clone()).collect();
     registrations.checks = checks.iter().map(|c| c.reg.clone()).collect();
+    registrations.leads = leads.iter().map(|c| c.reg.clone()).collect();
     let commands = collected
         .into_iter()
         .filter_map(|c| c.function.map(|f| (c.reg.name, f)))
@@ -870,11 +895,16 @@ fn load_one(
         .into_iter()
         .filter_map(|c| c.function.map(|f| (c.reg.id, f)))
         .collect();
+    let leads = leads
+        .into_iter()
+        .filter_map(|c| c.function.map(|f| (c.reg.id, f)))
+        .collect();
     Ok(Instance {
         id: file.id.clone(),
         hooks,
         commands,
         checks,
+        leads,
         registrations,
         stopped: false,
         _env: env,
