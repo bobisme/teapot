@@ -38,6 +38,7 @@ fn wait(state: &mut State, job: u64, lane: JobLane, k: &HostKey) -> u64 {
             key: k.clone(),
             queued: false,
             probe: None,
+            weight: 1,
         },
     );
     id

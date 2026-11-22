@@ -193,6 +193,15 @@ impl Account {
         self.in_flight
     }
 
+    /// bn-ubh3: requests the budget still has room for (sent and in-flight
+    /// ones counted): a race of N is refused whole when it is below N.
+    #[must_use]
+    pub const fn requests_left(&self) -> u64 {
+        self.budget
+            .max_requests
+            .saturating_sub(self.counters.sent.saturating_add(self.in_flight))
+    }
+
     /// The refused requests listed so far (at most [`REFUSED_LISTED`]).
     #[must_use]
     pub fn refused_listed(&self) -> &[RefusedRequest] {

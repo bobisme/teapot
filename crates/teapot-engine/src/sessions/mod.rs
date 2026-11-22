@@ -700,6 +700,53 @@ impl PreparedSend {
     }
 }
 
+/// bn-ubh3: a send that passed every check of [`SessionSend::prepare`]
+/// except the unit.
+///
+/// Made by [`SessionSend::check_held`]: the race checks all its requests,
+/// reserves all their units at once, then gives each its one
+/// ([`CheckedSend::into_prepared`]).
+#[derive(Debug)]
+pub struct CheckedSend {
+    checked: crate::replay::Checked,
+    applied: Option<Arc<Applied>>,
+    session: Option<String>,
+    options: SendOptions,
+}
+
+impl CheckedSend {
+    /// The session it goes as.
+    #[must_use]
+    pub fn session(&self) -> Option<&str> {
+        self.session.as_deref()
+    }
+
+    /// The send it was checked for.
+    #[must_use]
+    pub const fn send(&self) -> &Send {
+        self.checked.send()
+    }
+
+    /// With its unit and its place in a race's rendezvous, ready for
+    /// [`SessionSend::send_prepared`]. No retry rule applies to it: a race
+    /// request is never sent again (plan 9.3), whatever happens to it.
+    #[must_use]
+    pub fn into_prepared(
+        self,
+        units: crate::allocator::Units,
+        slot: crate::replay::hold::HoldSlot,
+    ) -> PreparedSend {
+        PreparedSend {
+            ready: self.checked.ready(units, Some(slot)),
+            applied: self.applied,
+            session: self.session,
+            options: self.options,
+            csrf: csrf::Before::default(),
+            again: None,
+        }
+    }
+}
+
 /// A request with its session hook ([`SessionSend::attach`]).
 struct Attached {
     send: Send,
@@ -875,6 +922,31 @@ impl<R: Resolve + 'static, D: Dial> SessionSend<R, D> {
         prepared.csrf = before;
         prepared.again = again;
         Ok(prepared)
+    }
+
+    /// bn-ubh3: the checks of [`Self::prepare`] without the unit and
+    /// without the CSRF step (a source fetch would be a request outside the
+    /// race's reserved units): the session applied, the stop, the window,
+    /// the scope and the pass. Nothing is dialled or written and nothing is
+    /// spent.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::prepare`].
+    pub fn check_held(&self, request: SessionRequest) -> Result<CheckedSend, SessionSendError> {
+        let Attached {
+            send,
+            applied,
+            session,
+            options,
+        } = self.attach(request)?;
+        let checked = self.replay.checked(send)?;
+        Ok(CheckedSend {
+            checked,
+            applied,
+            session,
+            options,
+        })
     }
 
     /// [`Self::prepare`] without the CSRF step.

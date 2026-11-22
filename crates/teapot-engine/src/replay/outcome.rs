@@ -38,6 +38,10 @@ use crate::upstream::gate_hook::Admission;
 /// known (module docs).
 pub const OUTCOME_UNKNOWN_TAG: &str = "outcome-unknown";
 
+/// bn-ubh3: the tag on the flow of a raced request that was held and never
+/// completed ([`Outcome::Withheld`]).
+pub const RACE_WITHHELD_TAG: &str = "race-withheld";
+
 /// How one request ended, once bytes were written (module docs).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "outcome", rename_all = "kebab-case")]
@@ -115,6 +119,18 @@ pub struct Hop {
     /// The `Location` of a redirect response, as sent (lossy UTF-8, at most
     /// [`super::send::MAX_LOCATION`] bytes).
     pub location: Option<String>,
+    /// bn-ubh3: the engine's monotonic time when the request's last byte
+    /// was written, for a held (raced) request; `None` otherwise.
+    #[serde(skip)]
+    pub released_at: Option<Duration>,
+    /// bn-ubh3: the race's step when the last byte was written
+    /// ([`super::hold::Rendezvous::step`]).
+    #[serde(skip)]
+    pub released_step: Option<u64>,
+    /// bn-ubh3: the engine's monotonic time of the first response byte
+    /// read; `None` when none came.
+    #[serde(skip)]
+    pub first_byte_at: Option<Duration>,
     /// The request and response, when the send asked for them
     /// ([`super::Send::keep_answer`]); `None` otherwise.
     #[serde(skip)]
@@ -222,6 +238,22 @@ pub enum SendError {
     /// A stop reached the send before its first byte was written.
     #[error("{}", .0.error())]
     Stopped(Box<Interruption>),
+    /// bn-ubh3: the race this request belongs to was aborted while the
+    /// request was held, before its last byte was written. The server
+    /// never saw a complete request, so it did nothing (unlike
+    /// [`Outcome::Unknown`]). When `flow` is set the partial request was
+    /// recorded, tagged [`RACE_WITHHELD_TAG`].
+    #[error(
+        "the race was aborted before this request's last byte was written ({reason}); {written} bytes of an incomplete request were sent, so the server did nothing"
+    )]
+    RaceAborted {
+        /// Why the race ended before its release.
+        reason: String,
+        /// The flow of the partial request; `None` when nothing was written.
+        flow: Option<FlowId>,
+        /// Request bytes written (never the last one).
+        written: u64,
+    },
     /// The gate refused every address the destination resolved to (or the
     /// sandbox did): nothing was dialled, or nothing was written.
     #[error("{message}")]
@@ -350,6 +382,7 @@ impl From<&SendError> for CommandError {
                 interruption.reason.as_str(),
                 error.to_string(),
             ),
+            SendError::RaceAborted { .. } => Self::system("race-aborted", error.to_string()),
             SendError::AddressRefused { code, message } => {
                 Self::refused(code, message.clone()).with_fix("teapot pass show")
             }

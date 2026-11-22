@@ -76,6 +76,7 @@
 //!
 //! Owner: bn-2gv.
 
+pub mod hold;
 pub mod outcome;
 pub mod raw;
 pub mod send;
@@ -414,6 +415,9 @@ pub(crate) struct Leg<'a> {
     pub(crate) session: Option<&'a SessionHook>,
     /// [`Send::resend_if_unknown`] (bn-jo96).
     pub(crate) resend: bool,
+    /// bn-ubh3: the race's place for this request: its last byte is held
+    /// until every request of the race is staged ([`hold`]).
+    pub(crate) hold: Option<&'a hold::HoldSlot>,
 }
 
 /// A send ready to go: its bytes, and the request records. `Debug` shows
@@ -465,6 +469,8 @@ pub struct Ready {
     ticket: Ticket,
     permit: Permit,
     units: Option<Units>,
+    /// bn-ubh3: the race's place for this request ([`hold`]).
+    hold: Option<hold::HoldSlot>,
 }
 
 impl std::fmt::Debug for Ready {
@@ -481,6 +487,53 @@ impl Ready {
     #[must_use]
     pub const fn send(&self) -> &Send {
         &self.send
+    }
+}
+
+/// bn-ubh3: a send that passed every check except the units.
+///
+/// ([`ReplayClient::checked`]): the session applied, the stop and the
+/// window, the scope and the pass. A race checks all its requests first,
+/// then reserves all their units in one draw, then gives each its own.
+pub struct Checked {
+    send: Send,
+    base: Prepared,
+    prepared: Prepared,
+    tags: Vec<String>,
+    ticket: Ticket,
+    permit: Permit,
+}
+
+impl std::fmt::Debug for Checked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Checked")
+            .field("label", &self.send.label)
+            .field("destination", &self.send.destination)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Checked {
+    /// The send it was checked for.
+    #[must_use]
+    pub const fn send(&self) -> &Send {
+        &self.send
+    }
+
+    /// With its one unit (`units` holds at least one) and, for a race, its
+    /// place in the rendezvous ([`hold`]).
+    #[must_use]
+    pub fn ready(self, units: Units, hold: Option<hold::HoldSlot>) -> Ready {
+        Ready {
+            send: self.send,
+            base: self.base,
+            prepared: self.prepared,
+            tags: self.tags,
+            ticket: self.ticket,
+            permit: self.permit,
+            units: Some(units),
+            hold,
+        }
     }
 }
 
@@ -530,6 +583,12 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
         &self.settings
     }
 
+    /// bn-ubh3: the engine's clock (a race times its release on it).
+    #[must_use]
+    pub const fn clock(&self) -> &SharedClock {
+        &self.clock
+    }
+
     /// The window and stop path it sends under: a caller that sends many
     /// requests as one piece of work reads [`Window::generation`] first and
     /// ends when [`Window::stopped_since`] says a stop came (bn-3adi's
@@ -561,32 +620,42 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
     ///
     /// [`SendError`] when a check refused (nothing spent).
     pub async fn ready(&self, cx: &Cx, send: Send) -> Result<Ready, SendError> {
+        let checked = self.checked(send)?;
+        let draw = Draw::one();
+        // bn-1woy: a job's send draws in the job, so an exhausted ceiling
+        // stops that job.
+        let draw = checked.send.job.map_or(draw, |job| draw.in_job(job));
+        let units = self.allocator.reserve(cx, draw).await?;
+        Ok(checked.ready(units, None))
+    }
+
+    /// [`Self::ready`] without its last step (bn-ubh3): completeness, the
+    /// session applied to the first request, the stop and the window, the
+    /// scope and the pass. No unit is reserved; [`Checked::ready`] takes
+    /// one the caller reserved. Nothing is resolved, dialled or written.
+    ///
+    /// # Errors
+    ///
+    /// [`SendError`] when a check refused (nothing spent).
+    pub fn checked(&self, send: Send) -> Result<Checked, SendError> {
         let base = self.prepare(&send)?;
         let (prepared, hop_tags) = self.applied(send.session.as_ref(), &base, &send.destination)?;
         let tags: Vec<String> = send.tags.iter().cloned().chain(hop_tags).collect();
         let provenance = FlowProvenance::originated(send.origin, send.parent);
-        let mut units = None;
-        let (ticket, permit) = {
-            let leg = Leg {
-                prepared: &prepared,
-                destination: &send.destination,
-                provenance: &provenance,
-                tags: &tags,
-                keep: send.keep_answer,
-                job: send.job,
-                session: send.session.as_ref(),
-                resend: send.resend_if_unknown,
-            };
-            self.admit(cx, &send, &leg, &mut units, 1).await?
+        let work = Work::new(send.kind, send.label.clone());
+        let work = match send.job {
+            Some(job) => work.in_job(job),
+            None => work,
         };
-        Ok(Ready {
+        let ticket = self.window.admit(work, self.settings.time.needed())?;
+        let permit = self.permit(&prepared, &send.destination, &provenance)?;
+        Ok(Checked {
             send,
             base,
             prepared,
             tags,
             ticket,
             permit,
-            units,
         })
     }
 
@@ -606,6 +675,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             ticket,
             permit,
             mut units,
+            hold,
         } = ready;
         let provenance = FlowProvenance::originated(send.origin, send.parent);
         let leg = Leg {
@@ -617,9 +687,18 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             job: send.job,
             session: send.session.as_ref(),
             resend: send.resend_if_unknown,
+            hold: hold.as_ref(),
         };
         let hop = Box::pin(self.exchange(cx, &leg, &ticket, &mut units, &permit)).await?;
         drop(ticket);
+        if hold.is_some() {
+            // bn-ubh3: a raced request is never followed: every request of
+            // a race is one of the N, and a redirect hop would be one more.
+            return Ok(Replayed {
+                hops: vec![hop],
+                follow_refused: None,
+            });
+        }
         Ok(self.follow(cx, &send, &base, hop).await)
     }
 
@@ -838,6 +917,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
             job: send.job,
             session: send.session.as_ref(),
             resend: send.resend_if_unknown,
+            hold: None,
         };
         let hop = self.leg(cx, send, &first, units, reserve).await?;
         Ok(self.follow(cx, send, prepared, hop).await)
@@ -881,6 +961,7 @@ impl<R: Resolve + 'static, D: Dial> ReplayClient<R, D> {
                 job: send.job,
                 session: send.session.as_ref(),
                 resend: send.resend_if_unknown,
+                hold: None,
             };
             let hop = self.leg(cx, send, &leg, &mut None, 1).await;
             match hop {

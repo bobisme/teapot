@@ -313,6 +313,19 @@ impl Units {
         self.meter.is_some()
     }
 
+    /// bn-ubh3: takes `n` of the units still to use into a reservation of
+    /// their own (a race reserves all its units at once, then hands one to
+    /// each request). Takes what is left when fewer than `n` remain. The
+    /// pieces go back to the allocator separately when dropped.
+    pub fn split(&mut self, n: u64) -> Self {
+        let n = n.min(self.left);
+        self.left -= n;
+        Self {
+            left: n,
+            meter: self.meter.clone(),
+        }
+    }
+
     /// Uses one unit.
     ///
     /// # Errors

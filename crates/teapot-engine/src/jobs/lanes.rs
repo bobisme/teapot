@@ -96,6 +96,18 @@
 //! [`TimingLane::relayed_seen`] gives the count, so a timing confirmation
 //! that saw relayed traffic during its probes can say so and repeat once.
 //!
+//! # A race takes the host the same way (bn-ubh3)
+//!
+//! A race needs the opposite shape of a probe: N requests released
+//! together. It takes the same exclusive hold ([`JobRef::timing_lane`]), so
+//! nothing else interleaves, and then admits all N as ONE group
+//! ([`TimingLane::admit_group`]): the job's request budget (room for N or
+//! refused whole), one turn at the host's rate, and N slots of the total
+//! `max-concurrency` cap at once. The host's own `concurrency` does not
+//! apply to the group (the hold is what keeps everyone else away). Relayed
+//! traffic is never held, exactly as for a timing lane
+//! ([`TimingLane::relayed_seen`]); a race reports it.
+//!
 //! # Not here
 //!
 //! This is not the pass's limits nor the allocator: a request still needs
@@ -351,6 +363,9 @@ struct Waiter {
     queued: bool,
     /// bn-2umc: a probe of this hold (the only requests a held host takes).
     probe: Option<u64>,
+    /// bn-ubh3: the slots the turn takes at once: 1, or a race's N on its
+    /// own held host ([`TimingLane::admit_group`]).
+    weight: u32,
 }
 
 /// bn-2umc: one exclusive hold of a host, asked for or granted.
@@ -414,6 +429,36 @@ pub enum ProbeError {
     Lapsed(#[from] LaneLapsed),
 }
 
+/// bn-ubh3: a race's group of admissions did not come ([`TimingLane::admit_group`]).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GroupError {
+    /// The job is over, its host is stopped, or the lane ended
+    /// ([`ProbeError`]).
+    #[error(transparent)]
+    Probe(#[from] ProbeError),
+    /// The job's request budget has fewer than the group needs; the job
+    /// goes on.
+    #[error(
+        "the job's request budget has room for {left} more requests and the race needs {wanted}"
+    )]
+    Budget {
+        /// What the group needs.
+        wanted: u64,
+        /// What the budget has left.
+        left: u64,
+    },
+    /// More requests at once than `[jobs] max-concurrency` allows.
+    #[error(
+        "{wanted} requests at once are more than [jobs] max-concurrency allows ({most}); nothing was sent"
+    )]
+    Concurrency {
+        /// What the group needs.
+        wanted: u32,
+        /// `[jobs] max-concurrency`.
+        most: u32,
+    },
+}
+
 /// What a granted turn changed, so an unused one can be given back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Grant {
@@ -421,6 +466,8 @@ struct Grant {
     host_set: Duration,
     job_prev: Duration,
     job_set: Duration,
+    /// bn-ubh3: the slots it holds ([`Waiter::weight`]).
+    weight: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -713,12 +760,13 @@ impl State {
         let Some(waiter) = self.waiters.get(&id) else {
             return Step::Wait(None);
         };
-        let (job, lane, key, queued, probe) = (
+        let (job, lane, key, queued, probe, weight) = (
             waiter.job,
             waiter.lane,
             waiter.key.clone(),
             waiter.queued,
             waiter.probe,
+            waiter.weight,
         );
         // bn-2umc: a lane ends by its time on the next look at its host.
         self.tidy(&key, now);
@@ -742,7 +790,8 @@ impl State {
         if let Err(wait) = self.readiness(id, &key, job, lane, probe, limits, now) {
             return Step::Wait(wait);
         }
-        if self.in_flight >= limits.max_concurrency {
+        // bn-ubh3: a group needs all its slots at once.
+        if self.in_flight.saturating_add(weight) > limits.max_concurrency {
             return Step::Wait(None);
         }
         // A free slot in all goes to the earliest waiter, any host, that
@@ -758,16 +807,16 @@ impl State {
         }
         // Granted.
         self.waiters.remove(&id);
-        self.in_flight += 1;
+        self.in_flight += weight;
         let Some(host) = self.hosts.get_mut(&key) else {
             return Step::Wait(None);
         };
         host.queue.retain(|w| *w != id);
-        host.in_flight += 1;
+        host.in_flight += weight;
         let host_prev = host.next;
         host.next = now + period(limits.rate);
         let pj = host.jobs.entry(job).or_default();
-        pj.in_flight += 1;
+        pj.in_flight += weight;
         let job_prev = pj.next;
         pj.next = now + period(lane.rate);
         Step::Granted(Grant {
@@ -775,21 +824,22 @@ impl State {
             host_set: host.next,
             job_prev,
             job_set: pj.next,
+            weight,
         })
     }
 
     fn release(&mut self, key: &HostKey, job: JobId, grant: Grant, used: bool, now: Duration) {
-        self.in_flight = self.in_flight.saturating_sub(1);
+        self.in_flight = self.in_flight.saturating_sub(grant.weight);
         let Some(host) = self.hosts.get_mut(key) else {
             return;
         };
-        host.in_flight = host.in_flight.saturating_sub(1);
+        host.in_flight = host.in_flight.saturating_sub(grant.weight);
         // An unused turn is given back when nothing was granted since.
         if !used && host.next == grant.host_set {
             host.next = grant.host_prev;
         }
         if let Some(pj) = host.jobs.get_mut(&job) {
-            pj.in_flight = pj.in_flight.saturating_sub(1);
+            pj.in_flight = pj.in_flight.saturating_sub(grant.weight);
             if !used && pj.next == grant.job_set {
                 pj.next = grant.job_prev;
             }
@@ -903,7 +953,7 @@ impl Lanes {
         job: JobId,
         lane: JobLane,
     ) -> Option<LaneSlot> {
-        match self.acquire_as(cx, key, job, lane, None).await {
+        match self.acquire_as(cx, key, job, lane, None, 1).await {
             Turn::Slot(slot) => Some(slot),
             Turn::Cancelled | Turn::Lapsed(_) => None,
         }
@@ -919,6 +969,7 @@ impl Lanes {
         job: JobId,
         lane: JobLane,
         probe: Option<u64>,
+        weight: u32,
     ) -> Turn {
         let id = {
             let mut state = self.state();
@@ -932,6 +983,7 @@ impl Lanes {
                     key: key.clone(),
                     queued: false,
                     probe,
+                    weight: weight.max(1),
                 },
             );
             id
@@ -1329,6 +1381,15 @@ impl JobRef {
     }
 }
 
+impl JobRef {
+    /// bn-ubh3: the most requests a group may take at once
+    /// ([`TimingLane::admit_group`]): `[jobs] max-concurrency`.
+    #[must_use]
+    pub fn max_group(&self) -> u32 {
+        self.jobs.inner.lanes.limits().max_concurrency
+    }
+}
+
 impl TimingLane {
     /// Admits one probe: what [`JobRef::admit`] checks (the job, its
     /// budgets, the stop, the window), then the lane's one probe turn: it
@@ -1348,6 +1409,95 @@ impl TimingLane {
         self.job
             .admit_as(cx, label.into(), &self.target, Some(self.hold.id))
             .await
+    }
+
+    /// bn-ubh3: admits `n` requests at once on the held host, for a race
+    /// (plan 9.9: every request is admitted before the first byte of any is
+    /// written). All or none:
+    ///
+    /// - the job's request budget must have room for `n` (else
+    ///   [`GroupError::Budget`], and the job goes on), and each of the `n`
+    ///   goes through the job's checks (not ended, the stop, the window,
+    ///   the time budget) as [`JobRef::admit`] does;
+    /// - then ONE turn of the host for the whole group, taken when nothing
+    ///   else is in flight to it and at the host's rate (one turn, not
+    ///   `n`: the group is one burst by design), and `n` slots of the
+    ///   total concurrency cap at once (`n` must be at most `[jobs]
+    ///   max-concurrency`, else [`GroupError::Concurrency`]). The host's
+    ///   own `concurrency` does not apply: the exclusive hold is what
+    ///   keeps every other request away, and the point of a race is `n` at
+    ///   once.
+    ///
+    /// Settle each [`Admission`] as any (`sent` once its request was
+    /// written, or drop it: nothing is counted); the [`LaneSlot`] frees the
+    /// host's slots when it is dropped or [`LaneSlot::sent`].
+    ///
+    /// # Errors
+    ///
+    /// [`GroupError`]; nothing was admitted, nothing may be sent.
+    pub async fn admit_group(
+        &self,
+        cx: &Cx,
+        label: impl Into<String>,
+        n: u32,
+    ) -> Result<(Vec<Admission>, LaneSlot), GroupError> {
+        let label = label.into();
+        let n = n.max(1);
+        if let Some(lapsed) = self.hold.lapsed() {
+            return Err(ProbeError::from(lapsed).into());
+        }
+        let most = self.job.jobs.inner.lanes.limits().max_concurrency;
+        if n > most {
+            return Err(GroupError::Concurrency { wanted: n, most });
+        }
+        let key = self.hold.key.clone();
+        self.job.host_check(&key).map_err(ProbeError::from)?;
+        let left = self.job.shared.account().requests_left();
+        if left < u64::from(n) {
+            return Err(GroupError::Budget {
+                wanted: u64::from(n),
+                left,
+            });
+        }
+        let mut admissions = Vec::with_capacity(n as usize);
+        for i in 1..=n {
+            let admission = self
+                .job
+                .admit_now(format!("{label} ({i} of {n})"))
+                .map_err(|e| ProbeError::from(AdmitError::from(e)))?;
+            admissions.push(admission);
+        }
+        let job = &self.job;
+        let turn = job.jobs.inner.lanes.acquire_as(
+            cx,
+            key,
+            job.shared.id,
+            job.shared.lane,
+            Some(self.hold.id),
+            n,
+        );
+        let ticket = admissions.first().map(Admission::ticket);
+        let turn = match ticket {
+            Some(ticket) => ticket.cut(cx, turn).await,
+            None => Ok(turn.await),
+        };
+        match turn {
+            Ok(Turn::Slot(slot)) => Ok((admissions, slot)),
+            Ok(Turn::Lapsed(lapsed)) => {
+                drop(admissions);
+                Err(ProbeError::from(lapsed).into())
+            }
+            Ok(Turn::Cancelled) => {
+                drop(admissions);
+                Err(ProbeError::from(AdmitError::from(job.ended())).into())
+            }
+            Err(interruption) => {
+                let (state, reason) = super::end_of_stop(interruption.reason);
+                job.shared.end_with(state, reason, &interruption.message);
+                drop(admissions);
+                Err(ProbeError::from(AdmitError::from(job.ended())).into())
+            }
+        }
     }
 
     /// The host held.
