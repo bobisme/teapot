@@ -42,7 +42,8 @@ pub enum View {
     Sessions,
     // M5 (notes/m5-layout.md): one variant per bone, under its own slot.
     // bn-3u30: Findings (key 5).
-
+    /// The findings by severity, with a detail pane.
+    Findings,
     // bn-26xc: Leads (key 6).
 
     // bn-20dy: Jobs (key 7).
@@ -63,7 +64,7 @@ impl View {
         Self::Sessions,
         // M5 (notes/m5-layout.md): Findings 5, Leads 6, Jobs 7.
         // bn-3u30: Findings.
-
+        Self::Findings,
         // bn-26xc: Leads.
 
         // bn-20dy: Jobs.
@@ -82,7 +83,7 @@ impl View {
             Self::Sessions => "Sessions",
             // M5 (notes/m5-layout.md): one arm per bone, under its own slot.
             // bn-3u30: Findings.
-
+            Self::Findings => "Findings",
             // bn-26xc: Leads.
 
             // bn-20dy: Jobs.
@@ -102,7 +103,7 @@ impl View {
             Self::Sessions => actions::SESSIONS,
             // M5 (notes/m5-layout.md): one arm per bone, under its own slot.
             // bn-3u30: actions::FINDINGS.
-
+            Self::Findings => actions::FINDINGS,
             // bn-26xc: actions::LEADS.
 
             // bn-20dy: actions::JOBS.

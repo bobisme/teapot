@@ -1,5 +1,5 @@
  teapot  proxy offline  intercept -
- Flows │ Scripts │ Sitemap │ Sessions
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings
              # Method  Host              Path                         St    Size Type      Time│ Request   Response   Timing   Notes
                                                                                                │No flow selected
                                                                                                │

@@ -323,13 +323,22 @@ fn the_tab_bar_reads_in_the_order_of_the_view_keys() {
     // were 1 Flows, 2 Scripts, 3 Sitemap, 4 Sessions.
     let mut sim =
         Simulator::new(App::new(LogBuffer::default()).with_keymap(Keymap::defaults(ACTIONS)));
+    // Every view that has a tab, in `ALL`'s order (the M5 views add theirs).
+    let bar = format!(
+        " {}",
+        teapot_tui::views::View::ALL
+            .iter()
+            .map(|v| v.title())
+            .collect::<Vec<_>>()
+            .join(" │ ")
+    );
     for (screen, w) in [(small(&mut sim), SMALL.0), (large(&mut sim), LARGE.0)] {
-        assert_eq!(
-            screen.row(1).trim_end(),
-            " Flows │ Scripts │ Sitemap │ Sessions",
-            "at {w} columns"
-        );
+        assert_eq!(screen.row(1).trim_end(), bar, "at {w} columns");
     }
+    assert!(
+        bar.starts_with(" Flows │ Scripts │ Sitemap │ Sessions"),
+        "{bar}"
+    );
     for (i, view) in teapot_tui::views::View::ALL.iter().enumerate() {
         let key = char::from_digit(u32::try_from(i + 1).expect("few views"), 10).expect("a digit");
         sim.key(Key::char(key));

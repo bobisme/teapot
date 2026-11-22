@@ -1,5 +1,5 @@
  teapot  proxy offline  intercept -
- Flows │ Scripts │ Sitemap │ Sessions
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings
  name               source   state       hooks  cmds   last error
  orders             user     running     1      1
  probe              project  untrusted   0      0
@@ -45,4 +45,4 @@
 
 
 
- q quit  Ctrl+c quit  Ctrl+x stop  ↑↓ move  r reload  t trust  1 flows  3 sitemap  4 sessions  : command  Ctrl+p palette  ? help  L log  i intercept  B jobs
+ q quit  Ctrl+c quit  Ctrl+x stop  ↑↓ move  r reload  t trust  1 flows  3 sitemap  4 sessions  5 findings  : command  Ctrl+p palette  ? help  L log  i intercept

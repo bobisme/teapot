@@ -1,5 +1,5 @@
  teapot shop  proxy :8080  intercept -  session: alice
- Flows │ Scripts │ Sitemap │ Sessions
+ Flows │ Scripts │ Sitemap │ Sessions │ Findings
   Sessions   Matrix   Macros   Tab: next panel
   Name                     State                                    Sends            Login macro              Logged-out rule
 * alice                    active                                   1 origin         login-alice              status:401

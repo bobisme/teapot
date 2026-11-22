@@ -106,6 +106,8 @@ pub const SITEMAP: &str = "sitemap";
 pub const SESSIONS: &str = "sessions";
 // M5 (notes/m5-layout.md): each view bone adds its context under its slot.
 // bn-3u30: the Findings view (`FINDINGS`).
+/// The Findings view (bn-3u30).
+pub const FINDINGS: &str = "findings";
 
 // bn-26xc: the Leads view (`LEADS`).
 
@@ -921,7 +923,129 @@ pub const ACTIONS: &[ActionDef] = &[
     // M5 (notes/m5-layout.md): each bone adds its lines directly under its own
     // slot. The view keys: 5 Findings, 6 Leads, 7 Jobs.
     // bn-3u30: Findings view (show it, move, dismiss, export, repro --verify).
-
+    ActionDef::ui(crate::views::findings::SHOW, crate::views::findings::show)
+        .keys(&[
+            (FLOWS, "5"),
+            (SCRIPTS, "5"),
+            (SITEMAP, "5"),
+            (SESSIONS, "5"),
+        ])
+        .hint("findings")
+        .help("Show the Findings view (findings by severity, with the detail of one)"),
+    ActionDef::ui("findings-view.to-flows", crate::views::findings::show_flows)
+        .keys(&[(FINDINGS, "1")])
+        .hint("flows")
+        .help("Show the Flows view"),
+    ActionDef::ui(
+        "findings-view.to-scripts",
+        crate::views::findings::show_scripts,
+    )
+    .keys(&[(FINDINGS, "2")])
+    .hint("scripts")
+    .help("Show the Scripts view"),
+    ActionDef::ui(
+        "findings-view.to-sitemap",
+        crate::views::findings::show_sitemap,
+    )
+    .keys(&[(FINDINGS, "3")])
+    .hint("sitemap")
+    .help("Show the Sitemap view"),
+    ActionDef::ui(
+        "findings-view.to-sessions",
+        crate::views::findings::show_sessions,
+    )
+    .keys(&[(FINDINGS, "4")])
+    .hint("sessions")
+    .help("Show the Sessions view"),
+    ActionDef::ui("findings-view.down", crate::views::findings::down)
+        .keys(&[(FINDINGS, "j"), (FINDINGS, "Down")])
+        .hint("down")
+        .help("Select the next finding (in the detail pane: the next flow)")
+        .group(crate::views::findings::MOVE),
+    ActionDef::ui("findings-view.up", crate::views::findings::up)
+        .keys(&[(FINDINGS, "k"), (FINDINGS, "Up")])
+        .hint("up")
+        .help("Select the previous finding (in the detail pane: the previous flow)")
+        .group(crate::views::findings::MOVE),
+    ActionDef::ui("findings-view.page-down", crate::views::findings::page_down)
+        .keys(&[(FINDINGS, "PageDown")])
+        .hint("page")
+        .help("Move a page down (in the detail pane: scroll)")
+        .group(crate::views::findings::MOVE),
+    ActionDef::ui("findings-view.page-up", crate::views::findings::page_up)
+        .keys(&[(FINDINGS, "PageUp")])
+        .hint("page")
+        .help("Move a page up (in the detail pane: scroll)")
+        .group(crate::views::findings::MOVE),
+    ActionDef::ui("findings-view.first", crate::views::findings::first)
+        .keys(&[(FINDINGS, "Home"), (FINDINGS, "g g")])
+        .hint("first")
+        .help("Select the first finding")
+        .group(crate::views::findings::MOVE),
+    ActionDef::ui("findings-view.last", crate::views::findings::last)
+        .keys(&[(FINDINGS, "End"), (FINDINGS, "G")])
+        .hint("last")
+        .help("Select the last finding held (more are read as you move down)")
+        .group(crate::views::findings::MOVE),
+    ActionDef::ui("findings-view.focus", crate::views::findings::switch_focus)
+        .keys(&[(FINDINGS, "Tab"), (FINDINGS, "BackTab")])
+        .hint("pane")
+        .help("Move the keys between the findings and the detail pane"),
+    ActionDef::ui("findings-view.enter", crate::views::findings::enter)
+        .keys(&[(FINDINGS, "Enter")])
+        .hint("open")
+        .help(
+            "In the list: go to the detail pane. On an evidence or reproduction flow in the \
+             detail pane: show it in Flows",
+        ),
+    ActionDef::ui("findings-view.dismiss", crate::views::findings::dismiss)
+        .keys(&[(FINDINGS, "d")])
+        .hint("dismiss")
+        .help("Dismiss the selected finding with a reason (findings dismiss; reversible)"),
+    ActionDef::ui("findings-view.verify", crate::views::findings::verify)
+        .keys(&[(FINDINGS, "v")])
+        .hint("verify")
+        .help(
+            "Send the selected finding's reproduction once and say whether it still happens \
+             (findings repro --verify; a request that is not GET or HEAD asks first)",
+        ),
+    ActionDef::ui("findings-view.export", crate::views::findings::export)
+        .keys(&[(FINDINGS, "x")])
+        .hint("export")
+        .help("Export the findings: opens the command line with `findings export` typed"),
+    ActionDef::ui("findings-view.state", crate::views::findings::cycle_state)
+        .keys(&[(FINDINGS, "s")])
+        .hint("state")
+        .help("Show open findings, dismissed ones, or every state"),
+    ActionDef::ui(
+        "findings-view.grouped",
+        crate::views::findings::toggle_grouped,
+    )
+    .keys(&[(FINDINGS, "u")])
+    .hint("group")
+    .help("One row per finding, or duplicates grouped again"),
+    ActionDef::ui("findings-view.reread", crate::views::findings::reread)
+        .keys(&[(FINDINGS, "Ctrl+r")])
+        .hint("reread")
+        .help("Read the findings again"),
+    ActionDef::ui(
+        crate::views::findings::ARRIVED,
+        crate::views::findings::arrived,
+    )
+    .hint("findings")
+    .help("Take in what a Findings view worker read or ran"),
+    ActionDef::ui(
+        crate::views::findings::DISMISS_CHOSEN,
+        crate::views::findings::dismiss_chosen,
+    )
+    .hint("dismiss")
+    .help("Dismiss the finding with the reason the prompt took"),
+    ActionDef::ui(
+        crate::views::findings::VERIFY_CONFIRMED,
+        crate::views::findings::verify_confirmed,
+    )
+    .hint("verify")
+    .help("Send the verification the dialog asked about"),
     // bn-26xc: Leads view (show it, move, Enter to the `:` line, dismiss).
 
     // bn-20dy: Jobs view (show it, move, stop; the header's `jobs: N` opens
