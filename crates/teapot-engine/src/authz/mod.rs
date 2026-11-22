@@ -6,4 +6,1056 @@
 //! `SessionSend`, classify each with `teapot_core::authz`, store
 //! `authz_results`. GET and HEAD only unless `--methods all --yes`.
 //!
+//! # Three parts
+//!
+//! - [`select`] reads the store (the filter, newest first, bounded by
+//!   `MAX_SCANNED`), keeps one [`Target`] per endpoint shape (the key
+//!   `teapot_core::shape` gives, the one the site map stores) and builds
+//!   each request exactly as `flows replay` does with no edit
+//!   (`commands::flows_replay::build`). Flows this command sent itself
+//!   (tag `authz-compare`) are never selected.
+//! - [`compare_flow`] is the comparison of ONE flow (lead, bn-22b: M5 runs
+//!   it inside a scan with the scan's job): the reference sent twice, then
+//!   each candidate session once, every send admitted by the job first
+//!   ([`JobRef::admit`]) and sent through the session sender, every answer
+//!   classified with [`teapot_core::authz::classify`].
+//! - [`run`] is the job loop: every target in turn, each flow's rows stored
+//!   as soon as the flow is done ([`StoreSink`]), so a stop keeps what was
+//!   done.
+//!
+//! # One send
+//!
+//! The request is the selected flow's request with every credential header
+//! a session could have put there removed (`Cookie`, `Authorization` and
+//! every session's extra header names: `Sessions::anon_strips`, the list
+//! `anon` uses), then handed to the session sender with the session: the
+//! sender applies that session's own cookies, headers and CSRF tokens per
+//! hop, under its origins (`crate::sessions`). So a candidate never carries
+//! the reference's credentials, and the references carry their session's
+//! current ones, not the recorded ones. A CSRF token the recorded request
+//! carried is replaced by the sending session's own by CSRF tracking when
+//! the session has one; a GET the testbed protects with a CSRF token does
+//! not exist, so that path is tested by `sessions::csrf`'s own tests, not
+//! here.
+//!
+//! Before a candidate is sent: a paused session is `skipped`
+//! (`session-paused`), and a session whose origins do not cover the flow's
+//! destination is `skipped` (`session-origin`); nothing goes out for
+//! either. A session paused while the run goes is refused by the sender
+//! and is `skipped` the same way. A send the gate refuses is `blocked` with
+//! the refusal's reason and costs no unit (the admission is settled
+//! `refused`). An answer the pipeline classed as a challenge (`Hop::blocked`,
+//! bn-175c) is `blocked` (`challenge`); it is never read again for that.
+//!
+//! # References
+//!
+//! Both reference answers must be 2xx (so of one status class); otherwise
+//! every cell of the flow is `skipped` with `reference-not-ok` and no
+//! candidate is sent (it saves units and avoids classes that mean nothing).
+//! A challenged reference makes every cell `blocked`
+//! (`reference-challenge`); a refused one, `blocked` with the refusal's
+//! reason.
+//!
+//! # Bounds
+//!
+//! Each answer's body is decoded with the core decoder (at most
+//! [`MAX_COMPARE_BODY`] bytes out) and handed to the classifier, which reads
+//! at most that much and counts its work. Only the status, the length and
+//! codes leave this module: no response text, no header value.
+//!
 //! Owner: bn-yur1 (M4, notes/m4-layout.md).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use asupersync::Cx;
+use teapot_api::commands::authz_compare::{MAX_FLOWS, MAX_SCANNED, Methods, TAG, reasons};
+use teapot_api::commands::flows_replay::FlowsReplayArgs;
+use teapot_api::registry::CommandError;
+use teapot_core::authz::{Class, Context, MAX_COMPARE_BODY, Reply, classify};
+use teapot_core::challenge::Matcher;
+use teapot_core::decode::{Limits as DecodeLimits, decode_body};
+use teapot_core::filter::Filter;
+use teapot_core::flow::{Destination, FlowId, Headers, Origin};
+use teapot_core::session::{SessionRef, SessionState};
+use teapot_core::shape::{self, Input};
+use teapot_store::authz::{InsertError, NewResult};
+use teapot_store::budget::CaptureHandle;
+use teapot_store::query::{BodyRead, FlowReader, ListOptions, Order, QueryError, SortKey};
+use teapot_store::record::MessageKind;
+
+use crate::challenge::Blocked;
+use crate::clock::SharedClock;
+use crate::jobs::{AdmitError, JobEnded, JobRef, RequestTarget};
+use crate::replay::{Message, Outcome, Send};
+use crate::sessions::{SendOptions, SessionRequest, SessionSend, SessionSendError};
+use crate::stop::WorkKind;
+use crate::upstream::dial::Dial;
+use crate::upstream::resolve::Resolve;
+
+/// The longest a path is shown (characters).
+const PATH_SHOWN: usize = 200;
+
+/// Most request-body bytes read to decide a flow's shape.
+const SHAPE_BODY: usize = 1024 * 1024;
+
+/// How often a write waits for the job's row (written by its own thread),
+/// and how long each wait is.
+const ROW_TRIES: u32 = 100;
+const ROW_WAIT: Duration = Duration::from_millis(20);
+
+/// One flow to compare.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    /// The selected flow.
+    pub flow: FlowId,
+    /// Its endpoint shape key.
+    pub shape_key: String,
+    /// Its method.
+    pub method: String,
+    /// Its path and query, escaped and clipped.
+    pub path: String,
+    /// The session the references go as; `None`: skipped
+    /// (`no-reference-session`).
+    pub reference: Option<SessionRef>,
+    /// The request to send and where; `None`: skipped (`unsendable`).
+    pub request: Option<(Message, Destination)>,
+}
+
+impl Target {
+    /// Requests [`compare_flow`] sends for it with `candidates`: 2 for the
+    /// references plus one per candidate other than the reference; 0 when
+    /// it is skipped.
+    #[must_use]
+    pub fn units(&self, candidates: &[SessionRef]) -> u64 {
+        match (&self.reference, &self.request) {
+            (Some(reference), Some(_)) => {
+                2 + candidates.iter().filter(|c| *c != reference).count() as u64
+            }
+            _ => 0,
+        }
+    }
+}
+
+/// What [`select`] found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Selection {
+    /// The flows to compare, newest first.
+    pub targets: Vec<Target>,
+    /// Flows the filter matched (of those read).
+    pub matched: u64,
+    /// Representatives past [`MAX_FLOWS`].
+    pub not_taken: u64,
+    /// Flows (one per shape) skipped for a state-changing method.
+    pub skipped_state_changing: u64,
+    /// State-changing representatives taken (`--methods all`).
+    pub state_changing: u64,
+}
+
+/// How to select.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectOptions<'a> {
+    /// The filter text (already checked by the caller).
+    pub filter: &'a str,
+    /// `get` or `all`.
+    pub methods: Methods,
+    /// Every flow, not one per shape.
+    pub all: bool,
+    /// `--reference`.
+    pub reference: Option<&'a SessionRef>,
+}
+
+/// True for a method `--methods get` sends.
+#[must_use]
+pub const fn is_safe_method(method: &str) -> bool {
+    method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD")
+}
+
+/// Text from a flow, clipped. It stays as sent (JSON carries it intact);
+/// the text formatter escapes it for a terminal.
+fn shown(text: &str, max: usize) -> String {
+    let mut out: String = text.chars().take(max).collect();
+    if out.len() < text.len() {
+        out.push_str("...");
+    }
+    out
+}
+
+/// Selects the targets (module docs).
+///
+/// # Errors
+///
+/// A filter that does not parse (the caller checked it first) or a store
+/// read error, as text for the caller's error.
+pub fn select(
+    reader: &FlowReader,
+    sessions: &crate::sessions::Sessions,
+    options: &SelectOptions<'_>,
+) -> Result<Selection, String> {
+    let source = if options.filter.trim().is_empty() {
+        format!("not tag:{TAG}")
+    } else {
+        format!("({}) and not tag:{TAG}", options.filter)
+    };
+    let filter = Filter::parse(&source).map_err(|e| e.to_string())?;
+    let mut out = Selection::default();
+    // One per shape: the newest flow of the shape with a reference, else
+    // the newest flow of the shape (it is reported skipped).
+    let mut by_shape: BTreeMap<String, usize> = BTreeMap::new();
+    let mut changing_shapes: BTreeSet<String> = BTreeSet::new();
+    let mut after = None;
+    let mut scanned = 0_usize;
+    while scanned < MAX_SCANNED {
+        let opts = ListOptions {
+            sort: SortKey::Id,
+            order: Order::NewestFirst,
+            after,
+            limit: (MAX_SCANNED - scanned).min(1_000),
+            scan: teapot_store::query::ScanLimits::default(),
+        };
+        let page = reader
+            .list(&filter, &opts)
+            .map_err(|e: QueryError| e.to_string())?;
+        if page.flows.is_empty() {
+            break;
+        }
+        for summary in &page.flows {
+            scanned += 1;
+            out.matched += 1;
+            consider(
+                reader,
+                sessions,
+                options,
+                summary.id,
+                &mut out,
+                &mut by_shape,
+                &mut changing_shapes,
+            )?;
+        }
+        match page.next {
+            Some(next) => after = Some(next),
+            None => break,
+        }
+    }
+    out.skipped_state_changing = changing_shapes.len() as u64;
+    Ok(out)
+}
+
+/// The reference a flow gets: `--reference`, else its own session when it
+/// is a session that exists (`anon` is no owner).
+fn reference_of(
+    sessions: &crate::sessions::Sessions,
+    given: Option<&SessionRef>,
+    recorded: Option<&str>,
+) -> Option<SessionRef> {
+    if let Some(r) = given {
+        return Some(r.clone());
+    }
+    match SessionRef::parse(recorded?).ok()? {
+        SessionRef::Anon => None,
+        SessionRef::Named(name) => sessions
+            .with(&name, |_| ())
+            .map(|()| SessionRef::Named(name)),
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the selection's running state, passed down from one loop"
+)]
+fn consider(
+    reader: &FlowReader,
+    sessions: &crate::sessions::Sessions,
+    options: &SelectOptions<'_>,
+    id: FlowId,
+    out: &mut Selection,
+    by_shape: &mut BTreeMap<String, usize>,
+    changing_shapes: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    let Some(flow) = reader.get(id).map_err(|e| e.to_string())? else {
+        return Ok(());
+    };
+    let (Some(destination), Some(line)) = (flow.destination.as_ref(), flow.request.line.as_ref())
+    else {
+        return Ok(());
+    };
+    let method = String::from_utf8_lossy(line.method.as_bytes()).into_owned();
+    let body = if flow.request.body.is_some() {
+        reader
+            .read_body(
+                id,
+                MessageKind::Request,
+                BodyRead {
+                    decode: true,
+                    max_bytes: SHAPE_BODY,
+                },
+            )
+            .map_err(|e| e.to_string())?
+            .map_or_else(Vec::new, |b| b.bytes)
+    } else {
+        Vec::new()
+    };
+    let Some(input) = Input::from_request(destination, &flow.request, &body) else {
+        return Ok(());
+    };
+    let key = shape::analyze(&input).shape.key().as_str().to_owned();
+    if !is_safe_method(&method) && options.methods == Methods::Get {
+        changing_shapes.insert(key);
+        return Ok(());
+    }
+    let reference = reference_of(
+        sessions,
+        options.reference,
+        flow.annotations.session.as_deref(),
+    );
+    let existing = if options.all {
+        None
+    } else {
+        by_shape.get(&key).copied()
+    };
+    if let Some(at) = existing {
+        // A newer flow of the shape is taken; it is replaced only when it
+        // has no reference and this one does.
+        if out.targets[at].reference.is_some() || reference.is_none() {
+            return Ok(());
+        }
+    } else if out.targets.len() >= MAX_FLOWS {
+        out.not_taken += 1;
+        return Ok(());
+    }
+    let built = crate::commands::flows_replay::build(
+        reader,
+        id,
+        &flow,
+        &FlowsReplayArgs {
+            flow: Some(id.0.to_string()),
+            ..FlowsReplayArgs::default()
+        },
+    )
+    .ok()
+    .and_then(|b| match b.message {
+        Message::Request { .. } => Some((b.message, b.destination)),
+        Message::Raw(_) => None,
+    });
+    let target = Target {
+        flow: id,
+        shape_key: key.clone(),
+        method: shown(&method, 32),
+        path: shown(&String::from_utf8_lossy(line.target.as_bytes()), PATH_SHOWN),
+        reference,
+        request: built,
+    };
+    if let Some(at) = existing {
+        if !is_safe_method(&out.targets[at].method) {
+            out.state_changing = out.state_changing.saturating_sub(1);
+        }
+        out.targets[at] = target;
+    } else {
+        by_shape.insert(key, out.targets.len());
+        out.targets.push(target);
+    }
+    if !is_safe_method(&method) {
+        out.state_changing += 1;
+    }
+    Ok(())
+}
+
+/// What [`compare_flow`] needs besides the job.
+#[derive(Debug)]
+pub struct CompareEnv<'a, R, D: Dial> {
+    /// The session sender (`ctx.sessions`).
+    pub sender: &'a SessionSend<R, D>,
+    /// The challenge signatures in force (`ctx.challenges.matcher()`).
+    pub matcher: Arc<Matcher>,
+    /// `[authz] same-similarity`.
+    pub same_similarity: f64,
+}
+
+/// One answer, as far as the comparison needs it.
+#[derive(Debug, Clone)]
+struct Answer {
+    flow: Option<FlowId>,
+    status: Option<u16>,
+    length: Option<u64>,
+    headers: Headers,
+    /// The decoded body, at most [`MAX_COMPARE_BODY`] bytes.
+    body: Vec<u8>,
+    blocked: Option<Blocked>,
+    /// The candidate session's logged-out rule, when the engine judged the
+    /// answer logged out.
+    logged_out: Option<String>,
+}
+
+/// How one send went.
+#[derive(Debug)]
+enum Sent {
+    Answer(Box<Answer>),
+    /// Written, and no complete answer (unknown outcome): never sent again.
+    NoAnswer,
+    /// Cut by a stop while in flight.
+    Stopped,
+    /// Refused before a byte was written: no unit.
+    Refused(String),
+    /// The session is paused.
+    Paused,
+    /// The job stopped work on the host.
+    HostBlocked,
+    /// The job is over.
+    Ended(JobEnded),
+}
+
+/// A send that gave no answer to judge, as a cell sees it.
+#[derive(Debug)]
+struct Missed {
+    class: &'static str,
+    reason: String,
+    /// The request was written (it counts as sent).
+    written: bool,
+    ended: Option<JobEnded>,
+}
+
+impl Sent {
+    /// The answer, or what the cell says instead. `reference`: a reference
+    /// send, whose unknown outcome makes the flow `reference-not-ok`.
+    fn answer(self, job: &JobRef, reference: bool) -> Result<Box<Answer>, Missed> {
+        let missed = |class, reason: &str, written| Missed {
+            class,
+            reason: reason.to_owned(),
+            written,
+            ended: None,
+        };
+        Err(match self {
+            Self::Answer(a) => return Ok(a),
+            Self::NoAnswer if reference => missed("skipped", reasons::REFERENCE_NOT_OK, true),
+            Self::NoAnswer => missed("skipped", reasons::NO_ANSWER, true),
+            Self::Stopped => Missed {
+                ended: job.ending().map(|state| JobEnded {
+                    id: job.id().0,
+                    state,
+                    reason: "stopped".to_owned(),
+                    message: "a stop cut the send in flight".to_owned(),
+                }),
+                ..missed("skipped", reasons::STOPPED, true)
+            },
+            Self::Refused(reason) => missed("blocked", &reason, false),
+            Self::Paused => missed("skipped", reasons::SESSION_PAUSED, false),
+            Self::HostBlocked => missed("skipped", reasons::HOST_BLOCKED, false),
+            Self::Ended(ended) => Missed {
+                ended: Some(ended),
+                ..missed("skipped", reasons::JOB_ENDED, false)
+            },
+        })
+    }
+}
+
+/// One cell: a flow as one session.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cell {
+    /// The session (`anon` for no credentials).
+    pub session: String,
+    /// `same`, `different`, `denied`, `blocked`, `skipped`.
+    pub class: &'static str,
+    /// The reason code of a denied, blocked or skipped cell.
+    pub reason: Option<String>,
+    /// The candidate's status.
+    pub status: Option<u16>,
+    /// The candidate's body length.
+    pub length: Option<u64>,
+    /// The similarity of a `different` cell.
+    pub similarity: Option<f64>,
+    /// The references' variation was masked.
+    pub masked: bool,
+    /// The candidate flow.
+    pub candidate: Option<FlowId>,
+}
+
+impl Cell {
+    fn skipped(session: String, reason: &str) -> Self {
+        Self::not_judged(session, "skipped", reason)
+    }
+
+    fn not_judged(session: String, class: &'static str, reason: &str) -> Self {
+        Self {
+            session,
+            class,
+            reason: Some(reason.to_owned()),
+            status: None,
+            length: None,
+            similarity: None,
+            masked: false,
+            candidate: None,
+        }
+    }
+}
+
+/// What [`compare_flow`] did for one flow.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlowOutcome {
+    /// The reference flows sent.
+    pub references: Vec<FlowId>,
+    /// One cell per candidate session (the reference session excluded).
+    pub cells: Vec<Cell>,
+    /// Requests written.
+    pub sent: u64,
+    /// The job ended during (or before) this flow.
+    pub ended: Option<JobEnded>,
+}
+
+fn decoded(headers: &Headers, wire: &[u8]) -> Vec<u8> {
+    let limits = DecodeLimits {
+        max_output: MAX_COMPARE_BODY,
+        ..DecodeLimits::default()
+    };
+    match decode_body(headers, wire, &limits) {
+        Ok(d) if !d.codings.is_empty() => d.data,
+        _ => wire.get(..MAX_COMPARE_BODY).unwrap_or(wire).to_vec(),
+    }
+}
+
+/// The request of `target` with every credential header removed
+/// (module docs, "One send").
+fn stripped(message: &Message, strip: &[String]) -> Message {
+    let mut message = message.clone();
+    if let Message::Request { request, .. } = &mut message {
+        for name in strip {
+            request.headers.remove_all(name.as_bytes());
+        }
+    }
+    message
+}
+
+/// One admission and one send through the session sender.
+async fn send_one<R: Resolve + 'static, D: Dial>(
+    cx: &Cx,
+    env: &CompareEnv<'_, R, D>,
+    job: &JobRef,
+    target: &Target,
+    session: &SessionRef,
+    role: &str,
+) -> Sent {
+    let Some((message, destination)) = &target.request else {
+        return Sent::Refused(reasons::UNSENDABLE.to_owned());
+    };
+    let request_target = RequestTarget::new(
+        destination.scheme.as_str(),
+        destination.host.clone(),
+        destination.port,
+    );
+    let label = format!(
+        "authz compare flow {} as {} ({role})",
+        target.flow.0,
+        session.as_str()
+    );
+    let admission = match job.admit(cx, label.clone(), &request_target).await {
+        Ok(a) => a,
+        Err(AdmitError::Ended(ended)) => return Sent::Ended(ended),
+        Err(AdmitError::Skipped(_)) => return Sent::HostBlocked,
+    };
+    let strip = env.sender.sessions().anon_strips();
+    let mut send = Send::replay(
+        stripped(message, &strip),
+        destination.clone(),
+        Some(target.flow),
+    );
+    send.origin = Origin::Replay;
+    send.kind = WorkKind::Job;
+    send.label = label;
+    send.follow = 0;
+    send.keep_answer = true;
+    send.tags = vec![TAG.to_owned()];
+    send.job = Some(job.id());
+    let listed = format!("{} {}", target.method, target.path);
+    let options = SendOptions::default().in_job(job.clone());
+    let request = SessionRequest::new(send, Some(session.clone())).with_options(options);
+    // Boxed: a send's future is large (clippy large_futures).
+    let answered = match Box::pin(env.sender.send(cx, request)).await {
+        Ok(answered) => answered,
+        Err(error) => {
+            let e = CommandError::from(&error);
+            admission.refused(e.reason(), &listed);
+            if let Some(blocked) = error.blocked() {
+                job.record_block(&request_target.host, Some(&blocked));
+            }
+            return match error {
+                SessionSendError::Paused { .. } => Sent::Paused,
+                _ => Sent::Refused(e.reason().to_owned()),
+            };
+        }
+    };
+    admission.sent();
+    let blocked = answered.blocked().cloned();
+    job.record_block(&request_target.host, blocked.as_ref());
+    // bn-k64x: re-login. When the retry rules land, the sender logs a
+    // logged-out session in once and sends again; until then a logged-out
+    // candidate is `denied` (`logged-out`).
+    let logged_out = answered.logged_out.as_ref().map(|l| l.rule.clone());
+    let Some(hop) = answered.replayed.hops.into_iter().next() else {
+        job.error();
+        return Sent::NoAnswer;
+    };
+    match &hop.outcome {
+        Outcome::Complete => {}
+        Outcome::Unknown { .. } => {
+            job.error();
+            return Sent::NoAnswer;
+        }
+        Outcome::Stopped { .. } => return Sent::Stopped,
+    }
+    let answer = hop.answer.as_deref();
+    let response = answer.and_then(|a| a.response.as_ref());
+    let headers = response.map_or_else(Headers::default, |r| r.headers.clone());
+    let body = answer
+        .and_then(|a| a.response_body.as_deref())
+        .map_or_else(Vec::new, |wire| decoded(&headers, wire));
+    Sent::Answer(Box::new(Answer {
+        flow: hop.flow,
+        status: hop.status,
+        length: hop.length,
+        headers,
+        body,
+        blocked,
+        logged_out,
+    }))
+}
+
+const fn is_success(status: Option<u16>) -> bool {
+    matches!(status, Some(200..=299))
+}
+
+/// Why a candidate cannot be sent before anything goes: paused, or the
+/// destination is outside the session's origins.
+fn before_send(
+    sessions: &crate::sessions::Sessions,
+    candidate: &SessionRef,
+    destination: Option<&Destination>,
+) -> Option<&'static str> {
+    let SessionRef::Named(name) = candidate else {
+        return None;
+    };
+    let (paused, covers) = sessions.with(name, |s| {
+        // A cookie-only session goes by cookie matching alone; one with
+        // headers would go without them off its origins (the sender
+        // withholds them), so its answer would not be its own.
+        let covers = s.headers().is_empty()
+            || destination
+                .is_none_or(|d| s.sends_credentials_to(d.scheme.as_str(), &d.host, d.port));
+        (matches!(s.state, SessionState::Paused { .. }), covers)
+    })?;
+    if paused {
+        Some(reasons::SESSION_PAUSED)
+    } else if !covers {
+        Some(reasons::SESSION_ORIGIN)
+    } else {
+        None
+    }
+}
+
+/// An answer as the classifier reads it.
+const fn reply(a: &Answer) -> Reply<'_> {
+    Reply {
+        status: a.status,
+        headers: &a.headers,
+        body: a.body.as_slice(),
+    }
+}
+
+/// The classification of one answered candidate.
+fn judged(
+    session: String,
+    reference: &Answer,
+    second: &Answer,
+    candidate: &Answer,
+    env_matcher: &Matcher,
+    same_similarity: f64,
+) -> Cell {
+    let mut cell = Cell {
+        session,
+        class: "blocked",
+        reason: None,
+        status: candidate.status,
+        length: candidate.length,
+        similarity: None,
+        masked: false,
+        candidate: candidate.flow,
+    };
+    // The pipeline's verdict decides a challenge (bn-175c).
+    if let Some(blocked) = &candidate.blocked {
+        cell.reason = Some(blocked.reason().to_owned());
+        return cell;
+    }
+    let verdict = classify(
+        reply(reference),
+        reply(candidate),
+        &Context {
+            logged_out: candidate.logged_out.as_deref(),
+            egress_blocked: false,
+            challenge: Some(env_matcher),
+            second_reference: Some(reply(second)),
+            same_similarity,
+            ..Context::default()
+        },
+    );
+    cell.masked = verdict.masked;
+    match verdict.class {
+        Class::Same => cell.class = "same",
+        Class::Different { similarity } => {
+            cell.class = "different";
+            cell.similarity = Some(similarity.clamp(0.0, 1.0));
+        }
+        Class::Denied { why } => {
+            cell.class = "denied";
+            cell.reason = Some(why.reason.as_str().to_owned());
+        }
+        Class::Blocked { why } => {
+            cell.class = "blocked";
+            cell.reason = Some(why.reason.as_str().to_owned());
+        }
+    }
+    cell
+}
+
+/// Compares ONE flow (module docs): the reference twice, then each
+/// candidate other than the reference session. Never fails: everything
+/// that goes wrong is a cell's class and reason.
+pub async fn compare_flow<R: Resolve + 'static, D: Dial>(
+    cx: &Cx,
+    env: &CompareEnv<'_, R, D>,
+    job: &JobRef,
+    target: &Target,
+    candidates: &[SessionRef],
+) -> FlowOutcome {
+    let mut out = FlowOutcome {
+        references: Vec::new(),
+        cells: Vec::new(),
+        sent: 0,
+        ended: None,
+    };
+    let Some(reference) = &target.reference else {
+        out.cells = candidates
+            .iter()
+            .map(|c| Cell::skipped(c.as_str().to_owned(), reasons::NO_REFERENCE_SESSION))
+            .collect();
+        return out;
+    };
+    let others: Vec<&SessionRef> = candidates.iter().filter(|c| *c != reference).collect();
+    let all = |out: &mut FlowOutcome, class: &'static str, reason: &str| {
+        out.cells = others
+            .iter()
+            .map(|c| Cell::not_judged(c.as_str().to_owned(), class, reason))
+            .collect();
+    };
+    if target.request.is_none() {
+        all(&mut out, "skipped", reasons::UNSENDABLE);
+        return out;
+    }
+    if let Some(why) = before_send(env.sender.sessions(), reference, None) {
+        all(&mut out, "skipped", why);
+        return out;
+    }
+    let mut answers: Vec<Answer> = Vec::new();
+    for role in ["reference 1", "reference 2"] {
+        match send_one(cx, env, job, target, reference, role)
+            .await
+            .answer(job, true)
+        {
+            Ok(a) => {
+                out.sent += 1;
+                if let Some(id) = a.flow {
+                    out.references.push(id);
+                }
+                answers.push(*a);
+            }
+            Err(missed) => {
+                out.sent += u64::from(missed.written);
+                all(&mut out, missed.class, &missed.reason);
+                out.ended = missed.ended;
+                return out;
+            }
+        }
+    }
+    let (Some(first), Some(second)) = (answers.first(), answers.get(1)) else {
+        all(&mut out, "skipped", reasons::REFERENCE_NOT_OK);
+        return out;
+    };
+    if first.blocked.is_some() || second.blocked.is_some() {
+        all(&mut out, "blocked", "reference-challenge");
+        return out;
+    }
+    if !(is_success(first.status) && is_success(second.status)) {
+        all(&mut out, "skipped", reasons::REFERENCE_NOT_OK);
+        return out;
+    }
+    for candidate in others {
+        let name = candidate.as_str().to_owned();
+        if out.ended.is_some() {
+            out.cells.push(Cell::skipped(name, reasons::JOB_ENDED));
+            continue;
+        }
+        let destination = target.request.as_ref().map(|(_, d)| d);
+        if let Some(why) = before_send(env.sender.sessions(), candidate, destination) {
+            out.cells.push(Cell::skipped(name, why));
+            continue;
+        }
+        let cell = match send_one(cx, env, job, target, candidate, "candidate")
+            .await
+            .answer(job, false)
+        {
+            Ok(a) => {
+                out.sent += 1;
+                judged(name, first, second, &a, &env.matcher, env.same_similarity)
+            }
+            Err(missed) => {
+                out.sent += u64::from(missed.written);
+                out.ended = missed.ended;
+                Cell::not_judged(name, missed.class, &missed.reason)
+            }
+        };
+        out.cells.push(cell);
+    }
+    out
+}
+
+/// The note on each cell of one flow: `check` or `public?`.
+///
+/// A `same` of a session other than the reference is marked `check`
+/// (module docs of `teapot_api::commands::authz_compare`). When anonymous
+/// got the same answer too, every such cell says `public?` instead.
+#[must_use]
+pub fn notes(reference: Option<&SessionRef>, cells: &[Cell]) -> Vec<Option<&'static str>> {
+    let anon_same = cells
+        .iter()
+        .any(|c| c.session == teapot_core::session::ANON && c.class == "same");
+    cells
+        .iter()
+        .map(|c| {
+            let other = reference.is_none_or(|r| r.as_str() != c.session);
+            (c.class == "same" && other).then_some(if anon_same {
+                "public?: anonymous got the same answer too"
+            } else {
+                "check: another session got the same answer"
+            })
+        })
+        .collect()
+}
+
+/// Writes result rows through the store writer.
+#[derive(Debug, Clone)]
+pub struct StoreSink {
+    capture: CaptureHandle,
+}
+
+impl StoreSink {
+    /// A sink over the engine's capture (`ctx.capture`).
+    #[must_use]
+    pub const fn new(capture: CaptureHandle) -> Self {
+        Self { capture }
+    }
+
+    /// Writes `rows`, waiting (bounded) for the job's own row first.
+    ///
+    /// # Errors
+    ///
+    /// The writer's error, as text (capture not running, the job's row
+    /// never written).
+    pub async fn write(&self, cx: &Cx, rows: Vec<NewResult>) -> Result<usize, String> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let rows = Arc::new(rows);
+        for _ in 0..ROW_TRIES {
+            let batch = Arc::clone(&rows);
+            let done = self
+                .capture
+                .run_on_writer(move |conn, _, _, _| teapot_store::authz::insert(conn, &batch))
+                .map_err(|e| e.to_string())?;
+            match done {
+                Ok(n) => return Ok(n),
+                Err(InsertError::JobNotRecorded(_)) => {
+                    asupersync::time::sleep(cx.now(), ROW_WAIT).await;
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Err("the job's row was not written in time".to_owned())
+    }
+}
+
+/// What [`run`] did.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RunOutcome {
+    /// One per target, in order: the targets not reached have none.
+    pub flows: Vec<FlowOutcome>,
+    /// Requests written.
+    pub sent: u64,
+    /// Rows written to `authz_results`.
+    pub stored: u64,
+    /// Rows that could not be written (the log says why).
+    pub unstored: u64,
+    /// The job ended before all targets were done.
+    pub ended: Option<JobEnded>,
+}
+
+/// The rows of one flow.
+fn rows_of(
+    job: &JobRef,
+    target: &Target,
+    flow: &FlowOutcome,
+    clock: &SharedClock,
+) -> Vec<NewResult> {
+    let at = clock.now_utc();
+    flow.cells
+        .iter()
+        .map(|c| NewResult {
+            job: job.id().0,
+            shape_key: target.shape_key.clone(),
+            flow: Some(target.flow.0),
+            session: c.session.clone(),
+            class: c.class.to_owned(),
+            status: c.status,
+            length: c.length,
+            similarity: c.similarity,
+            reason: c.reason.clone(),
+            candidate_flow: c.candidate.map(|f| f.0),
+            reference_flows: flow.references.iter().map(|f| f.0).collect(),
+            at,
+        })
+        .collect()
+}
+
+/// The job loop (module docs): every target in order; each flow's rows are
+/// stored once it is done. After the job ended, the targets left get
+/// `skipped` (`job-ended`) cells and nothing more is sent.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the job, its sender, its targets, its sink and its clock"
+)]
+pub async fn run<R: Resolve + 'static, D: Dial>(
+    cx: &Cx,
+    env: &CompareEnv<'_, R, D>,
+    job: &JobRef,
+    targets: &[Target],
+    candidates: &[SessionRef],
+    sink: Option<&StoreSink>,
+    clock: &SharedClock,
+) -> RunOutcome {
+    let mut out = RunOutcome::default();
+    for target in targets {
+        let flow = if let Some(ended) = out.ended.clone() {
+            let reference = target.reference.as_ref();
+            FlowOutcome {
+                references: Vec::new(),
+                cells: candidates
+                    .iter()
+                    .filter(|c| reference != Some(*c))
+                    .map(|c| Cell::skipped(c.as_str().to_owned(), reasons::JOB_ENDED))
+                    .collect(),
+                sent: 0,
+                ended: Some(ended),
+            }
+        } else {
+            // Boxed: one flow's sends make a large future.
+            Box::pin(compare_flow(cx, env, job, target, candidates)).await
+        };
+        out.sent += flow.sent;
+        if out.ended.is_none() {
+            out.ended.clone_from(&flow.ended);
+        }
+        if let Some(sink) = sink {
+            // The flows the rows name are readable first.
+            env.sender.committed().await;
+            let rows = rows_of(job, target, &flow, clock);
+            let n = rows.len() as u64;
+            match sink.write(cx, rows).await {
+                Ok(written) => out.stored += written as u64,
+                Err(error) => {
+                    tracing::warn!(job = job.id().0, flow = target.flow.0, %error, "authz compare: result rows not stored");
+                    out.unstored += n;
+                }
+            }
+        }
+        out.flows.push(flow);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cell(session: &str, class: &'static str) -> Cell {
+        Cell {
+            session: session.to_owned(),
+            class,
+            reason: None,
+            status: Some(200),
+            length: Some(10),
+            similarity: None,
+            masked: true,
+            candidate: None,
+        }
+    }
+
+    #[test]
+    fn a_same_of_another_session_is_marked_and_anonymous_same_makes_it_public() {
+        let bob = SessionRef::parse("bob").expect("name");
+        let marked = notes(
+            Some(&bob),
+            &[
+                cell("alice", "same"),
+                cell("anon", "denied"),
+                cell("admin", "different"),
+            ],
+        );
+        assert_eq!(
+            marked,
+            vec![
+                Some("check: another session got the same answer"),
+                None,
+                None
+            ]
+        );
+        let public = notes(Some(&bob), &[cell("alice", "same"), cell("anon", "same")]);
+        assert!(
+            public
+                .iter()
+                .all(|n| n.is_some_and(|t| t.starts_with("public?")))
+        );
+    }
+
+    #[test]
+    fn units_are_two_references_and_one_per_other_session() {
+        let alice = SessionRef::parse("alice").expect("name");
+        let bob = SessionRef::parse("bob").expect("name");
+        let mut target = Target {
+            flow: FlowId(1),
+            shape_key: "s1-x".to_owned(),
+            method: "GET".to_owned(),
+            path: "/".to_owned(),
+            reference: Some(bob.clone()),
+            request: Some((
+                Message::Raw(Vec::new()),
+                Destination {
+                    scheme: teapot_core::flow::Scheme::Http,
+                    host: "127.0.0.1".to_owned(),
+                    port: 80,
+                },
+            )),
+        };
+        assert_eq!(target.units(&[alice.clone(), bob, SessionRef::Anon]), 4);
+        target.reference = None;
+        assert_eq!(target.units(&[alice]), 0);
+    }
+
+    #[test]
+    fn methods_get_sends_only_get_and_head() {
+        assert!(is_safe_method("GET") && is_safe_method("head"));
+        assert!(!is_safe_method("POST") && !is_safe_method("DELETE"));
+    }
+
+    #[test]
+    fn shown_text_is_clipped_and_otherwise_kept() {
+        assert_eq!(shown("/a\u{1b}[31m", 200), "/a\u{1b}[31m");
+        assert_eq!(shown(&"x".repeat(300), 5), "xxxxx...");
+    }
+}

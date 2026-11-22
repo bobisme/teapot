@@ -790,6 +790,14 @@ expression: pretty(&listing)
       "summary": "Make a paused session active again"
     },
     {
+      "command": "authz compare",
+      "destructive": 2,
+      "effect": "mutating",
+      "name": "authz.compare",
+      "streaming": false,
+      "summary": "Replay captured requests as other sessions and classify each answer"
+    },
+    {
       "command": "macros list",
       "destructive": 1,
       "effect": "read-only",

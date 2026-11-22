@@ -1,0 +1,590 @@
+---
+source: crates/teapot/tests/cli/snapshots.rs
+expression: pretty(schema)
+---
+{
+  "arguments": {
+    "$defs": {
+      "AuthzCompareArgs": {
+        "description": "Arguments of `teapot authz compare`.",
+        "properties": {
+          "all": {
+            "default": false,
+            "description": "Every selected flow, not one per endpoint shape.",
+            "type": "boolean"
+          },
+          "dry_run": {
+            "default": false,
+            "description": "Count the flows, the requests and the units left; send nothing.",
+            "type": "boolean"
+          },
+          "filter": {
+            "default": [],
+            "description": "Filter terms selecting the flows (`host:app.example.test`,\n`shape:s1-...`); every term must match. The flows this command sent\nitself are never selected.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "max_requests": {
+            "default": null,
+            "description": "The job's request budget; default `[jobs] max-requests`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "methods": {
+            "$ref": "#/$defs/Methods",
+            "default": "get",
+            "description": "`get` (default): only GET and HEAD are sent. `all`: every method,\nstate-changing ones included (level 2)."
+          },
+          "reference": {
+            "default": null,
+            "description": "The session the references are sent as. Default: the session each\nflow was recorded with (a flow with none is skipped).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sessions": {
+            "description": "The sessions to send as, comma-separated (`alice,bob,anon`); `anon`\nsends with no credentials. At most 8.",
+            "type": "string"
+          },
+          "wait": {
+            "default": false,
+            "description": "Answer when the job ends, with every row; without it the command\nanswers at once with the job id.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "sessions"
+        ],
+        "type": "object"
+      },
+      "Methods": {
+        "description": "Which methods are sent.",
+        "oneOf": [
+          {
+            "const": "get",
+            "description": "`GET` and `HEAD` only.",
+            "type": "string"
+          },
+          {
+            "const": "all",
+            "description": "Every method: state-changing requests go out again (level 2).",
+            "type": "string"
+          }
+        ]
+      }
+    },
+    "$ref": "#/$defs/AuthzCompareArgs"
+  },
+  "command": "authz compare",
+  "destructive": 2,
+  "effect": "mutating",
+  "error": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "ErrorBody": {
+        "description": "The value under `error` in an error envelope. Published by `teapot schema`.",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/Exit",
+            "description": "Exit code, 1 to 4."
+          },
+          "fix": {
+            "description": "The command that fixes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "One line for people.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Stable kebab-case reason.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "reason",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Exit": {
+        "description": "Exit code: 0 success, 1 usage, 2 system, 3 gate failed, 4 refused.",
+        "maximum": 4,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "error": {
+        "$ref": "#/$defs/ErrorBody"
+      }
+    },
+    "required": [
+      "error",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "name": "authz.compare",
+  "result": {
+    "$defs": {
+      "Advice": {
+        "description": "One advice entry: a level, a short kebab-case `type` for programs to match\non, a message, and optionally the one command that follows it up.",
+        "properties": {
+          "command": {
+            "description": "The command that acts on this advice, if any.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "level": {
+            "$ref": "#/$defs/AdviceLevel",
+            "description": "Level."
+          },
+          "message": {
+            "description": "One line for people. For `next`, the command itself.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Stable kebab-case identifier: `next`, `guessed-scope`, `gate-failed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "level",
+          "type",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdviceLevel": {
+        "description": "How much an advice entry matters.",
+        "oneOf": [
+          {
+            "const": "info",
+            "description": "Something to know or do next.",
+            "type": "string"
+          },
+          {
+            "const": "warn",
+            "description": "Something probably wrong or guessed.",
+            "type": "string"
+          },
+          {
+            "const": "error",
+            "description": "Something failed (a gate, a partial batch).",
+            "type": "string"
+          }
+        ]
+      },
+      "AuthzCompared": {
+        "description": "What `authz compare` did, or with `--dry-run` would do.",
+        "properties": {
+          "counts": {
+            "$ref": "#/$defs/ClassCounts",
+            "description": "Cells per class (with `--wait`)."
+          },
+          "dry_run": {
+            "description": "Nothing was sent.",
+            "type": "boolean"
+          },
+          "flows": {
+            "description": "Representative flows taken (one per shape, or every flow with\n`--all`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "job": {
+            "description": "The job; null with `--dry-run`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "matched": {
+            "description": "Flows the filter matched (of those read: at most 20,000).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_requests": {
+            "description": "The job's request budget.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "methods": {
+            "$ref": "#/$defs/Methods",
+            "description": "`get` or `all`."
+          },
+          "not_taken": {
+            "description": "Representatives past the most one comparison takes (500).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reference": {
+            "description": "`--reference`; null: each flow's own session.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rows": {
+            "description": "One row per flow and session (with `--wait`; at most 2,000).",
+            "items": {
+              "$ref": "#/$defs/CompareRow"
+            },
+            "type": "array"
+          },
+          "sent": {
+            "description": "Requests sent (with `--wait`; 0 otherwise).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sessions": {
+            "description": "The candidate sessions, as given.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "skipped_no_reference": {
+            "description": "Flows skipped because they have no reference session.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "skipped_state_changing": {
+            "description": "Flows skipped because their method changes state (`--methods get`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "state": {
+            "description": "`planned` (`--dry-run`), `running` (without `--wait`), or the job's\nend state: `completed`, `stopped`, `budget`, `refused-limit`,\n`pass-stop`, `failed`.",
+            "type": "string"
+          },
+          "state_changing_per_session": {
+            "description": "State-changing requests the run sends per candidate session\n(`--methods all`; 0 otherwise).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "summary": {
+            "description": "The counts in one line (`2 same, 1 denied, ...`).",
+            "type": "string"
+          },
+          "units": {
+            "description": "The requests the comparison needs: 2 per flow plus one per\ncandidate session.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "units_left": {
+            "description": "Units of the pass's `requests` ceiling left; null when requests are\nnot metered.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "within_ceiling": {
+            "description": "Whether `units` fits the ceiling left; null when not metered.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "state",
+          "dry_run",
+          "sessions",
+          "methods",
+          "matched",
+          "flows",
+          "not_taken",
+          "skipped_state_changing",
+          "skipped_no_reference",
+          "state_changing_per_session",
+          "units",
+          "max_requests",
+          "sent",
+          "counts",
+          "summary",
+          "rows"
+        ],
+        "type": "object"
+      },
+      "ClassCounts": {
+        "description": "Cells per class.",
+        "properties": {
+          "blocked": {
+            "description": "`blocked`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "denied": {
+            "description": "`denied`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "different": {
+            "description": "`different`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "same": {
+            "description": "`same`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "skipped": {
+            "description": "`skipped`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "same",
+          "different",
+          "denied",
+          "blocked",
+          "skipped"
+        ],
+        "type": "object"
+      },
+      "CompareRow": {
+        "description": "One flow and session.",
+        "properties": {
+          "candidate": {
+            "description": "The candidate flow sent; null when nothing was sent or capture is\noff.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "class": {
+            "description": "`same`, `different`, `denied`, `blocked` or `skipped`.",
+            "type": "string"
+          },
+          "diff": {
+            "description": "For `same` and `different`: the command that shows the difference\n(`teapot flows diff <reference> <candidate>`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "flow": {
+            "description": "The selected flow the requests were built from.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "length": {
+            "description": "The candidate's body length in bytes; null without an answer.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "masked": {
+            "description": "True when what varies between the two references was masked first.",
+            "type": "boolean"
+          },
+          "method": {
+            "description": "The method.",
+            "type": "string"
+          },
+          "note": {
+            "description": "`check: another session got the same answer`, or `public?:\nanonymous got the same answer too`, on a `same` of a session other\nthan the reference; null otherwise.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "description": "The path and query (escaped, at most 200 characters).",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why denied, blocked or skipped: a code; null otherwise.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reference": {
+            "description": "The reference session; null when there is none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "references": {
+            "description": "The reference flows sent.",
+            "items": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "session": {
+            "description": "The candidate session (`anon` for no credentials).",
+            "type": "string"
+          },
+          "shape_key": {
+            "description": "Its endpoint shape key.",
+            "type": "string"
+          },
+          "similarity": {
+            "description": "The body similarity, 0 to 1, for `different`; null otherwise.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "status": {
+            "description": "The candidate's status; null without an answer.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "flow",
+          "shape_key",
+          "method",
+          "path",
+          "session",
+          "class",
+          "masked",
+          "references"
+        ],
+        "type": "object"
+      },
+      "Methods": {
+        "description": "Which methods are sent.",
+        "oneOf": [
+          {
+            "const": "get",
+            "description": "`GET` and `HEAD` only.",
+            "type": "string"
+          },
+          {
+            "const": "all",
+            "description": "Every method: state-changing requests go out again (level 2).",
+            "type": "string"
+          }
+        ]
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "advice": {
+        "items": {
+          "$ref": "#/$defs/Advice"
+        },
+        "type": "array"
+      },
+      "comparison": {
+        "$ref": "#/$defs/AuthzCompared"
+      }
+    },
+    "required": [
+      "comparison",
+      "advice"
+    ],
+    "type": "object"
+  },
+  "streaming": false,
+  "summary": "Replay captured requests as other sessions and classify each answer"
+}

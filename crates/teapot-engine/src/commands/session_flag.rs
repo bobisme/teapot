@@ -230,6 +230,10 @@ mod registry_tests {
             "sessions.check",
             "probes as the session its positional NAME gives and as anon beside it: the session is the argument, there is nothing for --session to choose (bn-2pcb)",
         ),
+        (
+            "authz.compare",
+            "sends as several sessions in one run: the references as each flow's own session or --reference, the candidates as each of --sessions (anon included); its own flags name every session, there is nothing for --session to choose (bn-yur1)",
+        ),
     ];
 
     /// Senders that are not commands, with the reason each is not checked

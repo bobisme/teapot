@@ -7,6 +7,7 @@ Intercepting proxy and web security testing from the terminal
 Usage: teapot [OPTIONS] <COMMAND>
 
 Commands:
+  authz      compare
   browser    Launch a browser that uses the proxy and trusts the CA
   ca         export, install, regenerate, show
   clients    attach, list, select

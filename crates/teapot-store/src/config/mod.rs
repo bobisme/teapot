@@ -162,8 +162,9 @@ impl Applies {
 
 /// What `config keys` says about one key of a section.
 ///
-/// `ty` is one of `integer`, `boolean`, `string`, `path`, `address`,
-/// `string-list`, `table-list`, `map`, or `enum:a|b|c` (the allowed words).
+/// `ty` is one of `integer`, `number` (a TOML float or integer; bn-yur1),
+/// `boolean`, `string`, `path`, `address`, `string-list`, `table-list`,
+/// `map`, or `enum:a|b|c` (the allowed words).
 /// `default` is the TOML text a person would write for the default value, or
 /// `None` when the key has no value of its own when absent (its help says
 /// what happens). `min` and `max` bound an integer, inclusive, in the key's
@@ -336,7 +337,7 @@ pub static SECTIONS: &[SectionEntry] = &[
     // bn-175c: challenge::Challenge (bn-1jao adds `signatures` inside it).
     entry::<challenge::Challenge>(),
     // bn-yur1: authz::Authz.
-
+    entry::<authz::Authz>(),
     // (bn-ouw4: `mode` is a key of proxy::Proxy, below; no new section.)
     entry::<proxy::Proxy>(),        // bn-1kw
     entry::<hosts::Hosts>(),        // bn-3as
@@ -1087,6 +1088,7 @@ listen = \"127.0.0.1:8080\"
                 let ty_ok = matches!(
                     info.ty,
                     "integer"
+                        | "number"
                         | "boolean"
                         | "string"
                         | "path"

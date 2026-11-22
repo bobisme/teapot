@@ -426,6 +426,10 @@ pub const NOT_LOCKED: &[(&str, &str)] = &[
         "makes a paused session active again; it sends nothing itself, and the pass and scope still decide what may be sent as it",
     ),
     // bn-yur1: authz compare.
+    (
+        "authz.compare",
+        "originated traffic: replays captured requests as listed sessions, each judged by scope and the pass and spending a unit, in a job with its own budget; writes comparison rows; changes no pass, scope or policy",
+    ),
     // bn-1752: macros record|stop|create.
     (
         "macros.record",
