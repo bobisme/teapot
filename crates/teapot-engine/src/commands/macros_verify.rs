@@ -410,10 +410,12 @@ async fn verify(
         });
         let stored = serde_json::to_value(&out).unwrap_or_else(|_| json!({}));
         let ended = job.fail(failure.reason(), failure.error.message(), stored);
+        // bn-2tqj: `jobs list` shows the end once this answers.
+        let row = ctx.jobs.end_written(&cx, ended.id).await;
         let step = failure
             .step
             .map_or_else(String::new, |s| format!(" at step {s}"));
-        return Err(failure.error.clone().with_advice(Advice::new(
+        let mut error = failure.error.clone().with_advice(Advice::new(
             AdviceLevel::Info,
             "macro-verify-ended",
             format!(
@@ -428,7 +430,11 @@ async fn verify(
                     ""
                 }
             ),
-        )));
+        ));
+        if let Some(late) = row.advice(ended.id) {
+            error = error.with_advice(late);
+        }
+        return Err(error);
     }
 
     if let Some((run, failure)) = &failed {
@@ -470,6 +476,9 @@ async fn verify(
         job.finish(stored)
     };
     let mut reply = Reply::new(out.clone());
+    if let Some(late) = ctx.jobs.end_written(&cx, ended.id).await.advice(ended.id) {
+        reply = reply.advise(late);
+    }
     for a in extra {
         reply = reply.advise(a);
     }

@@ -372,20 +372,29 @@ async fn run(ctx: &EngineCtx, args: MacrosRunArgs) -> Result<Reply<MacroRun>, Co
     let stored = serde_json::to_value(&result).unwrap_or_else(|_| json!({}));
     if let Some(failure) = &outcome.failure {
         let ended = job.fail(failure.reason(), failure.error.message(), stored);
+        // bn-2tqj: `jobs list` shows the end once this answers.
+        let row = ctx.jobs.end_written(&cx, ended.id).await;
         let step = failure
             .step
             .map_or_else(String::new, |s| format!(" at step {s}"));
-        return Err(failure.error.clone().with_advice(Advice::new(
+        let mut error = failure.error.clone().with_advice(Advice::new(
             AdviceLevel::Info,
             "macro-run-ended",
             format!(
                 "job {} ended {}{step}; {} of {} steps sent",
                 ended.id, ended.state, outcome.sent, last
             ),
-        )));
+        ));
+        if let Some(late) = row.advice(ended.id) {
+            error = error.with_advice(late);
+        }
+        return Err(error);
     }
     let ended = job.finish(stored);
     let mut reply = Reply::new(result);
+    if let Some(late) = ctx.jobs.end_written(&cx, ended.id).await.advice(ended.id) {
+        reply = reply.advise(late);
+    }
     if ended.state.as_str() != "completed" {
         reply = reply.advise(Advice::new(
             AdviceLevel::Warn,
