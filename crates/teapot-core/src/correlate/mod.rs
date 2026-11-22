@@ -304,6 +304,9 @@ pub struct Explained {
     pub occurrence: usize,
     /// Bytes in the value.
     pub len: usize,
+    /// The value, private: read through [`Explained::value`] (bn-36pg: `macros
+    /// check` looks for it written literally in the file).
+    value: Secret,
     /// The step whose response it is read from (before `step`).
     pub source_step: usize,
     /// What the rule reads.
@@ -328,6 +331,16 @@ pub struct Alternative {
     pub step: usize,
     /// What a rule would read there.
     pub from: ExtractFrom,
+}
+
+impl Explained {
+    /// The value, as a [`Secret`]: an explained value may be a credential,
+    /// so a caller that compares it writes `expose_secret()` at that one
+    /// place and prints nothing of it.
+    #[must_use]
+    pub const fn value(&self) -> &Secret {
+        &self.value
+    }
 }
 
 /// A value of a request that no earlier response explains.

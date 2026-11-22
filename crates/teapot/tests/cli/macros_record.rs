@@ -1243,6 +1243,58 @@ fn the_testbed_checkout_records_as_three_steps_with_every_rotating_value_a_rule_
     );
     run_printed(&world, &next, 0);
 
+    // bn-36pg: the same file with the basket rule taken out and the old
+    // basket id written literally in the confirm is stale: exit 3, named by
+    // step, location and rule, the value nowhere.
+    // Blocks (a header line, then lines up to a blank line) that name the
+    // basket id: the rule that reads it and the substitution that fills it.
+    let mut kept: Vec<&str> = Vec::new();
+    let mut block: Vec<&str> = Vec::new();
+    let mut dropped = 0;
+    for line in file.lines().chain(std::iter::once("")) {
+        if line.is_empty() || line.starts_with("[[") {
+            let rule_or_sub = block
+                .first()
+                .is_some_and(|l| *l == "[[steps.extract]]" || *l == "[[steps.substitute]]");
+            if rule_or_sub && block.iter().any(|l| l.contains("basket_id")) {
+                dropped += 1;
+            } else {
+                kept.append(&mut block);
+            }
+            block.clear();
+        }
+        block.push(line);
+    }
+    kept.append(&mut block);
+    assert_eq!(dropped, 2, "the rule and the substitution: {file}");
+    let stale = kept.join("\n").replace("{{basket_id}}", &basket_id);
+    assert!(stale.contains(&basket_id), "{file}");
+    fs::write(
+        world.project().join(".teapot/macros/stale.toml"),
+        format!("{stale}\n"),
+    )
+    .expect("stale macro");
+    let out = world.run(&[
+        "macros",
+        "check",
+        "stale",
+        "--flows",
+        &format!("{},{},{}", ids[2], ids[3], ids[4]),
+        "--json",
+    ]);
+    let stale_printed = format!("{}{}", stdout(&out), stderr(&out));
+    assert_eq!(code(&out), 3, "{stale_printed}");
+    let stale_check: Value = serde_json::from_str(stdout(&out).trim()).expect("json");
+    let found = stale_check["checked"]["findings"]
+        .as_array()
+        .expect("findings");
+    assert_eq!(found.len(), 1, "{stale_check:#}");
+    assert_eq!(found[0]["kind"], "stale-literal", "{stale_check:#}");
+    assert_eq!(found[0]["step"], 3, "{stale_check:#}");
+    assert_eq!(found[0]["location"], "json", "{stale_check:#}");
+    assert_eq!(found[0]["rule_step"], 2, "{stale_check:#}");
+    assert!(!stale_printed.contains(&basket_id), "{stale_printed}");
+
     // The recorded macro really replays: two runs, two orders, each with a
     // fresh token B in its `X-Checkout-Token` (bn-25pv). A run sends only
     // to hosts in scope.

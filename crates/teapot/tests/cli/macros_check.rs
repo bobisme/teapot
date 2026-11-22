@@ -960,6 +960,190 @@ fn nothing_is_sent_offline_or_through_an_engine() {
     }
 }
 
+// ---- bn-36pg: a value a response issued that the file writes literally ---------------
+
+/// `recs` with every `from` replaced by its `to`, in targets, headers and
+/// bodies: the same exchanges recorded another time.
+fn swapped(recs: Vec<Rec>, pairs: &[(&str, &str)]) -> Vec<Rec> {
+    let text = |s: &str| {
+        pairs
+            .iter()
+            .fold(s.to_owned(), |acc, (from, to)| acc.replace(from, to))
+    };
+    let bytes = |b: &[u8]| text(&String::from_utf8_lossy(b)).into_bytes();
+    recs.into_iter()
+        .map(|r| Rec {
+            method: r.method,
+            target: text(&r.target),
+            request_headers: r
+                .request_headers
+                .iter()
+                .map(|(n, v)| (*n, text(v)))
+                .collect(),
+            request_body: bytes(&r.request_body),
+            response_headers: r
+                .response_headers
+                .iter()
+                .map(|(n, v)| (*n, text(v)))
+                .collect(),
+            response_body: bytes(&r.response_body),
+        })
+        .collect()
+}
+
+/// The checkout flows with the basket id the marker, recorded twice (flows
+/// 1 to 3, then 4 to 6); the second recording's basket id is `second`.
+fn two_checkouts(second: &str) -> Vec<Rec> {
+    let mut recs = swapped(checkout_flows(), &[("bsk-9f8e7d6c5b", MARKER_TOKEN)]);
+    recs.extend(swapped(checkout_flows(), &[("bsk-9f8e7d6c5b", second)]));
+    recs
+}
+
+/// [`CHECKOUT_MACRO`] with the basket rule removed and the marker (the old
+/// basket id) written literally in the confirm.
+fn stale_checkout_macro() -> String {
+    let rule = "[[steps.extract]]\nname = \"basket_id\"\nfrom = \"json_pointer\"\nexpr = \"/basket_id\"\n\n";
+    assert!(CHECKOUT_MACRO.contains(rule));
+    CHECKOUT_MACRO
+        .replace(rule, "")
+        .replace("{{basket_id}}", MARKER_TOKEN)
+}
+
+#[test]
+fn a_value_a_response_issued_and_the_file_writes_literally_is_stale_and_exits_3() {
+    let world = World::new(&two_checkouts("bsk-1a2b3c4d5e"), &[]);
+    world.macro_file("stale", &stale_checkout_macro());
+    let (exit, value, printed) = world.json(&["macros", "check", "stale", "--flows", "1,2,3"]);
+    assert_eq!(exit, 3, "{value:#}");
+    let found = findings(&value);
+    assert_eq!(found.len(), 1, "{value:#}");
+    let f = &found[0];
+    assert_eq!(f["kind"], "stale-literal", "{value:#}");
+    assert_eq!(f["step"], 3);
+    assert_eq!(f["location"], "json");
+    assert_eq!(f["name"], "$.basket_id");
+    assert_eq!(f["size"], format!("<{} bytes>", MARKER_TOKEN.len()));
+    // The rule that would read it: its kind and the step whose response.
+    assert_eq!(f["rule_kind"], "json_pointer");
+    assert_eq!(f["rule_step"], 2);
+    assert_eq!(f["why"], Value::Null);
+    let fix = "teapot macros create stale --from 1,2,3 --dry-run";
+    // (The CLI adds `--project` to every printed command.)
+    assert!(
+        f["fix"].as_str().is_some_and(|c| c.starts_with(fix)),
+        "{value:#}"
+    );
+    assert_eq!(value["checked"]["ok"], false);
+    // The result's default action is the command that shows the rule.
+    let next = value["advice"]
+        .as_array()
+        .and_then(|a| a.iter().find(|a| a["type"] == "next"))
+        .and_then(|a| a["message"].as_str())
+        .unwrap_or_default();
+    assert!(next.starts_with(fix), "{value:#}");
+    // The value is nowhere: not in the JSON, the text, or the errors.
+    assert!(!printed.contains(MARKER_TOKEN), "{printed}");
+    let out = world.run(&["macros", "check", "stale", "--flows", "1,2,3"]);
+    assert_eq!(code(&out), 3);
+    let text = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(text.contains("stale-literal"), "{text}");
+    assert!(!text.contains(MARKER_TOKEN), "{text}");
+    // The printed fix runs and shows the rule it would write; nothing is written.
+    let created = world.run(&["macros", "create", "stale", "--from", "1,2,3", "--dry-run"]);
+    assert_eq!(code(&created), 0, "{}", stderr(&created));
+    assert!(
+        stdout(&created).contains("basket_id"),
+        "{}",
+        stdout(&created)
+    );
+}
+
+#[test]
+fn the_recorded_checkout_with_a_second_recording_still_exits_0() {
+    let mut recs = checkout_flows();
+    recs.extend(checkout_flows());
+    let world = World::new(&recs, &[]);
+    world.macro_file("checkout", CHECKOUT_MACRO);
+    let (exit, value, _) = world.json(&[
+        "macros", "check", "checkout", "--flows", "1,2,3", "--again", "4,5,6",
+    ]);
+    assert_eq!(exit, 0, "{value:#}");
+    assert!(findings(&value).is_empty(), "{value:#}");
+}
+
+#[test]
+fn a_value_that_is_the_same_in_two_recordings_is_a_constant_and_not_flagged() {
+    // The same basket id in both recordings: the server sends it every time.
+    let world = World::new(&two_checkouts(MARKER_TOKEN), &[]);
+    world.macro_file("stale", &stale_checkout_macro());
+    let (exit, value, printed) = world.json(&[
+        "macros", "check", "stale", "--flows", "1,2,3", "--again", "4,5,6",
+    ]);
+    assert_eq!(exit, 0, "{value:#}");
+    assert!(findings(&value).is_empty(), "{value:#}");
+    assert!(!printed.contains(MARKER_TOKEN), "{printed}");
+    // With one recording alone nothing tells it from a stale value.
+    let (exit, value, _) = world.json(&["macros", "check", "stale", "--flows", "1,2,3"]);
+    assert_eq!(exit, 3, "{value:#}");
+    assert_eq!(findings(&value)[0]["kind"], "stale-literal");
+    // A value that changed between the recordings is stale.
+    let world = World::new(&two_checkouts("bsk-1a2b3c4d5e"), &[]);
+    world.macro_file("stale", &stale_checkout_macro());
+    let (exit, value, _) = world.json(&[
+        "macros", "check", "stale", "--flows", "1,2,3", "--again", "4,5,6",
+    ]);
+    assert_eq!(exit, 3, "{value:#}");
+    assert_eq!(findings(&value)[0]["kind"], "stale-literal");
+}
+
+#[test]
+fn again_needs_flows_and_one_flow_per_step() {
+    let world = World::new(&two_checkouts("bsk-1a2b3c4d5e"), &[]);
+    world.macro_file("stale", &stale_checkout_macro());
+    for args in [
+        &["macros", "check", "stale", "--again", "4,5,6"][..],
+        &[
+            "macros", "check", "stale", "--flows", "1,2,3", "--again", "4,5",
+        ][..],
+    ] {
+        let out = world.run(args);
+        assert_eq!(code(&out), 1, "{}{}", stdout(&out), stderr(&out));
+        assert!(stderr(&out).contains("flows-mismatch"), "{}", stderr(&out));
+        assert!(stderr(&out).contains("--again"), "{}", stderr(&out));
+    }
+}
+
+#[test]
+fn a_value_the_file_takes_from_its_session_is_not_stale() {
+    let recs = vec![
+        rec("GET", "/start").resp(&[("set-cookie", "sid=sess-0001-aXbYcZ9q; Path=/")], b"ok"),
+        rec("GET", "/me").req(&[("cookie", "sid=sess-0001-aXbYcZ9q")], ""),
+    ];
+    let text = r#"format = 1
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "http://shop.test/start"
+
+[[steps]]
+state_changing = false
+
+[steps.request]
+method = "GET"
+url = "http://shop.test/me"
+headers = [["Cookie", "sid={{session.cookie.sid}}"]]
+"#;
+    let world = World::new(&recs, &[]);
+    world.macro_file("me", text);
+    let (exit, value, printed) = world.json(&["macros", "check", "me", "--flows", "1,2"]);
+    assert_eq!(exit, 0, "{value:#}");
+    assert!(findings(&value).is_empty(), "{value:#}");
+    assert!(!printed.contains("sess-0001-aXbYcZ9q"), "{printed}");
+}
+
 /// A macro with the most steps and 1 MiB responses.
 fn big_macro(steps: usize) -> String {
     let each = (0..steps).map(|i| {

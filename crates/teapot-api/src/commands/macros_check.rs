@@ -49,6 +49,9 @@ pub const BODY_BUDGET: usize = 32 * 1024 * 1024;
 pub mod kinds {
     /// A value of a recorded request that no earlier response explains.
     pub const UNEXPLAINED: &str = "unexplained";
+    /// A value correlation explains from an earlier response that the file
+    /// still writes literally, with no rule and no substitution (bn-36pg).
+    pub const STALE_LITERAL: &str = "stale-literal";
     /// A rule of the file that reads nothing from its recorded response.
     pub const BROKEN_RULE: &str = "broken-rule";
     /// The recorded flow of a step is gone from the store (or unusable).
@@ -99,6 +102,12 @@ pub struct MacrosCheckArgs {
     /// fails: it looked at no response.
     #[serde(default)]
     pub no_responses: bool,
+    /// A second recording of the same steps, one flow per step in step
+    /// order (needs `--flows`). A value a response issued that the file
+    /// writes literally is `stale-literal`; with a second recording, a value
+    /// that is the same in both (a constant the server echoes) is not.
+    #[serde(default)]
+    pub again: Vec<String>,
 }
 
 /// One thing the check found wrong or could not check.
@@ -106,7 +115,7 @@ pub struct MacrosCheckArgs {
 pub struct CheckFinding {
     /// The step, from 1; null for a finding about the whole macro.
     pub step: Option<u32>,
-    /// `unexplained`, `broken-rule`, `flow-gone`, `no-such-session`,
+    /// `unexplained`, `stale-literal`, `broken-rule`, `flow-gone`, `no-such-session`,
     /// `no-such-secret`, `session-origin`, `no-such-header` or
     /// `incomplete`.
     pub kind: String,
@@ -119,9 +128,15 @@ pub struct CheckFinding {
     /// For `unexplained`: `not-found`, `encoded`, `no-rule`,
     /// `no-substitution` or `limit`. Null otherwise.
     pub why: Option<String>,
-    /// For `unexplained`: the size of the value (`<16 bytes>`). Never a
+    /// For `unexplained` and `stale-literal`: the size of the value (`<16 bytes>`). Never a
     /// byte of it.
     pub size: Option<String>,
+    /// For `stale-literal`: the kind of rule that would read the value
+    /// (`json_pointer`, `header`, `css_selector`, ...). Null otherwise.
+    pub rule_kind: Option<String>,
+    /// For `stale-literal`: the step (from 1) whose response that rule would
+    /// read. Null otherwise.
+    pub rule_step: Option<u32>,
     /// What is wrong, in one line, and what to do about it when that is not
     /// a command. Never a credential value.
     pub detail: String,
@@ -180,6 +195,8 @@ impl Command for MacrosCheck {
         "Re-runs correlation on the macro's recorded requests and responses and reports, by step and location and never by value: \
          each value a request sends that no earlier response explains (`not-found` is usually a value made by script in the browser; \
          `encoded` means a response holds it only encoded, so a `compute` step is needed; `no-rule`, `no-substitution`, `limit`); \
+         each value an earlier response issued that the file still writes literally, with no rule and no substitution (`stale-literal`: it replays the old value and fails; the finding names the step, location, name, size and the rule that would read it, and the fix prints the rules `macros create --dry-run` would write); \
+         --again takes a second recording of the same steps (one flow per step, with --flows): a value that is the same in both is a constant and is not reported; \
          each rule of the file that reads nothing from its recorded response any more; \
          each `{{secret:<session>.<name>}}` whose session or secret is not in the project; \
          each secret or `{{session.header.<name>}}` that would go to an origin its session does not send credentials to \
@@ -202,6 +219,7 @@ impl Command for MacrosCheck {
         ArgHint::flag("flows").value_name("ID,..."),
         ArgHint::flag("session").value_name("NAME"),
         ArgHint::flag("no_responses"),
+        ArgHint::flag("again").value_name("ID,..."),
     ])
     .examples(&[
         Example::new(
@@ -211,6 +229,10 @@ impl Command for MacrosCheck {
         Example::new(
             "Compare with the recorded flows",
             "teapot macros check checkout --flows 401,405,412",
+        ),
+        Example::new(
+            "Tell a constant from a stale value with a second recording",
+            "teapot macros check checkout --flows 401,405,412 --again 520,524,531",
         ),
         Example::new(
             "As JSON for an agent",

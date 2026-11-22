@@ -1369,6 +1369,11 @@ const EXAMPLE_EXITS: &[(&str, i32)] = &[
     // bn-211n: macros check (the scratch project has no macro `checkout`).
     ("teapot macros check checkout --no-responses", 1),
     ("teapot macros check checkout --flows 401,405,412", 1),
+    // bn-36pg: a second recording.
+    (
+        "teapot macros check checkout --flows 401,405,412 --again 520,524,531",
+        1,
+    ),
     ("teapot macros check checkout --flows 401,405,412 --json", 1),
     // bn-32p3: crawl status (the scratch project has no crawl, and no job 7).
     ("teapot crawl status", 1),
