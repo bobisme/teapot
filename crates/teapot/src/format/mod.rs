@@ -245,6 +245,14 @@ impl<'a> PrintItems<'a> {
 
 impl ItemSink for PrintItems<'_> {
     fn send(&mut self, item: Value) -> Result<(), StreamClosed> {
+        // bn-2nmj: a `lead` item of `flows tail` is a view hint (a row's
+        // mark changed): in text it prints nothing, and it is no first item
+        // for the header. `--json` prints it like any other.
+        if self.style.format != Format::Json
+            && item.get("item").and_then(Value::as_str) == Some("lead")
+        {
+            return Ok(());
+        }
         if !self.started {
             self.started = true;
             if self.style.format != Format::Json
@@ -342,5 +350,39 @@ mod tests {
             ..style(Format::Text)
         };
         assert_eq!(write(&raw, true), hostile, "--raw is the explicit opt-out");
+    }
+
+    /// bn-2nmj: a `lead` item of `flows tail` prints nothing in text (and is
+    /// no first item for the header), and is one JSON line with `--json`.
+    #[test]
+    fn a_lead_item_prints_nothing_in_text_and_one_line_in_json() {
+        let lead = json!({"item": "lead", "flow": 7, "has_lead": true});
+        let row = json!({"item": "flow", "id": 7});
+        for format in [Format::Text, Format::Pretty] {
+            let st = style(format);
+            let mut out: Vec<u8> = Vec::new();
+            PrintItems::new(&mut out, &st)
+                .send(lead.clone())
+                .expect("ok");
+            assert!(out.is_empty(), "{format:?}: {out:?}");
+        }
+        let st = style(Format::Text);
+        let mut out: Vec<u8> = Vec::new();
+        {
+            let mut sink = PrintItems::new(&mut out, &st);
+            sink.send(lead.clone()).expect("ok");
+            sink.send(row).expect("ok");
+            sink.send(lead.clone()).expect("ok");
+        }
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(!text.contains("lead"), "{text}");
+        assert!(text.contains('7'), "the row prints: {text}");
+        let st = style(Format::Json);
+        let mut out: Vec<u8> = Vec::new();
+        PrintItems::new(&mut out, &st)
+            .send(lead.clone())
+            .expect("ok");
+        let printed: Value = serde_json::from_slice(&out).expect("one JSON line");
+        assert_eq!(printed, lead);
     }
 }

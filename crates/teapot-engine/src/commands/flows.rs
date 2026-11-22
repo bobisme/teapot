@@ -69,7 +69,7 @@ use teapot_api::commands::flows::{
     ExportResult, FlowCount, FlowDetail, FlowRow, FlowsExport, FlowsExportArgs, FlowsList,
     FlowsListArgs, FlowsListed, FlowsShow, FlowsShowArgs, FlowsTail, FlowsTailArgs,
     MAX_EXPORT_LIMIT, MAX_LIST_LIMIT, MAX_SHOW_BODY, Order, Part, SortBy, TailEnd, TailGap,
-    TailIntercept, TailItem,
+    TailIntercept, TailItem, TailLead,
 };
 use teapot_api::registry::{
     Advice, AdviceLevel, CommandError, Handler, Items, Reply, StreamHandler, reason,
@@ -102,8 +102,8 @@ use time::format_description::well_known::Rfc3339;
 use super::Offline;
 use super::projects::{ProjectCtx, existing};
 use crate::capture::bus::{
-    EventBus, EventKind, FlowEvent, FlowRef, FlowTransition, Gap, InterceptChange, InterceptEvent,
-    Item,
+    EngineEvent, EventBus, EventKind, FlowEvent, FlowRef, FlowTransition, Gap, InterceptChange,
+    InterceptEvent, Item,
 };
 use crate::engine::EngineCtx;
 use crate::intercept::queue::InterceptQueue;
@@ -146,6 +146,7 @@ const ROW_FIELDS: &[&str] = &[
     "origin",
     "in_scope",
     "noise",
+    "has_lead",
 ];
 
 // ---- Errors -------------------------------------------------------------------
@@ -377,7 +378,24 @@ fn row(s: &Summary, in_scope: Option<bool>) -> FlowRow {
         origin: s.origin.clone(),
         in_scope,
         noise: s.noise,
+        // bn-2nmj: set by `mark_leads`, which reads the leads for the page.
+        has_lead: false,
     }
+}
+
+/// bn-2nmj: sets `has_lead` on `rows`, the flows of one page, from the
+/// leads that are open now: one statement for the page, not one per row.
+fn mark_leads(reader: &FlowReader, rows: &mut [FlowRow]) -> Result<(), CommandError> {
+    let ids: Vec<FlowId> = rows.iter().map(|r| FlowId(r.id)).collect();
+    let marked =
+        teapot_store::leads::flows_with_open_lead(reader.connection(), &ids).map_err(|e| {
+            CommandError::system("store-unreadable", e.to_string())
+                .with_fix("teapot projects verify")
+        })?;
+    for row in rows {
+        row.has_lead = marked.contains(&FlowId(row.id));
+    }
+    Ok(())
 }
 
 const fn sort_key(sort: SortBy) -> SortKey {
@@ -481,6 +499,7 @@ fn list(ctx: &impl ProjectCtx, args: &FlowsListArgs) -> Result<Reply<FlowsListed
         let marked = reader.id_in_scope(s.id).map_err(query_error)?;
         rows.push(row(s, marked));
     }
+    mark_leads(&reader, &mut rows)?;
     let first = rows.first().map(|r| r.id);
     let noise = noise_advice(args, &rows);
     let mut reply = Reply::new(FlowsListed::Rows(rows));
@@ -1930,7 +1949,13 @@ impl<'a> Tail<'a> {
             }
         }
         let marked = self.reader.flow_in_scope(&flow);
-        Ok(summary_of(&self.reader, id)?.map(|s| row(&s, marked)))
+        let Some(s) = summary_of(&self.reader, id)? else {
+            return Ok(None);
+        };
+        let mut rows = [row(&s, marked)];
+        mark_leads(&self.reader, &mut rows)?;
+        let [row] = rows;
+        Ok(Some(row))
     }
 
     fn send(&mut self, id: FlowId, items: &mut impl TailOut) -> Result<Sent, CommandError> {
@@ -2034,6 +2059,35 @@ impl<'a> Tail<'a> {
         recover: bool,
         items: &mut impl TailOut,
     ) -> Result<Sent, CommandError> {
+        let sent = self.gap_flows(gap, recover, items)?;
+        if !matches!(sent, Sent::Ok) || !gap.lead_marks {
+            return Ok(sent);
+        }
+        // bn-2nmj: a lead mark may have been dropped, and no flow range
+        // says which row it was for: say so, so the reader reads its rows
+        // again (the TUI does). A `gap` item with no flow range.
+        self.gaps += 1;
+        let item = TailItem::Gap(TailGap {
+            missed: gap.missed,
+            first: None,
+            last: None,
+            command: Some(self.continue_command(0)),
+        });
+        Ok(if items.put(&item) {
+            Sent::Ok
+        } else {
+            Sent::Gone
+        })
+    }
+
+    /// The part of [`Self::gap`] about flows: re-read their range, or report
+    /// it.
+    fn gap_flows(
+        &mut self,
+        gap: &Gap,
+        recover: bool,
+        items: &mut impl TailOut,
+    ) -> Result<Sent, CommandError> {
         let Some((lo, hi)) = gap.flows else {
             // No stored flow was in it: nothing a client could re-read.
             return Ok(Sent::Ok);
@@ -2090,6 +2144,46 @@ impl<'a> Tail<'a> {
         } else {
             Sent::Gone
         })
+    }
+
+    /// bn-2nmj: the lead mark of `flows` may have changed (a lead was raised
+    /// on them, or dismissed or promoted): sends one `lead` item for each
+    /// that this tail's reader can hold, with `has_lead` as the store says
+    /// now (one statement for the event). A flow this tail sent is held; so
+    /// is any stored flow that matches the filter, since the reader may have
+    /// it from the snapshot it started with. Items are not rows: `--max`
+    /// does not count them.
+    fn lead_flows(
+        &mut self,
+        flows: &[FlowId],
+        items: &mut impl TailOut,
+    ) -> Result<Sent, CommandError> {
+        let marked = teapot_store::leads::flows_with_open_lead(self.reader.connection(), flows)
+            .map_err(|e| {
+                CommandError::system("store-unreadable", e.to_string())
+                    .with_fix("teapot projects verify")
+            })?;
+        for &id in flows {
+            let held = self.sent_ids.contains(&id.0)
+                || (self.matcher.is_none() && self.stored(id)?)
+                || (self.matcher.is_some() && self.stored_row(id, false)?.is_some());
+            if !held {
+                continue;
+            }
+            let item = TailItem::Lead(TailLead {
+                flow: id.0,
+                has_lead: marked.contains(&id),
+            });
+            if !items.put(&item) {
+                return Ok(Sent::Gone);
+            }
+        }
+        Ok(Sent::Ok)
+    }
+
+    /// Whether flow `id` is in the store.
+    fn stored(&self, id: FlowId) -> Result<bool, CommandError> {
+        Ok(self.reader.get(id).map_err(query_error)?.is_some())
     }
 
     /// A bus gap with `--intercept`: an intercept event may have been in it,
@@ -2231,6 +2325,10 @@ pub(crate) async fn run_tail<S: TailSource>(
                 }) => tail.send(id, &mut items)?,
                 EventKind::Intercept(change) if args.intercept => {
                     tail.intercept(&change, &mut items)?
+                }
+                // bn-2nmj: a lead mark changed on flows already shown.
+                EventKind::Engine(EngineEvent::LeadFlows { flows }) => {
+                    tail.lead_flows(&flows, &mut items)?
                 }
                 _ => Sent::Ok,
             },

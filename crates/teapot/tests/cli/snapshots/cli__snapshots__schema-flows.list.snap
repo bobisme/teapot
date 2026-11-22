@@ -307,6 +307,11 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "has_lead": {
+            "default": false,
+            "description": "True when an open lead was raised on this flow (a dismissed or\npromoted lead does not count), as of the read that made the row. The\ntext columns do not show it; the TUI draws the lead marker from it.\nSee `teapot leads list`.",
+            "type": "boolean"
+          },
           "host": {
             "description": "Destination host.",
             "type": [

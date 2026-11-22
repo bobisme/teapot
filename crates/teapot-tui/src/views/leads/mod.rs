@@ -33,11 +33,14 @@
 //! # The marker
 //!
 //! A flow an open lead was raised on is drawn with `◆` in the flow table's
-//! marker column. The flow rows do not carry that, so the view learns it
-//! from the leads: [`on_tick`] reads the open leads (one `leads list`) every
-//! [`MARK_REFRESH`] of tick time in any view, and `leads show` once for each
-//! lead it has not seen at its current `seen` and `last_seen` (at most
-//! [`MARK_SHOWS`] per read). There is never a query per flow row.
+//! marker column. The flow rows carry that (`has_lead`, as `flows list`
+//! and `flows tail` made them: bn-2nmj), so this view asks for nothing for
+//! it: a session that never opens the view makes no `leads` call at all.
+//! A mark that changes after its row was drawn (a lead raised, dismissed or
+//! promoted) arrives as a `lead` item of `flows tail`, which the row store
+//! applies to the row it holds: the engine pushes it when the change is
+//! committed, so a dismissal here clears its marks as soon as the engine
+//! has dismissed.
 //!
 //! # Hostile text
 //!
@@ -62,7 +65,7 @@ use teapot_api::commands::leads::{LeadDetail, LeadListRow};
 
 pub use self::dialog::NAME as DIALOG;
 pub use self::load::Scope;
-use self::load::{Cache, Done, DoneKind, Inbox};
+use self::load::{Done, DoneKind, Inbox};
 use crate::app::actions::{ActionGroup, ActionId};
 use crate::app::client::Call;
 use crate::app::{App, Msg};
@@ -106,12 +109,6 @@ pub const MAX_TEXT_LINES: usize = 40;
 pub const MAX_FOLLOW_UP: usize = 1_000;
 /// How often the list is read again while it is shown, on the TUI's tick.
 pub const REFRESH: Duration = Duration::from_secs(10);
-/// How often the marker reads the open leads again, in any view.
-pub const MARK_REFRESH: Duration = Duration::from_secs(30);
-/// Leads the marker reads (one `leads list` page).
-pub const MARK_LEADS: u32 = 100;
-/// `leads show` calls one marker read makes at most.
-pub const MARK_SHOWS: usize = 25;
 
 /// Which leads the view lists (`leads list --state`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -196,7 +193,7 @@ pub enum ListLine {
 #[derive(Debug)]
 #[allow(
     clippy::struct_excessive_bools,
-    reason = "the list's and the marker's read states are independent flags, as in the Findings view's per-section state"
+    reason = "the list's read states are independent flags, as in the Findings view's per-section state"
 )]
 pub struct LeadsView {
     read: bool,
@@ -209,9 +206,9 @@ pub struct LeadsView {
     /// Bumped by every fresh read; a page of an older read is dropped.
     generation: u64,
     started: bool,
-    /// `leads list` calls sent by the view (not the marker).
+    /// `leads list` calls sent by the view.
     asked: u64,
-    /// `leads show` calls sent by the view (not the marker).
+    /// `leads show` calls sent by the view.
     shown_asked: u64,
     selected: usize,
     /// The lead the selection is on, so a re-read keeps it.
@@ -230,14 +227,6 @@ pub struct LeadsView {
     pending_open: Option<u64>,
     wait: Duration,
     refresh: Duration,
-    // The marker.
-    marks_started: bool,
-    marks_loading: bool,
-    marks_due: bool,
-    marks_wait: Duration,
-    marks_refresh: Duration,
-    marks_cache: Cache,
-    marks_asked: u64,
 }
 
 impl Default for LeadsView {
@@ -268,13 +257,6 @@ impl Default for LeadsView {
             pending_open: None,
             wait: Duration::ZERO,
             refresh: REFRESH,
-            marks_started: false,
-            marks_loading: false,
-            marks_due: false,
-            marks_wait: Duration::ZERO,
-            marks_refresh: MARK_REFRESH,
-            marks_cache: Cache::new(),
-            marks_asked: 0,
         }
     }
 }
@@ -328,12 +310,6 @@ impl LeadsView {
         self.shown_asked
     }
 
-    /// Reads of the marker so far.
-    #[must_use]
-    pub const fn marker_reads(&self) -> u64 {
-        self.marks_asked
-    }
-
     /// The id of the selected lead.
     #[must_use]
     pub fn selected_id(&self) -> Option<i64> {
@@ -350,11 +326,10 @@ impl LeadsView {
         }
     }
 
-    /// Sets the period of the periodic re-read (default [`REFRESH`]) and of
-    /// the marker's (default [`MARK_REFRESH`]); for tests.
-    pub const fn set_refresh(&mut self, list: Duration, marks: Duration) {
+    /// Sets the period of the periodic re-read (default [`REFRESH`]); for
+    /// tests.
+    pub const fn set_refresh(&mut self, list: Duration) {
         self.refresh = list;
-        self.marks_refresh = marks;
     }
 
     // --- lines ---------------------------------------------------------------
@@ -458,21 +433,20 @@ impl App {
 
 /// The tick: the first read when the view is shown, then a re-read every
 /// [`REFRESH`] of tick time while it is shown and the person has not paged
-/// deep; and the marker's read in any view ([`MARK_REFRESH`]).
+/// deep. In any other view it does nothing: no `leads` call is made.
 pub(crate) fn on_tick(app: &mut App, dt: Duration) -> Cmd<Msg> {
-    let marks = tick_marks(app, dt);
     if app.shell().view() != View::Leads {
-        return marks;
+        return Cmd::None;
     }
     if !app.leads.started {
-        return Cmd::Batch(vec![marks, read_all(app)]);
+        return read_all(app);
     }
     let v = &mut app.leads;
     v.wait = v.wait.saturating_add(dt);
     if v.wait >= v.refresh && !v.loading && !v.paged_deep() {
-        return Cmd::Batch(vec![marks, read_all(app)]);
+        return read_all(app);
     }
-    marks
+    Cmd::None
 }
 
 /// The Dirty slot: a flow `o` asked for is selected once the cleared filter
@@ -610,39 +584,6 @@ fn after_move(app: &mut App) -> Cmd<Msg> {
     Cmd::Batch(vec![prefetch(app), ensure_detail(app)])
 }
 
-/// The marker's clock: a read at the first tick, then every
-/// [`MARK_REFRESH`] of tick time (or at once after a dismissal).
-fn tick_marks(app: &mut App, dt: Duration) -> Cmd<Msg> {
-    let v = &mut app.leads;
-    v.marks_wait = v.marks_wait.saturating_add(dt);
-    let due = !v.marks_started || v.marks_due || v.marks_wait >= v.marks_refresh;
-    if !due || v.marks_loading {
-        return Cmd::None;
-    }
-    read_marks(app)
-}
-
-fn read_marks(app: &mut App) -> Cmd<Msg> {
-    let Some(client) = app.client.clone() else {
-        return Cmd::None;
-    };
-    let v = &mut app.leads;
-    v.marks_started = true;
-    v.marks_due = false;
-    v.marks_loading = true;
-    v.marks_wait = Duration::ZERO;
-    v.marks_asked += 1;
-    let cache = v.marks_cache.clone();
-    let inbox = Arc::clone(&v.inbox);
-    Cmd::task(move || {
-        // `None` is a read that failed: it ends the loading state and
-        // leaves the marks as they were.
-        let found = load::read_marks(&client, cache);
-        lock(&inbox).marks.push(found);
-        Msg::Action(ARRIVED)
-    })
-}
-
 /// Runs `call` on a worker; its answer comes back as a [`Done`] of `kind`.
 fn send(app: &mut App, kind: DoneKind, command: &'static str, call: Call) -> Cmd<Msg> {
     let Some(client) = app.client.clone() else {
@@ -667,13 +608,12 @@ fn send(app: &mut App, kind: DoneKind, command: &'static str, call: Call) -> Cmd
 
 /// [`ARRIVED`]: takes in everything the workers left.
 pub fn arrived(app: &mut App) -> Cmd<Msg> {
-    let (pages, details, done, marks) = {
+    let (pages, details, done) = {
         let mut inbox = lock(&app.leads.inbox);
         (
             std::mem::take(&mut inbox.pages),
             std::mem::take(&mut inbox.details),
             std::mem::take(&mut inbox.done),
-            std::mem::take(&mut inbox.marks),
         )
     };
     let mut cmds = Vec::new();
@@ -685,23 +625,12 @@ pub fn arrived(app: &mut App) -> Cmd<Msg> {
         v.detail_loading = None;
         v.detail = Some((read.id, read.result));
     }
-    for m in marks {
-        take_marks(app, m);
-    }
     for d in done {
         cmds.push(take_done(app, d));
     }
     cmds.push(prefetch(app));
     cmds.push(ensure_detail(app));
     Cmd::Batch(cmds)
-}
-
-fn take_marks(app: &mut App, marks: Option<load::Marks>) {
-    app.leads.marks_loading = false;
-    if let Some(found) = marks {
-        app.leads.marks_cache = found.cache;
-        app.flows.set_lead_flows(found.flows);
-    }
 }
 
 fn take_page(app: &mut App, page: load::Page) {
@@ -745,8 +674,8 @@ fn take_done(app: &mut App, done: Done) -> Cmd<Msg> {
         (DoneKind::Dismiss(id), Ok(envelope)) => {
             app.show_result(Role::Success, &load::dismissed_line(id, envelope.value));
             app.leads.detail = None;
-            // The dismissed leads leave the marker too.
-            app.leads.marks_due = true;
+            // The marks of the dismissed leads leave through the flow
+            // stream (a `lead` item): nothing to ask here.
             read_all(app)
         }
     }
@@ -793,7 +722,6 @@ pub fn show_findings(app: &mut App) -> Cmd<Msg> {
 /// Ctrl-R: reads everything again.
 pub fn reread(app: &mut App) -> Cmd<Msg> {
     app.leads.detail = None;
-    app.leads.marks_due = true;
     Cmd::Batch(vec![read_all(app), ensure_detail(app)])
 }
 

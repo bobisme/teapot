@@ -187,6 +187,11 @@ expression: pretty(schema)
               "null"
             ]
           },
+          "has_lead": {
+            "default": false,
+            "description": "True when an open lead was raised on this flow (a dismissed or\npromoted lead does not count), as of the read that made the row. The\ntext columns do not show it; the TUI draws the lead marker from it.\nSee `teapot leads list`.",
+            "type": "boolean"
+          },
           "host": {
             "description": "Destination host.",
             "type": [
@@ -457,7 +462,7 @@ expression: pretty(schema)
         "type": "object"
       },
       "TailItem": {
-        "description": "One streamed item of `flows tail`. The tag is `item` (`flow`, `gap`, or\nwith `--intercept` also `intercept`), not `type`, because a flow row has a\n`type` column.",
+        "description": "One streamed item of `flows tail`. The tag is `item` (`flow`, `gap`,\n`lead`, or with `--intercept` also `intercept`), not `type`, because a flow row has a\n`type` column.",
         "oneOf": [
           {
             "$ref": "#/$defs/FlowRow",
@@ -500,8 +505,42 @@ expression: pretty(schema)
               "item"
             ],
             "type": "object"
+          },
+          {
+            "$ref": "#/$defs/TailLead",
+            "description": "bn-2nmj: a flow's lead mark changed after its row was sent (a lead\nwas raised on it, or dismissed or promoted). Not a row: it says only\nthe one field, for a reader that holds the row; `flows tail` prints\nnothing for it in text.",
+            "properties": {
+              "item": {
+                "const": "lead",
+                "type": "string"
+              }
+            },
+            "required": [
+              "item"
+            ],
+            "type": "object"
           }
         ]
+      },
+      "TailLead": {
+        "description": "A `lead` item of `flows tail` (bn-2nmj): flow `flow` now has, or no\nlonger has, an open lead (the row's `has_lead`).",
+        "properties": {
+          "flow": {
+            "description": "The flow.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "has_lead": {
+            "description": "True when an open lead was raised on it, as of this item.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "flow",
+          "has_lead"
+        ],
+        "type": "object"
       }
     },
     "$ref": "#/$defs/TailItem"

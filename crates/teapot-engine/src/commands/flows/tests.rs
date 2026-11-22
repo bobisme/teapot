@@ -61,7 +61,7 @@ const T0: OffsetDateTime = time::macros::datetime!(2026-11-19 10:00:00 UTC);
 struct Project {
     tmp: tempfile::TempDir,
     dir: ProjectDir,
-    _acquired: Acquired,
+    acquired: Acquired,
     writer: Writer,
 }
 
@@ -90,7 +90,7 @@ impl Project {
         Self {
             tmp,
             dir,
-            _acquired: acquired,
+            acquired,
             writer,
         }
     }
@@ -356,6 +356,106 @@ fn list_rows_have_the_plan_columns_and_human_units() {
         Some(format!("teapot flows show {id}").as_str())
     );
     assert!(advice(&env, "next-page").is_none(), "{:?}", env.advice);
+}
+
+/// bn-2nmj: three flows, each with one lead on it: open, dismissed, promoted
+/// (rows written as the store keeps them; the lead model is the store's).
+fn three_flows_with_leads(p: &Project) -> Vec<FlowId> {
+    let ids: Vec<FlowId> = (0..3)
+        .map(|i| p.store(&plain(&format!("/{i}"), 200)))
+        .collect();
+    let conn = teapot_store::open::open_write(&p.dir, &p.acquired.lock).expect("open");
+    for (n, (state, flow)) in [
+        ("open", ids[0]),
+        ("dismissed", ids[1]),
+        ("promoted", ids[2]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        conn.execute(
+            "INSERT INTO leads (id, rule, merge_key, shape_key, host, port, method, template, \
+             title, weight, source, state, first_at, last_at) \
+             VALUES (?1, 'lead.x', ?2, 's1-a', 'app.example.test', 80, 'GET', '/', 't', 5, 'lua', \
+             ?3, 1, 1)",
+            rusqlite_params(n, state),
+        )
+        .expect("lead");
+        conn.execute(
+            "INSERT INTO lead_flows (lead, flow) VALUES (?1, ?2)",
+            [
+                i64::try_from(n).expect("n") + 1,
+                i64::try_from(flow.0).expect("id"),
+            ],
+        )
+        .expect("lead flow");
+    }
+    ids
+}
+
+/// The parameters of one lead row: its id, a merge key of its own, its state.
+fn rusqlite_params(n: usize, state: &str) -> [String; 3] {
+    [(n + 1).to_string(), format!("k{n}"), state.to_owned()]
+}
+
+/// bn-2nmj: a `flows list` row says whether an open lead is on its flow; a
+/// dismissed or promoted lead does not count; `--fields` can name it.
+#[test]
+fn list_rows_say_whether_an_open_lead_is_on_the_flow() {
+    let p = Project::new();
+    let none = p.store(&plain("/none", 200));
+    let env = p.invoke("flows.list", json!({})).expect("lists");
+    assert_eq!(env.value[0]["has_lead"], false, "a project with no leads");
+    let ids = three_flows_with_leads(&p);
+    let env = p
+        .invoke("flows.list", json!({"order": "oldest"}))
+        .expect("lists");
+    let marks: Vec<(u64, bool)> = env
+        .value
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|r| (r["id"].as_u64().expect("id"), r["has_lead"] == true))
+        .collect();
+    assert_eq!(
+        marks,
+        vec![
+            (none.0, false),
+            (ids[0].0, true),
+            (ids[1].0, false),
+            (ids[2].0, false)
+        ]
+    );
+    p.invoke("flows.list", json!({"fields": ["id", "has_lead"]}))
+        .expect("`has_lead` is a field --fields may name");
+}
+
+/// bn-2nmj: a row of `flows tail` carries the same mark.
+#[test]
+fn tail_rows_say_whether_an_open_lead_is_on_the_flow() {
+    let p = Project::new();
+    let ids = three_flows_with_leads(&p);
+    let bus = EventBus::new(BusConfig::default(), Arc::new(Counters::default()));
+    let mut sub = bus.subscribe();
+    for id in &ids {
+        bus.publish_flow(FlowRef::Stored(*id), finished(*id), None);
+    }
+    let args = FlowsTailArgs {
+        max: Some(3),
+        recover: true,
+        ..FlowsTailArgs::default()
+    };
+    let (_reply, items) = tail_over(&bus, &mut sub, &p, &args);
+    let mut marks: Vec<(u64, bool)> = items
+        .iter()
+        .filter(|i| i["item"] == "flow")
+        .map(|i| (i["id"].as_u64().expect("id"), i["has_lead"] == true))
+        .collect();
+    marks.sort_unstable();
+    assert_eq!(
+        marks,
+        vec![(ids[0].0, true), (ids[1].0, false), (ids[2].0, false)]
+    );
 }
 
 #[test]
@@ -863,6 +963,87 @@ fn small_bus() -> EventBus {
         },
         Arc::new(Counters::default()),
     )
+}
+
+fn lead_items(items: &[Value]) -> Vec<(u64, bool)> {
+    items
+        .iter()
+        .filter(|i| i["item"] == "lead")
+        .map(|i| (i["flow"].as_u64().expect("flow"), i["has_lead"] == true))
+        .collect()
+}
+
+/// bn-2nmj: a lead mark that changes after a flow's row was sent comes as a
+/// `lead` item for that flow, with `has_lead` as the store says at that
+/// moment; it is not a row (`--max` does not count it) and a flow that is
+/// not in the store, or that the filter leaves out, gets none.
+#[test]
+fn tail_sends_a_lead_item_for_a_flow_whose_mark_changed_after_its_row() {
+    let p = Project::new();
+    let ids = three_flows_with_leads(&p);
+    let bus = EventBus::new(BusConfig::default(), Arc::new(Counters::default()));
+    let mut sub = bus.subscribe();
+    bus.publish_flow(FlowRef::Stored(ids[0]), finished(ids[0]), None);
+    bus.publish_engine(EngineEvent::LeadFlows {
+        flows: vec![ids[0], ids[1], FlowId(9_999)],
+    });
+    bus.publish_flow(FlowRef::Stored(ids[2]), finished(ids[2]), None);
+    let args = FlowsTailArgs {
+        max: Some(2),
+        recover: true,
+        ..FlowsTailArgs::default()
+    };
+    let (reply, items) = tail_over(&bus, &mut sub, &p, &args);
+    assert_eq!(reply.value.ended, "max-reached", "items are not counted");
+    assert_eq!(sent_ids(&items), vec![ids[0].0, ids[2].0]);
+    assert_eq!(
+        lead_items(&items),
+        vec![(ids[0].0, true), (ids[1].0, false)],
+        "the open lead marks, the dismissed one does not; an unknown flow is skipped"
+    );
+    // The item comes after the row it changes.
+    let kinds: Vec<&str> = items.iter().filter_map(|i| i["item"].as_str()).collect();
+    assert_eq!(kinds, ["flow", "lead", "lead", "flow"]);
+
+    // With a filter, only flows it keeps.
+    let bus = EventBus::new(BusConfig::default(), Arc::new(Counters::default()));
+    let mut sub = bus.subscribe();
+    bus.publish_engine(EngineEvent::LeadFlows {
+        flows: vec![ids[0], ids[1]],
+    });
+    bus.publish_flow(FlowRef::Stored(ids[0]), finished(ids[0]), None);
+    let args = FlowsTailArgs {
+        max: Some(1),
+        filter: vec!["path:/0".to_owned()],
+        recover: true,
+        ..FlowsTailArgs::default()
+    };
+    let (_, items) = tail_over(&bus, &mut sub, &p, &args);
+    assert_eq!(lead_items(&items), vec![(ids[0].0, true)]);
+}
+
+/// bn-2nmj: a `lead` event is one more bus event: a reader that falls
+/// behind gets a gap, never an unbounded queue of them.
+#[test]
+fn tail_lead_events_to_a_slow_reader_become_a_gap() {
+    let p = Project::new();
+    let ids = three_flows_with_leads(&p);
+    let bus = small_bus();
+    let mut sub = bus.subscribe();
+    for _ in 0..10 {
+        bus.publish_engine(EngineEvent::LeadFlows {
+            flows: vec![ids[0]],
+        });
+    }
+    bus.close();
+    let args = FlowsTailArgs {
+        recover: false,
+        ..FlowsTailArgs::default()
+    };
+    let (reply, items) = tail_over(&bus, &mut sub, &p, &args);
+    assert!(lead_items(&items).len() <= 2, "{items:?}");
+    assert!(items.iter().any(|i| i["item"] == "gap"), "{items:?}");
+    assert_eq!(reply.value.gaps, 1);
 }
 
 #[test]

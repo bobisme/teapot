@@ -14,7 +14,7 @@ use teapot_core::findings::{Confidence, Severity, TestKind};
 use teapot_core::findings::{FindingSource, LeadState};
 use teapot_core::flow::FlowId;
 use teapot_core::points::PointClass;
-use teapot_engine::capture::bus::{BusConfig, EventBus};
+use teapot_engine::capture::bus::{BusConfig, EngineEvent, Event, EventBus, EventKind, Item};
 use teapot_engine::findings::Recorder;
 use teapot_engine::leads::{DismissScope, LeadOrigin, LeadSource, Leads, RaiseInput, RaiseOutcome};
 use teapot_engine::obs::counters::Counters;
@@ -44,6 +44,8 @@ struct World {
     _acquired: Acquired,
     supervisor: CaptureSupervisor,
     leads: Arc<Leads>,
+    // bn-2nmj: the bus the leads engine publishes on.
+    bus: EventBus,
 }
 
 impl World {
@@ -111,12 +113,13 @@ fn world() -> World {
     let bus = EventBus::new(BusConfig::default(), Counters::shared());
     let clock = LabClock::default().shared();
     let recorder = Arc::new(Recorder::new(handle.clone(), clock.clone(), bus.clone()));
-    let leads = Arc::new(Leads::new(handle, clock, bus, recorder));
+    let leads = Arc::new(Leads::new(handle, clock, bus.clone(), recorder));
     World {
         _tmp: tmp,
         _acquired: acquired,
         supervisor,
         leads,
+        bus,
     }
 }
 
@@ -509,6 +512,81 @@ fn a_promoted_lead_with_no_flow_left_falls_back_to_the_port() {
     let w = world();
     // Flow 99 is not in the store, so the lead links no flow.
     assert_eq!(promoted_scheme(&w, 99, 80), "http");
+}
+
+// ---- The lead mark's push (bn-2nmj) ------------------------------------------------------
+
+/// The flows the `LeadFlows` events say, one entry per event, since the last
+/// call.
+fn mark_events(events: &teapot_engine::capture::notify::ThreadSubscription) -> Vec<Vec<u64>> {
+    let mut items = Vec::new();
+    events.drain_into(&mut items, usize::MAX);
+    items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Event(Event {
+                kind: EventKind::Engine(EngineEvent::LeadFlows { flows }),
+                ..
+            }) => Some(flows.iter().map(|f| f.0).collect()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_lead_raised_after_the_row_was_sent_publishes_the_flow_once() {
+    let w = world();
+    let events = w.bus.subscribe_thread(None);
+    raise(&w, RULE, 5, SHAPE_A, Some("q"), 1);
+    assert_eq!(mark_events(&events), vec![vec![1]], "a new open lead");
+    // The same lead on the same flow again: nothing is newly linked.
+    raise(&w, RULE, 5, SHAPE_A, Some("q"), 1);
+    assert_eq!(mark_events(&events).len(), 0);
+    // The same lead on another flow: that flow only.
+    raise(&w, RULE, 5, SHAPE_A, Some("q"), 2);
+    assert_eq!(mark_events(&events), vec![vec![2]]);
+    w.supervisor.shutdown().expect("writer");
+}
+
+#[test]
+fn a_re_raise_that_a_dismissal_keeps_hidden_publishes_nothing() {
+    let w = world();
+    let q = raise(&w, RULE, 5, SHAPE_A, Some("q"), 1).raised[0].id;
+    dismiss(&w, q, DismissScope::Lead);
+    let events = w.bus.subscribe_thread(None);
+    raise(&w, RULE, 5, SHAPE_A, Some("q"), 2);
+    assert_eq!(w.lead(q).state, LeadState::Dismissed);
+    assert!(mark_events(&events).is_empty(), "the flow gains no mark");
+    w.supervisor.shutdown().expect("writer");
+}
+
+#[test]
+fn dismiss_and_promote_publish_the_flows_of_the_leads_they_close() {
+    let w = world();
+    let a = raise(&w, RULE, 5, SHAPE_A, Some("q"), 1).raised[0].id;
+    let b = raise(&w, RULE, 5, SHAPE_A, Some("id"), 1).raised[0].id;
+    raise(&w, RULE, 5, SHAPE_B, Some("q"), 3);
+    let c = raise(&w, "lead.cors", 5, SHAPE_C, None, 4).raised[0].id;
+    let events = w.bus.subscribe_thread(None);
+    // Dismissing A: flow 1 is named; B still holds it, so the store still
+    // marks it (the tail computes `has_lead` from the store).
+    dismiss(&w, a, DismissScope::Lead);
+    assert_eq!(mark_events(&events), vec![vec![1]]);
+    assert!(w.read(|conn| sleads::has_lead(conn, FlowId(1)).expect("has")));
+    // Dismissing B too: flow 1 loses its last open lead.
+    dismiss(&w, b, DismissScope::Lead);
+    assert_eq!(mark_events(&events), vec![vec![1]]);
+    assert!(!w.read(|conn| sleads::has_lead(conn, FlowId(1)).expect("has")));
+    // The same dismissal again hides nothing: no event.
+    dismiss(&w, b, DismissScope::Lead);
+    assert_eq!(mark_events(&events).len(), 0);
+    // A rule-wide dismissal names the flows of every lead it hides.
+    dismiss(&w, a, DismissScope::Rule);
+    assert_eq!(mark_events(&events), vec![vec![3]]);
+    // Promoting an open lead names its flows; promoting a hidden one, none.
+    promote(&w, c, None);
+    assert_eq!(mark_events(&events), vec![vec![4]]);
+    w.supervisor.shutdown().expect("writer");
 }
 
 // ---- Cross-flow rules (bn-mnn6) ----------------------------------------------------

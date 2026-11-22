@@ -713,6 +713,46 @@ pub fn has_lead(conn: &Connection, flow: FlowId) -> rusqlite::Result<bool> {
     stmt.query_row([id], |r| r.get(0))
 }
 
+/// The flows among `flows` that have an open lead (the `has_lead` of a
+/// `flows list` row, bn-2nmj): [`has_lead`] for a whole page in one
+/// statement.
+///
+/// The mark has no column of its own: it is the join of `lead_flows` and an
+/// open lead, so a dismissed or promoted lead no longer marks its flows, and
+/// this answers from that join. The statement is driven by the ids given
+/// (one `lead_flows_flow` search each); a project with no leads searches an
+/// empty table and reads nothing else. A flow not in the store, or whose id
+/// is not a row id, is not marked.
+///
+/// # Errors
+///
+/// SQLite errors.
+pub fn flows_with_open_lead(
+    conn: &Connection,
+    flows: &[FlowId],
+) -> rusqlite::Result<std::collections::BTreeSet<FlowId>> {
+    let ids: Vec<i64> = flows.iter().filter_map(|f| f.to_rowid()).collect();
+    if ids.is_empty() {
+        return Ok(std::collections::BTreeSet::new());
+    }
+    let mut stmt = conn.prepare_cached(FLOWS_WITH_OPEN_LEAD)?;
+    let ids = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_owned());
+    let rows = stmt.query_map([ids], |r| r.get::<_, i64>(0))?;
+    let mut marked = std::collections::BTreeSet::new();
+    for id in rows {
+        marked.extend(FlowId::from_rowid(id?));
+    }
+    Ok(marked)
+}
+
+/// The statement of [`flows_with_open_lead`]; its plan is tested. `CROSS
+/// JOIN` pins the order SQLite would otherwise pick by guess: the ids given,
+/// then the index on `lead_flows (flow)`, then the lead by its key.
+pub(crate) const FLOWS_WITH_OPEN_LEAD: &str = "SELECT DISTINCT lf.flow \
+     FROM json_each(?1) AS j \
+     CROSS JOIN lead_flows AS lf ON lf.flow = j.value \
+     CROSS JOIN leads AS l ON l.id = lf.lead AND l.state = 'open'";
+
 /// The stored dismissals, oldest first, at most `limit` (and
 /// [`MAX_PAGE`]).
 ///

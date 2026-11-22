@@ -260,6 +260,16 @@ pub enum EngineEvent {
         /// Open findings by severity after the write.
         counts: crate::findings::FindingCounts,
     },
+    // bn-2nmj: the leads engine publishes this one after a commit.
+    /// The lead mark of these stored flows may have changed: a lead was
+    /// raised on them, or dismissed or promoted. At most
+    /// [`crate::leads::MAX_MARK_FLOWS`] flows, newest first; a larger change
+    /// leaves the rest to the next read of the rows. `flows tail` turns it
+    /// into `lead` items.
+    LeadFlows {
+        /// The flows.
+        flows: Vec<FlowId>,
+    },
     // bn-30oe (repeated failures) and bn-2o5i (changed since trusted) publish this one.
     /// A script was disabled until reload or re-trust.
     ScriptDisabled {
@@ -323,6 +333,9 @@ pub struct Gap {
     /// The lowest and highest stored flow IDs they were about; `None` when
     /// none was about a stored flow. Re-read this range from the store.
     pub flows: Option<(FlowId, FlowId)>,
+    /// bn-2nmj: one of them was an [`EngineEvent::LeadFlows`]: some lead
+    /// mark may not have reached the reader, and no flow range says which.
+    pub lead_marks: bool,
 }
 
 impl Gap {
@@ -332,12 +345,16 @@ impl Gap {
             first_seq: seq,
             last_seq: seq,
             flows: None,
+            lead_marks: false,
         }
     }
 
     fn add(&mut self, event: &Event) {
         self.missed += 1;
         self.last_seq = event.seq;
+        if matches!(event.kind, EventKind::Engine(EngineEvent::LeadFlows { .. })) {
+            self.lead_marks = true;
+        }
         if let EventKind::Flow(FlowEvent {
             flow: FlowRef::Stored(id),
             ..

@@ -335,8 +335,6 @@ pub struct FlowTable {
     marked: BTreeSet<u64>,
     /// Lower-case hosts of the last scope suggestion (bn-11e7).
     suggested: BTreeSet<String>,
-    /// Flow ids an open lead was raised on (bn-26xc), for the `◆` mark.
-    lead_flows: BTreeSet<u64>,
 }
 
 impl Default for FlowTable {
@@ -361,7 +359,6 @@ impl FlowTable {
             follow: true,
             marked: BTreeSet::new(),
             suggested: BTreeSet::new(),
-            lead_flows: BTreeSet::new(),
         }
     }
 
@@ -417,7 +414,6 @@ impl FlowTable {
             follow: self.follow,
             marked: self.marked.clone(),
             suggested: self.suggested.clone(),
-            lead_flows: self.lead_flows.clone(),
         };
         copy.sync(store);
         copy
@@ -787,17 +783,6 @@ impl FlowTable {
         self.suggested = hosts;
     }
 
-    /// The flows an open lead was raised on (bn-26xc): they get the `◆` mark.
-    pub fn set_lead_flows(&mut self, flows: BTreeSet<u64>) {
-        self.lead_flows = flows;
-    }
-
-    /// Whether flow `id` carries the lead mark.
-    #[must_use]
-    pub fn has_lead(&self, id: u64) -> bool {
-        self.lead_flows.contains(&id)
-    }
-
     fn row<'a>(&self, row: &'a FlowRow, cols: &[(Column, u16)], selected: bool) -> ListRow<'a> {
         let intercepted = row.state == "intercepted";
         let scoped = row.in_scope == Some(true);
@@ -838,7 +823,8 @@ impl FlowTable {
                             // the lead mark shares its cell.
                             if intercepted {
                                 '‖'
-                            } else if self.lead_flows.contains(&row.id) {
+                            } else if row.has_lead {
+                                // bn-2nmj: the row says so (an open lead).
                                 '◆'
                             } else {
                                 ' '
